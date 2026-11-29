@@ -9,6 +9,7 @@ sources:
 include:
   - .
   - include
+  - src
 flags:
 pkg_name: c6c
 pkg_desc: c6c - the c6 compiler written in c6 (self-hosting)
