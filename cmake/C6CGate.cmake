@@ -40,33 +40,39 @@ add_custom_target(check-all-perf
 if(BUILD_TESTING)
   add_test(NAME c6c-build
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target c6c)
-  set_tests_properties(c6c-build PROPERTIES LABELS "c6c" TIMEOUT 600)
+  set_tests_properties(c6c-build PROPERTIES LABELS "c6c" TIMEOUT 600
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-lint
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target lint)
-  set_tests_properties(c6c-lint PROPERTIES LABELS "c6c" TIMEOUT 300)
+  set_tests_properties(c6c-lint PROPERTIES LABELS "c6c" TIMEOUT 300
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-check-all
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target check-all-c6c)
-  set_tests_properties(c6c-check-all PROPERTIES LABELS "c6c" TIMEOUT 3000)
+  set_tests_properties(c6c-check-all PROPERTIES LABELS "c6c" TIMEOUT 3000
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-tests2
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target tests2-check)
-  set_tests_properties(c6c-tests2 PROPERTIES LABELS "c6c" TIMEOUT 1800)
+  set_tests_properties(c6c-tests2 PROPERTIES LABELS "c6c" TIMEOUT 1800
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-tests1
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target tests1-check)
-  set_tests_properties(c6c-tests1 PROPERTIES LABELS "c6c" TIMEOUT 1800)
+  set_tests_properties(c6c-tests1 PROPERTIES LABELS "c6c" TIMEOUT 1800
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-pm
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target pmtest)
   # pm-tests.sh 含两次 dogfood 自编译（各 ~200 s，加载中的 CI runner 上更慢），
   # 83 项检查整体实测 ~1100 s；600 s 会超时，且在 -j 并发下 CTest 杀掉本用例
   # 的 pmtest 构建进程树时会连带打断 c6c-check-all 里同一 target 的构建。
-  set_tests_properties(c6c-pm PROPERTIES LABELS "c6c" TIMEOUT 1800)
+  set_tests_properties(c6c-pm PROPERTIES LABELS "c6c" TIMEOUT 1800
+                       RESOURCE_LOCK "c6c-builddir")
 
   # Linux 内核链接 + qemu 启动：重量级（下载/构建内核 + 启动），不放 c6c 标签，
   # 免得 c6c 主 job 重复跑；CI 用 `ctest -R '^c6c-kernelvmlinux$'` 单独调度。
