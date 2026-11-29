@@ -10092,6 +10092,40 @@ static u32 ident_addr(Sym *s)
     return v;
 }
 
+/* 从 FN.ops 尾部回溯，认出 v 是不是"全局符号地址"那条 IR_ADDR。
+ * 只认 flags 的 bit1（imm 是符号 id）且没有动态偏移 a 的形式；遇 IR_LABEL
+ * 说明跨了基本块，定义不可能在前面，返回哨兵。用于在 gen_add 里把
+ * `sym - 编译期常量` 折进重定位 addend，原 IR_ADDR 定义一个字都不改。 */
+#define SYM_ADDR_NONE 0xFFFFFFFFu
+static u32 sym_addr_sym(u32 v)
+{
+    int i = (int)FN.n - 1;
+
+    while (i >= 0) {
+        IrOp *o = &FN.ops[i];
+
+        if (o->op == IR_LABEL)
+            return SYM_ADDR_NONE;
+        if (o->op == IR_ADDR && o->dst == v && (o->flags & 2) && !o->a)
+            return o->imm;
+        i--;
+    }
+    return SYM_ADDR_NONE;
+}
+
+/* 造一条带链接期 addend 的全局符号地址：IR_ADDR 的 c 是 kpool 下标，
+ * kpool[c] 存 i64 位模式的 addend（flags bit2 = 6 表示这个含义）。
+ * 后端发 `lea sym+add(%rip)`，addend 进 .rela 的 S+A-P，不再发运行时减法。 */
+static u32 sym_plus_const(u32 dst, u32 sym, int is_sub, u64 c)
+{
+    i64 add = is_sub ? -(i64)c : (i64)c;
+
+    irfn_push(&FN, IR_ADDR, IRT_PTR, dst, 0, 0,
+              irfn_kconst(&FN, (u64)add), sym);
+    FN.ops[FN.n - 1].flags = 6;         /* bit1: imm=sym, bit2: c=addend */
+    return dst;
+}
+
 /* 字符串字面量解码后放进数据段，返回数据段偏移（token 前进一格） */
 static u32 NLIT;
 static u32 LIT_SYM;
@@ -16117,6 +16151,25 @@ static u32 gen_add(void)
                 u32 esz = ty_size(elem);
                 u32 bv = b;
 
+                /* `全局符号 +- 链接期常量`：把常量折进重定位 addend。
+                 * 只在元素大小为 1（char 数组/_text 这类 void 地址）且右值
+                 * 是编译期整数常量时做；缩放>1 的普通指针算术语义不变。
+                 * 内核 head64 的 `_text - __START_KERNEL_map` 就走这里，
+                 * 不再需要内核侧 `#ifdef __C6C__` 的常量兼容。 */
+                if (esz == 1) {
+                    u64 cb = 0;
+                    u32 sy = sym_addr_sym(av);
+
+                    if (sy != SYM_ADDR_NONE && cv_get(b, &cb)) {
+                        sym_plus_const(d, sy, is_sub, cb);
+                        aty = ty_ptr(elem);
+                        GEN_TY = aty;
+                        a = d;
+                        /* gen_add 只在循环头的"没有下一个运算符"分支 return a；
+                         * 这里不能直接 break（会掉出函数尾、返回未定义值）。 */
+                        continue;
+                    }
+                }
                 if (esz > 1) {
                     u32 k = irfn_vreg(&FN);
                     u32 s = irfn_vreg(&FN);

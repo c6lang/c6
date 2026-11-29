@@ -895,15 +895,25 @@ static u32 x64_data_ref(X64State *st, const char *name)
     return i;
 }
 
-/* lea reg, [rip+rel32]，目标走重定位（位置无关，不需要可写代码段） */
-static void x64_lea_sym(X64State *st, int reg, u32 sym)
+/* lea reg, [rip+rel32]，目标走重定位（位置无关，不需要可写代码段）。
+ * add 是链接期常量偏移：写进 fixup 的 addend，链接器算 S+A-P；普通引用
+ * 传 0，字节与以前完全一样。 */
+static void x64_lea_sym_add(X64State *st, int reg, u32 sym, i64 add)
 {
     Image *im = st->im;
+    u32 at;
 
     x_rex(im, 1, reg, 0, 0);
     img_u8(im, 0x8D);
     x_modrm(im, 0, reg, 5);      /* mod=0, rm=101 → RIP+disp32 */
-    x64_fixup_call(st, sym);
+    at = im->n;
+    x64_fixup_at_type_add(st, at, sym, 0, add);
+    img_u32(im, 0);              /* disp32 占位；obj.c6 按 S+A-P 写进去 */
+}
+
+static void x64_lea_sym(X64State *st, int reg, u32 sym)
+{
+    x64_lea_sym_add(st, reg, sym, 0);
 }
 
 static int ALLOW_UNDEF;
@@ -1027,6 +1037,11 @@ static void x64_resolve(X64State *st)
             fprintf(stderr, "c6c: 未定义的符号 '%s'\n", st->sym[f->sym].name);
             exit(2);
         }
+        /* 单镜像路径没有链接器替我们算 S+A-P：`sym +- 常量` 折进来的
+         * addend（flags=6 的 IR_ADDR）要在这里自己加。rtype!=0 的绝对/
+         * 具名重定位沿用原来的 target，不动既有语义。 */
+        if (!f->rtype && f->addend)
+            target = (u32)((i64)target + f->addend);
         rel = target - next;
         if (X64_OBJ) {
             /* 同对象内的本地标签引用（`.L…`/纯数字）：像 GAS 一样在汇编期
@@ -1350,7 +1365,15 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
     case IR_ADDR:
         x64_pend_flush(st);
         if (o->flags & 2) {
-            x64_lea_sym(st, R_RAX, o->imm);            /* 全局/字符串：rip 相对 + 重定位 */
+            if (o->flags & 4) {
+                /* 前端把 `sym +- 常量` 折成了 IR_ADDR.c 里的 i64 addend：
+                 * 同一条 lea，只是重定位多带一个加数。flags&3 仍是 2，
+                 * 栈槽/普通 RIP 相对数据引用一律不走这里。 */
+                x64_lea_sym_add(st, R_RAX, o->imm,
+                                (i64)st->fn->kpool[o->c]);
+            } else {
+                x64_lea_sym(st, R_RAX, o->imm);        /* 全局/字符串：rip 相对 + 重定位 */
+            }
         } else if (o->flags & 1) {
             x_mov_ri64(im, R_RAX, (u64)o->imm);        /* 绝对地址（自测/hello 用） */
         } else {
