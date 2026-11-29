@@ -962,7 +962,7 @@ static int pm_load(PmProject *p, const char *manifest)
         fprintf(stderr, "c6c: %s 解析失败\n", manifest);
         return 1;
     }
-    fprintf(stderr, "c6c: 找不到 %s，先用 `c6c init` 生成；本次按扫描结果构建\n", manifest);
+    fprintf(stderr, "c6c: 找不到 %s（当前目录及上级）；若在项目根目录请用 `c6c workspace build`，或用 `c6c build --manifest-path=<清单路径>` 指定清单；本次按扫描结果构建\n", manifest);
     pm_scan(p);
     return 0;
 }
