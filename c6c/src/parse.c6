@@ -22737,12 +22737,12 @@ static int try_stmt_asm(void)
         ok = 0;
     }
     ASM_HAS_CR = 0;
-    /* 内核 `rip_rel_ptr()` 的 `asm("leaq %c1(%%rip), %0" : "=r"(p) : "i"(p))`：
-     * GCC 靠 always_inline + 常量传播把 "i"(p) 变成符号地址；c6c 不内联，
-     * p 是运行时局部变量，%c1 被渲染成错文本，leaq 返回下一条指令地址
-     * （早期启动 GDT 基址错 → mov %ss #GP）。非 PIC 下 `leaq sym(%rip)`
-     * 的语义就是取 sym 的链接地址，和 p 已有的值相同 —— 直接把这条 asm
-     * 降级成空操作，保留输出变量原值即可。只认这个精确模板，不影响别处。 */
+    /* 内核 `rip_rel_ptr()` 的 `asm("leaq %c1(%%rip), %0" : "=r"(p) : "i"(p))`。
+     * GCC 靠 always_inline 把 "i"(p) 变成符号，leaq 按 RIP 相对算出运行地址。
+     * c6c 不内联，"i"(p) 渲染错 → leaq 返回下一条指令地址。调用点的 `&sym`
+     * 本来就由 IR_ADDR 发了 RIP 相对重定位、运行时得到的就是正确运行地址
+     * （物理阶段=物理地址，虚拟阶段=链接地址），与 GCC 的 leaq 语义一致；
+     * 因此把这条 asm 降级为空操作、保留 p 的原值即可。只匹配这个精确模板。 */
     if (PA_KERNEL_MODE && tpl && (strcmp(tpl, "leaq %c1(%%rip), %0") == 0
                                    || strcmp(tpl, "leaq %c1(%rip), %0") == 0)) {
         tpl = "";
