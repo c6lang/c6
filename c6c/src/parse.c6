@@ -27912,18 +27912,17 @@ static int pa_finish(const char *out)
              * pt_regs___x64_sys_*、static_call trampoline）目标函数此时才
              * defined，pa_finish 开头那次 alias_apply 跑得早、跳过了它们。
              * x64_alias_idx 是幂等赋值，再跑一次把短名接上。 */
-            if (pa_defer_enabled()) {
+            if (pa_defer_enabled())
                 alias_apply();
-                /* 别名符号（__x64_sys_* 等）在源码里是全局的，但 x64_alias_idx
-                 * 把目标的 is_static 拷过来——目标 do_sys_* 是 static（方法别名
-                 * 本地化），于是全局别名也成了 STB_LOCAL，跨 TU 看不到。
-                 * 两遍发射下把源码别名恢复成全局。 */
-                for (i = 0; i < NALIAS; i++) {
-                    u32 as = x64_sym(&X64, ALIAS_FROM[i]);
+            /* 别名符号（__x64_sys_* 等）在源码里是全局的，但 x64_alias_idx
+             * 把目标的 is_static 拷过来——目标 do_sys_* 是 static（方法别名
+             * 本地化），于是全局别名也成了 STB_LOCAL，跨 TU 看不到。
+             * 与两遍发射无关：DCE=1 的单遍发射同样会踩这个坑。 */
+            for (i = 0; i < NALIAS; i++) {
+                u32 as = x64_sym(&X64, ALIAS_FROM[i]);
 
-                    if (as < X64.nsym && X64.sym[as].defined)
-                        X64.sym[as].is_static = 0;
-                }
+                if (as < X64.nsym && X64.sym[as].defined)
+                    X64.sym[as].is_static = 0;
             }
             x64_resolve(&X64);
             code_len = CODE_IMG.n;
