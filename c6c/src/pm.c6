@@ -1484,7 +1484,7 @@ static int pm_mod_resolve(const PmProject *p, const char *self,
                           const char *name, char *out, size_t cap)
 {
     char rel[PM_PATH] = {0};
-    char try[PM_PATH] = {0};
+    char tryb[PM_PATH] = {0};
     char root[PM_PATH] = {0};
     const char *env = (const char *)0;
     char *slash = (char *)0;
@@ -1492,17 +1492,17 @@ static int pm_mod_resolve(const PmProject *p, const char *self,
     int i = 0;
     pm_mod_rel(name, rel, sizeof(rel));
     for (i = 0; i < p->ninc; i++) {
-        snprintf(try, sizeof(try), "%s/%s.c6", p->inc[i], rel);
-        if (stat(try, &st) == 0) {
-            snprintf(out, cap, "%s", try);
+        snprintf(tryb, sizeof(tryb), "%s/%s.c6", p->inc[i], rel);
+        if (stat(tryb, &st) == 0) {
+            snprintf(out, cap, "%s", tryb);
             return 0;
         }
     }
     env = getenv("C6_ROOT");
     if (env && env[0]) {
-        snprintf(try, sizeof(try), "%s/std/%s.c6", env, rel);
-        if (stat(try, &st) == 0) {
-            snprintf(out, cap, "%s", try);
+        snprintf(tryb, sizeof(tryb), "%s/std/%s.c6", env, rel);
+        if (stat(tryb, &st) == 0) {
+            snprintf(out, cap, "%s", tryb);
             return 0;
         }
     }
@@ -1518,9 +1518,9 @@ static int pm_mod_resolve(const PmProject *p, const char *self,
                 slash = strrchr(root, '/');
                 if (slash) {
                     *slash = 0;
-                    snprintf(try, sizeof(try), "%s/std/%s.c6", root, rel);
-                    if (stat(try, &st) == 0) {
-                        snprintf(out, cap, "%s", try);
+                    snprintf(tryb, sizeof(tryb), "%s/std/%s.c6", root, rel);
+                    if (stat(tryb, &st) == 0) {
+                        snprintf(out, cap, "%s", tryb);
                         return 0;
                     }
                 }
