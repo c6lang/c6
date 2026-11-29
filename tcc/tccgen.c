@@ -8575,6 +8575,8 @@ do_decl:
                        its own and pop it again right after the parse. */
                     Sym *c6_meth_lstk = local_stack;
                     int c6_meth_scope = local_scope, c6_sig_scope = 0;
+                    int c6_saved_fallible = c6_decl_fallible;
+                    c6_decl_fallible = 0;
                     if (c6_gen_inst_cur) {
                         local_scope = c6_meth_scope + 1;
                         c6_sig_scope = 1;
@@ -8583,6 +8585,15 @@ do_decl:
                     if (tok != ':') {
 			if (tok != ';')
                             type_decl(&type1, &ad1, &v, TYPE_DIRECT);
+                        /* 'int!error (*run)(int);' and 'int (*run)(int)!error;'
+                           are legal member declarators: 'type_decl()' only
+                           records the first form in c6_decl_fallible, and a
+                           plain struct member loop never applied it (unlike
+                           decl()).  Apply it here so a vtable function
+                           pointer keeps its 'T!error' property. */
+                        if (c6_parse_fallible_suffix() || c6_decl_fallible)
+                            c6_apply_fallible(&type1);
+                        c6_decl_fallible = c6_saved_fallible;
 #ifdef C6_EXT
                         if (c6_sig_scope) {
                             local_scope = c6_meth_scope;
@@ -18024,6 +18035,10 @@ again:
 		if (cur_scope->cl.s && !nocode_wanted) {
                     sym_push2(&pending_gotos, SYM_FIELD, 0, cur_scope->cl.n);
                     pending_gotos->cleanup_label = s;
+                    /* remember the cleanup chain the jump was written in:
+                       a label defined in that same chain does not leave any
+                       scope, so no cleanup trampoline is needed */
+                    pending_gotos->cleanupstate = cur_scope->cl.s;
                     s = sym_push2(&s->next, SYM_FIELD, 0, 0);
                     pending_gotos->next = s;
                 }
@@ -18060,6 +18075,24 @@ again:
                 if (s->r == LABEL_DEFINED)
                     tcc_error("duplicate label '%s'", get_tok_str(s->v, NULL));
                 s->r = LABEL_DEFINED;
+                /* A forward goto to a label in this same scope does not leave
+                   the block: cancel the speculative cleanup trampoline that
+                   block_cleanup() would install at the block exit.  Gotos
+                   whose target leaves a cleanup scope keep their entry so
+                   the trampoline still runs the cleanups exactly once. */
+                {
+                    Sym **pg = &pending_gotos, *g = 0;
+                    while ((g = *pg)) {
+                        if (g->cleanup_label == s
+                            && g->cleanupstate == cur_scope->cl.s
+                            && g->c == cur_scope->cl.n) {
+                            *pg = g->prev;
+                            sym_free(g);
+                        } else {
+                            pg = &g->prev;
+                        }
+                    }
+                }
 		if (s->next) {
 		    Sym *pcl = 0; /* pending cleanup goto */
 		    for (pcl = s->next; pcl; pcl = pcl->prev)

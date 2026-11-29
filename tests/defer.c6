@@ -251,7 +251,7 @@ test "errdefer 只在错误出口跟着走（第二条出口）" {
 }
 
 test "正常出口不跑 errdefer" {
-    if (multi_ret_err(0) != 7)
+    if (try multi_ret_err(0) != 7)
         return err(1, "正常出口的返回值不对");
     if (!LG_IS("d"))
         return err(2, "正常出口不该跑 errdefer");

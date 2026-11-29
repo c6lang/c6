@@ -24,6 +24,12 @@
 #include <stdio.h>
 #include <string.h>
 
+/* glibc 的 <sys/cdefs.h> 在没有 __GNUC__ 时把 __attribute__(x) 定义成空宏；
+ * tcc 形态的 c6 不冒充 GCC，所以这里的 cleanup 属性会被预处理掉，清理体
+ * 根本不会注册（表现为“goto 少跑一次清理”，而不是多跑）。本用例专门测
+ * cleanup 属性，恢复编译器对 __attribute__ 的原义解析。 */
+#undef __attribute__
+
 /* ---- 清理顺序记录 ---- */
 static char logbuf[128] = {0};
 static int loglen = 0;
