@@ -1232,8 +1232,18 @@ static void obj_write(const char *path)
         int boot_call = s->name
             && (strcmp(s->name, "start_kernel") == 0
                 || strcmp(s->name, "x86_64_start_reservations") == 0);
+        /* libc 风格的函数常常定义在 `lib-y` 归档（lib.a）里：GNU ld 对
+         * **weak UND 不会去归档里抽成员**，于是 `memset()` 这类调用解析成
+         * 0（reset_early_page_tables 的 `memset(early_top_pgt,0,…)` 直接
+         * call 0 → RIP=0 三故障）。这些符号必须保持强 UND，让链接器从
+         * lib.a 里抽出真正的定义。gcc 编译的 TU 对它们本来就是强 UND。 */
+        int archive_fn = s->name
+            && (strcmp(s->name, "memset") == 0
+                || strcmp(s->name, "memcpy") == 0
+                || strcmp(s->name, "memmove") == 0
+                || strcmp(s->name, "memcmp") == 0);
         if (!s->defined && getenv("C6C_KERNEL_DCE")
-            && (!dfix_target || sck_stub) && !boot_call) {
+            && (!dfix_target || sck_stub) && !boot_call && !archive_fn) {
             pseudo = 1;
             pseudo_syms[i] = 1;
             /* vdso 是**共享库**：弱定义的 pseudo 桩可被抢占，数据槽取它的
