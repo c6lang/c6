@@ -21,10 +21,10 @@
  * - 记录层收发各自一个序号；切换握手/应用密钥时序号清零；
  * - 只支持单条连接，不做会话恢复、0-RTT、KeyUpdate。
  */
-module std.net.tlsclient;
-
 #include <string.h>
 #include <time.h>
+
+module std.net.tlsclient;
 
 import std.core.types;
 import std.text.str;
@@ -190,7 +190,7 @@ static int!error tls_handshake(TlsClient *c, const char *host,
     u8 plain[16384] = { 0 };
     u8 hsbuf[TLS_MAX_HANDSHAKE] = { 0 };
     u8 msg[TLS_MAX_HANDSHAKE] = { 0 };
-    u8 shared[32] = { 0 };
+    u8 shared_secret[32] = { 0 };
     u8 th[32] = { 0 };
     u8 key[32] = { 0 };
     u8 iv[12] = { 0 };
@@ -272,11 +272,11 @@ static int!error tls_handshake(TlsClient *c, const char *host,
                     return err(TLS_SUITE, "服务器选了未实现的套件");
                 hash.update(msg, (usize)m);
                 if (!hello.has_keyshare || hello.key_share_len != 32
-                    || !dh.agree(shared, hello.key_share, hello.key_share_len))
+                    || !dh.agree(shared_secret, hello.key_share))
                     return err(TLS_PROTO, "ECDHE 共享密钥失败");
                 rc = tls_transcript(&hash, th);
                 if (rc < 1
-                    || tls13_hs_secrets(&sec, hello.suite, shared, 32, th,
+                    || tls13_hs_secrets(&sec, hello.suite, shared_secret, 32, th,
                                         32) != 1)
                     return err(TLS_PROTO, "握手套件派生失败");
                 if (tls_key_iv(sec.c_hs, hello.suite, key, iv) != 1
@@ -421,13 +421,14 @@ int!error tls_write(TlsClient *c, const void *p, int n)
 int!error tls_read(TlsClient *c, void *p, int cap)
 {
     u8 *dst = (u8 *)p;
+    int n = 0;
 
     if (c == 0 || !c->ready || !p || cap < 0)
         return err(TLS_ARGS, "TLS 连接未就绪");
     while (c->poff >= c->plen) {
         int inner = 0;
-        int n = try tls_recv_plain(c, c->plain, (int)sizeof c->plain,
-                                   &inner);
+        n = try tls_recv_plain(c, c->plain, (int)sizeof c->plain,
+                               &inner);
         if (inner == 0)
             return 0;               /* 对端直接关闭（没有 close_notify） */
         if (inner == TLS_CT_APPDATA) {
