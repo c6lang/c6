@@ -139,7 +139,10 @@ fi
 # 清单的 out 就是 build/c6c（当前编译器本体）。先用副本引导，避免覆盖正在
 # 执行的二进制（ETXTBSY）；后续步骤继续用重建出来的 $C6C。
 SELF=$(cd "$(dirname "$C6C")/.." && pwd)
-DOGFOOD_C6C="$WORK/c6c-dogfood"
+# 自编时要编自带的 rt.c6，而 c6c 按自身路径找 ../lib/rt.c6 和 ../include；
+# 副本必须和真正的 build/c6c 同目录，放到 $WORK 会让首次 build 连运行时都
+# 编不出来。两条 build 用 && 串联，首次失败会让增量那条根本不执行。
+DOGFOOD_C6C="$SELF/build/c6c-dogfood"
 cp "$C6C" "$DOGFOOD_C6C" && chmod +x "$DOGFOOD_C6C"
 if [ -f "$SELF/c6c.yaml" ]; then ok "c6c/ 自带 c6c.yaml"; else bad "c6c.yaml 缺失"; fi
 (cd "$SELF" && "$DOGFOOD_C6C" build > /dev/null 2>&1 && "$DOGFOOD_C6C" build > "$WORK/inc.log" 2>&1)
