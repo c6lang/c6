@@ -10400,6 +10400,13 @@ static u32 call_emit_sym(Sym *fs)
 
     if (!fs || !fs->is_func || !fs->is_static || !fs->type)
         return fs ? (u32)fs->val : 0;
+    /* 内核模式：C 的 static inline（如 native_load_gdt(const struct desc_ptr *)）
+     * 不是 c6 方法，不该按 `<结构体tag>_<函数名>` 改名。改名后调用点指向一个
+     * 没有任何 TU 定义的 WEAK UND 符号，ld 解析成 0 → startup_64 里 lgdt 那条
+     * call 跳到 0xffffffff80000000，早期启动无异常输出挂死（QEMU trace）。
+     * 内核里 c6 方法名调用由别的路径处理，这里只放行 C 的普通调用。 */
+    if (PA_KERNEL_MODE)
+        return (u32)fs->val;
     if (ty_func_nparams(fs->type) < 1 || !ty_is_ptr(ty_func_param(fs->type, 0)))
         return (u32)fs->val;
     {
