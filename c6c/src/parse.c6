@@ -8387,7 +8387,19 @@ static void skip_attributes(void)
                             }
                             if (seclen >= 13 && strncmp(secbuf, ".data..percpu", 13) == 0)
                                 PA_IN_PERCPU = 1;
-                            else if (seclen > 0) {
+                            else if (seclen > 0
+                                     && !(seclen == 5 && memcmp(secbuf, ".data", 5) == 0)
+                                     && !(seclen == 5 && memcmp(secbuf, ".bss", 5) == 0)
+                                     && !(seclen == 5 && memcmp(secbuf, ".text", 5) == 0)
+                                     && !(seclen == 8 && memcmp(secbuf, ".rodata", 8) == 0)
+                                     && !(seclen == 12
+                                          && memcmp(secbuf, ".data.rel.ro", 12) == 0)) {
+                                /* 内建段不能登记成具名段：obj.c6 为它们各留了
+                                 * 固定槽位，具名段重名会多出一个 SHT_NULL 的
+                                 * `.data`，符号落进去后 ld 解析成 ABS 0。
+                                 * 非 SMP 的 `PER_CPU_BASE_SECTION` 是 ".data"，
+                                 * `DEFINE_PER_CPU_FIRST` 就走这条（fixed_percpu_data
+                                 * → 0 → startup_64 的 wrmsr 写 0 → 三重 fault）。 */
                                 int ns = named_sec_register(secbuf, seclen);
 
                                 if (ns >= 0)
