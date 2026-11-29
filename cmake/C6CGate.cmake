@@ -80,15 +80,31 @@ if(BUILD_TESTING)
   # 一条命令的入口（和仓库里 `check-install` 同一个风格）：
   #   cmake --build build --target check-c6c       验收 (1)(2)(3) + 上游 tests1/tests2
   #   cmake --build build --target check-c6c-perf  再加上验收 (4)
+  # 用例之间无共享输出目录，按 C6_CHECK_JOBS 并发（与 C6Testing.cmake 的
+  # _c6_ctest_jobs 同一口径）。本文件由 C6C.cmake 在 C6Testing.cmake 之前
+  # include，不能复用那里定义的变量，故按同样的规则在这里算：C6_CHECK_JOBS
+  # 优先，留空则用 C6Options.cmake 算好的 CPU 核数；只有非空才追加 -j。
+  set(_c6c_ctest_jobs "${C6_CHECK_JOBS}")
+  if("${_c6c_ctest_jobs}" STREQUAL "")
+    set(_c6c_ctest_jobs "${C6_TCC_JOBS}")
+  endif()
+  set(_c6c_ctest_jflag)
+  if(NOT "${_c6c_ctest_jobs}" STREQUAL "")
+    list(APPEND _c6c_ctest_jflag -j "${_c6c_ctest_jobs}")
+  endif()
+
   add_custom_target(check-c6c
-    COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^c6c-" -LE perf
+    COMMAND "${CMAKE_CTEST_COMMAND}" ${_c6c_ctest_jflag}
+            --output-on-failure -R "^c6c-" -LE perf
     DEPENDS c6c
     USES_TERMINAL
     COMMENT "c6c: 验收 (1)(2)(3)：fixpoint / 全部后端 / 语料 / 编出 tcc + 第三代 selfhost / 上游 tests1·tests2")
 
   add_custom_target(check-c6c-perf
-    COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^c6c-|^c6c$"
-    COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -L perf
+    COMMAND "${CMAKE_CTEST_COMMAND}" ${_c6c_ctest_jflag}
+            --output-on-failure -R "^c6c-|^c6c$"
+    COMMAND "${CMAKE_CTEST_COMMAND}" ${_c6c_ctest_jflag}
+            --output-on-failure -L perf
     DEPENDS c6c
     USES_TERMINAL
     COMMENT "c6c: 上面全部 + 验收 (4) 性能/内存")
