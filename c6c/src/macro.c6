@@ -602,8 +602,17 @@ static void expand_macro(Macro *m, Tok **args, u32 *argn, int nargs, Tok **out, 
                 r = nr;
                 cap = ncap;
             }
-            for (k = 0; k < un; k++)
-                r[n++] = use[k];
+            /* 实参首 token 的前置空白来自**形参在宏体里的位置**，不是实参
+             * 左括号后的空白。内核 `_ASM_BYTES(x, …)` 把 x 替进
+             * `__ASM_FORM(.byte x, …)` 后再字符串化；若保留实参首 token
+             * 原来的“无空白”，就会变成 `.byte0x0f`，汇编排版也被改变。
+             * 其余 token 的 TF_SPACE 描述实参内部空白，必须原样保留。 */
+            for (k = 0; k < un; k++) {
+                r[n] = use[k];
+                if (k == 0)
+                    r[n].flags = (r[n].flags & ~TF_SPACE) | (b->flags & TF_SPACE);
+                n++;
+            }
             continue;
         }
         if (n + 2 > cap) {
