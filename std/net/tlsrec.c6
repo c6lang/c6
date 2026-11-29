@@ -37,8 +37,7 @@
 module std.net.tlsrec;
 import std.core.types;
 import std.text.str;
-import std.encoding.chacha20;
-import std.encoding.poly1305;
+import std.encoding.aead;
 
 #define TLSREC_HDR 5
 #define TLSREC_TAG 16
@@ -53,6 +52,8 @@ struct TlsRec {
     u8 iv[12];
     u64 seq;
     int keyed;
+    int suite;
+    Aead aead;
     int nrec;       /* 字段名避开 records() 方法 */
 };
 
@@ -64,15 +65,39 @@ int init(TlsRec *r)
     return 1;
 }
 
-int set_key(TlsRec *r, const void *key32, const void *iv12)
+/* 按 TLS 套件装 AEAD：0x1301=AES-128-GCM，0x1303=ChaCha20-Poly1305。 */
+int set_suite_key(TlsRec *r, int suite, const void *key, const void *iv12)
 {
-    if (!r || !key32 || !iv12)
+    int kind = 0;
+    int klen = 0;
+
+    if (!r || !key || !iv12)
         return -1;
-    memcpy(r->key, key32, sizeof r->key);
+    if (suite == 0x1301) {
+        kind = AEAD_AES_128_GCM;
+        klen = 16;
+    } else if (suite == 0x1303) {
+        kind = AEAD_CHACHA20_POLY1305;
+        klen = 32;
+    } else {
+        return -1;
+    }
+    memset(r, 0, sizeof *r);
+    r->aead.init(kind, key, klen);
+    if (!r->aead.ok())
+        return -1;
+    memcpy(r->key, key, (size_t)klen);
     memcpy(r->iv, iv12, sizeof r->iv);
+    r->suite = suite;
     r->keyed = 1;
     r->seq = 0;
     return 1;
+}
+
+/* 兼容入口：ChaCha20-Poly1305（TLS_CHACHA20_POLY1305_SHA256）。 */
+int set_key(TlsRec *r, const void *key32, const void *iv12)
+{
+    return set_suite_key(r, 0x1303, key32, iv12);
 }
 
 int clear_key(TlsRec *r)
@@ -141,11 +166,8 @@ int encode(TlsRec *r, int type, const void *payload, int len, void *out, int cap
 {
     u8 *dst = (u8 *)out;
     u8 nonce[12] = { 0 };
-    u8 pk[32] = { 0 };
-    u8 mac[16] = { 0 };
-    u8 aad[TLSREC_HDR] = { 0 };
-    Poly1305 st = { 0 };
     int body = 0;
+    int total = 0;
 
     if (!r || !out || len < 0 || len > TLSREC_MAX)
         return -1;
@@ -165,27 +187,16 @@ int encode(TlsRec *r, int type, const void *payload, int len, void *out, int cap
         r->nrec++;
         return TLSREC_HDR + body;
     }
-    memcpy(aad, dst, TLSREC_HDR);
-    tlsrec_nonce(r, nonce);
-    tlsrec_poly_key(r->key, nonce, pk);
-    /* 明文（payload || type）先落到输出位置，再原地加密，省一块大缓冲 */
     if (len > 0)
         memcpy(dst + TLSREC_HDR, payload, (size_t)len);
     dst[TLSREC_HDR + len] = (u8)type;
-    chacha20_xor(r->key, nonce, 1, dst + TLSREC_HDR, (usize)(len + 1),
-                 dst + TLSREC_HDR);
-    /* tag = Poly1305(pk, aad || ciphertext)：流式喂，不拼大缓冲 */
-    st = poly1305_init(pk);
-    st.update(aad, (usize)TLSREC_HDR);
-    st.update(dst + TLSREC_HDR, (usize)(len + 1));
-    if (!st.final(mac))
+    tlsrec_nonce(r, nonce);
+    total = r->aead.seal(nonce, dst, TLSREC_HDR, dst + TLSREC_HDR, len + 1,
+                         dst + TLSREC_HDR, cap - TLSREC_HDR);
+    if (total != len + 1 + TLSREC_TAG)
         return -1;
-    memcpy(dst + TLSREC_HDR + len + 1, mac, TLSREC_TAG);
     r->seq++;
     r->nrec++;
-    memset(nonce, 0, sizeof nonce);
-    memset(pk, 0, sizeof pk);
-    memset(&st, 0, sizeof st);
     return TLSREC_HDR + body;
 }
 
@@ -194,11 +205,9 @@ int decode(TlsRec *r, const void *rec, int reclen, void *out, int cap, int *type
     const u8 *src = (const u8 *)rec;
     u8 *dst = (u8 *)out;
     u8 nonce[12] = { 0 };
-    u8 pk[32] = { 0 };
-    u8 mac[16] = { 0 };
-    Poly1305 st = { 0 };
     int body = 0;
     int plain = 0;
+    int n = 0;
 
     if (!r || !rec || !out || reclen < TLSREC_HDR)
         return -1;
@@ -217,30 +226,17 @@ int decode(TlsRec *r, const void *rec, int reclen, void *out, int cap, int *type
     }
     if (src[0] != TLSREC_CT_APPDATA || body < 1 + TLSREC_TAG)
         return -1;
-    plain = body - TLSREC_TAG;              /* 含内层 type */
+    plain = body - TLSREC_TAG;
     if (plain - 1 > cap)
         return -1;
     tlsrec_nonce(r, nonce);
-    tlsrec_poly_key(r->key, nonce, pk);
-    st = poly1305_init(pk);
-    st.update(src, (usize)TLSREC_HDR);
-    st.update(src + TLSREC_HDR, (usize)plain);
-    if (!st.final(mac)) {
-        memset(&st, 0, sizeof st);
+    n = r->aead.open(nonce, src, TLSREC_HDR, src + TLSREC_HDR, body, dst, cap);
+    if (n != plain)
         return -1;
-    }
-    if (memcmp(mac, src + TLSREC_HDR + plain, TLSREC_TAG) != 0) {
-        memset(&st, 0, sizeof st);
-        return -1;                          /* tag 不对：这条记录丢掉，序号不动 */
-    }
-    chacha20_xor(r->key, nonce, 1, src + TLSREC_HDR, (usize)plain, dst);
     if (type)
         *type = dst[plain - 1];
     r->seq++;
     r->nrec++;
-    memset(&st, 0, sizeof st);
-    memset(nonce, 0, sizeof nonce);
-    memset(pk, 0, sizeof pk);
     return plain - 1;
 }
 
@@ -276,6 +272,48 @@ test "tlsrec：明文记录与头格式" {
         return err(10, "cap 不够应该 -1");
     if (r.encode(23, wire, TLSREC_MAX + 1, wire, (int)sizeof wire) != -1)
         return err(11, "超长应该 -1");
+}
+
+test "tlsrec：与 OpenSSL 的 TLS 1.3 记录互通" {
+    TlsRec r = { 0 };
+    u8 key[32] = { 0 };
+    u8 iv[12] = { 0 };
+    u8 rec[64] = { 0 };
+    u8 out[64] = { 0 };
+    static const char *keyhex =
+        "acd3bffba2d6e0aa2d25f32d7089df84"
+        "a095f6da212f04f85fd7074376dcecba";
+    static const char *ivhex = "13758151231bf61d1463fa3d";
+    static const char *rechex = "1703030017b73d833b7b82d411baa136"
+                                "e3e2b58d81070d36a3977331";
+    int type = 0;
+    int i = 0;
+
+    for (i = 0; i < 32; i++) {
+        int hi = keyhex[i * 2];
+        int lo = keyhex[i * 2 + 1];
+        key[i] = (u8)((hi <= '9' ? hi - '0' : hi - 'a' + 10) * 16
+                      + (lo <= '9' ? lo - '0' : lo - 'a' + 10));
+    }
+    for (i = 0; i < 12; i++) {
+        int hi = ivhex[i * 2];
+        int lo = ivhex[i * 2 + 1];
+        iv[i] = (u8)((hi <= '9' ? hi - '0' : hi - 'a' + 10) * 16
+                     + (lo <= '9' ? lo - '0' : lo - 'a' + 10));
+    }
+    for (i = 0; i < 28; i++) {
+        int hi = rechex[i * 2];
+        int lo = rechex[i * 2 + 1];
+        rec[i] = (u8)((hi <= '9' ? hi - '0' : hi - 'a' + 10) * 16
+                      + (lo <= '9' ? lo - '0' : lo - 'a' + 10));
+    }
+    if (r.set_key(key, iv) != 1)
+        return err(1, "装密钥失败");
+    if (r.decode(rec, 28, out, (int)sizeof out, &type) != 6)
+        return err(2, "解密长度不对");
+    if (type != 22 || out[0] != 8 || out[1] != 0 || out[2] != 0
+        || out[3] != 2 || out[4] != 0 || out[5] != 0)
+        return err(3, "解密明文不对");
 }
 
 test "tlsrec：ChaCha20-Poly1305 加解密" {

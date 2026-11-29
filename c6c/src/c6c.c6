@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <limits.h>
 #include <time.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -48,14 +49,18 @@ typedef int64_t i64;
 #include "lex.c6"
 #include "macro.c6"
 #include "pp.c6"
+#include "iface.c6"
 #include "sym.c6"
 #include "parse.c6"
 #include "llvm.c6"
 #include "obj.c6"
+#include "asms.c6"
 #include "asmout.c6"
 #include "aout.c6"
 #include "dw.c6"
 #include "ld.c6"
+#include "ldr.c6"
+#include "ldscript.c6"
 #include "pm.c6"
 #include "main.c6"
 #include "ctu.c6"

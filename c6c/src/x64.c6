@@ -20,6 +20,9 @@ typedef struct X64Sym {
     u32 off;        /* 函数体在镜像里的文件偏移 */
     u32 va;         /* VA = ELF_BASE_VA + off */
     u32 hash;
+    u32 size;       /* 符号大小（`.size` / 函数体长度）：objtool 的 rethunk
+                     * 靠它划函数边界，vmlinux.o 里的 `jmp __x86_return_thunk`
+                     * 改写全靠这个值（docs 472）。 */
     u32 next_same;  /* 同桶的下一个符号（0 = 链尾） */
     u8 defined;     /* off==0 也可能是“第一个函数”，不能用 0 当哨兵 */
     u8 is_data;     /* 数据符号：off 是**镜像偏移**，不参与 code_off 平移 */
@@ -31,6 +34,22 @@ typedef struct X64Sym {
                      * off 要等代码段长度定下来才拍（见 x64_bss_layout），
                      * 在那之前 bss_off 是 BSS 区内的偏移。 */
     u32 bss_off;
+    u8 is_abs;      /* .S 里 `NAME = 常量`：off 就是符号值，不归属任何段 */
+    u8 is_asm_obj;  /* `.S` 里显式 `.type X STT_OBJECT/@object`：发 STT_OBJECT */
+    u8 is_asm_func; /* `.S` 里显式 `.type X STT_FUNC/@function`：发 STT_FUNC。
+                     * objtool 的 `.discard.func_stack_frame_non_standard`
+                     * 只认 STT_FUNC / STT_SECTION，发 NOTYPE 会直接报
+                     * `unexpected relocation symbol type ...: 0`（docs 447）。 */
+    u8 is_percpu;   /* section(".data..percpu")：off 相对 PERCPU_IMG，出 .o 时
+                     * shndx 指向独立的 .data..percpu 段 */
+    u8 is_alias;    /* `__attribute__((alias("t")))`：值/段都跟目标一样，
+                     * 不能当独立对象再拷一份初始化字节（具名段/percpu
+                     * 的按符号拷贝循环要跳过） */
+    u8 named_sec;   /* section("__xxx_sched_class")：0=普通 .data，否则段号+1；
+                     * 字节仍在 DATA_IMG，obj.c6 按 NAMED_OFF/NAMED_SZ 切片成段 */
+    u32 nsec_off;   /* 具名段内的字节偏移：同一个段可以有多份对象（__setup、
+                     * __initcall、apicdrivers 在同一 TU 里往往有好几条） */
+    u32 nsec_size;  /* 该对象在具名段里占多少字节 */
 } X64Sym;
 
 /* 符号表按名字哈希分桶：原来每个符号都要线性扫一遍全表，4 万个全局变量
@@ -57,8 +76,14 @@ static u32 x64_sym_hash(const char *name, size_t n)
 typedef struct X64Fix {
     u32 patch;      /* 需要回填的 rel32 字段偏移 */
     u32 sym;        /* 符号 id */
-    u32 addend;     /* 目标偏移（已生成时直接用） */
+    i64 addend;     /* 目标偏移（已生成时直接用）。i64 不能是 u32：
+                     * `addq $(init_top_pgt - 0xffffffff80000000),%rax` 的
+                     * 加数是 **+0x80000000**（GAS 存 64 位），截成 32 位再
+                     * 符号扩展会变 -0x80000000，解压器的 relocs 工具算
+                     * S + A 超出 32 位，报 `Invalid absolute
+                     * R_X86_64_32S relocation: init_top_pgt`（docs 495）。 */
     u8 kind;        /* 0 = 调用（对齐到指令末尾） */
+    u8 rtype;       /* 0 = 自动（PC32/PLT32 看 defined）；否则强制该重定位类型 */
 } X64Fix;
 
 typedef struct X64State {
@@ -710,6 +735,7 @@ static void x64_sym_room(X64State *st)
 
         if (st->nsym)
             memcpy(na, st->sym, (size_t)st->nsym * sizeof(X64Sym));
+        memset(na + st->nsym, 0, (size_t)(nc - st->nsym) * sizeof(X64Sym));
         st->sym = na;
         st->sym_cap = nc;
     }
@@ -732,9 +758,14 @@ static u32 x64_sym(X64State *st, const char *name)
     /* 名字必须**留档**：调用方常常递进来一个栈缓冲（比如 ".LC<n>"），
      * 直接存指针会让下一次查表拿旧缓冲的内容做比较，把不同的字面量并成同一个
      * 符号（踩过一次：三个 printf 的格式串全指向最后一个）。 */
+    /* **整条清零**，别只逐个字段清：X64Sym 里 is_percpu / named_sec /
+     * nsec_off / nsec_size 这些位以前没初始化，拿到的是 malloc 的旧内存
+     * （堆被别的 malloc/free 用过就是脏的）。脏 named_sec 会把普通全局变
+     * 塞进具名段、脏 is_percpu 会把符号标成 percpu —— 正是"随机破坏"的
+     * 一种来源。踩到它的最小复现：.S 里带 .incbin（前面 malloc 过 1MB 再
+     * free），标号全被标成 ABS。 */
+    memset(&st->sym[st->nsym], 0, sizeof(X64Sym));
     st->sym[st->nsym].name = arena_strdup(&A_main, name);
-    st->sym[st->nsym].off = 0;
-    st->sym[st->nsym].va = 0;
     st->sym[st->nsym].hash = h;
     st->sym[st->nsym].defined = 0;
     st->sym[st->nsym].is_data = 0;
@@ -759,8 +790,33 @@ static void x64_fixup_call(X64State *st, u32 sym)
     st->fix[st->nfix].sym = sym;
     st->fix[st->nfix].addend = 0;
     st->fix[st->nfix].kind = 0;
+    st->fix[st->nfix].rtype = 0;
     st->nfix++;
     img_u32(st->im, 0);    /* 占位 */
+}
+
+/* 在**任意偏移**处追加一条符号 fixup（不写占位字节）。`.S` 汇编器用：
+ * ax_insn 已经把 4 字节占位发好了，这里只登记重定位。 */
+static void x64_fixup_at_type_add(X64State *st, u32 at, u32 sym, u8 rtype,
+                                  i64 add)
+{
+    x64_fix_room(st);
+    st->fix[st->nfix].patch = at;
+    st->fix[st->nfix].sym = sym;
+    st->fix[st->nfix].addend = add;
+    st->fix[st->nfix].kind = 0;
+    st->fix[st->nfix].rtype = rtype;
+    st->nfix++;
+}
+
+static void x64_fixup_at_type(X64State *st, u32 at, u32 sym, u8 rtype)
+{
+    x64_fixup_at_type_add(st, at, sym, rtype, 0);
+}
+
+static void x64_fixup_at(X64State *st, u32 at, u32 sym)
+{
+    x64_fixup_at_type(st, at, sym, 0);
 }
 
 /* 数据符号（全局变量 / 字符串字面量）：off 是最终镜像里的偏移 */
@@ -880,6 +936,7 @@ static int x64_emit_asmblob(X64State *st, u32 symi)
         st->fix[st->nfix].sym = ts;
         st->fix[st->nfix].addend = 0;
         st->fix[st->nfix].kind = 0;
+        st->fix[st->nfix].rtype = 0;
         st->nfix++;
     }
     /* 8 字节对齐，后面可能还有别的 blob。对齐的是**镜像坐标**：代码段起点
@@ -908,6 +965,27 @@ static void x64_resolve_blobs(X64State *st)
             (void)x64_emit_asmblob(st, st->fix[i].sym);
 }
 
+/* 纯本地标签名：`.L…` 或纯数字（宏展开残留）。
+ * GAS 对这类"同对象内引用"在汇编期直接算出位移，既不发重定位，
+ * 也不把符号带进符号表。 */
+static int x64_local_lbl(const char *n)
+{
+    u32 k = 0;
+
+    if (!n || !n[0])
+        return 0;
+    if (n[0] == '.' && n[1] == 'L')
+        return 1;
+    if (n[0] == 'L' && n[1] == 'N' && n[2] == 'L')
+        return 1;
+    while (n[k]) {
+        if (n[k] < '0' || n[k] > '9')
+            return 0;
+        k++;
+    }
+    return 1;
+}
+
 static void x64_resolve(X64State *st)
 {
     u32 i = 0;
@@ -921,6 +999,12 @@ static void x64_resolve(X64State *st)
          * 目标在镜像坐标里——统一到镜像坐标再相减。 */
         u32 next = f->patch + 4 + st->im_base;
         u32 rel = 0;
+
+        if (getenv("C6C_FIXDBG"))
+            fprintf(stderr, "[fixq] %s target=0x%x patch=0x%x base=0x%x def=%d data=%d kind=%d\n",
+                    st->sym[f->sym].name, (unsigned)target, (unsigned)f->patch,
+                    (unsigned)st->im_base, (int)st->sym[f->sym].defined,
+                    (int)st->sym[f->sym].is_data, (int)f->kind);
 
         if (!st->sym[f->sym].defined && x64_emit_asmblob(st, f->sym))
             target = st->sym[f->sym].off;
@@ -944,8 +1028,39 @@ static void x64_resolve(X64State *st)
             exit(2);
         }
         rel = target - next;
-        if (X64_OBJ)
-            continue;               /* -c：rel32 留给重定位表，别在这里拍死 */
+        if (X64_OBJ) {
+            /* 同对象内的本地标签引用（`.L…`/纯数字）：像 GAS 一样在汇编期
+             * 直接拍死，不生成重定位 —— 这样这些符号也不会进符号表，
+             * objtool 就不会拿它们当函数校验（`.Lskip_rsb_5(): can't find
+             * starting instruction` 的来源）。数据段/跨段的仍留给链接器。 */
+            /* **具名段里的 `.L` 本地标签也就地拍死**：同段内相对位移汇编期
+             * 完全可算，不需要重定位。以前因为 `named_sec != 0` 跳到"留给
+             * 重定位表"，而 `obj.c6` 的 emit[] 又会过滤 `.L` 符号，
+             * 于是 `startup_64` 的 `leaq .Lon_kernel_cs(%rip)` 位移停在 0、
+             * `push %rax; lretq` 跳飞 → triple fault（docs 406）。 */
+            /* `st->im` 在 `.S` 路径（X64_OBJ=1）里从来没被赋值过：`.quad 1b`
+             * 这类**数据指令**引用本地标签时会走到这里，`img_patch32(NULL,…)`
+             * 直接段错误。GNU as 对 `.quad/.long 符号` 本来就发重定位
+             * （`.quad 1b` → `R_X86_64_64 .text+0`），所以这里要求镜像非空；
+             * 为空就落到下面的重定位表，和 gas 一致。 */
+            if (st->im
+                && !st->sym[f->sym].is_data
+                && x64_local_lbl(st->sym[f->sym].name)) {
+                if (getenv("C6C_FIXDBG"))
+                    fprintf(stderr, "[fix] %s target=0x%x patch=0x%x base=0x%x rel=%d kind=%d\n",
+                            st->sym[f->sym].name, (unsigned)target,
+                            (unsigned)f->patch, (unsigned)st->im_base,
+                            (int)rel, (int)f->kind);
+                img_patch32(st->im, f->patch, rel);
+                /* 这条 fixup 已经"就地拍死"，不能再进重定位表；
+                 * obj.c6 也要据此**不把目标符号当被引用**
+                 *（否则纯数字/`.L` 本地标签会进符号表，objtool 会把它们
+                 * 当函数校验 —— `742(): can't find starting instruction`）。 */
+                f->kind = 2;
+                continue;
+            }
+            continue;               /* -c：其余 rel32 留给重定位表，别在这里拍死 */
+        }
         img_patch32(st->im, f->patch, rel);
     }
 }
@@ -1032,6 +1147,16 @@ static void x64_alias_idx(X64State *st, u32 a, u32 b)
     st->sym[a].defined = 1;
     st->sym[a].is_data = st->sym[b].is_data;
     st->sym[a].is_static = st->sym[b].is_static;
+    /* 大小也拷：MODULE_DEVICE_TABLE 的别名符号要靠 st_size 让 modpost 认出
+     * 表类型（size=0 会报 type mismatch）。 */
+    st->sym[a].size = st->sym[b].size;
+    st->sym[a].is_alias = 1;
+    /* 目标在 percpu/具名段时，别名必须跟着同一段、同一偏移，否则
+     * `__pi_gdt_page` 会落在 .data 里变成一份副本（docs 580）。 */
+    st->sym[a].is_percpu = st->sym[b].is_percpu;
+    st->sym[a].named_sec = st->sym[b].named_sec;
+    st->sym[a].nsec_off = st->sym[b].nsec_off;
+    st->sym[a].nsec_size = st->sym[b].nsec_size;
 }
 
 static void x64_func_end(X64State *st)
@@ -2241,6 +2366,13 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
         X64_DBGFN[dbg_fn].nlines = 0;
         dbg_start = st->im->n;
     }
+    /* objtool 靠 st_size 界定函数范围；gcc 会写，c6c 以前一直留 0，
+     * 于是 extable 里的地址映射不回"某条指令"（can't find starting
+     * instruction）。起点必须取在 x64_func_begin() **之前**：序言
+     * （push rbp / mov rbp,rsp / sub rsp,imm32 / 6 条 push，共 21 字节）
+     * 也是函数体的一部分；从它之后量会整整短 21 字节，objtool 顺着
+     * size 反汇编就会漏掉序言、从函数中间开始。 */
+    u32 c6c_fn_start = st->im->n;
     x64_func_begin(st, st->sym[func_sym].name, f->nvreg + 8);
     /* 形参：ABI 寄存器 → 槽 */
     for (i = 0; i < f->nparams; i++) {
@@ -2268,9 +2400,18 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
             X64_DBGFN[dbg_fn].nlines = X64_NDBGLN - X64_DBGFN[dbg_fn].lstart;
         }
         o = f->ops[i];
-        /* 纯槽地址的所有用法都变成直接访存了：这条 ADDR 不用发码 */
-        if (slots && o.op == IR_ADDR && o.dst < f->nvreg && (slots[o.dst] & 1u))
-            continue;
+        /* 纯槽地址的所有用法都变成直接访存了：这条 ADDR 不用发码。
+         * 例外：内联汇编 "m" 操作数在**解析期**就把地址 vreg 的帧槽号
+         * （asm_one_operand 里 binds[].disp = X64_SLOT(a)）交给了 asmx，
+         * asmx 发码时从那个槽里读地址——IR 里反而没有任何显式读点
+         * （use[a]==0）。若这里把 ADDR 整条省掉，槽就永远是 0，
+         * `lock xadd %r10,(%r11)` 拿着 r11=0 去访存
+         * （tests/c/xadd_btsimm.c 的 "+m" 操作数就是这么崩的）。
+         * 所以函数里有内联汇编、且该 vreg 没有 IR 读点时，照常发 lea。 */
+        if (slots && o.op == IR_ADDR && o.dst < f->nvreg && (slots[o.dst] & 1u)) {
+            if (!(st->need_saved && use && use[o.dst] == 0))
+                continue;
+        }
         switch (o.op) {
         case IR_LOAD: {
             u32 si = (slots && o.a < f->nvreg) ? slots[o.a] : 0;
@@ -2703,6 +2844,10 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
         }
     }
     x64_func_end(st);
+    /* 尾声由 IR_RET 发在函数体里，此刻 st->im->n 正好是函数最后一字节之后。
+     * 放在 x64_func_end() 之后再量：将来它若补发字节（对齐填充之类），
+     * 也一并算进 size，不会把尾巴漏成"不属于任何函数"的字节。 */
+    st->sym[func_sym].size = st->im->n - c6c_fn_start;
     if (dbg_fn != 0xffffffffu)
         X64_DBGFN[dbg_fn].end = st->im->n;
 }

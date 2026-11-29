@@ -74,6 +74,41 @@ static inline int inline_area(Circle c)
     return s.area();
 }
 
+
+/* ---- 可失败接口方法：`int!error` 也要能挂在 interface 成员上 ---- */
+
+interface Fallible {
+    int!error run(int x);
+}
+
+struct Worker { int base; };
+typedef struct Worker Worker;
+
+int!error run(struct Worker *self, int x)
+{
+    if (x < 0)
+        return err(1, "negative");
+    return self->base + x;
+}
+
+test "接口方法可以返回 T!error" {
+    Worker w = { 0 };
+    Fallible f = { 0 };
+    int v = 0;
+
+    w.base = 10;
+    f = w;
+    v = try f.run(5);
+    if (v != 15)
+        return err(1, "接口可失败方法的返回值不对");
+    f.run(-1) catch e {
+        if (e.id != 1)
+            return err(2, "接口可失败方法的错误 id 不对");
+        return 0;
+    };
+    return err(3, "接口可失败方法没有把错误报上来");
+}
+
 /* ---- 跨翻译单元（tests/tu/interface.c6）----
  * 两个 TU 各自声明同一个接口、转换同一个结构体，各自生成一份 static vtable。 */
 interface Size {

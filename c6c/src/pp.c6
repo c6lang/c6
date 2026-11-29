@@ -154,10 +154,10 @@ static int pp_active(void)
  * （`#include` 写在文件开头），只看第一个 token 所在的文件会误判。 */
 static const char *PP_TU_MAIN;
 
-static void pp_push_file(SrcFile *f, int dir_index)
+static void pp_push_file_ex(SrcFile *f, int dir_index, int tu_main)
 {
     Src *s = pp_new_src();
-    if (dir_index < 0 && f)
+    if (tu_main && dir_index < 0 && f)
         PP_TU_MAIN = f->path;
     s->emark = exp_mark();
     s->up = PP_TOP;
@@ -168,6 +168,20 @@ static void pp_push_file(SrcFile *f, int dir_index)
     lex_init(&s->lex, f);
     PP_TOP = s;
     CUR_FILE = f;
+}
+
+static void pp_push_file(SrcFile *f, int dir_index)
+{
+    pp_push_file_ex(f, dir_index, 1);
+}
+
+/* 合成文件（-D / 内建宏）只是让宏定义走同一条预处理路径，不是 TU 的主文件。
+ * 不能让它改 PP_TU_MAIN：单文件 -o 后面还会压 rt.c6 掩盖这一点，但 -c 不挂
+ * rt.c6，PP_TU_MAIN 就一直停在 "<命令行 -D>"，pa_parse_tu() 把整个 TU 判成
+ * 非 c6（软关键字全失效，头文件也不按 c6 的规矩查）。 */
+static void pp_push_synth_file(SrcFile *f)
+{
+    pp_push_file_ex(f, -1, 0);
 }
 
 static void pp_push_tokens(Tok *t, u32 n)
@@ -868,11 +882,16 @@ static char *path_join(const char *dir, const char *name)
     return path_canon(p);
 }
 
+/* 已经加载过的磁盘文件？只扫对应桶（桶里全是非合成文件），不再走整条
+ * FILES 链；调用方给的路径已经 path_canon 过。 */
 static SrcFile *already_loaded(const char *path)
 {
-    SrcFile *f = FILES.head;
-    for (; f; f = f->next)
-        if (f->owned == 0 && strcmp(f->path, path) == 0)
+    u32 h = src_path_hash(path);
+    SrcFile *f = SRC_PATH_BUCKET[h & (SRC_PATH_BUCKETS - 1)];
+
+    for (; f; f = f->hash_next)
+        if (f->owned == 0 && f->path_hash == h
+            && strcmp(f->path, path) == 0)
             return f;
     return NULL;
 }

@@ -31,7 +31,10 @@
  *      的 disp32 同理）。这一条错了整个程序会跳飞，症状还特别像"符号解析错了"。
  */
 
-#define LD_MAXOBJ 64
+/* 链接期一次能吃进的目标文件数。原来 64 是给 host 小程序用的；
+ * 朝内核链接推进时对象数远超 64（几千个 .o），这里提到 4096。
+ * 这只是去掉人为上限——linker script / 段布局 / 入口仍是后续工程。 */
+#define LD_MAXOBJ 4096
 
 /* 输出的"段"编号（不是 ELF 段号，是归并目标） */
 #define LDO_NONE   0
@@ -177,6 +180,7 @@ typedef struct LdGSym {
     u8 type;                    /* STT_FUNC / STT_OBJECT / STT_NOTYPE */
     u8 defined;
     u8 used;                    /* 有没有被引用过（引用但没人定义 → 报错） */
+    u64 size;                   /* st_size：objtool 要（pv_ops 的数组长度）*/
 } LdGSym;
 
 static LdObj LD_O[LD_MAXOBJ];
@@ -494,6 +498,7 @@ static int ld_collect_symbols(void)
             u32 noff = ld_rd32(o->img, sb);
             u16 shndx = ld_rd16(o->img, sb + 6);
             u64 value = ld_rd64(o->img, sb + 8);
+            u64 size = ld_rd64(o->img, sb + 16);
             const char *nm = str + noff;
             u32 g = 0;
             int rc = 0;
@@ -510,8 +515,14 @@ static int ld_collect_symbols(void)
             o->symmap[i] = g + 1u;
             if (!nm[0])
                 continue;
-            if (shndx == LD_SHN_UNDEF)
+            if (shndx == LD_SHN_UNDEF) {
+                /* 弱引用：输出符号表里必须保持 STB_WEAK，否则后面 -T 链接
+                 * 把 `handle_vc_boot_ghcb` 这种"未定义弱符号"当强未定义报错
+                 * （GNU ld 语义：弱未定义按 0 解析）。 */
+                if (bind == LD_STB_WEAK && !LD_G[g].defined)
+                    LD_G[g].bind = LD_STB_WEAK;
                 continue;               /* 引用：等别人定义 */
+            }
             if (shndx == LD_SHN_ABS) {
                 if (LD_G[g].defined)
                     continue;
@@ -546,6 +557,12 @@ static int ld_collect_symbols(void)
             rc = ld_gdefine(g, k, shndx, value, bind);
             if (rc)
                 return 1;
+            /* 记下**胜出定义**的 st_size（`-r` 输出要原样保留：
+             * objtool 用 `pv_ops` 的 size 算数组长度，size=0 就报
+             * "paravirt confusion"，docs 506）。 */
+            if (LD_G[g].obj == k && LD_G[g].shndx == shndx
+                && LD_G[g].value == value)
+                LD_G[g].size = size;
         }
     }
     return 0;

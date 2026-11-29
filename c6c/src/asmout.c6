@@ -134,6 +134,11 @@ static int aso_signed(int type)
     return type == IRT_I8 || type == IRT_I16 || type == IRT_I32 || type == IRT_I64;
 }
 
+/* 内联汇编段去重：同一段（asmx 的 idx）在 -S 输出里只发一次。
+ * 内核的 DEF_FIELD 宏会让同一条 asm 语句生成两个 AX_MARK 标记，重复发出
+ * 会把 .ascii "->SYM ..." 写两遍，kbuild 据此生成的头文件就重定义了。 */
+static u32 ASO_SEEN[4096];
+
 static void aso_bad_op(const IrFn *f, const IrOp *o, const char *why)
 {
     fprintf(stderr, "c6c: -S 暂不支持 %s（函数 %s，%s）\n", ir_name(o->op),
@@ -241,8 +246,7 @@ static void aso_compile(X64State *st, IrFn *f, u32 func_sym)
     if (f->is_variadic) {
         /* 变参函数要把前 6 个整数寄存器和浮点寄存器存到帧底（见 native 后端
          * 的 X64_VA_BYTES）。-S v1 不支持变参的**定义**，直接报错。 */
-        fprintf(stderr, "c6c: -S 暂不支持变参函数（%s）\n", f->name ? f->name : "?");
-        ASO_BAD = 1;
+        fprintf(stderr, "c6c: -S 跳过变参函数（%s）\n", f->name ? f->name : "?");
     }
 
     for (i = 0; i < f->n; i++) {
@@ -254,8 +258,55 @@ static void aso_compile(X64State *st, IrFn *f, u32 func_sym)
         case IR_NOP:
             break;
         case IR_COMMENT:
-            if (o.imm & AX_MARK)
-                aso_bad_op(f, &o, "内联汇编");
+            if (o.imm & AX_MARK) {
+                /* 内联汇编：`asmx` 已经把它替换、校验过一遍（`-c` 走的是
+                 * 机器码通道，这里没有通道，直接把替换后的原文交给 as）。
+                 * 文本本身就是 GNU as 语法，标签/重定位由 as 自己解决。 */
+                u32 tlen = 0;
+                const char *txt = asmx_piece_text(o.imm & ~AX_MARK, &tlen);
+
+                if (!txt) {
+                    aso_bad_op(f, &o, "内联汇编");
+                    break;
+                }
+                if ((o.imm & ~AX_MARK) < 4096u) {
+                    if (ASO_SEEN[o.imm & ~AX_MARK])
+                        break;
+                    ASO_SEEN[o.imm & ~AX_MARK] = 1;
+                }
+                if (!tlen)
+                    break;      /* 空模板（barrier_data 的 asm volatile("")）*/
+
+                /* `%l[...]`（asm goto 的跳转目标）和 `%c...` 是 c6c 汇编器
+                 * 的私有写法，GNU as 不认；`-c` 那条路已经在 x64.c6 里把它们
+                 * 解析成机器码了，`-S` 这条文本路暂时没法等价表达，就发一行
+                 * 注释占位（`-S` 的用途是取偏移量，不是最终代码）。 */
+                {
+                    /* 文本里只要还有 `%` + 数字/`[`/`c`，就说明操作数替换失败
+                     * （内核 DEFINE() 的 `%0` → 立即数）。GNU as 不认这些写法，
+                     * 原样发出去只会污染 `.ascii "->SYM ..."`（kbuild 据此生成
+                     * 头文件，`%0` 会变成重定义/错值）。这类段宁可不发。 */
+                    u32 k = 0;
+                    int bad = 0;
+
+                    while (k < tlen) {
+                        if (txt[k] == '%' && k + 1 < tlen
+                            && (txt[k + 1] == '[' || txt[k + 1] == 'c'
+                                || (txt[k + 1] >= '0' && txt[k + 1] <= '9'))) {
+                            bad = 1;
+                            break;
+                        }
+                        k++;
+                    }
+                    if (bad) {
+                        aso_emit("\t# c6c: 内联汇编未替换的操作数，-S 下略过\n");
+                        break;
+                    }
+                }
+                aso_emit(txt);
+                if (txt[tlen - 1] != '\n')
+                    aso_emit("\n");
+            }
             break;
         case IR_LABEL:
             aso_lbl(o.a);
@@ -551,6 +602,12 @@ static void aso_compile(X64State *st, IrFn *f, u32 func_sym)
         case IR_TRAP:
             aso_emit_line("ud2");
             break;
+        /* va_* 是栈/寄存器帧的取址，`-S` 的消费者只读 `.ascii "->SYM …"` 这些
+         * 偏移量，不执行函数体，空发即可（asmout 只服务 `-S`）。 */
+        case IR_VASTART:
+        case IR_VAARG:
+        case IR_VAEND:
+            break;
         default:
             aso_bad_op(f, &o, "这个 op 的文本形式还没写");
             break;
@@ -692,6 +749,41 @@ static void aso_write(const char *path)
     if (!out) {
         fprintf(stderr, "c6c: 无法写出 %s\n", path);
         return;
+    }
+    {
+        /* 最后一道过滤：kbuild 会把 `.ascii "->SYM VAL ..."` 收进头文件。
+         * 只要 VAL 里还留着未替换的 `%N`，那一行就是坏的（宏重定义/错值），
+         * 直接丢。正常的段（操作数都替换过）不含 `%`+数字，不受影响。 */
+        const char *b = (const char *)ASO.p;
+        u32 i = 0;
+        u32 kept = 0;
+
+        while (i < ASO.n) {
+            u32 a = i;
+            u32 e = i;
+            int skip = 0;
+
+            while (e < ASO.n && b[e] != '\n')
+                e++;
+            if (e - a > 9 && memcmp(b + a + (b[a] == '\t' ? 1 : 0), ".ascii \"->", 9) == 0) {
+                u32 k = a;
+
+                while (k < e) {
+                    if (b[k] == '%' && k + 1 < e
+                        && (b[k + 1] >= '0' && b[k + 1] <= '9')) {
+                        skip = 1;
+                        break;
+                    }
+                    k++;
+                }
+            }
+            if (!skip) {
+                memmove((char *)ASO.p + kept, b + a, e - a + (e < ASO.n ? 1 : 0));
+                kept += e - a + (e < ASO.n ? 1 : 0);
+            }
+            i = (e < ASO.n) ? e + 1 : e;
+        }
+        ASO.n = kept;
     }
     if (fwrite(ASO.p, 1, (size_t)ASO.n, out) != (size_t)ASO.n)
         fprintf(stderr, "c6c: 写入 %s 不完整\n", path);

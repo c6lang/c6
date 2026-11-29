@@ -187,6 +187,46 @@ test "goto 回到作用域入口会重新注册" {
         return err(1, "每次进入作用域都应该重新注册一次清理");
 }
 
+/* ---- 5b. 同块前向 goto：跳过的只是语句，块还没退出 ----
+ *
+ * `if (c) goto L;` 跳进**同一个块**里的标号，并没有退出这个块：块里的
+ * cleanup 一条都不该在 goto 上跑，只能等块真正退出时跑一次。前向 goto
+ * 发射清理时标号还没定义，只能保守地按 from=2 先发一遍；标号定义处按
+ * 块链公共前缀算出真实退出层后，把多发的那批就地 NOP 掉。
+ *
+ * 内核的 scoped_guard 就是 `for (CLASS; ...; ({ goto L; })) if (0) { L: break; }`
+ * 这个形状：guard 用 __attribute__((cleanup))，多发一次就是"锁解两次"。
+ */
+static int g_fwd_cl = 0;
+
+static void cl_bump(int *p)
+{
+    g_fwd_cl += *p + 1;                /* x 恒为 0：退出作用域时 +1 */
+}
+
+static void fwd_same_block_cleanup(int c)
+{
+    g_fwd_cl = 0;
+    {
+        __attribute__((cleanup(cl_bump))) int x = 0;
+
+        if (c)
+            goto L;
+        g_fwd_cl += 2;
+    L:
+        g_fwd_cl += 3;
+    }
+}
+
+test "同块前向 goto 不提前执行 cleanup 属性" {
+    fwd_same_block_cleanup(1);
+    if (g_fwd_cl != 4)                 /* 0 +3（跳过 +2）+1（块尾清理） */
+        return err(1, "同块前向 goto 提前跑了 cleanup 属性");
+    fwd_same_block_cleanup(0);
+    if (g_fwd_cl != 6)                 /* 0 +2 +3 +1 */
+        return err(2, "同块前向 goto 的顺序路径清理次数不对");
+}
+
 /* ---- 6. 深递归：每帧独立，没有记录条数上限 ---- */
 static int g_rec = 0;
 

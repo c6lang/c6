@@ -93,6 +93,57 @@ static int rec(int n)
     return n + rec(n - 1);
 }
 
+/* 同一作用域的多条 return 共用一条清理链：值各走各的，链只发一份 */
+static int multi_ret(int x)
+{
+    lg_reset();
+    defer lg("a");
+    defer lg("b");
+    if (x == 1)
+        return 10;
+    if (x == 2)
+        return 20;
+    return 30;
+}
+
+/* 嵌套作用域：内层出口多一条清理体，清理计划不同就各发各的 */
+static int multi_ret_scope(int x)
+{
+    lg_reset();
+    defer lg("outer");
+    if (x == 1) {
+        defer lg("inner");
+        return 1;
+    }
+    if (x == 2)
+        return 2;
+    return 3;
+}
+
+/* void 出口不用搬返回值 */
+static void multi_ret_void(int x)
+{
+    lg_reset();
+    defer lg("v");
+    if (x == 1)
+        return;
+    if (x == 2)
+        return;
+}
+
+/* 错误出口：errdefer 只在 err 路径上跟着走，两条错误出口共用同一条链 */
+static int!error multi_ret_err(int x)
+{
+    lg_reset();
+    defer lg("d");
+    errdefer lg("e");
+    if (x == 1)
+        return err(1, "one");
+    if (x == 2)
+        return err(2, "two");
+    return 7;
+}
+
 /* ---- 测试块 ---- */
 
 test "defer 在块退出时按注册的逆序执行" {
@@ -133,4 +184,75 @@ test "递归时每帧的 defer 独立执行" {
         return err(1, "递归返回值不对");
     if (!LG_IS("rrrr"))
         return err(2, "递归帧的 defer 数量不对");
+}
+
+test "同一作用域的多条 return 共用清理链" {
+    if (multi_ret(1) != 10)
+        return err(1, "第一条 return 的返回值不对");
+    if (!LG_IS("ba"))
+        return err(2, "第一条 return 的清理顺序不对");
+    if (multi_ret(2) != 20)
+        return err(3, "第二条 return 的返回值不对");
+    if (!LG_IS("ba"))
+        return err(4, "第二条 return 的清理顺序不对");
+    if (multi_ret(3) != 30)
+        return err(5, "末尾 return 的返回值不对");
+    if (!LG_IS("ba"))
+        return err(6, "末尾 return 的清理顺序不对");
+}
+
+test "嵌套作用域的 return 走各自的清理计划" {
+    if (multi_ret_scope(1) != 1)
+        return err(1, "内层 return 的返回值不对");
+    if (!LG_IS("innerouter"))
+        return err(2, "内层 return 的清理顺序不对");
+    if (multi_ret_scope(2) != 2)
+        return err(3, "外层 return 的返回值不对");
+    if (!LG_IS("outer"))
+        return err(4, "外层 return 的清理顺序不对");
+    if (multi_ret_scope(3) != 3)
+        return err(5, "末尾 return 的返回值不对");
+    if (!LG_IS("outer"))
+        return err(6, "末尾 return 的清理顺序不对");
+}
+
+test "void 的多条 return 也共用清理链" {
+    multi_ret_void(1);
+    if (!LG_IS("v"))
+        return err(1, "第一条 return; 的清理不对");
+    multi_ret_void(2);
+    if (!LG_IS("v"))
+        return err(2, "第二条 return; 的清理不对");
+    multi_ret_void(0);
+    if (!LG_IS("v"))
+        return err(3, "末尾的清理不对");
+}
+
+test "errdefer 只在错误出口跟着走（第一条出口）" {
+    multi_ret_err(1) catch e {
+        if (e.id != 1)
+            return err(1, "错误码不对");
+        if (!LG_IS("ed"))
+            return err(2, "错误出口的清理顺序不对");
+        return 0;
+    };
+    return err(3, "没有进入错误路径");
+}
+
+test "errdefer 只在错误出口跟着走（第二条出口）" {
+    multi_ret_err(2) catch e {
+        if (e.id != 2)
+            return err(1, "错误码不对");
+        if (!LG_IS("ed"))
+            return err(2, "错误出口的清理顺序不对");
+        return 0;
+    };
+    return err(3, "没有进入错误路径");
+}
+
+test "正常出口不跑 errdefer" {
+    if (multi_ret_err(0) != 7)
+        return err(1, "正常出口的返回值不对");
+    if (!LG_IS("d"))
+        return err(2, "正常出口不该跑 errdefer");
 }

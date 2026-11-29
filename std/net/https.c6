@@ -15,7 +15,9 @@
  * 这是「同步」的那一半：读写都是阻塞的 `read`/`write`，调用方线程被卡住直到响应完整。
  * 想要不阻塞的版本用 `std.async.httpsa`（那套是 `async`/`await` + `c6_io`）。
  *
- * TLS 那层只做**记录层**（加密/解密 + 序号），握手与证书校验不在这里：
+ * TLS 那层只做**记录层**（加密/解密 + 序号）；完整 TLS 1.3 客户端
+ * （ClientHello、X25519、证书链结构校验、Finished）见
+ * `std.net.tlsclient`，握手与证书验签不在本模块：
  *
  * - `h.use_tls(out_key, out_iv, in_key, in_iv)` 打开加密模式，
  *   密钥/IV 通常来自 `std.net.tlskdf`（`Tls13` 的 `client_key`/`client_iv`）；

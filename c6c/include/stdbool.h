@@ -18,7 +18,16 @@
 #define __bool_true_false_are_defined 1
 #endif
 
-#if !defined(_NOLIBC_STDBOOL_H) && !defined(_LINUX_STDDEF_H) && !defined(_C6C_TF_H)
+/* true/false 与"完整"内核 linux/stddef.h 的 `enum { false=0, true=1 }`
+ * 互斥：那个 enum 先出现时不能再 `#define false 0`（会变成 `enum { 0=0 }`）。
+ * 但 _LINUX_STDDEF_H 这个 guard **UAPI 版也用**——glibc 的 <sys/socket.h>
+ * 会间接包含 /usr/include/linux/stddef.h，它只定义 _LINUX_STDDEF_H 与
+ * __always_inline，并**不**给 true/false。此时若照旧抑制，modpost 的
+ * sumversion.c（先 <netinet/in.h> 再经 modpost.h 拿 <stdbool.h>）就会
+ * 报一堆 "未声明的标识符 true/false"。
+ * 用完整版独有的 offsetofend 做判据：它在 enum true/false 之后定义，
+ * 只有完整 linux/stddef.h 才会给出。 */
+#if !defined(_NOLIBC_STDBOOL_H) && !defined(offsetofend) && !defined(_C6C_TF_H)
 #define _C6C_TF_H
 /* 与 tools/include/nolibc/stdbool.h 同步 guard，谁先被 include 谁生效 */
 #define _NOLIBC_STDBOOL_H

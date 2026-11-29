@@ -1,0 +1,23 @@
+# mov 家族：宽度、movabs、movzx/movsx、段寄存器、地址模式
+	.text
+	movb $1, %al
+	movw $2, %ax
+	movl $3, %eax
+	movq $4, %rax
+	movabsq $0x123456789abcdef0, %rax
+	movq $0x7fffffff, %rdx
+	movl %eax, %ebx
+	movq %rsp, %rbp
+	movb %al, (%rdi)
+	movw %ax, 2(%rdi)
+	movl %eax, 4(%rdi,%rsi,1)
+	movq %rax, -8(%rbp)
+	movq (%rdi), %rax
+	movl 8(%rdi,%rsi,4), %eax
+	movzbl %al, %ecx
+	movzwl %ax, %ecx
+	movsbq %al, %rcx
+	movswl %ax, %ecx
+	movslq %eax, %rsi
+	movq %gs:0x28, %rax
+	movl %eax, %gs:0x10

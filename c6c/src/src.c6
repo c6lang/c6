@@ -8,8 +8,14 @@
  * 文件大小正好是页的整数倍时，多映射一页才不会越界。
  */
 
+/* 路径哈希表桶数（2 的幂，桶号用 hash & (N-1)）。只收非合成文件，
+ * 让 pp.c6 的 already_loaded() 不必每次 #include 都扫整条 FILES 链。 */
+#define SRC_PATH_BUCKETS 1024
+
 typedef struct SrcFile {
     struct SrcFile *next;   /* 所有已加载文件（按加载顺序，id 递增） */
+    struct SrcFile *hash_next; /* 同桶的非合成文件链 */
+    u32 path_hash;          /* path 的 FNV-1a；owned=1 时未使用 */
     char *path;             /* 显示用；"-" 表示命令行/合成内容 */
     char *disp;             /* `#line N "file"` 给的名字（__FILE__ / 诊断用）；NULL = 用 path */
     char *data;
@@ -39,6 +45,17 @@ typedef struct SrcTable {
 } SrcTable;
 
 static SrcTable FILES;
+static SrcFile *SRC_PATH_BUCKET[SRC_PATH_BUCKETS];
+
+/* FNV-1a（逐字节版；路径比符号短得多，这里不值得整字读的复杂度）。 */
+static u32 src_path_hash(const char *s)
+{
+    u32 h = 2166136261u;
+
+    while (*s)
+        h = (h ^ (unsigned char)*s++) * 16777619u;
+    return h;
+}
 
 static SrcFile *file_by_id(u32 id)
 {
@@ -51,6 +68,7 @@ static SrcFile *src_new(const char *path, char *data, size_t size, u8 owned)
 {
     SrcFile *f = arena_zalloc(&A_main, sizeof(SrcFile));
     u32 cap = 1, n = 0;
+    u32 b = 0;
     size_t i = 0;
 
     f->path = arena_strdup(&A_main, path);
@@ -75,6 +93,12 @@ static SrcFile *src_new(const char *path, char *data, size_t size, u8 owned)
     FILES.tail = f;
     if (f->id < 8192)
         FILES.by_id[f->id] = f;
+    if (owned == 0) {
+        f->path_hash = src_path_hash(f->path);
+        b = f->path_hash & (SRC_PATH_BUCKETS - 1);
+        f->hash_next = SRC_PATH_BUCKET[b];
+        SRC_PATH_BUCKET[b] = f;
+    }
     FILES.bytes += size;
     return f;
 }
@@ -296,6 +320,9 @@ static void src_trigraphs(char *p, size_t *size)
     *size = w;
 }
 
+/* 定义在文件后面（src_synthetic），这里先声明：src_load 对字符设备要用的上。 */
+static SrcFile *src_synthetic(const char *name, const char *text);
+
 static SrcFile *src_load(const char *path)
 {
     int fd = open(path, O_RDONLY);
@@ -304,9 +331,16 @@ static SrcFile *src_load(const char *path)
 
     if (fd < 0)
         return NULL;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0) {
         close(fd);
         return NULL;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        /* 字符设备（`/dev/null` 之类）：内核 scripts/as-version.sh 的探针就是
+         * `$(CC) -Wa,--version -c -x assembler-with-cpp /dev/null -o /dev/null`。
+         * 当空文件处理，不要当成"打不开"。 */
+        close(fd);
+        return src_synthetic(path, "");
     }
     /* 文件末尾补 0。不能用 mmap(size+1)：文件大小正好是页的整数倍时，
      * data[size] 落在文件末尾之外的页，MAP_PRIVATE 文件映射访问会 SIGBUS

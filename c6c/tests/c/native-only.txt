@@ -1,1 +1,17 @@
+# 只有 native 后端能跑的用例（一行一个用例名，不含 .c 后缀）。
+# tests/c99-diff.sh 与 tests/llvm-diff.sh 用 `grep -qx` 精确匹配，注释行不会命中。
+#
+# tls_atomic：`__thread` 在 C99/LLVM 后端还没发"构造函数里设 %fs 基址"那条，
+# 跑起来会踩空；等三后端都支持了再删。
+#
+# 内核线新增的 native 内联汇编用例（main 上没有）：文本后端（asmout）还没实现
+# 这些操作数形式——"m" 内存输入、"0" 数字匹配约束、固定寄存器（a/d/b/c）、
+# @cc 条件码输出、立即数 bts/btr/btc——整段用户 asm 被丢弃，C99/LLVM 版跑出来
+# 与 native 输出不一致。native 覆盖仍由 tests/run.sh（ctest-c6c）保证。
+# 文本后端补齐这些操作数形式后，删掉下面这 5 行。
+btc_bitops
+cmpxchg16b
+mmio_readasm
+xadd_btsimm
+xchg_matching
 tls_atomic

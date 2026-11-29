@@ -38,7 +38,9 @@ C6_OUT=${C6_CASE_OUT:-build}
 : "${C6_WASM_TRIPLE:=wasm32-unknown-unknown}"
 : "${C6_TMP:=${TMPDIR:-/tmp}}"
 # 用例各自拥有一整套输出目录，不需要靠串行规避路径冲突。
-mkdir -p "$C6_OUT" "$C6_SELFHOST" "$C6_BARE" "$C6_TMP"
+# 根 build/ 也要建：上面那些写死 build/... 的用例在 C6_CASE_OUT 模式下不会
+# 创建它；干净树上 std-client 的 UDS 否则会因父目录不存在而报 ENOENT。
+mkdir -p build "$C6_OUT" "$C6_SELFHOST" "$C6_BARE" "$C6_TMP"
 
 # 下面三行既是文档，也是 CTest 标签 / 互斥组的单一数据源，不要改名。
 

@@ -629,7 +629,7 @@ tests2 102/144。这一段的活都在 P6（c6 语言层）：
 
 | 特性 | 做法 | 影响 |
 |---|---|---|
-| `defer` / `errdefer` | 注册时解析一遍，把那段 IR 抄进私有缓冲再从主流撤掉；每个出口（块结束/return/break/continue/goto）再插回去，标签 id 每份重新分配 | tests 30→36 |
+| `defer` / `errdefer` | 注册时解析一遍，把那段 IR 抄进私有缓冲再从主流撤掉；每个出口（块结束/return/break/continue/goto）再插回去，标签 id 每份重新分配（第 308 轮起 `return` 出口相同的链只留一份，见 design.md §6.6） | tests 30→36 |
 | 子切片表达式 `s[lo:hi]` | 栈上开 16 字节临时 `{data + lo*esz, hi - lo}` | tests 36→38 |
 | typedef 后的 `[:]`、数组→切片初始化 | 类型说明符里 typedef 分支后面也认 `[:]`；初始化时按 `{ptr,len}` 搭 | tests 38→39、std 130→132 |
 | 泛型结构体模板 `struct Vect@T` / `@(K,V)` | **token 捕获 + 重放**（design.md 里那条路）：定义处只存 `{…}` 的 token，实例处重放并临时把参数绑成 typedef | 结构体侧通了，还差函数模板 |
@@ -6035,3 +6035,75 @@ c6c 自己的宿主 API 一直是 `c6lib.h` 的 `c6_*`；`libtcc.h` 只是无 tc
 
 这是破坏性变更：写 `tcc_new` 那套的宿主程序要改用 `c6_*` 并链 `-lc6c`，
 或继续用有 tcc 的 c6 包。
+
+## 第 308 轮：`return` 出口的清理链合并
+
+`defer` 的清理体注册时只存一份，但**每个出口都要重新发一遍**——N 条出口就是
+N 份拷贝。函数里最常见的形状恰好是重复的：同一组 `defer` 在几个 `if` 分支里
+`return`。这轮把**清理计划相同**的 `return` 出口并成一份链：
+
+```
+出口 1：mov canon, v1 / label L / <清理体> / ret canon   ; 首个出口原位发
+出口 2：mov canon, v2 / jmp L
+出口 3：mov canon, v3 / jmp L
+```
+
+- 链发在第一个出口的原处，第一份的 `mov` + `label` **延迟**到真出现第二个同
+  计划出口时才 `irfn_insert` 补（`lines` 一起挪），所以单出口函数一条指令都
+  不多——`tests/exit/return.c6` 的产物逐字节没变；
+- 计划按「IR 指针 + 计数」（defer）/「槽位 + 函数 + 类型」（cleanup）逐项比，
+  不比长度：清理目录是栈，兄弟块能产出等长但内容不同的链；`errdefer` 的有无、
+  `return p` 的托管转移（`DF_EXCEPT`）跳过哪个槽都算计划的一部分；
+- 门槛：链长 ≥ 3（void 出口 ≥ 1），更短的链合并省不下字节；
+- `break`/`continue`/`goto` 不合并（目标在块内，跳过去的路径和返回路径不同）；
+  块尾已终结（`return`/`goto`/`trap`）时只弹注册表、不再发清理体，顺带省掉
+  VLA 的 `setrsp`。
+
+实测量（同一份源码、同一 `-O0`，可执行文件字节）：
+
+| 用例 | 前 | 后 | 省 |
+|---|---|---|---|
+| `tests/async.c6`（await 出口多） | 213162 | 211737 | **1425** |
+| `tests/defer_reent.c6` | 180291 | 179870 | 421 |
+| `tests/err.c6` | 194544 | 194322 | 222 |
+| `tests/defer.c6` | 179993 | 179816 | 177 |
+| `tests/defer_scope.c6` | 182491 | 182326 | 165 |
+| `tests/defer_thread.c6` | 180837 | 180780 | 57 |
+| `examples/err_demo.c6` | 179147 | 179093 | 54 |
+| `tests/try.c6` | 200995 | 200964 | 31 |
+| `tests/exit/return.c6` | 176119 | 176119 | 0 |
+
+新用例：`tests/defer.c6` 补「多条 return 共用链 / 嵌套作用域各走各的 / void
+出口 / errdefer 只在错误出口」，`tests/gc_return.c6` 补「转移与不转移的两条
+出口」「托管局部量的释放体共用链」；O0–O3 全过。设计见 `design.md` §6.6。
+
+## 第 309 轮：默认构建的并行口径（libc6c 不再重编）
+
+`C6_ENABLE_TCC=OFF` 的默认构建有三个 30 s 级任务：`cc -O2` 编 `c6c`、
+`cc -O2 -fPIC -c` 编 `libc6c.o`、以及 `cc -O2 -fPIC -shared` 把同一份 6.7
+万行单 TU 再完整编一遍生成 `libc6c.so`。前两个本来属于不同 target，但第三
+个塞在 `c6c-lib` 的同一条自定义命令里，于是 `--parallel` 只能按
+「`c6c` / 整个 `c6c-lib`」两级重叠，库内部两遍编译永远串行。
+
+改动：`cmake/C6CBuild.cmake` 把库拆成 `libc6c.o`、`libc6c.a`、
+`libc6c.so` 三个节点，`.a` 归档、`.so` 从同一个 PIC `.o` 链接。源码、
+`-O2`、`-fPIC`、`-DC6C_NO_MAIN` 都没变，所以产物字节不变。
+
+实测（同机 44 核，`build-pb`，`C6_ENABLE_TCC=OFF`）：
+
+| 口径 | 墙钟 | 说明 |
+|---|---:|---|
+| 改前默认串行（三遍完整 `-O2`） | ≈ 92 s | 单遍 30.9–35.6 s 实测 × 3 |
+| 改后默认串行 | **66.9 s** | `c6c` + `libc6c.o` 两遍，归档/链接忽略不计 |
+| 改后 `--parallel 2` | **36.6 s** | user 67.1 s，证明两个编译真的重叠 |
+
+验证：
+
+- `cmp` / SHA-256：新 `.so` 与旧规则（直接 `-shared` 编源码）逐字节相同
+  （`47212e83…`），`nm -D` 符号表无差异；
+- `embedcheck`：动态库 / 静态库 / 落盘 / 错误报告 / 二次编译拒绝，5/5 通过；
+- 生成物 mtime：`libc6c.o` 先结束，`c6c` 约 5 s 后结束，总墙钟没有出现
+  “先编完一个再编另一个”的 60 s 串行尾巴。
+
+并行只覆盖独立任务：`c6c.c6` 这个单 TU 内部仍由单个 GCC 进程编译；要让
+单 TU 内部并行，仍得走第 188 轮记的拆 TU + 链接器路线。

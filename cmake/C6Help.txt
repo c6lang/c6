@@ -1,6 +1,6 @@
 c6 —— CMake 是唯一构建入口，CTest 是唯一测试调度器（根 Makefile 已移除）
 
-  配置    cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr
+  配置    cmake -S . -B build          （默认装到 ~/.local/bin；系统安装加 -DCMAKE_INSTALL_PREFIX=/usr）
   构建    cmake --build build --parallel
   日常    ctest --test-dir build -L daily --output-on-failure
   全量    ctest --test-dir build -L regression -LE aux -j 8 --output-on-failure

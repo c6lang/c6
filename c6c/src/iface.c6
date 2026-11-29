@@ -1,0 +1,346 @@
+/* iface.c6 —— 声明式模块接口 `.c6i`（opt-in，默认路径一字不改）
+ *
+ * `--emit-iface=<path>`（仅 -c）：把当前 TU 主源文件的**声明**写到 path。
+ * 函数体、test 块、全局变量初始化器都剥掉，留下的文本仍交给原来的 C6
+ * 前端解析——不在这里重建类型系统，Str / T!error / 切片 / f-string 等
+ * C6 特有语法靠原样保留 token 的源文本走原来的 parser。
+ *
+ * `--use-iface`：src.c6 把 `import a.b;` 改写成 `#include "a/b.c6i"`
+ * 而不是 `#include "a/b.c6"`，消费者不再文本展开整份 std 源码。
+ *
+ * 实现取的是**改写后的源缓冲**（src.c6 已把 module/import 变成软声明与
+ * #include）。用 Lex 的原始 token 只做结构判定（大括号配对、test 关键字、
+ * 顶层 '='），字节本身从源缓冲按 (off,len) 抄，所以：
+ *   - 注释、宏定义、#if/#define 行、空白排版全部原样保留（S() 这类宏必须留）；
+ *   - 字符串/字符常量由词法器当单个 token，里面的括号不会扰乱配对。
+ */
+
+/* src.c6 在 include 顺序上排在本文件前面，用这三个符号做开关；
+ * 定义在非 static 存储里，前面只需 extern 声明。 */
+int C6_IFACE_USE = 0;
+/* --emit-iface 编出来的是"模块目标文件"：它的 test 块不合成 main，
+ * 否则和真正的应用 main 撞车（多个模块 .o 一起链接时会重复定义）。 */
+int C6_IFACE_MODULE_OBJ = 0;
+const char *C6_IFACE_EMIT_PATH = NULL;
+const char *C6_IFACE_DIR = NULL;
+
+typedef struct IfaceBuf {
+    char *buf;
+    size_t cap;
+    size_t n;
+} IfaceBuf;
+
+static void iface_grow(IfaceBuf *b, size_t add)
+{
+    size_t need = b->n + add;
+    char *p = NULL;
+
+    if (need <= b->cap)
+        return;
+    if (!b->cap)
+        b->cap = 4096;
+    while (b->cap < need)
+        b->cap *= 2;
+    p = (char *)realloc(b->buf, b->cap);
+    if (!p)
+        return;             /* 内存耗尽时宁可少写，也不越界 */
+    b->buf = p;
+}
+
+static void iface_putn(IfaceBuf *b, const char *p, size_t n)
+{
+    iface_grow(b, n);
+    if (b->n + n > b->cap)
+        return;
+    memcpy(b->buf + b->n, p, n);
+    b->n += n;
+}
+
+static void iface_putc(IfaceBuf *b, char c)
+{
+    iface_grow(b, 1);
+    if (b->n >= b->cap)
+        return;
+    b->buf[b->n++] = c;
+}
+
+static void iface_insert(IfaceBuf *b, size_t at, const char *s, size_t n)
+{
+    iface_grow(b, n);
+    if (b->n + n > b->cap || at > b->n)
+        return;
+    memmove(b->buf + at + n, b->buf + at, b->n - at);
+    memcpy(b->buf + at, s, n);
+    b->n += n;
+}
+
+/* 抄一段源文本。`#include "a/b.c6"`（import 改写产物）在接口里换成 .c6i，
+ * 免得消费者又被拖回整份 .c6 源码；尖括号系统头不动。 */
+static void iface_copy(IfaceBuf *b, const char *d, u32 from, u32 to)
+{
+    u32 i = from;
+
+    while (i < to) {
+        u32 j = i;
+
+        while (j < to && d[j] != '\n')
+            j++;
+        if (j == i)             /* 空行：别让 i 原地不动 */
+            j++;
+        {
+            u32 k = i;
+
+            while (k < j && (d[k] == ' ' || d[k] == '\t'))
+                k++;
+            if (j - k >= 10 && memcmp(d + k, "#include \"", 10) == 0) {
+                u32 e = j;
+
+                while (e > k && (d[e - 1] == ' ' || d[e - 1] == '\t'
+                                 || d[e - 1] == '\r'))
+                    e--;
+                if (e >= k + 5 && memcmp(d + e - 4, ".c6\"", 4) == 0) {
+                    iface_putn(b, d + i, (size_t)(e - 4 - i));
+                    iface_putn(b, ".c6i\"", 5);
+                    iface_putn(b, d + e, (size_t)(j - e));
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        iface_putn(b, d + i, (size_t)(j - i));
+        i = j;
+    }
+}
+
+/* 从当前位置吃到配对右括号（含）之后；返回新的源偏移。
+ * depth=1 表示 '{' 已被调用方消费，0 表示要自己找第一个 '{'。 */
+static u32 iface_skip_block(Lex *L, int depth)
+{
+    Tok t = {0};
+
+    for (;;) {
+        int k = lex_next(L, &t);
+
+        if (k == TK_EOF)
+            return L->pos;
+        if (t.kind != TK_PUNCT || t.len != 1)
+            continue;
+        if (tok_data(&t)[0] == '{')
+            depth++;
+        else if (tok_data(&t)[0] == '}') {
+            depth--;
+            if (depth <= 0)
+                return t.off + t.len;
+        }
+    }
+}
+
+/* 顶层初始化器：跳到 ',' / ';'（括号、中括号、大括号里的不算）之前，
+ * 让分隔符留给主循环抄写。 */
+static u32 iface_skip_init(Lex *L)
+{
+    int par = 0, brk = 0, brc = 0;
+
+    for (;;) {
+        Tok t = {0};
+        int k = lex_next(L, &t);
+        char c = 0;
+
+        if (k == TK_EOF)
+            return L->pos;
+        if (t.kind != TK_PUNCT || t.len != 1)
+            continue;
+        c = tok_data(&t)[0];
+        if (c == '(')
+            par++;
+        else if (c == ')' && par > 0)
+            par--;
+        else if (c == '[')
+            brk++;
+        else if (c == ']' && brk > 0)
+            brk--;
+        else if (c == '{')
+            brc++;
+        else if (c == '}' && brc > 0)
+            brc--;
+        else if ((c == ',' || c == ';') && !par && !brk && !brc)
+            return t.off;   /* 分隔符本身由主循环补上 */
+    }
+}
+
+/* 判断 token 是不是单字符标点。 */
+static int iface_ch(const Tok *t, char c)
+{
+    return t->kind == TK_PUNCT && t->len == 1 && tok_data(t)[0] == c;
+}
+
+/* 接口文件本质就是头文件：菱形依赖里同一份 .c6i 会被 #include 多次。
+ * 改写后的 .c6i 是 owned=1 的合成文件，不走 pp.c6 的 already_loaded 去重，
+ * 于是第二条 `#include` 又把 `module x.y;` 变成一次 `__c6_module_decl`，
+ * 前端报 `module already declared in this file`。按输出路径做 FNV-1a 得
+ * 一个稳定的 guard 名，整份接口包在 #ifndef/#endif 里，第二次展开直接空。 */
+static u32 iface_guard_hash(const char *path)
+{
+    const unsigned char *p = (const unsigned char *)path;
+    u32 h = 2166136261u;
+
+    while (*p)
+        h = (h ^ *p++) * 16777619u;
+    return h;
+}
+
+static int iface_emit(SrcFile *f, const char *path)
+{
+    FILE *fp = NULL;
+    IfaceBuf b = {0};
+    Lex L = {0};
+    const char *d = f ? f->data : NULL;
+    u32 copied = 0;
+    u32 decl_at = 0;        /* 当前顶层声明在输出缓冲里的起点 */
+    int depth = 0;          /* 类型/初始化器大括号的嵌套深度 */
+    Tok prev = {0};
+    int have_prev = 0;
+    char guard[64] = {0};
+    int decl_no_extern = 0; /* typedef / interface / __c6_module_decl 不能加 extern */
+    int decl_has_extern = 0; /* 本条声明已经插过 extern（初始化器那条） */
+
+    if (!f || !path || !path[0])
+        return -1;
+    fp = fopen(path, "wb");
+    if (!fp)
+        return -1;
+    snprintf(guard, sizeof(guard), "C6I_%08x", iface_guard_hash(path));
+    fprintf(fp, "#ifndef %s\n#define %s\n", guard, guard);
+    lex_init(&L, f);
+    for (;;) {
+        Tok t = {0};
+        int k = lex_next(&L, &t);
+
+        if (k == TK_EOF)
+            break;
+        if (k == TK_NL)
+            continue;
+        /* C6 要求顶层对象要么初始化要么 extern；但 typedef / interface /
+         * __c6_module_decl 前面不能挂 extern（试过：`extern typedef` 会把
+         * 它 include 进来的头文件全解析崩，`extern interface` 直接语法错）。 */
+        if (!depth && t.kind == TK_IDENT
+            && (tok_eq(&t, "typedef") || tok_eq(&t, "interface")
+                || tok_eq(&t, "__c6_module_decl")))
+            decl_no_extern = 1;
+        /* 预处理指令整行照抄（#define S(lit) 这类宏消费者还要用）。
+         * 反斜杠续行也算同一条指令。 */
+        if ((t.flags & TF_BOL) && iface_ch(&t, '#')) {
+            u32 e = t.off;
+
+            for (;;) {
+                const char *q = memchr(d + e, '\n', f->size - e);
+
+                if (!q) {
+                    e = f->size;
+                    break;
+                }
+                e = (u32)(q - d);
+                if (e > 0 && d[e - 1] == '\\') {
+                    e++;
+                    continue;
+                }
+                e++;
+                break;
+            }
+            iface_copy(&b, d, copied, e);
+            copied = e;
+            /* 指令行不是声明的一部分：下一条声明从它之后开始。rt.c6 的第一
+             * 个顶层初始化器前面全是 #ifndef/#include/#endif，不更新这里
+             * 就会把 `extern ` 插到整个缓冲的最前面（变成 `extern typedef
+             * unsigned long size_t;`，连带它 include 的头全解析崩）。 */
+            decl_at = b.n;
+            decl_no_extern = 0;
+            decl_has_extern = 0;
+            L.pos = e;
+            L.at_bol = 1;
+            continue;
+        }
+        /* test "…" { … }：整块丢掉，否则每个 TU 都会带一份 c6test_N 定义。 */
+        if (!depth && t.kind == TK_IDENT && tok_eq(&t, "test")) {
+            Lex look = L;
+            Tok nx = {0};
+            int nk = lex_next(&look, &nx);
+
+            if (nk == TK_STR || iface_ch(&nx, '{')) {
+                copied = iface_skip_block(&L, 0);
+                decl_at = b.n;
+                decl_no_extern = 0;
+                decl_has_extern = 0;
+                continue;
+            }
+        }
+        if (!depth && iface_ch(&t, '{')) {
+            if (have_prev && iface_ch(&prev, ')')) {
+                /* 函数定义：留下原型，整个函数体丢掉。 */
+                iface_copy(&b, d, copied, t.off);
+                copied = t.off;
+                iface_putc(&b, ';');
+                copied = iface_skip_block(&L, 1);
+                iface_putc(&b, '\n');
+                decl_at = b.n;
+                decl_no_extern = 0;
+                decl_has_extern = 0;
+                prev = t;
+                have_prev = 1;
+                continue;
+            }
+            depth++;
+        } else if (depth > 0 && iface_ch(&t, '}')) {
+            depth--;
+        } else if (!depth && iface_ch(&t, '=')) {
+            /* 全局量初始化器：去掉初始化器，声明改成 extern，免得消费者
+             * 得到一个重复定义的 tentative definition。enum 里的 '=' 在
+             * 大括号内（depth > 0），不受影响，常量值原样保留。 */
+            if (!decl_has_extern) {
+                iface_insert(&b, decl_at, "extern ", 7);
+                decl_has_extern = 1;
+            }
+            copied = iface_skip_init(&L);
+            /* 收掉结尾的 ';'：原来留给"下一个 token 的 iface_copy 顺带捎上"，
+             * 于是主循环永远看不到这条声明的结束，decl_has_extern 一路传到
+             * 下一条（`int g = 3; int h;` 的 h 就漏掉了 extern）。 */
+            if (copied < f->size && d[copied] == ';') {
+                iface_putc(&b, ';');
+                copied++;
+            }
+            decl_at = b.n;
+            decl_no_extern = 0;
+            decl_has_extern = 0;
+            continue;
+        }
+        iface_copy(&b, d, copied, t.off + t.len);
+        copied = t.off + t.len;
+        /* 只有**顶层**的分号才结束一条声明。struct/enum 的花括号体里也有
+         * 分号（`struct { char *text; int kw; } x = {...};`），跟着更新会
+         * 让后面的 `extern ` 插进结构体内部，生成 `int kw;extern }` 这种
+         * 语法垃圾（std.analysis.lex 的 lx_kw[] 就撞过）。 */
+        if (depth == 0 && iface_ch(&t, ';')) {
+            /* 没有初始化器的顶层对象（如 rt.c6 的 `char *optarg;`）在
+             * C6 里也会报 "must be initialized"：接口只重放声明，统一
+             * 补 extern。结构/枚举定义、函数原型挂 extern 都合法。 */
+            if (!decl_no_extern && !decl_has_extern)
+                iface_insert(&b, decl_at, "extern ", 7);
+            decl_at = b.n;
+            decl_no_extern = 0;
+            decl_has_extern = 0;
+        }
+        prev = t;
+        have_prev = 1;
+    }
+    if (copied < f->size)
+        iface_copy(&b, d, copied, f->size);
+    if (b.n) {
+        fwrite(b.buf, 1, b.n, fp);
+        if (b.buf[b.n - 1] != '\n')
+            fputc('\n', fp);
+    }
+    fprintf(fp, "#endif /* %s */\n", guard);
+    free(b.buf);
+    fclose(fp);
+    return 0;
+}

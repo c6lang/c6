@@ -13,6 +13,9 @@ int isgraph(int c);
 int iscntrl(int c);
 int ispunct(int c);
 int isxdigit(int c);
+/* POSIX/glibc isascii(c)：0..127 为真，且对 EOF 为假。
+ * kallsyms 用它判断符号类型字符，定义成宏避免运行期多一次调用。 */
+#define isascii(c) ((unsigned int)(c) < 0x80u)
 int toupper(int c);
 int tolower(int c);
 

@@ -20,7 +20,7 @@
 # 根 Makefile 已移除：回归用例的实现在 tests/regression.sh（纯 shell），
 # 调度由 CTest 负责。scripts/bootstrap.sh 已移除，功能由 tcc/CMakeLists.txt 取代。
 #
-#   cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr
+#   cmake -S . -B build
 #   cmake --build build --parallel
 #   ctest --test-dir build -L daily --output-on-failure
 #   ctest --test-dir build -L regression -j 8 --output-on-failure
@@ -48,6 +48,16 @@ set(C6_VERSION_RAW "${_c6_version_raw}")
 if(NOT UNIX)
   message(FATAL_ERROR
     "c6 的 CMake 包装层只对应 tcc/Makefile 的 install-unx 路径。")
+endif()
+
+# 默认装到用户目录：可执行文件落 ~/.local/bin，其余按 GNUInstallDirs 的
+# <prefix>/lib、<prefix>/share 等布局。显式 -DCMAKE_INSTALL_PREFIX（含 CI 与
+# 打包用的 /usr）或同名环境变量优先；HOME 未定义时沿用 CMake 自身默认值。
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+  if(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+    set(CMAKE_INSTALL_PREFIX "$ENV{HOME}/.local" CACHE PATH
+        "Install prefix" FORCE)
+  endif()
 endif()
 
 include(GNUInstallDirs)

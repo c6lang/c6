@@ -1,0 +1,164 @@
+/* 模块是文本内联的：同一个 interface 会在每个 import 它的 TU 里被重复解析。
+ * 重复定义必须按名字复用已有条目，不能把 IFACE_MAX（32）撑满——撑满后成员
+ * 解析会漏掉参数括号，把后面的 `int run(int);` 误报成"这里要 '}'"。
+ * 回归：一次编译里重复定义 40 次。 */
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+
+interface Reimported {
+    int run(int x);
+}
+

@@ -37,6 +37,11 @@ typedef struct Opts {
     int fdefs[MAX_SRC];
     int fundefs[MAX_SRC];
     int nostdlib;
+    int partial;      /* -r：部分链接，出 ET_REL（src/ldr.c6）*/
+    int ld_script_set; /* -T <script>：按链接脚本布局 */
+    int host_tools;   /* -fhost-tools：编/链 kbuild 的 host 工具 */
+    int delegate_ld;  /* 32 位链接：整个交给系统 ld */
+    int ld_whole;     /* --whole-archive：后面的 .a 全部成员进链接 */
     /* -nostdinc：不要系统 include 目录（/usr/local、/usr/include[/x86_64-linux-gnu]）。
      * 编内核必须用它——内核树 uapi 头与发行版装到 /usr/include/linux 的那份同名，
      * 后者是给用户态裁剪过的（见 setup_incdirs 里的注释）。 */
@@ -83,6 +88,16 @@ typedef struct Opts {
     int olevel;
     /* -g：调试信息（行号表 + DWARF 段，-c 出的 .o 里带上） */
     int debug;
+    /* `-P`：预处理输出里不要行标记，也不要内建 `-D` 伪文件的正文。
+     * 内核 scripts/cc-version.sh 的探针是 `$(CC) -E -P -x c -`，它把整段
+     * 输出按空白切词取前四个（编译器名 + 三个版本号），任何多余正文/行标记
+     * 都会让 `make CC=c6c` 在 syncconfig 报 "unknown C compiler"。 */
+    int no_marker;
+    /* `-Wa,--version`：内核 scripts/as-version.sh 用它探测汇编器，
+     * 要一行 "GNU assembler (GNU Binutils) 2.42" 然后退出。 */
+    int wa_version;
+    /* `-print-file-name=<x>` 的查询名（gcc 的查询接口，内核用来拼 -isystem） */
+    const char *pfn;
     /* --target=aarch64：第二套 native 后端（只出汇编文本，配 -S 用） */
     int target_a64;
     /* `-ffreestanding-kernel`：按"编 Linux 内核"的形态给编译器身份宏。
@@ -98,6 +113,21 @@ typedef struct Opts {
      * 开关：谁要编内核谁打开，默认行为一字不变。 */
     int kernel_mode;
 } Opts;
+
+#define C6C_MAXWHOLE 65536
+#define C6C_MAXUNDEF 256
+const char *C6C_UNDEF[256] = {0};        /* `-u <sym>` 指名要保留的符号 */
+int C6C_NUNDEF = 0;
+
+static void c6c_note_undefined(const char *nm)
+{
+    if (nm && nm[0] && C6C_NUNDEF < C6C_MAXUNDEF)
+        C6C_UNDEF[C6C_NUNDEF++] = nm;
+}
+
+int C6C_LD_WHOLE = 0;                  /* `--whole-archive` 当前状态 */
+int C6C_WHOLE[C6C_MAXWHOLE] = {0};       /* 每个输入文件的 whole 状态 */
+int C6C_NWHOLE = 0;                    /* 记了多少个文件 */
 
 static Opts O;
 static const char *progname = "c6c";
@@ -126,6 +156,9 @@ static void usage(FILE *fp)
         "                       不带运行时；交叉编译用，见 ctu.c6）\n"
         "  -c                   只编不链：输出可重定位目标文件（ET_REL，.o），\n"
         "                       不带运行时、不查 main；一个输入出一个 .o\n"
+        "  --emit-iface=路径    -c 时额外写声明式模块接口 .c6i（无函数体/test 块）\n"
+        "  --use-iface          import a.b; 改找 a/b.c6i 而不是 a/b.c6\n"
+        "  --iface-dir=目录     接口的附加搜索目录（等价于一个 -I）\n"
         "  -run 文件 [参数...]   编成临时 ELF 后立刻执行（参数原样传给 main；\n"
         "                       退出码照抄；不写输出文件，仅 native 后端）\n"
         "  -test                跑所有 `test \"…\" { }` 块（用户 main 不执行）：\n"
@@ -151,6 +184,13 @@ static void usage(FILE *fp)
         progname);
 }
 
+/* iface.c6 排在 main.c6 前面 include，开关与生成入口在这里取用。 */
+extern int C6_IFACE_USE;
+extern int C6_IFACE_MODULE_OBJ;
+extern const char *C6_IFACE_EMIT_PATH;
+extern const char *C6_IFACE_DIR;
+static int iface_emit(SrcFile *f, const char *path);
+
 /* ctu.c6 排在 main.c6 后面 include（它要用这里的 OUTBUF / emit_one /
  * obj_default_out），这里先给三个入口一个前置声明：正常路径只有模式分派点
  * 上一个 `ctu_mode()` 分支，别的什么都不碰。 */
@@ -174,11 +214,15 @@ typedef struct Out {
 
 static Out OUTBUF;
 
+/* `-E` 的输出目标：默认 stdout；给了 `-o` 就写文件（kbuild 的 .S 预处理
+ * 规则是 `$(CC) -E -o xxx.i xxx.S`，不认 -o 会得到一个空文件）。 */
+static int OUT_FD = 1;
+
 static void out_flush(Out *o)
 {
     size_t off = 0;
     while (off < o->n) {
-        ssize_t w = write(1, o->buf + off, o->n - off);
+        ssize_t w = write(OUT_FD, o->buf + off, o->n - off);
         if (w <= 0)
             break;
         off += (size_t)w;
@@ -284,16 +328,22 @@ static void emit_depfile(const char *path)
     f = fopen(path, "w");
     if (!f)
         return;
-    slash = strrchr(base, '/');
-    if (slash)
-        base = slash + 1;
-    n = strlen(base);
-    if (n > 2 && base[n - 2] == '.' && (base[n - 1] == 'c' || base[n - 1] == 'S'))
-        n -= 2;
-    if (n > sizeof(target) - 3)
-        n = sizeof(target) - 3;
-    memcpy(target, base, n);
-    memcpy(target + n, ".o", 2);
+    if (O.out && O.out[0]) {
+        /* 有 -o 就用它当目标名（kbuild 的 lds/vdso 规则即如此） */
+        snprintf(target, sizeof(target), "%s", O.out);
+    } else {
+        slash = strrchr(base, '/');
+        if (slash)
+            base = slash + 1;
+        n = strlen(base);
+        if (n > 2 && base[n - 2] == '.'
+            && (base[n - 1] == 'c' || base[n - 1] == 'S'))
+            n -= 2;
+        if (n > sizeof(target) - 3)
+            n = sizeof(target) - 3;
+        memcpy(target, base, n);
+        memcpy(target + n, ".o", 2);
+    }
     fprintf(f, "%s:", target);
     for (sf = FILES.head; sf; sf = sf->next)
         if (!sf->owned && sf->path && sf->path[0])
@@ -330,7 +380,11 @@ static void print_stats(double ms)
 static void emit_marker(SrcFile *sf, u32 line)
 {
     char hdr[512] = {0};
-    int hn = snprintf(hdr, sizeof(hdr), "\n# %u \"%s\"\n", line, sf->path);
+    int hn = 0;
+
+    if (O.no_marker)
+        return;
+    hn = snprintf(hdr, sizeof(hdr), "\n# %u \"%s\"\n", line, sf->path);
     if (hn > 0)
         out_putn(&OUTBUF, hdr, (size_t)hn);
 }
@@ -400,6 +454,12 @@ static void emit_one(const char *path)
 
         if (k == TK_EOF)
             break;
+        if (O.no_marker && t.file && !expanded) {
+            SrcFile *sf0 = file_by_id(t.file);
+
+            if (sf0 && sf0->path && strcmp(sf0->path, "<命令行 -D>") == 0)
+                continue;        /* 内建 -D 伪文件：宏照用，正文不输出 */
+        }
         if (t.kind == TK_NL) {
             out_putc(&OUTBUF, '\n');
             lastline++;          /* 换行本身也让物理行号 +1，别再重复垫 */
@@ -465,6 +525,17 @@ static const char *const BUILTIN_DEFS =
     "#define __builtin_strrchr(a,b) strrchr(a,b)\n"
     "#define __builtin_abort() abort()\n"
     "#define __builtin_exit(a) exit(a)\n"
+    /* `__builtin_return_address(N)` / `__builtin_frame_address(N)`：
+     * parse.c6 里那条内建路径一直返回 0（IR 没有"读 rbp"算子），于是内核
+     * 的 _RET_IP_（lockdep / tracing / 调试打印到处用）全是 0，出问题时
+     * 拿不到任何调用点信息。这里用 GNU 语句表达式 + 内联 asm 在**使用点**
+     * 直接读 rbp：c6c 生成的函数一律建 %rbp 帧，[rbp+8] 就是返回地址，
+     * %rbp 就是帧地址。N != 0 退化为 0（多层帧回溯不做）。
+     * 注意 asm 模板里的 `%%rbp`：宏文本里的 `%%` 由 asm_subst 还原成 `%`。 */
+    "#define __builtin_return_address(n) ((n) ? 0UL : ({ unsigned long __c6_ra; "
+    "__asm__ __volatile__(\"movq 8(%%rbp), %0\" : \"=r\"(__c6_ra)); __c6_ra; }))\n"
+    "#define __builtin_frame_address(n) ((n) ? 0UL : ({ unsigned long __c6_fa; "
+    "__asm__ __volatile__(\"movq %%rbp, %0\" : \"=r\"(__c6_fa)); __c6_fa; }))\n"
     "#define __builtin_alloca(a) alloca(a)\n"
     "#define __builtin_malloc(a) malloc(a)\n"
     "#define __builtin_calloc(a,b) calloc(a,b)\n"
@@ -583,13 +654,24 @@ static void push_defines_at(int ndefs, int nundefs)
      * 来定：内核只用到 `__GNUC__ >= 14`（CC_HAS_TYPEOF_UNQUAL）这一条硬比较。
      * 报 12/3/0 让那条判据走向"没有 typeof_unqual"，这是 c6c 的真实状态
      * （typeof_unqual 确实不支持），不虚报能力。 */
+    if (O.host_tools)
+        n += (size_t)snprintf(buf + n, cap - n,
+                              "#define __must_be_array(a) 0\n"
+                              "#define __same_type(a,b) 1\n");
     if (O.kernel_mode)
         n += (size_t)snprintf(buf + n, cap - n,
                               "#define __GNUC__ 12\n"
                               "#define __GNUC_MINOR__ 3\n"
                               "#define __GNUC_PATCHLEVEL__ 0\n"
                               "#define __GNUC_STDC_INLINE__ 1\n"
-                              "#define __NO_INLINE__ 1\n");
+                              "#define __NO_INLINE__ 1\n"
+                              /* 编译器身份宏：内核里个别地方要按"是 c6c"走。
+                               * 目前只有一处——`ASM_CALL_CONSTRAINT` 是
+                               * `"+r"(current_stack_pointer)`，而 c6c 不认
+                               * `register ... asm("rsp")` 寄存器变量，带这种
+                               * 操作数的整条 asm 会被丢掉（copy_user_generic
+                               * 因此丢了 `call`，copy_to_user 永远不拷贝）。 */
+                              "#define __C6C__ 1\n");
     for (i = 0; i < ndefs; i++) {
         const char *d = O.defs[i];
         const char *eq = strchr(d, '=');
@@ -607,13 +689,15 @@ static void push_defines_at(int ndefs, int nundefs)
             n += (size_t)r;
     }
     f = src_new("<命令行 -D>", buf, n, 1);
-    pp_push_file(f, -1);
+    pp_push_synth_file(f);
 }
 
 static void push_defines(void)
 {
     push_defines_at(O.ndefs, O.nundefs);
 }
+
+static const char *C6C_LD_SCRIPT = 0;   /* -T 的脚本路径（-Wl,-T,<f> 也行）*/
 
 static int parse_args(int argc, char **argv)
 {
@@ -623,15 +707,26 @@ static int parse_args(int argc, char **argv)
                     * ./include 是内核头，会被 #include_next 误命中 */
     O.mode = M_EXE;
     O.run_argi = 0;
-    for (i = 1; i < argc; i++) {
+
+for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             usage(stdout);
             exit(0);
         } else if (strcmp(a, "--version") == 0) {
+            /* 第一行必须让内核的 `scripts/ld-version.sh` 认出来：它要求
+             * `<...> GNU ld <ver>` 或含 `LLD`（见 docs 515）。括号里写真实
+             * 实现名，版本号按 binutils 兼容口径给（GNU ld 接口的惯例做法，
+             * 和 clang 打印 "(compatible with GNU linkers)" 同理）。 */
+            printf("GNU ld (c6c %s) 2.42\n", C6C_VERSION);
             printf("c6c %s（c6 的自举编译器；native / C99 / LLVM IR 三后端）\n", C6C_VERSION);
             exit(0);
         } else if (strcmp(a, "-v") == 0) {
+            /* `ld -v` 打印版本；内核的 link-vmlinux.sh 会读它。先打一行
+             * GNU ld 兼容的版本，再照旧当 verbose。 */
+            printf("GNU ld (c6c %s) 2.42\n", C6C_VERSION);
+            if (argc == 2)          /* `ld -v` 单独调用：只打版本就退 */
+                exit(0);
             O.verbose = 1;
         } else if (strcmp(a, "--hello") == 0) {
             if (i + 1 >= argc) {
@@ -650,8 +745,29 @@ static int parse_args(int argc, char **argv)
             O.mode = M_SCAN;
         } else if (strcmp(a, "-fsyntax-only") == 0 || strcmp(a, "--check") == 0) {
             O.mode = M_CHECK;
+        } else if (strncmp(a, "-print-file-name=", 17) == 0) {
+            O.pfn = a + 17;
+        } else if (strncmp(a, "-Wa,", 4) == 0) {
+            /* 汇编器选项。`-Wa,--version` 要按 GNU as 的身份行回答
+             *（内核 scripts/as-version.sh 的探针）；其余一律忽略。 */
+            if (strstr(a, "--version"))
+                O.wa_version = 1;
+        } else if (strncmp(a, "-D", 2) == 0 && strstr(a, "BUILD_VDSO")) {
+            C6C_BUILD_VDSO = 1;
         } else if (strcmp(a, "-E") == 0) {
             O.mode = M_E;
+        } else if (strcmp(a, "-x") == 0) {
+            /* `-x <lang>`：显式指定输入语言。c6c 只编 C，收下参数即可。
+             * 内核 scripts/cc-version.sh 的探针是 `$(CC) -E -P -x c -`。 */
+            if (i + 1 < argc)
+                i++;
+        } else if (strcmp(a, "-P") == 0) {
+            /* `-E -P`：不要行标记、也不要内建伪文件的正文（gcc 的 -P 语义）。
+             * 内核 `scripts/cc-version.sh` 用 `$(CC) -E -P -x c -` 探测编译器
+             * 身份，它要求输出**只有** "GCC 12 3 0" 这一行。 */
+            O.no_marker = 1;
+        } else if (strcmp(a, "-dM") == 0) {
+            /* `-dM`：只列宏。目前当无操作收下（内核构建不用）。 */
         } else if (strcmp(a, "--emit-ctu") == 0) {
             /* per-TU C 后端（ctu.c6）：模式一旦定下来，后面的 -c 不再把它改回去 */
             O.mode = M_CTU;
@@ -668,6 +784,55 @@ static int parse_args(int argc, char **argv)
         } else if (strcmp(a, "-S") == 0) {
             /* 出汇编文本（x86-64，GNU as 语法），不写 ELF */
             O.mode = M_ASM;
+        } else if (strcmp(a, "--emit-relocs") == 0
+                   || strcmp(a, "-Wl,--emit-relocs") == 0) {
+            /* 保留重定位（内核 decompressor 的 relocs 表要用，见 docs 515） */
+            C6C_EMIT_RELOCS = 1;
+        } else if (strcmp(a, "-pie") == 0 || strcmp(a, "--pie") == 0) {
+            /* 静态 PIE：内核的 decompressor（arch/x86/boot/compressed/
+             * vmlinux）就是 `-pie --no-dynamic-linker -T …` 链的。
+             * c6c 只需要把 e_type 写成 ET_DYN，不发 .dynamic/重定位 ——
+             * 这类镜像运行时由自己按物理地址重定位（docs 523）。 */
+            C6C_PIE = 1;
+        } else if (strcmp(a, "--no-dynamic-linker") == 0) {
+            /* 静态 PIE 没有解释器 */
+        } else if (strcmp(a, "--strip-debug") == 0 || strcmp(a, "--strip-all") == 0
+                   || strcmp(a, "-s") == 0 || strcmp(a, "-S") == 0) {
+            /* c6c 默认不产调试信息，strip 类开关收下即可 */
+        } else if (strcmp(a, "-u") == 0 || strcmp(a, "--undefined") == 0) {
+            /* `-u <sym>`：把符号当"外部引用"——kbuild 的 decompressor 用
+             * `-u efi_pe_entry` 让 EFI stub 的成员被**按需**拉进来
+             *（docs 524）。必须真记下来，不能只是收下。 */
+            if (i + 1 < argc)
+                c6c_note_undefined(argv[++i]);
+        } else if (strncmp(a, "--undefined=", 12) == 0 && a[12]) {
+            c6c_note_undefined(a + 12);
+        } else if (strncmp(a, "--hash-style", 12) == 0) {
+            /* 交给系统 ld 时会用到；c6c 自己不做哈希段 */
+        } else if (strncmp(a, "--build-id", 10) == 0) {
+            /* 内核用 `--build-id=sha1`；c6c 现在不发 build-id note
+             *（bzImage 不需要，docs 515）*/
+        } else if (strncmp(a, "--orphan-handling=", 18) == 0
+                   || strncmp(a, "-z", 2) == 0
+                   || strcmp(a, "--no-warn-rwx-segments") == 0
+                   || strcmp(a, "--fatal-warnings") == 0) {
+            /* `-z noexecstack` 是**两个**参数，取值也要吃掉，否则会被当成
+             * 输入文件（"非目标文件输入：'noexecstack'"）。 */
+            if (strcmp(a, "-z") == 0 && i + 1 < argc)
+                i++;
+            /* GNU ld 口径开关，收下 */
+        } else if (strcmp(a, "--discard-none") == 0
+                   || strcmp(a, "--no-merge-notes") == 0) {
+            /* GNU ld 的口径开关，收下 */
+        } else if (strcmp(a, "-fhost-tools") == 0) {
+            /* 给 kbuild 的 host 工具用：预定义 `__must_be_array`（tools 的头
+             * 只在 __GNUC__ 下定义它，c6c 故意不声明 __GNUC__）、链自带运行时。
+             * 用法：`make HOSTCC='c6c -fhost-tools'`（docs 514）。 */
+            O.host_tools = 1;
+        } else if (strncmp(a, "-ggdb", 5) == 0 || strncmp(a, "-g3", 3) == 0
+                   || strncmp(a, "-gdwarf", 7) == 0) {
+            /* `-ggdb3`/`-gdwarf-4` 之类：主机工具（objtool 等）会带，
+             * c6c 不做 DWARF，收下忽略（docs 514）。 */
         } else if (strcmp(a, "-g") == 0) {
             /* 调试信息：行号表 + DWARF 段（-c 出 .o 时带上，见 dw.c6） */
             O.debug = 1;
@@ -707,6 +872,18 @@ static int parse_args(int argc, char **argv)
             }
             O.run = 1;
             O.mode = M_RUN;
+        } else if (strncmp(a, "--emit-iface=", 13) == 0) {
+            /* 声明式模块接口：只和 -c 一起生效（生成时不动默认 import 路径） */
+            C6_IFACE_EMIT_PATH = a + 13;
+            C6_IFACE_MODULE_OBJ = 1;
+        } else if (strcmp(a, "--use-iface") == 0) {
+            /* opt-in：import a.b; 解析到 a/b.c6i，不再文本展开 a/b.c6 */
+            C6_IFACE_USE = 1;
+        } else if (strncmp(a, "--iface-dir=", 12) == 0) {
+            /* 可选：等价于一个 -I，方便把生成的 .c6i 集中放在一处 */
+            C6_IFACE_DIR = a + 12;
+            if (O.nincs < MAX_INC)
+                O.incs[O.nincs++] = C6_IFACE_DIR;
         } else if (strcmp(a, "--emit-c") == 0) {
             c99_set_mode();      /* C99 后端：-o 写的是 .c 源文件 */
         } else if (strcmp(a, "--emit-llvm") == 0) {
@@ -784,6 +961,50 @@ static int parse_args(int argc, char **argv)
                 diag_error_plain("不认识的 -std=%s（支持 c89/c99/c11 及其 gnu 变体）", sv);
                 return -1;
             }
+        } else if (strcmp(a, "-m") == 0) {
+            /* `-m elf_x86_64` 收下；`-m elf_i386`/`-m32` 这种 32 位链接
+             * c6c 还不会做 → 整个链接**交给系统 ld**（docs 516），
+             * 和 as-wrapper 一样是对已知缺口的显式兜底。 */
+            if (i + 1 < argc) {
+                if (strcmp(argv[i + 1], "elf_x86_64") != 0
+                    && strcmp(argv[i + 1], "elf64-x86-64") != 0)
+                    O.delegate_ld = 1;
+                i++;
+            }
+        } else if (strcmp(a, "-z") == 0) {
+            if (i + 1 < argc)
+                i++;
+        } else if (strcmp(a, "--fatal-warnings") == 0
+                   || strcmp(a, "--no-warn-rwx-segments") == 0
+                   || strcmp(a, "--start-group") == 0
+                   || strcmp(a, "--end-group") == 0
+                   || strcmp(a, "--allow-multiple-definition") == 0) {
+            /* GNU ld 的口径开关，c6c 的 -r 不关心 */
+        } else if (strcmp(a, "--no-whole-archive") == 0) {
+            O.ld_whole = 0;
+            C6C_LD_WHOLE = 0;
+        } else if (strcmp(a, "--whole-archive") == 0) {
+            O.ld_whole = 1;
+            C6C_LD_WHOLE = 1;
+        } else if (strncmp(a, "-Map=", 5) == 0 && a[5]) {
+            C6C_MAP_PATH = a + 5;
+        } else if (strncmp(a, "-Wl,-Map,", 9) == 0 && a[9]) {
+            C6C_MAP_PATH = a + 9;
+        } else if (strncmp(a, "--script=", 9) == 0 && a[9]) {
+            O.ld_script_set = 1;
+            C6C_LD_SCRIPT = a + 9;
+        } else if (strcmp(a, "--script") == 0 && i + 1 < argc) {
+            O.ld_script_set = 1;
+            C6C_LD_SCRIPT = argv[++i];
+        } else if (strcmp(a, "-T") == 0 && i + 1 < argc) {
+            O.ld_script_set = 1;
+            C6C_LD_SCRIPT = argv[++i];
+        } else if (strncmp(a, "-Wl,-T,", 7) == 0 && a[7]) {
+            O.ld_script_set = 1;
+            C6C_LD_SCRIPT = a + 7;
+        } else if (strcmp(a, "-r") == 0 || strcmp(a, "-Wl,-r") == 0) {
+            /* 部分链接（只拼段、不动地址）→ ET_REL，见 src/ldr.c6 */
+            O.partial = 1;
         } else if (strcmp(a, "-Wl,--allow-undefined") == 0) {
             /* 必须在下面那条"吞掉所有 -W*"之前，否则会被静默忽略 */
             O.allow_undef = 1;
@@ -843,6 +1064,27 @@ static int parse_args(int argc, char **argv)
              * tests/errors/*.c6 的 `// FLAGS -Wgeneric-depth` 靠它才不吃错。 */
             continue;
         } else if (a[0] == '-' && a[1] != 0) {
+            /* 内核模式（-ffreestanding-kernel）：kbuild 会塞一大把 gcc 的
+             * `-f*`/`-m*`/`-O*` 代码生成开关（-fshort-wchar、-mno-sse、
+             * -mno-red-zone、-fno-stack-protector…）。native 后端本来就是
+             * 内核安全的那一套（无 SSE、无红区、x86-64 SysV），这些开关
+             * **收下不生效**；但 32 位模式必须拒绝（后端只出 ELF64）。 */
+            /* `-E` 还兼作 `$(CPP)`：kbuild 的 vdso lds 规则是
+             * `$(CPP) -P -C -o x.lds x.lds.S`，`-C` 是"保留注释"。
+             * 我们只在预处理模式里收下它（不实现），别当未知选项打死。 */
+            if (O.mode == M_E
+                && (strcmp(a, "-C") == 0 || strcmp(a, "-CC") == 0))
+                continue;
+            if (O.kernel_mode
+                && a[0] == '-'
+                && (a[1] == 'f' || a[1] == 'm' || a[1] == 'O' || a[1] == 'g')) {
+                if (strcmp(a, "-m32") == 0 || strcmp(a, "-m16") == 0
+                    || strcmp(a, "-mx32") == 0) {
+                    diag_error_plain("内核模式不支持 32 位（'%s'）", a);
+                    return -1;
+                }
+                continue;
+            }
             diag_error_plain("未知选项 '%s'（用 -h 看用法）", a);
             return -1;
         } else {
@@ -852,7 +1094,52 @@ static int parse_args(int argc, char **argv)
             }
             O.fdefs[O.nfiles] = O.ndefs;
             O.fundefs[O.nfiles] = O.nundefs;
+            /* `-` = stdin（gcc 习惯）。c6c 的输入按扩展名分流（`.S` 走汇编器、
+             * 其余走 C 前端），所以这里把 stdin 落到一个临时 `.c` 文件，
+             * 让它走 C 前端。内核 scripts/cc-version.sh 的编译器身份探针
+             * 就是 `$(CC) -E -P -x c -` —— 不认 `-` 的话 `make CC=c6c`
+             * 会在 syncconfig 阶段报 "this C compiler is not supported"。 */
+            if (strcmp(a, "-") == 0) {
+                static char stdin_c[64];
+                int fd9 = 0;
+
+                snprintf(stdin_c, sizeof(stdin_c), "/tmp/c6c-stdin-%d.c",
+                         (int)getpid());
+                fd9 = open(stdin_c, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                if (fd9 >= 0) {
+                    char cb9[4096] = {0};
+                    int n9 = 0;
+                    int bad9 = 0;
+
+                    for (;;) {
+                        int w9 = 0;
+
+                        n9 = (int)read(0, cb9, sizeof(cb9));
+                        if (n9 <= 0)
+                            break;
+                        while (w9 < n9) {
+                            int k9 = (int)write(fd9, cb9 + w9,
+                                                (size_t)(n9 - w9));
+
+                            if (k9 <= 0) {
+                                bad9 = 1;
+                                break;
+                            }
+                            w9 += k9;
+                        }
+                        if (bad9)
+                            break;
+                    }
+                    close(fd9);
+                    a = stdin_c;
+                }
+            }
             O.files[O.nfiles++] = a;
+            /* 记下这个输入进来时 `--whole-archive` 是开是关（ld 是**逐文件**
+             * 语义，docs 524）。*/
+            if (O.nfiles <= C6C_MAXWHOLE)
+                C6C_WHOLE[O.nfiles - 1u] = C6C_LD_WHOLE;
+            C6C_NWHOLE = O.nfiles;
             if (O.run && !O.test) {
                 /* 它就是程序，argv[0] 用源文件名（和 tcc -run 一致）；
                  * 从这里往后的 argv 不再属于编译器。 */
@@ -872,15 +1159,29 @@ static int parse_args(int argc, char **argv)
             const char *nm = O.files[k];
             size_t len = strlen(nm);
 
-            if (len > 2 && nm[len - 2] == '.' && nm[len - 1] == 'o')
+            /* `.o` 和 `.a`（kbuild 的 vmlinux.a）都算链接输入；`-r` 时
+             * 允许纯归档输入（`c6c -r -o vmlinux.o --whole-archive vmlinux.a`）。 */
+            if ((len > 2 && nm[len - 2] == '.' && nm[len - 1] == 'o')
+                || (len > 2 && nm[len - 2] == '.' && nm[len - 1] == 'a'))
                 nobj++;
         }
         if (nobj) {
             if (nobj != O.nfiles) {
+                int q = 0;
+
+                for (q = 0; q < O.nfiles; q++) {
+                    const char *nm2 = O.files[q];
+                    size_t l2 = strlen(nm2);
+                    int iso = (l2 > 2 && nm2[l2 - 2] == '.'
+                               && (nm2[l2 - 1] == 'o' || nm2[l2 - 1] == 'a'));
+
+                    if (!iso)
+                        fprintf(stderr, "c6c: 非目标文件输入：'%s'\n", nm2);
+                }
                 diag_error_plain("把 .o 和源文件混在一起给不行：先分别 -c，再一次链接");
                 return -1;
             }
-            if (O.mode != M_EXE) {
+            if (O.mode != M_EXE && !(O.partial && O.mode == M_OBJ)) {
                 diag_error_plain("链接 .o 时不能用 -c/-E/-fsyntax-only/-run");
                 return -1;
             }
@@ -935,7 +1236,43 @@ static int parse_args(int argc, char **argv)
         if (O.mode == M_RUN)
             O.mode = M_EXE;
     }
+    if (C6_IFACE_EMIT_PATH && O.mode != M_OBJ) {
+        diag_error_plain("--emit-iface 只能和 -c 一起用");
+        return -1;
+    }
     return 0;
+}
+
+/* --emit-iface 编出的模块 .o 带一个 weak 标记符号；纯 .o 链接看到它就
+ * 放开未定义符号（err() 那套 __tcc_err_* 和 libc 调用由最终链接的运行时
+ * 补齐）。不带标记的普通 .o 仍按原来的严格口径报未定义符号。 */
+#define C6C_IFACE_MARK "__c6c_iface_module"
+
+static int c6c_has_iface_mark(const char *path)
+{
+    FILE *fp = NULL;
+    char *buf = NULL;
+    size_t n = 0, cap = 1u << 20;
+    size_t i = 0, mlen = strlen(C6C_IFACE_MARK);
+    int found = 0;
+
+    fp = fopen(path, "rb");
+    if (!fp)
+        return 0;
+    buf = (char *)malloc(cap);
+    if (!buf) {
+        fclose(fp);
+        return 0;
+    }
+    n = fread(buf, 1, cap, fp);
+    fclose(fp);
+    for (i = 0; i + mlen <= n; i++)
+        if (memcmp(buf + i, C6C_IFACE_MARK, mlen) == 0) {
+            found = 1;
+            break;
+        }
+    free(buf);
+    return found;
 }
 
 static char C6C_SELF_DIR[512];
@@ -1120,7 +1457,14 @@ int main(int argc, char **argv)
 
     if (argc > 0 && argv[0] && argv[0][0]) {
         progname = argv[0];
-        C6C_ARGV0 = argv[0];
+        /* 32 位链接（`-m elf_i386`）：c6c 还没有 ELF32 输出，整条命令交给
+     * 系统 ld（as-wrapper 同款兜底，docs 516）。 */
+    if (O.delegate_ld) {
+        execvp("ld", argv + 1);
+        perror("c6c: exec ld");
+        return 127;
+    }
+    C6C_ARGV0 = argv[0];
     }
     {
         int pmrc = (argc >= 2) ? pm_dispatch(argc, argv) : PM_NOT_SUB;
@@ -1129,12 +1473,49 @@ int main(int argc, char **argv)
     }
     if (parse_args(argc, argv) < 0)
         return 2;
+    if (O.wa_version) {
+        /* 假装自己是 GNU as：内核 scripts/as-version.sh 只取第一行、
+         * 按空格切词，要求 $1=GNU、$2=assembler，版本取最后一个字段。 */
+        printf("GNU assembler (GNU Binutils) 2.42\n");
+        return 0;
+    }
+    setup_self_dir(argv[0]);
+    setup_incdirs();
+    if (O.pfn) {
+        /* gcc 的 `-print-file-name=<x>`。内核拿 `include` 去拼 `-isystem`
+         *（c6c 的 stddef.h/stdarg.h 就从这里进内核编译），拿 `plugin` 探
+         * GCC 插件目录——找不到就把名字原样打回，等于禁用 GCC_PLUGINS。 */
+        if (strcmp(O.pfn, "include") == 0) {
+            static const char *const sub[3] = {
+                "/include", "/../include", "/../lib/c6/include"
+            };
+            char dir[640] = {0};
+            char probe[704] = {0};
+            int k = 0;
+
+            for (k = 0; k < 3; k++) {
+                snprintf(dir, sizeof(dir), "%s%s", C6C_SELF_DIR, sub[k]);
+                snprintf(probe, sizeof(probe), "%s/stddef.h", dir);
+                if (access(probe, F_OK) == 0) {
+                    char real[PATH_MAX] = {0};
+
+                    /* 必须是**绝对路径**：kbuild 会把这条结果拼进 -isystem，
+                     * 而它在内核树里跑，相对路径会被解析到树里去。 */
+                    if (realpath(dir, real))
+                        printf("%s\n", real);
+                    else
+                        printf("%s\n", dir);
+                    return 0;
+                }
+            }
+        }
+        printf("%s\n", O.pfn);
+        return 0;
+    }
     if (O.nfiles == 0) {
         usage(stderr);
         return 2;
     }
-    setup_self_dir(argv[0]);
-    setup_incdirs();
 
     switch (O.mode) {
     case M_LINK: {
@@ -1152,13 +1533,34 @@ int main(int argc, char **argv)
         ld_set_shared(O.so_out);
         for (i = 0; i < O.nfiles && n < MAX_SRC; i++)
             files[n++] = O.files[i];
+        /* 模块 .o（--emit-iface 产物）里的 err()/libc 调用留给最终链接的
+         * 运行时；看到标记就按 allow-undefined 处理，普通 .o 不受影响。 */
+        for (i = 0; i < n; i++) {
+            if (c6c_has_iface_mark(files[i])) {
+                ld_set_allow_undef(1);
+                break;
+            }
+        }
+        /* build --modules 已经把 rt.c6 编成 _c6rt.o 加进来了：这时 UND
+         * 必须真解析，不能按 0 吞掉（否则 8000 多个 libc 调用全变空指针，
+         * 产物只有基线 1/6 大小、一运行就段错误）。 */
+        for (i = 0; i < n; i++) {
+            const char *base = strrchr(files[i], '/');
+
+            base = base ? base + 1 : files[i];
+            if (strcmp(base, "_c6rt.o") == 0) {
+                ld_set_allow_undef(O.allow_undef);
+                break;
+            }
+        }
 
         /* 多 TU 链接（kbuild 的 host-cmulti）不像单 TU M_EXE 那样自动带
          * 运行时，于是 malloc/printf 全未定义。这里把 rt.c6 临时编成 .o
          * 追加进链接输入——用 fork/exec 自调用编译，隔离全局编译状态。
          * -nostdlib（内核链接）或 -shared（动态库）时不加；找不到 rt.c6
          * 就退回原行为，不阻塞纯 .o 链接。 */
-        if (getenv("C6C_LINK_WITH_RT") && !O.nostdlib && !O.so_out &&
+        if ((getenv("C6C_LINK_WITH_RT") || O.host_tools) && !O.nostdlib
+            && !O.so_out &&
             n > 0 && n < MAX_SRC && C6C_ARGV0) {
             snprintf(rtpath, sizeof(rtpath), "%s/../lib/rt.c6", C6C_SELF_DIR);
             if (access(rtpath, R_OK) == 0) {
@@ -1188,16 +1590,25 @@ int main(int argc, char **argv)
                 }
             }
         }
+        if (O.ld_script_set && C6C_LD_SCRIPT)
+            return ld_script_link(files, n, out, C6C_LD_SCRIPT);
+        if (O.partial)
+            return ld_partial(files, n, out);
         return ld_link(files, n, out);
     }
     case M_OBJ:
     case M_EXE:
     case M_RUN:
     case M_ASM: {
+        /* `-S`（M_ASM）的消费者是 kbuild 取偏移量：`\n.ascii "->SYM …"` 就写在
+         * 没人调用的 static 函数里，可达性裁剪会把它们删掉。这里在解析开始前
+         * 就把旋钮关掉（放在 case 里是为了在模式已经定下来之后再赋值）。 */
+        PA_NO_DCE = (O.mode == M_ASM);
         /* M_OBJ 出 ET_REL（真正的 .o，可重定位，见 obj.c6）；M_EXE / M_RUN 出
          * 可直接执行的静态 ELF。 */
         SrcFile *sf = NULL;
         char objname[512] = {0};
+        char rtpath[1024] = {0};   /* --use-iface 时临时的运行时声明接口 */
         const char *out = O.out ? O.out : "a.out";
         /* -run 和"没给 -o 的 -test"都走临时 ELF：编完就地 exec，退出码照抄 */
         int tmp_out = (O.mode == M_RUN) || (O.test && !O.out);
@@ -1220,7 +1631,31 @@ int main(int argc, char **argv)
             diag_error_plain("-c 一次只编一个源文件（多个输入请分别出 .o）");
             return 2;
         }
-        pa_set_reloc(O.mode == M_OBJ);
+        /* `.S` 走独立的纯数据汇编器（src/asms.c6）。它不做指令编码，
+         * 只覆盖 .incbin/.long/.section 这类文件 —— 正好是 bzImage 包装层
+         * 的两个 piggy 文件。编不了会明确报错，不静默出错。 */
+        if (O.mode == M_OBJ && O.nfiles == 1 && O.files[0]) {
+            const char *fn2 = O.files[0];
+            size_t ln2 = strlen(fn2);
+
+            if (ln2 > 2 && ((fn2[ln2 - 2] == '.' && fn2[ln2 - 1] == 'S')
+                            || (fn2[ln2 - 2] == '.' && fn2[ln2 - 1] == 's')
+                            || (fn2[ln2 - 2] == '.' && fn2[ln2 - 1] == 'i'))) {
+                extern int asms_compile(const char *src, const char *out);
+                extern void asms_def_cmdline(const char *spec);
+                int di2 = 0;
+
+                /* 把 -D 传进 .S 汇编器的常量表（PAGE_SIZE 之类来自头文件，
+                 * 汇编器不做预处理，只能由命令行给）。 */
+                for (di2 = 0; di2 < O.ndefs; di2++)
+                    asms_def_cmdline(O.defs[di2]);
+                rc = asms_compile(fn2, out);
+                PA_QUIET_OUT = 0;
+                return rc;
+            }
+        }
+        /* `-S` 也一样：只出汇编文本，没有 main 是正常的。 */
+        pa_set_reloc(O.mode == M_OBJ || O.mode == M_ASM);
         pa_set_bcheck(O.bcheck);
         ir_set_opt(O.olevel);
         if (O.debug) {
@@ -1251,8 +1686,10 @@ int main(int argc, char **argv)
             rc = pa_begin_multi(out, argv[0],
                                 (O.mode == M_EXE || O.mode == M_RUN || O.mode == M_ASM
                                  || tmp_out) && !O.nostdlib);
+            macro_snapshot();          /* 多 TU 基线：每个源文件独立预处理 */
             for (fi = 0; rc == 0 && fi < O.nfiles; fi++) {
                 pp_reset();
+                macro_restore();       /* 上一个 TU 头里定义的宏不漏进来 */
                 sf = src_load(O.files[fi]);
                 if (!sf) {
                     diag_error_plain("打不开源文件 '%s'", O.files[fi]);
@@ -1286,6 +1723,35 @@ int main(int argc, char **argv)
                 return 2;
             }
             pp_push_file(sf, -1);
+            /* 模块 .o 的链接标记（weak，多个模块不冲突）。后进先出：
+             * 压在源文件之后，它会排在模块源码前面展开。 */
+            if (C6_IFACE_MODULE_OBJ)
+                pp_push_synth_file(src_synthetic("<iface module mark>",
+                    "__attribute__((weak)) int " C6C_IFACE_MARK " = 1;\n"));
+            /* `-c` 不挂自带运行时 lib/rt.c6，可模块源码照样用它的声明：
+             * libc 原型（snprintf）、c6 内建（c6_io / __c6_co_wait）和事件
+             * 常量（C6_CO_EV_*）。缓存的 .c6i 只重放模块自己的 import，
+             * 所以这些名字在 --use-iface 下全成了"未声明的标识符"。
+             * 这里把 rt.c6 剥成纯声明接口（函数体/初始化器都丢掉），压到
+             * TU 最前面：只有声明，不给每个模块 .o 添一份运行时代码。 */
+            if (C6_IFACE_USE && C6_IFACE_EMIT_PATH) {
+                const char *ep = C6_IFACE_EMIT_PATH;
+                const char *slash = strrchr(ep, '/');
+                size_t dn = slash ? (size_t)(slash - ep) : 0;
+                const char *rtsrc = find_runtime(argv[0]);
+                SrcFile *rtf = rtsrc ? src_load(rtsrc) : NULL;
+
+                if (rtf && dn + 64 < sizeof(rtpath)) {
+                    snprintf(rtpath, sizeof(rtpath), "%.*s/_c6rt_%d.c6i",
+                             (int)dn, ep, (int)getpid());
+                    if (iface_emit(rtf, rtpath) == 0) {
+                        SrcFile *rif = src_load(rtpath);
+
+                        if (rif)
+                            pp_push_synth_file(rif);
+                    }
+                }
+            }
             /* 压栈是后进先出：源文件压完之后再压 -include，它们才会排在
              * 源文件**前面**展开（见 push_forceincs 的注释）。 */
             if (push_forceincs() != 0) {
@@ -1298,6 +1764,11 @@ int main(int argc, char **argv)
             rc = pa_compile_ex(out, argv[0],
                                (O.mode == M_EXE || O.mode == M_RUN || O.mode == M_ASM
                                 || tmp_out) && !O.nostdlib);
+            /* -c --emit-iface：编译成功后再写接口；失败时留给下次构建重试。 */
+            if (rc == 0 && C6_IFACE_EMIT_PATH && sf)
+                rc = iface_emit(sf, C6_IFACE_EMIT_PATH);
+            if (rtpath[0])
+                unlink(rtpath);
         }
         PA_QUIET_OUT = 0;
         if (O.verbose)
@@ -1421,11 +1892,24 @@ int main(int argc, char **argv)
         return 0;
     }
     if (O.mode == M_E) {
+        if (O.out) {
+            OUT_FD = open(O.out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (OUT_FD < 0) {
+                fprintf(stderr, "c6c: 打不开输出文件 '%s'\n", O.out);
+                return 1;
+            }
+        }
         for (i = 0; i < O.nfiles; i++) {
             pp_reset();
             emit_one(O.files[i]);
         }
         out_flush(&OUTBUF);
+        if (OUT_FD > 1) {
+            close(OUT_FD);
+            OUT_FD = 1;
+        }
+        if (O.depfile)
+            emit_depfile(O.depfile);
     } else {
         for (i = 0; i < O.nfiles; i++) {
             pp_reset();

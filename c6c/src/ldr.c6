@@ -1,0 +1,1599 @@
+/* ldr.c6 —— `c6c -r`：**部分链接**（partial link），输出一个 ET_REL
+ *
+ * 为什么要有它：kbuild 里唯一一次 `ld -r` 是
+ *     $(LD) -r -o vmlinux.o --whole-archive vmlinux.a
+ * 它把几千个 .o 拼成一个大 .o（不解析最终地址、不动绝对重定位）。
+ * 这一步用 GNU ld 的地方，c6c 自己也能做——本文件就是那条路。
+ *
+ * 和 ld_link()（出 ET_EXEC/ET_DYN）的区别：
+ *   * 输出是 ET_REL：每个输出段保留自己的符号与重定位，地址留到最终链接；
+ *   * 段**按名字**归并（不是把 .text.* 一律并进 .text）——内核的
+ *     vmlinux.lds 要按 `*(.entry.text)` / `*(.altinstructions)` 精确取段，
+ *     名字不能改写；
+ *   * 全局符号只做"谁定义"的解析（强/弱），不填地址；本地符号重编号，
+ *     `st_value` 平移到输出段内偏移；
+ *   * 重定位保留并**修正 addend**：
+ *       PC 相对：A' = A - S_off + P_off（S_off/P_off 是符号所在段/引用点
+ *       所在段在输出段里的起点）；
+ *       绝对：A' = A（符号 st_value 已经平移过了）；
+ *     同段（引用点与目标在**同一个输入段**）的 PC 相对引用可以就地折算，
+ *     连重定位都不用发——GNU ld 也是这么做的。
+ *
+ * 不做（和 GNU ld -r 的差异，够内核用）：.group/COMDAT 去重、TLS 段归并、
+ * `--gc-sections`。段里遇到 SHT_GROUP 直接跳过。
+ */
+
+#define LDR_MAXSEC   65536
+#define LDR_SHF_EXCLUDE 0x80000000u
+#define LDR_SHT_PROGBITS 1u
+#define LDR_SHT_SYMTAB 2u
+#define LDR_SHT_STRTAB 3u
+#define LDR_SHT_RELA 4u
+#define LDR_SHT_NOBITS 8u
+#define LDR_SHT_GROUP 17u
+#define LDR_SHN_ABS 0xfff1u
+#define LDR_STT_NOTYPE 0
+#define LDR_STT_OBJECT 1
+#define LDR_STT_FUNC 2
+#define LDR_STT_SECTION 3
+#define LDR_STT_FILE 4
+/* main.c6 里按"逐文件"语义记的 `--whole-archive` 状态（docs 524）*/
+extern int C6C_WHOLE[];
+extern int C6C_NWHOLE;
+extern const char *C6C_UNDEF[];
+extern int C6C_NUNDEF;
+
+#define LDR_STB_LOCAL 0
+#define LDR_STB_GLOBAL 1
+#define LDR_STB_WEAK 2
+
+typedef struct LdrRel {
+    u64 off;        /* 输出段内偏移 */
+    u32 sym;        /* 输出符号表下标 */
+    u32 type;
+    i64 add;
+} LdrRel;
+
+typedef struct LdrSec {
+    char name[96];
+    u32 type;
+    u64 flags;
+    u64 align;
+    u64 entsize;
+    u64 size;               /* 累计大小（含输入对齐填充）*/
+    ObjBuf data;            /* PROGBITS 内容（NOBITS 不用）*/
+    int nobits;
+    LdrRel *rel;
+    u32 nrel;
+    u32 caprel;
+    u32 out_index;          /* 最终 ELF 段号 */
+    int hasrel;             /* 有 `.rela<名字>` 指向它（GNU ld 就不合并这种段）*/
+    u32 name_off;           /* .shstrtab 里的偏移 */
+} LdrSec;
+
+typedef struct LdrSym {
+    const char *name;       /* NULL = 段符号 */
+    u64 value;
+    u64 size;
+    u32 shndx;
+    u8 type;
+    u8 bind;
+} LdrSym;
+
+static LdrSec LDR_SEC[LDR_MAXSEC];
+static u32 LDR_NSEC;
+static int LDR_ON;
+static LdrSym *LDR_SYM;
+static u32 LDR_NSYM;
+static u32 LDR_CAPSYM;
+static ObjBuf LDR_STR;      /* .strtab */
+static ObjBuf LDR_SHSTR;    /* .shstrtab */
+static u32 LDR_RELA_NAME_OFF[LDR_MAXSEC];
+static u32 LDR_SYMTAB_NAME_OFF;
+static u32 LDR_STRTAB_NAME_OFF;
+static u32 LDR_SHSTRTAB_NAME_OFF;
+
+/* 每个输入对象：段→输出段、符号→输出符号 */
+#define LDR_MAXAR 64
+#define LDR_MAXMEM 65536
+static int LDR_AR_NAR[LDR_MAXAR];
+static int LDR_AR_BASE[LDR_MAXAR];
+static int LDR_AR_WHOLE[LDR_MAXAR];
+static const char *LDR_MEM_PATH[LDR_MAXMEM];
+static unsigned char LDR_MEM_PULLED[LDR_MAXMEM];
+
+static u16 *LDR_SECOUT[LD_MAXOBJ];
+static u32 *LDR_SECOFF[LD_MAXOBJ];   /* 输入段在输出段里的起点 */
+static u32 *LDR_SYMOUT[LD_MAXOBJ];   /* 输入符号 → 输出符号下标 + 1 */
+
+static void ld_set_partial(int on) { LDR_ON = on; }
+
+/* .strtab / .shstrtab 里加名字（简单去重，线性扫描够用：内核 vmlinux.o
+ * 也就几千个名字）*/
+static u32 ldr_addstr(ObjBuf *b, const char *s)
+{
+    u32 i = 0;
+
+    if (!s || !s[0])
+        return 0;
+    if (b->n) {
+        for (i = 0; i < b->n;) {
+            const char *q = (const char *)b->p + i;
+
+            if (strcmp(q, s) == 0)
+                return i;
+            i += (u32)strlen(q) + 1u;
+        }
+    } else {
+        ob_u8(b, 0);            /* 偏移 0 必须是空串 */
+    }
+    i = b->n;
+    ob_copy(b, (const u8 *)s, (u32)strlen(s) + 1u);
+    return i;
+}
+
+static int ldr_skip_name(const char *nm)
+{
+    if (nm[0] == 0)
+        return 1;
+    if (strncmp(nm, ".rela", 5) == 0 || strncmp(nm, ".rel.", 5) == 0)
+        return 1;
+    if (strcmp(nm, ".symtab") == 0 || strcmp(nm, ".strtab") == 0
+        || strcmp(nm, ".shstrtab") == 0)
+        return 1;
+    if (strncmp(nm, ".comment", 8) == 0)
+        return 1;
+    /* GNU ld -r 不保留 `.note.gnu.property`（内核的 C 对象由 c6c 编出来时
+     * 每个都带一份，合计 0x16ba0，会让最终 `.notes` 白胖一个数量级）。
+     * 其余 note（`.note.Linux`/`.note.GNU-stack`）照旧保留。 */
+    if (strncmp(nm, ".note.gnu.property", 18) == 0)
+        return 1;
+    if (strncmp(nm, ".debug", 6) == 0 || strncmp(nm, ".llvm", 5) == 0)
+        return 1;
+    if (strncmp(nm, ".eh_frame", 9) == 0)
+        return 1;
+    /* **`.discard.*` 必须保留**：objtool 在 vmlinux.o 阶段靠它们拿注解
+     *（`.discard.return_sites` / `.discard.unwind_hints` /
+     * `.discard.annotate_*` 等）。GNU ld -r 也是原样保留（12 个），
+     * 以前按"反正会被丢弃"跳过了，objtool 直接报
+     * `paravirt confusion` / `unannotated intra-function call`（docs 506）。 */
+    return 0;
+}
+
+static int ldr_find_sec(const char *nm, u32 ty, u64 flags)
+{
+    u32 i = 0;
+
+    /* **只按名字归并**（GNU ld 的规矩）：同一个段名在不同 .o 里 flags/type
+     * 可能不一样（`.discard.annotate_insn` 有的带 SHF_EXCLUDE、`.data` 有的
+     * 是 NOBITS）。以前把 flags/type 也当键，结果同一名字被拆成好几个输出
+     * 段：`.discard.annotate_insn` 只剩一小块（objtool 拿不到注解，报 728 条
+     * warning）、`.altinstructions`/`.data` 也被劈开（docs 506）。 */
+    for (i = 0; i < LDR_NSEC; i++) {
+        if (strcmp(LDR_SEC[i].name, nm) != 0)
+            continue;
+        LDR_SEC[i].flags |= flags;
+        if (ty == LDR_SHT_PROGBITS || ty == 0u) {
+            if (LDR_SEC[i].type == LDR_SHT_NOBITS || LDR_SEC[i].nobits) {
+                LDR_SEC[i].nobits = 0;
+                LDR_SEC[i].type = LDR_SHT_PROGBITS;
+            }
+        }
+        return (int)i;
+    }
+    if (LDR_NSEC >= LDR_MAXSEC)
+        return -1;
+    memset(&LDR_SEC[LDR_NSEC], 0, sizeof(LDR_SEC[LDR_NSEC]));
+    snprintf(LDR_SEC[LDR_NSEC].name, sizeof(LDR_SEC[LDR_NSEC].name), "%s", nm);
+    LDR_SEC[LDR_NSEC].type = ty;
+    LDR_SEC[LDR_NSEC].nobits = (ty == LDR_SHT_NOBITS);
+    LDR_SEC[LDR_NSEC].flags = flags;
+    LDR_SEC[LDR_NSEC].align = 1;
+    return (int)LDR_NSEC++;
+}
+
+static void ldr_sec_room(LdrSec *s, u32 need)
+{
+    u32 ncap = s->caprel ? s->caprel * 2u : 64u;
+
+    if (need <= s->caprel)
+        return;
+    while (ncap < need)
+        ncap *= 2u;
+    s->rel = (LdrRel *)realloc(s->rel, (size_t)ncap * sizeof(LdrRel));
+    if (!s->rel) {
+        fprintf(stderr, "c6c: 内存不足（重定位表）\n");
+        exit(2);
+    }
+    s->caprel = ncap;
+}
+
+static void ldr_rel_add(LdrSec *s, u64 off, u32 sym, u32 type, i64 add)
+{
+    ldr_sec_room(s, s->nrel + 1u);
+    s->rel[s->nrel].off = off;
+    s->rel[s->nrel].sym = sym;
+    s->rel[s->nrel].type = type;
+    s->rel[s->nrel].add = add;
+    s->nrel++;
+}
+
+static LdrSym *ldr_sym_room(u32 need)
+{
+    u32 ncap = LDR_CAPSYM ? LDR_CAPSYM : 4096u;
+
+    if (need <= LDR_CAPSYM)
+        return &LDR_SYM[need - 1u];
+    while (ncap < need)
+        ncap *= 2u;
+    LDR_SYM = (LdrSym *)realloc(LDR_SYM, (size_t)ncap * sizeof(LdrSym));
+    if (!LDR_SYM) {
+        fprintf(stderr, "c6c: 内存不足（符号表）\n");
+        exit(2);
+    }
+    LDR_CAPSYM = ncap;
+    return &LDR_SYM[need - 1u];
+}
+
+/* 加一个符号，返回下标 */
+static u32 ldr_sym_add(const char *name, u64 value, u64 size, u32 shndx,
+                       u8 type, u8 bind)
+{
+    LdrSym *s = NULL;
+
+    ldr_sym_room(LDR_NSYM + 1u);
+    s = &LDR_SYM[LDR_NSYM];
+    s->name = name;
+    s->value = value;
+    s->size = size;
+    s->shndx = shndx;
+    s->type = type;
+    s->bind = bind;
+    return LDR_NSYM++;
+}
+
+/* 某个输入段在输出里的"段号"（1 起）；没归并返回 0 */
+static u32 ldr_outsec_of(int obj, u32 shndx)
+{
+    LdObj *o = &LD_O[obj];
+
+    if (shndx == 0 || shndx >= o->shnum)
+        return 0;
+    if (!LDR_SECOUT[obj])
+        return 0;
+    if (LDR_SECOUT[obj][shndx] == 0xffffu)
+        return 0;
+    return LDR_SEC[LDR_SECOUT[obj][shndx]].out_index;
+}
+
+/* 输入段 → 归并段下标（0 起；0xffffffff = 没归并）。`-T` 用。 */
+static u32 ldr_outsec_index_of(int obj, u32 shndx)
+{
+    if (obj < 0 || obj >= LD_NOBJ || !LDR_SECOUT[obj])
+        return 0xffffffffu;
+    if (shndx == 0 || shndx >= LD_O[obj].shnum)
+        return 0xffffffffu;
+    if (LDR_SECOUT[obj][shndx] == 0xffffu)
+        return 0xffffffffu;
+    return (u32)LDR_SECOUT[obj][shndx];
+}
+
+static u32 ldr_secoff_of(int obj, u32 shndx)
+{
+    LdObj *o = &LD_O[obj];
+
+    if (shndx == 0 || shndx >= o->shnum || !LDR_SECOFF[obj])
+        return 0;
+    return LDR_SECOFF[obj][shndx];
+}
+
+/* PC 相对的重定位类型（addend 要按段起点修正）*/
+static int ldr_is_pcrel(u32 t)
+{
+    return (t == 2u || t == 4u || t == 9u || t == 13u || t == 15u
+            || t == 41u || t == 42u);
+}
+
+/* 现场折算：PC 相对 + 目标与引用点在同一输入段 → 直接写值、不留重定位 */
+static int ldr_foldable(LdObj *o, u32 site_shndx, u32 symidx, u32 type,
+                        i64 *val)
+{
+    u32 symoff = (u32)ld_rd64(o->img, o->shoff + o->symtab * 64u + 24);
+    u32 sb = symoff + symidx * 24u;
+    u8 info = o->img[sb + 4];
+    u8 bind = (u8)(info >> 4);
+    u8 ty = (u8)(info & 0x0fu);
+    u16 shndx = ld_rd16(o->img, sb + 6);
+    u64 v = ld_rd64(o->img, sb + 8);
+
+    (void)val;
+    if (!ldr_is_pcrel(type))
+        return 0;
+    if (type != 2u && type != 4u && type != 13u && type != 15u)
+        return 0;
+    if (bind != LDR_STB_LOCAL && ty != LDR_STT_SECTION)
+        return 0;
+    if (shndx != site_shndx)
+        return 0;
+    *val = (i64)v;
+    return 1;
+}
+
+/* ---- `ar`（thin）归档展开：kbuild 的 vmlinux.a 是 `ar crsT` 出来的
+ * thin archive，成员是**路径**。`--whole-archive` 时全要。 ---- */
+static int ldr_is_ar(const char *path, int *thin)
+{
+    FILE *f = fopen(path, "rb");
+    char m[8] = {0};
+
+    if (!f)
+        return 0;
+    if (fread(m, 1, 8, f) != 8) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    if (memcmp(m, "!<thin>", 7) == 0) {
+        *thin = 1;
+        return 1;
+    }
+    if (memcmp(m, "!<arch>", 7) == 0) {
+        *thin = 0;
+        return 1;
+    }
+    return 0;
+}
+
+
+/* ---- 归档按需加载（docs 524）----
+ * GNU ld 对**不在** `--whole-archive` 里的 .a 是按需取成员的：只有某个成员
+ * 定义了"当前仍未定义"的符号时才把它拉进来。kbuild 的压缩内核链接
+ *    ld -pie -T arch/x86/boot/compressed/vmlinux.lds … ${vmlinux-libs-y}
+ * 就靠这一点：`kaslr.o` 的 get_option 压住 EFI stub 里同名的定义。
+ * 我们以前整包全取 → "重复定义 get_option" ✗。 */
+
+#define LDR_HSH_BITS 18
+#define LDR_HSH_SIZE (1u << LDR_HSH_BITS)
+
+static const char **LDR_HKEY;
+static unsigned char *LDR_HST;   /* 1 = 已有定义，2 = 被引用但还没定义 */
+
+static u32 ldr_hsh(const char *s)
+{
+    u64 h = 1469598103934665603ull;
+
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 1099511628211ull;
+    }
+    return (u32)(h & (LDR_HSH_SIZE - 1u));
+}
+
+static int ldr_hsh_find(const char *name, int create)
+{
+    u32 i = ldr_hsh(name);
+    u32 n = 0;
+
+    for (n = 0; n < LDR_HSH_SIZE; n++) {
+        u32 k = (i + n) & (LDR_HSH_SIZE - 1u);
+
+        if (!LDR_HKEY[k])
+            return create ? (int)k : -1;
+        if (strcmp(LDR_HKEY[k], name) == 0)
+            return (int)k;
+    }
+    return -1;
+}
+
+static void ldr_hsh_note(const char *name, int defined)
+{
+    int k = 0;
+
+    if (!name || !name[0])
+        return;
+    k = ldr_hsh_find(name, 1);
+    if (k < 0)
+        return;
+    if (!LDR_HKEY[k]) {
+        LDR_HKEY[k] = name;
+        LDR_HST[k] = (unsigned char)(defined ? 1 : 2);
+        return;
+    }
+    if (defined)
+        LDR_HST[k] = 1;
+}
+
+static int ldr_hsh_undef(const char *name)
+{
+    int k = 0;
+
+    if (!name || !name[0])
+        return 0;
+    k = ldr_hsh_find(name, 0);
+    return (k >= 0 && LDR_HST[k] == 2) ? 1 : 0;
+}
+
+/* 扫一个目标文件的符号表：note=1 把引用/定义登记进哈希；probe=1 只回答
+ * "它定义的符号里有没有当前还没定义的"（用于决定要不要拉这个成员）。 */
+static int ldr_note_obj(const char *path, int note, int probe)
+{
+    LdObj t = {0};
+    const char *str = NULL;
+    u32 symoff = 0;
+    int hit = 0;
+    u32 i = 0;
+
+    if (ld_load(&t, path))
+        return -1;
+    if (t.symtab && t.nsym && t.strtab < t.shnum) {
+        symoff = (u32)ld_rd64(t.img, t.shoff + t.symtab * 64u + 24);
+        str = (const char *)(t.img
+                             + ld_rd64(t.img, t.shoff + t.strtab * 64u + 24));
+        for (i = 1; i < t.nsym; i++) {
+            u32 sb = symoff + i * 24u;
+            u8 info = t.img[sb + 4];
+            u8 bind = (u8)(info >> 4);
+            u32 noff = ld_rd32(t.img, sb);
+            u16 shndx = ld_rd16(t.img, sb + 6);
+            const char *nm = str + noff;
+
+            if (bind == LDR_STB_LOCAL || !nm[0])
+                continue;
+            if (shndx == 0) {
+                if (note && !probe) {
+                    char *cr = (char *)malloc(strlen(nm) + 1);
+
+                    if (!cr)
+                        return -1;
+                    strcpy(cr, nm);
+                    ldr_hsh_note(cr, 0);
+                }
+                continue;
+            }
+            if (probe && ldr_hsh_undef(nm))
+                hit = 1;
+            if (note) {
+                /* 名字必须活过 t.img 的 free：拷一份再登记 */
+                char *cp = (char *)malloc(strlen(nm) + 1);
+
+                if (!cp)
+                    return -1;
+                strcpy(cp, nm);
+                ldr_hsh_note(cp, 1);
+            }
+        }
+    }
+    free(t.img);
+    return hit;
+}
+
+/* 列出一个 (thin) 归档的成员路径 */
+static int ldr_ar_members(const char *ar, char ***outp, int *outnp)
+{
+    FILE *f = NULL;
+    u32 len = 0;
+    char *img = NULL;
+    char dir[1024] = {0};
+    char **v = NULL;
+    int n = 0;
+    int cap = 0;
+    u32 p = 8u;
+    char *nt = NULL;
+    char *nt_end = NULL;
+
+    memset(dir, 0, sizeof(dir));
+    f = fopen(ar, "rb");
+    if (!f) {
+        fprintf(stderr, "c6c: 打不开归档 %s\n", ar);
+        return 1;
+    }
+    fseek(f, 0, SEEK_END);
+    len = (u32)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    img = (char *)malloc(len + 2);
+    if (!img || fread(img, 1, len, f) != len) {
+        fprintf(stderr, "c6c: 读不了归档 %s\n", ar);
+        if (img)
+            free(img);
+        fclose(f);
+        return 1;
+    }
+    fclose(f);
+    img[len] = 0;
+    snprintf(dir, sizeof(dir), "%s", ar);
+    {
+        char *sl = strrchr(dir, '/');
+
+        if (sl)
+            sl[1] = 0;
+        else
+            dir[0] = 0;
+    }
+    while (p + 60u <= len) {
+        char *h = img + p;
+        u32 size = 0;
+        u32 q = 0;
+        char name[1024] = {0};
+        int embedded = 0;
+        int named = 0;
+
+        if (h[58] != '`' || h[59] != '\n')
+            break;
+        for (q = 48; q < 58; q++)
+            if (h[q] >= '0' && h[q] <= '9')
+                size = size * 10u + (u32)(h[q] - '0');
+        for (q = 0; q < 16 && h[q] && h[q] != ' '; q++)
+            name[q] = h[q];
+        name[q] = 0;
+        embedded = (name[0] == '/' && (name[1] == 0 || name[1] == '/'));
+        if (name[0] == '/' && name[1] == '/') {
+            nt = h + 60;
+            nt_end = h + 60 + size;
+        } else if (name[0] == '/' && name[1] == 0) {
+            /* 符号索引，跳过 */
+        } else if (name[0] == '/' && name[1] >= '0' && name[1] <= '9') {
+            u32 noff = (u32)atoi(name + 1);
+
+            if (nt && nt + noff < nt_end) {
+                char ln[1024] = {0};
+                u32 z = 0;
+
+                while (nt + noff + z < nt_end && nt[noff + z]
+                       && nt[noff + z] != '\n' && z + 1 < sizeof(ln)) {
+                    ln[z] = nt[noff + z];
+                    z++;
+                }
+                ln[z] = 0;
+                if (z && ln[z - 1] == '/')
+                    ln[z - 1] = 0;
+                snprintf(name, sizeof(name), "%s", ln);
+                named = 1;
+            }
+        } else {
+            u32 e = (u32)strlen(name);
+
+            if (e && name[e - 1] == '/')
+                name[e - 1] = 0;
+        }
+        if (name[0] && (named || name[0] != '/')) {
+            char full[2048] = {0};
+            char *cp = NULL;
+
+            if (name[0] == '/' || access(name, R_OK) == 0)
+                snprintf(full, sizeof(full), "%s", name);
+            else
+                snprintf(full, sizeof(full), "%s%s", dir, name);
+            cp = (char *)malloc(strlen(full) + 1);
+            if (!cp) {
+                free(img);
+                return 1;
+            }
+            strcpy(cp, full);
+            if (n >= cap) {
+                cap = cap ? cap * 2 : 64;
+                v = (char **)realloc(v, (size_t)cap * sizeof(char *));
+                if (!v) {
+                    free(img);
+                    return 1;
+                }
+            }
+            v[n++] = cp;
+        }
+        p += 60u + (embedded ? size : 0u);
+        if (p & 1u)
+            p++;
+    }
+    free(img);
+    *outp = v;
+    *outnp = n;
+    return 0;
+}
+
+/* 混合展开：whole 的归档全要，其余按需（多轮直到不动）*/
+static int ldr_expand_mixed(const char **files, int nfiles,
+                            const char ***outp, int *outnp)
+{
+    const char **v = NULL;
+    int cap = nfiles + 4096;
+    int n = 0;
+    int k = 0;
+    int nar = 0;
+    int ambase = 0;
+    int rc = 0;
+
+    v = (const char **)calloc((size_t)cap, sizeof(char *));
+    LDR_HKEY = (const char **)calloc(LDR_HSH_SIZE, sizeof(char *));
+    LDR_HST = (unsigned char *)calloc(LDR_HSH_SIZE, 1u);
+    if (!v || !LDR_HKEY || !LDR_HST) {
+        rc = 1;
+        goto out;
+    }
+    /* `-u sym`：先把这些符号记成"未定义"，逼按需加载把它们拉进来 */
+    {
+        int u = 0;
+
+        for (u = 0; u < C6C_NUNDEF; u++) {
+            char *cp = (char *)malloc(strlen(C6C_UNDEF[u]) + 1);
+
+            if (!cp) {
+                rc = 1;
+                goto out;
+            }
+            strcpy(cp, C6C_UNDEF[u]);
+            ldr_hsh_note(cp, 0);
+        }
+    }
+    /* 先算非归档输入，登记它们的引用/定义 */
+    for (k = 0; k < nfiles; k++) {
+        int thin = 0;
+
+        if (ldr_is_ar(files[k], &thin))
+            continue;
+        v[n++] = files[k];
+        if (ldr_note_obj(files[k], 1, 0) < 0) {
+            rc = 1;
+            goto out;
+        }
+    }
+    /* 归档：whole → 全拉；否则先记成员，稍后按需 */
+    for (k = 0; k < nfiles; k++) {
+        int thin = 0;
+        char **mem = NULL;
+        int nm = 0;
+        int j = 0;
+        int whole = (k < C6C_NWHOLE) ? C6C_WHOLE[k] : 1;
+
+        if (!ldr_is_ar(files[k], &thin))
+            continue;
+        if (ldr_ar_members(files[k], &mem, &nm)) {
+            rc = 1;
+            goto out;
+        }
+        if (nar >= LDR_MAXAR) {
+            fprintf(stderr, "c6c: 归档太多\n");
+            rc = 1;
+            goto out;
+        }
+        LDR_AR_NAR[nar] = nm;
+        LDR_AR_BASE[nar] = ambase;
+        LDR_AR_WHOLE[nar] = whole;
+        for (j = 0; j < nm; j++) {
+            if (ambase >= LDR_MAXMEM) {
+                fprintf(stderr, "c6c: 归档成员太多\n");
+                rc = 1;
+                goto out;
+            }
+            LDR_MEM_PATH[ambase] = mem[j];
+            LDR_MEM_PULLED[ambase] = 0;
+            ambase++;
+        }
+        free(mem);
+        nar++;
+    }
+    /* 按需：多轮扫归档成员 */
+    {
+        int changed = 0;
+
+        do {
+            changed = 0;
+            for (k = 0; k < nar; k++) {
+                int j = 0;
+
+                for (j = 0; j < LDR_AR_NAR[k]; j++) {
+                    int mi = LDR_AR_BASE[k] + j;
+
+                    if (LDR_MEM_PULLED[mi])
+                        continue;
+                    if (!LDR_AR_WHOLE[k]) {
+                        int hit = ldr_note_obj(LDR_MEM_PATH[mi], 0, 1);
+
+                        if (hit < 0) {
+                            rc = 1;
+                            goto out;
+                        }
+                        if (!hit)
+                            continue;
+                    }
+                    if (ldr_note_obj(LDR_MEM_PATH[mi], 1, 0) < 0) {
+                        rc = 1;
+                        goto out;
+                    }
+                    LDR_MEM_PULLED[mi] = 1;
+                    if (n >= cap) {
+                        cap *= 2;
+                        v = (const char **)realloc(v, (size_t)cap * sizeof(char *));
+                        if (!v) {
+                            rc = 1;
+                            goto out;
+                        }
+                    }
+                    v[n++] = LDR_MEM_PATH[mi];
+                    changed = 1;
+                }
+            }
+        } while (changed);
+    }
+    *outp = v;
+    *outnp = n;
+out:
+    return rc;
+}
+
+static int ldr_expand_inputs(const char **files, int nfiles,
+                             const char ***outp, int *outnp)
+{
+    int cap = nfiles + 64;
+    int n = 0;
+    const char **v = (const char **)calloc((size_t)cap, sizeof(char *));
+    int k = 0;
+
+    if (!v)
+        return 1;
+    for (k = 0; k < nfiles; k++) {
+        int thin = 0;
+        char *img = NULL;
+        u32 len = 0;
+        FILE *f = NULL;
+
+        if (n >= cap) {
+            cap *= 2;
+            v = (const char **)realloc(v, (size_t)cap * sizeof(char *));
+            if (!v)
+                return 1;
+        }
+        if (!ldr_is_ar(files[k], &thin)) {
+            v[n++] = files[k];
+            continue;
+        }
+        if (getenv("C6C_LDDBG"))
+            fprintf(stderr, "[ar] %s thin=%d\n", files[k], thin);
+        f = fopen(files[k], "rb");
+        if (!f) {
+            fprintf(stderr, "c6c: 打不开归档 %s\n", files[k]);
+            return 1;
+        }
+        fseek(f, 0, SEEK_END);
+        len = (u32)ftell(f);
+        fseek(f, 0, SEEK_SET);
+        img = (char *)malloc(len + 2);
+        if (!img || fread(img, 1, len, f) != len) {
+            fprintf(stderr, "c6c: 读不了归档 %s\n", files[k]);
+            fclose(f);
+            return 1;
+        }
+        fclose(f);
+        img[len] = 0;
+        {
+            u32 p = (memcmp(img, "!<thin>", 7) == 0) ? 8u : 8u;
+            char *nt = NULL;      /* // 名字表 */
+            char *nt_end = NULL;
+            char dir[512] = {0};
+
+            snprintf(dir, sizeof(dir), "%s", files[k]);
+            {
+                char *sl = strrchr(dir, '/');
+                if (sl)
+                    sl[1] = 0;
+                else
+                    dir[0] = 0;
+            }
+            while (p + 60u <= len) {
+                char *h = img + p;
+                u32 size = 0;
+                char name[64] = {0};
+                u32 q = 0;
+                u32 e = 0;
+
+                if (h[58] != '`' || h[59] != '\n')
+                    break;
+                /* size 字段是 ASCII 十进制 */
+                for (q = 48; q < 58; q++) {
+                    if (h[q] >= '0' && h[q] <= '9')
+                        size = size * 10u + (u32)(h[q] - '0');
+                }
+                for (q = 0; q < 16 && h[q] && h[q] != ' '; q++)
+                    name[q] = h[q];
+                name[q] = 0;
+                /* thin archive 里只有 `//`（名字表）和 `/`（符号索引）的
+                 * 数据是**内嵌**的；普通成员的数据在外部文件里，头里只留
+                 * 真实大小。 */
+                int embedded = (!thin || (name[0] == '/' && name[1] == 0)
+                                || (name[0] == '/' && name[1] == '/'));
+                int named = 0;
+                /* **先判 `//`（名字表）和 `/`（符号索引）**，再剥结尾的 `/`：
+                 * `//` 剥完变成 `/`，会被当成符号索引跳过，名字表就丢了
+                 *（thin archive 的成员名全是 `/0` 这种偏移，docs 506）。 */
+                if (name[0] == '/' && name[1] == '/') {
+                    nt = h + 60;
+                    nt_end = h + 60 + size;
+                } else if (name[0] == '/' && name[1] == 0) {
+                    /* 符号索引：跳过 */
+                } else if (name[0] == '/' && name[1] >= '0' && name[1] <= '9') {
+                    u32 noff = (u32)atoi(name + 1);
+
+                    if (nt && nt + noff < nt_end) {
+                        char ln[512] = {0};
+                        u32 z = 0;
+
+                        while (nt + noff + z < nt_end && nt[noff + z]
+                               && nt[noff + z] != '\n' && z + 1 < sizeof(ln)) {
+                            ln[z] = nt[noff + z];
+                            z++;
+                        }
+                        ln[z] = 0;
+                        if (z && ln[z - 1] == '/')
+                            ln[z - 1] = 0;
+                        snprintf(name, sizeof(name), "%s", ln);
+                        named = 1;
+                    }
+                } else {
+                    e = (u32)strlen(name);
+                    if (e && name[e - 1] == '/')
+                        name[e - 1] = 0;
+                }
+                if (name[0] == 0 && h[0] == '/' && h[1] == '/') {
+                    /* 已经处理过名字表 */
+                }
+                if (name[0] && (named || name[0] != '/')) {
+                    if (n >= cap) {
+                        cap *= 2;
+                        v = (const char **)realloc(v, (size_t)cap * sizeof(char *));
+                        if (!v)
+                            return 1;
+                    }
+                    if (thin) {
+                        char full[2048] = {0};
+                        char *cp = NULL;
+
+                        /* 成员名可能是相对归档目录、也可能已经是个可访问的
+                         * 路径（`ar crsT lib.a /abs/a.o`）——后者别拼目录。 */
+                        if (name[0] == '/' || access(name, R_OK) == 0)
+                            snprintf(full, sizeof(full), "%s", name);
+                        else
+                            snprintf(full, sizeof(full), "%s%s", dir, name);
+                        cp = (char *)malloc(strlen(full) + 1);
+                        if (!cp)
+                            return 1;
+                        strcpy(cp, full);
+                        v[n++] = cp;
+                    } else {
+                        fprintf(stderr, "c6c: 不支持**非 thin** 归档成员（%s）\n",
+                                name);
+                        return 1;
+                    }
+                }
+                /* **thin archive 的成员头里 size 是"成员文件的真实大小"，
+                 * 但数据不内嵌** —— 所以只前进 60 字节（docs 506）。 */
+                p += 60u + (embedded ? size : 0u);
+                if (p & 1u)
+                    p++;
+                if (getenv("C6C_LDDBG") && n < 7200)
+                    fprintf(stderr, "[ar] member %u name=%s size=%u p=%u\n",
+                            (unsigned)n, name, size, (unsigned)p);
+            }
+        }
+        free(img);
+    }
+    *outp = v;
+    *outnp = n;
+    return 0;
+}
+
+/* 可执行段的对齐填充必须是 **NOP 序列**（和 gas 的 `.balign` / GNU ld -r
+ * 一样）。填 0 的话 objtool 的线性反汇编会跑偏：`00 00` 是 2 字节
+ * `add %al,(%rax)`，奇数长度的空洞会让下一个输入段从"指令中间"开始，
+ * 于是 `secondary_startup_64(): can't find starting instruction`
+ *（docs 506）。表来自 binutils 的 i386_align_code。 */
+static void ldr_pad_nops(ObjBuf *b, u32 n)
+{
+    static const u8 TAB[12][11] = {
+        {0},
+        {0x90},
+        {0x66, 0x90},
+        {0x0f, 0x1f, 0x00},
+        {0x0f, 0x1f, 0x40, 0x00},
+        {0x0f, 0x1f, 0x44, 0x00, 0x00},
+        {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00},
+        {0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00},
+        {0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00,
+         0x00},
+    };
+    u32 i = 0;
+
+    while (n > 11u) {
+        for (i = 0; i < 11u; i++)
+            ob_u8(b, TAB[11][i]);
+        n -= 11u;
+    }
+    for (i = 0; i < n; i++)
+        ob_u8(b, TAB[n][i]);
+}
+
+/* 把输出段补齐到 al 的倍数：可执行段用 NOP，其余用 0。
+ * **PROGBITS 段必须把填充字节真的写进 data**（以前只推 size、不动 data，
+ * 段头里记的又是 data.n → 后面的输入段在文件里没有对齐，整个 .data
+ * 少了 1 万多字节、8 字节指针可能落在奇数偏移上（docs 506）。 */
+static void ldr_align_sec(LdrSec *s, u64 al)
+{
+    u64 tgt = 0;
+
+    if (al <= 1)
+        return;
+    if (s->nobits) {
+        s->size = ld_align_up(s->size, al);
+        return;
+    }
+    tgt = ld_align_up(s->data.n, al);
+    if (tgt > s->data.n) {
+        u64 d = tgt - s->data.n;
+
+        if (d > (1u << 24))
+            d = 1u << 24;       /* 防御：别为异常对齐开天窗 */
+        if (s->flags & LD_SHF_EXEC)
+            ldr_pad_nops(&s->data, (u32)d);
+        else
+            ob_zero(&s->data, (u32)d);
+    }
+    s->size = s->data.n;
+}
+/* 1..4 步：展开输入、归并段、符号、重定位。`-r` 和 `-T`（脚本链接）
+ * 都从这里拿到 LDR_SEC/LDR_SYM（段内容与重定位都在内存里）。 */
+static int ldr_build(const char **files, int nfiles)
+{
+    int k = 0;
+    u32 i = 0;
+    u32 nlocals = 0;      /* 只做统计；`-r` 的段头 sh_info 在 writer 里重算 */
+    u32 secsym_base = 0;
+
+    LD_NOBJ = 0;
+    LD_NG = 0;
+    LDR_NSYM = 0;
+    LDR_NSEC = 0;
+    LDR_SEC[0].name[0] = 0;
+    if (nfiles <= 0) {
+        fprintf(stderr, "c6c: 没有输入文件\n");
+        return 2;
+    }
+    if (nfiles > LD_MAXOBJ) {
+        fprintf(stderr, "c6c: 一次最多链接 %d 个目标文件\n", LD_MAXOBJ);
+        return 2;
+    }
+    /* 归档展开：`--whole-archive` 的全要，其余**按需**取成员（docs 524）*/
+    {
+        const char **exp = NULL;
+        int en = 0;
+
+        if (ldr_expand_mixed(files, nfiles, &exp, &en))
+            return 2;
+        if (en > LD_MAXOBJ) {
+            fprintf(stderr, "c6c: 展开后目标文件太多（%d > %d）\n", en, LD_MAXOBJ);
+            return 2;
+        }
+        files = exp;
+        nfiles = en;
+    }
+    for (k = 0; k < nfiles; k++) {
+        if (ld_load(&LD_O[k], files[k]))
+            return 2;
+        LD_NOBJ++;
+    }
+    if (getenv("C6C_LDDBG"))
+        fprintf(stderr, "[ldr] 输入 %d 个目标文件\n", LD_NOBJ);
+    /* 1. 输出段：按 (名字, 类型, 标志) 归并 */
+    for (k = 0; k < LD_NOBJ; k++) {
+        LdObj *o = &LD_O[k];
+
+        LDR_SECOUT[k] = (u16 *)malloc(sizeof(u16) * (o->shnum ? o->shnum : 1));
+        LDR_SECOFF[k] = (u32 *)calloc(o->shnum ? o->shnum : 1, sizeof(u32));
+        LDR_SYMOUT[k] = (u32 *)calloc(o->nsym ? o->nsym : 1, sizeof(u32));
+        if (!LDR_SECOUT[k] || !LDR_SECOFF[k] || !LDR_SYMOUT[k]) {
+            fprintf(stderr, "c6c: 内存不足\n");
+            return 2;
+        }
+        for (i = 0; i < o->shnum; i++)
+            LDR_SECOUT[k][i] = 0xffffu;
+        for (i = 1; i < o->shnum; i++) {
+            u32 base = o->shoff + i * 64u;
+            u32 ty = ld_rd32(o->img, base + 4);
+            u64 flags = ld_rd64(o->img, base + 8);
+            const char *nm = ld_sec_name(o, i);
+            int si = 0;
+
+            if (ty == LDR_SHT_SYMTAB || ty == LDR_SHT_STRTAB
+                || ty == LDR_SHT_RELA || ty == LDR_SHT_GROUP)
+                continue;
+            /* SHF_EXCLUDE 的段：`.discard.*`（objtool 的注解）**必须留**，
+             * 但 `.note.gnu.property` 这种 GNU ld -r 默认是**丢**的 ——
+             * 留着会让最终链接的 `.notes` 白胖 0x16ba0（docs 509）。 */
+            if ((flags & LDR_SHF_EXCLUDE) && strncmp(nm, ".discard", 8) != 0)
+                continue;
+            if (ldr_skip_name(nm))
+                continue;
+            si = ldr_find_sec(nm, ty, flags);
+            if (si < 0) {
+                fprintf(stderr, "c6c: 输出段太多（%s）\n", nm);
+                return 2;
+            }
+            LDR_SECOUT[k][i] = (u16)si;
+            {
+                u64 al = ld_rd64(o->img, base + 48);
+                u64 es = ld_rd64(o->img, base + 56);
+
+                if (al > LDR_SEC[si].align)
+                    LDR_SEC[si].align = al;
+                if (es && !LDR_SEC[si].entsize)
+                    LDR_SEC[si].entsize = es;
+            }
+        }
+    }
+    /* 2. 布局 + 拷字节 */
+    for (k = 0; k < LD_NOBJ; k++) {
+        LdObj *o = &LD_O[k];
+
+        for (i = 1; i < o->shnum; i++) {
+            u32 base = o->shoff + i * 64u;
+            u32 ty = ld_rd32(o->img, base + 4);
+            u32 off = (u32)ld_rd64(o->img, base + 24);
+            u64 size = ld_rd64(o->img, base + 32);
+            u64 al = ld_rd64(o->img, base + 48);
+            int si = 0;
+            LdrSec *s = NULL;
+
+            if (LDR_SECOUT[k][i] == 0xffffu)
+                continue;
+            si = LDR_SECOUT[k][i];
+            s = &LDR_SEC[si];
+            if (al == 0)
+                al = 1;
+            if (al > 0x100000)
+                al = 0x100000;    /* head_64.o 的 .init.data 要 8192 */
+            /* 段类型：第一次出现是 NOBITS 就当 NOBITS（`.bss`），
+             * 之后来了有内容的输入再转 PROGBITS（把已有大小用 0 填满）。 */
+            if (s->nobits && ty != LDR_SHT_NOBITS) {
+                u64 z = ld_align_up(s->size, 1);
+
+                if (z > s->data.n)
+                    ob_zero(&s->data, (u32)(z - s->data.n));
+                s->nobits = 0;
+                s->type = LDR_SHT_PROGBITS;
+            }
+            if (s->nobits) {
+                u64 a2 = (al > 0x100000) ? 0x100000 : al;
+
+                s->size = ld_align_up(s->size, a2);
+                LDR_SECOFF[k][i] = (u32)s->size;
+                s->size += size;
+                continue;
+            }
+            if (size && (u64)off + size > (u64)o->len) {
+                fprintf(stderr, "c6c: %s 的段 %u 越界\n", o->path, (unsigned)i);
+                return 2;
+            }
+            /* **按输入段的真实对齐补齐**（最多 4096）。以前钳到 16，
+             * `.balign 64/4096` 的段少垫几十字节，后面所有符号偏移全错。 */
+            ldr_align_sec(s, al);
+            LDR_SECOFF[k][i] = s->data.n;
+            if (size)
+                ob_copy(&s->data, o->img + off, (u32)size);
+            if ((u64)s->data.n > s->size)
+                s->size = s->data.n;
+        }
+    }
+    /* 2b. **丢掉空的 ALLOC 段**：GNU ld -r 也丢。不丢的话，objtool 看到
+     * 已经存在的空 `.orc_unwind` 就走 "file already has .orc_unwind
+     * section, skipping" 分支，**不生成 ORC 表** —— 最终链接时
+     * sorttable 报 "incomplete ORC unwind tables"（docs 506）。 */
+    {
+        u32 keep = 0;
+        u32 *remap = (u32 *)calloc(LDR_NSEC ? LDR_NSEC : 1, sizeof(u32));
+
+        if (!remap)
+            return 2;
+        for (i = 0; i < LDR_NSEC; i++) {
+            int drop = (LDR_SEC[i].size == 0 && !LDR_SEC[i].nobits
+                        && (LDR_SEC[i].flags & LD_SHF_ALLOC));
+
+            if (drop) {
+                remap[i] = 0xffffffffu;
+                continue;
+            }
+            remap[i] = keep;
+            if (keep != i)
+                LDR_SEC[keep] = LDR_SEC[i];
+            keep++;
+        }
+        for (k = 0; k < LD_NOBJ; k++) {
+            LdObj *o = &LD_O[k];
+
+            for (i = 0; i < o->shnum; i++) {
+                u32 si = LDR_SECOUT[k][i];
+
+                if (si == 0xffffu)
+                    continue;
+                LDR_SECOUT[k][i] = (remap[si] == 0xffffffffu) ? 0xffffu
+                                                             : remap[si];
+            }
+        }
+        LDR_NSEC = keep;
+    }
+    /* 3. 全局符号解析（复用 ld 的收集器；-r 不报未定义） */
+    ld_set_allow_undef(1);
+    if (ld_collect_symbols())
+        return 2;
+    /* 3a. 段符号（每个输出段一个，local） */
+    nlocals = 0;
+    {
+        u32 g = 0;
+
+        ldr_sym_add(NULL, 0, 0, 0, LDR_STT_NOTYPE, LDR_STB_LOCAL);  /* 0 号 */
+        for (i = 0; i < LDR_NSEC; i++) {
+            LDR_SEC[i].out_index = (u32)(i + 1u);
+            LDR_SYM[1u + i].name = NULL;
+            (void)g;
+            ldr_sym_add(NULL, 0, 0, LDR_SEC[i].out_index,
+                        LDR_STT_SECTION, LDR_STB_LOCAL);
+            nlocals++;
+        }
+        secsym_base = 1;    /* 1..LDR_NSEC 是段符号 */
+    }
+    /* 3b. 各对象的本地符号 */
+    for (k = 0; k < LD_NOBJ; k++) {
+        LdObj *o = &LD_O[k];
+        const char *str = NULL;
+        u32 symoff = 0;
+
+        if (!o->symtab || !o->nsym || o->strtab >= o->shnum)
+            continue;
+        symoff = (u32)ld_rd64(o->img, o->shoff + o->symtab * 64u + 24);
+        str = (const char *)(o->img + ld_rd64(o->img, o->shoff + o->strtab * 64u + 24));
+        for (i = 1; i < o->nsym; i++) {
+            u32 sb = symoff + i * 24u;
+            u8 info = o->img[sb + 4];
+            u8 bind = (u8)(info >> 4);
+            u8 ty = (u8)(info & 0x0fu);
+            u32 noff = ld_rd32(o->img, sb);
+            u16 shndx = ld_rd16(o->img, sb + 6);
+            u64 value = ld_rd64(o->img, sb + 8);
+            u64 size = ld_rd64(o->img, sb + 16);
+            const char *nm = str + noff;
+            u32 outsec = 0;
+            u64 val = 0;
+
+            if (bind != LDR_STB_LOCAL)
+                continue;
+            /* **所有** STT_SECTION 都映射到输出段的段符号，不管有没有名字。
+             * c6c 自己的汇编器给段符号带名字（`st_name` 指向 ".text"），
+             * 以前这里只看 `!nm[0]`，带名字的段符号就落到下面的"普通本地
+             * 符号"分支，变成 **新的** 名为 ".text"、st_value = 段内偏移的
+             * SECTION 符号 ✗。objtool 见到这种"段符号"会拿它当 reloc 目标
+             *（`elf_init_reloc_text_sym` 用 insn_sec->sym），于是
+             * `.static_call_sites` 的 addr 全指向 `.text+大偏移` 的垃圾地址，
+             * 启动时 static_call_init() 里 __static_call_validate() 直接
+             * BUG()/halt（docs 506）。 */
+            if (ty == LDR_STT_SECTION) {
+                outsec = ldr_outsec_of(k, shndx);
+                LDR_SYMOUT[k][i] = outsec ? (secsym_base + outsec) : 0;
+                continue;
+            }
+            if (ty == LDR_STT_FILE || !nm[0])
+                continue;
+            if (shndx == 0)
+                continue;
+            if (shndx == LDR_SHN_ABS) {
+                LDR_SYMOUT[k][i] = ldr_sym_add(nm, value, size, LDR_SHN_ABS,
+                                               ty, LDR_STB_LOCAL) + 1u;
+                nlocals++;
+                continue;
+            }
+            outsec = ldr_outsec_of(k, shndx);
+            if (!outsec)
+                continue;
+            val = ldr_secoff_of(k, shndx) + value;
+            LDR_SYMOUT[k][i] = ldr_sym_add(nm, val, size, outsec, ty,
+                                           LDR_STB_LOCAL) + 1u;
+            nlocals++;
+        }
+    }
+    /* 3c. 全局符号（一个名字一条，取解析出来的定义） */
+    {
+        u32 *gmap = NULL;
+        u32 ng = LD_NG;
+        u32 g = 0;
+
+        gmap = (u32 *)calloc(ng ? ng : 1, sizeof(u32));
+        if (!gmap) {
+            fprintf(stderr, "c6c: 内存不足\n");
+            return 2;
+        }
+        for (g = 0; g < ng; g++) {
+            LdGSym *gs = &LD_G[g];
+            u32 shndx = 0;
+            u64 val = 0;
+            u8 bind = (gs->bind == LDR_STB_WEAK) ? LDR_STB_WEAK : LDR_STB_GLOBAL;
+
+            if (!gs->name || !gs->name[0])
+                continue;
+            if (gs->defined) {
+                if (gs->shndx == LDR_SHN_ABS) {
+                    shndx = LDR_SHN_ABS;
+                    val = gs->value;
+                } else {
+                    shndx = ldr_outsec_of(gs->obj, gs->shndx);
+                    val = ldr_secoff_of(gs->obj, gs->shndx) + gs->value;
+                    if (!shndx)
+                        shndx = LDR_SHN_ABS;      /* 段没归并（少见）：按绝对值 */
+                }
+            }
+            gmap[g] = ldr_sym_add(gs->name, val, gs->size, shndx,
+                                  gs->type ? gs->type : LDR_STT_NOTYPE,
+                                  bind);
+        }
+        /* 把各对象的全局符号映射过去 */
+        for (k = 0; k < LD_NOBJ; k++) {
+            LdObj *o = &LD_O[k];
+
+            for (i = 0; i < o->nsym; i++) {
+                u32 gm = o->symmap ? o->symmap[i] : 0;
+
+                if (!gm)
+                    continue;
+                LDR_SYMOUT[k][i] = gmap[gm - 1u] + 1u;
+            }
+        }
+        free(gmap);
+    }
+    /* 4. 重定位 */
+    for (k = 0; k < LD_NOBJ; k++) {
+        LdObj *o = &LD_O[k];
+
+        for (i = 1; i < o->shnum; i++) {
+            u32 base = o->shoff + i * 64u;
+            u32 ty = ld_rd32(o->img, base + 4);
+            u32 info = ld_rd32(o->img, base + 44);
+            u32 link = ld_rd32(o->img, base + 40);
+            u32 off = (u32)ld_rd64(o->img, base + 24);
+            u64 size = ld_rd64(o->img, base + 32);
+            u32 site = info;
+            int si = 0;
+            LdrSec *s = NULL;
+            u32 nr = 0u;
+            u32 e = 0;
+
+            if (ty != LDR_SHT_RELA || site == 0 || site >= o->shnum)
+                continue;
+            if (LDR_SECOUT[k][site] == 0xffffu)
+                continue;
+            if (link != o->symtab)
+                continue;
+            si = LDR_SECOUT[k][site];
+            s = &LDR_SEC[si];
+            s->hasrel = 1;
+            nr = (u32)(size / 24u);
+            for (e = 0; e < nr; e++) {
+                u32 rb = off + e * 24u;
+                u64 r_off = ld_rd64(o->img, rb);
+                u32 r_sym = 0;
+                u32 r_type = 0;
+                i64 r_add = 0;
+                u32 outsym = 0;
+
+                /* ELF64 的 r_info 是 **64 位**：高 32 = 符号，低 32 = 类型。
+                 * 当成两个 32 位读会把符号和类型对调（docs 505）。 */
+                {
+                    u64 r_info = ld_rd64(o->img, rb + 8);
+
+                    r_sym = (u32)(r_info >> 32);
+                    r_type = (u32)(r_info & 0xffffffffu);
+                    r_add = (i64)ld_rd64(o->img, rb + 16);
+                }
+                u64 ooff = r_off + ldr_secoff_of(k, site);
+                i64 val = 0;
+                u32 sym_sec = 0;
+
+                if (r_type == 0)
+                    continue;
+                if (r_sym && LDR_SYMOUT[k][r_sym])
+                    outsym = LDR_SYMOUT[k][r_sym] - 1u;
+                if (ldr_foldable(o, site, r_sym, r_type, &val)) {
+                    /* 同段 PC 相对：就地写死 */
+                    u64 at = ooff;
+                    i64 v = val + r_add - (i64)r_off;
+
+                    if (r_type == 2u || r_type == 4u) {
+                        u8 *p = (at + 4u <= s->data.n) ? s->data.p + at : NULL;
+
+                        if (!p)
+                            continue;
+                        ld_wr32(p, 0, (u32)v);
+                        continue;
+                    }
+                    continue;
+                }
+                /* **addend 修正**（docs 505）：
+                 *  - 普通符号：它的 st_value 已经随段起点平移过，而重定位的
+                 *    r_offset 也平移过了，两边同时平移 → addend 不变；
+                 *  - **段符号**（STT_SECTION）：st_value 恒 0、指向输出段的
+                 *    开头，而原文要的是"输入段在输出段里的起点"，所以
+                 *    A' = A + S_off；
+                 *  - 未定义符号：st_value = 0、没有平移 → A 不变。
+                 * 以前写成 `A - S_off + P_off`（把 P 的平移也算了一遍），
+                 * 只要引用点和符号不在段的 0 偏移上就会多算一次。 */
+                {
+                    u32 symsh = 0;
+                    u8 symty = 0;
+                    u64 sym_off = 0;
+
+                    if (r_sym) {
+                        u32 symoff = (u32)ld_rd64(o->img, o->shoff + o->symtab * 64u + 24);
+                        u32 sb = symoff + r_sym * 24u;
+
+                        symsh = ld_rd16(o->img, sb + 6);
+                        symty = (u8)(o->img[sb + 4] & 0x0fu);
+                    }
+                    (void)sym_sec;
+                    if (symsh && symsh != LDR_SHN_ABS && symsh < o->shnum)
+                        sym_off = ldr_secoff_of(k, symsh);
+                    if (symty == LDR_STT_SECTION)
+                        r_add += (i64)sym_off;
+                }
+                ldr_rel_add(s, ooff, outsym, r_type, r_add);
+            }
+        }
+    }
+    return 0;
+}
+
+static int ld_partial(const char **files, int nfiles, const char *out)
+{
+    u32 i = 0;
+    u32 nsyms = 0;
+    u32 nlocals = 0;
+    u32 symtab_index = 0;
+    u32 strtab_index = 0;
+    u32 shstr_index = 0;
+    u32 nsh = 0;
+    u32 *sec_off_file = NULL;
+    u32 *sec_rela_index = NULL;
+    u32 *sec_rela_off = NULL;
+    ObjBuf symtab = {0};
+    ObjBuf out_img = {0};
+
+    if (ldr_build(files, nfiles))
+        return 2;
+    /* 5. 段号：1..NSEC = 输出段；之后 .rela*；最后 symtab/strtab/shstrtab */
+    {
+        u32 rela_next = LDR_NSEC + 1u;
+
+        sec_rela_index = (u32 *)calloc(LDR_NSEC ? LDR_NSEC : 1, sizeof(u32));
+        sec_rela_off = (u32 *)calloc(LDR_NSEC ? LDR_NSEC : 1, sizeof(u32));
+        if (!sec_rela_index || !sec_rela_off) {
+            fprintf(stderr, "c6c: 内存不足\n");
+            return 2;
+        }
+        for (i = 0; i < LDR_NSEC; i++)
+            if (LDR_SEC[i].nrel)
+                sec_rela_index[i] = rela_next++;
+        symtab_index = rela_next;
+        strtab_index = symtab_index + 1u;
+        shstr_index = strtab_index + 1u;
+        nsh = shstr_index + 1u;
+    }
+    /* 6. 符号表字节（local 全部排在前面） */
+    {
+        char sbuf[24] = {0};
+
+        for (i = 0; i < LDR_NSYM; i++) {
+            LdrSym *s = &LDR_SYM[i];
+            u8 info = (u8)(((s->bind & 0xfu) << 4) | (s->type & 0x0fu));
+
+            memset(sbuf, 0, sizeof(sbuf));
+            ld_wr32((u8 *)sbuf, 0, ldr_addstr(&LDR_STR, s->name));
+            sbuf[4] = (char)info;
+            sbuf[5] = 0;
+            sbuf[6] = (char)(s->shndx & 0xffu);
+            sbuf[7] = (char)((s->shndx >> 8) & 0xffu);
+            ld_wr64((u8 *)sbuf, 8, s->value);
+            ld_wr64((u8 *)sbuf, 16, s->size);
+            ob_copy(&symtab, (const u8 *)sbuf, 24u);
+            if (s->bind == LDR_STB_LOCAL)
+                nlocals = i + 1u;
+        }
+    }
+    /* 6b. **所有 .shstrtab 名字必须先登记**：段表里的名字偏移在这一步定，
+     * 之后 `LDR_SHSTR.n` 就固定了，拷贝时不能再追加 —— 否则 memcpy 的长度
+     * 超过段头里记的 size，会把后面的段表/字符串表覆盖掉（docs 505）。 */
+    for (i = 0; i < LDR_NSEC; i++) {
+        LDR_SEC[i].name_off = ldr_addstr(&LDR_SHSTR, LDR_SEC[i].name);
+        LDR_RELA_NAME_OFF[i] = 0;
+        if (LDR_SEC[i].nrel) {
+            char rn[128] = {0};
+
+            snprintf(rn, sizeof(rn), ".rela%s", LDR_SEC[i].name);
+            LDR_RELA_NAME_OFF[i] = ldr_addstr(&LDR_SHSTR, rn);
+        }
+    }
+    LDR_SYMTAB_NAME_OFF = ldr_addstr(&LDR_SHSTR, ".symtab");
+    LDR_STRTAB_NAME_OFF = ldr_addstr(&LDR_SHSTR, ".strtab");
+    LDR_SHSTRTAB_NAME_OFF = ldr_addstr(&LDR_SHSTR, ".shstrtab");
+    /* 7. 文件布局 */
+    sec_off_file = (u32 *)calloc(LDR_NSEC ? LDR_NSEC : 1, sizeof(u32));
+    if (!sec_off_file)
+        return 2;
+    {
+        u32 off = 64u;
+        u32 rela_off = 0;
+        u32 symoff_f = 0;
+        u32 stroff_f = 0;
+        u32 shstroff_f = 0;
+        u32 shoff_f = 0;
+        u8 *img = NULL;
+        u32 total = 0;
+
+        for (i = 0; i < LDR_NSEC; i++) {
+            u64 al = LDR_SEC[i].align ? LDR_SEC[i].align : 1;
+
+            if (al > 0x100000)
+                al = 0x100000;    /* head_64.o 的 .init.data 要 8192 */
+            off = (u32)ld_align_up(off, al);
+            sec_off_file[i] = off;
+            if (!LDR_SEC[i].nobits)
+                off += LDR_SEC[i].data.n;
+        }
+        off = (u32)ld_align_up(off, 8u);
+        for (i = 0; i < LDR_NSEC; i++) {
+            if (!LDR_SEC[i].nrel)
+                continue;
+            off = (u32)ld_align_up(off, 8u);
+            sec_rela_off[i] = off;
+            off += LDR_SEC[i].nrel * 24u;
+        }
+        rela_off = off;
+        (void)rela_off;
+        off = (u32)ld_align_up(off, 8u);
+        symoff_f = off;
+        off += symtab.n;
+        stroff_f = off;
+        off += LDR_STR.n;
+        shstroff_f = off;
+        off += LDR_SHSTR.n;
+        off = (u32)ld_align_up(off, 8u);
+        shoff_f = off;
+        off += nsh * 64u;
+        total = off;
+        img = (u8 *)calloc(total ? total : 1, 1);
+        if (!img) {
+            fprintf(stderr, "c6c: 内存不足（输出 %u 字节）\n", total);
+            return 2;
+        }
+        /* ehdr：ET_REL */
+        img[0] = 0x7f; img[1] = 'E'; img[2] = 'L'; img[3] = 'F';
+        img[4] = 2;         /* ELFCLASS64 */
+        img[5] = 1;         /* ELFDATA2LSB */
+        img[6] = 1;         /* EV_CURRENT */
+        img[16] = 1; img[17] = 0;   /* ET_REL */
+        img[18] = 0x3e; img[19] = 0;/* EM_X86_64 */
+        ld_wr32(img, 20, 1u);       /* e_version */
+        ld_wr64(img, 40, (u64)shoff_f);
+        img[52] = 64;               /* e_ehsize */
+        ld_wr32(img, 54, 0u);       /* e_phnum = 0 */
+        ld_wr32(img, 58, 64u);      /* e_shentsize */
+        ld_wr32(img, 60, nsh);      /* e_shnum */
+        ld_wr32(img, 62, shstr_index);  /* e_shstrndx */
+        /* 段内容 */
+        for (i = 0; i < LDR_NSEC; i++)
+            if (!LDR_SEC[i].nobits && LDR_SEC[i].data.n)
+                memcpy(img + sec_off_file[i], LDR_SEC[i].data.p,
+                       LDR_SEC[i].data.n);
+        /* .rela */
+        for (i = 0; i < LDR_NSEC; i++) {
+            u32 r = 0;
+
+            if (!LDR_SEC[i].nrel)
+                continue;
+            for (r = 0; r < LDR_SEC[i].nrel; r++) {
+                u8 *rb = img + sec_rela_off[i] + (u64)r * 24u;
+                u64 ri = ((u64)LDR_SEC[i].rel[r].sym << 32)
+                       | (u64)LDR_SEC[i].rel[r].type;
+
+                ld_wr64(rb, 0, LDR_SEC[i].rel[r].off);
+                ld_wr64(rb, 8, ri);
+                ld_wr64(rb, 16, (u64)LDR_SEC[i].rel[r].add);
+            }
+        }
+        if (symtab.n)
+            memcpy(img + symoff_f, symtab.p, symtab.n);
+        if (LDR_STR.n)
+            memcpy(img + stroff_f, LDR_STR.p, LDR_STR.n);
+        if (LDR_SHSTR.n)
+            memcpy(img + shstroff_f, LDR_SHSTR.p, LDR_SHSTR.n);
+        /* 段表 */
+        {
+            u8 *sh = img + shoff_f;
+
+            memset(sh, 0, (size_t)nsh * 64u);   /* 0 号 = NULL */
+            for (i = 0; i < LDR_NSEC; i++) {
+                u8 *h = sh + (u64)(i + 1u) * 64u;
+                LdrSec *s = &LDR_SEC[i];
+
+                ld_wr32(h, 0, s->name_off);
+                ld_wr32(h, 4, s->type);
+                ld_wr64(h, 8, s->flags);
+                ld_wr64(h, 24, s->nobits ? 0u : (u64)sec_off_file[i]);
+                ld_wr64(h, 32, s->nobits ? s->size
+                                        : (u64)s->data.n);
+                ld_wr64(h, 48, s->align ? s->align : 1u);
+                ld_wr64(h, 56, s->entsize);
+                if (s->type == LDR_SHT_NOBITS) {
+                    ld_wr64(h, 24, (u64)sec_off_file[i]);
+                }
+            }
+            for (i = 0; i < LDR_NSEC; i++) {
+                u8 *h = NULL;
+                char rn[128] = {0};
+
+                if (!LDR_SEC[i].nrel)
+                    continue;
+                h = sh + (u64)sec_rela_index[i] * 64u;
+                ld_wr32(h, 0, LDR_RELA_NAME_OFF[i]);
+                ld_wr32(h, 4, LDR_SHT_RELA);
+                ld_wr64(h, 8, 0x40u);       /* SHF_INFO_LINK */
+                ld_wr64(h, 24, (u64)sec_rela_off[i]);
+                ld_wr64(h, 32, (u64)LDR_SEC[i].nrel * 24u);
+                ld_wr32(h, 40, symtab_index);
+                ld_wr32(h, 44, (u32)(i + 1u));
+                ld_wr64(h, 48, 8u);
+                ld_wr64(h, 56, 24u);
+            }
+            {
+                u8 *h = sh + (u64)symtab_index * 64u;
+
+                ld_wr32(h, 0, LDR_SYMTAB_NAME_OFF);
+                ld_wr32(h, 4, LDR_SHT_SYMTAB);
+                ld_wr64(h, 24, (u64)symoff_f);
+                ld_wr64(h, 32, (u64)symtab.n);
+                ld_wr32(h, 40, strtab_index);
+                ld_wr32(h, 44, nlocals);
+                ld_wr64(h, 48, 8u);
+                ld_wr64(h, 56, 24u);
+            }
+            {
+                u8 *h = sh + (u64)strtab_index * 64u;
+
+                ld_wr32(h, 0, LDR_STRTAB_NAME_OFF);
+                ld_wr32(h, 4, LDR_SHT_STRTAB);
+                ld_wr64(h, 24, (u64)stroff_f);
+                ld_wr64(h, 32, (u64)LDR_STR.n);
+                ld_wr64(h, 48, 1u);
+            }
+            {
+                u8 *h = sh + (u64)shstr_index * 64u;
+
+                ld_wr32(h, 0, LDR_SHSTRTAB_NAME_OFF);
+                ld_wr32(h, 4, LDR_SHT_STRTAB);
+                ld_wr64(h, 24, (u64)shstroff_f);
+                ld_wr64(h, 32, (u64)LDR_SHSTR.n);
+                ld_wr64(h, 48, 1u);
+            }
+        }
+        {
+            FILE *f = fopen(out, "wb");
+
+            if (!f) {
+                fprintf(stderr, "c6c: 写不了 %s\n", out);
+                return 2;
+            }
+            if (total && fwrite(img, 1, total, f) != total) {
+                fprintf(stderr, "c6c: 写 %s 失败\n", out);
+                fclose(f);
+                return 2;
+            }
+            fclose(f);
+        }
+        fprintf(stderr, "c6c -r: %s（%u 段 / %u 符号 / %u 字节）\n",
+                out, (unsigned)LDR_NSEC, (unsigned)LDR_NSYM, total);
+    }
+    return 0;
+}

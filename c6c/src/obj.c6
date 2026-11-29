@@ -20,8 +20,47 @@
  * 不需要重定位——这也是这一节能只处理"跨段 / 跨符号"引用的原因。
  */
 
+/* sym.c6：具名段（.noinstr.text/.entry.text/.init.text …）的总字节数 */
+u32 c6c_named_sec_bytes(void);
+void named_sec_set_align(int k, u32 a);
+u32 named_sec_flags(int k, int *set);
+extern u32 C6C_TEXT_ALIGN;
+extern u8 C6C_TEXT_ALIGN_SET;
+
+/* 纯数字名字：宏展开里残留的数字局部标签（`740`）。
+ * objtool 会对每个 STT_FUNC 校验"是不是指令起点"，这种伪符号必然失败
+ *（`740(): can't find starting instruction`，整份 vmlinux.o 链不出来），
+ * 所以一律发成 STT_OBJECT。 */
+/* `.L` 开头的本地标签：GAS 默认**不**把它们放进符号表；
+ * c6c 会放进去（否则重定位没目标），但必须发 STT_NOTYPE 且 LOCAL，
+ * 否则 objtool 会把它们当函数校验起始指令。 */
+static int c6c_dot_l_name(const char *n)
+{
+    if (!n)
+        return 0;
+    if (n[0] == '.' && n[1] == 'L')
+        return 1;
+    /* c6c 给数字局部标签生成的 `LNL<pfx>_<num>_<seq>` */
+    return n[0] == 'L' && n[1] == 'N' && n[2] == 'L';
+}
+
+static int c6c_all_digits_name(const char *n)
+{
+    u32 i = 0;
+
+    if (!n || !n[0])
+        return 0;
+    while (n[i]) {
+        if (n[i] < '0' || n[i] > '9')
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
 /* ELF 常量（只列这一节用到的；elf.c6 里那套是 exec 侧的） */
 #define OBJ_SHT_PROGBITS   1u
+#define OBJ_SHT_NOBITS     8u
 #define OBJ_SHT_SYMTAB     2u
 #define OBJ_SHT_STRTAB     3u
 #define OBJ_SHT_RELA       4u
@@ -33,6 +72,8 @@
 #define OBJ_R_X86_64_64    1u
 #define OBJ_R_X86_64_PC32  2u
 #define OBJ_R_X86_64_PLT32 4u
+#define OBJ_R_X86_64_32   10u
+#define OBJ_R_X86_64_32S  11u
 #define OBJ_STB_LOCAL      0u
 #define OBJ_STB_GLOBAL     1u
 #define OBJ_STB_WEAK       2u
@@ -43,8 +84,10 @@
 #define OBJ_SHN_UNDEF      0u
 #define OBJ_SHN_TEXT       1u
 #define OBJ_SHN_DATA       2u
+#define OBJ_SHN_PERCPU     19u     /* .data..percpu */
+#define OBJ_SHN_NAMED0     20u     /* __xxx_sched_class 具名段（最多 8 个） */
 #define OBJ_SHN_ABS        0xfff1u     /* SHN_ABS：绝对符号，链接器遍次间不丢弃 */
-#define OBJ_NSEC           19u
+#define OBJ_NSEC           (21u + 2u * C6C_NAMED_MAX)
 #define OBJ_SYM_TEXT       1u      /* .text 段符号在符号表里的下标 */
 #define OBJ_SYM_DATA       2u      /* .data 段符号 */
 #define OBJ_SYM_FIRST      3u      /* 第一个真正的符号 */
@@ -63,6 +106,13 @@
 #define OBJ_SEC_RELA_DBGI    17u
 #define OBJ_SEC_RELA_DBGL    18u
 #define OBJ_SEC_SHSTRTAB   7u
+#define OBJ_SEC_PERCPU     19u     /* .data..percpu，追加在调试段之后 */
+/* 具名段 20..27 + 对应 .rela 28..35，与 OBJ_SHN_NAMED0 对齐 */
+#define OBJ_SEC_NAMED(k)   (OBJ_SHN_NAMED0 + (u32)(k))
+#define OBJ_SEC_NAMED_RELA(k) (OBJ_SHN_NAMED0 + C6C_NAMED_MAX + (u32)(k))
+/* `.rela.data..percpu`：per-CPU 变量的初始化器重定位（`current_task =
+ * &init_task` 这类）。追加在具名段之后，不动既有下标。 */
+#define OBJ_SEC_RELA_PERCPU (20u + 2u * C6C_NAMED_MAX)
 
 /* dw.c6 的段序号（两个文件共用同一套编号） */
 #define DW_SEC_ABBREV 0
@@ -224,7 +274,12 @@ static u32 ob_str(ObjStr *s, const char *name)
         s->off = no;
         s->cap = nc;
     }
-    s->name[s->n] = name;
+    /* 必须**拷贝**名字：调用方可能传一个复用的栈缓冲（例如
+     * obj_write() 里 `.rela<seg>` 是循环内 snprintf 到同一个 `rnm`）。
+     * 只存指针的话，下一个条目会把前一个条目的名字一起改掉，于是
+     * strcmp 去重会命中错误的旧条目——所有具名段的 .rela 都变成同一个
+     * 名字（.init.setup / .initcall*.init 的 .rela 全叫 .rela.init.data）。 */
+    s->name[s->n] = arena_strdup(&A_main, name);
     s->off[s->n] = s->b.n;
     s->n++;
     ob_copy(&s->b, name, (u32)strlen(name) + 1);
@@ -250,6 +305,10 @@ typedef struct ObjSym {
     u8 info;        /* bind << 4 | type */
     u16 shndx;
     u64 value;
+    u64 size;       /* st_size：**objtool 的 rethunk 靠它划函数边界**。
+                     * 以前一律 0，`.S` 编出来的函数没有大小，
+                     * objtool 就不改写里面的 `jmp __x86_return_thunk`
+                     * → 运行时撞进 thunk 中间的 `cc`（docs 472）。 */
 } ObjSym;
 
 typedef struct ObjSyms {
@@ -258,7 +317,8 @@ typedef struct ObjSyms {
     u32 cap;
 } ObjSyms;
 
-static void ob_sym_add(ObjSyms *s, u32 name, u8 info, u16 shndx, u64 value)
+static void ob_sym_add(ObjSyms *s, u32 name, u8 info, u16 shndx, u64 value,
+                       u64 size)
 {
     if (s->n >= s->cap) {
         u32 nc = s->cap ? s->cap * 2 : 1024;
@@ -273,6 +333,7 @@ static void ob_sym_add(ObjSyms *s, u32 name, u8 info, u16 shndx, u64 value)
     s->e[s->n].info = info;
     s->e[s->n].shndx = shndx;
     s->e[s->n].value = value;
+    s->e[s->n].size = size;
     s->n++;
 }
 
@@ -284,7 +345,7 @@ static void ob_sym_write(ObjBuf *b, const ObjSym *s)
     ob_u8(b, 0);            /* st_other：默认可见性 */
     ob_u16(b, s->shndx);
     ob_u64(b, s->value);
-    ob_u64(b, 0);           /* st_size：c6c 不追每个符号的大小，链接器不依赖它 */
+    ob_u64(b, s->size);     /* st_size */
 }
 
 /* 落一条重定位（ELF64 的 Elf64_Rela，24 字节） */
@@ -293,6 +354,90 @@ static void ob_rela_add(ObjBuf *b, u32 off, u32 sym, u32 type, i64 add)
     ob_u64(b, (u64)off);
     ob_u64(b, ((u64)sym << 32) | (u64)type);
     ob_u64(b, (u64)add);
+}
+
+/* 数据重定位分流：偏移落在具名段切片里就发到该段的 .rela，否则留在 .rela.data。
+ * r_offset 要换算成段内偏移——具名段的字节是从 DATA_IMG 复制出去的另一份。 */
+/* base 是这条重定位所属**全局对象的起始 DATA_IMG 偏移**（0xFFFFFFFF 未知）。
+ * 已知时按"这个全局是谁"判定归属，精确且不会被大暂存区误导。 */
+static void ob_rela_data_add_b(ObjBuf *relad, ObjBuf *nrela,
+                               u32 off, u32 base, u32 sym, u32 type, i64 add)
+{
+    u32 k = 0;
+
+    if (base != 0xFFFFFFFFu) {
+        for (k = 0; k < (u32)X64.nsym; k++) {
+            const X64Sym *s2 = &X64.sym[k];
+
+            if (!s2->defined || !s2->is_data || s2->is_asm)
+                continue;
+            if (s2->off < (u32)ELF_HDR)
+                continue;
+            if (s2->off - (u32)ELF_HDR != base)
+                continue;
+            if (!s2->named_sec || (u32)(s2->named_sec - 1) >= NAMED_N
+                || !NAMED_IMG[s2->named_sec - 1].n)
+                continue;
+            if (off < base || off + 8 > base + s2->nsec_size)
+                break;
+            ob_rela_add(&nrela[s2->named_sec - 1],
+                        s2->nsec_off + (off - base), sym, type, add);
+            return;
+        }
+        ob_rela_add(relad, off, sym, type, add);
+        return;
+    }
+    int best = -1;              /* 命中的符号：取"最小的包含区间" */
+    u32 best_span = 0xFFFFFFFFu;
+    int exact = -1;             /* 精确起点命中优先 */
+    u32 exact_off = 0;
+
+    for (k = 0; k < (u32)X64.nsym; k++) {
+        const X64Sym *s2 = &X64.sym[k];
+        u32 g2 = 0;
+
+        if (!s2->defined || !s2->is_data || s2->is_asm || !s2->named_sec)
+            continue;
+        if ((u32)(s2->named_sec - 1) >= NAMED_N
+            || !NAMED_IMG[s2->named_sec - 1].n)
+            continue;
+        if (s2->off < (u32)ELF_HDR)
+            continue;
+        g2 = s2->off - (u32)ELF_HDR;
+        /* 精确起点：两种约定都试（DATA_IMG 偏移含/不含 ELF_HDR）。一个具名
+         * 对象自身第一个字段的重定位必然落在它自己的起点上，这条最可靠。 */
+        if (exact < 0 && off == g2 && s2->nsec_size >= 8) {
+            exact = (int)k;
+            exact_off = 0;
+        }
+        /* 区间包含：以前取第一个命中，结果 8192 字节的大数组（initramfs 的
+         * `actions`）会把同段里 24 字节的 `__setup` 结构体整个吞掉。
+         * 改成取跨距最小的那个。 */
+        if (off >= g2 && off < g2 + s2->nsec_size) {
+            u32 span = s2->nsec_size;
+
+            if (span < best_span) {
+                best_span = span;
+                best = (int)k;
+            }
+        }
+    }
+    if (exact >= 0 || best >= 0) {
+        const X64Sym *s2 = (exact >= 0) ? &X64.sym[exact] : &X64.sym[best];
+        u32 g2 = (exact >= 0) ? (off - exact_off)
+                              : (s2->off - (u32)ELF_HDR);
+
+        ob_rela_add(&nrela[s2->named_sec - 1],
+                    s2->nsec_off + (off - g2), sym, type, add);
+        return;
+    }
+    ob_rela_add(relad, off, sym, type, add);
+}
+
+static void ob_rela_data_add(ObjBuf *relad, ObjBuf *nrela,
+                             u32 off, u32 sym, u32 type, i64 add)
+{
+    ob_rela_data_add_b(relad, nrela, off, 0xFFFFFFFFu, sym, type, add);
 }
 
 /* 名字是不是"本 TU 私有"：字符串字面量 `.LC<n>`、静态符号 `helper$2`
@@ -323,11 +468,21 @@ static u64 ob_sym_value(const X64Sym *s)
 {
     if (!s->defined)
         return 0;
+    if (s->is_abs)
+        return s->off;
     /* top-level asm 定义的符号 off 是 CODE_IMG 坐标，即使被 C 的 extern u8[]
      * 引用设了 is_data，也不能按数据段减 ELF_HDR——否则得到负偏移
      * （0xffffff9a），PC32 重定位放不下。 */
-    if (s->is_data && !s->is_asm)
-        return (u64)(s->off - (u32)ELF_HDR);
+    if (s->is_data && !s->is_asm) {
+        u32 goff = s->off - (u32)ELF_HDR;
+
+        /* 具名段的 st_value 要相对该段起点；字节虽从 DATA_IMG 复制出来，
+         * 段内偏移是 goff - NAMED_OFF[k]（每个具名段当前只有一个全局量）。 */
+        if (s->named_sec && (u32)(s->named_sec - 1) < NAMED_N
+            && NAMED_IMG[s->named_sec - 1].n)
+            return (u64)s->nsec_off;
+        return (u64)goff;
+    }
     return (u64)s->off;
 }
 
@@ -349,6 +504,47 @@ static u32 ob_data_owner(u32 off)
             best = i;
     }
     return best;
+}
+
+/* --- 死本地数据（函数内 static 表）--------------------------------------
+ * DCE 只把死函数入口写成 ret，函数里 `static const char *const x[] = {...}`
+ * 这类数据仍然照发，于是数据段里留着指向字符串的绝对地址。对普通 .o 无害，
+ * 但对 vdso 这种共享库链接就是动态重定位（`cmd_vdso_check` 直接判死）。
+ * 这里把"没有被任何存活引用标记过的本地数据符号"记下来，出 .o 时丢弃落在
+ * 它们字节区间里的绝对重定位（表内容留 0，永远不会被读）。 */
+static u32 *DEAD_DATA;
+static u32 NDEAD_DATA;
+static u32 DEAD_DATA_CAP;
+
+static void dead_data_add(u32 i)
+{
+    if (NDEAD_DATA == DEAD_DATA_CAP) {
+        u32 nc = DEAD_DATA_CAP ? DEAD_DATA_CAP * 2 : 64;
+        u32 *np = (u32 *)realloc(DEAD_DATA, (size_t)nc * sizeof(u32));
+
+        if (!np)
+            return;
+        DEAD_DATA = np;
+        DEAD_DATA_CAP = nc;
+    }
+    DEAD_DATA[NDEAD_DATA++] = i;
+}
+
+static int dead_data_has(u32 i)
+{
+    u32 k = 0;
+
+    for (k = 0; k < NDEAD_DATA; k++)
+        if (DEAD_DATA[k] == i)
+            return 1;
+    return 0;
+}
+
+static int off_in_dead_data(u32 off)
+{
+    u32 o = ob_data_owner(off);
+
+    return o && dead_data_has(o);
 }
 
 /* 函数级死代码消除（实验性，C6C_KERNEL_DCE=1 开）。
@@ -602,16 +798,129 @@ static void obj_dce_stub_dead(void)
         free(owner);
     }
 
-    fprintf(stderr, "c6c: DCE stub %u 个死 local 函数，留 %u 条 fixup\n",
-            ndead, X64.nfix);
+    /* 没被任何存活引用标记过的本地数据符号：内容只服务于死函数 */
+    if (getenv("C6C_KERNEL_DCE")) {
+        u32 di = 0;
+
+        for (di = 0; di < X64.nsym; di++) {
+            X64Sym *s2 = &X64.sym[di];
+
+            if (!s2->defined || !s2->is_data || !s2->name || !s2->name[0]
+                || !(s2->is_static || ob_sym_local(s2->name)) || mark[di])
+                continue;
+            /* 具名段里的对象不能当死数据：它们靠链接脚本符号
+             * （__setup_start / __initcall_start / __start___jump_table…）
+             * 可达，代码里没有任何直接引用。按死数据丢重定位，表项里的
+             * 指针就全是 0——init/main.c 的 obsolete_checksetup() 读到
+             * p->str == NULL 直接 #PF（docs 584）。 */
+            if (s2->named_sec)
+                continue;
+            dead_data_add(di);
+        }
+    }
+    fprintf(stderr, "c6c: DCE stub %u 个死 local 函数，留 %u 条 fixup，%u 个死本地数据\n",
+            ndead, X64.nfix, NDEAD_DATA);
     free(mark);
 }
 
+/* asm 里产生的 __ex_table 条目（跨段 PC32 重定位），出 .o 时并进具名段
+ * 的重定位表。以前这些段被整段吞掉，内核里所有 _ASM_EXTABLE_* 都没有
+ * 修复项 —— 用户访问一缺页就是 oops，而不是返回剩余字节数。 */
+typedef struct ObExRel {
+    u32 off;
+    u32 xsym;
+} ObExRel;
+
+static ObExRel OB_EXREL[8192];
+static u32 NOB_EXREL;
+static int OB_EXNS = -1;      /* obj_add_ex 认下的 __ex_table 段号 */
+
+/* 通用具名段重定位暂存（给 src/asms.c6 的 `.quad sym` / `.long sym-.` 用）：
+ * off 是**具名段内**的字节偏移，xsym 是 X64 符号下标，type 是 R_X86_64_*。 */
+typedef struct ObNSRel {
+    u16 sec;
+    u16 type;
+    u32 off;
+    u32 xsym;
+} ObNSRel;
+
+static ObNSRel OB_NSREL[16384];
+static u32 NOB_NSREL;
+
+static i64 OB_NSREL_ADD[16384];
+
+void obj_add_named_rela_add(int sec, u32 off, u32 xsym, u32 type, i64 add)
+{
+    if (sec < 0 || NOB_NSREL >= 16384u)
+        return;
+    OB_NSREL[NOB_NSREL].sec = (u16)sec;
+    OB_NSREL[NOB_NSREL].type = (u16)type;
+    OB_NSREL[NOB_NSREL].off = off;
+    OB_NSREL[NOB_NSREL].xsym = xsym;
+    OB_NSREL_ADD[NOB_NSREL] = add;
+    NOB_NSREL++;
+}
+
+void obj_add_named_rela(int sec, u32 off, u32 xsym, u32 type)
+{
+    obj_add_named_rela_add(sec, off, xsym, type, 0);
+}
+
+void obj_add_ex(const u8 *bytes, u32 len, const u32 *relat, const u32 *relsym,
+                u32 nrel)
+{
+    int ns = OB_EXNS >= 0 ? OB_EXNS : named_sec_register("__ex_table", 10);
+    u32 base = 0;
+    u32 i = 0;
+
+    if (ns < 0 || !len)
+        return;
+    OB_EXNS = ns;
+    if (!NAMED_IMG[ns].p)
+        img_init(&NAMED_IMG[ns], 256);
+    base = NAMED_IMG[ns].n;
+    for (i = 0; i < len; i++)
+        img_u8(&NAMED_IMG[ns], bytes[i]);
+    for (i = 0; i < nrel; i++) {
+        if (NOB_EXREL >= 8192)
+            break;
+        OB_EXREL[NOB_EXREL].off = base + relat[i];
+        OB_EXREL[NOB_EXREL].xsym = relsym[i];
+        NOB_EXREL++;
+    }
+}
+
 /* 写出目标文件。调用前：解析完、x64_resolve 跑过（跳板补齐、未定义不报错）。 */
+/* 具名段是不是**可执行**段（.text 家族）。数据符号不能落进去：内核里
+ * `__init`/`noinstr` 之类的段属性属于函数，属性解析独立、函数定义不消费它，
+ * 下一个全局数据定义就会继承过来（`struct console early_dbgp_console` 因此
+ * 落进 .init.text，"earlydbg" 字符串被 objtool 当指令解码）。 */
+static int c6c_named_is_exec(u32 nsec)   /* nsec 是 1-based（sym.named_sec） */
+{
+    const char *n = NULL;
+
+    if (!nsec || (u32)(nsec - 1) >= NAMED_N)
+        return 0;
+    n = NAMED_NAME[nsec - 1];
+    if (!n)
+        return 0;
+    return strncmp(n, ".text", 5) == 0
+           || strncmp(n, ".init.text", 10) == 0
+           || strncmp(n, ".noinstr.text", 13) == 0
+           || strncmp(n, ".entry.text", 11) == 0
+           || strncmp(n, ".irqentry.text", 14) == 0;
+}
+
 static void obj_write(const char *path)
 {
+    int HAS_NAMED_DATA = 0;     /* 具名段里有没有 `.data`（空段规则要用） */
+    int OBJ_KDATA = -1;         /* 那个具名 `.data` 的下标（合并用） */
+    int HAS_NAMED_BSS = 0;
     ObjBuf relat = {0};         /* .rela.text */
     ObjBuf relad = {0};         /* .rela.data */
+    ObjBuf pcpu_rela = {0};     /* .rela.data..percpu */
+    ObjBuf named_rela[C6C_NAMED_MAX] = {{0}};  /* 各具名段自己的 .rela */
+
     ObjBuf init = {0};          /* .init_array */
     ObjBuf fini = {0};          /* .fini_array */
     ObjBuf relai = {0};         /* .rela.init_array */
@@ -635,10 +944,14 @@ static void obj_write(const char *path)
     u32 off_data = 0;
     u32 off_relat = 0;
     u32 off_relad = 0;
+    u32 off_pcpu_rela = 0;
     u32 off_init = 0;
     u32 off_fini = 0;
     u32 off_relai = 0;
     u32 off_relaf = 0;
+    u32 off_percpu = 0;
+    u32 off_named[C6C_NAMED_MAX] = {0};
+    u32 off_named_rela[C6C_NAMED_MAX] = {0};
     u32 off_dbga = 0;
     u32 off_dbgi = 0;
     u32 off_dbgl = 0;
@@ -652,7 +965,7 @@ static void obj_write(const char *path)
     u32 sh_name[OBJ_NSEC] = {0};
     FILE *out = NULL;
 
-    if (!CODE_IMG.n && !DATA_IMG.n) {
+    if (!CODE_IMG.n && !DATA_IMG.n && !NAMED_N) {
         fprintf(stderr, "c6c: 没有可写出的内容\n");
         return;
     }
@@ -664,15 +977,71 @@ static void obj_write(const char *path)
         weak_stub_off = CODE_IMG.n;
         CODE_IMG.p[CODE_IMG.n++] = 0xC3;   /* ret */
     }
+    /* 具名段：从 DATA_IMG 复制出各全局的切片（初值解析一直写 DATA_IMG，
+     * 这里复制出来另发一段，链接脚本才能按段名排调度类顺序）。 */
+    {
+        u32 k = 0;
+
+        for (k = 0; k < NAMED_N && k < C6C_NAMED_MAX; k++) {
+            Image *im = &NAMED_IMG[k];
+            u32 si = 0;
+
+            if (!NAMED_SZ[k])
+                continue;
+            im->n = 0;
+            if (im->cap < NAMED_SZ[k])
+                img_grow(im, NAMED_SZ[k]);
+            memset(im->p, 0, NAMED_SZ[k]);
+            for (si = 0; si < (u32)X64.nsym; si++) {
+                const X64Sym *s2 = &X64.sym[si];
+                u32 g2 = 0;
+
+                if (!s2->defined || !s2->is_data || s2->is_asm || !s2->named_sec)
+                    continue;
+                if (s2->is_alias)
+                    continue;       /* 别名不另拷一份具名段字节 */
+                if ((u32)(s2->named_sec - 1) != k || !s2->nsec_size)
+                    continue;
+                /* percpu 符号的 off 是**每 CPU 偏移**，不是 DATA_IMG 里的
+                 * 位置；以前按 off-ELF_HDR 去拷，会把 DATA_IMG 头部（字面
+                 * 量池）当成这段数据拷进具名段，于是 .noinstr.text 里出现
+                 * 一串 ASCII，objtool 反汇编到就报 can't decode。 */
+                if (s2->is_percpu)
+                    continue;
+                if (s2->off < (u32)ELF_HDR)
+                    continue;
+                g2 = s2->off - (u32)ELF_HDR;
+                if (g2 + s2->nsec_size > DATA_IMG.n)
+                    continue;
+                if (s2->nsec_off + s2->nsec_size > NAMED_SZ[k])
+                    continue;
+                memcpy(im->p + s2->nsec_off, DATA_IMG.p + g2, s2->nsec_size);
+            }
+            im->n = NAMED_SZ[k];
+        }
+    }
     ob_str_init(&str);
     ob_str_init(&shstr);
 
     /* 0 号符号 + 两个段符号（LOCAL，当"段内偏移"的载体） */
-    ob_sym_add(&loc, 0, 0, OBJ_SHN_UNDEF, 0);
+    ob_sym_add(&loc, 0, 0, OBJ_SHN_UNDEF, 0, 0);
     ob_sym_add(&loc, ob_str(&str, ".text"),
-               (u8)((OBJ_STB_LOCAL << 4) | OBJ_STT_SECTION), OBJ_SHN_TEXT, 0);
+               (u8)((OBJ_STB_LOCAL << 4) | OBJ_STT_SECTION), OBJ_SHN_TEXT, 0, 0);
     ob_sym_add(&loc, ob_str(&str, ".data"),
-               (u8)((OBJ_STB_LOCAL << 4) | OBJ_STT_SECTION), OBJ_SHN_DATA, 0);
+               (u8)((OBJ_STB_LOCAL << 4) | OBJ_STT_SECTION), OBJ_SHN_DATA, 0, 0);
+
+    /* 具名 `.data` 的下标要先定下来：**符号表**的 shndx（`.set` 别名、
+     * 数据符号）和 `.rela.text` 的符号改写都要用它判断"这个符号其实在
+     * 默认 .data 里"。放晚了符号已经按 NULL 具名段写出去了（docs 495）。 */
+    OBJ_KDATA = -1;
+    {
+        u32 k8 = 0;
+
+        for (k8 = 0; k8 < NAMED_N && k8 < C6C_NAMED_MAX; k8++)
+            if (NAMED_IMG[k8].n && NAMED_NAME[k8]
+                && strcmp(NAMED_NAME[k8], ".data") == 0)
+                OBJ_KDATA = (int)k8;
+    }
 
     map = (u32 *)calloc(X64.nsym ? X64.nsym : 1, sizeof(u32));
     if (!map) {
@@ -712,18 +1081,39 @@ static void obj_write(const char *path)
     }
     if (getenv("C6C_KERNEL_DCE")) {
         for (i = 0; i < X64.nsym; i++)
-            emit[i] = X64.sym[i].defined ? 1 : 0;
+            /* `.L` 本地标签：GAS 默认**不**进符号表。c6c 只在"有重定位引用"
+             * 时才需要发（下面的 emit[...] = 1 会补上）；纯定义的 .L 不再
+             * 自动发表项 —— 否则 objtool 会把它们当函数校验起始指令。 */
+            /* `.L` 本地标签、纯数字标签、以及 c6c 自己生成的 `LNL…`
+             *（数字标号改写后的名字）都**默认不发**。
+             * `LNL…` 以前是无条件发的（怕 `.altinstructions` 这类具名段的
+             * 重定位找不到目标），但纯定义、只被**同段**前向/回溯分支引用的
+             * `LNL…` 因此也进了 `.text` 符号表 —— objtool 要求 `.text` 里
+             * 每个符号都落在指令起始处，于是整核 vmlinux.o 校验失败：
+             *   `vmlinux.o: error: objtool: LNL4_744_1():
+             *    can't find starting instruction`
+             * 真正需要的那部分由下面的重定位循环（`emit[fix.sym] = 1`、
+             * `DFIX`、`C99_NRL`）补齐，不需要特例。 */
+            emit[i] = ((X64.sym[i].defined
+                        || (C6C_TEXT_ALIGN_SET && X64.sym[i].is_asm))
+                       && !(X64.sym[i].name && X64.sym[i].name[0] == '.'
+                            && X64.sym[i].name[1] == 'L')
+                       && !c6c_all_digits_name(X64.sym[i].name)
+                       && !(X64.sym[i].name && X64.sym[i].name[0] == 'L'
+                            && X64.sym[i].name[1] == 'N'
+                            && X64.sym[i].name[2] == 'L')) ? 1 : 0;
         for (i = 0; i < X64.nfix; i++)
             if (X64.fix[i].sym < X64.nsym)
-                emit[X64.fix[i].sym] = 1;
+                if (X64.fix[i].kind != 2)
+                    emit[X64.fix[i].sym] = 1;
         for (i = 0; i < NDFIX; i++)
             if (DFIX_SYM[i] < X64.nsym)
                 emit[DFIX_SYM[i]] = 1;
-        for (i = 0; i < C99_NRL; i++) {
-            u32 owner = ob_data_owner(C99_RLTGT[i]);
-            if (owner && owner < X64.nsym)
-                emit[owner] = 1;
-        }
+        /* percpu 初始化器的目标符号（如 init_task）也要进符号表，
+         * 否则 map[] 给 0，重定位指向 NULL 符号。 */
+        for (i = 0; i < NPCPU_FIX; i++)
+            if (PCPU_FIX_SYM[i] < X64.nsym)
+                emit[PCPU_FIX_SYM[i]] = 1;
         for (i = 0; i < NCTOR; i++)
             if (CTORS[i] < X64.nsym)
                 emit[CTORS[i]] = 1;
@@ -732,8 +1122,67 @@ static void obj_write(const char *path)
                 emit[DTORS[i]] = 1;
     } else {
         for (i = 0; i < X64.nsym; i++)
-            emit[i] = 1;
+            /* 非 DCE 分支（`.S` 构建走这里）：`.L`/纯数字本地标签默认不发，
+             * 和 GAS 一致 —— 否则 objtool 会把它们当函数校验起始指令
+             *（`742(): can't find starting instruction`）。 */
+            /* 非 DCE 路径（`.S` 构建）：只发**被定义或被引用**的符号。
+             * 以前是"除 .L/纯数字外全发"，于是 `x64_sym()` 创建但零重定位
+             * 引用的符号（`.set` 变量如 `i`）以 UND 进符号表，
+             * 最终链接报 `undefined reference to 'i'`（round 379）。 */
+            /* `.L`/纯数字/c6c 生成的 `LNL…` 也**默认不发**（和 GAS 一致），
+             * 真正被重定位引用的那些由下面几个循环补回。
+             * `LNL…` 以前在这一支里是无条件发的，于是 `.altinstr_replacement`
+             * 段**末尾**的标签（`LNL4_744_1`，段只有 1 字节，符号落在 offset
+             * == 段长）也进了符号表 —— objtool 要求每个符号都落在指令起始处，
+             * 整核校验直接失败：
+             *   `vmlinux.o: error: objtool: LNL4_744_1():
+             *    can't find starting instruction` */
+            emit[i] = ((X64.sym[i].defined
+                        || (C6C_TEXT_ALIGN_SET && X64.sym[i].is_asm))
+                       && !(X64.sym[i].name && X64.sym[i].name[0] == '.'
+                            && X64.sym[i].name[1] == 'L')
+                       && !c6c_all_digits_name(X64.sym[i].name)
+                       && !(X64.sym[i].name && X64.sym[i].name[0] == 'L'
+                            && X64.sym[i].name[1] == 'N'
+                            && X64.sym[i].name[2] == 'L')) ? 1 : 0;
+        for (i = 0; i < X64.nfix; i++)
+            if (X64.fix[i].sym < X64.nsym)
+                if (X64.fix[i].kind != 2)
+                    emit[X64.fix[i].sym] = 1;
+        for (i = 0; i < NDFIX; i++)
+            if (DFIX_SYM[i] < X64.nsym)
+                emit[DFIX_SYM[i]] = 1;
+        /* percpu 初始化器的目标符号（如 init_task）也要进符号表，
+         * 否则 map[] 给 0，重定位指向 NULL 符号。 */
+        for (i = 0; i < NPCPU_FIX; i++)
+            if (PCPU_FIX_SYM[i] < X64.nsym)
+                emit[PCPU_FIX_SYM[i]] = 1;
     }
+
+    /* 数据段里指向**字符串字面量**的裸偏移（C99_NRL，`const char *p = "x"`
+     * 走的就是它）也必须把 owner 符号拉进符号表：非 DCE 分支的 emit[] 过滤
+     * 会跳过 `.LC*` 本地符号，漏掉这一步 map[owner] 就是 0，`.rela.data`
+     * 指向 0 号 NULL 符号、加数又正好折成 0 —— 系统链接器把 p 解成镜像
+     * 基址，`printf("%s", p)` 打出来的是 "ELF"（tests/obj-check.sh 单 TU
+     * 用例）。DCE 分支以前有这条循环，但非 DCE 的 `-c` 没有，所以放到
+     * if/else 外面两边共用。 */
+    for (i = 0; i < C99_NRL; i++) {
+        u32 owner = ob_data_owner(C99_RLTGT[i]);
+
+        if (owner && owner < X64.nsym)
+            emit[owner] = 1;
+    }
+
+    /* 具名段的重定位目标**必须**进符号表 —— 否则 `map[]` 留 0，
+     * 重定位落到 0 号符号（UND/ABS 占位），objtool 就报
+     * `.altinstructions+0x…: can't find orig reloc`（round 349 的根因）。
+     * 这条对 DCE 分支和非 DCE 分支都成立，所以放在 if/else 之外。 */
+    for (i = 0; i < NOB_NSREL; i++)
+        if (OB_NSREL[i].xsym < X64.nsym)
+            emit[OB_NSREL[i].xsym] = 1;
+    for (i = 0; i < NOB_EXREL; i++)
+        if (OB_EXREL[i].xsym < X64.nsym)
+            emit[OB_EXREL[i].xsym] = 1;
 
     /* 先本地、后全局：ELF 要求 sh_info 之前的全是 LOCAL，链接器按这个分界
      * 建全局符号表。 */
@@ -771,7 +1220,15 @@ static void obj_write(const char *path)
             for (di2 = 0; di2 < NDFIX; di2++)
                 if (DFIX_SYM[di2] == i) { dfix_target = 1; break; }
         }
-        int sck_stub = s->name && strncmp(s->name, "__SCK__tp_func_", 15) == 0;
+        /* KVM 关时 arch/x86/kvm/x86.c 不编译，kvm_x86_vcpu_* 静态调用键没有
+         * 定义；只有 linux/kvm_host.h 的 static inline（gcc 会整段丢掉）里
+         * 的 __ADDRESSABLE 数据槽引用它们。和 tp_func 桩一样按 pseudo 发成
+         * WEAK UND 并跳过数据重定位，GNU ld 的 -r 阶段就不会报错。 */
+        /* `__SCK__*` 全是 static_call 的键。内核里由定义它的 TU 提供；vdso
+         * 这种"只留最小运行时"的最终链接里根本不存在，而这些引用又只来自
+         * 被 DCE 裁掉的 static inline 留下的数据槽——按 pseudo 发成 WEAK UND
+         * 并跳过那条数据重定位（槽留 0，永远不会被读）即可。 */
+        int sck_stub = s->name && strncmp(s->name, "__SCK__", 7) == 0;
         int boot_call = s->name
             && (strcmp(s->name, "start_kernel") == 0
                 || strcmp(s->name, "x86_64_start_reservations") == 0);
@@ -779,17 +1236,70 @@ static void obj_write(const char *path)
             && (!dfix_target || sck_stub) && !boot_call) {
             pseudo = 1;
             pseudo_syms[i] = 1;
+            /* vdso 是**共享库**：弱定义的 pseudo 桩可被抢占，数据槽取它的
+             * 绝对地址就要一条动态重定位，而 vdso 链接脚本不支持。发成本地
+             * 符号即可静态解析（映射表 map[] 那边同步认 pseudo_syms）。 */
+            if (C6C_BUILD_VDSO)
+                local = 1;
         }
         bind = (u8)(local ? OBJ_STB_LOCAL
                     : (s->is_weak || pseudo) ? OBJ_STB_WEAK : OBJ_STB_GLOBAL);
-        if (s->defined && s->is_data && !s->is_asm) {
+        if (s->is_abs) {
+            type = OBJ_STT_NOTYPE;
+            shndx = OBJ_SHN_ABS;
+        } else if (s->defined && s->is_data && !s->is_asm
+                   && !C6C_TEXT_ALIGN_SET) {
             type = OBJ_STT_OBJECT;
-            shndx = OBJ_SHN_DATA;
+            shndx = s->is_percpu ? OBJ_SHN_PERCPU
+                  : (s->named_sec && (u32)(s->named_sec - 1) < NAMED_N
+                     && NAMED_IMG[s->named_sec - 1].n
+                     && !c6c_named_is_exec(s->named_sec))
+                      ? OBJ_SHN_NAMED0 + (u32)(s->named_sec - 1)
+                      : OBJ_SHN_DATA;
         } else if (s->defined) {
-            /* is_asm 符号即使被当数据引用，off 也是 CODE_IMG 坐标 → TEXT 段 */
-            type = (u8)(s->is_data ? OBJ_STT_OBJECT : OBJ_STT_FUNC);
-            shndx = OBJ_SHN_TEXT;
-        } else if (s->is_data) {
+            /* is_asm 符号即使被当数据引用，off 也是 CODE_IMG 坐标 → TEXT 段。
+             * `.S` 里的普通标签按 GAS 的默认发 **STT_NOTYPE**（只有显式
+             * `.type` 或 SYM_FUNC_START 才发 FUNC）。以前一律发 FUNC，
+             * objtool 会逐个校验"是不是指令起点"，于是函数**内部**的标签
+             * （entry_SYSCALL_64_safe_stack 这类 ALTERNATIVE 目标）
+             * 直接让整份 vmlinux.o 链不出来。 */
+            /* **`.S` 符号的类型只认 `.type`**：没有 `.type` 就是 NOTYPE
+             * —— 哪怕它是数据（`d2: .long …` 在 GAS 里是 NOTYPE，不是
+             * OBJECT）。C 前端的数据符号才发 OBJECT。docs 477。 */
+            /* **`.S` 模式下类型只由 `.type` 决定**（C6C_TEXT_ALIGN_SET 就是
+             * "当前在汇编 .S"的标记）：没有 `.type` 的一律 NOTYPE —— 数据符号
+             * 也一样（GAS 的 `d2: .long` 是 NOTYPE，不是 OBJECT）。 */
+            type = (u8)((C6C_TEXT_ALIGN_SET || s->is_asm)
+                        ? (s->is_asm_func ? OBJ_STT_FUNC
+                                          : s->is_asm_obj ? OBJ_STT_OBJECT
+                                                          : OBJ_STT_NOTYPE)
+                        : s->is_data
+                          ? OBJ_STT_OBJECT
+                          : (c6c_all_digits_name(s->name)
+                             || c6c_dot_l_name(s->name))
+                            ? OBJ_STT_NOTYPE
+                            : OBJ_STT_FUNC);
+            if (c6c_dot_l_name(s->name))
+                local = 1;
+            /* `.S` 里落在**具名可执行段**（.entry.text/.irqentry.text/.brk…）的
+             * 符号必须发那个段的索引；以前 is_asm 符号一律发 .text，
+             * 偏移却是具名段里的偏移 —— objtool 拿它到 .text 里找指令边界，
+             * 于是 `early_idt_handler_array(): can't find starting instruction`
+             *（338/339 的 defconfig 复现就卡在这）。GAS 的对应符号是 shndx=6。 */
+            /* **只看 `named_sec` 是否有效，不再要求 `NAMED_IMG[k].n != 0`**：
+             * 别名（`SYM_PIC_ALIAS` 的 `.set X, Y`）的 `named_sec` 是从
+             * 目标复制来的，但它自己不一定在 `NAMED_IMG` 里贡献字节，
+             * 旧判定就把它退回 `.text` —— `__pi___x86_indirect_thunk_r14`
+             * 的 st_shndx 因此是 1 而不是具名段，链接后地址判到普通
+             * `.text` 里正好落在 memcpy 循环中间（docs 413）。 */
+            shndx = (s->named_sec && (u32)(s->named_sec - 1) < NAMED_N)
+                      ? ((OBJ_KDATA >= 0
+                          && (int)(s->named_sec - 1) == OBJ_KDATA)
+                             ? OBJ_SHN_DATA
+                             : (u16)(OBJ_SHN_NAMED0
+                                     + (u32)(s->named_sec - 1)))
+                      : OBJ_SHN_TEXT;
+        } else if (s->is_data && !C6C_TEXT_ALIGN_SET) {
             /* **未定义**的数据符号也要标成 OBJECT：链接器靠这个区分
              * "能动态导入的函数"和"要做 COPY 重定位的数据"（environ 这类）。
              * 全标 NOTYPE 的话链接器只能瞎猜。 */
@@ -818,13 +1328,16 @@ static void obj_write(const char *path)
         ob_sym_add(local ? &loc : &glob, ob_str(&str, s->name),
                    (u8)((bind << 4) | type), shndx,
                    (pseudo_stub && weak_stub_off && !getenv("C6C_KERNEL_WEAK_UND"))
-                       ? weak_stub_off : ob_sym_value(s));
+                       ? weak_stub_off : ob_sym_value(s),
+                   (u64)s->size);
     }
     nlocal = loc.n;
     for (i = 0; i < loc.n; i++)
-        ob_sym_add(&all, loc.e[i].name, loc.e[i].info, loc.e[i].shndx, loc.e[i].value);
+        ob_sym_add(&all, loc.e[i].name, loc.e[i].info, loc.e[i].shndx,
+                   loc.e[i].value, loc.e[i].size);
     for (i = 0; i < glob.n; i++)
-        ob_sym_add(&all, glob.e[i].name, glob.e[i].info, glob.e[i].shndx, glob.e[i].value);
+        ob_sym_add(&all, glob.e[i].name, glob.e[i].info, glob.e[i].shndx,
+                   glob.e[i].value, glob.e[i].size);
 
     /* 回填 map：顺序必须和上面分类一致（本地一段、全局一段） */
     {
@@ -838,7 +1351,32 @@ static void obj_write(const char *path)
                 map[i] = 0;
                 continue;
             }
-            map[i] = (ob_sym_local(s->name) || s->is_static) ? li++ : gi++;
+            map[i] = (ob_sym_local(s->name) || s->is_static
+                      || (C6C_BUILD_VDSO && pseudo_syms[i])) ? li++ : gi++;
+        }
+    }
+
+    /* __ex_table 的跨段 PC32 重定位：asm 里 .long (1b) - . 攒下的 xsym 是
+     * X64 符号下标，必须在 map[] 建好之后才能换成 .o 的符号表下标。 */
+    {
+        int exns = OB_EXNS;
+        u32 k2 = 0;
+
+        if (exns >= 0 && NAMED_IMG[exns].n) {
+            for (k2 = 0; k2 < NOB_EXREL; k2++)
+                ob_rela_add(&named_rela[exns], OB_EXREL[k2].off,
+                            map[OB_EXREL[k2].xsym], 2 /* R_X86_64_PC32 */, 0);
+        }
+        /* asms.c6 攒的具名段重定位（.quad sym → R_X86_64_64，
+         * .long sym-. → R_X86_64_PC32） */
+        for (k2 = 0; k2 < NOB_NSREL; k2++) {
+            u32 sec2 = OB_NSREL[k2].sec;
+            i64 add2 = OB_NSREL_ADD[k2];
+
+            if (sec2 >= C6C_NAMED_MAX)
+                continue;
+            ob_rela_add(&named_rela[sec2], OB_NSREL[k2].off,
+                        map[OB_NSREL[k2].xsym], OB_NSREL[k2].type, add2);
         }
     }
 
@@ -847,14 +1385,75 @@ static void obj_write(const char *path)
         X64Fix *fx = &X64.fix[i];
         u32 type = 0;
 
+        if (fx->kind == 2)
+            continue;               /* 已在汇编期就地拍死 */
         if (fx->sym >= X64.nsym) {
             fprintf(stderr, "c6c: 警告：代码 fixup 符号 id %u 越界（nsym=%u），跳过\n",
                     fx->sym, X64.nsym);
             continue;
         }
-        type = X64.sym[fx->sym].defined ? OBJ_R_X86_64_PC32 : OBJ_R_X86_64_PLT32;
-        /* rel32 的 PC 是字段末尾：reloc 算的是 S + A - P，所以 A = -4 */
-        ob_rela_add(&relat, fx->patch, map[fx->sym], type, -4);
+        /* `call/jmp 符号` 用哪种重定位，和 GAS 一个口径：
+         *   ① 未定义            → PLT32（外部函数，动态链接才进 PLT）；
+         *   ② 已定义 + **全局** → PLT32（可被插桩/覆盖，GAS 就这么发）；
+         *   ③ 已定义 + 本地      → PC32。
+         * 以前只看 defined，于是 `.S` 里 `call 全局函数`（同文件定义）
+         * 发成 PC32，和 gas 的 PLT32 对不上 —— 差分阀直接把 memcpy_64、
+         * memset_64、entry_64 这些**启动关键**文件退回 gas（docs 485）。 */
+        /* 和 GAS 同口径：目标**本地标签**（`.L*`/`LNL*`/纯数字）才用
+         * PC32，全局/未定义函数一律 PLT32（docs 486）。 */
+        /* 防御：rtype 只可能是 1/2/10/11/12/14 这几个绝对值/相对类型，
+         * 出现过被写成 250 的情况（arch/x86/kernel/fpu/core.o 的
+         * `jmp __traceiter_*` 槽位），越界的值一律按"自动"处理。 */
+        if (fx->rtype > 40u)
+            fx->rtype = 0;
+        type = fx->rtype ? (u32)fx->rtype
+                         : ((X64.sym[fx->sym].name
+                             && (c6c_dot_l_name(X64.sym[fx->sym].name)
+                                 || c6c_all_digits_name(X64.sym[fx->sym].name)))
+                            ? OBJ_R_X86_64_PC32
+                            : OBJ_R_X86_64_PLT32);
+        if (getenv("C6C_FIXDBG"))
+            fprintf(stderr, "[fx] %s def=%d static=%d rtype=%u -> %u\n",
+                    X64.sym[fx->sym].name ? X64.sym[fx->sym].name : "(null)",
+                    (int)X64.sym[fx->sym].defined,
+                    (int)X64.sym[fx->sym].is_static, (unsigned)fx->rtype,
+                    (unsigned)type);
+        /* rel32 的 PC 是字段末尾：reloc 算的是 S + A - P，所以 A = -4。
+         * 绝对立即数（32/32S/64）没有 PC 偏移，addend 是 0。 */
+        /* fx->addend 是"目标 + 额外偏移"（跨段本地标签消解时用）：
+         * 相对跳转 A = -4 + addend，绝对立即数 A = addend。 */
+        {
+            /* **GAS 口径：本地符号的重定位挂到"段符号 + 段内偏移"上**。
+             * `.byte 1b + 2` 这种引用，gas 发 `.text + 0xe`（标签偏移并进
+             * addend），c6c 以前发 `LNL0_1_1 + 2` —— 语义一样、字节不一样
+             *（sasmconf 06/07/11）。只在 `.S` 模式、且目标是本地
+             *（非 .globl）已定义的符号时改；C 编译器的重定位一个都不动。 */
+            u32 si9 = map[fx->sym];
+            i64 ad9 = (fx->rtype ? 0 : -4) + fx->addend;
+
+            if (C6C_TEXT_ALIGN_SET
+                && (X64.sym[fx->sym].is_asm
+                    || X64.sym[fx->sym].named_sec)
+                && X64.sym[fx->sym].defined && X64.sym[fx->sym].is_static
+                && !X64.sym[fx->sym].is_abs) {
+                if (X64.sym[fx->sym].is_data) {
+                    /* 合并进固定槽位的具名 `.data` 按默认 `.data` 处理
+                     * （docs 495），否则 `.leaq sym(%rip)` 的重定位仍挂在
+                     * `sym` 上，而 GAS 挂 `.data` 段符号（sasmconf 11）。 */
+                    if (!X64.sym[fx->sym].named_sec
+                        || (OBJ_KDATA >= 0
+                            && (int)(X64.sym[fx->sym].named_sec - 1)
+                               == OBJ_KDATA)) {
+                        si9 = OBJ_SYM_DATA;
+                        ad9 += (i64)ob_sym_value(&X64.sym[fx->sym]);
+                    }
+                } else {
+                    si9 = OBJ_SYM_TEXT;
+                    ad9 += (i64)X64.sym[fx->sym].off;
+                }
+            }
+            ob_rela_add(&relat, fx->patch, si9, type, ad9);
+        }
     }
     for (i = 0; i < X64.nlabs_fix; i++)
         ob_rela_add(&relat, X64.labs_patch[i], OBJ_SYM_TEXT, OBJ_R_X86_64_64,
@@ -872,10 +1471,22 @@ static void obj_write(const char *path)
         free(all.e);
         return;
     }
+    /* `.data..percpu` 的初始化器重定位：独立表，偏移就是段内偏移。 */
+    for (i = 0; i < NPCPU_FIX; i++) {
+        if (PCPU_FIX_SYM[i] >= X64.nsym)
+            continue;
+        ob_rela_add(&pcpu_rela, PCPU_FIX_OFF[i], map[PCPU_FIX_SYM[i]],
+                    OBJ_R_X86_64_64, PCPU_FIX_ADD[i]);
+    }
     for (i = 0; i < NDFIX; i++) {
         u32 off = DFIX_OFF[i];
 
+        /* percpu 的偏移是 `.data..percpu` 段内偏移，和 DATA_IMG 不是
+         * 一个空间：直接发到 `.rela.data..percpu`。 */
         if (off + 8 > DATA_IMG.n || seen[off])
+            continue;
+        /* 死数据表里的指针：不发重定位（共享库链接拒绝动态重定位） */
+        if (getenv("C6C_KERNEL_DCE") && off_in_dead_data(off))
             continue;
         seen[off] = 1;
         if (DFIX_SYM[i] >= X64.nsym) {
@@ -893,13 +1504,17 @@ static void obj_write(const char *path)
         if (getenv("C6C_KERNEL_DCE") && X64.sym[DFIX_SYM[i]].is_weak
             && X64.sym[DFIX_SYM[i]].defined)
             continue;
-        ob_rela_add(&relad, off, map[DFIX_SYM[i]], OBJ_R_X86_64_64, DFIX_ADD[i]);
+        ob_rela_data_add_b(&relad, named_rela, off, DFIX_BASE[i],
+                           map[DFIX_SYM[i]], OBJ_R_X86_64_64, DFIX_ADD[i]);
     }
     for (i = 0; i < C99_NRL; i++) {
         u32 off = C99_RLOFF[i];
         u32 owner = 0;
 
         if (off + 8 > DATA_IMG.n || seen[off])
+            continue;
+        /* 同 DFIX：死数据表里的指针不发重定位 */
+        if (getenv("C6C_KERNEL_DCE") && off_in_dead_data(off))
             continue;
         seen[off] = 1;
         owner = ob_data_owner(C99_RLTGT[i]);
@@ -913,11 +1528,12 @@ static void obj_write(const char *path)
                 && (pseudo_syms[owner]
                     || (X64.sym[owner].is_weak && X64.sym[owner].defined)))
                 continue;
-            ob_rela_add(&relad, off, map[owner], OBJ_R_X86_64_64,
-                        (i64)C99_RLTGT[i] - (i64)ob_sym_value(&X64.sym[owner]));
+            ob_rela_data_add(&relad, named_rela, off, map[owner], OBJ_R_X86_64_64,
+                             (i64)C99_RLTGT[i] - (i64)ob_sym_value(&X64.sym[owner]));
         }
         else
-            ob_rela_add(&relad, off, OBJ_SYM_DATA, OBJ_R_X86_64_64, (i64)C99_RLTGT[i]);
+            ob_rela_data_add(&relad, named_rela, off, OBJ_SYM_DATA,
+                             OBJ_R_X86_64_64, (i64)C99_RLTGT[i]);
     }
     for (i = 0; i < NCLBL; i++) {
         u32 off = CLBL_OFF[i];
@@ -925,8 +1541,8 @@ static void obj_write(const char *path)
         if (off + 8 > DATA_IMG.n || seen[off])
             continue;
         seen[off] = 1;
-        ob_rela_add(&relad, off, OBJ_SYM_TEXT, OBJ_R_X86_64_64,
-                    (i64)x64_lbl_off(&X64, CLBL_FN[i], CLBL_LBL[i]));
+        ob_rela_data_add(&relad, named_rela, off, OBJ_SYM_TEXT, OBJ_R_X86_64_64,
+                         (i64)x64_lbl_off(&X64, CLBL_FN[i], CLBL_LBL[i]));
     }
 
     /* --- .init_array / .fini_array：构造函数就是"指向函数的一格指针"。exec
@@ -955,6 +1571,27 @@ static void obj_write(const char *path)
     sh_name[6] = ob_str(&shstr, ".strtab");
     sh_name[7] = ob_str(&shstr, ".shstrtab");
     sh_name[8] = ob_str(&shstr, ".note.GNU-stack");
+    sh_name[OBJ_SEC_PERCPU] = ob_str(&shstr, ".data..percpu");
+    {
+        u32 k = 0;
+        char rnm[96] = {0};
+
+        for (k = 0; k < NAMED_N && k < C6C_NAMED_MAX; k++) {
+            /* **0 字节的具名段也要名字**（段头是 PROGBITS）：`.altinstr_replacement`
+             * 空着也照样被重定位引用（docs 496）。只有两个"重复槽位"要跳过：
+             * 并进固定 `.data` 的那个下标、以及具名 `.bss`（空 `.bss` 由下面
+             * 的 HAS_NAMED_BSS 兜底发）。 */
+            int dup9 = (int)k == OBJ_KDATA
+                || (NAMED_NAME[k] && strcmp(NAMED_NAME[k], ".bss") == 0);
+
+            if (!NAMED_IMG[k].n && dup9)
+                continue;
+            sh_name[OBJ_SEC_NAMED(k)] = ob_str(&shstr, NAMED_NAME[k]);
+            snprintf(rnm, sizeof(rnm), ".rela%s", NAMED_NAME[k]);
+            sh_name[OBJ_SEC_NAMED_RELA(k)] = ob_str(&shstr, rnm);
+        }
+    }
+    sh_name[OBJ_SEC_RELA_PERCPU] = ob_str(&shstr, ".rela.data..percpu");
     sh_name[OBJ_SEC_INIT] = ob_str(&shstr, ".init_array");
     sh_name[OBJ_SEC_FINI] = ob_str(&shstr, ".fini_array");
     sh_name[OBJ_SEC_RELA_INIT] = ob_str(&shstr, ".rela.init_array");
@@ -974,6 +1611,31 @@ static void obj_write(const char *path)
     for (i = 0; i < all.n; i++)
         ob_sym_write(&symtab, &all.e[i]);
 
+    HAS_NAMED_DATA = 0;
+    {
+        u32 k9 = 0;
+
+        for (k9 = 0; k9 < NAMED_N && k9 < C6C_NAMED_MAX; k9++)
+            if (NAMED_IMG[k9].n && NAMED_NAME[k9]
+                && strcmp(NAMED_NAME[k9], ".data") == 0) {
+                HAS_NAMED_DATA = 1;
+                OBJ_KDATA = (int)k9;
+            }
+    }
+
+    /* GAS 总会发一个空的 `.bss`（NOBITS, 0 字节），c6c 只在有内容时才有 ——
+     * 差分对比"缺段 .bss"就是它。这里在没有具名 `.bss` 时补一个空 NOBITS
+     * 段（具名段索引由 asms 决定，这里只处理"完全没有"的情形）。 */
+    HAS_NAMED_BSS = 0;
+    {
+        u32 k9 = 0;
+
+        for (k9 = 0; k9 < NAMED_N && k9 < C6C_NAMED_MAX; k9++)
+            if (NAMED_IMG[k9].n && NAMED_NAME[k9]
+                && strncmp(NAMED_NAME[k9], ".bss", 4) == 0)
+                HAS_NAMED_BSS = 1;
+    }
+
     /* --- 拼文件 --- */
     ob_zero(&f, ELF_EHDR);              /* 头先占位，字段最后回填 */
     ob_align(&f, 16);
@@ -983,11 +1645,31 @@ static void obj_write(const char *path)
     off_data = f.n;
     ob_copy(&f, DATA_IMG.p, DATA_IMG.n);
     ob_align(&f, 8);
+    off_percpu = f.n;
+    ob_copy(&f, PERCPU_IMG.p, PERCPU_IMG.n);
+    ob_align(&f, 8);
+    {
+        u32 k = 0;
+
+        for (k = 0; k < NAMED_N && k < C6C_NAMED_MAX; k++) {
+            off_named[k] = f.n;
+            ob_copy(&f, NAMED_IMG[k].p, NAMED_IMG[k].n);
+            ob_align(&f, 8);
+        }
+        for (k = 0; k < NAMED_N && k < C6C_NAMED_MAX; k++) {
+            off_named_rela[k] = f.n;
+            ob_copy(&f, named_rela[k].p, named_rela[k].n);
+            ob_align(&f, 8);
+        }
+    }
     off_relat = f.n;
     ob_copy(&f, relat.p, relat.n);
     ob_align(&f, 8);
     off_relad = f.n;
     ob_copy(&f, relad.p, relad.n);
+    ob_align(&f, 8);
+    off_pcpu_rela = f.n;
+    ob_copy(&f, pcpu_rela.p, pcpu_rela.n);
     ob_align(&f, 8);
     off_init = f.n;
     ob_copy(&f, init.p, init.n);
@@ -1052,7 +1734,10 @@ static void obj_write(const char *path)
             flags = OBJ_SHF_ALLOC | OBJ_SHF_EXEC;
             sz = CODE_IMG.n;
             off = off_text;
-            align = 16;
+            /* `.S` 路径按 GAS：默认 1，.balign/.p2align 之后取最大值；
+             * C 前端仍是 16（gcc 的 .text）。 */
+            align = C6C_TEXT_ALIGN_SET ? C6C_TEXT_ALIGN : 16;
+            if (align < 1) align = 1;
         } else if (i == 2) {            /* .data */
             ty = OBJ_SHT_PROGBITS;
             flags = OBJ_SHF_ALLOC | OBJ_SHF_WRITE;
@@ -1060,7 +1745,28 @@ static void obj_write(const char *path)
             off = off_data;
             /* 全局量的 `__aligned(N)`（内核 __page_aligned_bss 要 4096）取最大：
              * 链接器据此把整个 .data 段放到满足对齐的地址，段内偏移也已按 N 对齐。 */
-            align = GLOB_MAX_ALIGN;
+            if (!DATA_IMG.n) {
+                align = 1;
+                if (HAS_NAMED_DATA && OBJ_KDATA >= 0) {
+                    /* **合并**：`.S` 的 `.data` 走的是"具名段"通道，于是对象
+                     * 里会同时出现固定的空 `.data` 和具名 `.data` 两份 ——
+                     * GAS 只有一份。head_64.S 的 early_top_pgt 因此在
+                     * 第一份（空的）里"消失"，差分阀报
+                     * `段 .data 长度 0x000000 != 0x008018`（docs 495）。
+                     * 内容搬进固定槽位，具名那份发成 NULL 占着下标。 */
+                    ty = OBJ_SHT_PROGBITS;
+                    flags = OBJ_SHF_ALLOC | OBJ_SHF_WRITE;
+                    sz = NAMED_IMG[OBJ_KDATA].n;
+                    off = off_named[OBJ_KDATA];
+                    align = (OBJ_KDATA < 64 && NAMED_ALIGN[OBJ_KDATA] > 1)
+                            ? NAMED_ALIGN[OBJ_KDATA] : 1;
+                } else if (HAS_NAMED_DATA) {
+                    ty = 0;
+                    flags = 0;
+                }
+            } else {
+                align = GLOB_MAX_ALIGN;
+            }
         } else if (i == 3) {            /* .rela.text */
             ty = OBJ_SHT_RELA;
             sz = relat.n;
@@ -1077,6 +1783,18 @@ static void obj_write(const char *path)
             info = OBJ_SHN_DATA;
             align = 8;
             ent = 24;
+            if (!DATA_IMG.n && HAS_NAMED_DATA && OBJ_KDATA >= 0
+                && named_rela[OBJ_KDATA].n) {
+                ty = OBJ_SHT_RELA;
+                sz = named_rela[OBJ_KDATA].n;
+                off = off_named_rela[OBJ_KDATA];
+                link = 5;
+                info = OBJ_SHN_DATA;
+                align = 8;
+                ent = 24;
+            } else if (!DATA_IMG.n && HAS_NAMED_DATA) {
+                ty = 0; sz = 0; off = 0; link = 0; info = 0; align = 1; ent = 0;
+            }
         } else if (i == 5) {            /* .symtab */
             ty = OBJ_SHT_SYMTAB;
             sz = symtab.n;
@@ -1118,6 +1836,107 @@ static void obj_write(const char *path)
                 align = 8;
                 ent = 8;
             }
+        } else if (i >= OBJ_SEC_NAMED(0) && i < OBJ_SEC_NAMED(C6C_NAMED_MAX)) {
+            u32 k = i - OBJ_SEC_NAMED(0);
+
+            if ((int)k == OBJ_KDATA) {
+                /* `.data` 已经并进固定的 `.data` 槽位，这里发 SHT_NULL 只为了
+                 * **占住下标**（符号的 shndx 按常数算）。docs 495。 */
+                ty = 0;
+                align = 1;
+            } else if (k < NAMED_N && NAMED_NAME[k]) {
+                /* **0 字节的具名段也要发段头**（GAS 就发）：`.altinstr_replacement`
+                 * 常常整段空，但 `.altinstructions` 里的 `repl_offset` 重定位
+                 * 就挂在这个段的段符号上。以前发成 SHT_NULL，`ld -r` 把符号
+                 * 挪回 `.text|0`，运行期 `apply_alternatives` 从内核 `.text`
+                 * 开头取"替换指令"（docs 496）。 */
+                ty = OBJ_SHT_PROGBITS;
+                /* `.bss*` 必须是 **SHT_NOBITS**：GAS 对 `.bss` 就是这么发的，
+                 * 发成 PROGBITS 会让 GNU ld 报
+                 * `section '.bss' type changed to PROGBITS` 并失败。以前
+                 * 干脆把 `.bss` 映射到 `.data`，结果是对象里出现**两个**
+                 * `.data`（0 字节和 8 字节），符号指向 0 字节那个、
+                 * Size 丢了（efi_thunk_64.S 的 `efi_mixed_mode_stack_pa`，
+                 * docs 464）。NOBITS 段的文件里不写内容，sh_size 就是长度。 */
+                if (NAMED_NAME[k] && strncmp(NAMED_NAME[k], ".bss", 4) == 0
+                    && (NAMED_NAME[k][4] == 0 || NAMED_NAME[k][4] == '.'))
+                    ty = OBJ_SHT_NOBITS;
+                flags = OBJ_SHF_ALLOC | OBJ_SHF_WRITE;
+                /* `.S` 里 `.section name, "ax"` 的 flags 位（docs 438）：
+                 * `.text..__x86.indirect_thunk` / `.altinstr_replacement`
+                 * 必须是 ALLOC|EXEC，否则 objtool 不解码它们。 */
+                {
+                    int fset9 = 0;
+                    u32 fv9 = named_sec_flags(k, &fset9);
+
+                    if (fset9)
+                        flags = fv9 & (OBJ_SHF_ALLOC | OBJ_SHF_WRITE
+                                       | OBJ_SHF_EXEC);
+                }
+                sz = NAMED_IMG[k].n;
+                off = off_named[k];
+                /* `__ex_table` 的条目是 12 字节（4 字节对齐就够）。发成 8 会让
+                 * `ld -r` 在每个输入之间按 8 补齐，合并后的 `__ex_table`
+                 * 大小不再是 12 的倍数，objtool 直接拒绝：
+                 *   vmlinux.o: error: objtool: __ex_table size not a multiple of 12
+                 * GNU as 对这一段的 addralign 也是 4。 */
+                /* 段的 sh_addralign 必须和 GNU as 一致：`ld -r` 按它对
+                 * 每个输入段做填充，填错了就把"定长条目"撑坏：
+                 *  - `__ex_table` 条目 12 字节 → 对齐 4（objtool 要求 %12）
+                 *  - `.altinstructions` 条目 14 字节、`.altinstr_replacement`
+                 *    是紧凑指令字节流 → 对齐 **1**（对齐 8 会让 14N 被补成
+                 *    8 的倍数，objtool 报 "size not a multiple of 14"）。 */
+                align = (NAMED_NAME[k]
+                         && strcmp(NAMED_NAME[k], "__ex_table") == 0) ? 4
+                      : (NAMED_NAME[k]
+                         && (strcmp(NAMED_NAME[k], ".altinstructions") == 0
+                             || strcmp(NAMED_NAME[k], ".altinstr_replacement") == 0)) ? 1
+                      : (k < 64 && NAMED_ALIGN[k] > 1) ? NAMED_ALIGN[k]
+                      : 1;      /* GAS：没写 .balign/.p2align 的具名段是 1，
+                                 * 不是 8（`.o` 的对齐会被 `ld -r` 用来在
+                                 * 输入段之间补齐）。 */
+            } else {
+                ty = 0;         /* 空段 → SHT_NULL，避免 orphan 段报错 */
+                align = 1;
+            }
+        } else if (i >= OBJ_SEC_NAMED_RELA(0)
+                   && i < OBJ_SEC_NAMED_RELA(C6C_NAMED_MAX)) {
+            u32 k = i - OBJ_SEC_NAMED_RELA(0);
+
+            if ((int)k == OBJ_KDATA) {
+                ty = 0;
+                info = 0;
+                align = 1;
+            } else if (k < NAMED_N && named_rela[k].n) {
+                ty = OBJ_SHT_RELA;
+                sz = named_rela[k].n;
+                off = off_named_rela[k];
+                link = 5;       /* .symtab */
+                info = OBJ_SEC_NAMED(k);
+                align = 8;
+                ent = 24;
+            } else {
+                ty = 0;
+                info = 0;
+                align = 1;
+            }
+        } else if (i == (int)OBJ_SEC_RELA_PERCPU) {
+            ty = OBJ_SHT_RELA;
+            flags = 0;
+            sz = pcpu_rela.n;
+            off = off_pcpu_rela;
+            link = 5;       /* .symtab */
+            info = OBJ_SEC_PERCPU;
+            align = 8;
+            ent = 24;
+            if (!sz) ty = 0;    /* 空段发成 NULL，和别处一致 */
+        } else if (i == OBJ_SEC_PERCPU) {
+            ty = OBJ_SHT_PROGBITS;
+            flags = OBJ_SHF_ALLOC | OBJ_SHF_WRITE;
+            sz = PERCPU_IMG.n;
+            off = off_percpu;
+            align = 8;
+            if (!sz) ty = 0;   /* 空段发成 SHT_NULL，避免 orphan 段报错 */
         } else if (OBJ_DEBUG && (i == OBJ_SEC_DEBUG_ABBREV || i == OBJ_SEC_DEBUG_INFO
                                  || i == OBJ_SEC_DEBUG_LINE || i == OBJ_SEC_DEBUG_STR)) {
             ObjBuf *b = NULL;
@@ -1211,9 +2030,10 @@ static void obj_write(const char *path)
         if (fwrite(f.p, 1, (size_t)f.n, out) != (size_t)f.n)
             fprintf(stderr, "c6c: 写入 %s 不完整\n", path);
         fclose(out);
-        printf("c6c: %s（ET_REL：代码 %u 字节 / 数据 %u 字节 / 符号 %u 个 / "
-               "重定位 %u 条）\n",
-               path, CODE_IMG.n, DATA_IMG.n, all.n, (relat.n + relad.n) / 24u);
+        printf("c6c: %s（ET_REL：代码 %u 字节 / 数据 %u 字节 / 具名段 %u 字节"
+               " / 符号 %u 个 / 重定位 %u 条）\n",
+               path, CODE_IMG.n, DATA_IMG.n, c6c_named_sec_bytes(),
+               all.n, (relat.n + relad.n) / 24u);
     }
 
     free(map);

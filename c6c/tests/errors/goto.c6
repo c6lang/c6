@@ -1,0 +1,176 @@
+/* c6 编译期诊断：goto 的出口清理（defer / __attribute__((cleanup))）没法
+ * 照做时明确报错，不再静默生成会重复执行清理或跳飞的代码。
+ *
+ * 前向 goto 发射清理时还不知道标号所在块，只能保守地按 from=2 把各层清理
+ * 都发一遍；标号定义后按块链公共前缀复核：cleanup 属性能算清就把多发的那批
+ * 就地 NOP 掉（scoped_guard 依赖它，正回归在 tests/defer_scope.c6），
+ * 发过 defer 体 / 记录被截断 / 块链算不清时才就地报错（下面的 C135 片段）。
+ * `goto *` 的目标运行期才定，静态无从展开清理，块作用域里还有活动清理时
+ * 同样报错。引用未定义的标号、在 defer 体里定义标号也各有明确诊断。
+ *
+ * 每段用 -D<片段名> 编（c6c/tests/diag-tests.sh 驱动），EXPECT 行声明必须
+ * 出现的诊断文本；不带 -D 是本文件的正常路径，必须编译通过。
+ */
+static int g = 0;
+
+static void bump(void) { g += 1; }
+static void bump_int(int *p) { g += *p + 1; }
+
+// EXPECT test_fwd_goto_defer: error: would run 'defer'/'cleanup' for a scope it does not leave
+// EXPECT test_goto_star_defer: error: 'goto *' skips 'defer'/'cleanup'
+// EXPECT test_undefined_label: error: label 'nowhere' used but not defined
+// EXPECT test_label_in_defer: error: a label cannot be defined inside a 'defer' body
+
+#if defined test_fwd_goto_defer
+/* goto 和标号同在一个带 defer 的块里：跳到后面的标号并没有退出这个块，
+ * 前向 goto 却按 from=2 把块里的 defer 提前发了一遍（块真正退出时还会
+ * 再跑一次）。 */
+static void bad(int c)
+{
+    {
+        defer bump();
+        if (c)
+            goto L;
+        g += 2;
+    L:
+        g += 3;
+    }
+}
+int main(void) { bad(1); return g; }
+#elif defined test_goto_star_defer
+/* goto * 的目标运行期才定：块里有活动 defer 时无法发射清理。 */
+static void bad(void *p)
+{
+    {
+        defer bump();
+        goto *p;
+    }
+}
+int main(void) { bad(0); return g; }
+#elif defined test_undefined_label
+static void bad(void)
+{
+    goto nowhere;
+}
+int main(void) { bad(); return g; }
+#elif defined test_label_in_defer
+/* defer 体里的标号只活在被抄走的副本里（defer_map_label 会重编号），
+ * 主 IR 里没有它，外部 goto 跳过来会落到从未 emit 的 id 上。 */
+static void bad(void)
+{
+    defer {
+    L:
+        bump();
+    }
+    (void)0;
+}
+int main(void) { bad(); return g; }
+#else
+/* ---- 正常路径：下面这些的清理都能精确对上，必须编得过去 ---- */
+
+/* 后向 goto：标号已定义，块链公共前缀能精确算出退出层，只跑块里的 defer */
+static void back_goto(void)
+{
+    int i = 0;
+
+again:
+    {
+        defer bump();
+        i++;
+        if (i < 3)
+            goto again;
+    }
+}
+
+/* 前向 goto 跳出所在的块：被退出的 defer 跑一次，块尾再也到不了 */
+static void fwd_out(int c)
+{
+    {
+        defer bump();
+        if (c)
+            goto out;
+        g += 2;
+    }
+out:
+    g += 3;
+}
+
+/* 两层块一起跳出：两层 defer 都只跑一次 */
+static void fwd_nested(int c)
+{
+    {
+        defer bump();
+        {
+            defer bump();
+            if (c)
+                goto done;
+            g += 2;
+        }
+    }
+done:
+    g += 3;
+}
+
+/* 函数作用域的 defer 不归 goto 管：goto 不离开函数，它由 return 跑 */
+static void fwd_fn_scope(int c)
+{
+    defer bump();
+
+    if (c)
+        goto done;
+    g += 2;
+done:
+    g += 3;
+}
+
+/* 从一个块跳进兄弟块：只退出当前块，当前块的 defer 跑一次 */
+static void fwd_sibling(int c)
+{
+    if (c) {
+        defer bump();
+        goto next;
+    }
+    {
+    next:
+        g += 1;
+    }
+}
+
+/* for-init 作用域的 cleanup：goto 跳出循环时它该跑（且只跑一次） */
+static void fwd_for(int c)
+{
+    for (__attribute__((cleanup(bump_int))) int i = 0; i < 1; i++) {
+        if (c)
+            goto after;
+    }
+after:
+    g += 1;
+}
+
+/* 没有块作用域清理时 goto * 是允许的（函数作用域的 defer 由函数出口管） */
+static void dispatch(int i)
+{
+    defer bump();
+    static void *tab[2] = { &&a, &&b };
+
+    goto *tab[i];
+a:
+    g += 1;
+    return;
+b:
+    g += 2;
+    return;
+}
+
+int main(void)
+{
+    back_goto();
+    fwd_out(1);
+    fwd_nested(1);
+    fwd_fn_scope(1);
+    fwd_sibling(1);
+    fwd_for(1);
+    dispatch(0);
+    return g;
+}
+#endif

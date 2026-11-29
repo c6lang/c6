@@ -1,0 +1,25 @@
+/* c6 自测：从指针解引用初始化结构体时要整块拷贝。
+ *
+ * 踩过的坑：`struct Pair c = *p;` 只拷了第一个成员，其余成员归零；
+ * std/analysis/lex.c6 的 `Lexer copy = *self;` 因此丢了 pos/line，
+ * `lx_peek` 一直从文件头重新读。
+ */
+struct ScPair {
+    int a;
+    int b;
+    long c;
+};
+
+static int sc_sum(struct ScPair *p)
+{
+    struct ScPair c = *p;
+
+    return c.a + c.b + (int)c.c;
+}
+
+test "解引用初始化结构体是整块拷贝" {
+    struct ScPair p = { 3, 4, 5 };
+
+    if (sc_sum(&p) != 12)
+        return err(1, "只拷贝了第一个成员");
+}

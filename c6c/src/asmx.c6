@@ -29,14 +29,28 @@
 #define AXK_SYM  4      /* 光秃秃的符号：分支目标 */
 #define AXK_GOTO 5      /* `%l[name]`：asm goto 的 C 标号 */
 #define AXK_CR   6      /* `%cr0`..`%cr15`：控制寄存器（reg 里存 cr 号） */
+#define AXK_SEG  7      /* `%gs`/`%fs`/... 段寄存器（reg 存 0=es..5=gs） */
+
+/* asms.c6 在 c6c.c6 里排在本文件**之后**（asms 又要用 asmx 的 AX_SYM_LOOKUP
+ * 等回调，双向依赖），所以这里先给"这个符号是不是定义在别的段"接一条前向
+ * 声明：asmx 给 `.L*` 乐观发 rel8 前要问它一句。 */
+int asms_sym_other_sec(const char *nm, u32 n);
 
 /* 一条外部重定位：kind 0 = 符号（走 X64.fix，按 rel32 回填），
  * kind 1 = 函数内标号（走 X64.lbl_fix，由 x64_patch_labels 回填）。 */
 typedef struct AxFix {
     u32 at;
     u32 sym;
+    /* 符号名：C 内联汇编在**解析期**编译片段，而函数体到代码生成期才
+     * 发射；那会儿 X64 符号表已经重新编号，解析期拿到的 sym 下标会
+     * 指到别的符号（`call __clear_pages_unrolled` 被当成 `call 自己`，
+     * docs 580）。名字在 flush 时再解析一次。 */
+    const char *sname;
     u32 lbl;
     u8 kind;
+    u8 rtype;       /* 0 = PC32（相对）；10/11/1 = 绝对立即数 32/32S/64 */
+    i64 add;        /* 绝对重定位的加数：`$(sym - 0xffffffff80000000)` 的
+                     * 常量部分要带进 addend（GNU as 也是这么发的）。 */
 } AxFix;
 
 /* 本段定义出来的符号（标签）：flush 时登记成 x64 符号 */
@@ -52,6 +66,14 @@ typedef struct AxPiece {
     u32 nfix;
     u32 ref0;
     u32 nref;
+    const u8 *excode;               /* 本段产生的 __ex_table 字节（可为空） */
+    u32 exlen;
+    u32 exfix0;
+    u32 nexfix;
+    /* 替换完操作数之后的**汇编文本原文**（GNU as 语法）。`-S` 后端
+     *（asmout.c6）没有机器码通道，直接把这段文本输出即可，重定位交给 as。 */
+    const char *txt;
+    u32 txtlen;
 } AxPiece;
 
 /* 操作数绑定（函数内 asm 的 %0/%1…）：把帧槽装进一个物理寄存器，
@@ -68,11 +90,20 @@ typedef struct AxGoto {
     u32 id;
 } AxGoto;
 
-#define AX_MAXPIECE 512
-#define AX_MAXFIX  4096
-#define AX_MAXREF  2048
-#define AX_MAXLBL  96
-#define AX_MAXLFIX 256
+/* 大型内核 TU 的 inline asm 数量远超小程序：Linux 7.3 的 kernel/sched/core.c
+ * 预处理后有近 700 条 asm，原先 512 的 piece 上限会让后面的 trampoline
+ * （DEFINE_STATIC_CALL / tracepoint）整段被静默丢弃，链接期变成一堆未定义
+ * __SCT__ 符号。fix/ref 是全局累加计数，也得一起放大。 */
+#define AX_MAXPIECE 4096
+#define AX_MAXFIX  32768
+#define AX_MAXREF  16384
+/* 本地标号表。96 远远不够：head_64.S 有几十个，entry_64.S 有**几百个**，
+ * 宏展开的数字标号（`772f`、`1234f`）更是成百上千。表满之后
+ * ax_lbl_find(make=1) 返回 -1，数字标号被**静默丢弃**（顶上的注释写着
+ * "没被 ax_ex_long 引用的仍然当分隔符"），于是 `call 772f` 的位移算成 0
+ * —— `.altinstr_replacement` 段长度和内容全错（docs 419/420）。 */
+#define AX_MAXLBL  8192
+#define AX_MAXLFIX 8192
 #define AX_MAXBIND 6
 #define AX_MAXGOTO 16
 
@@ -82,6 +113,28 @@ static AxRef AX_REF[AX_MAXREF];
 static u32 NAXREF;
 static AxPiece AX_PIECE[AX_MAXPIECE];
 static u32 NAXPIECE;
+
+/* __ex_table 段：以前 `.pushsection __ex_table` 的内容被整段吞掉，
+ * 内核里所有 _ASM_EXTABLE_* 的修复项都不存在 —— 用户访问一缺页就从
+ * "返回剩余字节数"变成内核 oops。现在单独收进一个镜像，带跨段重定位
+ * （`.long (1b) - .` → R_X86_64_PC32），最后由 obj_add_ex() 发成 .o 里
+ * 真正的 __ex_table 段。 */
+static Image AX_EX;                 /* __ex_table 段的字节 */
+static int AX_IN_EX;                /* 1 = 当前正在 __ex_table 段里 */
+static u32 AX_EXFIX0;               /* 本次汇编第一个 extable 重定位下标 */
+static u32 NAXEXFIX;
+
+typedef struct AxExFix {
+    u32 at;                         /* 在 __ex_table 段内的字节偏移 */
+    u32 lbl;                        /* 指向哪个数字标签（AX_LNAME 下标） */
+} AxExFix;
+
+static AxExFix AX_EXFIX[AX_MAXFIX];
+
+/* 由 obj.c6 实现：把 extable 字节 + 重定位发进具名段 __ex_table。
+ * relsym[i] 是已经定义好的代码符号下标（asmx_flush 里创建）。 */
+void obj_add_ex(const u8 *bytes, u32 len, const u32 *relat, const u32 *relsym,
+                u32 nrel);
 
 /* 翻译期状态 */
 static Image AX_IM;                 /* 当前段的字节 */
@@ -120,7 +173,24 @@ typedef struct AxOp {
     int seg;            /* 段前缀字节：0x65(gs)/0x64(fs)/0 */
     const char *sym;
     u32 symlen;
+    u64 imm64;
+    int have_imm64;
+    int vec;            /* 0 = 通用寄存器；2 = xmm；3 = ymm（SSE/AVX）*/
 } AxOp;
+
+/* BT 家族（bt/bts/btr/btc）**不带后缀**时，操作数宽度由寄存器操作数决定；
+ * 只有内存操作数时是 32 位。GAS：`btr $15,%eax` → `0F BA /6 ib`（无 REX.W），
+ * 而 c6c 以前无后缀一律按 64 位发 REX.W —— head_64.S 的 `btr $15,%eax`
+ * 多 1 字节，verify_cpu 里所有 rel8/rel32 目标随之偏 1（docs 495）。 */
+static int ax_bt_width(const AxOp *a, const AxOp *b)
+{
+    if (a->kind == AXK_REG && a->size)
+        return a->size == 64 ? 8 : a->size == 16 ? 2 : 4;
+    if (b->kind == AXK_REG && b->size)
+        return b->size == 64 ? 8 : b->size == 16 ? 2 : 4;
+    return 4;
+}
+
 
 /* ---- 寄存器表 ---------------------------------------------------------- */
 
@@ -247,14 +317,292 @@ static int ax_word(void)
 /* 数字（十进制/十六进制，带可选符号）*/
 /* 从 q 解析一个十进制/0x 十六进制整数，成功推进 q 并返回 1。
  * 给 `$(3*8)` 这类算术立即数用（内核 rethook.c 的 pushq $(3*8)）。 */
+static int ax_parse_int(const char **q, int *out);
+/* asms 挂过来的 `.set` 数值表查询钩子（定义在后面，这里先声明：
+ * 表达式解析器要用它把 `(16*i)` 里的 `.set` 变量算成数值）。 */
+extern int (*AX_DEF_LOOKUP)(const char *nm, long *v);
+
+/* 表达式解析：**要有 C 的优先级**（宏展开出来的位移经常是
+ * `40 +0*16(%rdi)`、`((0 + 0)-32)*4(%rax)`）。
+ * 以前是一个左结合的单层循环，`40 +0*16` 算成 (40+0)*16 = 640 ——
+ * sha256-ni 的 `movdqu 40 +0*16(%rdi)` 位移直接差 16 倍
+ * （docs 499）。层级：| → & → << >> → + - → * / → primary。 */
+static int ax_pe_mul(const char **q, int *out)
+{
+    const char *p = *q;
+    int v = 0;
+
+    if (!ax_parse_int(&p, &v))
+        return 0;
+    for (;;) {
+        const char *save = p;
+        int rhs = 0;
+        char op = 0;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '*' || *p == '/' || *p == '%')
+            op = *p++;
+        else
+            break;
+        if (!ax_parse_int(&p, &rhs)) {
+            p = save;
+            break;
+        }
+        if (op == '*')
+            v *= rhs;
+        else if (op == '%') {
+            if (rhs)
+                v %= rhs;
+            else {
+                p = save;
+                break;
+            }
+        } else if (rhs)
+            v /= rhs;
+        else {
+            p = save;
+            break;
+        }
+    }
+    *q = p;
+    *out = v;
+    return 1;
+}
+
+static int ax_pe_add(const char **q, int *out)
+{
+    const char *p = *q;
+    int v = 0;
+
+    if (!ax_pe_mul(&p, &v))
+        return 0;
+    for (;;) {
+        const char *save = p;
+        int rhs = 0;
+        char op = 0;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '+' || *p == '-')
+            op = *p++;
+        else
+            break;
+        if (!ax_pe_mul(&p, &rhs)) {
+            p = save;
+            break;
+        }
+        if (op == '+')
+            v += rhs;
+        else
+            v -= rhs;
+    }
+    *q = p;
+    *out = v;
+    return 1;
+}
+
+static int ax_pe_shift(const char **q, int *out)
+{
+    const char *p = *q;
+    int v = 0;
+
+    if (!ax_pe_add(&p, &v))
+        return 0;
+    for (;;) {
+        const char *save = p;
+        int rhs = 0;
+        char op = 0;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '<' && p[1] == '<') {
+            op = '<';
+            p += 2;
+        } else if (*p == '>' && p[1] == '>') {
+            op = '>';
+            p += 2;
+        } else
+            break;
+        if (!ax_pe_add(&p, &rhs)) {
+            p = save;
+            break;
+        }
+        if (op == '<')
+            v = (int)((unsigned)v << (rhs & 31));
+        else
+            v = (int)((unsigned)v >> (rhs & 31));
+    }
+    *q = p;
+    *out = v;
+    return 1;
+}
+
+static int ax_pe_band(const char **q, int *out)
+{
+    const char *p = *q;
+    int v = 0;
+
+    if (!ax_pe_shift(&p, &v))
+        return 0;
+    for (;;) {
+        const char *save = p;
+        int rhs = 0;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p != '&' || p[1] == '&')
+            break;
+        p++;
+        if (!ax_pe_shift(&p, &rhs)) {
+            p = save;
+            break;
+        }
+        v &= rhs;
+    }
+    *q = p;
+    *out = v;
+    return 1;
+}
+
+/* `^`（异或）：C 优先级里在 `&` 和 `|` 之间。crc32-pclmul 的
+ * `pclmulqdq $((1 ^ LSB_CRC) …)` 需要它（docs 500）。 */
+static int ax_pe_xor(const char **q, int *out)
+{
+    const char *p = *q;
+    int v = 0;
+
+    if (!ax_pe_band(&p, &v))
+        return 0;
+    for (;;) {
+        const char *save = p;
+        int rhs = 0;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p != '^')
+            break;
+        p++;
+        if (!ax_pe_band(&p, &rhs)) {
+            p = save;
+            break;
+        }
+        v ^= rhs;
+    }
+    *q = p;
+    *out = v;
+    return 1;
+}
+
+static int ax_parse_expr(const char **q, int *out)
+{
+    const char *p = *q;
+    int v = 0;
+
+    if (!ax_pe_xor(&p, &v))
+        return 0;
+    for (;;) {
+        const char *save = p;
+        int rhs = 0;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p != '|' || p[1] == '|')
+            break;
+        p++;
+        if (!ax_pe_xor(&p, &rhs)) {
+            p = save;
+            break;
+        }
+        v |= rhs;
+    }
+    *q = p;
+    *out = v;
+    return 1;
+}
+
 static int ax_parse_int(const char **q, int *out)
 {
     const char *p = *q;
     int base = 10, v = 0, any = 0;
 
     while (*p == ' ' || *p == '\t') p++;
+    /* **前导正负号**：`$-4*VL`、`$(0-32)*4` 里的负号以前只被 ax_num 吃，
+     * 表达式解析器不认，整条指令编不出来（docs 500）。 */
+    if (*p == '-' || *p == '+') {
+        int neg = (*p == '-');
+        const char *r = p + 1;
+        int inner = 0;
+
+        if (ax_parse_int(&r, &inner)) {
+            *q = r;
+            *out = neg ? -inner : inner;
+            return 1;
+        }
+        return 0;
+    }
+    /* 一元 `!`（逻辑非）：`32*!LSB_CRC` 这种在 crc32-pclmul 的条件宏里 */
+    if (*p == '!' && (p + 1 >= q || p[1] != '=')) {
+        const char *r = p + 1;
+        int inner = 0;
+
+        if (ax_parse_int(&r, &inner)) {
+            *q = r;
+            *out = inner ? 0 : 1;
+            return 1;
+        }
+    }
+    /* 一元 `~`：`$63&(~7)` 这种写法在预处理后的 .S 里很常见 */
+    if (*p == '~') {
+        const char *r = p + 1;
+        int inner = 0;
+
+        if (ax_parse_int(&r, &inner)) {
+            *q = r;
+            *out = ~inner;
+            return 1;
+        }
+        return 0;
+    }
+    /* 括号子表达式：`(4096/64)` —— 递归解析，后面还能继续接运算 */
+    if (*p == '(') {
+        const char *r = p + 1;
+        int inner = 0;
+
+        while (*r == ' ' || *r == '\t') r++;
+        /* `$(-14)`：括号里的负数。ax_parse_int 不认前导 '-'，
+         * 这里单独处理一下。 */
+        if (*r == '-') {
+            const char *r2 = r + 1;
+            int neg3 = 0;
+
+            while (*r2 == ' ' || *r2 == '\t') r2++;
+            if (ax_parse_expr(&r2, &neg3)) {
+                while (*r2 == ' ' || *r2 == '\t') r2++;
+                if (*r2 == ')') {
+                    *q = r2 + 1;
+                    *out = -neg3;
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        if (ax_parse_expr(&r, &inner) && *r == ')') {
+            while (r[1] == ' ' || r[1] == '\t') r++;
+            r++;
+            *q = r;
+            *out = inner;
+            return 1;
+        }
+        return 0;
+    }
     if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
         base = 16; p += 2;
+    } else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
+        /* **二进制字面量**：lib/crypto 的 `pshufd $0b01001110, ...`
+         * （ghash-pclmul 等）GAS 认，c6c 以前把 `0b…` 当符号，
+         * 立即数变成 0 且操作数错位（docs 498）。 */
+        base = 2; p += 2;
     }
     for (;;) {
         int d = -1;
@@ -264,9 +612,43 @@ static int ax_parse_int(const char **q, int *out)
         else if (base == 16 && c >= 'a' && c <= 'f') d = c - 'a' + 10;
         else if (base == 16 && c >= 'A' && c <= 'F') d = c - 'A' + 10;
         if (d < 0) break;
+        if (base == 2 && d > 1) break;
         v = v * base + d; any = 1; p++;
     }
-    if (!any) return 0;
+    if (!any) {
+        /* **`.set` 数值变量当操作数**：宏展开后的位移经常长这样——
+         *   `movups (16*i)(%rdx), %xmm0`   （i 是 .set 变量）
+         *   `vmovdqa %xmm0, 8*t+frame_W(%rsp)`
+         *   `cmp $4*VL-1, LEN`
+         * 以前一律"不是数字 → 解析失败 → 整条指令编不出来"。
+         * AX_DEF_LOOKUP 是 asms 挂过来的 `.set` 表查询钩子（docs 500）。 */
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')
+            || *p == '_' || *p == '$' || *p == '.') {
+            char nm[128] = {0};
+            u32 k = 0;
+            const char *r = p;
+
+            while (r < q && k + 1 < sizeof(nm)
+                   && ((*r >= 'a' && *r <= 'z') || (*r >= 'A' && *r <= 'Z')
+                       || (*r >= '0' && *r <= '9') || *r == '_' || *r == '$'
+                       || *r == '.'))
+                nm[k++] = *r++;
+            nm[k] = 0;
+            if (k > 0 && AX_DEF_LOOKUP) {
+                long v = 0;
+
+                if (AX_DEF_LOOKUP(nm, &v)) {
+                    *q = r;
+                    *out = (int)v;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    /* C 风格数值后缀（`0x0700a169U`）：吃掉，别留给后面的操作数解析 */
+    while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L')
+        p++;
     *q = p; *out = v;
     return 1;
 }
@@ -306,6 +688,15 @@ static int ax_num(int *out)
             AX_P++;
             any = 1;
         }
+    } else if (*AX_P == '0' && AX_P + 1 < AX_E
+               && (AX_P[1] == 'b' || AX_P[1] == 'B')) {
+        /* 二进制字面量（同 ax_parse_int）*/
+        AX_P += 2;
+        while (AX_P < AX_E && (*AX_P == '0' || *AX_P == '1')) {
+            v = v * 2 + (*AX_P - '0');
+            AX_P++;
+            any = 1;
+        }
     } else if (*AX_P >= '0' && *AX_P <= '9') {
         while (AX_P < AX_E && *AX_P >= '0' && *AX_P <= '9') {
             v = v * 10 + (*AX_P - '0');
@@ -315,7 +706,228 @@ static int ax_num(int *out)
     }
     if (!any)
         return 0;
+    /* GNU as 接受 C 风格数值后缀：`0x0700a169U`、`123UL`、`1LL`。
+     * U/L 都不是十六进制数字，直接吃掉不会和数字本身混淆。 */
+    while (AX_P < AX_E
+           && (*AX_P == 'u' || *AX_P == 'U' || *AX_P == 'l' || *AX_P == 'L'))
+        AX_P++;
+    /* 简单二元算术：`4096/8`、`(4096/64)-5`（预处理后很常见）。
+     * 只支持 `/ * + -`，左结合，不处理优先级（GAS 也是这样从左到右）。 */
+    for (;;) {
+        const char *save2 = AX_P;
+        int op2 = 0;
+        int rhs = 0;
+
+        ax_sp();
+        if (AX_P >= AX_E)
+            break;
+        if (*AX_P == '/' || *AX_P == '*' || *AX_P == '+' || *AX_P == '-') {
+            op2 = *AX_P;
+            AX_P++;
+        } else {
+            break;
+        }
+        ax_sp();
+        /* 右边必须是纯数字（递归会吃掉别的东西，这里只认字面量） */
+        {
+            u32 sv = 0;
+            int neg2 = 0;
+            const char *q9 = AX_P;
+
+            if (q9 < AX_E && (*q9 == '-' || *q9 == '+')) {
+                neg2 = (*q9 == '-');
+                q9++;
+            }
+            if (q9 < AX_E && *q9 == '0' && q9 + 1 < AX_E
+                && (q9[1] == 'x' || q9[1] == 'X')) {
+                u32 hv = 0;
+                const char *r9 = q9 + 2;
+
+                while (r9 < AX_E) {
+                    int d9 = -1;
+                    char c9 = *r9;
+
+                    if (c9 >= '0' && c9 <= '9')
+                        d9 = c9 - '0';
+                    else if (c9 >= 'a' && c9 <= 'f')
+                        d9 = c9 - 'a' + 10;
+                    else if (c9 >= 'A' && c9 <= 'F')
+                        d9 = c9 - 'A' + 10;
+                    if (d9 < 0)
+                        break;
+                    hv = hv * 16 + (u32)d9;
+                    r9++;
+                }
+                if (r9 == q9 + 2) {
+                    AX_P = save2;
+                    break;
+                }
+                sv = hv;
+                AX_P = r9;
+            } else {
+                while (AX_P < AX_E && *AX_P >= '0' && *AX_P <= '9') {
+                    sv = sv * 10 + (u32)(*AX_P - '0');
+                    AX_P++;
+                }
+                if (AX_P == q9) {
+                    AX_P = save2;
+                    break;
+                }
+            }
+            rhs = neg2 ? -(int)sv : (int)sv;
+        }
+        if (op2 == '/') {
+            if (!rhs) {
+                AX_P = save2;
+                break;
+            }
+            v = v / rhs;
+        } else if (op2 == '*') {
+            v = v * rhs;
+        } else if (op2 == '+') {
+            v = v + rhs;
+        } else {
+            v = v - rhs;
+        }
+    }
     *out = neg ? -v : v;
+    return 1;
+}
+
+/* 64 位版本的 ax_num：`$0x7ffffffff000` 这类大立即数必须原样保留，
+ * 否则 `movq $imm64,%reg` 会退化成 mov imm32（符号扩展）或整段作废。 */
+static int ax_num64(u64 *out)
+{
+    const char *save = AX_P;
+    u64 v = 0;
+    int neg = 0;
+    int any = 0;
+
+    ax_sp();
+    if (AX_P < AX_E && (*AX_P == '-' || *AX_P == '+')) {
+        neg = (*AX_P == '-');
+        AX_P++;
+        ax_sp();
+    }
+    if (AX_P >= AX_E) {
+        AX_P = save;
+        return 0;
+    }
+    if (*AX_P == '0' && AX_P + 1 < AX_E && (AX_P[1] == 'x' || AX_P[1] == 'X')) {
+        AX_P += 2;
+        for (;;) {
+            int d = -1;
+            char c = 0;
+
+            if (AX_P >= AX_E)
+                break;
+            c = *AX_P;
+            if (c >= '0' && c <= '9')
+                d = c - '0';
+            else if (c >= 'a' && c <= 'f')
+                d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F')
+                d = c - 'A' + 10;
+            if (d < 0)
+                break;
+            v = v * 16 + (u64)d;
+            AX_P++;
+            any = 1;
+        }
+    } else if (*AX_P == '0' && AX_P + 1 < AX_E
+               && (AX_P[1] == 'b' || AX_P[1] == 'B')) {
+        AX_P += 2;
+        while (AX_P < AX_E && (*AX_P == '0' || *AX_P == '1')) {
+            v = v * 2 + (u64)(*AX_P - '0');
+            AX_P++;
+            any = 1;
+        }
+    } else if (*AX_P >= '0' && *AX_P <= '9') {
+        while (AX_P < AX_E && *AX_P >= '0' && *AX_P <= '9') {
+            v = v * 10 + (u64)(*AX_P - '0');
+            AX_P++;
+            any = 1;
+        }
+    }
+    if (!any) {
+        AX_P = save;
+        return 0;
+    }
+    /* GNU as 接受 C 风格数值后缀：`0x0700a169U`、`123UL`、`1LL`。
+     * U/L 都不是十六进制数字，直接吃掉不会和数字本身混淆。 */
+    while (AX_P < AX_E
+           && (*AX_P == 'u' || *AX_P == 'U' || *AX_P == 'l' || *AX_P == 'L'))
+        AX_P++;
+    /* 简单二元算术（`4096/8`、`(4096/64)-5`）。和 ax_num 一致，
+     * 只支持 `/ * + -`，从左到右。 */
+    for (;;) {
+        const char *save2 = AX_P;
+        int op2 = 0;
+        u64 rhs = 0;
+        const char *q9 = NULL;
+
+        ax_sp();
+        if (AX_P >= AX_E)
+            break;
+        if (*AX_P == '/' || *AX_P == '*' || *AX_P == '+' || *AX_P == '-') {
+            op2 = *AX_P;
+            AX_P++;
+        } else {
+            break;
+        }
+        ax_sp();
+        q9 = AX_P;
+        if (q9 < AX_E && *q9 == '0' && q9 + 1 < AX_E
+            && (q9[1] == 'x' || q9[1] == 'X')) {
+            u64 hv = 0;
+            const char *r9 = q9 + 2;
+
+            while (r9 < AX_E) {
+                int d9 = -1;
+                char c9 = *r9;
+
+                if (c9 >= '0' && c9 <= '9')
+                    d9 = c9 - '0';
+                else if (c9 >= 'a' && c9 <= 'f')
+                    d9 = c9 - 'a' + 10;
+                else if (c9 >= 'A' && c9 <= 'F')
+                    d9 = c9 - 'A' + 10;
+                if (d9 < 0)
+                    break;
+                hv = hv * 16 + (u64)d9;
+                r9++;
+            }
+            if (r9 == q9 + 2) {
+                AX_P = save2;
+                break;
+            }
+            rhs = hv;
+            AX_P = r9;
+        } else {
+            while (AX_P < AX_E && *AX_P >= '0' && *AX_P <= '9') {
+                rhs = rhs * 10 + (u64)(*AX_P - '0');
+                AX_P++;
+            }
+            if (AX_P == q9) {
+                AX_P = save2;
+                break;
+            }
+        }
+        if (op2 == '/') {
+            if (!rhs) {
+                AX_P = save2;
+                break;
+            }
+            v = v / rhs;
+        } else if (op2 == '*') {
+            v = v * rhs;
+        } else if (op2 == '+') {
+            v = v + rhs;
+        } else {
+            v = v - rhs;
+        }
+    }
+    *out = neg ? (u64)0 - v : v;
     return 1;
 }
 
@@ -327,8 +939,29 @@ static void ax_rex(int w, int r, int x, int b)
 }
 
 /* rel32 落点：立刻占 4 字节，回填留到后面 */
+/* `.set` 变量查询钩子：由 asms.c6 在初始化时挂上（asmx 先编译，
+ * 拿不到 AS_DEFVAL/AS_DEFNAME）。返回 1 表示查到、*v 给值。
+ * `pushq $i`（head_64.S:625）必须在这里直接把 `$i` 换成数值，
+ * GNU as 就是这么做的；发重定位会让 ld 用 ABS 的 i 算出垃圾位移，
+ * lretq 跳飞 → triple fault（docs 402）。 */
+int (*AX_DEF_LOOKUP)(const char *nm, long *v) = NULL;
+
 static void ax_fix_sym(const char *name, u32 n)
 {
+    {
+        char b[128] = {0};
+
+        if (n > 0 && n + 1 < sizeof(b) && AX_DEF_LOOKUP) {
+            long v = 0;
+
+            memcpy(b, name, n);
+            b[n] = 0;
+            if (AX_DEF_LOOKUP(b, &v)) {
+                img_u32(&AX_IM, (u32)((unsigned long)v & 0xFFFFFFFFUL));
+                return;
+            }
+        }
+    }
     if (NAXFIX >= AX_MAXFIX) {
         AX_BAD = 1;
         img_u32(&AX_IM, 0);
@@ -336,10 +969,55 @@ static void ax_fix_sym(const char *name, u32 n)
     }
     AX_FIX[NAXFIX].at = AX_IM.n;
     AX_FIX[NAXFIX].sym = x64_sym(&X64, arena_strndup(&A_main, name, n));
+    AX_FIX[NAXFIX].sname = arena_strndup(&A_main, name, n);
     AX_FIX[NAXFIX].lbl = 0;
     AX_FIX[NAXFIX].kind = 0;
+    AX_FIX[NAXFIX].rtype = 0;
+    AX_FIX[NAXFIX].add = 0;
     NAXFIX++;
     img_u32(&AX_IM, 0);
+}
+
+/* `$sym` 这种**绝对立即数**引用：占 4 字节并记一条绝对重定位
+ * （rtype：10 = R_X86_64_32，11 = R_X86_64_32S，1 = R_X86_64_64）。
+ * 以前 `$sym` 被当成内存操作数，`cmpq $sym, mem` 会编成
+ * `cmp sym(%rip), mem` —— 静默算错。 */
+static void ax_fix_sym_abs_add(const char *name, u32 n, u8 rtype, i64 add)
+{
+    /* 同 ax_fix_sym：`.set` 变量（`pushq $i`）在汇编期就该换成数值。 */
+    {
+        char b[128] = {0};
+
+        if (n > 0 && n + 1 < sizeof(b) && AX_DEF_LOOKUP) {
+            long v = 0;
+
+            memcpy(b, name, n);
+            b[n] = 0;
+            if (AX_DEF_LOOKUP(b, &v)) {
+                img_u32(&AX_IM, (u32)(((unsigned long)v + (unsigned long)add) & 0xFFFFFFFFUL));
+                return;
+            }
+        }
+    }
+    if (NAXFIX >= AX_MAXFIX) {
+        AX_BAD = 1;
+        img_u32(&AX_IM, 0);
+        return;
+    }
+    AX_FIX[NAXFIX].at = AX_IM.n;
+    AX_FIX[NAXFIX].sym = x64_sym(&X64, arena_strndup(&A_main, name, n));
+    AX_FIX[NAXFIX].sname = arena_strndup(&A_main, name, n);
+    AX_FIX[NAXFIX].lbl = 0;
+    AX_FIX[NAXFIX].kind = 0;
+    AX_FIX[NAXFIX].rtype = rtype;
+    AX_FIX[NAXFIX].add = add;
+    NAXFIX++;
+    img_u32(&AX_IM, 0);
+}
+
+static void ax_fix_sym_abs(const char *name, u32 n, u8 rtype)
+{
+    ax_fix_sym_abs_add(name, n, rtype, 0);
 }
 
 static void ax_fix_lbl(u32 id)
@@ -351,8 +1029,10 @@ static void ax_fix_lbl(u32 id)
     }
     AX_FIX[NAXFIX].at = AX_IM.n;
     AX_FIX[NAXFIX].sym = 0;
+    AX_FIX[NAXFIX].sname = NULL;
     AX_FIX[NAXFIX].lbl = id;
     AX_FIX[NAXFIX].kind = 1;
+    AX_FIX[NAXFIX].rtype = 0;
     NAXFIX++;
     img_u32(&AX_IM, 0);
 }
@@ -391,6 +1071,7 @@ static int ax_lbl_find(const char *name, u32 n, int make)
 /* ---- 操作数解析 -------------------------------------------------------- */
 
 static int ax_operand(AxOp *o);
+static int ax_vec_reg_of(int *size);
 
 /* `disp(%base,%idx,scale)` / `(%base)` / `sym(%rip)`：AX_P 停在 '(' */
 static int ax_mem_rest(AxOp *o)
@@ -447,6 +1128,57 @@ static int ax_mem_rest(AxOp *o)
 }
 
 /* 第一个操作数：`$imm` / `%reg` / `%l[name]` / `mem` / `sym` */
+
+/* `<表达式>(%base)` 或 `<表达式>±SYM(%rip)` 的**通用**位移入口。
+ * 表达式里的 `.set` 变量由 AX_DEF_LOOKUP 求值（`(16*i)`、`8*t+K512`、
+ * `K_XMM + K_XMM_AR` 都是这种）。成功返回 1 并填好 o。docs 500。 */
+static int ax_try_disp_expr(AxOp *o, const char *save)
+{
+    const char *q = save;
+    int v = 0;
+    char seg9 = 0;
+
+    (void)seg9;
+    if (!ax_parse_expr(&q, &v))
+        return 0;
+    while (q < AX_E && (*q == ' ' || *q == '\t'))
+        q++;
+    if (q < AX_E && *q == '(') {
+        o->disp = v;
+        o->have_disp = 1;
+        AX_P = q;
+        return ax_mem_rest(o);
+    }
+    if (q < AX_E && (*q == '+' || *q == '-')) {
+        const char *q2 = q + 1;
+        char nm[128] = {0};
+        u32 k = 0;
+        int neg = (*q == '-');
+
+        while (q2 < AX_E && (*q2 == ' ' || *q2 == '\t'))
+            q2++;
+        while (q2 < AX_E && k + 1 < sizeof(nm)
+               && ((*q2 >= 'a' && *q2 <= 'z') || (*q2 >= 'A' && *q2 <= 'Z')
+                   || (*q2 >= '0' && *q2 <= '9') || *q2 == '_' || *q2 == '.'
+                   || *q2 == '$'))
+            nm[k++] = *q2++;
+        while (q2 < AX_E && (*q2 == ' ' || *q2 == '\t'))
+            q2++;
+        if (k > 0 && q2 < AX_E && *q2 == '(') {
+            nm[k] = 0;
+            o->kind = AXK_SYM;
+            o->sym = arena_strdup(&A_main, nm);
+            o->symlen = k;
+            o->rip = 1;
+            o->disp = neg ? -v : v;
+            o->have_disp = 1;
+            AX_P = q2;
+            return ax_mem_rest(o);
+        }
+    }
+    return 0;
+}
+
 static int ax_operand(AxOp *o)
 {
     memset(o, 0, sizeof(AxOp));
@@ -467,33 +1199,292 @@ static int ax_operand(AxOp *o)
     if (*AX_P == '$') {
         AX_P++;
         o->kind = AXK_IMM;
+        /* `$<名字>` 且名字是 `.set` 变量（`pushq $i`，head_64.S:625）：
+         * 直接当数值立即数，GNU as 就是这么做的。c6c 以前继续往下走、
+         * 最终发 R_X86_64_PC32，ld 里 i 是 ABS → 垃圾位移 → triple fault
+         *（docs 402）。 */
+        if (AX_DEF_LOOKUP) {
+            const char *q7 = AX_P;
+            char n7[128] = {0};
+            u32 l7 = 0;
+
+            while (q7 < AX_E && l7 + 1 < sizeof(n7)
+                   && ((*q7 >= 'a' && *q7 <= 'z') || (*q7 >= 'A' && *q7 <= 'Z')
+                       || (*q7 >= '0' && *q7 <= '9') || *q7 == '_' || *q7 == '.'))
+                n7[l7++] = *q7++;
+            n7[l7] = 0;
+            if (l7 > 0) {
+                long v7 = 0;
+
+                if (AX_DEF_LOOKUP(n7, &v7)) {
+                    o->disp = (int)v7;
+                    o->imm64 = (u64)(i64)v7;
+                    o->have_imm64 = 1;
+                    o->have_disp = 1;
+                    AX_P = q7;
+                    return 1;
+                }
+            }
+        }
+        /* **含运算符的立即数先走带优先级的表达式解析器**：`$-4*VL`、
+         * `$4*VL-1` 这类，ax_num 只吃下开头数字，剩下的 `*VL` 漏到
+         * 操作数里（crc32-pclmul 的 `sub $-4*VL, BUF`，docs 500）。 */
+        {
+            const char *qe = AX_P;
+            const char *ee = AX_P;
+            int has_op = 0;
+
+            while (ee < AX_E && *ee != ',' && *ee != '\n' && *ee != ';'
+                   && *ee != ')') {
+                if (*ee == '*' || *ee == '%' || *ee == '&' || *ee == '|'
+                    || (*ee == '<' && ee + 1 < AX_E && ee[1] == '<')
+                    || (*ee == '>' && ee + 1 < AX_E && ee[1] == '>'))
+                    has_op = 1;
+                ee++;
+            }
+            if (has_op) {
+                int ve = 0;
+
+                if (ax_parse_expr(&qe, &ve)) {
+                    o->disp = ve;
+                    o->kind = AXK_IMM;
+                    o->have_disp = 1;
+                    o->imm64 = (u64)(i64)ve;
+                    o->have_imm64 = 1;
+                    AX_P = qe;
+                    return 1;
+                }
+            }
+        }
+        /* **纯 64 位字面量**必须先走 ax_num64。下面那个表达式解析器
+         * （ax_parse_expr）的出口是 `int`，`$0x3333333333333333` 会被静默
+         * 截成 0x33333333 —— `movabsq` 因此退化成 `movq imm32`，不只是字节
+         * 不同，**参与运算的常数本身就是错的**（hweight 的 0x5555…/0x3333…
+         * 掩码、以及所有 movabs 常量）。docs 451。 */
+        {
+            const char *save64 = AX_P;
+            u64 v64 = 0;
+
+            if (ax_num64(&v64)) {
+                const char *p64 = AX_P;
+
+                while (p64 < AX_E && (*p64 == ' ' || *p64 == '\t'))
+                    p64++;
+                /* 后面紧跟分隔符才算"整个操作数就是这个字面量"；
+                 * `$63&(~7)` 这种要在 `&` 处打住，交回表达式解析器。 */
+                if (p64 >= AX_E || *p64 == ',' || *p64 == '\n' || *p64 == ';'
+                    || *p64 == '#' || *p64 == ')') {
+                    o->kind = AXK_IMM;
+                    o->imm64 = v64;
+                    o->disp = (int)v64;
+                    o->have_imm64 = 1;
+                    o->have_disp = 1;
+                    return 1;
+                }
+                AX_P = save64;
+            }
+            AX_P = save64;
+        }
+        {
+            /* 先让表达式解析器完整吃掉 `$63&(~7)` / `$4096/8` 这种带运算的
+             * 立即数。ax_num64 只吃字面量，会把 `&(~7)` 留在原地，
+             * 下一条语句就崩了。 */
+            const char *qe0 = AX_P;
+            int ve0 = 0;
+
+            if (ax_parse_expr(&qe0, &ve0)) {
+                o->disp = ve0;
+                o->kind = AXK_IMM;
+                o->have_disp = 1;
+                o->imm64 = (u64)(i64)ve0;
+                o->have_imm64 = 1;
+                AX_P = qe0;
+                return 1;
+            }
+        }
+        if (ax_num64(&o->imm64)) {
+            o->disp = (int)o->imm64;
+            o->have_imm64 = 1;
+            o->have_disp = 1;
+            return 1;
+        }
         if (!ax_num(&o->disp)) {
+            /* **前导 `-` 的表达式**：`$-4*VL`、`$-(x)`。ax_num 只吃
+             * "负号 + 数字"，后面的 `.set` 变量/运算就断了（crc32-pclmul
+             * 的 `sub $-4*VL, BUF`）。docs 500。 */
+            if (AX_P < AX_E && *AX_P == '-') {
+                const char *qneg = AX_P + 1;
+                int vneg = 0;
+
+                while (*qneg == ' ' || *qneg == '\t')
+                    qneg++;
+                if (ax_parse_expr(&qneg, &vneg)) {
+                    o->disp = -vneg;
+                    o->kind = AXK_IMM;
+                    o->have_disp = 1;
+                    o->imm64 = (u64)(i64)(-vneg);
+                    o->have_imm64 = 1;
+                    AX_P = qneg;
+                    return 1;
+                }
+            }
+            /* `$63&(~7)` / `$4096/8`：带运算的立即数，交给表达式解析器。
+             * （ax_num 自己也能吃部分算术，但 `$` 之后的 `&`/`~` 需要它。） */
+            {
+                const char *qe = AX_P;
+                int ve = 0;
+
+                if (ax_parse_expr(&qe, &ve)) {
+                    o->disp = ve;
+                    o->kind = AXK_IMM;
+                    o->have_disp = 1;
+                    o->imm64 = (u64)(i64)ve;
+                    o->have_imm64 = 1;
+                    AX_P = qe;
+                    return 1;
+                }
+            }
             /* `$(expr)`：内核 rethook 的 `pushq $(3*8)`。ax_num 只吃纯数字，
              * 这里支持极简的 `(A*N)` / `(A+N)` / `(A-N)`（A、N 为整数）。
              * 够用即可——汇编器不该因一个算术立即数就整段作废。 */
+            /* `$(sym)` / `$(sym - const)` / `$(sym + const)`：符号立即数。
+             * 内核 head_64.S 的 `addq $(init_top_pgt - 0xffffffff80000000), %rax`
+             * 走的就是这条；GNU as 发 R_X86_64_32S + addend。 */
             if (*AX_P == '(') {
-                const char *q = AX_P + 1;
-                int a = 0, b = 0, got = 0;
-                char op = 0;
+                const char *save5 = AX_P;
+                const char *q5 = AX_P + 1;
 
-                if (ax_parse_int(&q, &a)) {
-                    while (*q == ' ' || *q == '\t') q++;
-                    op = *q;
-                    if (op == '*' || op == '+' || op == '-') {
-                        q++;
-                        if (ax_parse_int(&q, &b)) {
-                            while (*q == ' ' || *q == '\t') q++;
-                            if (*q == ')') {
-                                o->disp = op == '*' ? a * b
-                                        : op == '+' ? a + b : a - b;
-                                o->kind = AXK_IMM;
-                                o->have_disp = 1;
-                                AX_P = q + 1;
-                                return 1;
+                while (q5 < AX_E && (*q5 == ' ' || *q5 == '\t'))
+                    q5++;
+                if (q5 < AX_E
+                    && ((*q5 >= 'a' && *q5 <= 'z')
+                        || (*q5 >= 'A' && *q5 <= 'Z')
+                        || *q5 == '_' || *q5 == '.')) {
+                    char sn5[128] = {0};
+                    u32 sl5 = 0;
+
+                    while (q5 < AX_E && sl5 + 1 < sizeof(sn5)
+                           && ((*q5 >= 'a' && *q5 <= 'z')
+                               || (*q5 >= 'A' && *q5 <= 'Z')
+                               || (*q5 >= '0' && *q5 <= '9')
+                               || *q5 == '_' || *q5 == '.'))
+                        sn5[sl5++] = *q5++;
+                    while (q5 < AX_E && (*q5 == ' ' || *q5 == '\t'))
+                        q5++;
+                    {
+                        i64 add5 = 0;
+                        int ok5 = 1;
+
+                        if (q5 < AX_E && (*q5 == '-' || *q5 == '+')) {
+                            int neg5 = (*q5 == '-');
+                            const char *q6 = q5 + 1;
+                            int v6 = 0;
+
+                            /* 常量必须按 **64 位**解析再取负：
+                             * `$(init_top_pgt - 0xffffffff80000000)` 里
+                             * 0xffffffff80000000 当 32 位读成 0x80000000，
+                             * 取负得 -0x80000000，而 GAS 的加数是
+                             * **+0x80000000**（2^64 - 2^31 取负 = 2^31）。
+                             * 加数差 2^32 让解压器的 relocs 工具判
+                             * `Invalid absolute R_X86_64_32S relocation`
+                             *（docs 495）。 */
+                            {
+                                u64 vu6 = 0;
+                                int ok64 = 0;
+
+                                while (q6 < AX_E
+                                       && (*q6 == ' ' || *q6 == '\t'))
+                                    q6++;
+                                if (q6 + 2 <= AX_E && q6[0] == '0'
+                                    && (q6[1] == 'x' || q6[1] == 'X')) {
+                                    const char *q7 = q6 + 2;
+                                    u64 v7 = 0;
+                                    int n7 = 0;
+
+                                    while (q7 < AX_E && n7 < 16) {
+                                        int d7 = -1;
+
+                                        if (*q7 >= '0' && *q7 <= '9')
+                                            d7 = *q7 - '0';
+                                        else if (*q7 >= 'a' && *q7 <= 'f')
+                                            d7 = *q7 - 'a' + 10;
+                                        else if (*q7 >= 'A' && *q7 <= 'F')
+                                            d7 = *q7 - 'A' + 10;
+                                        if (d7 < 0)
+                                            break;
+                                        v7 = v7 * 16 + (u64)d7;
+                                        q7++;
+                                        n7++;
+                                    }
+                                    if (n7 > 0) {
+                                        vu6 = v7;
+                                        q6 = q7;
+                                        ok64 = 1;
+                                    }
+                                }
+                                if (ok64) {
+                                    add5 = neg5 ? -(i64)vu6 : (i64)vu6;
+                                    q5 = q6;
+                                } else if (!ax_parse_expr(&q6, &v6)) {
+                                    ok5 = 0;
+                                } else {
+                                    add5 = neg5 ? -(i64)v6 : (i64)v6;
+                                    q5 = q6;
+                                }
+                            }
+                            if (ok5) {
+                                while (q5 < AX_E
+                                       && (*q5 == ' ' || *q5 == '\t'))
+                                    q5++;
                             }
                         }
+                        if (ok5 && q5 < AX_E && *q5 == ')') {
+                            /* `$(sym)+5`：加数写在**括号外**（内核
+                             * nospec-branch.h 的 SRSO 序列
+                             * `cmpq $(srso_safe_ret)+5, 128+\pt_regs`）。
+                             * 以前只认括号内的 `+/-`，括号后的 `+5` 留在原地，
+                             * 整条指令"编不出来"（docs 427）。 */
+                            q5++;
+                            while (q5 < AX_E && (*q5 == ' ' || *q5 == '\t'))
+                                q5++;
+                            if (q5 < AX_E && (*q5 == '+' || *q5 == '-')) {
+                                int neg5b = (*q5 == '-');
+                                const char *q6b = q5 + 1;
+                                int v6b = 0;
+
+                                if (ax_parse_expr(&q6b, &v6b)) {
+                                    add5 += neg5b ? -(i64)v6b : (i64)v6b;
+                                    q5 = q6b;
+                                }
+                            }
+                            o->kind = AXK_SYM;
+                            o->rip = 1;
+                            o->sym = arena_strndup(&A_main, sn5, sl5);
+                            o->symlen = sl5;
+                            o->imm64 = (u64)add5;
+                            o->have_imm64 = 1;
+                            AX_P = q5;
+                            return 1;
+                        }
                     }
-                    (void)got;
+                }
+                AX_P = save5;
+            }
+            if (*AX_P == '(') {
+                /* `$(EXPR)`：交给递归下降的表达式解析器（支持 / * + -
+                 * 和嵌套括号）。以前只认 `A*B` / `A+B` / `A-B` 三种，
+                 * `$(4096/64)-5` 这种直接失败。 */
+                const char *q = AX_P;
+                int a = 0;
+
+                if (ax_parse_expr(&q, &a)) {
+                    o->disp = a;
+                    o->kind = AXK_IMM;
+                    o->have_disp = 1;
+                    o->imm64 = (u64)(i64)a;
+                    o->have_imm64 = 1;
+                    AX_P = q;
+                    return 1;
                 }
             }
             /* `$symbol`：符号立即数（内核 rethook 的 `pushq $sym`）。
@@ -555,6 +1546,20 @@ static int ax_operand(AxOp *o)
          * 会失败 → ax_body 作废整段 asm → native_read_cr2/cr3 返回 0 →
          * 早期 #PF 的 physaddr 变成 -PAGE_OFFSET → early_make_pgtable 失败 →
          * 内核启动即 halt、串口无输出。这里单独认 crN。 */
+        /* 裸段寄存器：`movl %edi,%gs` 这种写法要把选择子装进段寄存器 */
+        if (AX_WLEN == 2) {
+            static const char *const SEGN[6] =
+                { "es", "cs", "ss", "ds", "fs", "gs" };
+            int sg = 0;
+
+            for (sg = 0; sg < 6; sg++)
+                if (strcmp(AX_WBUF, SEGN[sg]) == 0) {
+                    o->kind = AXK_SEG;
+                    o->reg = sg;
+                    o->size = 16;
+                    return 1;
+                }
+        }
         if (AX_WLEN >= 3 && AX_WBUF[0] == 'c' && AX_WBUF[1] == 'r') {
             int cr = 0;
             u32 j = 2;
@@ -571,6 +1576,18 @@ static int ax_operand(AxOp *o)
             }
         }
         {
+            int vsz = 0;
+            int vr = ax_vec_reg_of(&vsz);
+
+            if (vr >= 0) {
+                o->kind = AXK_REG;
+                o->reg = vr;
+                o->size = vsz;
+                o->vec = (vsz == 32) ? 3 : 2;
+                return 1;
+            }
+        }
+        {
             int sz = 0;
             int r = ax_reg_of(&sz);
 
@@ -582,18 +1599,170 @@ static int ax_operand(AxOp *o)
         }
         return 1;
     }
+    /* `(sym + 20)(%rip)`：外层括号包住"符号加常数"，再接 `(%rip)`。
+     * entry_64.S 的 `movq %rsp,(cpu_tss_rw + 20)(%rip)` 就是这种写法。 */
+    if (AX_P + 1 < AX_E && *AX_P == '('
+        && ((AX_P[1] >= 'a' && AX_P[1] <= 'z')
+            || (AX_P[1] >= 'A' && AX_P[1] <= 'Z') || AX_P[1] == '_')) {
+        const char *save9 = AX_P;
+
+        /* 宏参数带括号传进来时（`FOUR_ROUNDS_AND_SCHED (_XFER + 0*32)`），
+         * 操作数是 `(_XFER + 0*32)(%rsp,…)` —— `.set` 变量 + 位移，
+         * 走通用表达式入口，别当符号发重定位（docs 501）。 */
+        if (ax_try_disp_expr(o, AX_P))
+            return 1;
+
+        AX_P++;
+        ax_sp();
+        if (ax_word()) {
+            o->sym = arena_strndup(&A_main, AX_WBUF, AX_WLEN);
+            o->symlen = AX_WLEN;
+            o->kind = AXK_SYM;
+            ax_sp();
+            if (AX_P < AX_E && (*AX_P == '+' || *AX_P == '-')) {
+                int neg9 = (*AX_P == '-');
+                int ad9 = 0;
+
+                AX_P++;
+                ax_sp();
+                if (ax_num(&ad9)) {
+                    o->disp = neg9 ? -ad9 : ad9;
+                    o->have_disp = 1;
+                    ax_sp();
+                }
+            }
+            if (AX_P < AX_E && *AX_P == ')') {
+                AX_P++;
+                ax_sp();
+                if (AX_P < AX_E && *AX_P == '(') {
+                    o->kind = AXK_MEM;
+                    return ax_mem_rest(o);
+                }
+                return 1;
+            }
+        }
+        AX_P = save9;
+    }
+    /* `(expr)(%base)`：括号包住常数位移，后面再接基址。
+     * entry_64.S 里 `(3*8 + 1)(%rsp)` 这种写法。注意 `(%rax)` 是
+     * "无位移间接"，所以先试表达式，失败再回落到 ax_mem_rest。 */
+    if (*AX_P == '(') {
+        const char *save10 = AX_P;
+        /* **从括号本身开始整体解析**：宏展开出来的位移常常是
+         * `(0 + 4)*4(%rsi)`、`((0 + 0)-32)*4(%rax)` —— 括号后面还有
+         * `*N`，从 `AX_P + 1` 解析就吃不到尾巴，整条指令编不出来
+         * （sha1-ni/sha256-ni 的 movdqu/movdqa，docs 498）。 */
+        const char *q10 = AX_P;
+        int v10 = 0;
+
+        if (ax_parse_expr(&q10, &v10)) {
+            while (*q10 == ' ' || *q10 == '\t')
+                q10++;
+            /* 表达式已经把 `(...)` 连同后面的 `*N` 一起吃掉了，
+             * 这里直接看下一个字符是不是基址括号。 */
+            if (*q10 == '(') {
+                AX_P = q10;
+                o->disp = v10;
+                o->have_disp = 1;
+                if (ax_mem_rest(o))
+                    return 1;
+                AX_P = save10;
+            } else {
+                /* **`(常量)` 是绝对地址**（`vpxorq (BUF), …` 里 BUF 是
+                 * `.set` 常量）：reg=-1 → ax_rm 发 SIB base=5 + disp32。 */
+                o->kind = AXK_MEM;
+                o->reg = -1;
+                o->idx = -1;
+                o->disp = v10;
+                o->have_disp = 1;
+                o->size = 0;
+                AX_P = q10;
+                return 1;
+            }
+        }
+        AX_P = save10;
+    }
     if (*AX_P == '(')
         return ax_mem_rest(o);
     if (*AX_P == '-' || (*AX_P >= '0' && *AX_P <= '9')) {
-        if (!ax_num(&o->disp))
-            return 0;
-        o->have_disp = 1;
+        const char *save11 = AX_P;
+        int have11 = 0;
+
+        /* 先用**带优先级**的表达式解析器：宏展开的位移是
+         * `40 +0*16(%rdi)` 这种，ax_num 的左结合循环会算成
+         * (40+0)*16 = 640（docs 499）。失败再退回 ax_num（认前导 `-`）。 */
+        {
+            const char *qe = AX_P;
+            int ve = 0;
+
+            if (ax_parse_expr(&qe, &ve)) {
+                AX_P = qe;
+                o->disp = ve;
+                have11 = 1;
+            } else {
+                AX_P = save11;
+            }
+        }
+        if (!have11) {
+            if (!ax_num(&o->disp))
+                return 0;
+        }
         ax_sp();
+        /* **`<数>+SYM(%rip)` 形式**：`8*t+K512(%rip)`、`0+foo(%rip)`。
+         * 数字部分先算出来了，后面再接符号的 RIP 相对引用
+         *（sha512-avx 的 `vpaddq 8*t+K512(%rip), …`，docs 500）。 */
+        if (AX_P < AX_E && (*AX_P == '+' || *AX_P == '-')) {
+            const char *q13 = AX_P + 1;
+            const char *save13 = AX_P;
+            int neg13 = (*AX_P == '-');
+            char nm13[128] = {0};
+            u32 nk13 = 0;
+
+            while (q13 < AX_E && (*q13 == ' ' || *q13 == '\t'))
+                q13++;
+            while (q13 < AX_E && nk13 + 1 < sizeof(nm13)
+                   && ((*q13 >= 'a' && *q13 <= 'z')
+                       || (*q13 >= 'A' && *q13 <= 'Z')
+                       || (*q13 >= '0' && *q13 <= '9') || *q13 == '_'
+                       || *q13 == '.' || *q13 == '$'))
+                nm13[nk13++] = *q13++;
+            while (q13 < AX_E && (*q13 == ' ' || *q13 == '\t'))
+                q13++;
+            if (nk13 > 0 && q13 < AX_E && *q13 == '(') {
+                int v13 = o->disp;
+                long sv13 = 0;
+
+                nm13[nk13] = 0;
+                /* **`.set` 变量当位移**：`0*32+_XFER(%rsp,%rdi)` 里
+                 * `_XFER` 是栈偏移常量，不是符号 —— 以前发成
+                 * "sym + disp32 重定位"，多 3 字节且语义错（docs 501）。 */
+                if (AX_DEF_LOOKUP && AX_DEF_LOOKUP(nm13, &sv13)) {
+                    o->disp = neg13 ? (v13 - (int)sv13) : (v13 + (int)sv13);
+                    o->have_disp = 1;
+                    AX_P = q13;
+                    return ax_mem_rest(o);
+                }
+                o->kind = AXK_SYM;
+                o->sym = arena_strdup(&A_main, nm13);
+                o->symlen = nk13;
+                o->rip = 1;
+                o->disp = neg13 ? -v13 : v13;
+                o->have_disp = 1;
+                AX_P = q13;
+                return ax_mem_rest(o);
+            }
+            AX_P = save13;
+        }
+        o->have_disp = 1;
         if (AX_P < AX_E && *AX_P == '(')
             return ax_mem_rest(o);
         o->kind = AXK_IMM;
         return 1;
     }
+    /* `.set` 变量打头的位移表达式：`K_XMM + K_XMM_AR(%rip)`、
+     * `(16*i)(%rdx)`。先试通用表达式入口，再回退到"纯符号"。 */
+    if (ax_try_disp_expr(o, AX_P))
+        return 1;
     /* 符号：分支目标，或者 `sym(%rip)` */
     if (!ax_word())
         return 0;
@@ -601,9 +1770,38 @@ static int ax_operand(AxOp *o)
     o->symlen = AX_WLEN;
     o->kind = AXK_SYM;
     ax_sp();
+    /* `(sym + 20)(%rip)` / `sym+20(%rip)`：符号加常数的 RIP 相对寻址。
+     * 内核 entry_64.S 的 `movq %rsp,(cpu_tss_rw + 20)(%rip)` 就是这种写法，
+     * 以前只认裸的 `sym(%rip)`，整段 asm 因此作废。 */
+    /* `SYM ± <表达式>(%rip)`：加数里可能有 `.set` 变量
+     *（crc32-pclmul 的 `OFFSETOF_SHUF_TAB + K_…(%rip)`），也可能带空格，
+     * 以前只认"符号后面紧跟数字"，其余整条指令编不出来（docs 500）。 */
+    if (AX_P < AX_E && (*AX_P == '+' || *AX_P == '-')) {
+        int neg8 = (*AX_P == '-');
+        const char *q8 = AX_P + 1;
+        int ad8 = 0;
+
+        while (q8 < AX_E && (*q8 == ' ' || *q8 == '\t'))
+            q8++;
+        if (ax_parse_expr(&q8, &ad8)) {
+            o->disp = neg8 ? -ad8 : ad8;
+            o->have_disp = 1;
+            AX_P = q8;
+            ax_sp();
+        }
+    }
     if (AX_P < AX_E && *AX_P == '(') {
         o->kind = AXK_MEM;
         return ax_mem_rest(o);
+    }
+    if (AX_P < AX_E && *AX_P == ')' && o->have_disp) {
+        AX_P++;
+        ax_sp();
+        if (AX_P < AX_E && *AX_P == '(') {
+            o->kind = AXK_MEM;
+            return ax_mem_rest(o);
+        }
+        return 1;
     }
     return 1;
 }
@@ -614,17 +1812,55 @@ static int ax_operand(AxOp *o)
  * （踩过：把 REX 和 ModRM 一起写在 opcode 后面，`cmp $0, %r11d` 编成了
  *  `83 41 fb 00` —— 0x41 被当成 ModRM，整条指令变成 `cmp [rcx-5], 0`，于是
  *  asm goto 一执行就踩到野地址直接段错误。） */
+/* 置位表示"本次编码的 regf 是真 8 位寄存器且号 >= 4"（spl/bpl/sil/dil），
+ * 这种编码必须显式带 REX 前缀（0x40），否则按 32 位寄存器解释 ——
+ * `cmp %dil,%sil` 变 `cmp %edi,%esi`（memcpy_64.S 的重叠判断）。 */
+static u8 AX_REX8F = 0;
+
+static void ax_emit_rm(u8 op1, u8 op2, int regf, AxOp *m, int w, int p66);
+
+/* 0x00（`addb` 的 r/m8,r8 形式）是合法 opcode，但 ax_emit_rm 用 op1==0
+ * 表示"没有单字节 opcode"，所以 0 值 opcode 要走 op2 槽。 */
+static u8 AX_OP2Z = 0;   /* 让 ax_emit_rm 把 op2 的 0x00 真的发出来 */
+
+static void ax_emit_rm_o0(u8 opc, int regf, AxOp *m, int w, int p66)
+{
+    if (opc == 0) {
+        AX_OP2Z = 1;
+        ax_emit_rm(0, 0, regf, m, w, p66);
+        return;
+    }
+    ax_emit_rm(opc, 0, regf, m, w, p66);
+}
+
 static void ax_rex_for(int regf, AxOp *m, int w)
 {
+    int f8 = AX_REX8F;
+    int r = regf, x = 0, b = 0;
+
+    AX_REX8F = 0;
+    /* **32 位基址/变址要发 0x67（地址长度前缀）**：
+     * `lea (%eax,%ecx,2), %eax` 在 64 位模式下 GAS 发 `67 8d 04 49`；
+     * c6c 以前只发 `8d 04 49`，链接后地址按 64 位算 —— 语义不同
+     * （crc32c-3way 就少了这 1 字节，docs 499）。前缀必须排在 REX 前。 */
+    if (m->kind == AXK_MEM && m->size == 32 && !m->rip
+        && (m->reg >= 0 || m->idx >= 0))
+        img_u8(&AX_IM, 0x67);
     if (m->kind == AXK_REG) {
-        ax_rex(w, regf, 0, m->reg);
+        b = m->reg;
+        /* rm 侧是 8 位寄存器 4..7（spl/bpl/sil/dil）→ 同样必须有 REX。
+         * rm 是寄存器时 b 一定是真寄存器，判断安全。 */
+        if (m->size == 8 && (b & 7) >= 4)
+            f8 = 1;
+    } else if (m->kind == AXK_MEM && !m->rip && m->reg >= 0) {
+        x = m->idx >= 0 ? m->idx : 0;
+        b = m->reg;
+    }
+    if (f8 && !(w || (r & 8) || (x & 8) || (b & 8))) {
+        img_u8(&AX_IM, 0x40);   /* 只有 0x40：只为选中 spl/bpl/sil/dil */
         return;
     }
-    if (m->kind == AXK_MEM && !m->rip && m->reg >= 0) {
-        ax_rex(w, regf, m->idx >= 0 ? m->idx : 0, m->reg);
-        return;
-    }
-    ax_rex(w, regf, 0, 0);
+    ax_rex(w, r, x, b);
 }
 
 /* 只写 ModRM/SIB/disp（REX 由 ax_rex_for 提前发）*/
@@ -640,18 +1876,59 @@ static void ax_rm(int regf, AxOp *m)
     }
     if (m->rip) {
         x_modrm(&AX_IM, 0, regf, 5);
-        if (m->sym)
-            ax_fix_sym(m->sym, m->symlen);
-        else
+        if (getenv("C6C_RIPDBG"))
+            fprintf(stderr, "[rip] sym=%s disp=%ld have_disp=%d\n",
+                    m->sym ? m->sym : "(null)", (long)m->disp,
+                    (int)m->have_disp);
+        if (m->sym) {
+            /* **`(sym + N)(%rip)` 的 N 不能丢**：GAS 的 A = N - 4
+             *（PC32 的 P 在字段末尾）。以前这里只调 ax_fix_sym（add = 0），
+             * entry_64.S 的 `%gs:(cpu_tss_rw + 20)(%rip)` 就变成 A = -4，
+             * 取到的 TSS 字段整体偏了 20（docs 494）。 */
+            if (m->have_disp)
+                ax_fix_sym_abs_add(m->sym, m->symlen, 2 /* PC32 */,
+                                   (i64)m->disp);
+            else
+                ax_fix_sym(m->sym, m->symlen);
+            /* **RIP 相对的存储器操作数永远是"数据引用"**（`leaq sym(%rip)`、
+             * `movq sym(%rip),%rax`），GAS 发 PC32；`call`/`jmp` 那种分支
+             * 不走这条路径（它们的符号操作数是单独的 AXK_SYM 分支）。
+             * 不标死的话 obj 按"名字不是 .L 就 PLT32"重算，全局数据符号
+             *（`.data` 里的 sym）就发成 PLT32 了（docs 492）。 */
+            if (NAXFIX > 0)
+                AX_FIX[NAXFIX - 1].rtype = 2;   /* R_X86_64_PC32 */
+        } else
             img_u32(&AX_IM, 0);
         return;
     }
     if (m->kind == AXK_SYM || m->reg < 0) {
-        /* 绝对地址 disp32：要 abs32 重定位，后端没有 → 放弃整段 */
+        /* 绝对地址 disp32，**可带变址**：`sym(,%idx,scale)`。
+         * 内核 `head_64.S` 的 `movq __per_cpu_offset(,%rcx,8), %rdx`
+         * 就是它。disp32 是一个 **R_X86_64_32S** 重定位，由链接器填
+         * 符号地址（GNU as 同样发 32S）。
+         * 以前这里丢掉 index、把 disp32 写成 0 再放弃整条指令，
+         * 产物变成 `movq 0, %rdx` → 立刻 NULL 解引用（docs 416）。
+         * `%gs:`/`%fs:` 前缀的 percpu 绝对寻址仍不走这条（语义不同）。 */
+        int xs9 = (m->idx >= 0) ? m->idx : 4;
+        int sc9 = 0;
+
+        if (m->idx >= 0) {
+            if (m->scale == 2)
+                sc9 = 1;
+            else if (m->scale == 4)
+                sc9 = 2;
+            else if (m->scale == 8)
+                sc9 = 3;
+        }
         x_modrm(&AX_IM, 0, regf, 4);
-        x_sib(&AX_IM, 0, 4, 5);
+        x_sib(&AX_IM, sc9, xs9, 5);
+        if (m->sym && !m->seg) {
+            ax_fix_sym_abs_add(m->sym, m->symlen, 11 /* R_X86_64_32S */,
+                               (i64)m->disp);
+            return;
+        }
         img_u32(&AX_IM, (u32)m->disp);
-        if (m->kind == AXK_SYM)
+        if (m->kind == AXK_SYM || m->sym)
             AX_BAD = 1;
         return;
     }
@@ -661,18 +1938,46 @@ static void ax_rm(int regf, AxOp *m)
         int need_sib = ((b & 7) == 4) || (x >= 0);
         int mod = 0;
         u32 d = (u32)m->disp;
+        /* **符号当 disp32**（`current_task(%rdx)`、`sym(%rax,%rcx,8)`）：
+         * disp32 是符号的绝对地址，必须用 mod=10 的形式并发
+         * R_X86_64_32S。以前当纯数值编成 0、不发重定位 ——
+         * `movq current_task(%rdx),%rax` 变成 `movq (%rdx),%rax`，
+         * RDX 是 per-cpu 偏移 0 时立刻 NULL 解引用（docs 417）。 */
+        int symd = (m->sym && !m->seg) ? 1 : 0;
 
-        if (m->have_disp && m->disp != 0)
+        if (getenv("C6C_MODDBG") && m->have_disp)
+            fprintf(stderr, "[mod] b=%d x=%d disp=%ld sym=%s seg=%d\n",
+                    b, x, (long)m->disp, m->sym ? m->sym : "(null)", (int)m->seg);
+
+        if (symd)
+            mod = 2;
+        else if (m->have_disp && m->disp != 0)
             mod = (m->disp >= -128 && m->disp <= 127) ? 1 : 2;
         else if ((b & 7) == 5)
             mod = 1;                /* rbp/r13 没有 mod=00 的编码 */
         x_modrm(&AX_IM, mod, regf, need_sib ? 4 : (b & 7));
-        if (need_sib)
-            x_sib(&AX_IM, x >= 0 ? m->scale : 0, x >= 0 ? x : 4, b & 7);
+        if (need_sib) {
+            int sc9 = 0;
+
+            if (x >= 0) {
+                if (m->scale == 2)
+                    sc9 = 1;
+                else if (m->scale == 4)
+                    sc9 = 2;
+                else if (m->scale == 8)
+                    sc9 = 3;
+            }
+            x_sib(&AX_IM, sc9, x >= 0 ? x : 4, b & 7);
+        }
         if (mod == 1)
             img_u8(&AX_IM, d & 0xff);
-        else if (mod == 2)
-            img_u32(&AX_IM, d);
+        else if (mod == 2) {
+            if (symd)
+                ax_fix_sym_abs_add(m->sym, m->symlen, 11 /* R_X86_64_32S */,
+                                   (i64)m->disp);
+            else
+                img_u32(&AX_IM, d);
+        }
     }
 }
 
@@ -686,8 +1991,10 @@ static void ax_emit_rm(u8 op1, u8 op2, int regf, AxOp *m, int w, int p66)
     ax_rex_for(regf, m, w);
     if (op1)
         img_u8(&AX_IM, op1);
-    if (op2)
+    if (op2 || AX_OP2Z) {
         img_u8(&AX_IM, op2);
+        AX_OP2Z = 0;
+    }
     ax_rm(regf, m);
 }
 
@@ -715,25 +2022,185 @@ static int ax_cc(void)
         "o", "no", "c", "nb", "z", "nz", "na", "nbe",
         "s", "ns", "pe", "po", "nge", "nl", "ng", "nle"
     };
+    /* 再一层别名：GNU as 认 `nc`(=ae/nb)、`nae`(=b/c)、`npo`(=pe)、
+     * `npe`(=po)。内核 head_64.S / entry_64.S 里写的是 `jnc`。 */
+    static const char *const N3[16] = {
+        "", "", "nae", "nc", "", "", "", "",
+        "", "", "npo", "npe", "", "", "", ""
+    };
     int i = 0;
 
     for (i = 0; i < 16; i++)
-        if (ax_w_is(N[i]) || ax_w_is(N2[i]))
+        if (ax_w_is(N[i]) || ax_w_is(N2[i])
+            || (N3[i][0] && ax_w_is(N3[i])))
             return i;
     return -1;
 }
 
 /* 分支目标（jmp/jcc/call）*/
+int asms_sym_cur_off(const char *nm, u32 n, u32 *off);
+
+/* ---- 分支松弛（branch relaxation）------------------------------------
+ * GNU as 的策略是"先乐观发短形式，放不下再放宽"。c6c 以前只在"目标已经
+ * 定义"时才敢发短的，前向符号一律 rel32 —— 而 rel32 会让后面的
+ * `.p2align` 多垫一截，目标因此更远，"距离 > 127"永远成立，是个自洽的
+ * 不动点（memcpy_64.S 的 `jb .Lhandle_tail` 就这么比 GAS 长 16 字节）。
+ *
+ * 这里按**分支出现序号**记录形态：同一份输入每遍的语句顺序完全相同，
+ * 所以第 N 条分支永远是同一处代码。一遍跑完后用最终布局重算距离，
+ * 长形式但距离 ≤ 127 的标记成"强制短"，再跑一遍；短形式放不下的取消
+ * 标记。循环到没有分支需要改动为止。 */
+#define AX_MAXBR 16384
+static const char *BR_SYM[AX_MAXBR];
+static u32 BR_SYMLEN[AX_MAXBR];
+static u32 BR_END[AX_MAXBR];      /* 该分支**末尾**的段内偏移 */
+static int BR_SEC[AX_MAXBR];      /* 发出时的段号 */
+static u8 BR_FORM[AX_MAXBR];      /* 0 = 短(rel8)，1 = 长(rel32) */
+static u8 BR_FORCE[AX_MAXBR];     /* 1 = 下一遍强制用短形式 */
+u32 AX_BR_SEQ = 0;                /* 本遍已经发出多少条分支 */
+extern int asms_cur_sec(void);
+/* 按名字 + 段号取已定义符号的段内偏移（asms.c6 挂上） */
+int (*AX_SYM_LOOKUP)(const char *nm, u32 n, int sec, u32 *off) = NULL;
+
+void ax_branch_reset(int full)
+{
+    u32 i = 0;
+
+    AX_BR_SEQ = 0;
+    if (!full)
+        return;
+    for (i = 0; i < AX_MAXBR; i++)
+        BR_FORCE[i] = 0;
+}
+
+static void ax_br_rec(u32 seq, const char *sym, u32 n, u32 end, int form)
+{
+    if (seq >= AX_MAXBR || !sym)
+        return;
+    BR_SYM[seq] = sym;
+    BR_SYMLEN[seq] = n;
+    BR_END[seq] = end;
+    BR_SEC[seq] = asms_cur_sec();
+    BR_FORM[seq] = (u8)form;
+}
+
+/* 一遍结束后调：返回 1 表示有分支改了形态，需要再跑一遍 */
+int ax_branch_relax(void)
+{
+    u32 i = 0;
+    int changed = 0;
+
+    if (!AX_SYM_LOOKUP)
+        return 0;
+    for (i = 0; i < AX_BR_SEQ && i < AX_MAXBR; i++) {
+        u32 off = 0;
+        i64 d = 0;
+
+        if (!BR_SYM[i])
+            continue;
+        if (!AX_SYM_LOOKUP(BR_SYM[i], BR_SYMLEN[i], BR_SEC[i], &off))
+            continue;
+        d = (i64)off - (i64)BR_END[i];
+        if (BR_FORM[i] == 1 && d >= -128 && d <= 127) {
+            if (!BR_FORCE[i]) {
+                BR_FORCE[i] = 1;
+                changed = 1;
+            }
+        } else if (BR_FORM[i] == 0 && (d < -128 || d > 127)) {
+            if (BR_FORCE[i]) {
+                BR_FORCE[i] = 0;
+                changed = 1;
+            }
+        }
+    }
+    return changed;
+}
+
+/* `.L*` 是"本地标签"的汇编约定：只在本段内，永远不会是外部符号。
+ * 所以看不到它的偏移时可以先乐观发短形式，交给松弛纠正。 */
+static int ax_is_dotL(const char *s, u32 n)
+{
+    return n > 2 && s && s[0] == '.' && s[1] == 'L';
+}
+
 static int ax_branch(AxOp *t, u8 opc_near, int cc)
 {
     u32 k = 0;
+    u32 seq = 0;
+    int seq_ok = 0;
+    int force = 0;
 
+    /* **短跳转选择**：目标已定义、且位移在 ±128 内 → 发 rel8 形式。
+     * GNU as 就是这么做的（`jnc 1f` → `73 xx`），c6c 以前一律发 rel32
+     * （`0F 83 xx xx xx xx`），在"与 GNU as 逐字节一致"的场合会暴露
+     * （内核布局校验 / objtool / tests/sasmcheck.sh 的 jcc_alias_indirect）。
+     * 只在**向后**引用已定义标签时做 —— 向前引用要等定标，交给后面的
+     * 修正项（那里仍是 rel32，符合"宁长勿错"）。 */
+    /* **`call` 没有 rel8 形式**：x86 只有 `E8 rel32`（和 `FF /2` 间接）。
+     * 短跳转选择对 call 一律不适用 —— 否则 `call 1f`（目标在 ±128 内）
+     * 会被发成 `EB xx`（jmp short），**不压返回地址**，被调方一 ret 就跳飞。
+     * 而且它还会污染标号偏移（第一遍 label 落在 3 而不是 6），
+     * 后面的遍历继续按短形式发射，自洽地一路错下去。
+     * 内核 nospec-branch.h 的 `__FILL_RETURN_BUFFER` 里就是
+     * `call 772f; int3; 772:`，`.altinstr_replacement` 因此短 9 字节（docs 419）。 */
+    if (t->kind == AXK_SYM && opc_near != 0xE8) {
+        seq = AX_BR_SEQ++;
+        seq_ok = 1;
+        force = (seq < AX_MAXBR && BR_FORCE[seq]);
+        int li0 = ax_lbl_find(t->sym, t->symlen, 0);
+        u32 so0 = 0;
+        int have0 = 0;
+
+        if (li0 >= 0 && AX_LDEF[li0]) {
+            so0 = AX_LOFF[li0];
+            have0 = 1;
+        } else if (asms_sym_cur_off(t->sym, t->symlen, &so0)) {
+            have0 = 1;
+        }
+        if (getenv("C6C_BRDBG"))
+            fprintf(stderr, "[br] off=0x%x sym=%.*s li=%d ldef=%d have=%d so=0x%x\n",
+                    AX_IM.n, (int)t->symlen, t->sym, li0,
+                    li0 >= 0 ? AX_LDEF[li0] : -1, have0, so0);
+        if (have0) {
+            i64 d0 = (i64)so0 - (i64)(AX_IM.n + 2);
+
+            if ((d0 >= -128 && d0 <= 127) || force) {
+                img_u8(&AX_IM, (u32)(cc >= 0 ? 0x70 + (u32)cc : 0xEB));
+                img_u8(&AX_IM, (u32)((u32)d0 & 0xFF));
+                ax_br_rec(seq, t->sym, t->symlen, AX_IM.n, 0);
+                return 1;
+            }
+        } else if (force
+                   || (ax_is_dotL(t->sym, t->symlen)
+                       && !asms_sym_other_sec(t->sym, t->symlen))) {
+            /* 只有 `.L*`（本文件本地标签约定）或松弛明确要求短形式时才
+             * 乐观发 rel8。**不能**凭 `li0 >= 0`（符号表里有这个名字）：
+             * `.globl ext` 只声明不定义，它在表里但没有地址，
+             * 于是 `jmp ext` 会被发成 `eb 00`（自跳，GAS 是 `e9`+PLT32）。 */
+            /* 第一遍看不到**同段前向**局部标签的偏移（AX_LDEF 还没置位）：
+             * 和 GNU as 一样**先乐观地发短形式**，等下一遍拿到真实距离，
+             * 放不下再换成 rel32。
+             *
+             * 反过来（先发 rel32）会锁死在一个自洽的不动点上：长形式让
+             * 后面某个 `.p2align` 多垫 12 字节 → 目标更远 → "距离 > 127"
+             * 永远成立，于是永远是 rel32。memcpy_64.S 的
+             * `jb .Lmemcpy_erms`（GAS 距离 126，正好放得下 rel8）就是这样
+             * 比 GAS 长 4 字节，后续所有位移跟着错（docs 453）。 */
+            img_u8(&AX_IM, (u32)(cc >= 0 ? 0x70 + (u32)cc : 0xEB));
+            img_u8(&AX_IM, 0);
+            ax_br_rec(seq, t->sym, t->symlen, AX_IM.n, 0);
+            return 1;
+        }
+    }
     if (cc >= 0) {
         img_u8(&AX_IM, 0x0F);
         img_u8(&AX_IM, (u32)(0x80 + cc));
     } else {
         img_u8(&AX_IM, opc_near);
     }
+    /* 长形式也登记（末尾 = 当前 + 4 字节位移），松弛时据此判断能否收短 */
+    if (seq_ok)
+        ax_br_rec(seq, t->sym, t->symlen, AX_IM.n + 4, 1);
     if (t->kind == AXK_GOTO) {
         for (k = 0; k < AX_NGOTO; k++)
             if (strlen(AX_GOTO[k].name) == t->symlen
@@ -750,8 +2217,18 @@ static int ax_branch(AxOp *t, u8 opc_near, int cc)
 
         if (li >= 0)
             ax_fix_local((u32)li);
-        else
+        else {
             ax_fix_sym(t->sym, t->symlen);
+            /* **区分 call 和 jmp/jcc**（kind 2 = 跳转、3 = 调用）：
+             * GAS 对"同段、已定义"的目标只在 call 上留 PLT32
+             *（链接器还可能把 call 改成 PLT/relax），jmp/jcc 一律就地
+             * 拍死 —— entry_64.S 的 `.entry.text` 里有 203 条
+             * `jmp asm_common_interrupt`，gas 一条重定位都不发，
+             * c6c 全发成 PLT32（350 vs 120，docs 494）。 */
+            if (NAXFIX > 0)
+                AX_FIX[NAXFIX - 1].kind =
+                    (u8)(opc_near == 0xE8 ? 3 : 2);
+        }
         return 1;
     }
     if (t->indirect && (t->kind == AXK_REG || t->kind == AXK_MEM)) {
@@ -765,8 +2242,32 @@ static int ax_branch(AxOp *t, u8 opc_near, int cc)
 /* 二元 ALU：ext 是 0x80/0x81/0x83 组的扩展号，base 是 00/08/… 那族 */
 static int ax_alu2(int ext, int base, AxOp *s, AxOp *d, int size)
 {
+    /* `cmpq $sym, ...` / `addq $sym, ...`：绝对立即数 imm32（符号扩展）。
+     * 以前落到下面的"AXK_SYM 当内存源"分支，语义完全错。 */
+    if (s->kind == AXK_SYM && s->rip) {
+        /* 目的在累加器上时用短形式（`addq $(sym)+32, %rax` → `48 05 imm32`），
+         * 和下面数值立即数那条路径的选择保持一致。少这一分支就比 GNU as
+         * 长 1 字节 —— 后面所有偏移全错（docs 427）。 */
+        if (d->kind == AXK_REG && d->reg == 0 && size != 16) {
+            if (size == 64)
+                img_u8(&AX_IM, 0x48);
+            img_u8(&AX_IM, (u32)(ext * 8 + 5));
+        } else {
+            ax_emit_rm(0x81, 0, ext, d, size == 64, size == 16);
+        }
+        ax_fix_sym_abs_add(s->sym, s->symlen, 11 /* R_X86_64_32S */,
+                           (i64)s->imm64);
+        return 1;
+    }
     if (s->kind == AXK_IMM) {
         if (size == 8) {
+            /* `addb $imm,%al` 等**累加器短形式**：opcode = ext*8 + 4
+             * （04/0c/14/1c/24/2c/34/3c），GAS 就是这么选的（少 1 字节）。 */
+            if (d->kind == AXK_REG && d->reg == 0) {
+                img_u8(&AX_IM, (u32)(ext * 8 + 4));
+                img_u8(&AX_IM, (u32)s->disp);
+                return 1;
+            }
             ax_emit_rm(0x80, 0, ext, d, 0, 0);
             img_u8(&AX_IM, (u32)s->disp);
             return 1;
@@ -774,6 +2275,24 @@ static int ax_alu2(int ext, int base, AxOp *s, AxOp *d, int size)
         if (s->disp >= -128 && s->disp <= 127) {
             ax_emit_rm(0x83, 0, ext, d, size == 64, size == 16);
             img_u8(&AX_IM, (u32)s->disp);
+        } else if (d->kind == AXK_REG && d->reg == 0) {
+            /* 累加器专用短形式：`andl $imm32, %eax` → 25 imm32（省 1 字节），
+             * 和 GNU as 的编码选择一致。opcode = base + 5（base 是
+             * add 的 r/m,r 形式 0x01，对应累加器形式 0x05；其它同理）。 */
+            /* base = 0x01(add)/0x09(or)/0x11(adc)/0x19(sbb)/0x21(and)/
+             * 0x29(sub)/0x31(xor)/0x39(cmp)，累加器形式 = base + 4。
+             * 只在 32/64 位且立即数是 32 位时才走这条。 */
+            if (size == 16) {
+                ax_emit_rm(0x81, 0, ext, d, 0, 1);
+                ax_imm(s->disp, 32);
+                return 1;
+            }
+            if (size == 64)
+                img_u8(&AX_IM, 0x48);
+            /* 累加器形式 opcode = ext*8 + 5（add=0x05, or=0x0D, and=0x25,
+             * sub=0x2D, xor=0x35, cmp=0x3D）。ext 就是族内的序号。 */
+            img_u8(&AX_IM, (u32)(ext * 8 + 5));
+            ax_imm(s->disp, 32);
         } else {
             ax_emit_rm(0x81, 0, ext, d, size == 64, size == 16);
             ax_imm(s->disp, 32);
@@ -781,11 +2300,21 @@ static int ax_alu2(int ext, int base, AxOp *s, AxOp *d, int size)
         return 1;
     }
     if (s->kind == AXK_REG && (d->kind == AXK_REG || d->kind == AXK_MEM)) {
-        ax_emit_rm((u8)(base + 1), 0, s->reg, d, size == 64, size == 16);
+        /* 族内编码：r/m8,r8 = base；r/m,r = base+1。
+         * 以前一律 base+1，`cmp %dil,%sil`（memcpy_64.S 的重叠判断）就变成
+         * `39 fe` = `cmp %edi,%esi` —— 位宽和寄存器全错（docs 452）。 */
+        if (size == 8 && (s->reg & 7) >= 4)
+            AX_REX8F = 1;
+        ax_emit_rm_o0((u8)(base + (size == 8 ? 0 : 1)), s->reg, d,
+                      size == 64, size == 16);
         return 1;
     }
     if ((s->kind == AXK_MEM || s->kind == AXK_SYM) && d->kind == AXK_REG) {
-        ax_emit_rm((u8)(base + 3), 0, d->reg, s, size == 64, size == 16);
+        /* r8,r/m8 = base+2；r,r/m = base+3（同上，8 位要单独一条）。 */
+        if (size == 8 && (d->reg & 7) >= 4)
+            AX_REX8F = 1;
+        ax_emit_rm_o0((u8)(base + (size == 8 ? 2 : 3)), d->reg, s,
+                      size == 64, size == 16);
         return 1;
     }
     return 0;
@@ -795,7 +2324,11 @@ static int ax_alu2(int ext, int base, AxOp *s, AxOp *d, int size)
 static int ax_un(int ext, AxOp *d, int size)
 {
     if (ext <= 1) {
-        ax_emit_rm(0xFF, 0, ext, d, size == 64, size == 16);
+        /* inc/dec 的 **8 位**形式在 F6/F7 组（0xFE /0 /1），
+         * `decb %al` = FE C8；以前一律 0xFF，变成 `dec %eax`
+         * （vgetrandom-chacha 的 `decb i`，docs 499）。 */
+        ax_emit_rm((u8)(size == 8 ? 0xFE : 0xFF), 0, ext, d, size == 64,
+                   size == 16);
         return 1;
     }
     ax_emit_rm((u8)(size == 8 ? 0xF6 : 0xF7), 0, ext, d, size == 64, size == 16);
@@ -805,11 +2338,28 @@ static int ax_un(int ext, AxOp *d, int size)
 /* 位移：ext 4=shl 5=shr 7=sar 0=rol 1=ror */
 static int ax_shift(int ext, AxOp *cnt, AxOp *d, int size)
 {
+    /* 单操作数形式：`shrl %edx` 在 GNU as 里是**移 1 位**（编码
+     * D0/D1 /ext），不是移 %cl（那是双操作数的 `shrl %cl, %edx` → D2/D3）。
+     * 内核 .S 里 `shrl %edx` 很常见（hweight 就是）。调用方传的是
+     * (cnt=o1, d=o2)，单操作数时 o1 才是目的、o2 是 AXK_NONE。 */
+    if (cnt->kind == AXK_REG && d->kind == AXK_NONE) {
+        ax_emit_rm((u8)(cnt->size == 8 ? 0xD0 : 0xD1), 0, ext, cnt,
+                   cnt->size == 64, cnt->size == 16);
+        return 1;
+    }
     if (cnt->kind == AXK_REG && cnt->reg == 1 && cnt->size == 8) {
         ax_emit_rm((u8)(size == 8 ? 0xD2 : 0xD3), 0, ext, d, size == 64, size == 16);
         return 1;
     }
     if (cnt->kind == AXK_IMM) {
+        /* 移 **1** 位时 GAS 用 D0/D1（单操作数短形式，省 1 字节：
+         * `shr $1,%ecx` → `d1 e9` 而不是 `c1 e9 01`）。
+         * csum-copy_64.S 的 `.text` 就差这一个字节（docs 461）。 */
+        if (cnt->disp == 1) {
+            ax_emit_rm((u8)(size == 8 ? 0xD0 : 0xD1), 0, ext, d,
+                       size == 64, size == 16);
+            return 1;
+        }
         ax_emit_rm((u8)(size == 8 ? 0xC0 : 0xC1), 0, ext, d, size == 64, size == 16);
         img_u8(&AX_IM, (u32)(cnt->disp & 0xff));
         return 1;
@@ -824,7 +2374,9 @@ static int ax_movx(int sign, AxOp *s, AxOp *d, int sw, int dw)
 
     if (d->kind != AXK_REG)
         return 0;
-    if (sw == 4 && dw == 8) {
+    /* dw 的单位是**位**（调用方传 64/32/16），所以这里是 64 不是 8。
+     * 以前写成 8，`movslq %eax,%rsi` 永远落不到这条分支 → 编不出来。 */
+    if (sw == 4 && dw == 64) {
         if (!sign)
             return 0;
         ax_emit_rm(0x63, 0, d->reg, s, 1, 0);   /* movsxd r64, r/m32 */
@@ -842,8 +2394,77 @@ static int ax_movx(int sign, AxOp *s, AxOp *d, int sw, int dw)
     return 1;
 }
 
+/* 置位表示当前指令是显式 `movabs`（asms.c6 在改写助记符时设置）。 */
+u8 AX_MOVABS = 0;
+
 static int ax_mov(AxOp *s, AxOp *d, int size)
 {
+    /* `movq $sym, %reg`：**绝对**立即数，不是内存操作数。
+     * 发 movabs（48 B8+r imm64）+ R_X86_64_64 重定位。 */
+    if (s->kind == AXK_SYM && s->rip && d->kind == AXK_REG) {
+        /* REX.W 只属于 64 位两种形式；`movl $sym,%ecx` 不能带 48
+         *（GAS 是 `b9 imm32`）。r8…r15 仍然靠 REX.B。 */
+        ax_rex((AX_MOVABS || size == 64) ? 1 : 0, 0, 0, d->reg);
+        /* **宽度跟助记符走**：`movabsq $sym,%reg` → B8+r + imm64
+         * (R_X86_64_64)；普通 `movq $sym,%reg` → C7 /0 + imm32
+         * (R_X86_64_32S)，和 GAS 一致。以前一律发 movabs，每条长 3 字节
+         * （hibernate_asm_64.S 整段 +16，docs 461）。 */
+        /* 32/16 位的符号立即数走**累加器/寄存器短形式** B8+r（imm32），
+         * 不是 64 位的 C7。`movl $sym,%ecx` 就是 B9 + 32S。 */
+        if (!AX_MOVABS && size == 16) {
+            img_u8(&AX_IM, 0x66);
+            img_u8(&AX_IM, (u32)(0xB8 + (d->reg & 7)));
+            ax_fix_sym_abs_add(s->sym, s->symlen, 11 /* R_X86_64_32S */,
+                               (i64)s->imm64);
+            img_u16(&AX_IM, 0);
+            return 1;
+        }
+        if (!AX_MOVABS && size != 64) {
+            img_u8(&AX_IM, (u32)(0xB8 + (d->reg & 7)));
+            /* `movl $sym,%reg` 用 **R_X86_64_32**（零扩展），不是 32S ——
+             * GAS 对 32 位寄存器的符号立即数就是这么发的（docs 476）。 */
+            ax_fix_sym_abs_add(s->sym, s->symlen, 10 /* R_X86_64_32 */,
+                               (i64)s->imm64);
+            return 1;
+        }
+        if (AX_MOVABS) {
+            img_u8(&AX_IM, (u32)(0xB8 + (d->reg & 7)));
+            ax_fix_sym_abs_add(s->sym, s->symlen, 1 /* R_X86_64_64 */,
+                               (i64)s->imm64);
+            img_u32(&AX_IM, 0);   /* 辅助函数占 4 字节，这里补到 8 */
+        } else {
+            img_u8(&AX_IM, 0xC7);
+            x_modrm(&AX_IM, 3, 0, d->reg & 7);
+            /* 这个辅助函数自己就占 4 字节字段，不要再补 img_u32 */
+            ax_fix_sym_abs_add(s->sym, s->symlen, 11 /* R_X86_64_32S */,
+                               (i64)s->imm64);
+        }
+        return 1;
+    }
+    /* `movq $sym, mem`：`48 C7 /0 imm32` + R_X86_64_32S（GAS 一致）。
+     * wakeup_64.S 的 `movq $.Lresume_point, saved_rip(%rip)` 以前编不出来
+     *（`$sym` 只实现了"到寄存器"那一半，docs 503）。 */
+    if (s->kind == AXK_SYM && s->rip
+        && (d->kind == AXK_MEM || d->kind == AXK_SYM)) {
+        if (size == 8) {
+            AX_BAD = 1;
+            return 1;
+        }
+        ax_emit_rm(0xC7, 0, 0, d, size == 64, size == 16);
+        ax_fix_sym_abs_add(s->sym, s->symlen,
+                           (u8)(size == 64 ? 11 : 10), (i64)s->imm64);
+        return 1;
+    }
+    /* `movl %edi,%gs` / `movw %ax,%fs`：写段寄存器 = 8E /r */
+    if (d->kind == AXK_SEG && (s->kind == AXK_REG || s->kind == AXK_MEM
+                               || s->kind == AXK_SYM)) {
+        /* **段寄存器写不要 0x66**：64 位模式下 `8E /r` 写入段寄存器
+         * 的操作数大小固定 16 位，GAS 对 `movw %ax,%ss` 和
+         * `movl %eax,%ss` 都发 `8e d0`（wakeup_64.S 因此多 5 个字节，
+         * docs 503）。 */
+        ax_emit_rm(0x8E, 0, d->reg, s, 0, 0);
+        return 1;
+    }
     if (s->kind == AXK_IMM) {
         if (d->kind == AXK_REG) {
             if (size == 8) {
@@ -851,10 +2472,23 @@ static int ax_mov(AxOp *s, AxOp *d, int size)
                 img_u8(&AX_IM, (u32)(0xB0 + (d->reg & 7)));
                 img_u8(&AX_IM, (u32)s->disp);
             } else if (size == 64) {
-                ax_rex(1, 0, 0, d->reg);
-                img_u8(&AX_IM, 0xC7);
-                x_modrm(&AX_IM, 3, 0, d->reg & 7);
-                img_u32(&AX_IM, (u32)s->disp);
+                u64 v = s->have_imm64 ? s->imm64 : (u64)s->disp;
+
+                /* 显式 `movabs`（AX_MOVABS）不做 imm32 符号扩展优化：
+                 * GAS 一律发 B8+r imm64，哪怕值就是 -1。 */
+                if (!AX_MOVABS
+                    && (v <= (u64)0x7FFFFFFF
+                        || v >= (u64)0xFFFFFFFF80000000)) {
+                    ax_rex(1, 0, 0, d->reg);
+                    img_u8(&AX_IM, 0xC7);
+                    x_modrm(&AX_IM, 3, 0, d->reg & 7);
+                    img_u32(&AX_IM, (u32)v);
+                } else {
+                    ax_rex(1, 0, 0, d->reg);
+                    img_u8(&AX_IM, (u32)(0xB8 + (d->reg & 7)));
+                    img_u32(&AX_IM, (u32)v);
+                    img_u32(&AX_IM, (u32)(v >> 32));
+                }
             } else {
                 if (size == 16)
                     img_u8(&AX_IM, 0x66);
@@ -866,18 +2500,29 @@ static int ax_mov(AxOp *s, AxOp *d, int size)
         }
         if (d->kind == AXK_MEM || d->kind == AXK_SYM) {
             ax_emit_rm((u8)(size == 8 ? 0xC6 : 0xC7), 0, 0, d, size == 64, size == 16);
-            ax_imm(s->disp, size == 8 ? 8 : 32);
+            /* `movw $imm, mem` 的立即数是 **imm16**。以前一律按 32 位写，
+             * 每条多 2 字节，后续指令整体错位 —— head_64.S 的
+             * `.Lsetup_gdt` 里 `movw $(GDT_SIZE-1),(%rsp)` 之后紧跟
+             * `lgdt (%rsp)` 读到垃圾描述符 → #GP/#DF（docs 418）。 */
+            ax_imm(s->disp, size == 8 ? 8 : (size == 16 ? 16 : 32));
             return 1;
         }
         return 0;
     }
     if (s->kind == AXK_REG) {
+        /* `movb %sil, %al`：8 位寄存器 4..7 必须强制 REX 0x40，
+         * 否则会被读成 32 位寄存器（memset_64.S 的 `movb \reg, %al`
+         * 就少这一个字节）。docs 460。 */
+        if (size == 8 && (s->reg & 7) >= 4)
+            AX_REX8F = 1;
         ax_emit_rm((u8)(size == 8 ? 0x88 : 0x89), 0, s->reg, d, size == 64, size == 16);
         return 1;
     }
     if (s->kind == AXK_MEM || s->kind == AXK_SYM) {
         if (d->kind != AXK_REG)
             return 0;
+        if (size == 8 && (d->reg & 7) >= 4)
+            AX_REX8F = 1;
         ax_emit_rm((u8)(size == 8 ? 0x8A : 0x8B), 0, d->reg, s, size == 64, size == 16);
         return 1;
     }
@@ -902,6 +2547,651 @@ static int ax_fam_id(const char *s)
 }
 
 /* 一条指令。助记符在 AX_WBUF/AX_WLEN 里，AX_P 停在它之后 */
+/* ---- SSE/SSSE3/SSE4 向量指令（legacy 编码；VEX 另说）------------------- *
+ * 内核的 lib/crypto（aes/ghash/crc32/blake2s/sha*-ni）和
+ * arch/x86/entry/vdso 的水印走这些指令。以前 asmx 只认通用寄存器，
+ * 一条 `movdqa` 就让整份 `.S` "指令编不出来"回退 gas。
+ *
+ * 编码口径（按 GAS 实测钉死，见 tests/conf/19-sse.S）：
+ *   [段前缀][0x66/0xF2/0xF3][REX][0x0F][map][opcode][ModRM/SIB/disp][imm8]
+ * 双目指令的 AT&T 顺序是 `src, dst`：**dst 进 ModRM.reg、src 进 r/m**；
+ * mov 类（movaps/movdqa/movdqu）dst 是内存时换成 store 形式（opst）。 */
+typedef struct {
+    const char *nm;
+    u8 pfx;    /* 0 / 0x66 / 0xF2 / 0xF3 */
+    u8 map;    /* 0 = 0F, 0x38, 0x3A */
+    u8 op;
+    u8 opst;   /* store 形式的 opcode，0 = 无 */
+    u8 digit;  /* /digit（0xFF = 无）*/
+    u8 imm;    /* 1 = 最后一个操作数是 imm8 */
+    u8 kind;   /* 0 普通；1 xmm↔GP（movd/movq）；2 pextrd；3 pinsrd；
+                * 4 crc32 */
+} AxVecIns;
+
+static const AxVecIns AX_VEC[] = {
+    /* mov 类（load / store） */
+    { "movaps", 0x00, 0x00, 0x28, 0x29, 0xFF, 0, 0 },
+    { "movups", 0x00, 0x00, 0x10, 0x11, 0xFF, 0, 0 },
+    { "movdqa", 0x66, 0x00, 0x6F, 0x7F, 0xFF, 0, 0 },
+    { "movdqu", 0xF3, 0x00, 0x6F, 0x7F, 0xFF, 0, 0 },
+    /* 双目逻辑/加法 */
+    { "pxor",      0x66, 0x00, 0xEF, 0, 0xFF, 0, 0 },
+    { "pand",      0x66, 0x00, 0xDB, 0, 0xFF, 0, 0 },
+    { "por",       0x66, 0x00, 0xEB, 0, 0xFF, 0, 0 },
+    { "paddd",     0x66, 0x00, 0xFE, 0, 0xFF, 0, 0 },
+    { "paddq",     0x66, 0x00, 0xD4, 0, 0xFF, 0, 0 },
+    { "paddw",     0x66, 0x00, 0xFD, 0, 0xFF, 0, 0 },
+    { "paddb",     0x66, 0x00, 0xFC, 0, 0xFF, 0, 0 },
+    { "psubd",     0x66, 0x00, 0xFA, 0, 0xFF, 0, 0 },
+    { "psubq",     0x66, 0x00, 0xFB, 0, 0xFF, 0, 0 },
+    { "punpckldq", 0x66, 0x00, 0x62, 0, 0xFF, 0, 0 },
+    { "punpckhdq", 0x66, 0x00, 0x6A, 0, 0xFF, 0, 0 },
+    { "punpcklqdq",0x66, 0x00, 0x6C, 0, 0xFF, 0, 0 },
+    { "punpckhqdq",0x66, 0x00, 0x6D, 0, 0xFF, 0, 0 },
+    { "pmuludq",   0x66, 0x00, 0xF4, 0, 0xFF, 0, 0 },
+    { "pmaddwd",   0x66, 0x00, 0xF5, 0, 0xFF, 0, 0 },
+    /* 移位：立即数形式（/digit + imm8）*/
+    { "psrld",  0x66, 0x00, 0x72, 0, 2, 1, 0 },
+    { "pslld",  0x66, 0x00, 0x72, 0, 6, 1, 0 },
+    { "psrad",  0x66, 0x00, 0x72, 0, 4, 1, 0 },
+    { "psrlq",  0x66, 0x00, 0x73, 0, 2, 1, 0 },
+    { "psllq",  0x66, 0x00, 0x73, 0, 6, 1, 0 },
+    { "psrldq", 0x66, 0x00, 0x73, 0, 3, 1, 0 },
+    { "pslldq", 0x66, 0x00, 0x73, 0, 7, 1, 0 },
+    /* 移位：xmm/mem 计数形式（同一助记符，靠"第一个操作数是不是 $"区分）*/
+    { "psrld",  0x66, 0x00, 0xD2, 0, 0xFF, 0, 0 },
+    { "pslld",  0x66, 0x00, 0xF2, 0, 0xFF, 0, 0 },
+    { "psrad",  0x66, 0x00, 0xE2, 0, 0xFF, 0, 0 },
+    { "psrlq",  0x66, 0x00, 0xD3, 0, 0xFF, 0, 0 },
+    { "psllq",  0x66, 0x00, 0xF3, 0, 0xFF, 0, 0 },
+    /* 洗牌/掩码 */
+    { "pshufd",  0x66, 0x00, 0x70, 0, 0xFF, 1, 0 },
+    { "pshufhw", 0xF3, 0x00, 0x70, 0, 0xFF, 1, 0 },
+    { "pshuflw", 0xF2, 0x00, 0x70, 0, 0xFF, 1, 0 },
+    { "pshufb",  0x66, 0x38, 0x00, 0, 0xFF, 0, 0 },
+    { "pblendvb",0x66, 0x38, 0x10, 0, 0xFF, 0, 0 },
+    { "pmovzxdq",0x66, 0x38, 0x35, 0, 0xFF, 0, 0 },
+    { "palignr", 0x66, 0x3A, 0x0F, 0, 0xFF, 1, 0 },
+    { "pclmulqdq", 0x66, 0x3A, 0x44, 0, 0xFF, 1, 0 },
+    /* AES-NI */
+    { "aesimc",       0x66, 0x38, 0xDB, 0, 0xFF, 0, 0 },
+    { "aesenc",       0x66, 0x38, 0xDC, 0, 0xFF, 0, 0 },
+    { "aesenclast",   0x66, 0x38, 0xDD, 0, 0xFF, 0, 0 },
+    { "aesdec",       0x66, 0x38, 0xDE, 0, 0xFF, 0, 0 },
+    { "aesdeclast",   0x66, 0x38, 0xDF, 0, 0xFF, 0, 0 },
+    { "aeskeygenassist", 0x66, 0x3A, 0xDF, 0, 0xFF, 1, 0 },
+    /* SHA1/SHA256（无前缀）*/
+    { "sha1nexte",  0x00, 0x38, 0xC8, 0, 0xFF, 0, 0 },
+    { "sha1msg1",   0x00, 0x38, 0xC9, 0, 0xFF, 0, 0 },
+    { "sha1msg2",   0x00, 0x38, 0xCA, 0, 0xFF, 0, 0 },
+    { "sha1rnds4",  0x00, 0x3A, 0xCC, 0, 0xFF, 1, 0 },
+    { "sha256rnds2",0x00, 0x38, 0xCB, 0, 0xFF, 0, 0 },
+    { "sha256msg1", 0x00, 0x38, 0xCC, 0, 0xFF, 0, 0 },
+    { "sha256msg2", 0x00, 0x38, 0xCD, 0, 0xFF, 0, 0 },
+    /* movd/movq（xmm↔GP）*/
+    { "movd", 0x66, 0x00, 0x6E, 0x7E, 0xFF, 0, 1 },
+    { "movq", 0x66, 0x00, 0x6E, 0x7E, 0xFF, 0, 1 },
+    { "pextrd", 0x66, 0x3A, 0x16, 0, 0xFF, 1, 2 },
+    { "pinsrd", 0x66, 0x3A, 0x22, 0, 0xFF, 1, 3 },
+    /* CRC32（SSE4.2）*/
+    { "crc32b", 0xF2, 0x38, 0xF0, 0, 0xFF, 0, 4 },
+    { "crc32w", 0x66, 0x38, 0xF1, 0, 0xFF, 0, 4 },
+    { "crc32l", 0xF2, 0x38, 0xF1, 0, 0xFF, 0, 4 },
+    { "crc32q", 0xF2, 0x38, 0xF1, 0, 0xFF, 0, 4 },
+};
+
+/* xmm0..15 / ymm0..15：返回寄存器号，*size 给 128/256 */
+static int ax_vec_reg_of(int *size)
+{
+    u32 base = 3;
+    int isx = 0;
+    int v = 0;
+    u32 j = 3;
+
+    if (AX_WLEN < 4)
+        return -1;
+    if (AX_WBUF[0] == 'x' && AX_WBUF[1] == 'm' && AX_WBUF[2] == 'm')
+        isx = 1;
+    else if (!(AX_WBUF[0] == 'y' && AX_WBUF[1] == 'm' && AX_WBUF[2] == 'm'))
+        return -1;
+    if (base >= AX_WLEN)
+        return -1;
+    while (j < AX_WLEN && AX_WBUF[j] >= '0' && AX_WBUF[j] <= '9') {
+        v = v * 10 + (AX_WBUF[j] - '0');
+        j++;
+    }
+    if (j != AX_WLEN || v > 15)
+        return -1;
+    *size = isx ? 16 : 32;
+    return v;
+}
+
+/* [段][mandatory pfx][REX][0F][map][op][ModRM..][imm8] */
+static void ax_vec_rm(u8 pfx, u8 map, u8 op, int regf, AxOp *m, int w)
+{
+    if (m && m->seg)
+        img_u8(&AX_IM, (u32)m->seg);
+    if (pfx)
+        img_u8(&AX_IM, pfx);
+    ax_rex_for(regf, m, w);
+    img_u8(&AX_IM, 0x0F);
+    if (map)
+        img_u8(&AX_IM, (u32)map);
+    img_u8(&AX_IM, (u32)op);
+    ax_rm(regf, m);
+}
+
+/* ax_operand 之间要跨过 `,`/空白 */
+static int ax_sse_op(AxOp *o)
+{
+    int rc = 0;
+
+    ax_sep();
+    rc = ax_operand(o);
+    if (!rc && getenv("C6C_SSEDBG"))
+        fprintf(stderr, "[sse] 操作数失败，剩余文本 [%.*s]\n",
+                (int)(AX_E - AX_P > 40 ? 40 : AX_E - AX_P), AX_P);
+    return rc;
+}
+
+/* xmm↔GP/内存 的 movd/movq。编码选择按 GAS 实测：
+ *   movq (%rdx), %xmm8   → f3 0f 7e /r      （内存读进 xmm）
+ *   movq %xmm0, (%rdi)   → 66 0f d6 /r      （xmm 存到内存）
+ *   movq %rax, %xmm0     → 66 REX.W 0f 6e /r
+ *   movq %xmm0, %rax     → 66 REX.W 0f 7e /r
+ *   movd (%rdi), %xmm0   → 66 0f 6e /r
+ *   movd %xmm0, (%rdi)   → 66 0f 7e /r
+ *   movq %xmm0, %xmm1    → f3 0f 7e /r
+ * 以前内存读用 66 REX.W 0f 6e —— 语义对、字节和 GAS 不同
+ *（vgetrandom-chacha 就是这里差一个前缀，docs 499）。 */
+static int ax_vec_movd(AxOp *a, AxOp *b, int w, int isq)
+{
+    /* xmm → 内存 */
+    if (a->vec && b->kind != AXK_REG) {
+        if (isq)
+            ax_vec_rm(0x66, 0x00, 0xD6, a->reg, b, 0);
+        else
+            ax_vec_rm(0x66, 0x00, 0x7E, a->reg, b, w);
+        return 1;
+    }
+    /* 内存/GP → xmm */
+    if (!a->vec && b->vec) {
+        if (isq && a->kind != AXK_REG)
+            ax_vec_rm(0xF3, 0x00, 0x7E, b->reg, a, 0);
+        else
+            ax_vec_rm(0x66, 0x00, 0x6E, b->reg, a, w);
+        return 1;
+    }
+    /* xmm ↔ GP（寄存器）*/
+    if (a->vec && !b->vec && a->kind == AXK_REG && b->kind == AXK_REG) {
+        ax_vec_rm(0x66, 0x00, 0x7E, a->reg, b, w);
+        return 1;
+    }
+    if (!a->vec && b->vec && a->kind == AXK_REG && b->kind == AXK_REG) {
+        ax_vec_rm(0x66, 0x00, 0x6E, b->reg, a, w);
+        return 1;
+    }
+    /* xmm → xmm */
+    if (a->vec && b->vec && a->kind == AXK_REG && b->kind == AXK_REG) {
+        ax_vec_rm(0xF3, 0x00, 0x7E, a->reg, b, 0);
+        return 1;
+    }
+    return 0;
+}
+
+/* crc32（SSE4.2）：`crc32b/w/l/q src, dst`，GAS 里无后缀 `crc32` 按
+ * **源操作数宽度**选（`%al`→b、`%ax`→w、`%rax`→q），前缀顺序是 66 再 F2
+ * （`crc32w %ax,%ebx` = 66 f2 0f 38 f1）。docs 499。 */
+static int ax_sse_crc32(void)
+{
+    char suf = AX_WBUF[5];
+    AxOp a = {0};
+    AxOp b = {0};
+    u8 op = 0xF1;
+    int w = 0;
+
+    if (strncmp(AX_WBUF, "crc32", 5) != 0)
+        return 0;
+    if (!ax_sse_op(&a) || !ax_sse_op(&b)) {
+        AX_BAD = 1;
+        return 1;
+    }
+    if (a.vec || b.vec) {
+        AX_BAD = 1;
+        return 1;
+    }
+    if (suf == 0)
+        suf = (a.size == 8) ? 'b' : (a.size == 16) ? 'w'
+            : (a.size == 64) ? 'q' : 'l';
+    if (suf == 'b')
+        op = 0xF0;
+    else if (suf == 'q') {
+        op = 0xF1;
+        w = 1;
+    } else if (suf != 'l' && suf != 'w') {
+        AX_BAD = 1;
+        return 1;
+    }
+    if (suf == 'w')
+        img_u8(&AX_IM, 0x66);
+    ax_vec_rm(0xF2, 0x38, op, b.reg, &a, w);
+    return 1;
+}
+
+static int ax_sse_ins(void)
+{
+    const char *save = AX_P;
+    u32 i = 0;
+
+    if (ax_sse_crc32())
+        return 1;
+    AX_P = save;
+
+    for (i = 0; i < sizeof(AX_VEC) / sizeof(AX_VEC[0]); i++) {
+        const AxVecIns *t = &AX_VEC[i];
+        AxOp a = {0};
+        AxOp b = {0};
+        AxOp c = {0};
+        int isImm = 0;
+        int w = 0;
+
+        if (strcmp(AX_WBUF, t->nm) != 0)
+            continue;
+        AX_P = save;
+        ax_sep();
+        isImm = (AX_P < AX_E && *AX_P == '$');
+        if ((t->imm != 0) != isImm)
+            continue;   /* 同助记符的 imm / 计数两种形式 */
+        /* movd/movq 的 GP 形式：通用 movq 也走这里，先解析操作数再决定 */
+        if (t->imm) {
+            /* 两种形状：`$imm, dst`（/digit 移位）和 `$imm, src, dst` */
+            if (!ax_sse_op(&a)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            if (t->digit != 0xFF) {
+                if (!ax_sse_op(&b)) {
+                    AX_BAD = 1;
+                    return 1;
+                }
+                ax_vec_rm(t->pfx, t->map, t->op, (int)t->digit, &b, 0);
+                img_u8(&AX_IM, (u32)(a.imm64 & 0xFF));
+                return 1;
+            }
+            if (!ax_sse_op(&b) || !ax_sse_op(&c)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            if (t->kind == 2) {
+                /* 两种：`pextrd $imm, %xmm, %eax`（reg = GP dst）
+                 * 和 `pextrd $imm, %xmm, 16(%rdi)`（reg = xmm 源、rm = 内存）。 */
+                if (!b.vec || c.vec) {
+                    AX_BAD = 1;
+                    return 1;
+                }
+                if (c.kind == AXK_REG)
+                    ax_vec_rm(t->pfx, t->map, t->op, c.reg, &b, 0);
+                else
+                    ax_vec_rm(t->pfx, t->map, t->op, b.reg, &c, 0);
+                img_u8(&AX_IM, (u32)(a.imm64 & 0xFF));
+                return 1;
+            }
+            if (t->kind == 3) {
+                /* pinsrd $imm, %eax, %xmm → reg = xmm dst, rm = GP src */
+                if (!c.vec) {
+                    AX_BAD = 1;
+                    return 1;
+                }
+                ax_vec_rm(t->pfx, t->map, t->op, c.reg, &b, 0);
+                img_u8(&AX_IM, (u32)(a.imm64 & 0xFF));
+                return 1;
+            }
+            /* 普通 imm 形式：reg = dst(xmm)，rm = src；digit 形式 imm 后面
+             * 或者前面？GAS：`psrld $3, %xmm0` = 66 0F 72 D0 03 —— digit
+             * 在 ModRM.reg，imm8 在最后。 */
+            ax_vec_rm(t->pfx, t->map, t->op, c.reg, &b, 0);
+            img_u8(&AX_IM, (u32)(a.imm64 & 0xFF));
+            return 1;
+        }
+        if (!ax_sse_op(&a) || !ax_sse_op(&b)) {
+            if (getenv("C6C_SSEDBG"))
+                fprintf(stderr, "[sse] %s 操作数解析失败 (a.kind=%d vec=%d b.kind=%d)\n",
+                        t->nm, a.kind, a.vec, b.kind);
+            AX_BAD = 1;
+            return 1;
+        }
+        if (getenv("C6C_SSEDBG"))
+            fprintf(stderr, "[sse] %s a(k=%d vec=%d reg=%d) b(k=%d vec=%d reg=%d)\n",
+                    t->nm, a.kind, a.vec, a.reg, b.kind, b.vec, b.reg);
+        if (t->kind == 1) {
+            /* movd/movq：宽度由 GP 操作数决定（64 位要 REX.W） */
+            if (!a.vec && !b.vec) {
+                AX_P = save;      /* 普通 movq（GP）→ 交回主分派 */
+                return 0;
+            }
+            w = (t->nm[3] == 'q') ? 1 : 0;
+            if (!ax_vec_movd(&a, &b, w, (t->nm[3] == 'q')))
+                AX_BAD = 1;
+            return 1;
+        }
+        if (t->kind == 4) {
+            /* crc32b/w/l/q src, dst（dst 是 GP）*/
+            if (a.vec || b.vec) {
+                AX_BAD = 1;
+                return 1;
+            }
+            w = (t->nm[5] == 'q') ? 1 : 0;
+            ax_vec_rm(t->pfx, t->map, t->op, b.reg, &a, w);
+            return 1;
+        }
+        /* 普通双目 / mov 类：dst = reg，src = rm；dst 是内存 → store */
+        if (!b.vec && b.kind != AXK_REG && t->opst) {
+            /* `movaps %xmm0, (%rdi)` → store 形式，reg = 源 xmm */
+            if (!a.vec) {
+                AX_BAD = 1;
+                return 1;
+            }
+            ax_vec_rm(t->pfx, t->map, t->opst, a.reg, &b, 0);
+            return 1;
+        }
+        if (!b.vec) {
+            AX_BAD = 1;
+            return 1;
+        }
+        ax_vec_rm(t->pfx, t->map, t->op, b.reg, &a, 0);
+        return 1;
+    }
+    AX_P = save;
+    return 0;
+}
+
+/* ---- AVX/AVX2（VEX 编码）------------------------------------------------ *
+ * lib/crypto 的 sha{1,256,512}-avx/avx2 和 polyval-pclmul-avx 用的是 VEX
+ * 形式（`vpxor`/`vmovdqa`/`vpaddd`/`vpshufb`…）。编码和 legacy SSE 不同：
+ *   [段][0x67][VEX][opcode][ModRM][SIB][disp][imm8]
+ * 2 字节 VEX（C5）只能用于 map=0F、无 X/B、W=0；其余走 3 字节 C4。
+ * 三操作数 AT&T `src2, src1, dst`：dst → ModRM.reg、src1 → vvvv、
+ * src2 → r/m。docs 500。 */
+typedef struct {
+    const char *nm;
+    u8 map;    /* 1 = 0F, 2 = 0F38, 3 = 0F3A */
+    u8 pp;     /* 0 = 无, 1 = 66, 2 = F3, 3 = F2 */
+    u8 op;
+    u8 opst;   /* store 形式 */
+    u8 digit;  /* /digit（0xFF = 无）*/
+    u8 imm;    /* 1 = 末尾 imm8 */
+    u8 kind;   /* 0 三操作数；1 mov 两操作数；2 两操作数+imm；
+                * 3 /digit+imm；4 三操作数+imm；5 vzeroupper；
+                * 6 vmovd/vmovq(GP)；7 强制 L=1 的三操作数+imm */
+} AxVexIns;
+
+static const AxVexIns AX_VEX[] = {
+    { "vpxor",      1, 1, 0xEF, 0, 0xFF, 0, 0 },
+    { "vpand",      1, 1, 0xDB, 0, 0xFF, 0, 0 },
+    { "vpor",       1, 1, 0xEB, 0, 0xFF, 0, 0 },
+    { "vpaddd",     1, 1, 0xFE, 0, 0xFF, 0, 0 },
+    { "vpaddq",     1, 1, 0xD4, 0, 0xFF, 0, 0 },
+    { "vpaddb",     1, 1, 0xFC, 0, 0xFF, 0, 0 },
+    { "vpaddw",     1, 1, 0xFD, 0, 0xFF, 0, 0 },
+    { "vpsubd",     1, 1, 0xFA, 0, 0xFF, 0, 0 },
+    { "vpsubq",     1, 1, 0xFB, 0, 0xFF, 0, 0 },
+    { "vpunpcklqdq",1, 1, 0x6C, 0, 0xFF, 0, 0 },
+    { "vpunpckhqdq",1, 1, 0x6D, 0, 0xFF, 0, 0 },
+    { "vpmuludq",   1, 1, 0xF4, 0, 0xFF, 0, 0 },
+    /* BMI1 `andn`（VEX.NDS.LZ.0F38 F2 /r）*/
+    { "andn",       2, 0, 0xF2, 0, 0xFF, 0, 0 },
+    { "andnq",      2, 0, 0xF2, 0, 0xFF, 0, 0 },
+    { "vpshufb",    2, 1, 0x00, 0, 0xFF, 0, 0 },
+    { "vpblendvb",  2, 1, 0x10, 0, 0xFF, 0, 0 },
+    { "vpmovzxbd",  2, 1, 0x31, 0, 0xFF, 0, 0 },
+    { "vpmovzxdq",  2, 1, 0x35, 0, 0xFF, 0, 0 },
+    { "vpshufd",    1, 1, 0x70, 0, 0xFF, 1, 2 },
+    { "vpalignr",   3, 1, 0x0F, 0, 0xFF, 1, 4 },
+    { "vpclmulqdq", 3, 1, 0x44, 0, 0xFF, 1, 4 },
+    { "vpblendd",   3, 1, 0x02, 0, 0xFF, 1, 4 },
+    { "vpsrld",     1, 1, 0x72, 0, 2, 1, 3 },
+    { "vpslld",     1, 1, 0x72, 0, 6, 1, 3 },
+    { "vpsrad",     1, 1, 0x72, 0, 4, 1, 3 },
+    { "vpsrlq",     1, 1, 0x73, 0, 2, 1, 3 },
+    { "vpsllq",     1, 1, 0x73, 0, 6, 1, 3 },
+    { "vpsrldq",    1, 1, 0x73, 0, 3, 1, 3 },
+    { "vpslldq",    1, 1, 0x73, 0, 7, 1, 3 },
+    { "vmovdqa",    1, 1, 0x6F, 0x7F, 0xFF, 0, 1 },
+    { "vmovdqu",    1, 2, 0x6F, 0x7F, 0xFF, 0, 1 },
+    { "vmovups",    1, 0, 0x10, 0x11, 0xFF, 0, 1 },
+    { "vmovaps",    1, 0, 0x28, 0x29, 0xFF, 0, 1 },
+    { "vinsertf128",3, 1, 0x18, 0, 0xFF, 1, 7 },
+    { "vinserti128",3, 1, 0x38, 0, 0xFF, 1, 7 },
+    { "vextractf128",3, 1, 0x19, 0, 0xFF, 1, 8 },
+    { "vextracti128",3, 1, 0x39, 0, 0xFF, 1, 8 },
+    { "vperm2f128", 3, 1, 0x06, 0, 0xFF, 1, 7 },
+    { "vperm2i128", 3, 1, 0x46, 0, 0xFF, 1, 7 },
+    { "vbroadcasti128", 2, 1, 0x5A, 0, 0xFF, 0, 9 },
+    { "vpextrd",    3, 1, 0x16, 0, 0xFF, 1, 10 },
+    { "vpextrq",    3, 1, 0x16, 0, 0xFF, 1, 10 },
+    { "vpinsrd",    3, 1, 0x22, 0, 0xFF, 1, 11 },
+    { "vpinsrq",    3, 1, 0x22, 0, 0xFF, 1, 11 },
+    { "vmovd",      1, 1, 0x6E, 0x7E, 0xFF, 0, 6 },
+    { "vmovq",      1, 1, 0x6E, 0x7E, 0xFF, 0, 6 },
+    { "vzeroupper", 0, 0, 0x77, 0, 0xFF, 0, 5 },
+};
+
+static void ax_vex_emit(u8 map, u8 pp, u8 op, int w, int l, int vvvv,
+                        int regf, AxOp *m)
+{
+    int r = (regf >> 3) & 1;
+    int x = 0;
+    int b = 0;
+    int p67 = 0;
+
+    if (m && m->kind == AXK_MEM && !m->rip) {
+        if (m->idx >= 0)
+            x = (m->idx >> 3) & 1;
+        if (m->reg >= 0)
+            b = (m->reg >> 3) & 1;
+        if (m->size == 32 && (m->reg >= 0 || m->idx >= 0))
+            p67 = 1;
+    } else if (m && m->kind == AXK_REG) {
+        b = (m->reg >> 3) & 1;
+    }
+    if (m && m->seg)
+        img_u8(&AX_IM, (u32)m->seg);
+    if (p67)
+        img_u8(&AX_IM, 0x67);
+    if (map == 1 && !x && !b && !w) {
+        img_u8(&AX_IM, 0xC5);
+        img_u8(&AX_IM, (u32)(((r ^ 1) << 7)
+                             | ((vvvv & 0xF) << 3)
+                             | (l << 2) | (pp & 3)));
+    } else {
+        img_u8(&AX_IM, 0xC4);
+        img_u8(&AX_IM, (u32)(((r ^ 1) << 7) | ((x ^ 1) << 6)
+                             | ((b ^ 1) << 5) | (map & 0x1F)));
+        img_u8(&AX_IM, (u32)((w << 7) | ((vvvv & 0xF) << 3)
+                             | (l << 2) | (pp & 3)));
+    }
+    img_u8(&AX_IM, (u32)op);
+    ax_rm(regf, m);
+}
+
+/* VEX 指令：认领返回 1；不是 VEX 助记符返回 0 */
+static int ax_vex_ins(void)
+{
+    const char *save = AX_P;
+    u32 i = 0;
+
+    for (i = 0; i < sizeof(AX_VEX) / sizeof(AX_VEX[0]); i++) {
+        const AxVexIns *t = &AX_VEX[i];
+        AxOp a = {0};
+        AxOp b = {0};
+        AxOp c = {0};
+        AxOp im = {0};
+        int l = 0;
+        int vvvv = 0xF;
+
+        if (strcmp(AX_WBUF, t->nm) != 0)
+            continue;
+        AX_P = save;
+        if (t->kind == 5) {
+            img_u8(&AX_IM, 0xC5);
+            img_u8(&AX_IM, 0xF8);
+            img_u8(&AX_IM, (u32)t->op);
+            return 1;
+        }
+        if (t->kind == 6) {
+            /* vmovd/vmovq：xmm↔GP */
+            if (!ax_sse_op(&a) || !ax_sse_op(&b)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            if (!a.vec && !b.vec) {
+                AX_P = save;
+                return 0;
+            }
+            if (a.vec && !b.vec) {
+                ax_vex_emit(1, 1, 0x7E, (t->nm[4] == 'q') ? 1 : 0, 0, 0xF,
+                            a.reg, &b);
+                return 1;
+            }
+            if (!a.vec && b.vec) {
+                ax_vex_emit(1, 1, 0x6E, (t->nm[4] == 'q') ? 1 : 0, 0, 0xF,
+                            b.reg, &a);
+                return 1;
+            }
+            AX_BAD = 1;
+            return 1;
+        }
+        if (t->kind == 1) {
+            /* mov：`vmovdqa src, dst`，dst 是内存时用 store opcode */
+            if (!ax_sse_op(&a) || !ax_sse_op(&b)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            l = (a.vec == 3 || b.vec == 3) ? 1 : 0;
+            if (!b.vec && b.kind != AXK_REG) {
+                ax_vex_emit(t->map, t->pp, t->opst, 0, l, 0xF, a.reg, &b);
+                return 1;
+            }
+            ax_vex_emit(t->map, t->pp, t->op, 0, l, 0xF, b.reg, &a);
+            return 1;
+        }
+        if (t->kind == 11) {
+            /* `vpinsrq $imm, %rax, %xmm0, %xmm1`：GP 源在 vvvv、
+             * dst 在 ModRM.reg、xmm 源在 r/m（docs 500）。 */
+            int isq11 = (t->nm[6] == 'q');
+            AxOp g = {0};
+
+            if (!ax_sse_op(&im) || !ax_sse_op(&g) || !ax_sse_op(&b)
+                || !ax_sse_op(&c)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            ax_vex_emit(t->map, t->pp, t->op, isq11, 0, (~g.reg) & 0xF,
+                        c.reg, &b);
+            img_u8(&AX_IM, (u32)(im.imm64 & 0xFF));
+            return 1;
+        }
+        if (t->kind == 10) {
+            /* `vpextrq $imm, %xmm, %rax/m64` / `vpinsrq $imm, %rax, %xmm`：
+             * q 变体要 W=1；dst 是寄存器时 reg=dst，内存时 reg=src。 */
+            int isq = (t->nm[6] == 'q');
+            int a_is_src = (t->nm[1] == 'p' && t->nm[2] == 'e');
+
+            if (!ax_sse_op(&im) || !ax_sse_op(&b) || !ax_sse_op(&c)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            if (a_is_src) {
+                /* insert：src2 = GP/mem(a?) 实际是 b, dst = xmm(c) */
+                ax_vex_emit(t->map, t->pp, t->op, isq, 0, 0xF, c.reg, &b);
+            } else if (c.kind == AXK_REG) {
+                ax_vex_emit(t->map, t->pp, t->op, isq, 0, 0xF, c.reg, &b);
+            } else {
+                ax_vex_emit(t->map, t->pp, t->op, isq, 0, 0xF, b.reg, &c);
+            }
+            img_u8(&AX_IM, (u32)(im.imm64 & 0xFF));
+            return 1;
+        }
+        if (t->kind == 8) {
+            /* `vextracti128 $imm, %ymm, %xmm/m128`：dst 在 r/m（寄存器或内存）*/
+            if (!ax_sse_op(&im) || !ax_sse_op(&b) || !ax_sse_op(&c)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            /* `VEXTRACTI128 xmm/m128(dst), ymm(src), imm8`：
+             * ModRM.reg 是**源 ymm**，r/m 是目的（寄存器或内存）。 */
+            ax_vex_emit(t->map, t->pp, t->op, 0, 1, 0xF, b.reg, &c);
+            img_u8(&AX_IM, (u32)(im.imm64 & 0xFF));
+            return 1;
+        }
+        if (t->kind == 9) {
+            /* `vbroadcasti128 mem, %ymm`：vvvv=1111，L=1 */
+            if (!ax_sse_op(&a) || !ax_sse_op(&b)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            ax_vex_emit(t->map, t->pp, t->op, 0, 1, 0xF, b.reg, &a);
+            return 1;
+        }
+        if (t->kind == 2) {
+            /* `vpshufd $imm, src, dst`（vvvv=1111）*/
+            if (!ax_sse_op(&im) || !ax_sse_op(&a) || !ax_sse_op(&b)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            l = (b.vec == 3 || a.vec == 3) ? 1 : 0;
+            ax_vex_emit(t->map, t->pp, t->op, 0, l, 0xF, b.reg, &a);
+            img_u8(&AX_IM, (u32)(im.imm64 & 0xFF));
+            return 1;
+        }
+        if (t->kind == 3) {
+            /* `vpslld $imm, src, dst`：**dst 在 vvvv**、src 在 r/m，
+             * ModRM.reg 是 /digit（Intel 的 VEX.128.66.0F 73 /6 ib 就是这样，
+             * 和 legacy SSE 的"dst=rm"相反）。docs 500。 */
+            if (!ax_sse_op(&im) || !ax_sse_op(&b) || !ax_sse_op(&c)) {
+                AX_BAD = 1;
+                return 1;
+            }
+            l = (b.vec == 3 || c.vec == 3) ? 1 : 0;
+            ax_vex_emit(t->map, t->pp, t->op, 0, l, (~c.reg) & 0xF,
+                        t->digit, &b);
+            img_u8(&AX_IM, (u32)(im.imm64 & 0xFF));
+            return 1;
+        }
+        /* kind 4 / 7 是 `$imm, src2, src1, dst`（imm 在最前）；kind 0 是
+         * `src2, src1, dst`。以前把 imm 放到最后解析，`vpalignr $8, …`
+         * 直接把 $8 当操作数（docs 500）。 */
+        if (t->kind == 4 || t->kind == 7) {
+            if (!ax_sse_op(&im)) {
+                AX_BAD = 1;
+                return 1;
+            }
+        }
+        if (!ax_sse_op(&a) || !ax_sse_op(&b) || !ax_sse_op(&c)) {
+            AX_BAD = 1;
+            return 1;
+        }
+        l = (t->kind == 7) ? 1
+            : ((a.vec == 3 || b.vec == 3 || c.vec == 3) ? 1 : 0);
+        /* VEX.vvvv 存的是**反码**；Intel 约定"不用 vvvv"时就存 1111。 */
+        vvvv = (~b.reg) & 0xF;
+        /* **W=1 只给 64 位通用寄存器操作数**（`andn %rax,%rbx,%rcx`）；
+         * xmm/ymm 的 VEX 指令 W 位是 WIG（必须 0）。docs 500。 */
+        {
+            int vw = ((!a.vec && a.kind == AXK_REG && a.size == 64)
+                      || (!b.vec && b.kind == AXK_REG && b.size == 64)
+                      || (!c.vec && c.kind == AXK_REG && c.size == 64)) ? 1 : 0;
+
+            ax_vex_emit(t->map, t->pp, t->op, vw, l, vvvv, c.reg, &a);
+        }
+        if (t->kind == 4 || t->kind == 7)
+            img_u8(&AX_IM, (u32)(im.imm64 & 0xFF));
+        return 1;
+    }
+    AX_P = save;
+    return 0;
+}
+
 static int ax_insn(void)
 {
     AxOp o1 = {0};
@@ -918,11 +3208,58 @@ static int ax_insn(void)
     for (k = 0; k < AX_WLEN && k + 1 < sizeof(mn); k++)
         mn[k] = AX_WBUF[k];
     mn[k] = 0;
+    /* SSE/SSSE3/SSE4 向量指令（movdqa/pxor/movdqu/aes 系列/sha 系列/crc32…）。
+     * 认不出来就返回 0，继续走通用分派。 */
+    if (ax_sse_ins())
+        return 1;
+    if (ax_vex_ins())
+        return 1;
     /* `lock` 前缀：单独成一条 word（下一条 ax_line 才处理真正的指令），
      * 发一个 0xF0 即可。内核 try_cmpxchg 模板 `lock cmpxchgq ...` 靠它。 */
     if (strcmp(mn, "lock") == 0) {
         img_u8(&AX_IM, 0xF0);
         return 1;
+    }
+    /* `rep` 系前缀：和 lock 一样单独成一条 word，发一个前缀字节，下一条
+     * word 才是指令本体（`rep movsb` → F3 A4）。缺了它整条 asm 作废 ——
+     * 内核 copy_user_generic 的 `rep movsb` 就是这么丢的，于是
+     * copy_to_user 在内核里什么都不拷、永远返回 len（-EFAULT）。 */
+    if (strcmp(mn, "rep") == 0 || strcmp(mn, "repe") == 0
+        || strcmp(mn, "repz") == 0) {
+        img_u8(&AX_IM, 0xF3);
+        return 1;
+    }
+    if (strcmp(mn, "repne") == 0 || strcmp(mn, "repnz") == 0) {
+        img_u8(&AX_IM, 0xF2);
+        return 1;
+    }
+    /* 串指令（movs/stos/lods/scas/cmps）：w 后缀是 16 位（0x66 前缀），
+     * q 后缀是 64 位（REX.W），b/l 后缀直接单字节。 */
+    {
+        static const char *const AX_STRN[] = {
+            "movsb", "movsw", "movsl", "movsq", "stosb", "stosw",
+            "stosl", "stosq", "lodsb", "lodsw", "lodsl", "lodsq",
+            "scasb", "scasw", "scasl", "scasq", "cmpsb", "cmpsw",
+            "cmpsl", "cmpsq",
+        };
+        static const u8 AX_STRB[] = {
+            0xA4, 0xA5, 0xA5, 0xA5, 0xAA, 0xAB,
+            0xAB, 0xAB, 0xAC, 0xAD, 0xAD, 0xAD,
+            0xAE, 0xAF, 0xAF, 0xAF, 0xA6, 0xA7,
+            0xA7, 0xA7,
+        };
+        u32 si = 0;
+
+        for (si = 0; si < sizeof(AX_STRN) / sizeof(AX_STRN[0]); si++) {
+            if (strcmp(mn, AX_STRN[si]) != 0)
+                continue;
+            if (mn[4] == 'w')
+                img_u8(&AX_IM, 0x66);
+            else if (mn[4] == 'q')
+                img_u8(&AX_IM, 0x48);
+            img_u8(&AX_IM, AX_STRB[si]);
+            return 1;
+        }
     }
     ax_sp();
     if (AX_P < AX_E && *AX_P != '\n' && *AX_P != ';' && *AX_P != '#') {
@@ -968,6 +3305,7 @@ static int ax_insn(void)
 
         if (mn[3] == 'l') csz = 4;
         else if (mn[3] == 'w') csz = 2;
+        else if (mn[3] == 0) csz = ax_bt_width(&o1, &o2);
         if (o2.kind != AXK_MEM && o2.kind != AXK_REG)
             return 0;
         if (o1.kind == AXK_REG) {
@@ -975,11 +3313,57 @@ static int ax_insn(void)
             return 1;
         }
         if (o1.kind == AXK_IMM) {
-            ax_emit_rm(0x0F, 0xBA, 4, &o2, csz == 8, csz == 2);
+            /* 0F BA 组：/4=bt、/5=bts、/6=btr、/7=btc。
+             * 以前误用 /4（bt），常量位号的 set_bit()（`btsq $N,%0`）
+             * 只做测试不置位 → cpumask/page flags 位永远设不上。 */
+            ax_emit_rm(0x0F, 0xBA, 5, &o2, csz == 8, csz == 2);
             img_u8(&AX_IM, (u32)o1.disp & 0xff);
             return 1;
         }
         return 0;
+    }
+
+    /* shld/shrd：0F A4/A5 /r ib（立即数）或 0F A4+1 /r（%cl）。
+     * sha256-avx 的 `shld $(32-(\p1)), \p2, \p2` 靠它（docs 500）。 */
+    if (strcmp(mn, "shld") == 0 || strcmp(mn, "shldl") == 0
+        || strcmp(mn, "shldq") == 0 || strcmp(mn, "shrd") == 0
+        || strcmp(mn, "shrdl") == 0 || strcmp(mn, "shrdq") == 0) {
+        int isrd = (mn[2] == 'r');   /* `shrd` 的第三个字母才是 r */
+        int csz = (mn[4] == 'q') ? 8 : (mn[4] == 'l') ? 4
+                : (o3.size == 64) ? 8 : (o3.size == 16) ? 2 : 4;
+
+        if (isn != 3 || o3.kind != AXK_REG
+            || (o2.kind != AXK_REG && o2.kind != AXK_MEM
+                && o2.kind != AXK_SYM))
+            return 0;
+        /* Intel：`SHLD r/m, r, imm8` —— **src 在 ModRM.reg、dst 在 r/m**
+         *（AT&T 是 `shld $imm, src, dst`）。以前 reg/rm 反了，整条指令把
+         * 目的当成源（docs 500）。 */
+        if (o1.kind == AXK_IMM) {
+            ax_emit_rm(0x0F, (u8)(isrd ? 0xAC : 0xA4), o2.reg, &o3,
+                       csz == 8, csz == 2);
+            img_u8(&AX_IM, (u32)(o1.disp & 0xFF));
+            return 1;
+        }
+        ax_emit_rm(0x0F, (u8)(isrd ? 0xAD : 0xA5), o2.reg, &o3,
+                   csz == 8, csz == 2);
+        return 1;
+    }
+
+    /* rorx $imm, src, dst：F2 [REX] 0F 3A F0 /r ib（BMI2）。
+     * sha512-avx2 的 `rorx $41, e, y0` 靠它（docs 500）。 */
+    if (strcmp(mn, "rorx") == 0 || strcmp(mn, "rorxq") == 0
+        || strcmp(mn, "rorxl") == 0) {
+        int csz = (mn[4] == 'q') ? 8 : (mn[4] == 'l') ? 4
+                : (o3.size == 64) ? 8 : 4;
+
+        if (isn != 3 || o1.kind != AXK_IMM || o3.kind != AXK_REG)
+            return 0;
+        /* GAS 对 rorx 发 **VEX**（`c4 e3 fb f0 /r ib`，VEX.LZ.F2.0F3A.W1），
+         * 不是 legacy F2 前缀形式 —— 语义一样但字节不同（docs 500）。 */
+        ax_vex_emit(3, 3, 0xF0, csz == 8, 0, 0xF, o3.reg, &o2);
+        img_u8(&AX_IM, (u32)(o1.disp & 0xFF));
+        return 1;
     }
 
     /* bt r/m, r / bt r/m, imm8：0F A3 /r（寄存器位号）或 0F BA /4 ib。
@@ -993,6 +3377,7 @@ static int ax_insn(void)
 
         if (mn[2] == 'l') csz = 4;
         else if (mn[2] == 'w') csz = 2;
+        else if (mn[2] == 0) csz = ax_bt_width(&o1, &o2);
         if (o2.kind != AXK_MEM && o2.kind != AXK_REG)
             return 0;
         if (o1.kind == AXK_REG) {
@@ -1018,6 +3403,7 @@ static int ax_insn(void)
 
         if (mn[3] == 'l') csz = 4;
         else if (mn[3] == 'w') csz = 2;
+        else if (mn[3] == 0) csz = ax_bt_width(&o1, &o2);
         if (o2.kind != AXK_MEM && o2.kind != AXK_REG)
             return 0;
         if (o1.kind == AXK_REG) {
@@ -1026,6 +3412,32 @@ static int ax_insn(void)
         }
         if (o1.kind == AXK_IMM) {
             ax_emit_rm(0x0F, 0xBA, 6, &o2, csz == 8, csz == 2);
+            img_u8(&AX_IM, (u32)o1.disp & 0xff);
+            return 1;
+        }
+        return 0;
+    }
+
+    /* btc r/m, r / btc r/m, imm8：0F BB /r（寄存器位号）或 0F BA /7 ib。
+     * 内核 arch_change_bit()/clear_bit_unlock() 的 `btcq %1,%0` 靠它。
+     * 以前 mini-assembler 只认 bts/btr/bt，'btc' 被拒 → 整段 asm 丢弃
+     * → change_bit() 空操作 → 页标志/锁位状态无法翻转 → 内核状态损坏。
+     * ModRM.reg=位号，ModRM.rm=位基（bts=/4、btr=/6、btc=/7）。 */
+    if (strncmp(mn, "btc", 3) == 0 &&
+        (mn[3] == 0 || mn[3] == 'q' || mn[3] == 'l' || mn[3] == 'w')) {
+        int csz = 8;
+
+        if (mn[3] == 'l') csz = 4;
+        else if (mn[3] == 'w') csz = 2;
+        else if (mn[3] == 0) csz = ax_bt_width(&o1, &o2);
+        if (o2.kind != AXK_MEM && o2.kind != AXK_REG)
+            return 0;
+        if (o1.kind == AXK_REG) {
+            ax_emit_rm(0x0F, 0xBB, o1.reg, &o2, csz == 8, csz == 2);
+            return 1;
+        }
+        if (o1.kind == AXK_IMM) {
+            ax_emit_rm(0x0F, 0xBA, 7, &o2, csz == 8, csz == 2);
             img_u8(&AX_IM, (u32)o1.disp & 0xff);
             return 1;
         }
@@ -1056,6 +3468,30 @@ static int ax_insn(void)
      * ModRM.reg=目的(o2)，ModRM.rm=源(o1)。不认识 → 整段 asm 被丢
      * → x 不变 → fls64(x)=x+1 → roundup_pow_of_two() 返回 1
      * → percpu unit_size=1 → pcpu_dump_alloc_info 里 apl=0 → 除零。 */
+    /* lsl r/m, r：0F 03 /r（AT&T 源在前目的在后：o1=源，o2=目的）。
+     * 内核 nospec-branch.h 的 `__FILL_RETURN_BUFFER` 里就是 `lsl \reg, \reg`
+     * （探测 LAM/段限长用的替代序列），c6c 以前直接"指令编不出来"，
+     * entry_64.S 整份 .S 编不动（docs 424）。 */
+    if (strncmp(mn, "lsl", 3) == 0 &&
+        (mn[3] == 0 || mn[3] == 'q' || mn[3] == 'l' || mn[3] == 'w')) {
+        int p66 = (mn[3] == 'w');
+
+        if (o2.kind != AXK_REG)
+            return 0;
+        if (o1.kind != AXK_REG && o1.kind != AXK_MEM)
+            return 0;
+        /* 无后缀时按**操作数自带宽度**判 16 位：`lsl %bx,%cx` → `66 0F 03 CB`。 */
+        /* AxOp.size 的单位是**位**（16 = 16 位寄存器），不是字节。 */
+        if (mn[3] == 0
+            && ((o1.kind == AXK_REG && o1.size == 16) || o2.size == 16))
+            p66 = 1;
+        /* **不发 REX.W**：GAS 对 `lsl %rax,%rax` / `lslq %r10,%r11` 也只给
+         * `0F 03 /r`（64 位目的靠写 32 位寄存器的零扩展），只有 16 位操作数
+         * 才加 0x66。发 W 会比 gas 多一个字节、整段偏移全错（docs 424）。 */
+        ax_emit_rm(0x0F, 0x03, o2.reg, &o1, 0, p66);
+        return 1;
+    }
+
     if (strncmp(mn, "bsr", 3) == 0 &&
         (mn[3] == 0 || mn[3] == 'q' || mn[3] == 'l' || mn[3] == 'w')) {
         int csz = 8;
@@ -1067,6 +3503,37 @@ static int ax_insn(void)
         if (o1.kind != AXK_REG && o1.kind != AXK_MEM)
             return 0;
         ax_emit_rm(0x0F, 0xBD, o2.reg, &o1, csz == 8, csz == 2);
+        return 1;
+    }
+
+    /* bswap r：32 位 0F C8+rd，64 位 REX.W 0F C8+rd。
+     * arch/x86/include/uapi/asm/swab.h 的 `bswapl %0` / `bswapq %0` 靠它；
+     * 以前不认识 → 整段 asm 被丢 → __swab32/__swab64 原样返回输入 →
+     * 所有大端转换静默错掉。单操作数，o1 是寄存器、o2 为 AXK_NONE。 */
+    if (strncmp(mn, "bswap", 5) == 0) {
+        char suf = mn[5];
+        int csz2 = 0;
+
+        if (suf == 'l')
+            csz2 = 4;
+        else if (suf == 'q')
+            csz2 = 8;
+        else if (suf == 0)
+            /* **无后缀按操作数宽度**：`bswap %r10` 是 64 位（GAS 发 REX.W），
+             * 以前一律当 32 位，sha256-ni 的 `bswap %r10` 少了 REX.W
+             * （docs 499）。 */
+            csz2 = (o1.size == 64) ? 8 : 4;
+        else
+            return 0;
+        if (o1.kind != AXK_REG || o2.kind != AXK_NONE)
+            return 0;
+        /* r8–r15 在 32 位操作下也必须带 REX.B（`bswapl %r10d` = 41 0F CA），
+         * 否则编码出来的寄存器号被截成 rd 低 3 位（%r10d 变成 %edx）。 */
+        if (csz2 == 8 || o1.reg >= 8)
+            img_u8(&AX_IM, (u8)((csz2 == 8 ? 0x48 : 0x40)
+                                | (o1.reg >= 8 ? 1 : 0)));
+        img_u8(&AX_IM, 0x0F);
+        img_u8(&AX_IM, (u8)(0xC8 + (o1.reg & 7)));
         return 1;
     }
 
@@ -1099,6 +3566,23 @@ static int ax_insn(void)
     if (strncmp(mn, "cmpxchg", 7) == 0) {
         int csz = 0;
 
+        /* `cmpxchg16b %[ptr]`：16 字节 CAS，隐含 RDX:RAX=旧值、RCX:RBX=新值，
+         * 显式操作数只有 m128。编码 REX.W + 0F C7 /1（reg 字段固定为 1）。
+         * 内核 arch_cmpxchg128()/SLUB 的 freelist 双字原子更新依赖它；
+         * 以前 mini-assembler 不认识 '1' 后缀，整段 asm 被丢 → freelist
+         * 更新静默失败 → slab 元数据损坏。 */
+        if (mn[7] == '1') {
+            AxOp *m = NULL;
+
+            if (o1.kind == AXK_MEM)
+                m = &o1;
+            else if (o2.kind == AXK_MEM)
+                m = &o2;
+            if (!m)
+                return 0;
+            ax_emit_rm(0x0F, 0xC7, 1, m, 1, 0);
+            return 1;
+        }
         if (mn[7] == 'q') csz = 8;
         else if (mn[7] == 'l') csz = 4;
         else if (mn[7] == 'w') csz = 2;
@@ -1108,6 +3592,27 @@ static int ax_insn(void)
             return 0;
         ax_emit_rm(0x0F, (u8)(csz == 1 ? 0xB0 : 0xB1), o1.reg, &o2,
                    csz == 8, 0);
+        return 1;
+    }
+
+    /* xadd r/m, r（交换并相加）：0F C1 /r（字节 0F C0 /r）。
+     * 内核 __xchg_op 的 `xaddq %q0, %1` 靠它—— arch_atomic64_fetch_add 用它
+     * 实现原子加，所有 atomic_long_fetch_add_* / spinlock/rwsem 解锁都依赖它。
+     * 以前不认识 → ax_insn 返回 0 → 整段 asm 被丢 → 原子加变空操作 → 锁永不释放
+     * → 启动在 mnt_init 的 kernfs rwsem 上死锁。o1=寄存器（增量/旧值），
+     * o2=目的内存。 */
+    if (strncmp(mn, "xadd", 4) == 0) {
+        int csz = 0;
+
+        if (mn[4] == 'q') csz = 8;
+        else if (mn[4] == 'l') csz = 4;
+        else if (mn[4] == 'w') csz = 2;
+        else if (mn[4] == 'b') csz = 1;
+        else return 0;
+        if (o1.kind != AXK_REG || o2.kind != AXK_MEM)
+            return 0;
+        ax_emit_rm(0x0F, (u8)(csz == 1 ? 0xC0 : 0xC1), o1.reg, &o2,
+                   csz == 8, csz == 2);
         return 1;
     }
 
@@ -1126,19 +3631,26 @@ static int ax_insn(void)
         img_u8(&AX_IM, 0xFA);
         return 1;
     }
-    /* pushfq/popfq：内核 UNWIND_HINT / SAVE_REGS_STRING 顶层 asm 常用。
-     * 不在 AX_FAM 表里（它们无操作数、无后缀），直接认整名。编码 9c / 9d。 */
-    if (strcmp(mn, "pushfq") == 0 || strcmp(mn, "pushfl") == 0) {
+    /* pushf/pushfq/pushfl 与 popf/popfq/popfl：无操作数，编码 9c / 9d。
+     * 除了 UNWIND_HINT 顶层 asm，native_save_fl() 的无后缀
+     * `asm volatile("pushf ; pop %0" : "=r"(flags) : : "memory")` 靠它读
+     * EFLAGS；以前只认 pushfq/pushfl → 整段 asm 作废、flags=0 →
+     * local_irq_save() 恒返回 0 → local_irq_restore() 不再 sti →
+     * 全程关中断：无 timer、jiffies 冻结、printk 无输出、卡在 calibrate_delay。 */
+    if (strcmp(mn, "pushfq") == 0 || strcmp(mn, "pushfl") == 0 ||
+        strcmp(mn, "pushf") == 0) {
         if (isn != 0) return 0;
         img_u8(&AX_IM, 0x9C);
         return 1;
     }
-    if (strcmp(mn, "popfq") == 0 || strcmp(mn, "popfl") == 0) {
+    if (strcmp(mn, "popfq") == 0 || strcmp(mn, "popfl") == 0 ||
+        strcmp(mn, "popf") == 0) {
         if (isn != 0) return 0;
         img_u8(&AX_IM, 0x9D);
         return 1;
     }
-    if (strcmp(mn, "ret") == 0) {
+    if (strcmp(mn, "ret") == 0 || strcmp(mn, "retq") == 0
+        || strcmp(mn, "retl") == 0) {
         if (isn >= 1 && o1.kind == AXK_IMM) {
             img_u8(&AX_IM, 0xC2);
             img_u16(&AX_IM, (u32)o1.disp);
@@ -1155,6 +3667,13 @@ static int ax_insn(void)
         img_u8(&AX_IM, 0xF4);
         return 1;
     }
+    /* 无操作数的标志寄存器指令：csum-copy_64.S 一开头就是 `clc`。
+     * 以前整个文件因一条 `clc` 编不出来。 */
+    if (strcmp(mn, "clc") == 0) { img_u8(&AX_IM, 0xF8); return 1; }
+    if (strcmp(mn, "stc") == 0) { img_u8(&AX_IM, 0xF9); return 1; }
+    if (strcmp(mn, "cmc") == 0) { img_u8(&AX_IM, 0xF5); return 1; }
+    if (strcmp(mn, "cld") == 0) { img_u8(&AX_IM, 0xFC); return 1; }
+    if (strcmp(mn, "std") == 0) { img_u8(&AX_IM, 0xFD); return 1; }
     if (strcmp(mn, "leave") == 0) {
         img_u8(&AX_IM, 0xC9);
         return 1;
@@ -1198,21 +3717,26 @@ static int ax_insn(void)
         }
     }
     /* mov %crN,%reg / mov %reg,%crN：控制寄存器传送（0F 20 /r = 读，
-     * 0F 22 /r = 写，ModRM.reg=cr号、ModRM.rm=通用寄存器，强制 REX.W）。
+     * 0F 22 /r = 写，ModRM.reg=cr号、ModRM.rm=通用寄存器）。
+     * **不能发 REX.W**：长模式下 MOV CR 默认就是 64 位，GAS 编
+     * `movq %rax,%cr3` 是 `0f 22 d8`（3 字节）。c6c 以前发 `48 0f 22 d8`
+     * （多 1 字节）→ head_64.S 的 .text/.init.text 从这里整体错位、
+     * objtool 跳转目标全对不上（docs 441）。REX.B/REX.R 仍要保留
+     * （%r8-%r15、%cr8）。
      * 内核 native_read_cr2()/read_cr3()/write_cr3() 用
      *   asm volatile("mov %%cr3,%0" : "=r"(v))
      * 以前 %cr3 不认识 → 整段 asm 静默作废、变量保持初值 0。 */
     if (isn == 2 && (strcmp(mn, "mov") == 0 || strcmp(mn, "movq") == 0 ||
                      strcmp(mn, "movl") == 0)) {
         if (o1.kind == AXK_CR && o2.kind == AXK_REG) {
-            ax_rex(1, o1.reg, 0, o2.reg); /* cr → gpr：0F 20 /r */
+            ax_rex(0, o1.reg, 0, o2.reg); /* cr → gpr：0F 20 /r */
             img_u8(&AX_IM, 0x0F);
             img_u8(&AX_IM, 0x20);
             x_modrm(&AX_IM, 3, o1.reg & 7, o2.reg & 7);
             return 1;
         }
         if (o1.kind == AXK_REG && o2.kind == AXK_CR) {
-            ax_rex(1, o2.reg, 0, o1.reg); /* gpr → cr：0F 22 /r */
+            ax_rex(0, o2.reg, 0, o1.reg); /* gpr → cr：0F 22 /r */
             img_u8(&AX_IM, 0x0F);
             img_u8(&AX_IM, 0x22);
             x_modrm(&AX_IM, 3, o2.reg & 7, o1.reg & 7);
@@ -1233,6 +3757,70 @@ static int ax_insn(void)
         if (isn != 1 || o1.kind != AXK_MEM && o1.kind != AXK_SYM)
             return 0;
         ax_emit_rm(0x0F, 0x01, regf, &o1, 0, 0);
+        return 1;
+    }
+    /* INVLPG m：0F 01 /7，使某个虚拟地址对应的 TLB 项失效。
+     * 内核 __invlpg()/flush_tlb_one_user() 用 `asm volatile("invlpg (%0)"::"r"(addr):"memory")`。
+     * 以前 mini-assembler 不认识 → 整段 asm 丢弃 → 页表更新后 TLB 仍用旧映射
+     * → 随机内存损坏（与 SLUB freelist 指针截断/布局漂移症状吻合）。
+     * 操作数 (%0) 解析为 AXK_MEM，reg 字段固定为 7。 */
+    if (strcmp(mn, "invlpg") == 0) {
+        if (isn != 1 || o1.kind != AXK_MEM)
+            return 0;
+        ax_emit_rm(0x0F, 0x01, 7, &o1, 0, 0);
+        return 1;
+    }
+    /* LTR r/m16：0F 00 /3，加载任务寄存器（16 位选择子，64 位模式下
+     * 操作数宽度固定 16，无 0x66 前缀）。内核 load_tr_desc() 的
+     * `ltr %w0` 靠它：TSS 未加载时用户态 syscall 进来没有合法内核栈 →
+     * 第一段用户程序立即 #GP → exitcode=0xb。以前整段 asm 被丢。 */
+    if (strcmp(mn, "ltr") == 0) {
+        /* ax_emit_rm 会跳过值为 0 的 op1/op2，0F 00 的 00 字节必须手发；
+         * 但 REX 仍要按操作数寄存器发在前头 —— 内联 asm 的中转寄存器池是
+         * r10/r11/r8/r9/rsi/rdi，`ltr %w0` 的操作数常是 r10/r11，
+         * 漏了 REX.B 就编成 `0F 00 DA`（r10 的低 3 位 = 2 → %dx），
+         * CPU 执行到 ltr 直接 #GP，启动早期就挂。 */
+        ax_rex_for(3, &o1, 0);
+        img_u8(&AX_IM, 0x0F);
+        img_u8(&AX_IM, 0x00);
+        ax_rm(3, &o1);
+        return 1;
+    }
+    /* STAC / CLAC：0F 01 CB / CA，用户态访问控制（SMAP）。
+     * `CLEAR_CPU_BUFFERS` 与 uaccess 的 stac/clac 序列都要用。 */
+    if (strcmp(mn, "stac") == 0 || strcmp(mn, "clac") == 0) {
+        if (isn != 0)
+            return 0;
+        img_u8(&AX_IM, 0x0F);
+        img_u8(&AX_IM, 0x01);
+        img_u8(&AX_IM, strcmp(mn, "stac") == 0 ? 0xCB : 0xCA);
+        return 1;
+    }
+    /* VERW r/m16：0F 00 /5，校验/清空 CPU 缓冲区（CLEAR_CPU_BUFFERS
+     * 用它防 MDS 类侧信道）。内核 `verw x86_verw_sel(%rip)` 走这条。 */
+    if (strcmp(mn, "verw") == 0) {
+        if (isn != 1 || (o1.kind != AXK_MEM && o1.kind != AXK_REG))
+            return 0;
+        img_u8(&AX_IM, 0x0F);
+        img_u8(&AX_IM, 0x00);
+        ax_rm(5, &o1);
+        return 1;
+    }
+    /* VERR r/m16：0F 00 /4，查选择子是否可读 */
+    if (strcmp(mn, "verr") == 0) {
+        if (isn != 1 || (o1.kind != AXK_MEM && o1.kind != AXK_REG))
+            return 0;
+        img_u8(&AX_IM, 0x0F);
+        img_u8(&AX_IM, 0x00);
+        ax_rm(4, &o1);
+        return 1;
+    }
+    /* CLFLUSH m：0F AE /7，刷新包含指定地址的 cache line。
+     * 内核 clflush_cache_range() 靠它；以前被丢 → cache 一致性操作空转。 */
+    if (strcmp(mn, "clflush") == 0) {
+        if (isn != 1 || o1.kind != AXK_MEM)
+            return 0;
+        ax_emit_rm(0x0F, 0xAE, 7, &o1, 0, 0);
         return 1;
     }
     /* ---- 内核常用的系统/特权指令 ----
@@ -1281,11 +3869,48 @@ static int ax_insn(void)
     if (strcmp(mn, "iretq") == 0) {
         img_u8(&AX_IM, 0x48); img_u8(&AX_IM, 0xCF); return 1;
     }
-    if (strcmp(mn, "sysret") == 0 || strcmp(mn, "sysretq") == 0) {
+    /* SYSRET 的 64 位变体靠 REX.W 区分：sysretq = 48 0F 07，
+     * sysretl/sysret = 0F 07（以前一律不发 REX.W，sysretq 是错的）。 */
+    if (strcmp(mn, "sysret") == 0 || strcmp(mn, "sysretq") == 0
+        || strcmp(mn, "sysretl") == 0) {
+        if (mn[6] == 'q')
+            img_u8(&AX_IM, 0x48);
         img_u8(&AX_IM, 0x0F); img_u8(&AX_IM, 0x07); return 1;
     }
     if (strcmp(mn, "ud2") == 0) {
         img_u8(&AX_IM, 0x0F); img_u8(&AX_IM, 0x0B); return 1;
+    }
+    /* 远返回：GNU as 的 lretq 在 64 位下带 REX.W（48 CB），lret/lretl 是 CB。
+     * arch/x86/kernel/head_64.S、boot/startup/la57toggle.S 用 `lretq` 切到
+     * 长模式/5 级页表，编不出来整个 head_64.S 就过不去。 */
+    if (strcmp(mn, "lret") == 0 || strcmp(mn, "lretq") == 0
+        || strcmp(mn, "lretl") == 0) {
+        if (mn[4] == 'q')
+            img_u8(&AX_IM, 0x48);
+        img_u8(&AX_IM, 0xCB);
+        return 1;
+    }
+    if (strcmp(mn, "wbinvd") == 0) {
+        img_u8(&AX_IM, 0x0F); img_u8(&AX_IM, 0x09); return 1;
+    }
+    /* movnti r, m：0F C3 /r，64 位加 REX.W。
+     * arch/x86/lib/copy_user_uncached_64.S 的非临时存储靠它。 */
+    if (strcmp(mn, "movnti") == 0) {
+        if (isn != 2 || o1.kind != AXK_REG
+            || (o2.kind != AXK_MEM && o2.kind != AXK_SYM))
+            return 0;
+        ax_emit_rm(0x0F, 0xC3, o1.reg, &o2, o1.size == 64, 0);
+        return 1;
+    }
+    /* ud1 m, r：0F B9 /r。arch/x86/entry/entry.S 的 BUG() 前导指令。
+     * 0x67（32 位基址的地址长度前缀）由 `ax_rex_for` 统一发，这里不再重复
+     * —— 否则 `67 67 48 0f b9 3a` 多一个字节（docs 499）。 */
+    if (strcmp(mn, "ud1") == 0) {
+        if (isn != 2 || o2.kind != AXK_REG
+            || (o1.kind != AXK_MEM && o1.kind != AXK_SYM))
+            return 0;
+        ax_emit_rm(0x0F, 0xB9, o2.reg, &o1, 1, 0);
+        return 1;
     }
     if (strcmp(mn, "pause") == 0) {
         img_u8(&AX_IM, 0xF3); img_u8(&AX_IM, 0x90); return 1;
@@ -1300,12 +3925,28 @@ static int ax_insn(void)
         img_u8(&AX_IM, 0x98);
         return 1;
     }
-    if (strcmp(mn, "jmp") == 0)
+    if (strcmp(mn, "jmp") == 0 || strcmp(mn, "jmpq") == 0) {
+        /* `jmp *%rax` / `jmp *initial_code(%rip)` → FF /4 */
+        if (o1.indirect) {
+            ax_emit_rm(0xFF, 0, 4, &o1, 0, 0);
+            return 1;
+        }
         return ax_branch(&o1, 0xE9, -1);
-    if (strcmp(mn, "call") == 0)
+    }
+    if (strcmp(mn, "call") == 0 || strcmp(mn, "callq") == 0) {
+        /* `call *%rax` / `call *initial_code(%rip)` → FF /2 */
+        if (o1.indirect) {
+            ax_emit_rm(0xFF, 0, 2, &o1, 0, 0);
+            return 1;
+        }
         return ax_branch(&o1, 0xE8, -1);
+    }
     /* jcc / setcc */
-    if (mn[0] == 'j' && AX_WLEN >= 2) {
+    /* **用 strlen(mn) 而不是 AX_WLEN**：AX_WLEN 在操作数解析时会被改成
+     * 最后一个 token 的长度（`je f` 之后是 1、`sete %al` 之后是 2），
+     * 拿它判"助记符够长吗"会随机漏判 —— `je f` / `sete %al` 都编不出来
+     * 就是这个（docs 474）。 */
+    if (mn[0] == 'j' && strlen(mn) >= 2) {
         for (k = 0; k + 1 < sizeof(AX_WBUF) && mn[k + 1]; k++)
             AX_WBUF[k] = mn[k + 1];
         AX_WLEN = k;
@@ -1314,7 +3955,34 @@ static int ax_insn(void)
         if (cc >= 0)
             return ax_branch(&o1, 0, cc);
     }
-    if (strncmp(mn, "set", 3) == 0 && AX_WLEN >= 4) {
+    /* `cmovcc %src, %dst` = 0F 40+cc /r（cc 与 jcc 同一张表）。
+     * getuser.S / relocate_kernel_64.S / wakeup_64.S 都用它（docs 489）。
+     * 做法：把助记符的 cc 后缀临时放进 AX_WBUF，复用 ax_cc()。 */
+    if (strncmp(mn, "cmov", 4) == 0 && strlen(mn) > 4) {
+        char sv9[32] = {0};
+        u32 svl9 = AX_WLEN;
+        u32 k9 = 0;
+        int cc9 = -1;
+
+        memcpy(sv9, AX_WBUF, sizeof(sv9));
+        for (k9 = 0; k9 < 31 && mn[4 + k9]; k9++)
+            AX_WBUF[k9] = mn[4 + k9];
+        AX_WLEN = k9;
+        cc9 = ax_cc();
+        memcpy(AX_WBUF, sv9, sizeof(sv9));
+        AX_WLEN = svl9;
+        if (cc9 >= 0) {
+            if (o1.kind != AXK_REG)
+                return 0;
+            /* **操作数顺序与普通 ALU 相反**：`0F 4x /r` 的 reg 字段是
+             * 目标（AT&T 的第二操作数）、r/m 是源。写反的话字节是
+             * `48 0f 47 d0` 而不是 GAS 的 `48 0f 47 c2`（docs 489）。 */
+            ax_emit_rm(0x0F, (u8)(0x40 + cc9), o2.reg, &o1, size == 64,
+                       size == 16);
+            return 1;
+        }
+    }
+    if (strncmp(mn, "set", 3) == 0 && strlen(mn) >= 4) {
         for (k = 0; k + 1 < sizeof(AX_WBUF) && mn[k + 3]; k++)
             AX_WBUF[k] = mn[k + 3];
         AX_WLEN = k;
@@ -1349,6 +4017,23 @@ static int ax_insn(void)
         if (sw && (sw < dw))
             return ax_movx(sign, &o1, &o2, sw, dw);
         return 0;
+    }
+
+    /* FSGSBASE：rdfsbase/rdgsbase/wrfsbase/wrgsbase = F3 0F AE /0../3。
+     * 可带 b/l/q 后缀（16/32/64 位寄存器）。 */
+    if (strncmp(mn, "rdfsbase", 8) == 0 || strncmp(mn, "rdgsbase", 8) == 0
+        || strncmp(mn, "wrfsbase", 8) == 0 || strncmp(mn, "wrgsbase", 8) == 0) {
+        int ext = (mn[2] == 'g') ? 1 : 0;
+        int w64 = 0;
+        u32 n5 = (u32)strlen(mn);
+
+        if (mn[0] == 'w')
+            ext += 2;
+        if ((n5 >= 9 && mn[8] == 'q') || o1.size == 64)
+            w64 = 1;
+        img_u8(&AX_IM, 0xF3);
+        ax_emit_rm(0x0F, 0xAE, ext, &o1, w64, 0);
+        return 1;
     }
 
     fam = ax_fam_id(mn);
@@ -1401,8 +4086,25 @@ static int ax_insn(void)
         return ax_alu2(fam - 3, (fam - 3) * 8, &o1, &o2, size);
     case 11:                            /* test */
         if (o1.kind == AXK_IMM) {
+            /* 累加器短形式：`test $imm,%al/%ax/%eax/%rax` 用 A8/A9，
+             * 其余寄存器才用 F6/F7 /0。GAS 一直这么选，两者差 1 字节
+             * （`a9 id` 5 字节 vs `f7 c0 id` 6 字节）—— 长度差会让后面
+             * **所有** rel8/rel32 位移跟着错位：
+             * head_64.S 的 `testl $0x400,%eax` 让 common_startup_64 整体
+             * +1，`jmp .Lsetup_cpu` 的 rel8 从 0x62 变 0x63，
+             * objtool 的跳转目标落进 `cmp` 指令中间（docs 443）。 */
+            if (size && o2.kind == AXK_REG && o2.reg == 0) {
+                if (size == 64)
+                    img_u8(&AX_IM, 0x48);
+                else if (size == 16)
+                    img_u8(&AX_IM, 0x66);
+                img_u8(&AX_IM, (u8)(size == 8 ? 0xA8 : 0xA9));
+                ax_imm(o1.disp, size == 8 ? 8 : (size == 16 ? 16 : 32));
+                return 1;
+            }
             ax_emit_rm((u8)(size == 8 ? 0xF6 : 0xF7), 0, 0, &o2, size == 64, size == 16);
-            ax_imm(o1.disp, size == 8 ? 8 : 32);
+            /* 16 位操作数的立即数是 imm16（`66 f7 /0 iw`），不是 imm32。 */
+            ax_imm(o1.disp, size == 8 ? 8 : (size == 16 ? 16 : 32));
             return 1;
         }
         if (o1.kind == AXK_REG) {
@@ -1422,7 +4124,23 @@ static int ax_insn(void)
     case 16:                            /* mul */
         return ax_un(4, &o1, size);
     case 17:                            /* imul */
-        if (isn == 3 && o2.kind == AXK_REG) {
+        /* AT&T 三操作数：`imull $imm, %src, %dst`
+         *   o1 = 立即数、o2 = 源（r/m）、o3 = 目的寄存器。
+         * 以前这里把 o3 当立即数，于是 `imull $0x01010101, %eax, %eax`
+         * （hweight 用的就是这条）编不出来。 */
+        if (isn == 3 && o3.kind == AXK_REG && o1.kind == AXK_IMM) {
+            int s8 = (o1.disp >= -128 && o1.disp <= 127);
+            AxOp src = o2;
+
+            if (src.kind == AXK_NONE)
+                src = o3;
+            ax_emit_rm((u8)(s8 ? 0x6B : 0x69), 0, o3.reg, &src,
+                       size == 64, size == 16);
+            ax_imm(o1.disp, s8 ? 8 : 32);
+            return 1;
+        }
+        /* 兼容旧写法：`imul r/m, $imm, %reg`（o2 是目的寄存器、o3 是立即数） */
+        if (isn == 3 && o2.kind == AXK_REG && o3.kind == AXK_IMM) {
             int s8 = (o3.disp >= -128 && o3.disp <= 127);
 
             ax_emit_rm((u8)(s8 ? 0x6B : 0x69), 0, o2.reg, &o1, size == 64, size == 16);
@@ -1449,32 +4167,39 @@ static int ax_insn(void)
     case 25:                            /* ror */
         return ax_shift(1, &o1, &o2, size);
     case 26:                            /* push */
+        if (o1.kind == AXK_REG && size == 16) {
+            img_u8(&AX_IM, 0x66);       /* `pushw %ax` = 66 50 */
+            ax_rex(0, 0, 0, o1.reg);
+            img_u8(&AX_IM, (u32)(0x50 + (o1.reg & 7)));
+            return 1;
+        }
         if (o1.kind == AXK_SYM && o1.rip) {
-            /* `pushq $sym` → `lea sym(%rip), %rax; pushq %rax`。
-             * 复用 PC32 重定位（内核 relocs 接受），避免要求绝对 imm32
-             * 重定位。%rax 是 caller-saved，rethook 随后会 push 所有寄存器
-             * 保存现场，用它中转安全。
-             *   lea: 48 8d 05 <rel32>   push rax: 50 */
-            AxOp m = {0};
-            AxOp r = {0};
-
-            m.kind = AXK_MEM;
-            m.sym = o1.sym;
-            m.symlen = o1.symlen;
-            m.rip = 1;
-            m.disp = 0;
-            m.have_disp = 1;
-            r.kind = AXK_REG;
-            r.reg = 0;                  /* %rax */
-            r.size = 64;
-            ax_emit_rm(0x8D, 0, 0, &m, 1, 0);  /* lea rax, m（regf=0=%rax）*/
-            ax_rex(0, 0, 0, 0);
-            img_u8(&AX_IM, 0x50);       /* push %rax */
+            /* **`pushq $sym` 就是 `68 imm32` + R_X86_64_32S**，和 GAS 一致。
+             * 以前这里翻译成 `lea sym(%rip),%rax; pushq %rax`（多 3 字节），
+             * 理由是"X64.fix 只有 PC32" —— 现在 fixup 带 rtype 了，
+             * 绝对 imm32 发得出来。entry_64.S 的 NMI 展开里
+             * `pushq $nested_nmi_out` 因此差 3 字节，`ja` 的对拉偏移全错
+             *（meta: 6936 处 gas 40 / c6c 43，docs 494）。
+             * `.set` 数值变量仍然在 ax_fix_sym_abs_add 里直接换成立即数。 */
+            img_u8(&AX_IM, 0x68);       /* push imm32（操作数宽度隐含 64 位） */
+            ax_fix_sym_abs_add(o1.sym, o1.symlen, 11 /* R_X86_64_32S */,
+                               (i64)o1.disp);
             return 1;
         }
         if (o1.kind == AXK_REG) {
             ax_rex(0, 0, 0, o1.reg);
             img_u8(&AX_IM, (u32)(0x50 + (o1.reg & 7)));
+            return 1;
+        }
+        /* `pushq (sym + 20)(%rip)`：push 一条内存操作数 = FF /6。
+         * entry_64.S 的 `pushq (cpu_tss_rw + 20)(%rip)` 靠它。 */
+        if (o1.kind == AXK_MEM || o1.kind == AXK_SYM) {
+            /* **不要 REX.W**：`pushq mem` 的操作数宽度由操作码隐含（64 位），
+             * GNU as 发的是 `ff 35 …`（6 字节），c6c 以前多一个 0x48
+             * → 每条 push 多 1 字节，entry_64.S 整片符号偏移后移 1，
+             * objtool 报 `entry_SYSCALL_64_safe_stack(): can't find
+             * starting instruction`。 */
+            ax_emit_rm(0xFF, 0, 6, &o1, 0, 0);
             return 1;
         }
         if (o1.kind == AXK_IMM) {
@@ -1490,14 +4215,44 @@ static int ax_insn(void)
         return 0;
     case 27:                            /* pop */
         if (o1.kind == AXK_REG) {
+            if (size == 16)
+                img_u8(&AX_IM, 0x66);   /* `popw %ax` = 66 58 */
             ax_rex(0, 0, 0, o1.reg);
             img_u8(&AX_IM, (u32)(0x58 + (o1.reg & 7)));
+            return 1;
+        }
+        /* `popq 144(%rax)`：pop 内存操作数 = `8F /0`。
+         * 和 push 一样**不要 REX.W**（宽度隐含 64 位），否则每条多 1 字节。
+         * hibernate_asm_64.S 的 `popq 144(%rax)` 以前编不出来，
+         * 整份 `.S` 回退 GNU as。 */
+        if (o1.kind == AXK_MEM || o1.kind == AXK_SYM) {
+            ax_emit_rm(0x8F, 0, 0, &o1, 0, 0);
             return 1;
         }
         return 0;
     case 28:                            /* xchg */
         if (o1.kind != AXK_REG)
             return 0;
+        /* `xchg %rax,%rbx` / `xchg %eax,%ecx`：累加器形式 `90+reg`
+         * （64 位带 REX.W，如 `48 93`），比 `87 /r` 少 1 字节 ——
+         * GAS 就是这么选的（docs 477）。注意 `xchg %eax,%eax` = `90`（nop）。 */
+        if (o2.kind == AXK_REG) {
+            int acc = -1;
+
+            if (o1.reg == 0)
+                acc = o2.reg;
+            else if (o2.reg == 0)
+                acc = o1.reg;
+            if (acc >= 0 && size >= 16) {
+                if (size == 64)
+                    img_u8(&AX_IM, 0x48);
+                else if (size == 16)
+                    img_u8(&AX_IM, 0x66);
+                ax_rex(0, 0, 0, acc);
+                img_u8(&AX_IM, (u32)(0x90 + (acc & 7)));
+                return 1;
+            }
+        }
         ax_emit_rm((u8)(size == 8 ? 0x86 : 0x87), 0, o1.reg, &o2, size == 64,
                    size == 16);
         return 1;
@@ -1557,6 +4312,118 @@ fail:
 
 /* ---- 指示符与标签 ------------------------------------------------------ */
 
+/* .pushsection 到这些元数据段的内容：迷你汇编器没法把它们发到"另一个段"，
+ * 只能整段吞掉。以前只吞 .discard，其余（__ex_table / .altinstructions /
+ * __bug_table / .static_call_sites …）的 .long/.balign 字节会直接落进当前段
+ * （函数体所在的 .text），执行流跑过去就是垃圾指令 —— 内核里所有带
+ * _ASM_EXTABLE / ALTERNATIVE 的 C 函数都因此被塞进十几字节垃圾，
+ * 会不会炸完全取决于布局（这也是同一个二进制两次启动停点不同的原因）。 */
+static int ax_is_meta_sec(const char *b, const char *q)
+{
+    static const char *meta[] = {
+        ".discard", ".rodata", ".altinstructions", ".altinstr_replacement",
+        "__bug_table", ".bug_table", ".static_call_sites", ".smp_locks",
+        ".return_sites", ".call_sites", "__jump_table",
+    };
+    u32 i = 0;
+
+    while (b < q && (*b == ' ' || *b == '\t'))
+        b++;
+    for (i = 0; i < (u32)(sizeof(meta) / sizeof(meta[0])); i++) {
+        u32 n = (u32)strlen(meta[i]);
+
+        if ((u32)(q - b) >= n && strncmp(b, meta[i], (size_t)n) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* 找"语句开头"的 .popsection：行首允许空白和 `775:` 这种数字标签。
+ * 不能只做子串匹配——annotate 行
+ *   `912: .pushsection.discard...,"M",...; .long 912b - .,1; .popsection`
+ * 里的 .popsection 在分号之后，若匹配到它，吞段会提前结束，真正的
+ * 收尾 `.popsection` 就变成一条未知指示符 → 整条 asm 作废
+ * （task_size_max() 的 alternative_io 就是这么被丢掉的）。 */
+static const char *ax_find_popsection(const char *p, const char *e)
+{
+    const char *s = NULL;
+
+    while (p < e && (*p == ' ' || *p == '\t' || *p == '\r'))
+        p++;
+    s = p;
+    while (s < e && *s >= '0' && *s <= '9')
+        s++;
+    if (s > p && s < e && *s == ':') {
+        p = s + 1;
+        while (p < e && (*p == ' ' || *p == '\t'))
+            p++;
+    }
+    if (p + 11 <= e && strncmp(p, ".popsection", 11) == 0)
+        return p;
+    return NULL;
+}
+
+/* __ex_table 里的 `.long`：
+ *   `.long (1b) - .` → 4 字节 0 + 一条 PC32 重定位（指向标签 1，链接期算 from-.)
+ *   `.long 3`        → 直接 4 字节常量（EX_TYPE_*）
+ * 别的形式一律忽略（这些段以前是整段吞掉的，能认两种就够）。 */
+static int ax_ex_long(void)
+{
+    const char *save = AX_P;
+    u32 v = 0;
+    u32 li = 0;
+    int paren = 0;
+
+    ax_sp();
+    if (AX_P < AX_E && *AX_P == '(') {
+        paren = 1;
+        AX_P++;
+        ax_sp();
+    }
+    if (!ax_num(&v))
+        goto fail;
+    ax_sp();
+    if (AX_P < AX_E && (*AX_P == 'b' || *AX_P == 'f')) {
+        char nm[24] = {0};
+        int nl = snprintf(nm, sizeof(nm), "%u", (unsigned)v);
+
+        AX_P++;
+        if (!paren)
+            goto fail;
+        ax_sp();
+        if (AX_P >= AX_E || *AX_P != ')')
+            goto fail;
+        AX_P++;
+        ax_sp();
+        if (AX_P >= AX_E || *AX_P != '-')
+            goto fail;
+        AX_P++;
+        ax_sp();
+        if (AX_P >= AX_E || *AX_P != '.')
+            goto fail;
+        AX_P++;
+        li = (u32)ax_lbl_find(nm, (u32)nl, 1);
+        if (li == (u32)-1 || NAXEXFIX >= AX_MAXFIX)
+            goto fail;
+        AX_EXFIX[NAXEXFIX].at = AX_EX.n;
+        AX_EXFIX[NAXEXFIX].lbl = li;
+        NAXEXFIX++;
+        img_u32(&AX_EX, 0);
+        return 1;
+    }
+    if (paren) {
+        ax_sp();
+        if (AX_P >= AX_E || *AX_P != ')')
+            goto fail;
+        AX_P++;
+    }
+    img_u32(&AX_EX, v);
+    return 1;
+fail:
+    AX_P = save;
+    return 0;
+}
+
 static int ax_directive(void)
 {
     int v = 0;
@@ -1566,6 +4433,20 @@ static int ax_directive(void)
      * 整段是 discard 段元数据：里面的 `.long 911b - .,N` 数字标签反向引用
      * 迷你汇编器不支持，若照常发到当前段会留下 4 字节 0（启动陷阱 jmp 前的
      * 垃圾，导致 call 进去后 #PF）。整段吞掉，不产生任何代码/数据。 */
+    if (ax_w_is(".popsection")) {
+        AX_IN_EX = 0;
+        return 1;
+    }
+    if (AX_IN_EX && (ax_w_is(".balign") || ax_w_is(".align") || ax_w_is(".p2align"))) {
+        u32 a = 0;
+
+        ax_sp();
+        if (!ax_num(&a) || a == 0 || a > 64)
+            return 0;
+        while (AX_EX.n % a)
+            img_u8(&AX_EX, 0);
+        return 1;
+    }
     if (ax_w_is(".pushsection")) {
         const char *q = AX_P;
 
@@ -1573,21 +4454,39 @@ static int ax_directive(void)
         while (q < AX_E && *q != '\n' && *q != ';') q++;
         {
             const char *b = AX_P;
+            const char *e2 = q;
             int discard = 0;
 
-            while (b < q) {
-                if (b + 8 <= q && strncmp(b, ".discard", 8) == 0) { discard = 1; break; }
+            while (b < e2 && (*b == ' ' || *b == '\t' || *b == '"'))
                 b++;
+            if ((u32)(e2 - b) >= 10 && strncmp(b, "__ex_table", 10) == 0) {
+                /* 段名够了，剩下的 `, "aM", @progbits, 12` 整条跳到行尾/分号 */
+                AX_IN_EX = 1;
+                AX_P = q;
+                if (AX_P < AX_E && *AX_P == ';')
+                    AX_P++;
+                return 1;
             }
+            discard = ax_is_meta_sec(b, q);
             if (discard) {
-                /* 吞到 .popsection 之后（含分号），整段不发射 */
-                while (AX_P < AX_E) {
-                    if ((*AX_P == '.' ) && AX_P + 11 <= AX_E
-                        && strncmp(AX_P, ".popsection", 11) == 0) {
-                        AX_P += 11;
+                /* 逐行吞到"语句开头"的 .popsection 之后，整段不发射 */
+                for (;;) {
+                    const char *ls = AX_P;
+                    const char *le = ls;
+                    const char *pp = NULL;
+
+                    while (le < AX_E && *le != '\n')
+                        le++;
+                    pp = ax_find_popsection(ls, le);
+                    if (pp) {
+                        AX_P = pp + 11;
                         break;
                     }
-                    AX_P++;
+                    if (le >= AX_E) {
+                        AX_P = AX_E;
+                        break;
+                    }
+                    AX_P = le + 1;
                 }
                 return 1;
             }
@@ -1610,6 +4509,14 @@ static int ax_directive(void)
             ax_sp();
             if (AX_P >= AX_E || *AX_P == '\n' || *AX_P == ';' || *AX_P == '#')
                 break;
+            if (AX_IN_EX && sz == 4) {
+                if (!ax_ex_long())
+                    return 0;
+                ax_sp();
+                if (AX_P < AX_E && *AX_P == ',')
+                    AX_P++;
+                continue;
+            }
             if (sz == 4 && ax_long_symrel()) {
                 ax_sp();
                 if (AX_P < AX_E && *AX_P == ',')
@@ -1682,8 +4589,13 @@ static int ax_directive(void)
         u32 n = 0;
         u32 i = 0;
 
-        if (!ax_num(&v))
-            return 0;
+        if (!ax_num(&v)) {
+            /* `.skip -((775f-774f)-(772b-771b) > 0) * (...),0x90`：替代指令的
+             * 补齐填充，表达式带数字标签反向引用，迷你汇编器算不出来。这是
+             * 纯 padding，吞掉整行即可（替换指令本来也不发射）。 */
+            ax_eol();
+            return 1;
+        }
         /* GNU 允许第二参数 `.skip N, FILL`（填充字节）。以前读完 N 就返回，
          * 剩下的 `, 0x90` 被 ax_body 当指令解析 → 整段顶层 asm 作废，
          * DEFINE_ASM_FUNC 的全局标签（nop_func 等）丢失。这里吞到行尾。 */
@@ -1705,10 +4617,18 @@ static int ax_def_label(void)
 {
     int li = -1;
 
-    /* 纯数字标签（`1:`）可以重复出现，我们这个子集不支持 `1f/1b` 引用，
-     * 记下来没有意义，直接当成分隔符。 */
-    if (AX_WBUF[0] >= '0' && AX_WBUF[0] <= '9')
+    /* 纯数字标签（`1:`）：以前直接当分隔符丢掉。但 `_ASM_EXTABLE_TYPE`
+     * 的 `.long (1b) - .` / `.long (2b) - .` 正是靠它标出"会出错的那条
+     * 指令"和"修复入口"，必须记下偏移。只有被 ax_ex_long 引用过（已建槽）
+     * 的数字标签才记——没人引用的仍然当分隔符。 */
+    if (AX_WBUF[0] >= '0' && AX_WBUF[0] <= '9') {
+        li = ax_lbl_find(AX_WBUF, AX_WLEN, 1);
+        if (li < 0)
+            return 1;
+        AX_LOFF[li] = AX_IM.n;
+        AX_LDEF[li] = 1;
         return 1;
+    }
     li = ax_lbl_find(AX_WBUF, AX_WLEN, 1);
     if (li < 0) {
         AX_BAD = 1;
@@ -1852,6 +4772,9 @@ static int asmx_piece(const char *tpl, u32 tlen, const AxBind *bind, u32 nbind,
         return 0;
     AX_BAD = 0;
     img_init(&AX_IM, 256);
+    img_init(&AX_EX, 128);
+    AX_IN_EX = 0;
+    AX_EXFIX0 = NAXEXFIX;
     AX_FIX0 = NAXFIX;
     AX_REF0 = NAXREF;
     AX_NLBL = 0;
@@ -1895,11 +4818,42 @@ static int asmx_piece(const char *tpl, u32 tlen, const AxBind *bind, u32 nbind,
     pc->nfix = NAXFIX - AX_FIX0;
     pc->ref0 = AX_REF0;
     pc->nref = NAXREF - AX_REF0;
+    pc->txt = (const char *)arena_alloc(&A_main, tlen ? tlen : 1);
+    memcpy((char *)pc->txt, tpl, tlen);
+    pc->txtlen = tlen;
+    pc->excode = NULL;
+    pc->exlen = 0;
+    pc->exfix0 = AX_EXFIX0;
+    pc->nexfix = NAXEXFIX - AX_EXFIX0;
+    if (AX_EX.n) {
+        u8 *xb = (u8 *)arena_alloc(&A_main, AX_EX.n);
+
+        memcpy(xb, AX_EX.p, AX_EX.n);
+        pc->excode = xb;
+        pc->exlen = AX_EX.n;
+    }
+    free(AX_EX.p);
+    AX_EX.p = NULL;
+    AX_EX.n = 0;
+    AX_EX.cap = 0;
     free(AX_IM.p);
     AX_IM.p = NULL;
     AX_IM.n = 0;
     AX_IM.cap = 0;
     return 1;
+}
+
+/* `-S` 用：取第 idx 段内联汇编替换后的原文（GNU as 语法）。 */
+static const char *asmx_piece_text(u32 idx, u32 *len)
+{
+    if (idx >= NAXPIECE) {
+        if (len)
+            *len = 0;
+        return NULL;
+    }
+    if (len)
+        *len = AX_PIECE[idx].txtlen;
+    return AX_PIECE[idx].txt;
 }
 
 /* 把一段字节放进代码镜像：登记标签符号 + 落重定位。返回段起点（镜像偏移）。 */
@@ -1926,15 +4880,68 @@ static u32 asmx_flush(X64State *st, u32 idx)
         st->sym[s].is_data = 0;
         st->sym[s].is_asm = 1;
     }
+    if (pc->exlen && pc->nexfix) {
+        u32 relat[256] = {0};
+        u32 relsym[256] = {0};
+        u32 k2 = 0;
+
+        for (k2 = 0; k2 < pc->nexfix && k2 < 256; k2++) {
+            AxExFix *fx = &AX_EXFIX[pc->exfix0 + k2];
+            char nm[48] = {0};   /* {0}：自举时 c6c 的定值分析不认 snprintf */
+            u32 s = 0;
+
+            /* `.L` 前缀 = 局部符号：不同 TU 的 extable 标签同名不会撞车 */
+            snprintf(nm, sizeof(nm), ".Laxex%u_%u", (unsigned)idx, (unsigned)fx->lbl);
+            s = x64_sym(st, nm);
+            st->sym[s].off = base + AX_LOFF[fx->lbl] + st->im_base;
+            st->sym[s].va = ELF_BASE_VA + st->sym[s].off;
+            st->sym[s].defined = 1;
+            /* is_data=1 → STT_OBJECT：objtool 不会把它当函数去反汇编
+             * （否则报 "can't find starting instruction"）；
+             * is_asm=1 保证它仍在 .text 段（obj.c6:915 那条分支）。 */
+            st->sym[s].is_data = 1;
+            st->sym[s].is_asm = 1;
+            /* 必须是 STT_OBJECT：NOTYPE 的 .text 符号会被 objtool 当成函数
+             * 入口去反汇编，报 `%s(): can't find starting instruction`。 */
+            st->sym[s].is_asm_obj = 1;
+            relat[k2] = fx->at;
+            relsym[k2] = s;
+        }
+        obj_add_ex(pc->excode, pc->exlen, relat, relsym, k2);
+    }
     for (i = 0; i < pc->nfix; i++) {
         AxFix *f = &AX_FIX[pc->fix0 + i];
 
-        if (f->kind == 0) {
+        /* kind：0 = 普通符号引用，2 = jmp/jcc，3 = call（ax_branch 里为
+         * 了对齐 GAS 的"只有 call 才留 PLT32"而标出来的）。以前这里只认
+         * kind 0，2/3 掉进下面的**函数内标号**分支，`f->lbl` 是 0，于是
+         * `call __foo` 被就地补成本函数入口：`call __clear_pages_unrolled`
+         * 编成 `call clear_pages`（自跳），启动到 clear_pages 就写地址
+         * 0x1000 崩掉（docs 580）。 */
+        if (f->kind == 0 || f->kind == 2 || f->kind == 3) {
             x64_fix_room(st);
+            u32 fsym = f->sname ? x64_sym(st, f->sname) : f->sym;
+
             st->fix[st->nfix].patch = base + f->at;
-            st->fix[st->nfix].sym = f->sym;
+            st->fix[st->nfix].sym = fsym;
+            /* **RIP 相对数据引用的 addend**：obj.c6 给 rtype=0 的相对重定位
+             * 加 `-4`，可字段后面的立即数（`83 3d disp32 imm8` 的 imm8、
+             * `c7 05 disp32 imm32` 的 imm32）也在指令里，A 应该是
+             * -(指令尾 - 字段)。这里把多出来的那几字节补上
+             *（head_64.S 的 x2apic_mode，docs 495）。 */
             st->fix[st->nfix].addend = 0;
+            if (f->rtype == 2 && pc->len > f->at + 4
+                && pc->len - (f->at + 4) <= 4)
+                st->fix[st->nfix].addend = -(i64)(pc->len - (f->at + 4));
             st->fix[st->nfix].kind = 0;
+            /* call 一律留 PLT32（同段已定义也一样）：GAS 就是这么发的，
+             * 链接器还要靠它做 PLT/relax 和 objtool 的调用点识别。 */
+            st->fix[st->nfix].rtype = (f->kind == 3) ? 4u : 0u;
+            /* 这里**暂时不传 f->rtype**：绝对符号地址（`%gs:%a[var]`、
+             * `$sym` 立即数）需要 R_X86_64_32S/64，但打开后 percpu 的
+             * `%gs:` 口径没定，6 次启动全部退化到启动早期就挂。
+             * 通道已经确认可用（单测里 R_X86_64_32S 编得对），
+             * 等 §280.3 记的那个 per-cpu 探针把口径钉死再打开。 */
             st->nfix++;
         } else if (st->nlbl_fix < X64_MAXLBL) {
             st->lbl_fix_patch[st->nlbl_fix] = base + f->at;

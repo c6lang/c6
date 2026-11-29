@@ -464,6 +464,14 @@ static void irfn_insert(IrFn *f, u32 at, const IrOp *add, u32 n)
         irfn_push(f, IR_NOP, 0, 0, 0, 0, 0, 0);
     memmove(&f->ops[at + n], &f->ops[at], (size_t)(f->n - n - at) * sizeof(IrOp));
     memcpy(&f->ops[at], add, (size_t)n * sizeof(IrOp));
+    /* 行号表与 ops 平行：插进来的 n 条也要跟着搬，否则 -g 的行号从插入点
+     * 起整体错位（返回出口合并清理链会在函数中间插一条标签）。 */
+    if (f->lines) {
+        memmove(&f->lines[at + n], &f->lines[at],
+                (size_t)(f->n - n - at) * sizeof(u32));
+        for (i = 0; i < n; i++)
+            f->lines[at + i] = f->cur_line;
+    }
 }
 
 static void irfn_reset(IrFn *f, const char *name)
@@ -845,6 +853,16 @@ static void ir_dce(IrFn *f)
 
     if (!f->nvreg)
         return;
+    /* 内联汇编的机器码是 asmx 在解析期拼好的，操作数帧槽按
+     * X64_SLOT(值号) 硬编码在字节里（`lidt (%r10)` 的 r10 从
+     * [rbp-0x30] 装）。IR_COMMENT 的 a/b/c 字段是空的，DCE 看不到
+     * 这条引用，-O2 会把"把操作数算进槽"的 addr/load 链当死代码删掉，
+     * asm 于是读到未初始化槽：内核 native_load_idt 装入垃圾 IDT，
+     * 早期 #PF 无人处理 → 三重故障（docs 581）。含内联汇编的函数
+     * 整条跳过 DCE，保守但正确。 */
+    for (i = 0; i < f->n; i++)
+        if (f->ops[i].op == IR_COMMENT && (f->ops[i].imm & 0x80000000u))
+            return;
     use = arena_zalloc(&A_opt, (size_t)f->nvreg * sizeof(u32));
     for (i = 0; i < f->n; i++) {
         IrOp *o = &f->ops[i];

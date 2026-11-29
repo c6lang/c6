@@ -597,6 +597,21 @@ static int ty_is_agg(u32 id)
 
     return k == TY_STRUCT || k == TY_UNION;
 }
+/* __int128 / unsigned __int128（16 字节内存对象）。
+ * IR 寄存器一律 64 位，所以 128 位「值」按**地址**走：取 u128 左值拿到的是
+ * 它的地址，赋值/初始化按 16 字节整块拷贝，形参/返回值和聚合一样按内存传。
+ * 内核 arch/x86/include/asm/cmpxchg_64.h 的
+ *   union __u128_halves { u128 full; struct { u64 low, high; }; };
+ * 靠 `.full = (x)` 写满 16 字节，再把 o.low/o.high 喂给 cmpxchg16b 的
+ * "+a"/"+d" 约束。当成 8 字节标量时高半永远写不进去，cmpxchg16b 于是把
+ * SLUB 的 counters 字段清零 → slab 记账错乱 → freelist 指针被截成
+ * 0x3cec90 这类低 32 位值 → get_freepointer 空指针 Oops。 */
+static int ty_is_wide(u32 id)
+{
+    u8 k = TY_AT(id)->kind;
+
+    return k == TY_I128 || k == TY_U128;
+}
 static int ty_is_union(u32 id) { return TY_AT(id)->kind == TY_UNION; }
 static u32 ty_target(u32 id)
 {

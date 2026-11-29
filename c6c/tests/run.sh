@@ -59,5 +59,63 @@ for src in "$DIR"/*.c; do
         fail=$((fail + 1))
     fi
 done
+# 函数符号 st_size：上面的模板只看"编成可执行再比退出码"，看不到符号表，
+# 而 objtool 正是拿 st_size 界定函数范围的。单独一个脚本（tests/fnsize.sh）
+# 用 readelf 核对，结论并进同一份计数。
+if [ "$DIR" = "tests/c" ] && [ -f tests/fnsize.sh ]; then
+    if C6C="$CC" sh tests/fnsize.sh; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+    fi
+fi
+# 内联汇编 call 目标：见 docs 580。
+if [ "$DIR" = "tests/c" ] && [ -f tests/asmcall.sh ]; then
+    if C6C="$CC" sh tests/asmcall.sh; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+    fi
+fi
+# 内联汇编 "m" 操作数帧槽：见 docs 581。
+if [ "$DIR" = "tests/c" ] && [ -f tests/asmem.sh ]; then
+    if C6C="$CC" sh tests/asmem.sh; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+    fi
+fi
+# mov %cr2/%cr3 内联汇编：见 docs 582。
+if [ "$DIR" = "tests/c" ] && [ -f tests/asmcr.sh ]; then
+    if C6C="$CC" sh tests/asmcr.sh; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+    fi
+fi
+# per-CPU 初值/重定位：见 docs 579。
+if [ "$DIR" = "tests/c" ] && [ -f tests/pcpu.sh ]; then
+    if C6C="$CC" sh tests/pcpu.sh; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+    fi
+fi
+# 具名段：字符串数组落段 + DCE 不许丢表项重定位。见 docs 584。
+if [ "$DIR" = "tests/c" ] && [ -f tests/nsec.sh ]; then
+    if C6C="$CC" sh tests/nsec.sh; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+    fi
+fi
+# 初始化器元素计数：括号里的逗号不算分隔符 + 收尾时 st_size 跟着缩。见 docs 586。
+if [ "$DIR" = "tests/c" ] && [ -f tests/capcomma.sh ]; then
+    if C6C="$CC" sh tests/capcomma.sh; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+    fi
+fi
 echo "前端回归：通过 $pass / 失败 $fail / 跳过 $skip（gcc 作为 oracle）"
 [ "$fail" -eq 0 ]

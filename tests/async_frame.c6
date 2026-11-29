@@ -305,3 +305,37 @@ test "块作用域的 defer 越过 await" {
         return err(73, "恢复之后块退出没有跑 defer，或读到的局部量不对");
     __c6_co_destroy(t);
 }
+
+/* ---- 9. 协程里调用同步重活：协程栈要够深 ---- */
+/* 64 KiB 协程栈时，下面这个 128 KiB 的同步栈帧会把协程栈踩穿；TUI 的
+ * fork 子进程在协程里继续跑 agent，正是这个形状。 */
+static int g_deep = 0;
+
+static void deep_sync(void)
+{
+    char buf[128 * 1024] = { 0 };
+
+    buf[0] = 11;
+    buf[sizeof buf - 1] = 31;
+    g_deep = buf[0] + buf[sizeof buf - 1];
+}
+
+async void deep_body(int fd)
+{
+    deep_sync();
+    await c6_io(fd, 2);
+    g_deep += 1;
+}
+
+test "协程里 128 KiB 的同步栈帧" {
+    int fds[2] = {-1, -1};
+
+    if (pipe(fds) != 0)
+        return err(80, "pipe 失败");
+    g_deep = 0;
+    co deep_body(fds[1]);
+    if (__c6_co_run() < 0)
+        return err(81, "__c6_co_run 失败");
+    if (g_deep != 43)
+        return err(82, "同步栈帧跨 await 丢了内容");
+}

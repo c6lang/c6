@@ -1,0 +1,497 @@
+/* std/net/tlsclient：TLS 1.3 客户端（TCP + 记录层 + 握手）。
+ *
+ * 这一层把 std 里已有的三块拼起来：
+ *   - `std.net.quictls`：ClientHello/ServerHello、证书链、密钥表、Finished；
+ *   - `std.net.x25519`：X25519 密钥交换；
+ *   - `std.net.tlsrec`：TLS 记录层（当前只支持 ChaCha20-Poly1305）。
+ *
+ * 用法：
+ *
+ *     TlsClient c = { 0 };
+ *     c.connect("example.com", 443, "example.com", 0);
+ *     c.write("GET / HTTP/1.1\r\n...\r\n", n);
+ *     n = c.read(buf, sizeof buf);
+ *     c.close();
+ *
+ * 约定：
+ * - 只做 TLS 1.3；ClientHello 只报 TLS_CHACHA20_POLY1305_SHA256，服务器选别的
+ *   套件会明确失败（tlsrec 目前只实现这个 AEAD）；
+ * - `check_cert` 非 0 时做证书链结构校验（有效期、签发者/主题、主机名）；
+ *   **签名验证仍需要调用方给回调**，std 里没有 RSA/ECDSA 验签；
+ * - 记录层收发各自一个序号；切换握手/应用密钥时序号清零；
+ * - 只支持单条连接，不做会话恢复、0-RTT、KeyUpdate。
+ */
+module std.net.tlsclient;
+
+#include <string.h>
+#include <time.h>
+
+import std.core.types;
+import std.text.str;
+import std.net.tcp;
+import std.net.tlsrec;
+import std.net.quictls;
+import std.net.x25519;
+import std.net.tlskdf;
+import std.encoding.sha256;
+import std.encoding.random;
+
+enum Error {
+    TLS_IO = 1,
+    TLS_PROTO = 2,
+    TLS_VERIFY = 3,
+    TLS_SUITE = 4,
+    TLS_RAND = 5,
+    TLS_ARGS = 6,
+    TLS_EOF = 7,
+};
+
+#define TLS_HS_CLIENT_HELLO 1
+#define TLS_HS_SERVER_HELLO 2
+#define TLS_HS_CERTIFICATE 11
+#define TLS_HS_FINISHED 20
+#define TLS_CT_CCS 20
+#define TLS_CT_ALERT 21
+#define TLS_CT_HANDSHAKE 22
+#define TLS_CT_APPDATA 23
+#define TLS13_CHACHA20 0x1303
+#define TLS_MAX_RECORD 16640
+#define TLS_MAX_HANDSHAKE 65536
+#define TLS_KEY_LEN 32
+#define TLS_IV_LEN 12
+
+struct TlsClient {
+    Tcp sock;
+    TlsRec tx;
+    TlsRec rx;
+    int suite;
+    int ready;
+    u8 plain[16384];
+    int plen;
+    int poff;
+};
+
+/* 返回值：n=读满；0=对端在记录边界前关闭；-1=读失败/半条记录。 */
+static int tls_read_exact(Tcp *s, void *p, int n)
+{
+    u8 *dst = (u8 *)p;
+    int got = 0;
+
+    while (got < n) {
+        int r = s->read_bytes(dst + got, n - got);
+
+        if (r < 0)
+            return -1;
+        if (r == 0)
+            return got == 0 ? 0 : -1;
+        got += r;
+    }
+    return got;
+}
+
+static int!error tls_recv_raw(TlsClient *c, u8 *rec, int cap, int *outer)
+{
+    u8 hdr[5] = { 0 };
+    int len = 0;
+
+    int hr = tls_read_exact(&c->sock, hdr, 5);
+    int br = 0;
+
+    if (hr == 0)
+        return err(TLS_EOF, "对端关闭 TLS 连接");
+    if (hr < 0)
+        return err(TLS_IO, "读 TLS 记录头失败");
+    len = ((int)hdr[3] << 8) | (int)hdr[4];
+    if (len < 0 || 5 + len > cap)
+        return err(TLS_PROTO, "TLS 记录太长");
+    memcpy(rec, hdr, 5);
+    br = len > 0 ? tls_read_exact(&c->sock, rec + 5, len) : 0;
+    if (br != len)
+        return err(TLS_IO, "读 TLS 记录体失败");
+    *outer = hdr[0];
+    return 0;
+}
+
+/* 收一条记录并解开。返回明文字节数；CCS 返回 0 且 inner=20。 */
+static int!error tls_recv_plain(TlsClient *c, u8 *out, int cap, int *inner)
+{
+    u8 rec[TLS_MAX_RECORD] = { 0 };
+    int outer = 0;
+    int len = 0;
+    int n = 0;
+
+    tls_recv_raw(c, rec, (int)sizeof rec, &outer) catch e {
+        if (e.id == TLS_EOF) {
+            *inner = 0;
+            return 0;
+        }
+        return err(TLS_IO, "读 TLS 记录失败");
+    };
+    len = ((int)rec[3] << 8) | (int)rec[4];
+    if (outer == TLS_CT_CCS) {
+        *inner = TLS_CT_CCS;
+        return 0;
+    }
+    if (outer == TLS_CT_ALERT)
+        return err(TLS_PROTO, "服务器发来 TLS alert");
+    n = c->rx.decode(rec, 5 + len, out, cap, inner);
+    if (n < 0)
+        return err(TLS_PROTO, "TLS 记录解密失败");
+    return n;
+}
+
+static int tls_key_iv(const u8 *secret, int suite, u8 *key, u8 *iv)
+{
+    int klen = tls13_suite_key_len(suite);
+
+    if (klen <= 0 || klen > TLS_KEY_LEN)
+        return -1;
+    if (expand_label("key", secret, TLS_KEY_LEN, 0, 0, key, klen) != 1)
+        return -1;
+    if (expand_label("iv", secret, TLS_KEY_LEN, 0, 0, iv, TLS_IV_LEN) != 1)
+        return -1;
+    return 1;
+}
+
+static int tls_transcript(Sha256 *st, u8 *out32)
+{
+    Sha256 copy = *st;
+
+    copy.final(out32);
+    return 1;
+}
+
+/* 从 hsbuf 里切一条完整握手消息；0 = 还不够，-1 = 格式错。 */
+static int tls_take_msg(u8 *buf, int *len, u8 *msg, int cap)
+{
+    TlsMsg m = { 0 };
+    int rc = 0;
+
+    if (*len < 4)
+        return 0;
+    rc = tls_msg_parse(buf, *len, &m);
+    if (rc != 1)
+        return rc < 0 ? -1 : 0;
+    if (m.total > cap)
+        return -1;
+    memcpy(msg, buf, (usize)m.total);
+    memmove(buf, buf + m.total, (usize)(*len - m.total));
+    *len -= m.total;
+    return m.total;
+}
+
+static int!error tls_handshake(TlsClient *c, const char *host,
+                               const char *sni, int check_cert)
+{
+    u8 priv[32] = { 0 };
+    u8 rnd[32] = { 0 };
+    u8 chbuf[4096] = { 0 };
+    u8 rec[TLS_MAX_RECORD] = { 0 };
+    u8 plain[16384] = { 0 };
+    u8 hsbuf[TLS_MAX_HANDSHAKE] = { 0 };
+    u8 msg[TLS_MAX_HANDSHAKE] = { 0 };
+    u8 shared[32] = { 0 };
+    u8 th[32] = { 0 };
+    u8 key[32] = { 0 };
+    u8 iv[12] = { 0 };
+    u8 cv[32] = { 0 };
+    u8 fin[64] = { 0 };
+    TlsHelloCfg cfg = { 0 };
+    TlsHello hello = { 0 };
+    Tls13Secrets sec = { 0 };
+    TlsCerts certs = { 0 };
+    TlsChain chain = { 0 };
+    Dh dh = { 0 };
+    Sha256 hash = { 0 };
+    int chn = 0;
+    int hslen = 0;
+    int got_sh = 0;
+    int got_fin = 0;
+    int have_cert = 0;
+    int n = 0;
+    int m = 0;
+    int inner = 0;
+    int rc = 0;
+
+    if (c == 0 || host == 0 || host[0] == 0)
+        return err(TLS_ARGS, "TLS 连接参数为空");
+    if (!rand_bytes(priv, (usize)sizeof priv)
+        || !rand_bytes(rnd, (usize)sizeof rnd))
+        return err(TLS_RAND, "取随机数失败");
+    dh.init(priv);
+    cfg.random = rnd;
+    cfg.sni = sni != 0 && sni[0] != 0 ? sni : host;
+    cfg.alpn = "http/1.1";
+    cfg.key_share = dh.public_key();
+    cfg.key_share_len = 32;
+    cfg.ciphers[0] = 0x1301;
+    cfg.ciphers[1] = TLS13_CHACHA20;
+    cfg.cipher_count = 2;
+    chn = tls_client_hello_build(&cfg, chbuf, (int)sizeof chbuf);
+    if (chn <= 0)
+        return err(TLS_PROTO, "构造 ClientHello 失败");
+
+    c->tx.init();
+    c->rx.init();
+    hash.init();
+    hash.update(chbuf, (usize)chn);
+    m = c->tx.encode(TLS_CT_HANDSHAKE, chbuf, chn, rec, (int)sizeof rec);
+    if (m <= 0)
+        return err(TLS_PROTO, "ClientHello 编码失败");
+    if (c->sock.write_all(rec, m) != m)
+        return err(TLS_IO, "ClientHello 发送失败");
+
+    while (!got_sh || !got_fin) {
+        n = try tls_recv_plain(c, plain, (int)sizeof plain, &inner);
+        if (inner == 0)
+            return err(TLS_PROTO, "握手提前 EOF");
+        if (inner == TLS_CT_CCS)
+            continue;
+        if (inner != TLS_CT_HANDSHAKE)
+            return err(TLS_PROTO, "握手阶段收到非握手记录");
+        if (n > 0) {
+            if (hslen + n > (int)sizeof hsbuf)
+                return err(TLS_PROTO, "握手消息缓冲区溢出");
+            memcpy(hsbuf + hslen, plain, (usize)n);
+            hslen += n;
+        }
+        while (hslen > 0) {
+            m = tls_take_msg(hsbuf, &hslen, msg, (int)sizeof msg);
+            if (m == 0)
+                break;
+            if (m < 0)
+                return err(TLS_PROTO, "握手消息格式错");
+            if (msg[0] == TLS_HS_SERVER_HELLO) {
+                if (got_sh)
+                    return err(TLS_PROTO, "重复 ServerHello");
+                if (tls_hello_parse(msg + 4, m - 4, &hello, 1) != 1)
+                    return err(TLS_PROTO, "ServerHello 解析失败");
+                if (hello.is_hrr)
+                    return err(TLS_PROTO, "收到 HelloRetryRequest");
+                if (tls13_suite_key_len(hello.suite) == 0)
+                    return err(TLS_SUITE, "服务器选了未实现的套件");
+                hash.update(msg, (usize)m);
+                if (!hello.has_keyshare || hello.key_share_len != 32
+                    || !dh.agree(shared, hello.key_share, hello.key_share_len))
+                    return err(TLS_PROTO, "ECDHE 共享密钥失败");
+                rc = tls_transcript(&hash, th);
+                if (rc < 1
+                    || tls13_hs_secrets(&sec, hello.suite, shared, 32, th,
+                                        32) != 1)
+                    return err(TLS_PROTO, "握手套件派生失败");
+                if (tls_key_iv(sec.c_hs, hello.suite, key, iv) != 1
+                    || c->tx.set_suite_key(hello.suite, key, iv) != 1)
+                    return err(TLS_PROTO, "client 握手密钥失败");
+                if (tls_key_iv(sec.s_hs, hello.suite, key, iv) != 1
+                    || c->rx.set_suite_key(hello.suite, key, iv) != 1)
+                    return err(TLS_PROTO, "server 握手密钥失败");
+                got_sh = 1;
+                continue;
+            }
+            if (!got_sh)
+                return err(TLS_PROTO, "ServerHello 之前收到其它握手消息");
+            if (msg[0] == TLS_HS_FINISHED) {
+                if (m < 4 + 32)
+                    return err(TLS_PROTO, "Finished 长度不对");
+                rc = tls_transcript(&hash, th);
+                if (rc < 1
+                    || tls13_finished_verify(sec.s_hs, th, 32, cv) != 1)
+                    return err(TLS_PROTO, "server Finished 计算失败");
+                if (memcmp(cv, msg + 4, 32) != 0)
+                    return err(TLS_PROTO, "server Finished 校验失败");
+                hash.update(msg, (usize)m);
+                got_fin = 1;
+                continue;
+            }
+            if (msg[0] == TLS_HS_CERTIFICATE) {
+                if (tls_certs_parse(msg + 4, m - 4, &certs) > 0) {
+                    have_cert = 1;
+                    if (check_cert
+                        && tls_chain_check(&chain, &certs,
+                                           sni != 0 ? sni : host,
+                                           (i64)time(0), 0, 0) != 1)
+                        return err(TLS_VERIFY, "证书链结构校验失败");
+                }
+                hash.update(msg, (usize)m);
+                continue;
+            }
+            hash.update(msg, (usize)m);
+        }
+    }
+    if (!got_sh || !got_fin)
+        return err(TLS_PROTO, "握手没有完成");
+    rc = tls_transcript(&hash, th);
+    if (rc < 1 || tls13_app_secrets(&sec, th, 32) != 1)
+        return err(TLS_PROTO, "应用密钥派生失败");
+    if (tls_key_iv(sec.c_hs, hello.suite, key, iv) != 1
+        || tls13_finished_verify(sec.c_hs, th, 32, cv) != 1)
+        return err(TLS_PROTO, "client Finished 计算失败");
+    m = tls_msg_put(fin, (int)sizeof fin, TLS_HS_FINISHED, cv, 32);
+    if (m <= 0)
+        return err(TLS_PROTO, "client Finished 构造失败");
+    n = c->tx.encode(TLS_CT_HANDSHAKE, fin, m, rec, (int)sizeof rec);
+    if (n <= 0 || c->sock.write_all(rec, n) != n)
+        return err(TLS_IO, "client Finished 发送失败");
+    if (tls_key_iv(sec.c_ap, hello.suite, key, iv) != 1
+        || c->tx.set_suite_key(hello.suite, key, iv) != 1)
+        return err(TLS_PROTO, "client 应用密钥失败");
+    if (tls_key_iv(sec.s_ap, hello.suite, key, iv) != 1
+        || c->rx.set_suite_key(hello.suite, key, iv) != 1)
+        return err(TLS_PROTO, "server 应用密钥失败");
+    c->suite = hello.suite;
+    c->ready = 1;
+    return 0;
+}
+
+int!error tls_connect(TlsClient *c, const char *host, int port,
+                      const char *sni, int check_cert)
+{
+    if (c == 0 || host == 0 || host[0] == 0 || port <= 0)
+        return err(TLS_ARGS, "TLS 连接参数为空");
+    memset(c, 0, sizeof *c);
+    c->sock = tcp_connect(host, port, 5000);
+    if (!c->sock.ok())
+        return err(TLS_IO, "TCP 连接失败");
+    errdefer c->sock.close_socket();
+    return try tls_handshake(c, host, sni, check_cert);
+}
+
+/* 先向 HTTP 代理发 CONNECT 建隧道，再在隧道上做 TLS 握手。 */
+int!error tls_connect_tunnel(TlsClient *c, const char *proxy_host,
+                             int proxy_port, const char *host, int port,
+                             const char *sni, int check_cert)
+{
+    char req[768] = { 0 };
+    char buf[1024] = { 0 };
+    int reqlen = 0;
+    int got = 0;
+    int r = 0;
+
+    if (c == 0 || proxy_host == 0 || proxy_host[0] == 0
+        || proxy_port <= 0 || host == 0 || host[0] == 0 || port <= 0)
+        return err(TLS_ARGS, "TLS 隧道参数为空");
+    memset(c, 0, sizeof *c);
+    c->sock = tcp_connect(proxy_host, proxy_port, 5000);
+    if (!c->sock.ok())
+        return err(TLS_IO, "代理连接失败");
+    errdefer c->sock.close_socket();
+    reqlen = snprintf(req, sizeof req,
+                      "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n",
+                      host, port, host, port);
+    if (reqlen <= 0 || reqlen >= (int)sizeof req)
+        return err(TLS_ARGS, "CONNECT 请求太大");
+    if (c->sock.write_all(req, reqlen) != reqlen)
+        return err(TLS_IO, "CONNECT 发送失败");
+    while (got < (int)sizeof buf - 1) {
+        r = c->sock.read_bytes(buf + got, 1);
+        if (r <= 0)
+            break;
+        got++;
+        if (got >= 4 && memcmp(buf + got - 4, "\r\n\r\n", 4) == 0)
+            break;
+    }
+    if (got < 12 || memcmp(buf, "HTTP/1.", 7) != 0 || buf[9] != '2')
+        return err(TLS_IO, "代理 CONNECT 未成功");
+    return try tls_handshake(c, host, sni, check_cert);
+}
+
+int!error tls_write(TlsClient *c, const void *p, int n)
+{
+    const u8 *src = (const u8 *)p;
+    u8 rec[TLS_MAX_RECORD] = { 0 };
+    int off = 0;
+
+    if (c == 0 || !c->ready || (!p && n > 0))
+        return err(TLS_ARGS, "TLS 连接未就绪");
+    while (off < n) {
+        int chunk = n - off;
+        int m = 0;
+
+        if (chunk > 16384)
+            chunk = 16384;
+        m = c->tx.encode(TLS_CT_APPDATA, src + off, chunk, rec,
+                         (int)sizeof rec);
+        if (m <= 0 || c->sock.write_all(rec, m) != m)
+            return err(TLS_IO, "TLS 写入失败");
+        off += chunk;
+    }
+    return n;
+}
+
+int!error tls_read(TlsClient *c, void *p, int cap)
+{
+    u8 *dst = (u8 *)p;
+
+    if (c == 0 || !c->ready || !p || cap < 0)
+        return err(TLS_ARGS, "TLS 连接未就绪");
+    while (c->poff >= c->plen) {
+        int inner = 0;
+        int n = try tls_recv_plain(c, c->plain, (int)sizeof c->plain,
+                                   &inner);
+        if (inner == 0)
+            return 0;               /* 对端直接关闭（没有 close_notify） */
+        if (inner == TLS_CT_APPDATA) {
+            c->plen = n;
+            c->poff = 0;
+            break;
+        }
+        if (inner == TLS_CT_HANDSHAKE)
+            continue;               /* NewSessionTicket 等 */
+        if (inner == TLS_CT_CCS)
+            continue;
+        if (inner == TLS_CT_ALERT) {
+            if (n >= 2 && c->plain[1] == 0)
+                return 0;           /* close_notify */
+            return err(TLS_PROTO, "服务器发来加密 alert");
+        }
+        return err(TLS_PROTO, "收到非应用数据记录");
+    }
+    n = c->plen - c->poff;
+    if (n > cap)
+        n = cap;
+    memcpy(dst, c->plain + c->poff, (usize)n);
+    c->poff += n;
+    return n;
+}
+
+void tls_close(TlsClient *c)
+{
+    if (c != 0) {
+        c->sock.close_socket();
+        c->ready = 0;
+    }
+}
+
+test "ZZTLS client hello" {
+    u8 priv[32] = { 0 };
+    u8 rnd[32] = { 0 };
+    u8 out[2048] = { 0 };
+    TlsHelloCfg cfg = { 0 };
+    TlsHello h = { 0 };
+    Dh dh = { 0 };
+    int n = 0;
+
+    for (int i = 0; i < 32; i++) {
+        priv[i] = (u8)(i + 1);
+        rnd[i] = (u8)(0x40 + i);
+    }
+    dh.init(priv);
+    cfg.random = rnd;
+    cfg.sni = "example.com";
+    cfg.alpn = "http/1.1";
+    cfg.key_share = dh.public_key();
+    cfg.key_share_len = 32;
+    cfg.ciphers[0] = 0x1301;
+    cfg.ciphers[1] = TLS13_CHACHA20;
+    cfg.cipher_count = 2;
+    n = tls_client_hello_build(&cfg, out, (int)sizeof out);
+    if (n <= 4 || out[0] != TLS_HS_CLIENT_HELLO)
+        return err(1, "ClientHello 头不对");
+    if (tls_hello_parse(out + 4, n - 4, &h, 0) != 1)
+        return err(2, "ClientHello 解析失败");
+    if (h.cipher_count != 2 || h.ciphers[0] != 0x1301
+        || h.ciphers[1] != TLS13_CHACHA20)
+        return err(3, "套件列表不对");
+    if (!h.has_keyshare || h.key_share_len != 32)
+        return err(4, "key_share 不对");
+}

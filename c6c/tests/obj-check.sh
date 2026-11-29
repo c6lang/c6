@@ -164,5 +164,20 @@ else
     bad "-c 多输入以退出码 2 拒绝" "退出码 $rc：$(cat "$WORK/two.log")"
 fi
 
+# --- 6. 具名数据段（initcall / init.setup）：f236521 / c7cd986 ---
+cat > "$WORK/secs.c6" <<'SEOF'
+struct ip { unsigned long a; };
+static struct ip ic __attribute__((section(".initcall1.init"))) = {1};
+static struct ip st __attribute__((section(".init.setup"))) = {2};
+int main(void) { return 0; }
+SEOF
+"$C6C" -c "$WORK/secs.c6" -o "$WORK/secs.o" >/dev/null 2>"$WORK/secs.err"
+if readelf -S "$WORK/secs.o" 2>/dev/null | grep -q '\.initcall1\.init' && \
+   readelf -S "$WORK/secs.o" 2>/dev/null | grep -q '\.init\.setup'; then
+    ok "具名段 .initcall*.init / .init.setup 发射"
+else
+    bad "具名段 .initcall*.init / .init.setup 发射" "$(cat "$WORK/secs.err")"
+fi
+
 echo "c6c -c（ET_REL）回归：通过 $pass / 失败 $fail"
 [ "$fail" -eq 0 ]

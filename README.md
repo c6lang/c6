@@ -101,7 +101,7 @@ tcc 形态的 `C6_EXT` 只决定「编译器有没有这套扩展」：不定义
 
 ```sh
 # 1. 配置（只有第一次需要；默认只构建自举编译器 c6c，不编译 tcc）
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr
+cmake -S . -B build   # 默认装到 ~/.local/bin；系统安装加 -DCMAKE_INSTALL_PREFIX=/usr
 
 # 2. 构建（stage0 是宿主 C 编译器，产物 c6c/build/c6c）
 cmake --build build --parallel
@@ -174,15 +174,17 @@ ctest --test-dir build --rerun-failed --output-on-failure       # 只重跑失�
 `build/Testing/Temporary/`。
 
 所有编译参数都从 c6 侧传进去（安装目录与 `CONFIG_x=y` 开关、`EXTRA-DEFS` /
-`CFLAGS` / `VAR=...`）。`tcc/` 里新增的是 `tcc/CMakeLists.txt` 与 `tcc/cmake/` 下的
+`CFLAGS` / `VAR=...`）。默认安装前缀是 `$HOME/.local`，可执行文件落 `~/.local/bin/`；
+显式 `-DCMAKE_INSTALL_PREFIX=/usr`（打包与 CI 用的就是它）或同名环境变量优先。
+`tcc/` 里新增的是 `tcc/CMakeLists.txt` 与 `tcc/cmake/` 下的
 两个模板（配置层），以及由它们生成的 `config.mak` / `config.h` / `config.texi` 和
 构建产物；生成文件本来就在 `tcc/.gitignore` 里。
 
 ```sh
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr
+cmake -S . -B build   # 默认前缀 ~/.local（可执行文件落 ~/.local/bin）
 cmake --build build --parallel
 ctest --test-dir build -L daily --output-on-failure
-DESTDIR="$PWD/pkg" cmake --install build   # 打包；直接装系统则去掉 DESTDIR
+DESTDIR="$PWD/pkg" cmake --install build   # 打包；去掉 DESTDIR 就直接装到 ~/.local
 ```
 
 以下参数在默认（c6c）构建里生效：
@@ -380,7 +382,7 @@ yay -Syu c6
 ## 构建与验证
 
 ```sh
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr
+cmake -S . -B build   # 默认装到 ~/.local/bin；系统安装加 -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build build --parallel                  # 默认构建：自举编译器 c6c
 cmake --build build --target fast              # c6c 快速门禁 ≈40 s（含外部语料）
 cmake --build build --target check-all-c6c     # c6c 全量门禁 ≈4 min（Linux 内核编译另跑）

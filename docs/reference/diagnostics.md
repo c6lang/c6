@@ -1,4 +1,4 @@
-# 诊断码参考（C1–C134）
+# 诊断码参考（C1–C138）
 
 > **状态**：现行规范 · **索引**：[文档索引](../README.md) · **语法**：[grammar.md](grammar.md) · **设计**：[plan.md](../design/plan.md) · **实现状态**：[status.md](../history/status.md)
 >
@@ -140,6 +140,10 @@
 | C132 | `expr` 宏的体必须是一个表达式（结尾允许一个 `;`） | `an 'expr' macro body is one expression: use a 'stmt' macro and '({ ... })' for statements`；`an 'expr' macro needs an expression in its body` |
 | C133 | `##` 不能落在宏体的两端；`__local` 后面必须是标识符，且不能被 `#` / `##` 碰 | `'##' cannot appear at either end of a macro body`；`'__local' must be followed by an identifier`；`cannot apply '#' or '##' to a '__local' name` |
 | C134 | `#macro` 指令已删除，宏改写成文件作用域的声明形式 | `'#macro' is gone: write 'stmt name(expr a, ident n) { ... }' instead (the leading role says how the expansion is used)` |
+| C135 | `goto` 的出口清理必须和它实际退出的作用域对得上：前向 `goto` 跳到仍在某个作用域里的标号时，编译器会提前执行该作用域尚未退出的 `defer`/`cleanup`（块真正退出时还会再跑一次）；这种情形明确报错，不静默错编译。把标号挪出那个作用域，或改用 `break`/`continue` | `'goto %s' would run 'defer'/'cleanup' for a scope it does not leave; move the label out of that scope or use 'break'/'continue'` |
+| C136 | GNU 计算 `goto *expr` 的目标运行期才定，静态无从展开出口清理；块作用域里还有活动的 `defer`/`cleanup`（含托管值的释放）时拒绝它。函数作用域的 `defer` 不受影响（`goto *` 不离开函数，清理由 `return` 管） | `'goto *' skips 'defer'/'cleanup' of the enclosing scope; not supported while a block-scoped cleanup is active (move the 'defer' to function scope or use a named 'goto')` |
+| C137 | 函数里引用过的标号（`goto`、`&&label`、`asm goto` 的标号段）必须在同一函数里有定义；引用而不定义是错误（否则后端会把没 emit 的 id 当成还没回填，跳到 0 或上一代同 id 的偏移） | `label '%s' used but not defined` |
+| C138 | 标号不能定义在 `defer` 体里：defer 体的 IR 会被抄到每条出口、副本里的标号由 `defer_map_label` 重新编号，主 IR 里没有该标号，外部 `goto` 跳进来会落到从未 emit 的 id 上。`goto` 本来就不许写在 defer 体里（C11），标号一并禁止 | `a label cannot be defined inside a 'defer' body` |
 
 （闭包的 C90–C98 见 [closure-design.md](../design/closure-design.md) §9，消息与
 `tccgen.c` 同步落地；C80 在 V2 下只剩「没有按值捕获、却引用了块作用域名字」

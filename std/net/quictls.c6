@@ -88,9 +88,9 @@ enum Error { OK = 0, PARSE = 1, INVAL = 2, RANGE = 3, VERSION = 4, CIPHER = 5,
 /* 组与签名算法 */
 #define TLS_GROUP_X25519           0x001d
 #define TLS_GROUP_SECP256R1        0x0017
-#define TLS_SIG_RSA_PSS_SHA256     0x0403
+#define TLS_SIG_RSA_PSS_SHA256     0x0804
 #define TLS_SIG_RSA_PKCS1_SHA256   0x0401
-#define TLS_SIG_ECDSA_P256_SHA256  0x0503
+#define TLS_SIG_ECDSA_P256_SHA256  0x0403
 #define TLS_SIG_ED25519            0x0807
 
 /* 密码套件 */
@@ -350,7 +350,8 @@ int tls_client_hello_body(const TlsHelloCfg *cfg, void *out, int cap)
     }
     {                                           /* signature_algorithms */
         static const int sigs[] = {
-            TLS_SIG_RSA_PSS_SHA256, TLS_SIG_RSA_PKCS1_SHA256, TLS_SIG_ED25519
+            TLS_SIG_RSA_PSS_SHA256, TLS_SIG_ECDSA_P256_SHA256,
+            TLS_SIG_RSA_PKCS1_SHA256, TLS_SIG_ED25519
         };
         int b = 0;
 

@@ -56,6 +56,9 @@ ctest --test-dir build -L c6c -LE perf --output-on-failure   # 验收 (1)(2)(3)
 ctest --test-dir build -L perf --output-on-failure           # 验收 (4) 性能/内存
 ```
 
+`c6c` 和 `libc6c.o` 是两个独立的编译节点，`--parallel` 会同时跑；
+`libc6c.so` 直接从同一个 `-fPIC` 对象链接，不再把单 TU 重编第二遍。
+
 细到单条闸门也是 target（以前 `make -C c6c <目标>` 的那些名字，现在都是 CMake
 target；`cmake --build build --target help` 能列全）：
 

@@ -32,6 +32,32 @@ static @R pass_through(@R p)
     return p;
 }
 
+/* 两条出口：一条把局部引用交出去，一条正常返回 NULL。清理计划不同
+ * （前者跳过局部量那一份释放体），不能合并成同一条链。 */
+static @R take_or_null(int x)
+{
+    @R p = new R;
+    p->v = 9;
+    if (x)
+        return p;
+    return NULL;
+}
+
+/* 两条出口都不转移：清理链里带着两个托管局部量的释放体，可以共用 */
+static int mgd_multi(int x)
+{
+    @R a = new R;
+    @R b = new R;
+
+    a->v = 3;
+    b->v = 4;
+    if (x == 1)
+        return __c6_gc_refcount(a);
+    if (x == 2)
+        return __c6_gc_refcount(b);
+    return 0;
+}
+
 test "新建对象返回：调用者拿到计数 1" {
     {
         @R r = fresh();
@@ -88,4 +114,35 @@ test "多次调用不累积计数" {
     }
     if (__c6_gc_refcount(s->r) != 1)
         return err(2, "循环结束后计数没有回到 1");
+}
+
+test "转移与不转移的两条出口各走各的清理" {
+    @R a = take_or_null(1);
+    if (a->v != 9)
+        return err(1, "转移出口的返回值不对");
+    if (__c6_gc_refcount(a) != 1)
+        return err(2, "转移出口没有把局部量那一份交出来");
+    if (__c6_gc_live() != 1)
+        return err(3, "转移出口多留了一个引用");
+
+    @R b = take_or_null(0);
+    if (b != NULL)
+        return err(4, "不转移出口应当返回 NULL");
+    if (__c6_gc_live() != 1)
+        return err(5, "不转移出口没有释放局部量");
+}
+
+test "托管局部量的释放体可以共用一条清理链" {
+    if (mgd_multi(1) != 1)
+        return err(1, "第一条出口的返回值不对");
+    if (__c6_gc_live() != 0)
+        return err(2, "第一条出口没有释放完局部量");
+    if (mgd_multi(2) != 1)
+        return err(3, "第二条出口的返回值不对");
+    if (__c6_gc_live() != 0)
+        return err(4, "第二条出口没有释放完局部量");
+    if (mgd_multi(0) != 0)
+        return err(5, "末尾出口的返回值不对");
+    if (__c6_gc_live() != 0)
+        return err(6, "末尾出口没有释放完局部量");
 }

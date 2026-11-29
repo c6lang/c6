@@ -73,6 +73,7 @@ static long c6c_sys_errno(long r)
 #define C6C_SYS_NICE 34
 #define C6C_SYS_DUP 32
 #define C6C_SYS_DUP2 33
+#define C6C_SYS_PIPE 22
 
 static long c6c_sys1(long nr, long a)
 {
@@ -635,7 +636,10 @@ struct c6c_pollfd {
  *
  * 没有对应 C6Co 的任务（老口径：任务体在创建时同步跑完）照旧按"已结束"处理。
  */
-#define C6_CO_STACK (64 * 1024)
+/* 1 MiB：协程里可能有同步的重活（TUI 的 fork 子进程在协程栈上继续跑
+ * agent）。64 KiB 时 longcode 的 AGENT 初始化快照就会踩穿栈边界，见
+ * tests/async_frame.c6 的 128 KiB 局部数组用例。 */
+#define C6_CO_STACK (1024 * 1024)
 
 typedef struct C6Co {
     struct C6Co *resumer;       /* 谁把我恢复起来的（让出时交回给它） */
@@ -1752,6 +1756,59 @@ void *realloc(void *old, long n)
     return p;
 }
 
+#ifndef FNM_NOMATCH
+#define FNM_NOMATCH 1
+#endif
+
+/* fnmatch：POSIX 通配（*、?、[set]、反斜杠转义）。modpost 用它把
+ * 命令行传进来的 alias pattern 和符号别名匹配（flags 恒为 0）。
+ * 这里实现无 FNM_PATHNAME 语义的基础形态——c6c 的 host tool 只需要这些。 */
+static int c6c_fnm_class(const char **pp, int c)
+{
+    const char *p = *pp + 1;
+    int neg = 0, hit = 0;
+
+    if (*p == '!' || *p == '^') { neg = 1; p++; }
+    if (*p == ']') { if (c == ']') hit = 1; p++; }
+    for (; *p && *p != ']'; p++) {
+        if (p[1] == '-' && p[2] && p[2] != ']') {
+            if (c >= (unsigned char)*p && c <= (unsigned char)p[2]) hit = 1;
+            p += 2;
+        } else if ((unsigned char)*p == (unsigned char)c) {
+            hit = 1;
+        }
+    }
+    if (*p == ']') p++;
+    *pp = p;
+    return neg ? !hit : hit;
+}
+
+int fnmatch(const char *pat, const char *str, int flags)
+{
+    (void)flags;                       /* modpost 只传 0 */
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (!*pat) return 0;
+            for (; *str; str++)
+                if (!fnmatch(pat, str, flags)) return 0;
+            return FNM_NOMATCH;
+        }
+        if (!*str) return FNM_NOMATCH;
+        if (*pat == '?') { pat++; str++; continue; }
+        if (*pat == '[') {
+            const char *q = pat;
+
+            if (!c6c_fnm_class(&q, (unsigned char)*str)) return FNM_NOMATCH;
+            pat = q; str++; continue;
+        }
+        if (*pat == '\\' && pat[1]) pat++;
+        if (*pat != *str) return FNM_NOMATCH;
+        pat++; str++;
+    }
+    return *str ? FNM_NOMATCH : 0;
+}
+
 /* ---------- string.h ---------- */
 void *memcpy(void *dst, const void *src, long n)
 {
@@ -2673,12 +2730,27 @@ int fputs(const char *s, void *f)
     return (int)c6c_sys3(C6C_SYS_WRITE, fd, (long)s, c6c_strlen(s));
 }
 
+/* FILE* 在本运行时就是 fd（见 fopen），没有标准库那套 FILE 结构。
+ * host tool（scripts/kallsyms.c 等）普遍写 `while (!feof(fp))`，
+ * 而 feof 以前恒返回 0，导致死循环。这里按 fd 记一张 EOF 位表：
+ * 任何读真正读到文件尾（read 返回 0）就置位，feof 查询，clearerr 清。 */
+#define C6C_EOF_NFD 256
+static unsigned char c6c_eof_flags[C6C_EOF_NFD];
+
+static void c6c_eof_set(int fd)
+{
+    if (fd >= 0 && fd < C6C_EOF_NFD)
+        c6c_eof_flags[fd] = 1;
+}
+
 int fgetc(void *f)
 {
     char b[1] = {0};
 
-    if (c6c_sys3(C6C_SYS_READ, (long)f, (long)b, 1) != 1)
+    if (c6c_sys3(C6C_SYS_READ, (long)f, (long)b, 1) != 1) {
+        c6c_eof_set((int)(long)f);
         return -1;
+    }
     return (int)(unsigned char)b[0];
 }
 
@@ -2708,8 +2780,10 @@ char *fgets(char *buf, int n, void *f)
     char ch[1] = {0};
 
     while (i < n - 1) {
-        if (c6c_sys3(C6C_SYS_READ, (long)f, (long)ch, 1) != 1)
+        if (c6c_sys3(C6C_SYS_READ, (long)f, (long)ch, 1) != 1) {
+            c6c_eof_set((int)(long)f);
             break;
+        }
         buf[i] = ch[0];
         i++;
         if (ch[0] == '\n')
@@ -2719,6 +2793,63 @@ char *fgets(char *buf, int n, void *f)
     if (i == 0)
         return 0;
     return buf;
+}
+
+/* POSIX getline：读到换行（含）或 EOF，必要时扩容。内核 host tool
+ * scripts/kallsyms.c 用它逐行读符号表；c6c 以前没有，编译该工具报
+ * "未声明的标识符 'getline'"。
+ * 注意不能用 realloc 扩容——本运行时的 realloc 会旧按新尺寸拷贝
+ * （见上），读越界；这里每次新分配一块、只拷已用的 len 字节。 */
+long getline(char **lineptr, size_t *n, void *f)
+{
+    char *buf = *lineptr;
+    long cap = (long)*n;
+    long len = 0;
+    int c = 0;
+
+    if (!buf || cap <= 0) {
+        cap = 120;
+        buf = malloc(cap);
+        if (!buf)
+            return -1;
+    }
+    while ((c = fgetc(f)) != -1) {
+        if (len + 1 >= cap) {
+            long ncap = cap * 2;
+            char *nb = malloc(ncap);
+            long i = 0;
+
+            if (!nb)
+                return -1;
+            for (i = 0; i < len; i++)
+                nb[i] = buf[i];
+            buf = nb;
+            cap = ncap;
+        }
+        buf[len++] = (char)c;
+        if (c == '\n')
+            break;
+    }
+    if (len == 0) {
+        if (!*lineptr)
+            free(buf);
+        return -1;
+    }
+    if (len + 1 >= cap) {
+        char *nb = malloc(len + 1);
+        long i = 0;
+
+        if (!nb)
+            return -1;
+        for (i = 0; i < len; i++)
+            nb[i] = buf[i];
+        buf = nb;
+        cap = len + 1;
+    }
+    buf[len] = 0;
+    *lineptr = buf;
+    *n = (size_t)cap;
+    return len;
 }
 
 int remove(const char *path)
@@ -2757,9 +2888,82 @@ void *fopen(const char *path, const char *mode)
     return (void *)fd;
 }
 
+/* popen/pclose：host tools（scripts/kconfig/preprocess.c）要用。
+ * 运行时没有 FILE 结构（FILE* 就是 fd），所以 pclose 需要记 pid：
+ * 用一张"fd -> pid"小表把 popen 起的子进程关联起来。 */
+static int c6c_popen_fd[C6C_EOF_NFD];
+static int c6c_popen_pid[C6C_EOF_NFD];
+
+void *popen(const char *cmd, const char *mode)
+{
+    int pfd[2] = {0, 0};
+    int rdp = 0;
+    long pid = 0;
+
+    if (!cmd || !mode)
+        return 0;
+    rdp = (mode[0] == 'r');
+    if (c6c_sys1(C6C_SYS_PIPE, (long)pfd) < 0)
+        return 0;
+    pid = c6c_sys1(C6C_SYS_FORK, 0);
+    if (pid < 0) {
+        (void)c6c_sys1(C6C_SYS_CLOSE, (long)pfd[0]);
+        (void)c6c_sys1(C6C_SYS_CLOSE, (long)pfd[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        /* 子进程：把管道一端接到 stdin/stdout，执行 /bin/sh -c cmd */
+        char *argv[4];
+
+        if (rdp) {
+            (void)c6c_sys2(C6C_SYS_DUP2, (long)pfd[1], 1);
+        } else {
+            (void)c6c_sys2(C6C_SYS_DUP2, (long)pfd[0], 0);
+        }
+        (void)c6c_sys1(C6C_SYS_CLOSE, (long)pfd[0]);
+        (void)c6c_sys1(C6C_SYS_CLOSE, (long)pfd[1]);
+        argv[0] = (char *)"sh";
+        argv[1] = (char *)"-c";
+        argv[2] = (char *)cmd;
+        argv[3] = 0;
+        (void)c6c_sys3(59 /* execve */, (long)"/bin/sh", (long)argv, (long)environ);
+        c6c_sys1(C6C_SYS_EXIT, 127);
+    }
+    (void)c6c_sys1(C6C_SYS_CLOSE, (long)(rdp ? pfd[1] : pfd[0]));
+    if (rdp ? pfd[0] : pfd[1] < C6C_EOF_NFD) {
+        int keep = rdp ? pfd[0] : pfd[1];
+
+        c6c_popen_fd[keep] = 1;
+        c6c_popen_pid[keep] = (int)pid;
+    }
+    return (void *)(long)(rdp ? pfd[0] : pfd[1]);
+}
+
+int pclose(void *f)
+{
+    int fd = (int)(long)f;
+    int pid = 0;
+    long st = 0;
+
+    if (fd >= 0 && fd < C6C_EOF_NFD && c6c_popen_fd[fd]) {
+        pid = c6c_popen_pid[fd];
+        c6c_popen_fd[fd] = 0;
+    }
+    (void)fclose(f);
+    if (pid <= 0)
+        return -1;
+    (void)c6c_sys4(C6C_SYS_WAIT4, (long)pid, (long)&st, 0, 0);
+    return (int)((st >> 8) & 0xff);
+}
+
 int fclose(void *f)
 {
-    return (int)c6c_sys1(C6C_SYS_CLOSE, (long)f);
+    int fd = (int)(long)f;
+    int r = (int)c6c_sys1(C6C_SYS_CLOSE, (long)f);
+
+    if (fd >= 0 && fd < C6C_EOF_NFD)
+        c6c_eof_flags[fd] = 0;
+    return r;
 }
 
 long fread(void *buf, long size, long n, void *f)
@@ -2767,8 +2971,10 @@ long fread(void *buf, long size, long n, void *f)
     long want = size * n;
     long got = c6c_sys3(C6C_SYS_READ, (long)f, (long)buf, want);
 
-    if (got <= 0)
+    if (got <= 0) {
+        c6c_eof_set((int)(long)f);
         return 0;
+    }
     return got / size;
 }
 
@@ -5063,13 +5269,19 @@ int ferror(void *f)
 
 int feof(void *f)
 {
-    (void)f;
+    int fd = (int)(long)f;
+
+    if (fd >= 0 && fd < C6C_EOF_NFD)
+        return c6c_eof_flags[fd] != 0;
     return 0;
 }
 
 void clearerr(void *f)
 {
-    (void)f;
+    int fd = (int)(long)f;
+
+    if (fd >= 0 && fd < C6C_EOF_NFD)
+        c6c_eof_flags[fd] = 0;
 }
 
 int fileno(void *f)

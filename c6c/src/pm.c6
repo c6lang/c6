@@ -35,6 +35,10 @@
 #define PM_MAX_ARGS 256
 #define PM_PATH 512
 #define PM_FILE_CAP (1024 * 1024)
+/* --modules：按模块并行 + 内容寻址缓存的规模上限（import 图实测 < 100 节点） */
+#define PM_MOD_MAX 256
+#define PM_MOD_DEP 24
+#define PM_MOD_JOBS_MAX 16
 
 typedef struct {
     char name[128];
@@ -78,6 +82,8 @@ typedef struct {
     int ndev_flag;
     char rel_flag[16][128];
     int nrel_flag;
+    /* build 模块并行的默认并发数；0 表示取 CPU 核数 */
+    int parallel;
 } PmProject;
 
 /* stage0（宿主 cc）没有 sys/wait.h 时不引整个头（c6c 自举的 #include 嵌套
@@ -685,6 +691,16 @@ static int pm_load_yaml(const char *path, PmProject *p)
             p->merge_c6 = (strcmp(v, "true") == 0 || strcmp(v, "yes") == 0
                         || strcmp(v, "on") == 0 || strcmp(v, "1") == 0);
             section = 0;
+        } else if (strncmp(t, "parallel:", 9) == 0) {
+            /* build 模块并行的默认并发度；-j 优先，越界值在这里夹住 */
+            char v[32] = {0};
+            pm_field(v, sizeof(v), t + 9);
+            p->parallel = atoi(v);
+            if (p->parallel < 1)
+                p->parallel = 1;
+            if (p->parallel > PM_MOD_JOBS_MAX)
+                p->parallel = PM_MOD_JOBS_MAX;
+            section = 0;
         } else if (strchr(t, ':') != (char *)0) {
             section = 0;          /* 未知顶层键：不要继承上一个列表 */
         }
@@ -1284,6 +1300,820 @@ static int pm_build(PmProject *p, const char *self, int force, int release,
         unlink(merged);            /* 成功失败都清，避免残留 */
     if (rc == 0)
         pm_fingerprint_write(p, release, manifest);
+    return rc;
+}
+
+
+/* ---- build --modules：按模块 DAG 并行编译 + 内容寻址缓存 ----
+ *
+ * 编译器侧契约（由 -c/--emit-iface/--use-iface 的改动提供，这里只按路径与
+ * 参数驱动，不依赖其内部实现）：
+ *   c6c -c --emit-iface=<iface>/<模块点分名转成 />.c6i --use-iface
+ *        -I <iface> <原有 -I> <flags> -o <obj>/<同名>.o <src>
+ * 导入 `.c6i` 取代文本展开，因此每个模块必须等它的依赖先产出接口。
+ * 默认 build 走本段；只有显式 --single 才走上面的单 TU 路径。
+ */
+#ifndef C6C_VERSION
+#define C6C_VERSION "unknown"
+#endif
+
+typedef struct {
+    char name[128];             /* 点分模块名，如 lc.tools.fs */
+    char src[PM_PATH];
+    char rel[PM_PATH];          /* 点分名换成 '/'，拼 iface/obj 路径 */
+    char obj[PM_PATH];
+    char iface[PM_PATH];
+    char log[PM_PATH];
+    int dep[PM_MOD_DEP];        /* 下标指向 PM_MODS.m[] */
+    int ndep;
+    int seq;                    /* 发现顺序：清单源在前 → 拓扑同层 tie-break */
+    int seen;                   /* import 扫描已做过 */
+    int state;                  /* 0 待跑 / 1 运行 / 2 成功 / 3 失败或跳过 */
+    int pid;
+    int rc;
+} PmModule;
+
+typedef struct {
+    PmModule m[PM_MOD_MAX];
+    int n;
+    int compiled;
+    int cached;
+    int skipped;
+    int failed;
+} PmMods;
+
+static PmMods PM_MODS;          /* 静态区：结构体很大，别放栈上 */
+static char PM_OBJDIR[PM_PATH];
+static char PM_IFACEDIR[PM_PATH];
+static char PM_CACHEDIR[PM_PATH];
+static char PM_LOGDIR[PM_PATH];
+static char PM_SRCBUF[PM_FILE_CAP];   /* 逐模块复用，扫描时不会递归重入 */
+
+static int pm_mod_default_jobs(void)
+{
+    long n = 1;
+#ifdef _SC_NPROCESSORS_ONLN
+    n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    if (n < 1)
+        n = 1;
+    if (n > PM_MOD_JOBS_MAX)
+        n = PM_MOD_JOBS_MAX;
+    return (int)n;
+}
+
+static double pm_mod_now(void)
+{
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+/* FNV-1a-64：内容寻址缓存的键；与 ir.c6/ldr.c6 同一个哈希族。 */
+static u64 pm_mod_hash_add(u64 h, const char *s, size_t n)
+{
+    size_t i = 0;
+    for (i = 0; i < n; i++) {
+        h ^= (u64)(unsigned char)s[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static u64 pm_mod_hash_str(u64 h, const char *s)
+{
+    return pm_mod_hash_add(h, s, strlen(s));
+}
+
+static u64 pm_mod_hash_file(u64 h, const char *path)
+{
+    unsigned char buf[4096] = {0};
+    FILE *fp = fopen(path, "rb");
+    size_t n = 0;
+    if (!fp)
+        return pm_mod_hash_str(h, "<c6cache:missing>");
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
+        h = pm_mod_hash_add(h, (const char *)buf, n);
+    fclose(fp);
+    return h;
+}
+
+static void pm_mod_rel(const char *name, char *out, size_t cap)
+{
+    size_t i = 0;
+    for (i = 0; name[i] && i + 1 < cap; i++)
+        out[i] = name[i] == '.' ? '/' : name[i];
+    out[i] = 0;
+}
+
+static void pm_mod_mkdir_parent(const char *path)
+{
+    char dir[PM_PATH] = {0};
+    char *slash = strrchr((char *)path, '/');
+    size_t n = 0;
+    if (!slash)
+        return;
+    n = (size_t)(slash - path);
+    if (n == 0 || n >= sizeof(dir))
+        return;
+    memcpy(dir, path, n);
+    dir[n] = 0;
+    pm_mkdir_p(dir);
+}
+
+static int pm_mod_find(const char *name)
+{
+    int i = 0;
+    for (i = 0; i < PM_MODS.n; i++)
+        if (strcmp(PM_MODS.m[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+static int pm_mod_add(const char *name, const char *src)
+{
+    int idx = pm_mod_find(name);
+    if (idx >= 0)
+        return idx;
+    if (!pm_safe_name(name) || strstr(name, "..") != (char *)0) {
+        fprintf(stderr, "c6c: build --modules: 非法模块名 %s\n", name);
+        return -1;
+    }
+    if (PM_MODS.n >= PM_MOD_MAX) {
+        fprintf(stderr, "c6c: build --modules: 模块数超过 %d\n", PM_MOD_MAX);
+        return -1;
+    }
+    idx = PM_MODS.n++;
+    memset(&PM_MODS.m[idx], 0, sizeof(PM_MODS.m[idx]));
+    snprintf(PM_MODS.m[idx].name, sizeof(PM_MODS.m[idx].name), "%s", name);
+    snprintf(PM_MODS.m[idx].src, sizeof(PM_MODS.m[idx].src), "%s", src);
+    pm_mod_rel(name, PM_MODS.m[idx].rel, sizeof(PM_MODS.m[idx].rel));
+    PM_MODS.m[idx].seq = idx;
+    return idx;
+}
+
+/* 清单里的 `src/lc/fs.c6` + include `src` → `lc.fs`；找不到 include 前缀
+ * 就把路径段用点连起来（main.c6 → main）。 */
+static void pm_mod_name_from_path(const PmProject *p, const char *src,
+                                  char *out, size_t cap)
+{
+    const char *base = (const char *)0;
+    size_t len = 0, i = 0, o = 0;
+    int j = 0;
+    for (j = 0; j < p->ninc; j++) {
+        const char *inc = pm_rel(p->inc[j]);
+        size_t n = strlen(inc);
+        if (n > 0 && strncmp(src, inc, n) == 0 && src[n] == '/') {
+            base = src + n + 1;
+            break;
+        }
+    }
+    if (!base)
+        base = pm_rel(src);
+    len = strlen(base);
+    if (len >= 3 && strcmp(base + len - 3, ".c6") == 0)
+        len -= 3;
+    for (i = 0; i < len && o + 1 < cap; i++) {
+        char c = base[i];
+        out[o++] = (c == '/' || c == '\\') ? '.' : c;
+    }
+    out[o] = 0;
+}
+
+static int pm_mod_resolve(const PmProject *p, const char *self,
+                          const char *name, char *out, size_t cap)
+{
+    char rel[PM_PATH] = {0};
+    char try[PM_PATH] = {0};
+    char root[PM_PATH] = {0};
+    const char *env = (const char *)0;
+    char *slash = (char *)0;
+    struct stat st = {0};
+    int i = 0;
+    pm_mod_rel(name, rel, sizeof(rel));
+    for (i = 0; i < p->ninc; i++) {
+        snprintf(try, sizeof(try), "%s/%s.c6", p->inc[i], rel);
+        if (stat(try, &st) == 0) {
+            snprintf(out, cap, "%s", try);
+            return 0;
+        }
+    }
+    env = getenv("C6_ROOT");
+    if (env && env[0]) {
+        snprintf(try, sizeof(try), "%s/std/%s.c6", env, rel);
+        if (stat(try, &st) == 0) {
+            snprintf(out, cap, "%s", try);
+            return 0;
+        }
+    }
+    /* 从 /proc/self/exe 的 .../c6/c6c/build/c6c 推回 .../c6，再找 std/。 */
+    if (self && self[0]) {
+        snprintf(root, sizeof(root), "%s", self);
+        slash = strrchr(root, '/');
+        if (slash) {
+            *slash = 0;
+            slash = strrchr(root, '/');
+            if (slash) {
+                *slash = 0;
+                slash = strrchr(root, '/');
+                if (slash) {
+                    *slash = 0;
+                    snprintf(try, sizeof(try), "%s/std/%s.c6", root, rel);
+                    if (stat(try, &st) == 0) {
+                        snprintf(out, cap, "%s", try);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    out[0] = 0;
+    return -1;
+}
+
+/* 扫一个模块的 import 行，登记依赖、把未见过的新模块追加到队尾。
+ * 与 src.c6 的改写规则一致：只看行首（跳过空白）的 `import `。 */
+static void pm_mod_scan(const PmProject *p, const char *self, int idx)
+{
+    char imps[PM_MOD_DEP][128] = {{0}};
+    int nimps = 0;
+    char path[PM_PATH] = {0};
+    char *q = (char *)0;
+    char *line = (char *)0;
+    int i = 0, j = 0, dup = 0;
+    if (pm_read_file(PM_MODS.m[idx].src, PM_SRCBUF, sizeof(PM_SRCBUF)) < 0) {
+        fprintf(stderr, "c6c: build --modules: 读不到 %s\n", PM_MODS.m[idx].src);
+        return;
+    }
+    q = PM_SRCBUF;
+    while ((line = pm_next_line(&q)) != (char *)0) {
+        char name[160] = {0};
+        char *s = line;
+        while (*s == ' ' || *s == '\t')
+            s++;
+        if (strncmp(s, "import ", 7) != 0)
+            continue;
+        s += 7;
+        i = 0;
+        while (*s && *s != ';' && *s != ' ' && *s != '\t' && i < 127)
+            name[i++] = *s++;
+        name[i] = 0;
+        if (!pm_safe_name(name) || strstr(name, "..") != (char *)0)
+            continue;
+        dup = 0;
+        for (j = 0; j < nimps; j++)
+            if (strcmp(imps[j], name) == 0) { dup = 1; break; }
+        if (dup)
+            continue;
+        if (nimps < PM_MOD_DEP)
+            snprintf(imps[nimps++], sizeof(imps[0]), "%s", name);
+    }
+    for (i = 0; i < nimps; i++) {
+        int di = pm_mod_find(imps[i]);
+        if (di < 0) {
+            if (pm_mod_resolve(p, self, imps[i], path, sizeof(path)) != 0) {
+                fprintf(stderr,
+                        "c6c: build --modules: %s 的 import %s 找不到源码\n",
+                        PM_MODS.m[idx].name, imps[i]);
+                continue;
+            }
+            di = pm_mod_add(imps[i], path);
+        }
+        if (di < 0)
+            continue;
+        if (PM_MODS.m[idx].ndep < PM_MOD_DEP)
+            PM_MODS.m[idx].dep[PM_MODS.m[idx].ndep++] = di;
+    }
+}
+
+/* Kahn 拓扑：所有依赖先出队；同层按发现顺序（即清单顺序）tie-break。 */
+static int pm_mod_topo(int *order, int cap)
+{
+    char done[PM_MOD_MAX] = {0};
+    int count = 0, i = 0, j = 0, best = -1;
+    while (count < PM_MODS.n && count < cap) {
+        best = -1;
+        for (i = 0; i < PM_MODS.n; i++) {
+            int ready = 1;
+            if (done[i])
+                continue;
+            for (j = 0; j < PM_MODS.m[i].ndep; j++) {
+                if (!done[PM_MODS.m[i].dep[j]]) { ready = 0; break; }
+            }
+            if (ready && (best < 0 || PM_MODS.m[i].seq < PM_MODS.m[best].seq))
+                best = i;
+        }
+        if (best < 0) {
+            fprintf(stderr, "c6c: build --modules: import 图有环，无法排序\n");
+            return -1;
+        }
+        done[best] = 1;
+        order[count++] = best;
+    }
+    return count;
+}
+
+/* 缓存键：编译器版本（版本号 + 二进制内容）+ 规范化 flags + 源内容 +
+ * 全部依赖接口内容。内容寻址，不看 mtime：还原源码后仍能命中。 */
+static u64 PM_SELF_HASH = 0;
+
+static u64 pm_mod_key(const PmProject *p, int release, int idx)
+{
+    u64 h = PM_SELF_HASH;
+    PmModule *m = &PM_MODS.m[idx];
+    int i = 0;
+    h = pm_mod_hash_str(h, C6C_VERSION);
+    h = pm_mod_hash_str(h, release ? "release" : "dev");
+    h = pm_mod_hash_str(h, "-c --emit-iface --use-iface");
+    for (i = 0; i < p->ninc; i++) {
+        h = pm_mod_hash_str(h, "I:");
+        h = pm_mod_hash_str(h, p->inc[i]);
+    }
+    for (i = 0; i < p->nflag; i++) {
+        h = pm_mod_hash_str(h, "F:");
+        h = pm_mod_hash_str(h, p->flag[i]);
+    }
+    for (i = 0; release ? 0 : i < p->ndev_flag; i++) {
+        h = pm_mod_hash_str(h, "D:");
+        h = pm_mod_hash_str(h, p->dev_flag[i]);
+    }
+    for (i = 0; !release ? 0 : i < p->nrel_flag; i++) {
+        h = pm_mod_hash_str(h, "R:");
+        h = pm_mod_hash_str(h, p->rel_flag[i]);
+    }
+    h = pm_mod_hash_str(h, "S:");
+    h = pm_mod_hash_file(h, m->src);
+    for (i = 0; i < m->ndep; i++) {
+        h = pm_mod_hash_str(h, "Iface:");
+        h = pm_mod_hash_file(h, PM_MODS.m[m->dep[i]].iface);
+    }
+    return h;
+}
+
+static void pm_mod_cache_path(int idx, const char *ext, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/%s%s", PM_CACHEDIR, PM_MODS.m[idx].rel, ext);
+}
+
+static int pm_mod_cache_hit(int idx, u64 key)
+{
+    char path[PM_PATH] = {0};
+    char text[64] = {0};
+    char want[64] = {0};
+    struct stat st = {0};
+    pm_mod_cache_path(idx, ".key", path, sizeof(path));
+    if (pm_read_file(path, text, sizeof(text)) < 0)
+        return 0;
+    pm_trim(text);
+    snprintf(want, sizeof(want), "%016llx", (unsigned long long)key);
+    if (strcmp(text, want) != 0)
+        return 0;
+    pm_mod_cache_path(idx, ".o", path, sizeof(path));
+    if (stat(path, &st) != 0)
+        return 0;
+    pm_mod_cache_path(idx, ".c6i", path, sizeof(path));
+    if (stat(path, &st) != 0)
+        return 0;
+    return 1;
+}
+
+static int pm_mod_cache_restore(int idx)
+{
+    char dst[PM_PATH] = {0};
+    char src[PM_PATH] = {0};
+    pm_mod_cache_path(idx, ".o", src, sizeof(src));
+    snprintf(dst, sizeof(dst), "%s", PM_MODS.m[idx].obj);
+    pm_mod_mkdir_parent(dst);
+    if (pm_copy_file(src, dst) != 0)
+        return 1;
+    pm_mod_cache_path(idx, ".c6i", src, sizeof(src));
+    snprintf(dst, sizeof(dst), "%s", PM_MODS.m[idx].iface);
+    pm_mod_mkdir_parent(dst);
+    if (pm_copy_file(src, dst) != 0)
+        return 1;
+    return 0;
+}
+
+/* 当前编译器 src.c6 仍把 `import a.b;` 改写成 `#include "a/b.c6"`：
+ * `--use-iface` 只用来给模块 .o 注入 rt 声明，并不改变 import 的查找后缀。
+ * 于是 -I PM_IFACEDIR 里只有 .c6i 时，消费者依旧文本展开整份依赖源码：
+ * 既把依赖的 test 块一起编进自己 .o（重复符号），又退化成每 TU 全树重编。
+ * 把生成的声明接口在同目录再落一份同名 .c6（内容一字不改），由于
+ * `-I PM_IFACEDIR` 排在项目 -I 之前，import 就会命中接口而不是源码。
+ * 缓存/编译成功后各调一次，依赖先于消费者产出接口，并发下也成立。 */
+static void pm_mod_iface_shadow(int idx)
+{
+    const char *iface = PM_MODS.m[idx].iface;
+    char dst[PM_PATH] = {0};
+    size_t n = strlen(iface);
+
+    if (n < 5 || n >= sizeof(dst))
+        return;
+    memcpy(dst, iface, n - 4);
+    memcpy(dst + n - 4, ".c6", 4);
+    pm_copy_file(iface, dst);
+}
+
+/* pp.c6 的 quoted #include 先找当前文件所在目录：直接编 src/lc/cfg.c6 时，
+ * `import lc.app;` 改写出的 "lc/app.c6" 会先命中 src/lc/app.c6 真源码，
+ * -I 里的接口影子根本轮不到。把主源临时拷到接口目录（文件名带下标，
+ * 不与任何 import 路径相撞）再编，相对路径就先命中同名的接口影子；
+ * 项目自己的 "lc/str.h" 等头文件仍由后面的 -I src 解析。 */
+static void pm_mod_stage_path(int idx, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/__pm_%d.c6", PM_IFACEDIR, idx);
+}
+
+static void pm_mod_cache_store(int idx, u64 key)
+{
+    char dst[PM_PATH] = {0};
+    char text[64] = {0};
+    struct stat st = {0};
+    /* 纯声明模块可能不出目标文件；缺产物的模块不进缓存，下次重编。 */
+    if (stat(PM_MODS.m[idx].obj, &st) != 0
+        || stat(PM_MODS.m[idx].iface, &st) != 0)
+        return;
+    pm_mod_cache_path(idx, ".o", dst, sizeof(dst));
+    pm_mod_mkdir_parent(dst);
+    if (pm_copy_file(PM_MODS.m[idx].obj, dst) != 0)
+        return;
+    pm_mod_cache_path(idx, ".c6i", dst, sizeof(dst));
+    pm_mod_mkdir_parent(dst);
+    if (pm_copy_file(PM_MODS.m[idx].iface, dst) != 0)
+        return;
+    pm_mod_cache_path(idx, ".key", dst, sizeof(dst));
+    pm_mod_mkdir_parent(dst);
+    snprintf(text, sizeof(text), "%016llx\n", (unsigned long long)key);
+    pm_write_text(dst, text);
+}
+
+/* 后台起一个编译子进程：输出收进每模块日志，避免 N 路并发把终端写花。 */
+static int pm_spawn_bg(char **av, const char *log, int *pid_out)
+{
+    int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int pid = 0;
+    if (fd < 0) {
+        fprintf(stderr, "c6c: 写不出 %s\n", log);
+        return -1;
+    }
+    fflush((FILE *)0);
+    pid = fork();
+    if (pid == 0) {
+        if (dup2(fd, 1) < 0 || dup2(fd, 2) < 0)
+            _exit(127);
+        close(fd);
+        execvp(av[0], av);
+        fprintf(stderr, "c6c: 无法执行 %s\n", av[0]);
+        _exit(127);
+    }
+    close(fd);
+    if (pid < 0) {
+        fprintf(stderr, "c6c: fork 失败\n");
+        return -1;
+    }
+    *pid_out = pid;
+    return 0;
+}
+
+static int pm_mod_launch(const PmProject *p, const char *self, int release,
+                         int idx, int *pid)
+{
+    char *av[PM_MAX_ARGS] = {(char *)0};
+    char ifarg[PM_PATH + 32] = {0};
+    char stage[PM_PATH] = {0};
+    PmModule *m = &PM_MODS.m[idx];
+    int n = 0, i = 0;
+    pm_mod_stage_path(idx, stage, sizeof(stage));
+    if (pm_copy_file(m->src, stage) != 0)
+        return -1;
+    snprintf(ifarg, sizeof(ifarg), "--emit-iface=%s", m->iface);
+    av[n++] = (char *)self;
+    av[n++] = (char *)"-c";
+    av[n++] = ifarg;
+    av[n++] = (char *)"--use-iface";
+    av[n++] = (char *)"-I";
+    av[n++] = PM_IFACEDIR;
+    for (i = 0; i < p->ninc && n + 2 < PM_MAX_ARGS; i++) {
+        av[n++] = (char *)"-I";
+        av[n++] = p->inc[i];
+    }
+    for (i = 0; i < p->nflag && n + 1 < PM_MAX_ARGS; i++)
+        av[n++] = p->flag[i];
+    for (i = 0; release ? 0 : i < p->ndev_flag && n + 1 < PM_MAX_ARGS; i++)
+        av[n++] = p->dev_flag[i];
+    for (i = 0; !release ? 0 : i < p->nrel_flag && n + 1 < PM_MAX_ARGS; i++)
+        av[n++] = p->rel_flag[i];
+    av[n++] = (char *)"-o";
+    av[n++] = m->obj;
+    av[n++] = stage;                /* 暂存主源：让 import 先命中接口影子 */
+    av[n] = (char *)0;
+    return pm_spawn_bg(av, m->log, pid);
+}
+
+static void pm_mod_print_log(int idx, int rc)
+{
+    char buf[8192] = {0};
+    int n = pm_read_file(PM_MODS.m[idx].log, buf, sizeof(buf));
+    fprintf(stderr, "c6c: build --modules: %s 编译失败（退出 %d）\n",
+            PM_MODS.m[idx].name, rc);
+    if (n > 0) {
+        fputs(buf, stderr);
+        if (buf[n - 1] != '\n')
+            fputc('\n', stderr);
+    }
+}
+
+/* 等待任意子编译进程；pid → 模块索引。 */
+static int pm_mod_wait(int *idx_out, int *rc_out)
+{
+    int st = 0, wr = 0, i = 0;
+    do {
+        wr = waitpid(-1, &st, 0);
+    } while (wr < 0 && errno == EINTR);
+    if (wr < 0) {
+        fprintf(stderr, "c6c: build --modules: waitpid 失败\n");
+        return -1;
+    }
+    for (i = 0; i < PM_MODS.n; i++) {
+        if (PM_MODS.m[i].state == 1 && PM_MODS.m[i].pid == wr) {
+            *idx_out = i;
+            *rc_out = pm_status(st);
+            return 0;
+        }
+    }
+    return 1;                   /* 不是我们的子进程，继续等 */
+}
+
+static int pm_mod_run(const PmProject *p, const char *self, int release,
+                      int jobs, int force, const int *order, int n)
+{
+    u64 key[PM_MOD_MAX] = {0};
+    int running = 0, finished = 0, i = 0, j = 0;
+    int idx = 0, pid = 0, rc = 0, progress = 0;
+    while (finished < n) {
+        for (i = 0; i < n && running < jobs; i++) {
+            int ready = 1, blocked = 0;
+            idx = order[i];
+            if (PM_MODS.m[idx].state != 0)
+                continue;
+            for (j = 0; j < PM_MODS.m[idx].ndep; j++) {
+                int ds = PM_MODS.m[PM_MODS.m[idx].dep[j]].state;
+                if (ds == 3) blocked = 1;
+                else if (ds != 2) ready = 0;
+            }
+            if (blocked) {
+                PM_MODS.m[idx].state = 3;
+                PM_MODS.skipped++;
+                PM_MODS.m[idx].rc = 1;
+                finished++;
+                progress = 1;
+                printf("c6c:   [%d/%d] %s 跳过（依赖失败）\n",
+                       finished, n, PM_MODS.m[idx].name);
+                continue;
+            }
+            if (!ready)
+                continue;
+            key[idx] = pm_mod_key(p, release, idx);
+            if (!force && pm_mod_cache_hit(idx, key[idx])
+                && pm_mod_cache_restore(idx) == 0) {
+                pm_mod_iface_shadow(idx);
+                PM_MODS.m[idx].state = 2;
+                PM_MODS.cached++;
+                finished++;
+                progress = 1;
+                printf("c6c:   [%d/%d] %s (cached)\n",
+                       finished, n, PM_MODS.m[idx].name);
+                continue;
+            }
+            if (pm_mod_launch(p, self, release, idx, &pid) != 0) {
+                char stage[PM_PATH] = {0};
+                pm_mod_stage_path(idx, stage, sizeof(stage));
+                unlink(stage);
+                PM_MODS.m[idx].state = 3;
+                PM_MODS.m[idx].rc = 2;
+                PM_MODS.failed++;
+                finished++;
+                progress = 1;
+                continue;
+            }
+            PM_MODS.m[idx].pid = pid;
+            PM_MODS.m[idx].state = 1;
+            running++;
+            progress = 1;
+            printf("c6c:   [%d/%d] %s\n",
+                   finished + running, n, PM_MODS.m[idx].name);
+        }
+        if (running > 0) {
+            int wr = pm_mod_wait(&idx, &rc);
+            if (wr < 0)
+                return 2;
+            if (wr == 0) {
+                char stage[PM_PATH] = {0};
+                pm_mod_stage_path(idx, stage, sizeof(stage));
+                unlink(stage);
+                PM_MODS.m[idx].rc = rc;
+                PM_MODS.m[idx].state = (rc == 0) ? 2 : 3;
+                if (rc == 0) {
+                    PM_MODS.compiled++;
+                    pm_mod_iface_shadow(idx);
+                    pm_mod_cache_store(idx, key[idx]);
+                } else {
+                    PM_MODS.failed++;
+                    pm_mod_print_log(idx, rc);
+                }
+                running--;
+                finished++;
+            }
+            continue;
+        }
+        if (!progress) {
+            /* 依赖全挂或状态卡死：把剩下未跑的都标掉，避免死等。 */
+            for (i = 0; i < n; i++) {
+                idx = order[i];
+                if (PM_MODS.m[idx].state != 0)
+                    continue;
+                PM_MODS.m[idx].state = 3;
+                PM_MODS.skipped++;
+                finished++;
+            }
+            break;
+        }
+        progress = 0;
+    }
+    return (PM_MODS.failed || PM_MODS.skipped) ? 1 : 0;
+}
+
+/* 所有目标文件都比产物旧，且这一轮没有任何模块重编 → 链接也可省。 */
+static int pm_mod_link_fresh(const PmProject *p, const int *order, int n)
+{
+    struct stat so = {0};
+    struct stat ss = {0};
+    int i = 0;
+    if (PM_MODS.compiled != 0)
+        return 0;
+    if (stat(p->out, &so) != 0)
+        return 0;
+    for (i = 0; i < n; i++) {
+        if (stat(PM_MODS.m[order[i]].obj, &ss) != 0
+            || ss.st_mtime > so.st_mtime)
+            return 0;
+    }
+    return 1;
+}
+
+/* 模块 .o 都是 `-c` 产物，不含 rt.c6 的定义；链接时若不带运行时，
+ * 8000 多个 libc / c6 内建 UND 会被 --allow-undefined 清零，产物一跑就崩
+ * （实测 --help 段错误、体积只有基线的 1/6）。rt.c6 是 C6-BOOT 子集，按
+ * `.c6` 顶层文件编会踩 C6 的"变量必须初始化"检查，复制成 .c 后缀编即可。 */
+static int pm_mod_rt_obj(const PmProject *p, const char *self,
+                         char *out, size_t cap)
+{
+    char src[PM_PATH] = {0};
+    char tmp[PM_PATH] = {0};
+    char buf[PM_FILE_CAP] = {0};
+    char *av[8] = {(char *)0};
+    const char *env = getenv("C6C_RT");
+    const char *slash = strrchr(self, '/');
+    struct stat st = {0};
+    FILE *fp = NULL;
+    int rc = 0;
+
+    (void)p;
+    snprintf(out, cap, "%s/_c6rt.o", PM_OBJDIR);
+    if (env && env[0] && stat(env, &st) == 0)
+        snprintf(src, sizeof(src), "%s", env);
+    else if (slash)
+        snprintf(src, sizeof(src), "%.*s/../lib/rt.c6",
+                 (int)(slash - self), self);
+    if (!src[0] || stat(src, &st) != 0 || pm_read_file(src, buf, sizeof(buf)) < 0)
+        return -1;
+    snprintf(tmp, sizeof(tmp), "%s/_c6rt_src.c", PM_OBJDIR);
+    fp = fopen(tmp, "wb");
+    if (!fp)
+        return -1;
+    fwrite(buf, 1, strlen(buf), fp);
+    /* rt.c6 故意把 environ 留成 extern（ld-check 的基线就是 rt.o 带一条
+     * UND）。单 TU 路径按 0 处理；模块链接不再全局 allow-undefined，
+     * 就在运行时 .o 里补一条 weak 定义，口径一致且链接不再报错。 */
+    fputs("\n__attribute__((weak)) char **environ = 0;\n", fp);
+    fclose(fp);
+    av[0] = (char *)self;
+    av[1] = (char *)"-c";
+    av[2] = tmp;
+    av[3] = (char *)"-o";
+    av[4] = out;
+    rc = pm_spawn(av);
+    unlink(tmp);
+    if (rc != 0)
+        unlink(out);
+    return rc;
+}
+
+static int pm_mod_link(const PmProject *p, const char *self, int release,
+                       int force, const int *order, int n)
+{
+    char *av[PM_MAX_ARGS] = {(char *)0};
+    char rt[PM_PATH] = {0};
+    int x = 0, i = 0, rc = 0;
+    if (!force && pm_mod_link_fresh(p, order, n)) {
+        printf("c6c: build --modules: %s 已是最新，跳过链接\n", p->out);
+        return 0;
+    }
+    if (pm_mod_rt_obj(p, self, rt, sizeof(rt)) != 0) {
+        fprintf(stderr, "c6c: build --modules: 编不出自带运行时\n");
+        return 2;
+    }
+    av[x++] = (char *)self;
+    av[x++] = (char *)"-o";
+    av[x++] = p->out[0] ? p->out : "build/a.out";
+    for (i = 0; i < p->ninc && x + 2 < PM_MAX_ARGS; i++) {
+        av[x++] = (char *)"-I";
+        av[x++] = p->inc[i];
+    }
+    for (i = 0; i < p->nflag && x + 1 < PM_MAX_ARGS; i++)
+        av[x++] = p->flag[i];
+    for (i = 0; release ? 0 : i < p->ndev_flag && x + 1 < PM_MAX_ARGS; i++)
+        av[x++] = p->dev_flag[i];
+    for (i = 0; !release ? 0 : i < p->nrel_flag && x + 1 < PM_MAX_ARGS; i++)
+        av[x++] = p->rel_flag[i];
+    /* 运行时放最前：模块 .o 里所有 libc / c6 内建 UND 在这里拿到真定义。 */
+    av[x++] = rt;
+    for (i = 0; i < n && x + 1 < PM_MAX_ARGS; i++)
+        av[x++] = PM_MODS.m[order[i]].obj;
+    av[x] = (char *)0;
+    rc = pm_spawn(av);
+    if (rc != 0)
+        fprintf(stderr, "c6c: build --modules: 链接 %s 失败（退出 %d）\n",
+                p->out, rc);
+    return rc;
+}
+
+static int pm_build_modules(PmProject *p, const char *self, int force,
+                            int release, int jobs)
+{
+    char out[PM_PATH] = {0};
+    char name[128] = {0};
+    int order[PM_MOD_MAX] = {0};
+    char *slash = (char *)0;
+    int i = 0, n = 0, rc = 0;
+    double t0 = pm_mod_now();
+    if (p->nsrc == 0) {
+        fprintf(stderr, "c6c: build --modules: 没有源文件\n");
+        return 2;
+    }
+    if (jobs < 1)
+        jobs = 1;
+    if (jobs > PM_MOD_JOBS_MAX)
+        jobs = PM_MOD_JOBS_MAX;
+    memset(&PM_MODS, 0, sizeof(PM_MODS));
+    snprintf(out, sizeof(out), "%s", p->out[0] ? p->out : "build/a.out");
+    slash = strrchr(out, '/');
+    if (slash) {
+        if (slash == out)
+            strcpy(out, "/");
+        else
+            *slash = 0;
+    } else {
+        strcpy(out, ".");
+    }
+    snprintf(PM_OBJDIR, sizeof(PM_OBJDIR), "%s/.c6mod/obj", out);
+    snprintf(PM_IFACEDIR, sizeof(PM_IFACEDIR), "%s/.c6mod/iface", out);
+    snprintf(PM_CACHEDIR, sizeof(PM_CACHEDIR), "%s/.c6cache", out);
+    snprintf(PM_LOGDIR, sizeof(PM_LOGDIR), "%s/.c6mod/log", out);
+    pm_mkdir_p(PM_OBJDIR);
+    pm_mkdir_p(PM_IFACEDIR);
+    pm_mkdir_p(PM_CACHEDIR);
+    pm_mkdir_p(PM_LOGDIR);
+    /* 清单顺序先入队；它们的 import 再递归追加 std / 项目内依赖。 */
+    for (i = 0; i < p->nsrc; i++) {
+        pm_mod_name_from_path(p, p->src[i], name, sizeof(name));
+        if (pm_mod_add(name, p->src[i]) < 0)
+            return 2;
+    }
+    for (i = 0; i < PM_MODS.n; i++)
+        pm_mod_scan(p, self, i);
+    n = pm_mod_topo(order, PM_MOD_MAX);
+    if (n < 0)
+        return 2;
+    PM_SELF_HASH = 1469598103934665603ull;
+    PM_SELF_HASH = pm_mod_hash_str(PM_SELF_HASH, C6C_VERSION);
+    PM_SELF_HASH = pm_mod_hash_file(PM_SELF_HASH, self);
+    for (i = 0; i < n; i++) {
+        PmModule *m = &PM_MODS.m[order[i]];
+        snprintf(m->obj, sizeof(m->obj), "%s/%s.o", PM_OBJDIR, m->rel);
+        snprintf(m->iface, sizeof(m->iface), "%s/%s.c6i", PM_IFACEDIR, m->rel);
+        snprintf(m->log, sizeof(m->log), "%s/%s.log", PM_LOGDIR, m->rel);
+        pm_mod_mkdir_parent(m->obj);
+        pm_mod_mkdir_parent(m->iface);
+        pm_mod_mkdir_parent(m->log);
+    }
+    printf("c6c: build --modules: %d 个模块，%d 并发\n", n, jobs);
+    rc = pm_mod_run(p, self, release, jobs, force, order, n);
+    if (rc == 0)
+        rc = pm_mod_link(p, self, release, force, order, n);
+    printf("c6c: modules: %d compiled, %d cached, %d skipped, %.1fs\n",
+           PM_MODS.compiled, PM_MODS.cached, PM_MODS.skipped,
+           (pm_mod_now() - t0) / 1000.0);
     return rc;
 }
 
@@ -2246,7 +3076,12 @@ static void pm_help(void)
            "\n"
            "  init [--force] [--from=cmake|cargo|make|auto]  扫描仓库生成 c6c.yaml\n"
            "  scan            只打印扫描结果，不写文件\n"
-           "  build [--release] [--force]  按清单编译（mtime 增量，可选 profile）\n"
+           "  build [--release] [--force] [-j N]  默认按模块 DAG 并行编译 + 缓存\n"
+           "  build --single              改用单 TU 编译（字节对照 / 调试用）\n"
+           "  build --modules             兼容旧写法，等价于默认路径\n"
+           "                              -j N / --jobs=N 并发 1..16，默认 CPU 核数\n"
+           "                              目标文件与接口缓存于 <out 目录>/.c6cache/\n"
+           "  --single 与 --modules 同时出现时以 --single 为准。\n"
            "  test            编译并运行全部 `test \"…\" { }` 块\n"
            "  run [参数...]   先 build，再用参数运行产物\n"
            "  package         按 pkg_files / pkg_formats 打包（tgz / deb）\n"
@@ -2272,6 +3107,9 @@ static void pm_help(void)
 static int pm_is_build_flag(const char *a)
 {
     return strcmp(a, "--release") == 0 || strcmp(a, "--force") == 0
+        || strcmp(a, "--modules") == 0 || strcmp(a, "--single") == 0
+        || strncmp(a, "-j", 2) == 0
+        || strncmp(a, "--jobs=", 7) == 0
         || strcmp(a, "--locked") == 0 || strcmp(a, "--dry-run") == 0
         || strcmp(a, "--tag") == 0 || strcmp(a, "--json") == 0
         || strncmp(a, "--profile=", 10) == 0
@@ -2309,6 +3147,7 @@ int pm_dispatch(int argc, char **argv)
     int dd_set = 0, px_set = 0, release = 0, json = 0;
     int force = 0, dry = 0, tag = 0, locked = 0, from_set = 0, i = 0;
     int passthrough = 0;
+    int modules = 0, single = 0, jobs = 0, jobs_set = 0;
     int rc = 0;
     if (getcwd(startcwd, sizeof(startcwd)) == 0)
         startcwd[0] = 0;
@@ -2323,7 +3162,24 @@ int pm_dispatch(int argc, char **argv)
             continue;
         if (a[0] != '-')
             continue;               /* 位置参数：workspace 子命令 / run 参数 */
-        if (strcmp(a, "--force") == 0)
+        if (strcmp(a, "--modules") == 0)
+            modules = 1;
+        else if (strcmp(a, "--single") == 0)
+            single = 1;
+        else if (strcmp(a, "-j") == 0 || strncmp(a, "-j", 2) == 0
+                 || strncmp(a, "--jobs=", 7) == 0) {
+            /* -j 8 / -j8 / --jobs=8 都收；验证脚本用 -j8 这种紧凑写法 */
+            const char *v = (strncmp(a, "--jobs=", 7) == 0) ? a + 7
+                          : (a[2] ? a + 2 : ((i + 1 < argc) ? argv[++i] : ""));
+            jobs = atoi(v);
+            if (jobs < 1 || jobs > PM_MOD_JOBS_MAX || v[0] == 0
+                || (v[0] < '0' || v[0] > '9')) {
+                fprintf(stderr, "c6c: %s: -j 需要 1..%d 的整数\n",
+                        cmd, PM_MOD_JOBS_MAX);
+                return 2;
+            }
+            jobs_set = 1;
+        } else if (strcmp(a, "--force") == 0)
             force = 1;
         else if (strcmp(a, "--dry-run") == 0)
             dry = 1;
@@ -2353,6 +3209,19 @@ int pm_dispatch(int argc, char **argv)
             fprintf(stderr, "c6c: %s: 未知选项 %s\n", cmd, a);
             return 2;
         }
+    }
+    if (modules && strcmp(cmd, "build") != 0) {
+        fprintf(stderr, "c6c: %s: --modules 只用于 build\n", cmd);
+        return 2;
+    }
+    if (single && strcmp(cmd, "build") != 0) {
+        fprintf(stderr, "c6c: %s: --single 只用于 build\n", cmd);
+        return 2;
+    }
+    /* -j 对默认路径与 --single 都合法；只有非 build 子命令才拒绝。 */
+    if (jobs_set && strcmp(cmd, "build") != 0) {
+        fprintf(stderr, "c6c: %s: -j/--jobs 只用于 build\n", cmd);
+        return 2;
     }
     if (locked && strcmp(cmd, "build") != 0 && strcmp(cmd, "workspace") != 0) {
         fprintf(stderr, "c6c: %s: --locked 只用于 build / workspace\n", cmd);
@@ -2445,7 +3314,15 @@ int pm_dispatch(int argc, char **argv)
             return 2;
         if (pm_load(&p, manifest) != 0) { pm_proj_unlock(); return 2; }
         if (locked && pm_lock_verify(&p) != 0) { pm_proj_unlock(); return 2; }
-        rc = pm_build(&p, self, force, release, manifest);
+        /* 默认走模块 DAG；--single 是原单 TU 逃生开关。
+         * --single 与 --modules 同时出现时以 --single 为准。 */
+        if (!single) {
+            if (!jobs_set)
+                jobs = p.parallel > 0 ? p.parallel : pm_mod_default_jobs();
+            rc = pm_build_modules(&p, self, force, release, jobs);
+        } else {
+            rc = pm_build(&p, self, force, release, manifest);
+        }
         pm_proj_unlock();
         return rc;
     }
