@@ -621,6 +621,10 @@ typedef struct Sym {
         struct Sym *cleanup_label; /* label in 'pending_gotos' chain */
     };
     int defer_depth; /* c6: lexical depth of a defined label */
+    /* pending_gotos: cleanup chain at the point the forward jump was written.
+       Kept in its own member: 'next'/'cleanupstate' share a union and are both
+       needed by the goto chain, so they cannot hold this value as well. */
+    struct Sym *pending_cleanupstate;
     int gc_moved; /* c6: a managed slot handed away by 'move', not yet reassigned */
     int c6_sym_seq; /* c6: creation order, for literal capture analysis */
     unsigned char c6_cap_kind; /* c6: nonzero for a capture alias */

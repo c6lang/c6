@@ -8585,6 +8585,7 @@ do_decl:
                     if (tok != ':') {
 			if (tok != ';')
                             type_decl(&type1, &ad1, &v, TYPE_DIRECT);
+#ifdef C6_EXT
                         /* 'int!error (*run)(int);' and 'int (*run)(int)!error;'
                            are legal member declarators: 'type_decl()' only
                            records the first form in c6_decl_fallible, and a
@@ -8594,6 +8595,7 @@ do_decl:
                         if (c6_parse_fallible_suffix() || c6_decl_fallible)
                             c6_apply_fallible(&type1);
                         c6_decl_fallible = c6_saved_fallible;
+#endif
 #ifdef C6_EXT
                         if (c6_sig_scope) {
                             local_scope = c6_meth_scope;
@@ -18038,7 +18040,7 @@ again:
                     /* remember the cleanup chain the jump was written in:
                        a label defined in that same chain does not leave any
                        scope, so no cleanup trampoline is needed */
-                    pending_gotos->cleanupstate = cur_scope->cl.s;
+                    pending_gotos->pending_cleanupstate = cur_scope->cl.s;
                     s = sym_push2(&s->next, SYM_FIELD, 0, 0);
                     pending_gotos->next = s;
                 }
@@ -18084,7 +18086,7 @@ again:
                     Sym **pg = &pending_gotos, *g = 0;
                     while ((g = *pg)) {
                         if (g->cleanup_label == s
-                            && g->cleanupstate == cur_scope->cl.s
+                            && g->pending_cleanupstate == cur_scope->cl.s
                             && g->c == cur_scope->cl.n) {
                             *pg = g->prev;
                             sym_free(g);
