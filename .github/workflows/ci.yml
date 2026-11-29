@@ -127,7 +127,7 @@ jobs:
       # tests1 与 tests2 闸门（`c6c/tests/tcc-na.txt` 里登记不到的失败一律算意外
       # 失败）。label `c6c` 就是这四条；`perf` 单独跑。
       - name: 验收 c6c（fixpoint / 三后端 / 语料 / 编出 tcc / 上游 tests1·tests2）
-        run: ctest --test-dir build -L c6c -LE perf --output-on-failure
+        run: ctest --test-dir build -L c6c -LE perf -j "$(nproc)" --output-on-failure
 
       # 验收 (4) 的性能/内存门槛。共享 runner 抖动 ±10%，门槛是按开发机定的，
       # 所以只作参考、不挡流水线。
@@ -244,7 +244,7 @@ jobs:
       # 因此在这里用 cc 现编 `tcc/c6` 当夹具（不安装、不进交付物），编出的
       # c6c-built tcc 逐条对齐产品构建的 118/144、坏 0。
       - name: 验收 c6c（stage0 = gcc）
-        run: ctest --test-dir build-notcc -L c6c -LE perf --output-on-failure
+        run: ctest --test-dir build-notcc -L c6c -LE perf -j "$(nproc)" --output-on-failure
 
       # 同一件事的单条 target 入口，顺带证明 selfhost 不依赖整条 ctest 链。
       - name: selfhost（stage0 = gcc，CMake target）

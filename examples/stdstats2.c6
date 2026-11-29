@@ -8,6 +8,7 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 import std.core.types;
 import std.text.str;
@@ -96,7 +97,8 @@ static void do_series(void)
     printf("   xs：均值 %.1f，标准差 %.3f，范围 %.0f..%.0f\n", m, sd, lo, hi);
     check(near(m, 3.0, 1e-9) && near(lo, 1.0, 1e-9) && near(hi, 5.0, 1e-9),
           "均值与最值");
-    check(near(sd, 1.5811388, 1e-6), "样本标准差");
+    /* 样本标准差 = sqrt(2.5)；用 sqrt 而非十进制字面量，避免精度误差 */
+    check(near(sd, sqrt(2.5), 1e-9), "样本标准差");
     check(near(a.corr(&b), 1.0, 1e-9), "xs 与 2×xs 完全相关");
     check(near(a.cov(&b), 5.0, 1e-9), "协方差 5");
     check(a.count() == 5 && b.count() == 5, "count 方法");

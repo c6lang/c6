@@ -2913,7 +2913,7 @@ void *popen(const char *cmd, const char *mode)
     }
     if (pid == 0) {
         /* 子进程：把管道一端接到 stdin/stdout，执行 /bin/sh -c cmd */
-        char *argv[4];
+        char *argv[4] = {0};
 
         if (rdp) {
             (void)c6c_sys2(C6C_SYS_DUP2, (long)pfd[1], 1);
@@ -5999,9 +5999,9 @@ void __c6c_test_summary(int nrun, int nfail)
  * 支持 "-s value" / "-svalue" /  clustered "-abc"；optarg 指向参数值。 */
 static int c6c_getopt_short(int argc, char **argv, const char *shortopts)
 {
-    char *a;
-    const char *sp;
-    char c;
+    char *a = 0;
+    const char *sp = 0;
+    char c = 0;
 
     if (optind >= argc)
         return -1;
@@ -6050,7 +6050,7 @@ int optind = 1;
 int getopt_long(int argc, char **argv, const char *shortopts,
                 const struct option *longopts, int *longindex)
 {
-    const char *a;
+    const char *a = 0;
 
     (void)longindex;
     optarg = 0;
@@ -6200,7 +6200,7 @@ int vsscanf(const char *s, const char *fmt, va_list ap)
                     si += 2; nd += 2;
                 }
                 while (nd < maxd && s[si]) {
-                    int d;
+                    int d = 0;
                     char cc = s[si];
 
                     if (cc >= '0' && cc <= '9') d = cc - '0';
@@ -6360,7 +6360,7 @@ char *strtok(char *s, const char *delim)
 char *strsep(char **stringp, const char *delim)
 {
     char *start = *stringp;
-    char *p;
+    char *p = 0;
 
     if (!start)
         return 0;

@@ -40,30 +40,39 @@ add_custom_target(check-all-perf
 if(BUILD_TESTING)
   add_test(NAME c6c-build
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target c6c)
-  set_tests_properties(c6c-build PROPERTIES LABELS "c6c" TIMEOUT 600)
+  set_tests_properties(c6c-build PROPERTIES LABELS "c6c" TIMEOUT 600
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-lint
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target lint)
-  set_tests_properties(c6c-lint PROPERTIES LABELS "c6c" TIMEOUT 300)
+  set_tests_properties(c6c-lint PROPERTIES LABELS "c6c" TIMEOUT 300
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-check-all
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target check-all-c6c)
-  set_tests_properties(c6c-check-all PROPERTIES LABELS "c6c" TIMEOUT 3000)
+  set_tests_properties(c6c-check-all PROPERTIES LABELS "c6c" TIMEOUT 3000
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-tests2
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target tests2-check)
-  set_tests_properties(c6c-tests2 PROPERTIES LABELS "c6c" TIMEOUT 1800)
+  set_tests_properties(c6c-tests2 PROPERTIES LABELS "c6c" TIMEOUT 1800
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-tests1
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target tests1-check)
-  set_tests_properties(c6c-tests1 PROPERTIES LABELS "c6c" TIMEOUT 1800)
+  set_tests_properties(c6c-tests1 PROPERTIES LABELS "c6c" TIMEOUT 1800
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-pm
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target pmtest)
-  set_tests_properties(c6c-pm PROPERTIES LABELS "c6c" TIMEOUT 600)
+  # pm-tests.sh 含两次 dogfood 自编译（各 ~200 s，加载中的 CI runner 上更慢），
+  # 83 项检查整体实测 ~1100 s；600 s 会超时，且在 -j 并发下 CTest 杀掉本用例
+  # 的 pmtest 构建进程树时会连带打断 c6c-check-all 里同一 target 的构建。
+  set_tests_properties(c6c-pm PROPERTIES LABELS "c6c" TIMEOUT 1800
+                       RESOURCE_LOCK "c6c-builddir")
 
   # Linux 内核链接 + qemu 启动：重量级（下载/构建内核 + 启动），不放 c6c 标签，
   # 免得 c6c 主 job 重复跑；CI 用 `ctest -R '^c6c-kernelvmlinux$'` 单独调度。
@@ -80,15 +89,31 @@ if(BUILD_TESTING)
   # 一条命令的入口（和仓库里 `check-install` 同一个风格）：
   #   cmake --build build --target check-c6c       验收 (1)(2)(3) + 上游 tests1/tests2
   #   cmake --build build --target check-c6c-perf  再加上验收 (4)
+  # 用例之间无共享输出目录，按 C6_CHECK_JOBS 并发（与 C6Testing.cmake 的
+  # _c6_ctest_jobs 同一口径）。本文件由 C6C.cmake 在 C6Testing.cmake 之前
+  # include，不能复用那里定义的变量，故按同样的规则在这里算：C6_CHECK_JOBS
+  # 优先，留空则用 C6Options.cmake 算好的 CPU 核数；只有非空才追加 -j。
+  set(_c6c_ctest_jobs "${C6_CHECK_JOBS}")
+  if("${_c6c_ctest_jobs}" STREQUAL "")
+    set(_c6c_ctest_jobs "${C6_TCC_JOBS}")
+  endif()
+  set(_c6c_ctest_jflag)
+  if(NOT "${_c6c_ctest_jobs}" STREQUAL "")
+    list(APPEND _c6c_ctest_jflag -j "${_c6c_ctest_jobs}")
+  endif()
+
   add_custom_target(check-c6c
-    COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^c6c-" -LE perf
+    COMMAND "${CMAKE_CTEST_COMMAND}" ${_c6c_ctest_jflag}
+            --output-on-failure -R "^c6c-" -LE perf
     DEPENDS c6c
     USES_TERMINAL
     COMMENT "c6c: 验收 (1)(2)(3)：fixpoint / 全部后端 / 语料 / 编出 tcc + 第三代 selfhost / 上游 tests1·tests2")
 
   add_custom_target(check-c6c-perf
-    COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^c6c-|^c6c$"
-    COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -L perf
+    COMMAND "${CMAKE_CTEST_COMMAND}" ${_c6c_ctest_jflag}
+            --output-on-failure -R "^c6c-|^c6c$"
+    COMMAND "${CMAKE_CTEST_COMMAND}" ${_c6c_ctest_jflag}
+            --output-on-failure -L perf
     DEPENDS c6c
     USES_TERMINAL
     COMMENT "c6c: 上面全部 + 验收 (4) 性能/内存")
