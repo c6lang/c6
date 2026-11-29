@@ -8351,8 +8351,16 @@ static void skip_attributes(void)
                     }
                     if (c->kind == TK_IDENT && TOK_EQ(c, "destructor"))
                         SAW_DTOR = 1;
-                    /* `__attribute__((packed))`：布局按 pack(1) 走 */
-                    if (c->kind == TK_IDENT && TOK_EQ(c, "packed"))
+                    /* `__attribute__((packed))`：布局按 pack(1) 走。
+                     * 别名拼写也要认：内核的 `__packed` 宏展开成
+                     * `__attribute__((__packed__))`（带尾双下划线），只匹配
+                     * "packed" 会让 struct alt_instr 按自然对齐算成 16 字节
+                     * （gcc 是 14），指针 p+1 跟着多走 2 字节。
+                     * 属性名后面带参数（`packed(1)`）时也照样命中——这里只
+                     * 看名字，参数由下面的 pa_advance() 逐 token 跳过。 */
+                    if (c->kind == TK_IDENT
+                        && (TOK_EQ(c, "packed") || TOK_EQ(c, "__packed")
+                            || TOK_EQ(c, "__packed__")))
                         SAW_PACKED = 1;
                     /* `__attribute__((section(".data..percpu")))`：
                      * 内核的 percpu 变量全靠这个属性落到独立段。记下段选择，
