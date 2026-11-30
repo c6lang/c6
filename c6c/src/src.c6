@@ -259,6 +259,18 @@ static char *c6_rewrite_modules(const char *data, size_t size, int *out_owned)
     return out;
 }
 
+/* --emit-ctu 的 include-once 账本按 TU 复位：一个 c6c 进程可以编多个 TU
+ * （`--emit-ctu -o dir/ a.c6 b.c6`），上一 TU 的 included 不能挡住这一 TU
+ * 的模块展开。pragma_once 是 CTU 模式在 src_load 里给 .c6 预置的（缺陷 B：
+ * 同一个模块被 import 多次时只展开第一份）。 */
+static void src_reset_included(void)
+{
+    SrcFile *f = NULL;
+
+    for (f = FILES.head; f; f = f->next)
+        f->included = 0;
+}
+
 /* 把改写阶段抄下来的 module/import 名字登记到模块表（M1：只记账） */
 static void src_note_modhdr(SrcFile *f)
 {
@@ -333,12 +345,54 @@ static void src_trigraphs(char *p, size_t *size)
 /* 定义在文件后面（src_synthetic），这里先声明：src_load 对字符设备要用的上。 */
 static SrcFile *src_synthetic(const char *name, const char *text);
 
+/* CTU 模式的 .c6 缓存（缺陷 B）。
+ *
+ * `.c6` 的 module/import 改写产物是 malloc 的（owned=1），src_new 故意不把它
+ * 塞进 SRC_PATH_BUCKET（那张表只收磁盘文件），于是同一个模块被 import 14 次
+ * 就会有 14 个 SrcFile —— pragma_once 的 included 标志各自为政，去重失效。
+ * CTU 模式下补一张按（规范化）路径的缓存：同一个 .c6 在进程里只建一个
+ * SrcFile，include-once 才有文件身份。其它模式不走这张表，行为不变。 */
+#define SRC_CTU_BUCKETS 1024
+static SrcFile *SRC_CTU_BUCKET[SRC_CTU_BUCKETS];
+
+static SrcFile *src_ctu_cached(const char *path)
+{
+    u32 ph = src_path_hash(path);
+    u32 h = ph & (SRC_CTU_BUCKETS - 1);
+    SrcFile *f = NULL;
+
+    for (f = SRC_CTU_BUCKET[h]; f; f = f->hash_next)
+        if (f->path_hash == ph && strcmp(f->path, path) == 0)
+            return f;
+    return NULL;
+}
+
+static void src_ctu_cache_add(SrcFile *f)
+{
+    u32 h = 0;
+
+    if (!f || !f->path)
+        return;
+    f->path_hash = src_path_hash(f->path);
+    h = f->path_hash & (SRC_CTU_BUCKETS - 1);
+    f->hash_next = SRC_CTU_BUCKET[h];
+    SRC_CTU_BUCKET[h] = f;
+}
+
 static SrcFile *src_load(const char *path)
 {
-    int fd = open(path, O_RDONLY);
+    int fd = 0;
     struct stat st = {0};
     char *p = NULL;
 
+    /* CTU：同一个 .c6 只建一个 SrcFile（include-once 的文件身份） */
+    if (ctu_mode()) {
+        SrcFile *cf = src_ctu_cached(path);
+
+        if (cf)
+            return cf;
+    }
+    fd = open(path, O_RDONLY);
     if (fd < 0)
         return NULL;
     if (fstat(fd, &st) != 0) {
@@ -398,21 +452,41 @@ static SrcFile *src_load(const char *path)
         /* `.c6` 文件先把 c6 的 module/import 改写成预处理指令 */
         size_t plen = strlen(path);
         int owned = 0;
+        int is_c6 = (plen > 3 && strcmp(path + plen - 3, ".c6") == 0);
 
-        if (st.st_size > 0 && plen > 3 && strcmp(path + plen - 3, ".c6") == 0) {
+        if (st.st_size > 0 && is_c6) {
             char *rw = c6_rewrite_modules(p, (size_t)st.st_size, &owned);
 
             if (rw && owned) {
                 SrcFile *nf = src_new(path, rw, strlen(rw), 1);
 
                 src_note_modhdr(nf);
+                /* --emit-ctu（缺陷 B）：import 是文本内联（`#include "a/b.c6"`），
+                 * 没有 include guard；同一个模块在一个 TU 里被 import 多次就会
+                 * 重复展开（rtos-c6 的 TLS TU 里 enum Limits 出现过 14 份）。
+                 * CTU 模式下给每个 .c6 预置 pragma_once，复用 pp 的 included
+                 * 判定 = 每个模块文件每个 TU 只展开一次。其它模式一个字节不动。 */
+                if (ctu_mode()) {
+                    nf->pragma_once = 1;
+                    src_ctu_cache_add(nf);
+                }
                 return nf;
             }
         }
+        /* owned=0：普通源文件，参与 already_loaded 缓存与统计。malloc 缓冲
+         * 生命周期同进程（与 mmap 版本一致，退出即回收），不能标 owned=1。 */
+        {
+            SrcFile *nf = src_new(path, p, (size_t)st.st_size, 0);
+
+            /* 空 .c6 / 没有 module 行而走快路的 .c6，同样要 include-once。
+             * 这种是 owned=0，src_new 已经把它放进 SRC_PATH_BUCKET，
+             * already_loaded 会复用同一个 SrcFile，不用再进 CTU 缓存
+             * （两张表共用 hash_next，不能重复挂）。 */
+            if (is_c6 && ctu_mode())
+                nf->pragma_once = 1;
+            return nf;
+        }
     }
-    /* owned=0：普通源文件，参与 already_loaded 缓存与统计。malloc 缓冲
-     * 生命周期同进程（与 mmap 版本一致，退出即回收），不能标 owned=1。 */
-    return src_new(path, p, (size_t)st.st_size, 0);
 }
 
 /* 命令行 -D 之类的合成内容：拷进 arena，交给同一套词法 */
