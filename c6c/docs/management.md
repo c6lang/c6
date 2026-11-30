@@ -139,6 +139,11 @@ DESTDIR="${pkgdir}" c6c install --prefix=/usr
 # 等价于：c6c install --destdir="${pkgdir}" --prefix=/usr
 ```
 
+`c6c` 自己的清单按「可执行在 `bin/`，运行时和自带头收在 `c6/` 下」安装：
+`<prefix>/bin/c6c`、`<prefix>/c6/lib/rt.c6`、`<prefix>/c6/include/*.h`
+（`build --modules` 与单 TU 编译都按 `argv[0]` 找这个布局；老的
+`<prefix>/lib/c6/` 布局也继续兼容，`$C6C_RT` 仍可显式指定运行时源码）。
+
 ## 锁文件与 workspace
 
 **锁文件**：`c6c lock` 生成 `c6c.lock`（JSON：元数据 + `include` / `flags` /

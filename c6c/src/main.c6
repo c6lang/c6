@@ -1348,8 +1348,25 @@ static void setup_self_dir(const char *argv0)
     const char *slash = argv0 ? strrchr(argv0, '/') : NULL;
     size_t n = 0;
 
-    if (!slash)
+    if (!slash) {
+        /* 从 PATH 里以裸 `c6c` 启动时 argv[0] 没有 '/'，推不出自带 include
+         * 目录；和 parse.c6:find_runtime / pm.c6:pm_self 一样退回
+         * /proc/self/exe，否则 rt.c6 找不到 stddef.h/stdarg.h。 */
+        ssize_t m = readlink("/proc/self/exe", C6C_SELF_DIR,
+                             sizeof(C6C_SELF_DIR) - 1);
+
+        if (m > 0 && (size_t)m < sizeof(C6C_SELF_DIR)) {
+            char *s = (char *)0;
+
+            C6C_SELF_DIR[m] = 0;
+            s = strrchr(C6C_SELF_DIR, '/');
+            if (s && s > C6C_SELF_DIR)
+                *s = 0;             /* 截到 <prefix>/bin */
+            else
+                C6C_SELF_DIR[0] = 0;
+        }
         return;
+    }
     n = (size_t)(slash - argv0);
     if (n == 0 || n >= sizeof(C6C_SELF_DIR))
         return;
@@ -1377,9 +1394,16 @@ static void setup_incdirs(void)
             INCDIR[NINCDIR] = arena_strdup(&A_main, bd);
             c6_self_incdir_add(INCDIR[NINCDIR++]);
         }
-        /* 装出来的布局：<prefix>/bin/c6 + <prefix>/lib/c6/include（和 tcc 的
+        /* 装出来的旧布局：<prefix>/bin/c6 + <prefix>/lib/c6/include（和 tcc 的
          * <prefix>/lib/tcc 一个意思——自带头文件不跟 C 库的 include 抢地方）。 */
         snprintf(bd, sizeof(bd), "%s/../lib/c6/include", C6C_SELF_DIR);
+        if (NINCDIR < MAX_INCDIRS) {
+            INCDIR[NINCDIR] = arena_strdup(&A_main, bd);
+            c6_self_incdir_add(INCDIR[NINCDIR++]);
+        }
+        /* 新布局：<prefix>/bin/c6c + <prefix>/c6/include（含 c6lib.h）；
+         * 与 pm/parse 找 rt.c6 的 <bin>/../c6/lib/rt.c6 候选配套。 */
+        snprintf(bd, sizeof(bd), "%s/../c6/include", C6C_SELF_DIR);
         if (NINCDIR < MAX_INCDIRS) {
             INCDIR[NINCDIR] = arena_strdup(&A_main, bd);
             c6_self_incdir_add(INCDIR[NINCDIR++]);
@@ -1520,14 +1544,15 @@ int main(int argc, char **argv)
          *（c6c 的 stddef.h/stdarg.h 就从这里进内核编译），拿 `plugin` 探
          * GCC 插件目录——找不到就把名字原样打回，等于禁用 GCC_PLUGINS。 */
         if (strcmp(O.pfn, "include") == 0) {
-            static const char *const sub[3] = {
-                "/include", "/../include", "/../lib/c6/include"
+            static const char *const sub[4] = {
+                "/include", "/../include", "/../lib/c6/include",
+                "/../c6/include"
             };
             char dir[640] = {0};
             char probe[704] = {0};
             int k = 0;
 
-            for (k = 0; k < 3; k++) {
+            for (k = 0; k < 4; k++) {
                 snprintf(dir, sizeof(dir), "%s%s", C6C_SELF_DIR, sub[k]);
                 snprintf(probe, sizeof(probe), "%s/stddef.h", dir);
                 if (access(probe, F_OK) == 0) {
@@ -1596,8 +1621,25 @@ int main(int argc, char **argv)
         if ((getenv("C6C_LINK_WITH_RT") || O.host_tools) && !O.nostdlib
             && !O.so_out &&
             n > 0 && n < MAX_SRC && C6C_ARGV0) {
-            snprintf(rtpath, sizeof(rtpath), "%s/../lib/rt.c6", C6C_SELF_DIR);
-            if (access(rtpath, R_OK) == 0) {
+            /* 源码树、新布局 <prefix>/c6/lib、旧布局 <prefix>/lib/c6 都能用；
+             * 顺序与 parse.c6:find_runtime / pm_mod_rt_obj 的候选一致。 */
+            {
+                static const char *const rtc[4] = {
+                    "/../lib/rt.c6", "/../c6/lib/rt.c6",
+                    "/../lib/c6/rt.c6", "/../c6c/lib/rt.c6"
+                };
+                int k = 0;
+
+                rtpath[0] = 0;
+                for (k = 0; k < 4; k++) {
+                    snprintf(rtpath, sizeof(rtpath), "%s%s",
+                             C6C_SELF_DIR, rtc[k]);
+                    if (access(rtpath, R_OK) == 0)
+                        break;
+                    rtpath[0] = 0;
+                }
+            }
+            if (rtpath[0] && access(rtpath, R_OK) == 0) {
                 fd = mkstemp(tmpl);
                 if (fd >= 0) {
                     close(fd);

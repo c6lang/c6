@@ -832,5 +832,104 @@ wait "$kp" 2>/dev/null
 (cd "$WORK/conc/kill" && "$C6C" build --force > "$WORK/conc/kill.log" 2>&1)
 if [ $? -eq 0 ]; then ok "并发：kill -9 后锁自动释放"; else bad "kill 后锁未释放"; fi
 
+# 46) 新安装布局：<prefix>/bin/c6c + <prefix>/c6/lib/rt.c6 + <prefix>/c6/include/*
+# 模块路径（pm_mod_rt_obj）与单 TU 路径（find_runtime）都得自己找到运行时。
+# 用一个独立的迷你工程来 stage install：清单的 pkg_files 与 c6c/c6c.yaml
+# 完全一致，但源是一个不依赖自举的 dummy；bin/c6c 直接放已编好的 $C6C。
+STAGE_MOD="$WORK/stage-mod"
+STAGE_PROJ="$WORK/stage-mod-proj"
+rm -rf "$STAGE_MOD" "$STAGE_PROJ"
+mkdir -p "$STAGE_PROJ/build" "$STAGE_PROJ/lib" "$STAGE_PROJ/include/sys"
+cp "$C6C" "$STAGE_PROJ/build/c6c"
+cp "$SELF/lib/rt.c6" "$STAGE_PROJ/lib/rt.c6"
+cp "$SELF"/include/*.h "$STAGE_PROJ/include/"
+cp "$SELF/include/sys/stat.h" "$STAGE_PROJ/include/sys/stat.h"
+printf 'int main(void) { return 0; }\n' > "$STAGE_PROJ/dummy.c6"
+cat > "$STAGE_PROJ/c6c.yaml" <<'EOF'
+name: stage-mod
+version: 0.1.0
+kind: app
+out: build/dummy
+sources:
+  - dummy.c6
+pkg_files:
+  - build/c6c:bin/c6c
+  - lib/rt.c6:c6/lib/rt.c6
+  - include/c6lib.h:c6/include/c6lib.h
+  - include/ctype.h:c6/include/ctype.h
+  - include/errno.h:c6/include/errno.h
+  - include/fcntl.h:c6/include/fcntl.h
+  - include/float.h:c6/include/float.h
+  - include/fnmatch.h:c6/include/fnmatch.h
+  - include/getopt.h:c6/include/getopt.h
+  - include/iso646.h:c6/include/iso646.h
+  - include/limits.h:c6/include/limits.h
+  - include/stdalign.h:c6/include/stdalign.h
+  - include/stdarg.h:c6/include/stdarg.h
+  - include/stdatomic.h:c6/include/stdatomic.h
+  - include/stdbool.h:c6/include/stdbool.h
+  - include/stddef.h:c6/include/stddef.h
+  - include/stdint.h:c6/include/stdint.h
+  - include/stdio.h:c6/include/stdio.h
+  - include/stdlib.h:c6/include/stdlib.h
+  - include/stdnoreturn.h:c6/include/stdnoreturn.h
+  - include/string.h:c6/include/string.h
+  - include/unistd.h:c6/include/unistd.h
+  - include/sys/stat.h:c6/include/sys/stat.h
+EOF
+(cd "$STAGE_PROJ" && "$C6C" install --destdir="$STAGE_MOD" --prefix=/usr \
+  > "$WORK/stage-mod-install.log" 2>&1)
+LAYOUT_OK=1
+[ -x "$STAGE_MOD/usr/bin/c6c" ] || LAYOUT_OK=0
+[ -f "$STAGE_MOD/usr/c6/lib/rt.c6" ] || LAYOUT_OK=0
+for h in "$SELF"/include/*.h; do
+  [ -f "$STAGE_MOD/usr/c6/include/${h##*/}" ] || LAYOUT_OK=0
+done
+[ -f "$STAGE_MOD/usr/c6/include/sys/stat.h" ] || LAYOUT_OK=0
+if [ "$LAYOUT_OK" -eq 1 ]; then
+  ok "stage-install 新布局 bin/c6c + c6/lib/rt.c6 + c6/include/*.h"
+else
+  bad "stage-install 新布局"
+fi
+mkdir -p "$WORK/modinst/src"
+printf 'int main(void) { return 0; }\n' > "$WORK/modinst/src/main.c6"
+cat > "$WORK/modinst/c6c.yaml" <<'EOF'
+name: modinst
+version: 0.1.0
+kind: app
+out: build/modinst
+sources:
+  - src/main.c6
+EOF
+# C6C_RT 不参与：这些只用 PATH 里的裸 c6c，验按新布局自己找运行时。
+CV=$(cd "$WORK/modinst" && env -u C6C_RT PATH="$STAGE_MOD/usr/bin:$PATH" \
+  sh -c 'command -v c6c')
+if [ "$CV" = "$STAGE_MOD/usr/bin/c6c" ]; then
+  ok "新布局 PATH 里裸 c6c 指向 staged 二进制"
+else
+  bad "新布局 PATH 裸 c6c" "$CV"
+fi
+(cd "$WORK/modinst" && env -u C6C_RT PATH="$STAGE_MOD/usr/bin:$PATH" \
+  c6c build --modules --force > modules.log 2>&1)
+if [ -x "$WORK/modinst/build/modinst" ] \
+   && "$WORK/modinst/build/modinst" \
+   && ! grep -q '编不出自带运行时' "$WORK/modinst/modules.log"; then
+  ok "新布局 build --modules --force 找到自带运行时"
+else
+  bad "新布局 build --modules"
+fi
+mkdir -p "$WORK/singleinst"
+printf 'int main(void) { return 42; }\n' > "$WORK/singleinst/hello.c6"
+(cd "$WORK/singleinst" && env -u C6C_RT PATH="$STAGE_MOD/usr/bin:$PATH" \
+  c6c hello.c6 -o hello > single.log 2>&1)
+single_rc=$?
+"$WORK/singleinst/hello"
+hello_rc=$?
+if [ "$single_rc" -eq 0 ] && [ "$hello_rc" -eq 42 ]; then
+  ok "新布局单 TU 编译经 parse.c6 找到 rt.c6"
+else
+  bad "新布局单 TU 编译"
+fi
+
 echo "c6c pm: 通过 $pass / 失败 $fail"
 [ "$fail" -eq 0 ]
