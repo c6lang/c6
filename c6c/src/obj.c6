@@ -1232,8 +1232,27 @@ static void obj_write(const char *path)
         int boot_call = s->name
             && (strcmp(s->name, "start_kernel") == 0
                 || strcmp(s->name, "x86_64_start_reservations") == 0);
+        /* libc 风格的函数常常定义在 `lib-y` 归档（lib.a）里：GNU ld 对
+         * **weak UND 不会去归档里抽成员**，于是 `memset()` 这类调用解析成
+         * 0（reset_early_page_tables 的 `memset(early_top_pgt,0,…)` 直接
+         * call 0 → RIP=0 三故障）。这些符号必须保持强 UND，让链接器从
+         * lib.a 里抽出真正的定义。gcc 编译的 TU 对它们本来就是强 UND。 */
+        /* 一般化：gcc 对"真实函数引用"发强 UND，链接器据此从归档（lib.a）
+         * 抽定义；只有 gcc 会常量折叠掉的不可达桩才需要弱 UND。凡是像真实
+         * 内核函数的名字（不以已知桩前缀开头）都保持强 UND——clear_page_erms、
+         * native_write_cr4、memset 等都在 lib-y 归档里，弱引用会让它们被
+         * 解析成 0 → call 0 三故障。桩类仍按 __SCK__ / __bad_ / tp_func 收窄。 */
+        int stub_fn = sck_stub
+            || (s->name && (strncmp(s->name, "__bad_", 6) == 0
+                            || strstr(s->name, "tp_func") != NULL
+                            /* SEV-ES 关闭时这几个 handler 没有定义；gcc 会把
+                             * 对应不可达分支整段折叠掉。mini 配置下必须留
+                             * 弱桩，否则全量链接 undefined reference。 */
+                            || strcmp(s->name, "handle_vc_boot_ghcb") == 0
+                            || strcmp(s->name, "vc_boot_ghcb") == 0
+                            || strcmp(s->name, "vc_no_ghcb") == 0));
         if (!s->defined && getenv("C6C_KERNEL_DCE")
-            && (!dfix_target || sck_stub) && !boot_call) {
+            && !boot_call && (stub_fn || (dfix_target && sck_stub))) {
             pseudo = 1;
             pseudo_syms[i] = 1;
             /* vdso 是**共享库**：弱定义的 pseudo 桩可被抢占，数据槽取它的

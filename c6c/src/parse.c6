@@ -8351,8 +8351,16 @@ static void skip_attributes(void)
                     }
                     if (c->kind == TK_IDENT && TOK_EQ(c, "destructor"))
                         SAW_DTOR = 1;
-                    /* `__attribute__((packed))`：布局按 pack(1) 走 */
-                    if (c->kind == TK_IDENT && TOK_EQ(c, "packed"))
+                    /* `__attribute__((packed))`：布局按 pack(1) 走。
+                     * 别名拼写也要认：内核的 `__packed` 宏展开成
+                     * `__attribute__((__packed__))`（带尾双下划线），只匹配
+                     * "packed" 会让 struct alt_instr 按自然对齐算成 16 字节
+                     * （gcc 是 14），指针 p+1 跟着多走 2 字节。
+                     * 属性名后面带参数（`packed(1)`）时也照样命中——这里只
+                     * 看名字，参数由下面的 pa_advance() 逐 token 跳过。 */
+                    if (c->kind == TK_IDENT
+                        && (TOK_EQ(c, "packed") || TOK_EQ(c, "__packed")
+                            || TOK_EQ(c, "__packed__")))
                         SAW_PACKED = 1;
                     /* `__attribute__((section(".data..percpu")))`：
                      * 内核的 percpu 变量全靠这个属性落到独立段。记下段选择，
@@ -8387,7 +8395,19 @@ static void skip_attributes(void)
                             }
                             if (seclen >= 13 && strncmp(secbuf, ".data..percpu", 13) == 0)
                                 PA_IN_PERCPU = 1;
-                            else if (seclen > 0) {
+                            else if (seclen > 0
+                                     && !(seclen == 5 && memcmp(secbuf, ".data", 5) == 0)
+                                     && !(seclen == 5 && memcmp(secbuf, ".bss", 5) == 0)
+                                     && !(seclen == 5 && memcmp(secbuf, ".text", 5) == 0)
+                                     && !(seclen == 8 && memcmp(secbuf, ".rodata", 8) == 0)
+                                     && !(seclen == 12
+                                          && memcmp(secbuf, ".data.rel.ro", 12) == 0)) {
+                                /* 内建段不能登记成具名段：obj.c6 为它们各留了
+                                 * 固定槽位，具名段重名会多出一个 SHT_NULL 的
+                                 * `.data`，符号落进去后 ld 解析成 ABS 0。
+                                 * 非 SMP 的 `PER_CPU_BASE_SECTION` 是 ".data"，
+                                 * `DEFINE_PER_CPU_FIRST` 就走这条（fixed_percpu_data
+                                 * → 0 → startup_64 的 wrmsr 写 0 → 三重 fault）。 */
                                 int ns = named_sec_register(secbuf, seclen);
 
                                 if (ns >= 0)
@@ -10080,6 +10100,40 @@ static u32 ident_addr(Sym *s)
     return v;
 }
 
+/* 从 FN.ops 尾部回溯，认出 v 是不是"全局符号地址"那条 IR_ADDR。
+ * 只认 flags 的 bit1（imm 是符号 id）且没有动态偏移 a 的形式；遇 IR_LABEL
+ * 说明跨了基本块，定义不可能在前面，返回哨兵。用于在 gen_add 里把
+ * `sym - 编译期常量` 折进重定位 addend，原 IR_ADDR 定义一个字都不改。 */
+#define SYM_ADDR_NONE 0xFFFFFFFFu
+static u32 sym_addr_sym(u32 v)
+{
+    int i = (int)FN.n - 1;
+
+    while (i >= 0) {
+        IrOp *o = &FN.ops[i];
+
+        if (o->op == IR_LABEL)
+            return SYM_ADDR_NONE;
+        if (o->op == IR_ADDR && o->dst == v && (o->flags & 2) && !o->a)
+            return o->imm;
+        i--;
+    }
+    return SYM_ADDR_NONE;
+}
+
+/* 造一条带链接期 addend 的全局符号地址：IR_ADDR 的 c 是 kpool 下标，
+ * kpool[c] 存 i64 位模式的 addend（flags bit2 = 6 表示这个含义）。
+ * 后端发 `lea sym+add(%rip)`，addend 进 .rela 的 S+A-P，不再发运行时减法。 */
+static u32 sym_plus_const(u32 dst, u32 sym, int is_sub, u64 c)
+{
+    i64 add = is_sub ? -(i64)c : (i64)c;
+
+    irfn_push(&FN, IR_ADDR, IRT_PTR, dst, 0, 0,
+              irfn_kconst(&FN, (u64)add), sym);
+    FN.ops[FN.n - 1].flags = 6;         /* bit1: imm=sym, bit2: c=addend */
+    return dst;
+}
+
 /* 字符串字面量解码后放进数据段，返回数据段偏移（token 前进一格） */
 static u32 NLIT;
 static u32 LIT_SYM;
@@ -10393,6 +10447,13 @@ static u32 call_emit_sym(Sym *fs)
 
     if (!fs || !fs->is_func || !fs->is_static || !fs->type)
         return fs ? (u32)fs->val : 0;
+    /* 内核模式：C 的 static inline（如 native_load_gdt(const struct desc_ptr *)）
+     * 不是 c6 方法，不该按 `<结构体tag>_<函数名>` 改名。改名后调用点指向一个
+     * 没有任何 TU 定义的 WEAK UND 符号，ld 解析成 0 → startup_64 里 lgdt 那条
+     * call 跳到 0xffffffff80000000，早期启动无异常输出挂死（QEMU trace）。
+     * 内核里 c6 方法名调用由别的路径处理，这里只放行 C 的普通调用。 */
+    if (PA_KERNEL_MODE)
+        return (u32)fs->val;
     if (ty_func_nparams(fs->type) < 1 || !ty_is_ptr(ty_func_param(fs->type, 0)))
         return (u32)fs->val;
     {
@@ -16103,6 +16164,25 @@ static u32 gen_add(void)
                 u32 esz = ty_size(elem);
                 u32 bv = b;
 
+                /* `全局符号 +- 链接期常量`：把常量折进重定位 addend。
+                 * 只在元素大小为 1（char 数组/_text 这类 void 地址）且右值
+                 * 是编译期整数常量时做；缩放>1 的普通指针算术语义不变。
+                 * 内核 head64 的 `_text - __START_KERNEL_map` 就走这里，
+                 * 不再需要内核侧 `#ifdef __C6C__` 的常量兼容。 */
+                if (esz == 1) {
+                    u64 cb = 0;
+                    u32 sy = sym_addr_sym(av);
+
+                    if (sy != SYM_ADDR_NONE && cv_get(b, &cb)) {
+                        sym_plus_const(d, sy, is_sub, cb);
+                        aty = ty_ptr(elem);
+                        GEN_TY = aty;
+                        a = d;
+                        /* gen_add 只在循环头的"没有下一个运算符"分支 return a；
+                         * 这里不能直接 break（会掉出函数尾、返回未定义值）。 */
+                        continue;
+                    }
+                }
                 if (esz > 1) {
                     u32 k = irfn_vreg(&FN);
                     u32 s = irfn_vreg(&FN);
@@ -22723,6 +22803,17 @@ static int try_stmt_asm(void)
         ok = 0;
     }
     ASM_HAS_CR = 0;
+    /* 内核 `rip_rel_ptr()` 的 `asm("leaq %c1(%%rip), %0" : "=r"(p) : "i"(p))`。
+     * GCC 靠 always_inline 把 "i"(p) 变成符号，leaq 按 RIP 相对算出运行地址。
+     * c6c 不内联，"i"(p) 渲染错 → leaq 返回下一条指令地址。调用点的 `&sym`
+     * 本来就由 IR_ADDR 发了 RIP 相对重定位、运行时得到的就是正确运行地址
+     * （物理阶段=物理地址，虚拟阶段=链接地址），与 GCC 的 leaq 语义一致；
+     * 因此把这条 asm 降级为空操作、保留 p 的原值即可。只匹配这个精确模板。 */
+    if (PA_KERNEL_MODE && tpl && (strcmp(tpl, "leaq %c1(%%rip), %0") == 0
+                                   || strcmp(tpl, "leaq %c1(%rip), %0") == 0)) {
+        tpl = "";
+        tlen = 0;
+    }
     ASM_EMPTY_TPL = (tpl && tlen == 0); /* RELOC_HIDE 的 `__asm__("")` */
     ASM_POPCNT_TPL = (tpl && strstr(tpl, ".altinstr_replacement")
                       && strstr(tpl, "popcnt"));
@@ -27917,18 +28008,17 @@ static int pa_finish(const char *out)
              * pt_regs___x64_sys_*、static_call trampoline）目标函数此时才
              * defined，pa_finish 开头那次 alias_apply 跑得早、跳过了它们。
              * x64_alias_idx 是幂等赋值，再跑一次把短名接上。 */
-            if (pa_defer_enabled()) {
+            if (pa_defer_enabled())
                 alias_apply();
-                /* 别名符号（__x64_sys_* 等）在源码里是全局的，但 x64_alias_idx
-                 * 把目标的 is_static 拷过来——目标 do_sys_* 是 static（方法别名
-                 * 本地化），于是全局别名也成了 STB_LOCAL，跨 TU 看不到。
-                 * 两遍发射下把源码别名恢复成全局。 */
-                for (i = 0; i < NALIAS; i++) {
-                    u32 as = x64_sym(&X64, ALIAS_FROM[i]);
+            /* 别名符号（__x64_sys_* 等）在源码里是全局的，但 x64_alias_idx
+             * 把目标的 is_static 拷过来——目标 do_sys_* 是 static（方法别名
+             * 本地化），于是全局别名也成了 STB_LOCAL，跨 TU 看不到。
+             * 与两遍发射无关：DCE=1 的单遍发射同样会踩这个坑。 */
+            for (i = 0; i < NALIAS; i++) {
+                u32 as = x64_sym(&X64, ALIAS_FROM[i]);
 
-                    if (as < X64.nsym && X64.sym[as].defined)
-                        X64.sym[as].is_static = 0;
-                }
+                if (as < X64.nsym && X64.sym[as].defined)
+                    X64.sym[as].is_static = 0;
             }
             x64_resolve(&X64);
             code_len = CODE_IMG.n;
