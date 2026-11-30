@@ -75,6 +75,376 @@ static int ctu_out_path(const char *src, const char *out, int nfiles,
     return 0;
 }
 
+/* ---- CTU 输出的三项文本变换（只在本模式生效） ----
+ *
+ * 缺陷 A：顶层 `test "…" { … }` 是 c6 的测试块语法，C 里非法。rtos-c6 的
+ *   tools/c6_strip_tests.py 只剥 TU 本体，**被 import 的 std 模块原文件**里的
+ *   test 块会原样漏进输出（std/core/types.c6:52 之类）。这里在发射之后统一剥。
+ *   换行按原数量补回，.c 的行数和 `# 行 "文件"` 标记一一对应，诊断不乱。
+ *
+ * 缺陷 C：c6 里 `struct Rand { … };` 之后可直接写 `Rand r;` / `Rand *self`
+ *   （结构体名即类型名）；C 里需要 `typedef struct Rand Rand;`。这里在顶层
+ *   （花括号深度 0）`struct/union X { … };` 之后补一条；源里已经有同名
+ *   typedef（`typedef struct X X;`）就跳过。
+ *
+ * 缺陷 B（include-once）不在这里做：它要文件身份，放在 src.c6 的 src_load
+ * 里给 .c6 预置 pragma_once（见那里的注释）。
+ */
+
+/* 标识符字符（只认 ASCII；非 ASCII 只会出现在字符串里，那些地方不判）。 */
+static int ctu_idch(int c)
+{
+    unsigned char u = (unsigned char)c;
+
+    return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z')
+           || (u >= '0' && u <= '9') || u == '_';
+}
+
+/* b[r] 是字符串/字符字面量或注释的开头 → 返回它**之后**的偏移；否则返回 r。
+ * 花括号匹配必须跳过这些，否则字符串里的 `{`/`}` 会把配平算错。 */
+static size_t ctu_skip_lit(const char *b, size_t n, size_t r)
+{
+    if (r >= n)
+        return r;
+    if (b[r] == '"' || b[r] == '\'') {
+        char q = b[r++];
+
+        while (r < n) {
+            if (b[r] == '\\' && r + 1 < n) {
+                r += 2;
+                continue;
+            }
+            if (b[r] == q) {
+                r++;
+                break;
+            }
+            r++;
+        }
+        return r;
+    }
+    if (b[r] == '/' && r + 1 < n && b[r + 1] == '/') {
+        while (r < n && b[r] != '\n')
+            r++;
+        return r;
+    }
+    if (b[r] == '/' && r + 1 < n && b[r + 1] == '*') {
+        r += 2;
+        while (r + 1 < n && !(b[r] == '*' && b[r + 1] == '/'))
+            r++;
+        return (r + 1 < n) ? r + 2 : n;
+    }
+    return r;
+}
+
+/* 缺陷 A：原地剥掉行首（允许缩进）的 `test "…" { … }` 块。
+ * 命中条件与 tools/c6_strip_tests.py 一致：行首 test + 同一行的 `{`。
+ * 只变短，所以原地压缩安全（w <= r）。 */
+static void ctu_strip_tests(char *b, size_t *pn)
+{
+    size_t n = *pn;
+    size_t r = 0;
+    size_t w = 0;
+    int bol = 1;
+
+    while (r < n) {
+        if (bol) {
+            size_t t = r;
+            size_t u = 0;
+            int hit = 0;
+
+            while (t < n && (b[t] == ' ' || b[t] == '\t'))
+                t++;
+            if (t + 4 <= n && memcmp(b + t, "test", 4) == 0
+                && (t + 4 == n || !ctu_idch(b[t + 4]))) {
+                u = t + 4;
+
+                /* 同一行里找块的 `{`（跳过名字字符串里的花括号） */
+                while (u < n && b[u] != '\n') {
+                    size_t v = ctu_skip_lit(b, n, u);
+
+                    if (v != u) {
+                        u = v;
+                        continue;
+                    }
+                    if (b[u] == '{') {
+                        hit = 1;
+                        break;
+                    }
+                    u++;
+                }
+            }
+            if (hit) {
+                size_t j = u;
+                size_t d = 0;
+                size_t nl = 0;
+                size_t q = 0;
+
+                while (j < n) {
+                    size_t v = ctu_skip_lit(b, n, j);
+
+                    if (v != j) {
+                        j = v;
+                        continue;
+                    }
+                    if (b[j] == '{') {
+                        d++;
+                    } else if (b[j] == '}') {
+                        d--;
+                        if (d == 0) {
+                            j++;
+                            break;
+                        }
+                    }
+                    j++;
+                }
+                /* 吃掉块后面的行内空白和空行；按 [r,j) 里的换行数补空行 */
+                while (j < n && (b[j] == ' ' || b[j] == '\t'))
+                    j++;
+                while (j < n && (b[j] == '\r' || b[j] == '\n'))
+                    j++;
+                for (q = r; q < j; q++)
+                    if (b[q] == '\n')
+                        nl++;
+                while (nl-- > 0)
+                    b[w++] = '\n';
+                r = j;
+                bol = 1;
+                continue;
+            }
+        }
+        {
+            char c = b[r++];
+
+            b[w++] = c;
+            bol = (c == '\n');
+        }
+    }
+    *pn = w;
+}
+
+/* 在 [from,n) 里找 p（长度 pl）。输出缓冲不保证 NUL 结尾，所以不用 strstr。 */
+static const char *ctu_find(const char *b, size_t n, size_t from,
+                            const char *p, size_t pl)
+{
+    size_t i = from;
+
+    while (pl && i + pl <= n) {
+        const char *q = memchr(b + i, p[0], n - i - pl + 1);
+
+        if (!q)
+            return NULL;
+        if (memcmp(q, p, pl) == 0)
+            return q;
+        i = (size_t)(q - b) + 1;
+    }
+    return NULL;
+}
+
+/* 输出里已经有 `typedef struct X X`（或 union）了吗？后一个 X 后面必须
+ * 是分隔符，避免 `typedef struct Rand Rands;` 误判。 */
+static int ctu_has_tag_typedef(const char *b, size_t n, const char *kind,
+                               size_t kl, const char *tag, size_t gl)
+{
+    char pat[512];
+    size_t pl = 0;
+    const char *p = NULL;
+    size_t from = 0;
+
+    if (8 + kl + 1 + gl + 1 + gl >= sizeof(pat))
+        return 0;
+    memcpy(pat, "typedef ", 8);
+    pl = 8;
+    memcpy(pat + pl, kind, kl);
+    pl += kl;
+    pat[pl++] = ' ';
+    memcpy(pat + pl, tag, gl);
+    pl += gl;
+    pat[pl++] = ' ';
+    memcpy(pat + pl, tag, gl);
+    pl += gl;
+    while ((p = ctu_find(b, n, from, pat, pl)) != NULL) {
+        char nx = (size_t)(p - b) + pl < n ? p[pl] : 0;
+
+        if (nx == 0 || nx == ' ' || nx == '\t' || nx == '\n' || nx == '\r'
+            || nx == ';' || nx == '*' || nx == '[' || nx == ',')
+            return 1;
+        from = (size_t)(p - b) + pl;
+    }
+    return 0;
+}
+
+/* 追加一段文本；容量不够就翻倍。返回 0 成功，-1 内存不足。 */
+static int ctu_put(char **pb, size_t *po, size_t *pc, const char *p, size_t l)
+{
+    if (*po + l + 1 > *pc) {
+        size_t nc = *pc;
+        char *nb = NULL;
+
+        while (*po + l + 1 > nc)
+            nc *= 2;
+        nb = realloc(*pb, nc);
+        if (!nb)
+            return -1;
+        *pb = nb;
+        *pc = nc;
+    }
+    memcpy(*pb + *po, p, l);
+    *po += l;
+    return 0;
+}
+
+/* 缺陷 C：顶层 `struct X { … };` / `union X { … };` 后补 typedef。
+ * 返回 0 成功，-1 内存不足。 */
+static int ctu_add_struct_typedefs(const char *in, size_t n,
+                                   char **outp, size_t *outn)
+{
+    size_t cap = n / 2 + n + 4096;
+    char *out = malloc(cap);
+    size_t o = 0;
+    size_t r = 0;
+    int depth = 0;
+    int bol = 1;
+    int decl = 1;       /* 下一个 token 是一个声明的第一个 token？ */
+
+    if (!out)
+        return -1;
+    while (r < n) {
+        size_t v = ctu_skip_lit(in, n, r);
+
+        if (v != r) {
+            if (ctu_put(&out, &o, &cap, in + r, v - r) != 0)
+                goto oom;
+            r = v;
+            bol = 0;
+            decl = 0;
+            continue;
+        }
+        if (bol && in[r] == '#') {
+            /* `# 行 "文件"` 标记行：整行照抄，不动 decl 状态（它是空白） */
+            size_t e = r;
+
+            while (e < n && in[e] != '\n')
+                e++;
+            if (e < n)
+                e++;
+            if (ctu_put(&out, &o, &cap, in + r, e - r) != 0)
+                goto oom;
+            r = e;
+            bol = 1;
+            continue;
+        }
+        if (depth == 0 && decl && (in[r] == 's' || in[r] == 'u')) {
+            const char *kw = NULL;
+            size_t kl = 0;
+
+            if (in[r] == 's' && r + 6 <= n && memcmp(in + r, "struct", 6) == 0
+                && (r + 6 == n || !ctu_idch(in[r + 6]))) {
+                kw = "struct";
+                kl = 6;
+            } else if (in[r] == 'u' && r + 5 <= n
+                       && memcmp(in + r, "union", 5) == 0
+                       && (r + 5 == n || !ctu_idch(in[r + 5]))) {
+                kw = "union";
+                kl = 5;
+            }
+            if (kw) {
+                size_t g = r + kl;
+                size_t ts = 0;
+                size_t te = 0;
+
+                while (g < n && (in[g] == ' ' || in[g] == '\t'
+                                 || in[g] == '\n' || in[g] == '\r'))
+                    g++;
+                ts = g;
+                while (g < n && ctu_idch(in[g]))
+                    g++;
+                te = g;
+                if (te > ts) {
+                    while (g < n && (in[g] == ' ' || in[g] == '\t'
+                                     || in[g] == '\n' || in[g] == '\r'))
+                        g++;
+                    if (g < n && in[g] == '{') {
+                        size_t k = g;
+                        size_t d = 0;
+
+                        while (k < n) {
+                            size_t v2 = ctu_skip_lit(in, n, k);
+
+                            if (v2 != k) {
+                                k = v2;
+                                continue;
+                            }
+                            if (in[k] == '{') {
+                                d++;
+                            } else if (in[k] == '}') {
+                                d--;
+                                if (d == 0) {
+                                    k++;
+                                    break;
+                                }
+                            }
+                            k++;
+                        }
+                        if (k < n) {
+                            size_t h = k;
+
+                            while (h < n && (in[h] == ' ' || in[h] == '\t'
+                                             || in[h] == '\n' || in[h] == '\r'))
+                                h++;
+                            if (h < n && in[h] == ';'
+                                && !ctu_has_tag_typedef(in, n, kw, kl,
+                                                        in + ts, te - ts)) {
+                                /* 照抄 `struct X { … };`，紧跟一条 typedef */
+                                if (ctu_put(&out, &o, &cap, in + r, h - r + 1) != 0
+                                    || ctu_put(&out, &o, &cap, " typedef ", 9) != 0
+                                    || ctu_put(&out, &o, &cap, kw, kl) != 0
+                                    || ctu_put(&out, &o, &cap, " ", 1) != 0
+                                    || ctu_put(&out, &o, &cap, in + ts, te - ts) != 0
+                                    || ctu_put(&out, &o, &cap, " ", 1) != 0
+                                    || ctu_put(&out, &o, &cap, in + ts, te - ts) != 0
+                                    || ctu_put(&out, &o, &cap, ";", 1) != 0)
+                                    goto oom;
+                                r = h + 1;
+                                decl = 1;
+                                bol = 0;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            char c = in[r];
+
+            if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                if (depth > 0)
+                    depth--;
+            }
+            if (ctu_put(&out, &o, &cap, &c, 1) != 0)
+                goto oom;
+            r++;
+            bol = (c == '\n');
+            if (!bol) {
+                if (c == ';' || c == '{' || c == '}' || c == ')')
+                    decl = (c != ')');
+                else if (c != ' ' && c != '\t' && c != '\r')
+                    decl = 0;
+            }
+        }
+    }
+    if (ctu_put(&out, &o, &cap, "", 1) != 0)
+        goto oom;
+    *outp = out;
+    *outn = o - 1;
+    return 0;
+oom:
+    free(out);
+    return -1;
+}
+
 /* 把一个 TU 预处理成 C 写进去。返回 0 成功，非 0 失败（调用方据此非 0 退出）。 */
 static int ctu_emit(const char *src, const char *out, int nfiles)
 {
@@ -82,23 +452,34 @@ static int ctu_emit(const char *src, const char *out, int nfiles)
     int err0 = DG.errors;
     FILE *f = NULL;
     int rc = 0;
+    char *txt = NULL;
+    size_t tn = 0;
 
     if (ctu_out_path(src, out, nfiles, path, sizeof(path)) != 0)
         return 1;
     OUTBUF.n = 0;
+    src_reset_included();        /* include-once 的账本按 TU 复位（缺陷 B） */
     emit_one(src);
     /* emit_one 里打不开源文件是 diag_error_plain：那时候别写空文件出去 */
     if (DG.errors != err0)
         return 1;
+    /* 缺陷 A：剥 test 块（原地、只变短）；缺陷 C：顶层 struct/union 补 typedef */
+    ctu_strip_tests(OUTBUF.buf, &OUTBUF.n);
+    if (ctu_add_struct_typedefs(OUTBUF.buf, OUTBUF.n, &txt, &tn) != 0) {
+        diag_error_plain("--emit-ctu 输出后处理失败（内存不足？）");
+        return 1;
+    }
     f = fopen(path, "wb");
     if (!f) {
         diag_error_plain("无法写出 %s（上一级目录存在吗？）", path);
+        free(txt);
         return 1;
     }
-    if (OUTBUF.n && fwrite(OUTBUF.buf, 1, OUTBUF.n, f) != OUTBUF.n) {
+    if (tn && fwrite(txt, 1, tn, f) != tn) {
         diag_error_plain("写出 %s 失败（磁盘满？）", path);
         rc = 1;
     }
+    free(txt);
     if (fclose(f) != 0 && rc == 0) {
         diag_error_plain("关闭 %s 失败", path);
         rc = 1;
