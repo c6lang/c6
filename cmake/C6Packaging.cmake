@@ -19,9 +19,9 @@
 
 # ---------------------------------------------------------------------------
 # flavour：有 tcc 时出 c6 包（tcc 版编译器 + libtcc + libtcc1.a + 上游文档），
-# C6_ENABLE_TCC=OFF 时出 c6c 包（自举编译器 + libc6c + lib/c6）。两者复用同一
+# C6_ENABLE_TCC=OFF 时出 c6c 包（自举编译器 + libc6c + <prefix>/c6/ 布局）。两者复用同一
 # 份 install() 清单，差别只在包名、描述、许可证与 Provides/Conflicts：它们装的
-# 是同一批路径（/usr/bin/c6、<libdir>/c6/…），所以互相 Conflicts，同一个系统
+# 是同一批路径（/usr/bin/c6、<prefix>/c6/…），所以互相 Conflicts，同一个系统
 # 上只能装一个。
 # ---------------------------------------------------------------------------
 
@@ -73,7 +73,8 @@ else()
     "tcc involved, with native x86-64, C99 and LLVM IR backends.\n"
     "This package ships the compiler (installed as both c6 and c6c), the\n"
     "embeddable libc6c library, its bundled headers and runtime source\n"
-    "(lib/c6/rt.c6), the CMake package config, pkgconf metadata and the c6\n"
+    "(c6/lib/rt.c6 under the installation prefix, with bundled headers under\n"
+    "c6/include/), the CMake package config, pkgconf metadata and the c6\n"
     "documentation under share/doc/c6c.\n")
   set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/c6c/LICENSE")
   set(_c6_rpm_license "MIT")

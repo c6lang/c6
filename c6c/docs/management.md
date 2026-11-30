@@ -141,8 +141,10 @@ DESTDIR="${pkgdir}" c6c install --prefix=/usr
 
 `c6c` 自己的清单按「可执行在 `bin/`，运行时和自带头收在 `c6/` 下」安装：
 `<prefix>/bin/c6c`、`<prefix>/c6/lib/rt.c6`、`<prefix>/c6/include/*.h`
-（`build --modules` 与单 TU 编译都按 `argv[0]` 找这个布局；老的
-`<prefix>/lib/c6/` 布局也继续兼容，`$C6C_RT` 仍可显式指定运行时源码）。
+（`build --modules` 与单 TU 编译都按 `argv[0]` 找这个布局）。CMake 的
+`make install` / `cmake --install` 也用同一套 `<prefix>/c6/` 布局；老的
+`<prefix>/lib/c6/` 只作既有安装的读取兼容回退，不再是安装落点，`$C6C_RT`
+仍可显式指定运行时源码。
 
 ## 锁文件与 workspace
 
