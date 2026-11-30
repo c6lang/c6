@@ -10344,7 +10344,12 @@ static u32 sret_slot(u32 ret_ty)
 {
     u32 addr = 0;
 
-    if (!ret_ty || !ty_is_agg(ret_ty) || ty_size(ret_ty) == 0)
+    /* 和 agg_ret_abi 同一口径：128 位整数也按地址返回，调用点同样要补
+     * 隐藏结果槽。漏掉它，被调方就从没传的形参里拿到野指针——C99 后端
+     * 生成的 C 是否踩到完全看宿主编译器把哪个值留在那个寄存器里
+     * （本机 gcc -O1 侥幸能跑，gcc -O0 / clang 直接 SIGSEGV）。 */
+    if (!ret_ty || (!ty_is_agg(ret_ty) && !ty_is_wide(ret_ty))
+        || ty_size(ret_ty) == 0)
         return 0;
     if (!C99_MODE)
         return 0;
