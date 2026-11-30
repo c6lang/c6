@@ -4,12 +4,13 @@
 # c6c（c6 写的自举编译器）与它自己的数据文件。
 #
 # c6c 不认 tcc 的 <prefix>/lib/tcc，它按 argv[0] 推自己的目录找东西：
-#   * 自带头文件：<bin>/../lib/c6/include（见 src/main.c6 的 setup_incdirs）；
-#   * 运行时源码：<bin>/../lib/rt.c6 或 <bin>/../lib/c6/rt.c6
-#     （见 src/parse.c6 的 find_runtime）。
-# 所以「二进制 + 自带头文件 + rt.c6」必须成套出现：只装二进制的话它连 hello
-# 都编不出来，只会报「找不到自带运行时 lib/rt.c6」。二进制搬家也能自己找到，
-# 不依赖构建期的绝对路径。
+#   * 自带头文件：<bin>/../c6/include（见 src/main.c6 的 setup_incdirs）；
+#   * 运行时源码：<bin>/../c6/lib/rt.c6（见 src/parse.c6 的 find_runtime）。
+# c6c install 与 CMake 安装统一到这套 <prefix>/c6/ 布局；源码仍保留
+# <bin>/../lib/c6/... 的读取兼容，供旧安装升级后继续使用，但安装落点只有
+# <prefix>/c6/。所以「二进制 + 自带头文件 + rt.c6」必须成套出现：只装二进制
+# 的话它连 hello 都编不出来，只会报「找不到自带运行时 lib/rt.c6」。二进制
+# 搬家也能自己找到，不依赖构建期的绝对路径。
 #
 # 三种配置共用这份清单：
 #   * C6_ENABLE_TCC=OFF：没有 tcc，c6c 就是 c6 —— 装成 bin/c6，再加一个同内容
@@ -29,16 +30,16 @@ if(C6_INSTALL_C6C OR NOT C6_ENABLE_TCC)
           DESTINATION "${C6_BINDIR_REL}"
           RENAME "c6c${C6_TCC_EXESUF}")
 
-  # 自带头文件（stddef.h / stdarg.h / stdint.h …）装到 <prefix>/lib/c6/include，
+  # 自带头文件（stddef.h / stdarg.h / stdint.h …）装到 <prefix>/c6/include，
   # 不装进 <prefix>/include：那一层是给**宿主 C 程序**用的（c6lib.h / libtcc.h），
   # 把 c6 自己的 stdio.h 塞进去会把系统头文件盖掉，pkgconf 的 Cflags 就没法用了。
   file(GLOB _c6c_hdrs "${C6C_DIR}/include/*.h")
-  install(FILES ${_c6c_hdrs} DESTINATION "${C6_LIBDIR_REL}/c6/include")
+  install(FILES ${_c6c_hdrs} DESTINATION "${C6_C6DATADIR_REL}/include")
   install(DIRECTORY "${C6C_DIR}/include/sys"
-          DESTINATION "${C6_LIBDIR_REL}/c6/include")
+          DESTINATION "${C6_C6DATADIR_REL}/include")
 
-  # 自带运行时源码：编译时被拼进 TU，装在 <prefix>/lib/c6/rt.c6 才找得到。
-  install(FILES "${C6C_DIR}/lib/rt.c6" DESTINATION "${C6_LIBDIR_REL}/c6")
+  # 自带运行时源码：编译时被拼进 TU，装在 <prefix>/c6/lib/rt.c6 才找得到。
+  install(FILES "${C6C_DIR}/lib/rt.c6" DESTINATION "${C6_C6DATADIR_REL}/lib")
 endif()
 
 # ---------------------------------------------------------------------------

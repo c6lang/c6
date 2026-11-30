@@ -57,7 +57,7 @@ endif()
 # 3. pkgconf c6c：pkgconf --cflags --libs c6c -> -lc6c（宿主侧头文件在 includedir）
 #
 # 只描述**装进 includedir 的宿主头**（c6lib.h）；c6c 自己那套 stdio.h
-# 在 <libdir>/c6/include，不能进 Cflags，否则会盖掉宿主程序的系统头。
+# 在 <prefix>/c6/include，不能进 Cflags，否则会盖掉宿主程序的系统头。
 # ---------------------------------------------------------------------------
 if(_c6c_installed AND C6_INSTALL_PKGCONF)
   # 与 c6.pc / c6lib.pc / libtcc.pc 同一套模板与安装机制（cmake/C6Metadata.cmake）

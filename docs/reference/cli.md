@@ -143,11 +143,12 @@ c6 自己的文档由 `C6_INSTALL_DOCS`（默认 `ON`）装到 `C6_INSTALL_C6_DO
 另留一个同内容的 `bin/c6` 兼容别名（`C6_ENABLE_TCC=ON` 时 `bin/c6` 让给 tcc 版，
 c6c 只剩 `bin/c6c`）。默认形态下不构建 tcc（`C6_ENABLE_TCC` 默认 `OFF`）：
 c6c 已能自举，tcc 只作语料与参考实现保留，需要 tcc 版 c6 时显式打开。
-两种配置都装 `<libdir>/c6/include/`（c6c 的自带头文件 `stddef.h` / `stdarg.h` /
+两种配置都装 `<prefix>/c6/include/`（c6c 的自带头文件 `stddef.h` / `stdarg.h` /
 `stdint.h` …，**不进** `<prefix>/include`，免得盖掉宿主程序的系统头文件）与
-`<libdir>/c6/rt.c6`（编译时拼进 TU 的运行时源码）。c6c 按 `argv[0]` 推自己的目录
+`<prefix>/c6/lib/rt.c6`（编译时拼进 TU 的运行时源码）。c6c 按 `argv[0]` 推自己的目录
 去找这两样，所以二进制与它们必须成套出现——只装二进制的话它连一个 hello 都编不
-出来，只会报「找不到自带运行时 lib/rt.c6」。
+出来，只会报「找不到自带运行时 lib/rt.c6」。旧的 `<prefix>/lib/c6/` 只作既有安装的
+读取兼容回退，不再是安装落点。
 
 安装包也分两种 flavour：默认（`C6_ENABLE_TCC=OFF`）出 `c6c` 包（自举编译器 +
 `libc6c`，没有一行 tcc，文档在 `share/doc/c6c/`，许可证是 c6c 的 MIT）；

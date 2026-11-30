@@ -136,8 +136,9 @@ cmake --build build --target check-all-c6c
 
 安装时 c6c 默认就是唯一编译器：装成 `bin/c6c`，另有同内容的 `bin/c6`（兼容别名，
 `-DC6_INSTALL_C6C=OFF` 可整体关掉），并跟自己的自带头文件与运行时
-（`<prefix>/lib/c6/`）一起装，二进制搬家也能自己找到。`C6_ENABLE_TCC=ON` 时
-tcc 版 `c6` 与它并存，`bin/c6` 归 tcc 版。
+（`<prefix>/c6/`，即 `<prefix>/c6/include/*.h` 与 `<prefix>/c6/lib/rt.c6`）一起装，
+二进制搬家也能自己找到。旧的 `<prefix>/lib/c6/` 只作为既有安装的读取兼容回退，
+不再是安装落点。`C6_ENABLE_TCC=ON` 时 tcc 版 `c6` 与它并存，`bin/c6` 归 tcc 版。
 
 `cmake -S . -B build` 通过 `add_subdirectory(tcc)` 直接使用 `tcc/CMakeLists.txt`：它按上游
 `tcc/configure` 的规则在构建目录生成 `config.mak` / `config.h` / `config.texi`，把安装目录
@@ -289,8 +290,8 @@ cc $(pkgconf --cflags --libs c6) app.c -o app
 ### 打包与发布
 
 CPack 复用同一套 `install()` 清单，产出 TGZ / DEB / RPM。默认包是 **c6c**：
-自举编译器 `bin/c6c`（另加兼容别名 `bin/c6`，连同它自己的 `lib/c6/`：自带头文件与
-`rt.c6` 运行时）、嵌入库 `libc6c`，文档（`docs/` 33 篇 + `README.md` /
+自举编译器 `bin/c6c`（另加兼容别名 `bin/c6`，连同它自己的 `<prefix>/c6/`：
+`c6/include/*.h` 自带头文件与 `c6/lib/rt.c6` 运行时）、嵌入库 `libc6c`，文档（`docs/` 33 篇 + `README.md` /
 `CHANGELOG.md` / `copyright`）装在 `/usr/share/doc/c6c/`，许可证是 c6c 的 MIT。
 显式 `-DC6_ENABLE_TCC=ON` 打包时出 **c6** 包：tcc 版 `c6` + `libtcc`，文档在
 `/usr/share/doc/c6/`，上游 tcc 的 `tcc-doc.html` 在 `<datarootdir>/doc/tcc/`。

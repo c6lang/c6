@@ -35,9 +35,9 @@ option(C6_INSTALL_C6C
 option(C6_INSTALL_TCC_SYMLINK "安装 bindir/tcc -> c6 兼容软链" ON)
 option(C6_INSTALL_DOCS "安装 c6 的 docs/、README、CHANGELOG 与 license" ON)
 # 包名跟着 flavour 走：默认（C6_ENABLE_TCC=OFF）出 c6c 包；显式
-# -DC6_ENABLE_TCC=ON 时出 c6 包。两者装的是同一批路径（/usr/bin/c6、
-# <libdir>/c6/…），所以只能二选一装上，见 cmake/C6Packaging.cmake 的
-# Provides/Conflicts。
+# -DC6_ENABLE_TCC=ON 时出 c6 包。两者装的是同一批路径（bin/c6、bin/c6c 与
+# <prefix>/c6/… 下的 c6c 数据），所以只能二选一装上，见
+# cmake/C6Packaging.cmake 的 Provides/Conflicts。
 set(C6_PACKAGE_NAME "" CACHE STRING
     "包名（TGZ/DEB/RPM 与 <datarootdir>/doc/<名>）；留空 = C6_ENABLE_TCC=ON 时 c6，默认 c6c")
 if(NOT C6_PACKAGE_NAME)
@@ -139,6 +139,12 @@ foreach(_c6_dir IN ITEMS C6_INSTALL_TCCDIR C6_INSTALL_DOCDIR C6_INSTALL_C6_DOCDI
   endif()
 endforeach()
 set(C6_PKGCONFIG_DIR "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig")
+
+# c6c 的自带数据（头文件与 rt.c6）走 prefix 下固定的 c6/，与 `c6c install`
+# 的布局一致；c6c 按 argv[0] 找 <bin>/../c6/...，旧的 <bin>/../lib/c6/...
+# 只作为读取兼容，不再作为安装落点。固定相对路径不依赖 GNUInstallDirs 的
+# libdir，对 DESTDIR / cmake --install --prefix / CPack 都是前缀内安全路径。
+set(C6_C6DATADIR_REL "c6")
 
 c6_prefix_relative(C6_BINDIR_REL "${CMAKE_INSTALL_FULL_BINDIR}")
 c6_prefix_relative(C6_LIBDIR_REL "${CMAKE_INSTALL_FULL_LIBDIR}")
