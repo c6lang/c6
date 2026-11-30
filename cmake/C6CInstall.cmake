@@ -44,8 +44,10 @@ endif()
 
 if(_c6c_installed AND C6_INSTALL_CMAKE_PACKAGE)
   set(C6C_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}")
-  set(C6C_LIBDIR "${CMAKE_INSTALL_FULL_LIBDIR}")
-  set(C6C_INCLUDEDIR "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
+  # 安装树收敛到 <prefix>/c6/；@PACKAGE_*@ 的重定位基准仍是安装前缀，
+  # 所以 PATH_VARS 传 prefix 内的绝对路径而不是 c6/ 子目录本身。
+  set(C6C_LIBDIR "${CMAKE_INSTALL_PREFIX}/${C6_LIBDIR_REL}")
+  set(C6C_INCLUDEDIR "${CMAKE_INSTALL_PREFIX}/${C6_INCLUDEDIR_REL}")
   # C6CheckInstall.cmake 的 check-install 脚本要按这个落点核对安装树
   set(C6C_PACKAGE_DIR "${C6_LIBDIR_REL}/cmake/c6c")
   c6_install_cmake_package(c6c "${C6C_PACKAGE_DIR}"
@@ -54,9 +56,9 @@ if(_c6c_installed AND C6_INSTALL_CMAKE_PACKAGE)
 endif()
 
 # ---------------------------------------------------------------------------
-# 3. pkgconf c6c：pkgconf --cflags --libs c6c -> -lc6c（宿主侧头文件在 includedir）
+# 3. pkgconf c6c：pkgconf --cflags --libs c6c -> -lc6c（宿主头在 c6/host/include）
 #
-# 只描述**装进 includedir 的宿主头**（c6lib.h）；c6c 自己那套 stdio.h
+# 只描述**装进 c6/host/include 的宿主头**（c6lib.h）；c6c 自己那套 stdio.h
 # 在 <prefix>/c6/include，不能进 Cflags，否则会盖掉宿主程序的系统头。
 # ---------------------------------------------------------------------------
 if(_c6c_installed AND C6_INSTALL_PKGCONF)

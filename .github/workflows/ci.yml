@@ -24,8 +24,8 @@ concurrency:
 # **默认值**，而用例里还有"再 configure 一遍自己"的（c6c/tests/pkgcheck.sh 装
 # 一棵临时前缀的树、check-install 装 stage）。环境变量漏进去会让那些嵌套配置
 # 也按 /usr 算——Debian 系的 GNUInstallDirs 在 prefix=/usr 时把 libdir 定成
-# lib/x86_64-linux-gnu，于是用例断言里的 lib/… 全部对不上（CI 上 pkgcheck 就
-# 是这么红的：安装树"缺 lib/libc6c.a …"、pkgconf 找不到 c6lib.pc）。
+# lib/x86_64-linux-gnu。规范布局已把所有非 bin 文件收敛到 <prefix>/c6/，
+# 不依赖 libdir；这里仍显式钉住，免得嵌套配置在别处受环境干扰。
 # 每个真正需要 /usr 的 configure 都在自己的命令行里显式 -DCMAKE_INSTALL_PREFIX。
 
 jobs:
@@ -73,13 +73,13 @@ jobs:
       - name: Verify installed library config
         run: |
           cmake --build build --target check-install
-          PKG_CONFIG_PATH="$PWD/build/check-install/stage/usr/lib/pkgconfig" \
+          PKG_CONFIG_PATH="$PWD/build/check-install/stage/usr/c6/lib/pkgconfig" \
             pkgconf --modversion c6
-          PKG_CONFIG_PATH="$PWD/build/check-install/stage/usr/lib/pkgconfig" \
+          PKG_CONFIG_PATH="$PWD/build/check-install/stage/usr/c6/lib/pkgconfig" \
             pkgconf --cflags --libs c6
-          PKG_CONFIG_PATH="$PWD/build/check-install/stage/usr/lib/pkgconfig" \
+          PKG_CONFIG_PATH="$PWD/build/check-install/stage/usr/c6/lib/pkgconfig" \
             pkgconf --static --libs c6
-          LD_LIBRARY_PATH="$PWD/build/check-install/stage/usr/lib" \
+          LD_LIBRARY_PATH="$PWD/build/check-install/stage/usr/c6/lib" \
             ./build/check-install/stage/usr/bin/c6 -v
 
   # -------------------------------------------------------------------------
@@ -317,7 +317,7 @@ jobs:
             echo "::error::VERSION（${_ver}）与 c6c/src/c6c.c6 的 C6C_VERSION（${_macro}）不一致"
             exit 1
           fi
-          # CHANGELOG 仍是给人看的变更史（同时随包装进 /usr/share/doc/c6/），
+          # CHANGELOG 仍是给人看的变更史（同时随包装进 /usr/c6/share/doc/c6/），
           # 所以该版本的段落必须在。
           if ! grep -q "^## ${_ver} — " CHANGELOG.md; then
             echo "::error::CHANGELOG.md 里没有「## ${_ver} — 」段落"
@@ -381,29 +381,59 @@ jobs:
           rm -rf packages/_CPack_Packages
           ls -lh packages/
           # 自举编译器 c6c 必须和它的自带头文件、rt.c6 成套出现：c6c 按 argv[0]
-          # 找 <bin>/../lib/c6/{include,rt.c6}，缺一个就编不了任何程序。
+          # 找 <bin>/../c6/{include,rt.c6}，缺一个就编不了任何程序。
           case "${{ matrix.generator }}" in
             DEB)
               dpkg-deb --info packages/*.deb
               dpkg-deb --contents packages/*.deb | head -40
-              dpkg-deb --contents packages/*.deb | grep -q 'usr/share/doc/c6/docs/README.md'
+              dpkg-deb --contents packages/*.deb | grep -q 'usr/c6/share/doc/c6/docs/README.md'
               dpkg-deb --contents packages/*.deb | grep -q 'usr/bin/c6c'
-              dpkg-deb --contents packages/*.deb | grep -q 'usr/lib/c6/rt.c6'
+              dpkg-deb --contents packages/*.deb | grep -q 'usr/c6/lib/rt.c6'
+              dpkg-deb --contents packages/*.deb | grep -q 'usr/c6/host/include/c6lib.h'
               ;;
             RPM)
               rpm -qip packages/*.rpm
               rpm -qlp packages/*.rpm | head -40
-              rpm -qlp packages/*.rpm | grep -q 'usr/share/doc/c6/docs/README.md'
+              rpm -qlp packages/*.rpm | grep -q 'usr/c6/share/doc/c6/docs/README.md'
               rpm -qlp packages/*.rpm | grep -q 'usr/bin/c6c'
-              rpm -qlp packages/*.rpm | grep -q 'usr/lib/c6/rt.c6'
+              rpm -qlp packages/*.rpm | grep -q 'usr/c6/lib/rt.c6'
+              rpm -qlp packages/*.rpm | grep -q 'usr/c6/host/include/c6lib.h'
               ;;
             TGZ)
               tar tzf packages/*.tar.gz | head -40
-              tar tzf packages/*.tar.gz | grep -q 'usr/share/doc/c6/docs/README.md'
+              tar tzf packages/*.tar.gz | grep -q 'usr/c6/share/doc/c6/docs/README.md'
               tar tzf packages/*.tar.gz | grep -q 'usr/bin/c6c'
-              tar tzf packages/*.tar.gz | grep -q 'usr/lib/c6/rt.c6'
+              tar tzf packages/*.tar.gz | grep -q 'usr/c6/lib/rt.c6'
+              tar tzf packages/*.tar.gz | grep -q 'usr/c6/host/include/c6lib.h'
               ;;
           esac
+          # 规范布局硬判据（与下面的 package-c6c 作业逐字一致）：除 usr/bin/
+          # 外，所有文件/软链都必须在 usr/c6/ 之下。本包允许 usr/bin/tcc
+          # 兼容软链（指向 c6），白名单里的 usr/bin/.+ 已覆盖它。
+          # 三种清单的路径格式各不相同，必须先归一化成 "usr/..." 再判定：
+          #   DEB: "./usr/bin/c6"（dpkg 带 ./ 前缀；软链行尾还有 "-> 目标"，
+          #        不先去掉就会被当成一条越界路径）
+          #   RPM: "/usr/bin/c6"（绝对路径，目录项无尾 /）
+          #   TGZ: "<CPack 顶层目录>/usr/bin/c6"（目录项带尾 /）
+          case "${{ matrix.generator }}" in
+            DEB) list() { dpkg-deb --contents packages/*.deb; } ;;
+            RPM) list() { rpm -qlp packages/*.rpm; } ;;
+            TGZ) list() { tar tzf packages/*.tar.gz; } ;;
+          esac
+          norm() {
+            sed -e 's/ *-> .*$//' \
+              | awk 'NF {print $NF}' \
+              | sed -E -e 's|^\./||' -e 's|^/||' \
+                       -e 's|^[^/]*/(usr/)|\1|' -e 's|/+$||'
+          }
+          if list | norm \
+               | grep -vE '^(usr|usr/bin|usr/c6|usr/bin/.+|usr/c6/.+)$' \
+               | grep -q .; then
+            echo "::error::c6 包里有文件落在 usr/bin/ 与 usr/c6/ 之外"
+            list | norm \
+              | grep -vE '^(usr|usr/bin|usr/c6|usr/bin/.+|usr/c6/.+)$' | head
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -413,8 +443,8 @@ jobs:
 
   # -------------------------------------------------------------------------
   # c6c-only 打包：C6_ENABLE_TCC=OFF，包里没有 tcc——编译器是自举的 c6c
-  # （装成 bin/c6 与 bin/c6c），库是 libc6c，运行时是自己的 lib/c6/rt.c6，
-  # 文档在 share/doc/c6c。产物名 c6c-*，与上面的 c6 包互斥（Provides: c6 /
+  # （装成 bin/c6 与 bin/c6c），库是 libc6c，运行时是自己的 c6/lib/rt.c6，
+  # 文档在 c6/share/doc/c6c。产物名 c6c-*，与上面的 c6 包互斥（Provides: c6 /
   # Conflicts: c6, tcc）。目前只上传为 CI artifact、不进 Release：默认交付物
   # 仍是显式打开 C6_ENABLE_TCC=ON 的 c6 包；默认构建/包是 c6c（见 CHANGELOG 0.6.3）。
   # -------------------------------------------------------------------------
@@ -465,17 +495,39 @@ jobs:
           esac
           list | head -40
           # 该有的：编译器两个名字、自带头文件与运行时、嵌入库、pkgconf、文档。
-          for f in usr/bin/c6 usr/bin/c6c usr/lib/c6/rt.c6 usr/lib/c6/include/stddef.h \
-                   usr/lib/libc6c.a usr/lib/libc6c.so usr/include/c6lib.h \
-                   usr/lib/pkgconfig/c6.pc usr/share/doc/c6c/docs/README.md \
-                   usr/share/doc/c6c/copyright; do
+          for f in usr/bin/c6 usr/bin/c6c usr/c6/lib/rt.c6 usr/c6/include/stddef.h \
+                   usr/c6/lib/libc6c.a usr/c6/lib/libc6c.so usr/c6/host/include/c6lib.h \
+                   usr/c6/lib/pkgconfig/c6.pc usr/c6/share/doc/c6c/docs/README.md \
+                   usr/c6/share/doc/c6c/copyright; do
             if ! list | grep -q "$f"; then
               echo "::error::c6c 包里缺 $f"
               exit 1
             fi
           done
+          # 规范布局：只允许 usr、usr/bin、usr/bin/*、usr/c6、usr/c6/*。
+          # 三种清单的路径格式各不相同，必须先归一化成 "usr/..." 再判定：
+          #   DEB: "./usr/bin/c6"（dpkg 带 ./ 前缀；软链行尾还有 "-> 目标"，
+          #        不先去掉就会被当成一条越界路径）
+          #   RPM: "/usr/bin/c6"（绝对路径，目录项无尾 /）
+          #   TGZ: "<CPack 顶层目录>/usr/bin/c6"（目录项带尾 /）
+          # 三种格式都没有表头，所以不能像以前那样用 NR>2 跳过前两行——
+          # 那会把清单的头两条真条目直接漏检。
+          norm() {
+            sed -e 's/ *-> .*$//' \
+              | awk 'NF {print $NF}' \
+              | sed -E -e 's|^\./||' -e 's|^/||' \
+                       -e 's|^[^/]*/(usr/)|\1|' -e 's|/+$||'
+          }
+          if list | norm \
+               | grep -vE '^(usr|usr/bin|usr/c6|usr/bin/.+|usr/c6/.+)$' \
+               | grep -q .; then
+            echo "::error::c6c 包里有文件落在 usr/bin/ 与 usr/c6/ 之外"
+            list | norm \
+              | grep -vE '^(usr|usr/bin|usr/c6|usr/bin/.+|usr/c6/.+)$' | head
+            exit 1
+          fi
           # 不该有的：tcc 的实现、它的运行时/文档与兼容命令名。
-          for pat in 'usr/lib/tcc' 'libtcc\.a' 'libtcc1\.a' 'usr/bin/tcc' 'tcc-doc' 'tcc\.1'; do
+          for pat in 'usr/c6/lib/tcc' 'libtcc\.a' 'libtcc1\.a' 'usr/bin/tcc' 'tcc-doc' 'tcc\.1'; do
             if list | grep -qE "$pat"; then
               echo "::error::c6c 包里不该有 $pat（那是 tcc flavour 的东西）"
               exit 1

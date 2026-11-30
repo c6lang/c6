@@ -139,12 +139,25 @@ DESTDIR="${pkgdir}" c6c install --prefix=/usr
 # 等价于：c6c install --destdir="${pkgdir}" --prefix=/usr
 ```
 
-`c6c` 自己的清单按「可执行在 `bin/`，运行时和自带头收在 `c6/` 下」安装：
-`<prefix>/bin/c6c`、`<prefix>/c6/lib/rt.c6`、`<prefix>/c6/include/*.h`
-（`build --modules` 与单 TU 编译都按 `argv[0]` 找这个布局）。CMake 的
-`make install` / `cmake --install` 也用同一套 `<prefix>/c6/` 布局；老的
-`<prefix>/lib/c6/` 只作既有安装的读取兼容回退，不再是安装落点，`$C6C_RT`
-仍可显式指定运行时源码。
+`c6c` 自己的清单按「可执行在 `bin/`，其余全收在 `c6/` 下」，与 CMake 的
+`cmake --install` 用同一条落点规则；`c6c install` 是纯文件拷贝，只装编译器与
+c6c 自带的头/运行时，其余由 CMake 安装提供：
+
+| 路径 | 内容 | 提供方 |
+| --- | --- | --- |
+| `<prefix>/bin/c6c` | 编译器（唯一例外） | `c6c install`、CMake |
+| `<prefix>/c6/include/` | 自带的 c6 语言头（`stddef.h` / `stdio.h` …） | `c6c install`、CMake |
+| `<prefix>/c6/host/include/` | 宿主 C 头 `c6lib.h`，与上一行分开 | `c6c install`（`c6lib.h`）、CMake（另有 `libtcc.h`） |
+| `<prefix>/c6/lib/` | `rt.c6`、`libc6c.*` | `rt.c6`：`c6c install`、CMake；`libc6c.*`：仅 CMake |
+| `<prefix>/c6/lib/pkgconfig/`、`c6/lib/cmake/c6{,c}/` | pkgconf / find_package 元数据 | 仅 CMake |
+| `<prefix>/c6/share/doc/c6{,c}/` | 文档 | 仅 CMake |
+
+宿主头单独放 `c6/host/include/`：pkgconf 的 `-I` 只指向这一层，若和 c6 语言头混放，
+c6 的 `stdio.h` 会盖掉宿主程序的系统头。`build --modules` 与单 TU 编译都按 `argv[0]`
+找这套布局；老的 `<prefix>/lib/c6/`、`<prefix>/lib/`、`<prefix>/include/`、
+`<prefix>/share/doc/` 只作既有安装的读取兼容回退，不再是安装落点，`$C6C_RT`
+仍可显式指定运行时源码。升级后旧文件的手工清理示例见
+[根 README](../../README.md) 的「升级提示」。
 
 ## 锁文件与 workspace
 

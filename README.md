@@ -135,10 +135,46 @@ cmake --build build --target check-all-c6c
 参考 tcc 当夹具（不安装、不进交付物）。
 
 安装时 c6c 默认就是唯一编译器：装成 `bin/c6c`，另有同内容的 `bin/c6`（兼容别名，
-`-DC6_INSTALL_C6C=OFF` 可整体关掉），并跟自己的自带头文件与运行时
-（`<prefix>/c6/`，即 `<prefix>/c6/include/*.h` 与 `<prefix>/c6/lib/rt.c6`）一起装，
-二进制搬家也能自己找到。旧的 `<prefix>/lib/c6/` 只作为既有安装的读取兼容回退，
-不再是安装落点。`C6_ENABLE_TCC=ON` 时 tcc 版 `c6` 与它并存，`bin/c6` 归 tcc 版。
+`-DC6_INSTALL_C6C=OFF` 可整体关掉）。**规范布局是除 `bin/` 外一切都在 `<prefix>/c6/`
+下**；CMake 安装与 `c6c install` 用同一条落点规则——`c6c install` 是纯文件
+拷贝，只装 `bin/c6c` 与 c6c 自带的 `c6/include/`、`c6/host/include/c6lib.h`、
+`c6/lib/rt.c6`；嵌入库、pkgconf / find_package 元数据、文档和 `bin/c6` 由
+CMake 安装提供：
+
+| 路径 | 内容 | 安装方式 |
+| --- | --- | --- |
+| `<prefix>/bin/c6c` | 编译器（唯一例外） | `c6c install`、CMake |
+| `<prefix>/bin/c6` | 同内容的兼容别名 | 仅 CMake |
+| `<prefix>/bin/tcc` | 可选的 `tcc` 兼容软链（仅 tcc flavour） | 仅 CMake |
+| `<prefix>/c6/include/` | c6c 自带的 c6 语言头（`stdio.h` / `stddef.h` / `sys/stat.h` …） | `c6c install`、CMake |
+| `<prefix>/c6/host/include/` | 宿主 C 程序用的头（`c6lib.h`；tcc 形态还有 `libtcc.h`） | `c6lib.h`：`c6c install`、CMake；`libtcc.h`：仅 CMake |
+| `<prefix>/c6/lib/libc6c.*`、`libtcc.*` | 嵌入库 | 仅 CMake |
+| `<prefix>/c6/lib/rt.c6` | 编译器自带的运行时源码 | `c6c install`、CMake |
+| `<prefix>/c6/lib/pkgconfig/` | `c6.pc` / `c6lib.pc` / `c6c.pc` / `libtcc.pc` | 仅 CMake |
+| `<prefix>/c6/lib/cmake/c6{,c}/` | `find_package(c6)` / `find_package(c6c)` 三件套 | 仅 CMake |
+| `<prefix>/c6/lib/tcc/` | tcc 运行库（`libtcc1.a`、内置头与交叉运行库） | 仅 CMake |
+| `<prefix>/c6/share/doc/c6{,c}/`、`c6/share/doc/tcc/`、`c6/share/man/`、`c6/share/info/` | 文档 | 仅 CMake |
+
+宿主头单独放在 `c6/host/include/`：pkgconf 的 `-I` 只指向这一层，一旦和 c6 的
+`stdio.h` 混放，就会盖掉宿主程序的系统头。c6c 按 `argv[0]` 推自己的目录去找
+`../c6/include` 与 `../c6/lib/rt.c6`，所以整棵树搬家也能自己找到。旧的
+`<prefix>/lib/c6/`、`<prefix>/lib/`、`<prefix>/include/`、`<prefix>/share/doc/`
+只作为既有安装的读取兼容回退，不再是安装落点。`C6_ENABLE_TCC=ON` 时 tcc 版
+`c6` 与它并存，`bin/c6` 归 tcc 版。
+
+**升级提示**：旧落点的文件不会随新安装自动消失；核对确实属于 c6 之后可手工清理
+（下面只是示例命令，本仓库不会替你删任何 `~/.local` 里的东西）：
+
+```sh
+PREFIX="$HOME/.local"   # 系统安装时换成 /usr
+ls -d "$PREFIX"/lib/c6 "$PREFIX"/lib/pkgconfig "$PREFIX"/lib/cmake/c6* \
+      "$PREFIX"/include/c6lib.h "$PREFIX"/share/doc/c6* 2>/dev/null
+# 确认列出的都是 c6 的旧文件后再删：
+rm -rf "$PREFIX"/lib/c6 "$PREFIX"/lib/pkgconfig "$PREFIX"/lib/cmake/c6 \
+       "$PREFIX"/lib/cmake/c6c "$PREFIX"/lib/tcc "$PREFIX"/lib/libc6c.* \
+       "$PREFIX"/lib/libtcc.* "$PREFIX"/include/c6lib.h "$PREFIX"/include/libtcc.h \
+       "$PREFIX"/share/doc/c6 "$PREFIX"/share/doc/c6c "$PREFIX"/share/doc/tcc
+```
 
 `cmake -S . -B build` 通过 `add_subdirectory(tcc)` 直接使用 `tcc/CMakeLists.txt`：它按上游
 `tcc/configure` 的规则在构建目录生成 `config.mak` / `config.h` / `config.texi`，把安装目录
@@ -194,9 +230,9 @@ DESTDIR="$PWD/pkg" cmake --install build   # 打包；去掉 DESTDIR 就直接�
 | --- | --- | --- |
 | `C6_ENABLE_TCC` | **`OFF`** | 是否额外构建/安装 tcc 版 c6（`tcc/c6`、`libtcc`、交叉安装、wasm）。默认关：c6c 已能自举，tcc 只作语料与参考实现保留（`tcc/` 的配置头仍会生成，语料要用） |
 | `C6_INSTALL_DOCS` | `ON` | 安装 `docs/`、`README.md`、`CHANGELOG.md` 与 `copyright` |
-| `C6_INSTALL_C6_DOCDIR` | `<datarootdir>/doc/c6` | c6 文档目录（默认 `/usr/share/doc/c6`） |
+| `C6_INSTALL_C6_DOCDIR` | `<prefix>/c6/share/doc/<包名>` | c6 文档目录（默认 `/usr/c6/share/doc/c6c` 或 `/usr/c6/share/doc/c6`） |
 | `C6_INSTALL_C6C` | `ON` | 安装自举编译器 `bin/c6c`（默认形态下同时是 `bin/c6`；`C6_ENABLE_TCC=ON` 时与 tcc 版 `c6` 并存） |
-| `C6_PACKAGE_NAME` | 按 flavour | 包名（`c6c` / `c6`），同时决定 `<datarootdir>/doc/<名>` |
+| `C6_PACKAGE_NAME` | 按 flavour | 包名（`c6c` / `c6`），同时决定 `<prefix>/c6/share/doc/<名>` |
 | `C6_INSTALL_CMAKE_PACKAGE` / `C6_INSTALL_PKGCONF` | `ON` | 安装 `c6Config.cmake` / `c6.pc` |
 | `BUILD_TESTING` | `ON` | 是否注册 CTest 测试；打包构建可设 `OFF` |
 | `C6_HOSTCC` / `C6_SELFTEST` / `C6_ERRBASE` | `gcc` / 两个测试脚本 | 注入回归用例脚本的宿主编译器与测试脚本路径 |
@@ -216,8 +252,8 @@ tcc 形态专用（显式 `-DC6_ENABLE_TCC=ON`；都不用改 `tcc/` 的 `config
 | `C6_TCC_CONFIG_VARS` | 空 | 追加 `CONFIG_x=y` 配置变量，分号分隔，写进 `config.mak` |
 | `C6_TCC_MAKE_ARGS` | 空 | 追加 make 变量，分号分隔，如 `ONE_SOURCE=yes;SILENT=yes` |
 | `C6_TCC_JOBS` | CPU 核数 | 非 Makefile 生成器下子 make 的 `-j`；Makefile 生成器用 `$(MAKE)` 继承 jobserver |
-| `C6_INSTALL_TCCDIR` | `<libdir>/tcc` | 运行时库（`libtcc1.a`）目录 |
-| `C6_INSTALL_DOCDIR` | `<datarootdir>/doc/tcc` | 上游 tcc 文档目录（`tcc-doc.html`） |
+| `C6_INSTALL_TCCDIR` | `<prefix>/c6/lib/tcc` | 运行时库（`libtcc1.a`）目录 |
+| `C6_INSTALL_DOCDIR` | `<prefix>/c6/share/doc/tcc` | 上游 tcc 文档目录（`tcc-doc.html`） |
 | `C6_INSTALL_TCC_SYMLINK` | `ON` | 安装 `bin/tcc -> c6` 兼容软链 |
 
 tcc 形态的配置路径还会把 `TCC_INSTALL_TCCDIR` 等绝对路径写进 `config.h`
@@ -259,7 +295,7 @@ target_link_libraries(app PRIVATE c6c::libc6c)  # 静态；要动态链接用 c6
 ```
 
 ```sh
-pkgconf --cflags --libs c6c     # -I<includedir> -L<libdir> -lc6c
+pkgconf --cflags --libs c6c     # -I<prefix>/c6/host/include -L<prefix>/c6/lib -lc6c
 ```
 
 可用变量：`c6c_EXECUTABLE`、`c6c_LIBC6C_STATIC` / `c6c_LIBC6C_SHARED`、
@@ -290,12 +326,14 @@ cc $(pkgconf --cflags --libs c6) app.c -o app
 ### 打包与发布
 
 CPack 复用同一套 `install()` 清单，产出 TGZ / DEB / RPM。默认包是 **c6c**：
-自举编译器 `bin/c6c`（另加兼容别名 `bin/c6`，连同它自己的 `<prefix>/c6/`：
-`c6/include/*.h` 自带头文件与 `c6/lib/rt.c6` 运行时）、嵌入库 `libc6c`，文档（`docs/` 33 篇 + `README.md` /
-`CHANGELOG.md` / `copyright`）装在 `/usr/share/doc/c6c/`，许可证是 c6c 的 MIT。
-显式 `-DC6_ENABLE_TCC=ON` 打包时出 **c6** 包：tcc 版 `c6` + `libtcc`，文档在
-`/usr/share/doc/c6/`，上游 tcc 的 `tcc-doc.html` 在 `<datarootdir>/doc/tcc/`。
-用 `-DC6_INSTALL_DOCS=OFF` 可关闭文档，`-DC6_INSTALL_C6_DOCDIR=...` 可改位置。
+自举编译器 `bin/c6c`（另加兼容别名 `bin/c6`），运行时 `c6/lib/rt.c6`、c6 语言头
+`c6/include/`、宿主头 `c6/host/include/c6lib.h`、嵌入库 `libc6c`（`c6/lib/`），
+CMake / pkgconf 元数据在 `c6/lib/cmake/c6{,c}` 与 `c6/lib/pkgconfig/`，文档
+（`docs/` 33 篇 + `README.md` / `CHANGELOG.md` / `copyright`）装在
+`/usr/c6/share/doc/c6c/`，许可证是 c6c 的 MIT。显式 `-DC6_ENABLE_TCC=ON` 打包时出
+**c6** 包：tcc 版 `c6` + `libtcc`，文档在 `/usr/c6/share/doc/c6/`，上游 tcc 的
+`tcc-doc.html` 在 `/usr/c6/share/doc/tcc/`。用 `-DC6_INSTALL_DOCS=OFF` 可关闭文档，
+`-DC6_INSTALL_C6_DOCDIR=...` 可改位置。
 
 同一份清单出两种 flavour：默认（`C6_ENABLE_TCC=OFF`）出 **c6c** 包——里面没有
 一行 tcc，编译器是 `bin/c6c`（另加兼容别名 `bin/c6`），库是 `libc6c`；显式
@@ -341,7 +379,7 @@ yay -Syu c6
 .
 ├── README.md           本文件：落地页与总索引
 ├── CHANGELOG.md        版本与特性变更史
-├── docs/               文档（入口：docs/README.md；随包装到 <datarootdir>/doc/<包名>/docs/）
+├── docs/               文档（入口：docs/README.md；随包装到 <prefix>/c6/share/doc/<包名>/docs/）
 │   ├── manual/         语言手册：一个特性一篇，讲怎么用
 │   ├── reference/      规范与参考：语法、诊断码、命令行、后端
 │   ├── design/         设计文档与实现说明：讲为什么这么做

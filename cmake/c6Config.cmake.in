@@ -6,7 +6,8 @@
 #
 # libtcc 由 tcc/Makefile 编译，不是 CMake 原生 target，所以这里以 IMPORTED
 # target 描述已经安装的文件。@PACKAGE_*@ 在 find_package 时按实际安装前缀
-# 重定位，因此 DESTDIR 暂存过的安装树搬走后依然可用。
+# 重定位，因此 DESTDIR 暂存过的安装树搬走后依然可用。配置本身装在
+# <prefix>/c6/lib/cmake/c6，但 PACKAGE_PREFIX_DIR 仍指安装前缀（bin 的上一层）。
 # C6_ENABLE_TCC=OFF 的构建里没有 libtcc / libtcc.h，也没有 c6::libtcc；
 # 这类安装请用 find_package(c6c COMPONENTS libc6c) 的 c6::c6lib。
 
@@ -19,7 +20,16 @@ set(C6_LIBTCC_FILENAME "@C6_LIBTCC_FILENAME@")
 
 set_and_check(C6_BINDIR "@PACKAGE_C6_BINDIR@")
 set_and_check(C6_LIBDIR "@PACKAGE_C6_LIBDIR@")
-set_and_check(C6_INCLUDE_DIR "@PACKAGE_C6_INCLUDEDIR@")
+# 宿主头目录 c6/host/include 只在装宿主头时才存在：C6_INSTALL_C6LIB=OFF 的
+# 构建不装 c6lib.h，C6_ENABLE_TCC=OFF 的构建也没有 libtcc.h，整棵
+# host/include 都不会被创建。这里硬 check 会让合法配置下的
+# find_package(c6 COMPONENTS compiler) 因为"少一个目录"直接失败——和下面
+# C6_TCCDIR 一样，只在确实该装宿主头的构建里严判。
+if("@C6_INSTALL_C6LIB@" STREQUAL "ON" OR "@C6_ENABLE_TCC@" STREQUAL "ON")
+  set_and_check(C6_INCLUDE_DIR "@PACKAGE_C6_INCLUDEDIR@")
+else()
+  set(C6_INCLUDE_DIR "@PACKAGE_C6_INCLUDEDIR@")
+endif()
 # tcc 目录只在有 tcc 的构建里存在；库形态（C6_ENABLE_TCC=OFF）下别 check，
 # 否则 find_package 会因为"少一个目录"直接失败。
 set(C6_TCCDIR "@PACKAGE_C6_TCCDIR@")

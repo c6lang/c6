@@ -59,7 +59,7 @@ if(C6_ENABLE_TCC)
     "modules, generics, slices, closures, async and a C99 output backend.\n"
     "This package ships the c6 compiler, the embeddable libtcc library,\n"
     "the runtime library (libtcc1.a), headers, CMake package config,\n"
-    "pkgconf metadata and the c6 documentation under share/doc/c6.\n")
+    "pkgconf metadata and the c6 documentation under c6/share/doc/c6.\n")
   set(CPACK_RESOURCE_FILE_LICENSE "${C6_TCC_DIR}/COPYING")
   set(_c6_rpm_license "LGPL-2.1-or-later")
   set(_c6_deb_provides "tcc")
@@ -75,7 +75,7 @@ else()
     "embeddable libc6c library, its bundled headers and runtime source\n"
     "(c6/lib/rt.c6 under the installation prefix, with bundled headers under\n"
     "c6/include/), the CMake package config, pkgconf metadata and the c6\n"
-    "documentation under share/doc/c6c.\n")
+    "documentation under c6/share/doc/c6c.\n")
   set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/c6c/LICENSE")
   set(_c6_rpm_license "MIT")
   set(_c6_deb_provides "c6")
