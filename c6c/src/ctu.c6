@@ -305,7 +305,12 @@ static int ctu_put(char **pb, size_t *po, size_t *pc, const char *p, size_t l)
 }
 
 /* 缺陷 C：顶层 `struct X { … };` / `union X { … };` 后补 typedef。
+ * 补之前先查整个 TU 有没有同名函数（`int stat(…)` 之类，见 ctu_func_declared）：
+ * 有就跳过，否则 `typedef struct stat stat;` 会和 `int stat(…)` 撞名。
  * 返回 0 成功，-1 内存不足。 */
+static int ctu_func_declared(const char *b, size_t n, const char *name,
+                             size_t nl);
+
 static int ctu_add_struct_typedefs(const char *in, size_t n,
                                    char **outp, size_t *outn)
 {
@@ -405,9 +410,20 @@ static int ctu_add_struct_typedefs(const char *in, size_t n,
                             if (h < n && in[h] == ';'
                                 && !ctu_has_tag_typedef(in, n, kw, kl,
                                                         in + ts, te - ts)) {
-                                /* 照抄 `struct X { … };`，紧跟一条 typedef */
-                                if (ctu_put(&out, &o, &cap, in + r, h - r + 1) != 0
-                                    || ctu_put(&out, &o, &cap, " typedef ", 9) != 0
+                                /* 同名函数优先：C 里 tag 和函数同属普通标识符
+                                 * 命名空间，补 typedef 只会撞名，跳过并报告 */
+                                int skip = ctu_func_declared(in, n, in + ts,
+                                                             te - ts);
+
+                                /* 照抄 `struct X { … };` */
+                                if (ctu_put(&out, &o, &cap, in + r, h - r + 1) != 0)
+                                    goto oom;
+                                if (skip) {
+                                    fprintf(stderr, "c6c: --emit-ctu: 跳过 "
+                                            "`%.*s %.*s` 的 typedef（TU 里已有"
+                                            "同名函数）\n", (int)kl, kw,
+                                            (int)(te - ts), in + ts);
+                                } else if (ctu_put(&out, &o, &cap, " typedef ", 9) != 0
                                     || ctu_put(&out, &o, &cap, kw, kl) != 0
                                     || ctu_put(&out, &o, &cap, " ", 1) != 0
                                     || ctu_put(&out, &o, &cap, in + ts, te - ts) != 0
@@ -469,12 +485,22 @@ oom:
 
 #define CTU_UFCS_MAX 1024
 #define CTU_UFCS_NAMLEN 64
+#define CTU_UFCS_RECV 8      /* 同一个方法名最多记多少个接收者类型 */
+
+/* 一条接收者记录：类型名 + 指针/值。缺陷 E 靠它决定 `T__name` 的 T。 */
+typedef struct {
+    char ty[CTU_UFCS_NAMLEN];
+    int tylen;
+    int is_ptr;
+    int both;            /* 同一 (名, 类型) 既有指针又有值接收者 */
+} CtuRecv;
 
 typedef struct {
     char name[CTU_UFCS_NAMLEN];
     int len;
-    int ptr_ok;      /* 有 `T *self` / `T *x` 形式的定义 */
-    int val_ok;      /* 有 `T self` 形式的定义 */
+    int nrecv;
+    int unres;           /* 调用点里有几个解析不出接收者类型（>0 就不改名） */
+    CtuRecv recv[CTU_UFCS_RECV];
 } CtuUfcs;
 
 static CtuUfcs CTU_UFCS_TAB[CTU_UFCS_MAX];
@@ -485,6 +511,30 @@ static int ctu_idstart(int c)
     unsigned char u = (unsigned char)c;
 
     return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || u == '_';
+}
+
+/* C 关键字（和 std 里的小写类型名）：它们不可能当方法名。没有这层过滤，
+ * `typedef void (*Cb)(void *);` 里的 `void (` 会被当成"函数 void 的首参是
+ * Cb"，再在另一个 typedef 上凑够两种接收者，就会把 `void` 当成方法改名。 */
+static const char *CTU_KW_TAB[] = {
+    "void", "int", "char", "short", "long", "float", "double", "unsigned",
+    "signed", "const", "volatile", "static", "extern", "register", "struct",
+    "union", "enum", "typedef", "return", "if", "else", "for", "while", "do",
+    "switch", "case", "default", "break", "continue", "goto", "sizeof",
+    "inline", "restrict", "__attribute__", "u8", "u16", "u32", "u64",
+    "i8", "i16", "i32", "i64", "usize", "isize", "f32", "f64", "bool",
+    NULL
+};
+
+static int ctu_is_keyword(const char *s, size_t nl)
+{
+    int i = 0;
+
+    for (i = 0; CTU_KW_TAB[i]; i++)
+        if (strlen(CTU_KW_TAB[i]) == nl
+            && memcmp(CTU_KW_TAB[i], s, nl) == 0)
+            return 1;
+    return 0;
 }
 
 /* 跳过空白和注释；返回下一个有效字符的位置。 */
@@ -506,55 +556,126 @@ static size_t ctu_ws(const char *b, size_t n, size_t r)
     }
 }
 
-/* 登记一条方法（同名只补标志位）。 */
-static void ctu_ufcs_add(const char *name, size_t nl, int is_ptr)
+/* 登记一条方法（同名同接收者类型只补标志位）。 */
+static void ctu_ufcs_add(const char *name, size_t nl, const char *ty, size_t tl,
+                         int is_ptr)
 {
     int i = 0;
+    int k = 0;
 
-    if (nl == 0 || nl >= CTU_UFCS_NAMLEN)
+    if (nl == 0 || nl >= CTU_UFCS_NAMLEN || tl == 0 || tl >= CTU_UFCS_NAMLEN)
         return;
     for (i = 0; i < CTU_UFCS_N; i++) {
         if (CTU_UFCS_TAB[i].len == (int)nl
             && memcmp(CTU_UFCS_TAB[i].name, name, nl) == 0) {
-            if (is_ptr)
-                CTU_UFCS_TAB[i].ptr_ok = 1;
-            else
-                CTU_UFCS_TAB[i].val_ok = 1;
+            for (k = 0; k < CTU_UFCS_TAB[i].nrecv; k++) {
+                if (CTU_UFCS_TAB[i].recv[k].tylen == (int)tl
+                    && memcmp(CTU_UFCS_TAB[i].recv[k].ty, ty, tl) == 0) {
+                    if (CTU_UFCS_TAB[i].recv[k].is_ptr != (is_ptr ? 1 : 0))
+                        CTU_UFCS_TAB[i].recv[k].both = 1;
+                    if (is_ptr)
+                        CTU_UFCS_TAB[i].recv[k].is_ptr = 1;
+                    return;
+                }
+            }
+            if (CTU_UFCS_TAB[i].nrecv >= CTU_UFCS_RECV)
+                return;
+            k = CTU_UFCS_TAB[i].nrecv++;
+            memcpy(CTU_UFCS_TAB[i].recv[k].ty, ty, tl);
+            CTU_UFCS_TAB[i].recv[k].ty[tl] = 0;
+            CTU_UFCS_TAB[i].recv[k].tylen = (int)tl;
+            CTU_UFCS_TAB[i].recv[k].is_ptr = is_ptr ? 1 : 0;
+            CTU_UFCS_TAB[i].recv[k].both = 0;
             return;
         }
     }
     if (CTU_UFCS_N >= CTU_UFCS_MAX)
         return;
-    memcpy(CTU_UFCS_TAB[CTU_UFCS_N].name, name, nl);
-    CTU_UFCS_TAB[CTU_UFCS_N].name[nl] = 0;
-    CTU_UFCS_TAB[CTU_UFCS_N].len = (int)nl;
-    CTU_UFCS_TAB[CTU_UFCS_N].ptr_ok = is_ptr ? 1 : 0;
-    CTU_UFCS_TAB[CTU_UFCS_N].val_ok = is_ptr ? 0 : 1;
-    CTU_UFCS_N++;
+    i = CTU_UFCS_N++;
+    memcpy(CTU_UFCS_TAB[i].name, name, nl);
+    CTU_UFCS_TAB[i].name[nl] = 0;
+    CTU_UFCS_TAB[i].len = (int)nl;
+    CTU_UFCS_TAB[i].unres = 0;
+    CTU_UFCS_TAB[i].nrecv = 1;
+    memcpy(CTU_UFCS_TAB[i].recv[0].ty, ty, tl);
+    CTU_UFCS_TAB[i].recv[0].ty[tl] = 0;
+    CTU_UFCS_TAB[i].recv[0].tylen = (int)tl;
+    CTU_UFCS_TAB[i].recv[0].is_ptr = is_ptr ? 1 : 0;
+    CTU_UFCS_TAB[i].recv[0].both = 0;
 }
 
-/* 查方法：1 = 指针接收者（优先），2 = 只收值，0 = 不是方法。 */
+/* 查方法：1 = 有指针接收者（优先），2 = 只收值，0 = 不是方法。 */
 static int ctu_ufcs_lookup(const char *name, size_t nl)
+{
+    int i = 0;
+    int k = 0;
+
+    for (i = 0; i < CTU_UFCS_N; i++) {
+        if (CTU_UFCS_TAB[i].len == (int)nl
+            && memcmp(CTU_UFCS_TAB[i].name, name, nl) == 0) {
+            for (k = 0; k < CTU_UFCS_TAB[i].nrecv; k++)
+                if (CTU_UFCS_TAB[i].recv[k].is_ptr)
+                    return 1;
+            return 2;
+        }
+    }
+    return 0;
+}
+
+/* 只按名字找表项下标（找不到 -1）。 */
+static int ctu_ufcs_name(const char *name, size_t nl)
 {
     int i = 0;
 
     for (i = 0; i < CTU_UFCS_N; i++) {
         if (CTU_UFCS_TAB[i].len == (int)nl
             && memcmp(CTU_UFCS_TAB[i].name, name, nl) == 0)
-            return CTU_UFCS_TAB[i].ptr_ok ? 1 : 2;
+            return i;
     }
-    return 0;
+    return -1;
+}
+
+/* (方法名, 接收者类型) 这一对有没有定义？返回接收者下标，没有 -1。 */
+static int ctu_ufcs_pair(int ni, const char *ty, size_t tl)
+{
+    int k = 0;
+
+    if (ni < 0)
+        return -1;
+    for (k = 0; k < CTU_UFCS_TAB[ni].nrecv; k++) {
+        if (CTU_UFCS_TAB[ni].recv[k].tylen == (int)tl
+            && memcmp(CTU_UFCS_TAB[ni].recv[k].ty, ty, tl) == 0)
+            return k;
+    }
+    return -1;
+}
+
+/* 需要按接收者类型限定名吗？同名挂在 ≥2 个不同类型上才需要（C 没有重载），
+ * 而且所有调用点都解析出了类型（有一个解析不出就整名不动，宁可不改）。 */
+static int ctu_ufcs_need(int ni)
+{
+    if (ni < 0 || ni >= CTU_UFCS_N)
+        return 0;
+    if (CTU_UFCS_TAB[ni].nrecv < 2)
+        return 0;
+    if (CTU_UFCS_TAB[ni].unres > 0)
+        return 0;
+    return 1;
 }
 
 /* r 指向 `(` 之后：看首参是什么形态。
  *   - 首参有名字 → 返回 1，*is_ptr 指出是不是 `T *name`，*is_self 指出名字是不是
  *     `self`（本仓库主流写法；非 self 的指针接收者也照样收，见 ctu_ufcs_collect）；
+ *     *ty_s/*ty_e 给出**名字前面那个标识符**（类型名，`const u8 *p` 取 `u8`）；
  *   - 首参没名字（`f(void)` / 纯 `...`）→ 0。 */
 static int ctu_ufcs_first_param(const char *b, size_t n, size_t r, int *is_ptr,
-                                int *is_self)
+                                int *is_self, size_t *ty_s, size_t *ty_e)
 {
     size_t ls = 0;
     size_t le = 0;
+    size_t ps = 0;
+    size_t pe = 0;
+    int have_prev = 0;
     int star = 0;
     int pd = 0;
     int bd = 0;
@@ -585,6 +706,11 @@ static int ctu_ufcs_first_param(const char *b, size_t n, size_t r, int *is_ptr,
 
             while (r < n && ctu_idch(b[r]))
                 r++;
+            if (le > ls) {
+                ps = ls;
+                pe = le;
+                have_prev = 1;
+            }
             ls = s;
             le = r;
             continue;
@@ -594,8 +720,13 @@ static int ctu_ufcs_first_param(const char *b, size_t n, size_t r, int *is_ptr,
         r++;
     }
     if (le > ls) {
+        /* 只有名字、没有类型标识符（`f(void)`、`(*Cb)`）不算带类型的首参 */
+        if (!have_prev)
+            return 0;
         *is_ptr = star;
         *is_self = (le - ls == 4 && memcmp(b + ls, "self", 4) == 0);
+        *ty_s = ps;
+        *ty_e = pe;
         return 1;
     }
     return 0;
@@ -631,6 +762,8 @@ static void ctu_ufcs_collect(const char *b, size_t n)
             size_t e = 0;
             size_t j = 0;
             size_t p = 0;
+            size_t ts = 0;
+            size_t te = 0;
             int isp = 0;
             int isself = 0;
 
@@ -638,7 +771,7 @@ static void ctu_ufcs_collect(const char *b, size_t n)
                 r++;
             e = r;
             j = ctu_ws(b, n, e);
-            if (j < n && b[j] == '(') {
+            if (j < n && b[j] == '(' && !ctu_is_keyword(b + s, e - s)) {
                 /* 函数名前面得是返回类型（标识符、`*` 或 `]`），否则是调用/关键字 */
                 p = s;
                 while (p > 0 && (b[p - 1] == ' ' || b[p - 1] == '\t'
@@ -646,10 +779,11 @@ static void ctu_ufcs_collect(const char *b, size_t n)
                     p--;
                 if (p > 0 && (ctu_idch(b[p - 1]) || b[p - 1] == '*'
                               || b[p - 1] == ']')
-                    && ctu_ufcs_first_param(b, n, j + 1, &isp, &isself)) {
+                    && ctu_ufcs_first_param(b, n, j + 1, &isp, &isself,
+                                            &ts, &te)) {
                     /* self 接收者（指针/值都收）或非 self 的指针首参 */
                     if (isself || isp)
-                        ctu_ufcs_add(b + s, e - s, isp);
+                        ctu_ufcs_add(b + s, e - s, b + ts, te - ts, isp);
                 }
             }
             continue;
@@ -788,6 +922,1370 @@ oom:
     return -1;
 }
 
+/* ---- 公共编辑表 ----------------
+ *
+ * 缺陷 E/F 都是“把某处的标识符换成另一个名字”，而且都在一次向前扫描里发现，
+ * 所以统一用编辑表：扫描时按位置递增记下 (at, len, rep)，最后一遍复制过去。
+ * 位置递增是 ctu_apply_edits 用游标的前提；扫描只向前，所以天然有序。
+ */
+#define CTU_EDIT_MAX 8192
+#define CTU_EDIT_REP 192
+
+typedef struct {
+    size_t at;
+    size_t len;
+    char rep[CTU_EDIT_REP];
+    int replen;
+} CtuEdit;
+
+static CtuEdit CTU_EDIT_TAB[CTU_EDIT_MAX];
+static int CTU_EDIT_N;
+
+static void ctu_edit_reset(void) { CTU_EDIT_N = 0; }
+
+static void ctu_edit_add(size_t at, size_t len, const char *rep, size_t replen)
+{
+    if (CTU_EDIT_N >= CTU_EDIT_MAX || replen + 1 >= CTU_EDIT_REP)
+        return;
+    CTU_EDIT_TAB[CTU_EDIT_N].at = at;
+    CTU_EDIT_TAB[CTU_EDIT_N].len = len;
+    memcpy(CTU_EDIT_TAB[CTU_EDIT_N].rep, rep, replen);
+    CTU_EDIT_TAB[CTU_EDIT_N].rep[replen] = 0;
+    CTU_EDIT_TAB[CTU_EDIT_N].replen = (int)replen;
+    CTU_EDIT_N++;
+}
+
+/* 把编辑表应用到 [in,n)。越界/重叠的编辑直接丢：宁可少改，也不写坏输出。 */
+static int ctu_apply_edits(const char *in, size_t n, char **outp, size_t *outn)
+{
+    size_t cap = n + n / 8 + 4096;
+    char *out = malloc(cap);
+    size_t o = 0;
+    size_t r = 0;
+    int i = 0;
+
+    if (!out)
+        return -1;
+    for (i = 0; i < CTU_EDIT_N; i++) {
+        size_t at = CTU_EDIT_TAB[i].at;
+        size_t ln = CTU_EDIT_TAB[i].len;
+
+        if (at < r || at > n || at + ln > n)
+            continue;
+        if (ctu_put(&out, &o, &cap, in + r, at - r) != 0)
+            goto oom;
+        if (ctu_put(&out, &o, &cap, CTU_EDIT_TAB[i].rep,
+                    (size_t)CTU_EDIT_TAB[i].replen) != 0)
+            goto oom;
+        r = at + ln;
+    }
+    if (ctu_put(&out, &o, &cap, in + r, n - r) != 0)
+        goto oom;
+    if (ctu_put(&out, &o, &cap, "", 1) != 0)
+        goto oom;
+    *outp = out;
+    *outn = o - 1;
+    return 0;
+oom:
+    free(out);
+    return -1;
+}
+
+/* 输出里的偏移 → `<文件>:<行>`：找它前面最后一个 `# 行 "文件"` 标记再数换行。
+ * 只用来写报告（改动被跳过的调用点/枚举引用），不影响输出。 */
+static void ctu_at_line(const char *b, size_t n, size_t pos, char *out, size_t osz)
+{
+    size_t k = 0;
+    size_t best = 0;
+    size_t bs = 0;
+    size_t be = 0;
+    long bl = -1;
+    long add = 0;
+    size_t l = 0;
+
+    if (osz == 0)
+        return;
+    while (k < n && k <= pos) {
+        size_t e = k;
+        size_t p = 0;
+        long v = 0;
+        size_t q = 0;
+
+        while (e < n && b[e] != '\n')
+            e++;
+        if (b[k] == '#') {
+            p = k + 1;
+            while (p < e && (b[p] == ' ' || b[p] == '\t'))
+                p++;
+            if (p < e && b[p] >= '0' && b[p] <= '9') {
+                while (p < e && b[p] >= '0' && b[p] <= '9') {
+                    v = v * 10 + (b[p] - '0');
+                    p++;
+                }
+                while (p < e && (b[p] == ' ' || b[p] == '\t'))
+                    p++;
+                if (p < e && b[p] == '"') {
+                    q = ++p;
+                    while (q < e && b[q] != '"')
+                        q++;
+                    bl = v;
+                    bs = p;
+                    be = q;
+                    best = k;
+                }
+            }
+        }
+        k = (e < n) ? e + 1 : n;
+    }
+    if (bl < 0) {
+        snprintf(out, osz, "?");
+        return;
+    }
+    {
+        size_t i = best;
+
+        while (i < pos && i < n) {
+            if (b[i] == '\n')
+                add++;
+            i++;
+        }
+    }
+    l = be - bs;
+    if (l + 24 > osz)
+        l = osz > 24 ? osz - 24 : 0;
+    memcpy(out, b + bs, l);
+    out[l] = 0;
+    snprintf(out + l, osz - l, ":%ld", bl - 1 + add);
+}
+
+/* ---- 缺陷 E：同名方法挂在不同类型上（C 没有重载） ----
+ *
+ * `init` 在 Sha256 / Sha256Hex / Dh / AesGcm 上各有一份。缺陷 D 把调用点改成
+ * `init(&x, …)` 之后，C 侧只能按先出现的那份原型检查 → `conflicting types` /
+ * 参数个数不符。C 没有重载，所以按 c6 native 后端同样的口径给链接名加类型限定：
+ * `T__name`（native 是 `c6m_<方法>_<类型 id>`，这里要可读、且不跟已有标识符撞）。
+ *
+ * 关键点：**名字要一起改**，定义和所有调用点必须用同一个限定名，否则更糟。所以
+ * 先把所有调用点的接收者类型解析出来，只要有一个解析不出就整名不动（报告）。
+ * 接收者类型怎么来：
+ *   - 定义处：首参 `TYPE *self` / `TYPE self` 的 TYPE；
+ *   - 调用处：实参是 `&x` / `x`（还可能带 `->m` / `.m` 成员链）——
+ *       `x` 是所在函数的首参 → 首参类型；否则在函数体（含形参表）里向前找最近
+ *       的 `TYPE [*]x` 声明，再不行全文件向前找；成员链靠 TU 里 struct/union 的
+ *       成员类型表接着往下走（`s->th` → Tls12.th → Sha256）。
+ */
+#define CTU_TYPE_MAX 64
+#define CTU_MEM_MAX 512
+#define CTU_SITE_MAX 4096
+
+typedef struct {
+    char name[CTU_UFCS_NAMLEN];
+    int len;
+    size_t bs;
+    size_t be;
+} CtuType;
+
+typedef struct {
+    int owner;
+    char name[CTU_UFCS_NAMLEN];
+    int len;
+    int ti;
+} CtuMem;
+
+typedef struct {
+    size_t pos;
+    int nlen;
+    int ni;
+    int is_def;
+    char ty[CTU_UFCS_NAMLEN];
+    int tyl;
+} CtuSite;
+
+static CtuType CTU_TYPE_TAB[CTU_TYPE_MAX];
+static int CTU_TYPE_N;
+static CtuMem CTU_MEM_TAB[CTU_MEM_MAX];
+static int CTU_MEM_N;
+static CtuSite CTU_SITE_TAB[CTU_SITE_MAX];
+static int CTU_SITE_N;
+/* 解析不出接收者类型的调用点（只用于报告） */
+static size_t CTU_BAD_POS[32];
+static int CTU_BAD_NI[32];
+static int CTU_BAD_N;
+
+static int ctu_type_name(const char *name, size_t nl)
+{
+    int i = 0;
+
+    for (i = 0; i < CTU_TYPE_N; i++) {
+        if (CTU_TYPE_TAB[i].len == (int)nl
+            && memcmp(CTU_TYPE_TAB[i].name, name, nl) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static void ctu_type_add(const char *name, size_t nl, size_t bs, size_t be)
+{
+    if (nl == 0 || nl >= CTU_UFCS_NAMLEN || CTU_TYPE_N >= CTU_TYPE_MAX)
+        return;
+    if (ctu_type_name(name, nl) >= 0)
+        return;
+    memcpy(CTU_TYPE_TAB[CTU_TYPE_N].name, name, nl);
+    CTU_TYPE_TAB[CTU_TYPE_N].name[nl] = 0;
+    CTU_TYPE_TAB[CTU_TYPE_N].len = (int)nl;
+    CTU_TYPE_TAB[CTU_TYPE_N].bs = bs;
+    CTU_TYPE_TAB[CTU_TYPE_N].be = be;
+    CTU_TYPE_N++;
+}
+
+static void ctu_mem_add(int owner, const char *name, size_t nl, const char *ty,
+                        size_t tl)
+{
+    if (nl == 0 || nl >= CTU_UFCS_NAMLEN || CTU_MEM_N >= CTU_MEM_MAX)
+        return;
+    CTU_MEM_TAB[CTU_MEM_N].owner = owner;
+    memcpy(CTU_MEM_TAB[CTU_MEM_N].name, name, nl);
+    CTU_MEM_TAB[CTU_MEM_N].name[nl] = 0;
+    CTU_MEM_TAB[CTU_MEM_N].len = (int)nl;
+    CTU_MEM_TAB[CTU_MEM_N].ti = ctu_type_name(ty, tl);
+    CTU_MEM_N++;
+}
+
+/* 成员 `name` 属于类型 ti 时，它的类型下标；没有 -1。 */
+static int ctu_mem_type(int ti, const char *name, size_t nl)
+{
+    int i = 0;
+
+    for (i = 0; i < CTU_MEM_N; i++) {
+        if (CTU_MEM_TAB[i].owner == ti && CTU_MEM_TAB[i].len == (int)nl
+            && memcmp(CTU_MEM_TAB[i].name, name, nl) == 0)
+            return CTU_MEM_TAB[i].ti;
+    }
+    return -1;
+}
+
+/* 收一条成员声明：`TYPE name`（nid == 2）或 `struct X *name`（nid == 3+）。 */
+static void ctu_mem_close(const char *b, int owner, size_t *ids, size_t *ide,
+                          int nid)
+{
+    int k = 0;
+
+    if (nid < 2)
+        return;
+    k = nid - 2;
+    if (nid >= 3 && ((ide[0] - ids[0] == 6
+                      && memcmp(b + ids[0], "struct", 6) == 0)
+                     || (ide[0] - ids[0] == 5
+                         && memcmp(b + ids[0], "union", 5) == 0)))
+        k = 1;
+    if (ctu_type_name(b + ids[k], ide[k] - ids[k]) < 0)
+        return;
+    ctu_mem_add(owner, b + ids[nid - 1], ide[nid - 1] - ids[nid - 1],
+                b + ids[k], ide[k] - ids[k]);
+}
+
+/* 解析一个 struct/union 体：只收 `TYPE [*] name ;` 形态，TYPE 得是 TU 里已知的
+ * struct/union tag（这样 `int fd;` / `u8 cr[32];` 不会被误记）。逗号分隔的
+ * 后续声明符（`u8 a, b;` 的 b）没有类型信息，不收。 */
+static void ctu_mem_parse(const char *b, size_t n, int owner, size_t bs,
+                          size_t be)
+{
+    size_t r = bs + 1;
+    int d = 1;
+    size_t ids[8];
+    size_t ide[8];
+    int nid = 0;
+
+    while (r < be) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (b[r] == '{') {
+            d++;
+            nid = 0;
+            r++;
+            continue;
+        }
+        if (b[r] == '}') {
+            d--;
+            if (d == 0)
+                break;
+            nid = 0;
+            r++;
+            continue;
+        }
+        if (d != 1) {
+            r++;
+            continue;
+        }
+        if (b[r] == ',') {
+            ctu_mem_close(b, owner, ids, ide, nid);
+            nid = 0;
+            r++;
+            continue;
+        }
+        if (b[r] == ';') {
+            ctu_mem_close(b, owner, ids, ide, nid);
+            nid = 0;
+            r++;
+            continue;
+        }
+        if (ctu_idstart(b[r])) {
+            size_t s = r;
+
+            while (r < n && ctu_idch(b[r]))
+                r++;
+            if (nid < 8) {
+                ids[nid] = s;
+                ide[nid] = r;
+                nid++;
+            }
+            continue;
+        }
+        r++;
+    }
+}
+
+static void ctu_types_collect(const char *b, size_t n)
+{
+    size_t r = 0;
+    int depth = 0;
+
+    CTU_TYPE_N = 0;
+    CTU_MEM_N = 0;
+    while (r < n) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (b[r] == '{') {
+            depth++;
+            r++;
+            continue;
+        }
+        if (b[r] == '}') {
+            if (depth > 0)
+                depth--;
+            r++;
+            continue;
+        }
+        if (depth == 0 && ctu_idstart(b[r])) {
+            size_t s = r;
+            size_t e = 0;
+            size_t g = 0;
+            size_t ts = 0;
+            size_t te = 0;
+            int isst = 0;
+
+            while (r < n && ctu_idch(b[r]))
+                r++;
+            e = r;
+            if (e - s == 6 && memcmp(b + s, "struct", 6) == 0)
+                isst = 1;
+            else if (e - s == 5 && memcmp(b + s, "union", 5) == 0)
+                isst = 1;
+            if (!isst)
+                continue;
+            g = ctu_ws(b, n, e);
+            ts = g;
+            while (g < n && ctu_idch(b[g]))
+                g++;
+            te = g;
+            if (te <= ts)
+                continue;
+            g = ctu_ws(b, n, g);
+            if (g >= n || b[g] != '{')
+                continue;
+            {
+                size_t k = g;
+                int d = 0;
+
+                while (k < n) {
+                    size_t v2 = ctu_skip_lit(b, n, k);
+
+                    if (v2 != k) {
+                        k = v2;
+                        continue;
+                    }
+                    if (b[k] == '{') {
+                        d++;
+                    } else if (b[k] == '}') {
+                        d--;
+                        if (d == 0) {
+                            k++;
+                            break;
+                        }
+                    }
+                    k++;
+                }
+                ctu_type_add(b + ts, te - ts, g, k);
+                r = k;
+            }
+            continue;
+        }
+        r++;
+    }
+    {
+        int i = 0;
+
+        for (i = 0; i < CTU_TYPE_N; i++)
+            ctu_mem_parse(b, n, i, CTU_TYPE_TAB[i].bs, CTU_TYPE_TAB[i].be);
+    }
+}
+
+/* 首参之后的第一个实参结束位置（顶层 `,` 或 `)`；空实参返回 0）。 */
+static size_t ctu_arg1_end(const char *b, size_t n, size_t r)
+{
+    int pd = 0;
+    int bd = 0;
+    int cd = 0;
+
+    while (r < n) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (b[r] == '(') {
+            pd++;
+        } else if (b[r] == ')') {
+            if (pd == 0)
+                return r;
+            pd--;
+        } else if (b[r] == '[') {
+            bd++;
+        } else if (b[r] == ']') {
+            if (bd > 0)
+                bd--;
+        } else if (b[r] == '{') {
+            cd++;
+        } else if (b[r] == '}') {
+            if (cd > 0)
+                cd--;
+        } else if (pd == 0 && bd == 0 && cd == 0 && b[r] == ',') {
+            return r;
+        }
+        r++;
+    }
+    return 0;
+}
+
+/* 在 [from,to) 里找 `base` 的**声明**，取最近的一处，返回类型下标（-1 没有）。
+ * 声明形态：`TYPE base` / `TYPE *base`，TYPE 必须是 TU 里已知的 struct/union
+ * tag（`return x;` 之类的前一个词不是类型，自动排除），base 后面必须是
+ * `;` `,` `)` `[` `=`（不是 `(`：那是同名函数调用，也不是 `->`/`.`）。 */
+static int ctu_decl_type_before(const char *b, size_t n, size_t from, size_t to,
+                                const char *base, size_t bl)
+{
+    size_t r = from;
+    int best = -1;
+
+    while (r < to) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (ctu_idstart(b[r])) {
+            size_t s = r;
+            size_t e = 0;
+            size_t j = 0;
+            size_t p = 0;
+            size_t ts = 0;
+            size_t te = 0;
+
+            while (r < n && ctu_idch(b[r]))
+                r++;
+            e = r;
+            if (e - s != bl || memcmp(b + s, base, bl) != 0)
+                continue;
+            j = ctu_ws(b, n, e);
+            if (j >= to)
+                continue;
+            if (b[j] == '(')
+                continue;
+            if (!(b[j] == ';' || b[j] == ',' || b[j] == ')' || b[j] == '['
+                  || (b[j] == '=' && j + 1 < n && b[j + 1] != '=')))
+                continue;
+            /* 往前跳过空白和 `*`，取一个标识符当类型名 */
+            p = s;
+            while (p > from && (b[p - 1] == ' ' || b[p - 1] == '\t'
+                                || b[p - 1] == '\n' || b[p - 1] == '\r'))
+                p--;
+            while (p > from && b[p - 1] == '*') {
+                p--;
+                while (p > from && (b[p - 1] == ' ' || b[p - 1] == '\t'
+                                    || b[p - 1] == '\n' || b[p - 1] == '\r'))
+                    p--;
+            }
+            if (p <= from || !ctu_idch(b[p - 1]))
+                continue;
+            te = p;
+            while (p > from && ctu_idch(b[p - 1]))
+                p--;
+            ts = p;
+            {
+                int ti = ctu_type_name(b + ts, te - ts);
+
+                if (ti >= 0)
+                    best = ti;
+            }
+            continue;
+        }
+        r++;
+    }
+    return best;
+}
+
+/* 解析 [rs,re) 这个接收者表达式的类型。返回类型下标，解析不出 -1。
+ * fn_ext 是所在函数声明（从函数名起，含形参表）的起点，0 表示不在函数里。 */
+static int ctu_resolve_recv(const char *b, size_t n, size_t rs, size_t re,
+                            size_t fn_ext, int fn_ty_ok, size_t fn_ts,
+                            size_t fn_te)
+{
+    size_t p = rs;
+    size_t e = re;
+    size_t bs = 0;
+    size_t be = 0;
+    int ti = -1;
+
+    while (p < e && (b[p] == ' ' || b[p] == '\t' || b[p] == '\n' || b[p] == '\r'))
+        p++;
+    while (e > p && (b[e - 1] == ' ' || b[e - 1] == '\t' || b[e - 1] == '\n'
+                     || b[e - 1] == '\r'))
+        e--;
+    /* 去前导 `&`、`*` 和外层括号：`&x` / `&(x->m)` / `*(x)` 都归到基标识符 */
+    for (;;) {
+        if (p < e && (b[p] == '&' || b[p] == '*')) {
+            p++;
+            while (p < e && (b[p] == ' ' || b[p] == '\t'))
+                p++;
+            continue;
+        }
+        if (p < e && b[p] == '(') {
+            size_t k = p;
+            int d = 0;
+            int ok = 0;
+
+            while (k < e) {
+                size_t v = ctu_skip_lit(b, n, k);
+
+                if (v != k) {
+                    k = v;
+                    continue;
+                }
+                if (b[k] == '(') {
+                    d++;
+                } else if (b[k] == ')') {
+                    d--;
+                    if (d == 0) {
+                        ok = (k + 1 == e);
+                        break;
+                    }
+                }
+                k++;
+            }
+            if (!ok)
+                break;
+            p++;
+            e--;
+            while (p < e && (b[p] == ' ' || b[p] == '\t'))
+                p++;
+            while (e > p && (b[e - 1] == ' ' || b[e - 1] == '\t'))
+                e--;
+            continue;
+        }
+        break;
+    }
+    if (p >= e || !ctu_idstart(b[p]))
+        return -1;
+    bs = p;
+    while (p < e && ctu_idch(b[p]))
+        p++;
+    be = p;
+    if (fn_ext > 0)
+        ti = ctu_decl_type_before(b, n, fn_ext, bs, b + bs, be - bs);
+    if (ti < 0 && fn_ty_ok && be - bs == 4 && memcmp(b + bs, "self", 4) == 0)
+        ti = ctu_type_name(b + fn_ts, fn_te - fn_ts);
+    if (ti < 0)
+        ti = ctu_decl_type_before(b, n, 0, bs, b + bs, be - bs);
+    if (ti < 0)
+        return -1;
+    /* 成员链：`x->m` / `x.m` / `x->a.b` */
+    for (;;) {
+        size_t q = p;
+
+        while (q < e && (b[q] == ' ' || b[q] == '\t' || b[q] == '\n'
+                         || b[q] == '\r'))
+            q++;
+        if (q >= e)
+            return ti;
+        if (b[q] == '-' && q + 1 < e && b[q + 1] == '>')
+            q += 2;
+        else if (b[q] == '.')
+            q += 1;
+        else
+            return -1;
+        while (q < e && (b[q] == ' ' || b[q] == '\t'))
+            q++;
+        if (q >= e || !ctu_idstart(b[q]))
+            return -1;
+        {
+            size_t ms = q;
+
+            while (q < e && ctu_idch(b[q]))
+                q++;
+            ti = ctu_mem_type(ti, b + ms, q - ms);
+            if (ti < 0)
+                return -1;
+            p = q;
+        }
+    }
+}
+
+static void ctu_site_add(size_t pos, int nlen, int ni, int is_def,
+                         const char *ty, size_t tyl)
+{
+    if (CTU_SITE_N >= CTU_SITE_MAX || tyl >= CTU_UFCS_NAMLEN)
+        return;
+    CTU_SITE_TAB[CTU_SITE_N].pos = pos;
+    CTU_SITE_TAB[CTU_SITE_N].nlen = nlen;
+    CTU_SITE_TAB[CTU_SITE_N].ni = ni;
+    CTU_SITE_TAB[CTU_SITE_N].is_def = is_def;
+    memcpy(CTU_SITE_TAB[CTU_SITE_N].ty, ty, tyl);
+    CTU_SITE_TAB[CTU_SITE_N].ty[tyl] = 0;
+    CTU_SITE_TAB[CTU_SITE_N].tyl = (int)tyl;
+    CTU_SITE_N++;
+}
+
+/* 扫出所有“需要按类型限定”的方法名的定义处和调用处。 */
+static void ctu_sites_scan(const char *b, size_t n)
+{
+    size_t r = 0;
+    int depth = 0;
+    size_t fn_ext = 0;
+    size_t fn_ts = 0;
+    size_t fn_te = 0;
+    int fn_ty_ok = 0;
+
+    CTU_SITE_N = 0;
+    CTU_BAD_N = 0;
+    while (r < n) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (b[r] == '{') {
+            depth++;
+            r++;
+            continue;
+        }
+        if (b[r] == '}') {
+            if (depth > 0)
+                depth--;
+            if (depth == 0) {
+                fn_ext = 0;
+                fn_ty_ok = 0;
+            }
+            r++;
+            continue;
+        }
+        if (ctu_idstart(b[r])) {
+            size_t s = r;
+            size_t e = 0;
+            size_t j = 0;
+            int ni = 0;
+
+            while (r < n && ctu_idch(b[r]))
+                r++;
+            e = r;
+            if (ctu_is_keyword(b + s, e - s))
+                continue;
+            j = ctu_ws(b, n, e);
+            if (j >= n || b[j] != '(')
+                continue;
+            ni = ctu_ufcs_name(b + s, e - s);
+            if (ni < 0 || CTU_UFCS_TAB[ni].nrecv < 2)
+                continue;
+            if (depth == 0) {
+                size_t p = s;
+                size_t ts = 0;
+                size_t te = 0;
+                int isp = 0;
+                int isself = 0;
+
+                /* 顶层 `<返回类型> NAME (` 才是声明/定义 */
+                while (p > 0 && (b[p - 1] == ' ' || b[p - 1] == '\t'
+                                 || b[p - 1] == '\n' || b[p - 1] == '\r'))
+                    p--;
+                if (!(p > 0 && (ctu_idch(b[p - 1]) || b[p - 1] == '*'
+                                || b[p - 1] == ']')))
+                    continue;
+                fn_ext = s;
+                fn_ty_ok = 0;
+                if (ctu_ufcs_first_param(b, n, j + 1, &isp, &isself,
+                                         &ts, &te)) {
+                    if (ctu_ufcs_pair(ni, b + ts, te - ts) >= 0) {
+                        fn_ts = ts;
+                        fn_te = te;
+                        fn_ty_ok = 1;
+                        ctu_site_add(s, (int)(e - s), ni, 1, b + ts,
+                                     te - ts);
+                    }
+                }
+                continue;
+            }
+            {
+                size_t a = ctu_arg1_end(b, n, j + 1);
+                int ti = -1;
+
+                if (a > j + 1)
+                    ti = ctu_resolve_recv(b, n, j + 1, a, fn_ext, fn_ty_ok,
+                                          fn_ts, fn_te);
+                if (ti >= 0)
+                    ctu_site_add(s, (int)(e - s), ni, 0,
+                                 CTU_TYPE_TAB[ti].name,
+                                 (size_t)CTU_TYPE_TAB[ti].len);
+                else {
+                    CTU_UFCS_TAB[ni].unres++;
+                    if (CTU_BAD_N < 32) {
+                        CTU_BAD_POS[CTU_BAD_N] = s;
+                        CTU_BAD_NI[CTU_BAD_N] = ni;
+                        CTU_BAD_N++;
+                    }
+                }
+            }
+            continue;
+        }
+        r++;
+    }
+}
+
+/* 生成限定名：`T__name`；同一 (名, 类型) 指针/值两种接收者都有的再加 `_p`/`_v`。 */
+static int ctu_mangle_of(const char *ty, size_t tyl, const char *name,
+                         size_t nl, int both, int is_ptr, char *out, size_t osz)
+{
+    int k = 0;
+
+    if (tyl + 2 + nl + 2 + 1 > osz)
+        return -1;
+    memcpy(out, ty, tyl);
+    k = (int)tyl;
+    out[k++] = '_';
+    out[k++] = '_';
+    memcpy(out + k, name, nl);
+    k += (int)nl;
+    if (both) {
+        out[k++] = '_';
+        out[k++] = is_ptr ? 'p' : 'v';
+    }
+    out[k] = 0;
+    return k;
+}
+
+/* 按 site 表生成编辑，并把“因为解析不出类型而没改”的调用点报到 stderr。 */
+static void ctu_sites_edits(const char *b, size_t n)
+{
+    int i = 0;
+    int shown = 0;
+
+    for (i = 0; i < CTU_SITE_N; i++) {
+        int ni = CTU_SITE_TAB[i].ni;
+        int ri = 0;
+        char buf[CTU_EDIT_REP];
+
+        if (!ctu_ufcs_need(ni))
+            continue;
+        ri = ctu_ufcs_pair(ni, CTU_SITE_TAB[i].ty, (size_t)CTU_SITE_TAB[i].tyl);
+        if (ri < 0)
+            continue;    /* 同名普通函数（不是挂在类型上的方法），不改 */
+        {
+            int len = ctu_mangle_of(CTU_SITE_TAB[i].ty,
+                                    (size_t)CTU_SITE_TAB[i].tyl,
+                                    b + CTU_SITE_TAB[i].pos,
+                                    (size_t)CTU_SITE_TAB[i].nlen,
+                                    CTU_UFCS_TAB[ni].recv[ri].both,
+                                    CTU_UFCS_TAB[ni].recv[ri].is_ptr, buf,
+                                    sizeof(buf));
+
+            if (len > 0)
+                ctu_edit_add(CTU_SITE_TAB[i].pos,
+                             (size_t)CTU_SITE_TAB[i].nlen, buf, (size_t)len);
+        }
+    }
+    /* 被整名跳过的（有调用点解析不出接收者类型）：报告，保持原样 */
+    for (i = 0; i < CTU_BAD_N && i < 24; i++) {
+        char where[320];
+
+        ctu_at_line(b, n, CTU_BAD_POS[i], where, sizeof(where));
+        fprintf(stderr, "c6c: --emit-ctu: 方法 '%s' 在 %s 解析不出接收者类型，"
+                "保留非限定名（该名整组都不改名）\n",
+                CTU_UFCS_TAB[CTU_BAD_NI[i]].name, where);
+        shown++;
+    }
+    for (i = 0; i < CTU_UFCS_N; i++) {
+        if (CTU_UFCS_TAB[i].nrecv >= 2 && CTU_UFCS_TAB[i].unres > 0
+            && shown < 24) {
+            fprintf(stderr, "c6c: --emit-ctu: 方法 '%s' 共 %d 个调用点解析不出"
+                    "接收者类型，保留非限定名\n", CTU_UFCS_TAB[i].name,
+                    CTU_UFCS_TAB[i].unres);
+            shown++;
+        }
+    }
+}
+
+static int ctu_qual_methods(const char *in, size_t n, char **outp, size_t *outn)
+{
+    ctu_ufcs_collect(in, n);
+    ctu_types_collect(in, n);
+    ctu_sites_scan(in, n);
+    ctu_edit_reset();
+    ctu_sites_edits(in, n);
+    return ctu_apply_edits(in, n, outp, outn);
+}
+
+/* ---- 缺陷 F：不同模块各自定义同名 enum（`enum Error { INVAL = 1, … }`） ----
+ *
+ * c6 的模块各自有命名空间，ctu 把多个模块体内联进同一个 TU 之后就成了 C 的
+ * 重定义。按 `# 行 "文件"` 把输出切成文件区域，**只改真正冲突的 enum**（tag 在
+ * 别的区域重复，或某个成员在别的 enum 里也定义了）：tag 和成员都加上该文件
+ * 的前缀（`err_` / `sha256_`），同一区域里的引用一起改。
+ *
+ * 跨区域引用：该成员在整个 TU 里只定义一次 → 全局改（安全）；定义多次 → 那个
+ * 引用到底指哪个 enum 说不清，**保持原样并报告**。
+ */
+#define CTU_REGION_MAX 512
+#define CTU_ENUM_MAX 128
+#define CTU_ENUM_MEM_MAX 1024
+#define CTU_REN_MAX 256
+
+typedef struct {
+    char path[256];
+    int plen;
+    char prefix[CTU_UFCS_NAMLEN];
+    int preflen;
+    size_t start;
+    size_t end;
+} CtuRegion;
+
+typedef struct {
+    int region;
+    char tag[CTU_UFCS_NAMLEN];
+    int taglen;
+    size_t tagpos;
+    int mem0;
+    int nmem;
+    int need;
+} CtuEnum;
+
+typedef struct {
+    int en;
+    char name[CTU_UFCS_NAMLEN];
+    int len;
+    size_t pos;
+    int dup;
+} CtuEnumMem;
+
+typedef struct {
+    char name[CTU_UFCS_NAMLEN];
+    int len;
+    char rep[CTU_UFCS_NAMLEN];
+    int replen;
+    int glob;
+    int region;
+    int is_tag;
+    size_t defpos;
+} CtuRen;
+
+static CtuRegion CTU_REGION_TAB[CTU_REGION_MAX];
+static int CTU_REGION_N;
+static CtuEnum CTU_ENUM_TAB[CTU_ENUM_MAX];
+static int CTU_ENUM_N;
+static CtuEnumMem CTU_ENUM_MEM_TAB[CTU_ENUM_MEM_MAX];
+static int CTU_ENUM_MEM_N;
+static CtuRen CTU_REN_TAB[CTU_REN_MAX];
+static int CTU_REN_N;
+
+/* 路径 → 前缀：basename 去掉 .c6/.h，非标识符字符变 '_'，末尾再加 '_'。 */
+static void ctu_prefix_of(const char *path, int plen, char *out, size_t osz)
+{
+    int i = 0;
+    int s = 0;
+    int e = plen;
+    int k = 0;
+
+    for (i = 0; i < plen; i++)
+        if (path[i] == '/')
+            s = i + 1;
+    if (e - s > 3 && path[e - 3] == '.' && path[e - 2] == 'c' && path[e - 1] == '6')
+        e -= 3;
+    else if (e - s > 2 && path[e - 2] == '.' && path[e - 1] == 'h')
+        e -= 2;
+    for (k = 0; s + k < e && (size_t)k + 2 < osz; k++) {
+        char c = path[s + k];
+
+        out[k] = ctu_idch(c) ? c : '_';
+    }
+    out[k++] = '_';
+    out[k] = 0;
+}
+
+static void ctu_regions_collect(const char *b, size_t n)
+{
+    size_t k = 0;
+
+    CTU_REGION_N = 0;
+    while (k < n) {
+        size_t e = k;
+        size_t p = 0;
+        long v = 0;
+        size_t q = 0;
+        size_t ps = 0;
+        size_t pe = 0;
+        int hit = 0;
+
+        while (e < n && b[e] != '\n')
+            e++;
+        if (b[k] == '#') {
+            p = k + 1;
+            while (p < e && (b[p] == ' ' || b[p] == '\t'))
+                p++;
+            if (p < e && b[p] >= '0' && b[p] <= '9') {
+                while (p < e && b[p] >= '0' && b[p] <= '9') {
+                    v = v * 10 + (b[p] - '0');
+                    p++;
+                }
+                while (p < e && (b[p] == ' ' || b[p] == '\t'))
+                    p++;
+                if (p < e && b[p] == '"') {
+                    q = ++p;
+                    while (q < e && b[q] != '"')
+                        q++;
+                    ps = p;
+                    pe = q;
+                    hit = 1;
+                }
+            }
+        }
+        if (hit && CTU_REGION_N < CTU_REGION_MAX) {
+            int i = CTU_REGION_N;
+            int pl = (int)(pe - ps);
+
+            if (pl > 255)
+                pl = 255;
+            if (CTU_REGION_N > 0)
+                CTU_REGION_TAB[CTU_REGION_N - 1].end = k;
+            memcpy(CTU_REGION_TAB[i].path, b + ps, (size_t)pl);
+            CTU_REGION_TAB[i].path[pl] = 0;
+            CTU_REGION_TAB[i].plen = pl;
+            ctu_prefix_of(b + ps, pl, CTU_REGION_TAB[i].prefix,
+                          sizeof(CTU_REGION_TAB[i].prefix));
+            CTU_REGION_TAB[i].preflen =
+                (int)strlen(CTU_REGION_TAB[i].prefix);
+            CTU_REGION_TAB[i].start = k;
+            CTU_REGION_TAB[i].end = n;
+            /* 同一个 basename 撞上别的路径时按序号区分，免得前缀一样还冲突 */
+            {
+                int j = 0;
+
+                for (j = 0; j < i; j++) {
+                    if (strcmp(CTU_REGION_TAB[j].prefix,
+                               CTU_REGION_TAB[i].prefix) == 0
+                        && strcmp(CTU_REGION_TAB[j].path,
+                                  CTU_REGION_TAB[i].path) != 0) {
+                        size_t l = strlen(CTU_REGION_TAB[i].prefix);
+
+                        snprintf(CTU_REGION_TAB[i].prefix + l,
+                                 sizeof(CTU_REGION_TAB[i].prefix) - l, "%d_", i);
+                        CTU_REGION_TAB[i].preflen =
+                            (int)strlen(CTU_REGION_TAB[i].prefix);
+                        break;
+                    }
+                }
+            }
+            CTU_REGION_N++;
+        }
+        k = (e < n) ? e + 1 : n;
+    }
+}
+
+static int ctu_region_of(size_t pos)
+{
+    int i = 0;
+
+    for (i = 0; i < CTU_REGION_N; i++) {
+        if (pos >= CTU_REGION_TAB[i].start && pos < CTU_REGION_TAB[i].end)
+            return i;
+    }
+    return -1;
+}
+
+static void ctu_enums_collect(const char *b, size_t n)
+{
+    int ri = 0;
+
+    CTU_ENUM_N = 0;
+    CTU_ENUM_MEM_N = 0;
+    for (ri = 0; ri < CTU_REGION_N; ri++) {
+        size_t r = CTU_REGION_TAB[ri].start;
+        size_t rend = CTU_REGION_TAB[ri].end;
+
+        while (r < rend) {
+            size_t v = ctu_skip_lit(b, n, r);
+
+            if (v != r) {
+                r = v;
+                continue;
+            }
+            if (ctu_idstart(b[r])) {
+                size_t s = r;
+                size_t e = 0;
+                size_t g = 0;
+                size_t ts = 0;
+                size_t te = 0;
+
+                while (r < n && ctu_idch(b[r]))
+                    r++;
+                e = r;
+                if (e - s != 4 || memcmp(b + s, "enum", 4) != 0)
+                    continue;
+                g = ctu_ws(b, n, e);
+                ts = g;
+                while (g < n && ctu_idch(b[g]))
+                    g++;
+                te = g;
+                if (te <= ts)
+                    continue;
+                g = ctu_ws(b, n, g);
+                if (g >= n || b[g] != '{')
+                    continue;
+                if (CTU_ENUM_N < CTU_ENUM_MAX) {
+                    int ei = CTU_ENUM_N;
+                    size_t x = g + 1;
+                    int d = 1;
+                    int expect = 1;
+
+                    CTU_ENUM_TAB[ei].region = ri;
+                    memcpy(CTU_ENUM_TAB[ei].tag, b + ts, te - ts);
+                    CTU_ENUM_TAB[ei].tag[te - ts] = 0;
+                    CTU_ENUM_TAB[ei].taglen = (int)(te - ts);
+                    CTU_ENUM_TAB[ei].tagpos = ts;
+                    CTU_ENUM_TAB[ei].mem0 = CTU_ENUM_MEM_N;
+                    CTU_ENUM_TAB[ei].nmem = 0;
+                    CTU_ENUM_TAB[ei].need = 0;
+                    while (x < rend) {
+                        size_t v2 = ctu_skip_lit(b, n, x);
+
+                        if (v2 != x) {
+                            x = v2;
+                            continue;
+                        }
+                        if (b[x] == '{') {
+                            d++;
+                            x++;
+                            continue;
+                        }
+                        if (b[x] == '}') {
+                            d--;
+                            if (d == 0) {
+                                x++;
+                                break;
+                            }
+                            x++;
+                            continue;
+                        }
+                        if (d != 1) {
+                            x++;
+                            continue;
+                        }
+                        if (b[x] == ',') {
+                            expect = 1;
+                            x++;
+                            continue;
+                        }
+                        if (ctu_idstart(b[x])) {
+                            size_t ms = x;
+
+                            while (x < n && ctu_idch(b[x]))
+                                x++;
+                            if (expect && CTU_ENUM_MEM_N < CTU_ENUM_MEM_MAX) {
+                                int mi = CTU_ENUM_MEM_N++;
+
+                                CTU_ENUM_MEM_TAB[mi].en = ei;
+                                memcpy(CTU_ENUM_MEM_TAB[mi].name, b + ms,
+                                       x - ms);
+                                CTU_ENUM_MEM_TAB[mi].name[x - ms] = 0;
+                                CTU_ENUM_MEM_TAB[mi].len = (int)(x - ms);
+                                CTU_ENUM_MEM_TAB[mi].pos = ms;
+                                CTU_ENUM_MEM_TAB[mi].dup = 0;
+                                CTU_ENUM_TAB[ei].nmem++;
+                                expect = 0;
+                            }
+                            continue;
+                        }
+                        x++;
+                    }
+                    r = x;
+                    if (CTU_ENUM_TAB[ei].nmem > 0)
+                        CTU_ENUM_N++;
+                }
+                continue;
+            }
+            r++;
+        }
+    }
+}
+
+/* 冲突判定：tag 在别的区域也定义，或有成员在别的 enum 里也定义。 */
+static void ctu_enums_judge(void)
+{
+    int i = 0;
+    int j = 0;
+
+    for (i = 0; i < CTU_ENUM_N; i++)
+        CTU_ENUM_TAB[i].need = 0;
+    for (i = 0; i < CTU_ENUM_N; i++) {
+        for (j = 0; j < CTU_ENUM_N; j++) {
+            if (i == j)
+                continue;
+            if (CTU_ENUM_TAB[i].taglen == CTU_ENUM_TAB[j].taglen
+                && memcmp(CTU_ENUM_TAB[i].tag, CTU_ENUM_TAB[j].tag,
+                          (size_t)CTU_ENUM_TAB[i].taglen) == 0)
+                CTU_ENUM_TAB[i].need = 1;
+        }
+    }
+    for (i = 0; i < CTU_ENUM_MEM_N; i++) {
+        for (j = 0; j < CTU_ENUM_MEM_N; j++) {
+            if (i == j || CTU_ENUM_MEM_TAB[i].en == CTU_ENUM_MEM_TAB[j].en)
+                continue;
+            if (CTU_ENUM_MEM_TAB[i].len == CTU_ENUM_MEM_TAB[j].len
+                && memcmp(CTU_ENUM_MEM_TAB[i].name, CTU_ENUM_MEM_TAB[j].name,
+                          (size_t)CTU_ENUM_MEM_TAB[i].len) == 0) {
+                CTU_ENUM_MEM_TAB[i].dup = 1;
+                CTU_ENUM_TAB[CTU_ENUM_MEM_TAB[i].en].need = 1;
+            }
+        }
+    }
+}
+
+/* 成员名在整个 TU 的所有 enum 里定义了几次？ */
+static int ctu_mem_defs(const char *name, int len)
+{
+    int i = 0;
+    int c = 0;
+
+    for (i = 0; i < CTU_ENUM_MEM_N; i++) {
+        if (CTU_ENUM_MEM_TAB[i].len == len
+            && memcmp(CTU_ENUM_MEM_TAB[i].name, name, (size_t)len) == 0)
+            c++;
+    }
+    return c;
+}
+
+static void ctu_ren_add(const char *name, int len, const char *prefix,
+                        int preflen, int glob, int region, int is_tag,
+                        size_t defpos)
+{
+    if (CTU_REN_N >= CTU_REN_MAX || len >= CTU_UFCS_NAMLEN
+        || len + preflen + 1 >= CTU_UFCS_NAMLEN)
+        return;
+    memcpy(CTU_REN_TAB[CTU_REN_N].name, name, (size_t)len);
+    CTU_REN_TAB[CTU_REN_N].name[len] = 0;
+    CTU_REN_TAB[CTU_REN_N].len = len;
+    memcpy(CTU_REN_TAB[CTU_REN_N].rep, prefix, (size_t)preflen);
+    memcpy(CTU_REN_TAB[CTU_REN_N].rep + preflen, name, (size_t)len);
+    CTU_REN_TAB[CTU_REN_N].replen = preflen + len;
+    CTU_REN_TAB[CTU_REN_N].rep[preflen + len] = 0;
+    CTU_REN_TAB[CTU_REN_N].glob = glob;
+    CTU_REN_TAB[CTU_REN_N].region = region;
+    CTU_REN_TAB[CTU_REN_N].is_tag = is_tag;
+    CTU_REN_TAB[CTU_REN_N].defpos = defpos;
+    CTU_REN_N++;
+}
+
+/* 建改名表（只收 need 的 enum），然后一遍向前扫描生成编辑。 */
+static int ctu_enum_rename(const char *in, size_t n, char **outp, size_t *outn)
+{
+    int i = 0;
+    int mi = 0;
+    int shown = 0;
+
+    ctu_regions_collect(in, n);
+    ctu_enums_collect(in, n);
+    ctu_enums_judge();
+    CTU_REN_N = 0;
+    ctu_edit_reset();
+    for (i = 0; i < CTU_ENUM_N; i++) {
+        int ri = CTU_ENUM_TAB[i].region;
+
+        if (!CTU_ENUM_TAB[i].need)
+            continue;
+        ctu_ren_add(CTU_ENUM_TAB[i].tag, CTU_ENUM_TAB[i].taglen,
+                    CTU_REGION_TAB[ri].prefix, CTU_REGION_TAB[ri].preflen, 0,
+                    ri, 1, CTU_ENUM_TAB[i].tagpos);
+        for (mi = 0; mi < CTU_ENUM_TAB[i].nmem; mi++) {
+            int k = CTU_ENUM_TAB[i].mem0 + mi;
+            int glob = (ctu_mem_defs(CTU_ENUM_MEM_TAB[k].name,
+                                     CTU_ENUM_MEM_TAB[k].len) <= 1);
+
+            ctu_ren_add(CTU_ENUM_MEM_TAB[k].name, CTU_ENUM_MEM_TAB[k].len,
+                        CTU_REGION_TAB[ri].prefix,
+                        CTU_REGION_TAB[ri].preflen, glob, ri, 0,
+                        CTU_ENUM_MEM_TAB[k].pos);
+        }
+    }
+    {
+        size_t r = 0;
+        int prev_enum = 0;
+        int ri = -1;
+
+        while (r < n) {
+            size_t v = ctu_skip_lit(in, n, r);
+
+            if (v != r) {
+                r = v;
+                continue;
+            }
+            if (in[r] == '#') {
+                size_t e = r;
+
+                while (e < n && in[e] != '\n')
+                    e++;
+                r = (e < n) ? e + 1 : n;
+                continue;
+            }
+            if (ctu_idstart(in[r])) {
+                size_t s = r;
+                size_t e = 0;
+                size_t p = 0;
+                size_t q = 0;
+                int k = 0;
+                int found = -1;
+
+                while (r < n && ctu_idch(in[r]))
+                    r++;
+                e = r;
+                p = s;
+                while (p > 0 && (in[p - 1] == ' ' || in[p - 1] == '\t'
+                                 || in[p - 1] == '\n' || in[p - 1] == '\r'))
+                    p--;
+                prev_enum = (p >= 4 && memcmp(in + p - 4, "enum", 4) == 0
+                             && (p - 4 == 0 || !ctu_idch(in[p - 5])));
+                ri = ctu_region_of(s);
+                for (k = 0; k < CTU_REN_N; k++) {
+                    if (CTU_REN_TAB[k].is_tag != prev_enum)
+                        continue;
+                    if (CTU_REN_TAB[k].len != (int)(e - s)
+                        || memcmp(CTU_REN_TAB[k].name, in + s, e - s) != 0)
+                        continue;
+                    /* 定义处按位置精确命中；同名多份时优先本区域那一份 */
+                    if (CTU_REN_TAB[k].defpos == s) {
+                        found = k;
+                        break;
+                    }
+                    if (found < 0)
+                        found = k;
+                    else if (CTU_REN_TAB[k].region == ri
+                             && CTU_REN_TAB[found].region != ri)
+                        found = k;
+                }
+                if (found < 0)
+                    continue;
+                /* 成员访问 `.name` / `->name` 不是枚举引用 */
+                if (!prev_enum) {
+                    q = s;
+                    while (q > 0 && (in[q - 1] == ' ' || in[q - 1] == '\t'))
+                        q--;
+                    if (q > 0 && (in[q - 1] == '.' || in[q - 1] == '>'))
+                        continue;
+                }
+                if (CTU_REN_TAB[found].glob || CTU_REN_TAB[found].region == ri) {
+                    ctu_edit_add(s, e - s, CTU_REN_TAB[found].rep,
+                                 (size_t)CTU_REN_TAB[found].replen);
+                } else if (shown < 16) {
+                    char where[320];
+
+                    ctu_at_line(in, n, s, where, sizeof(where));
+                    fprintf(stderr, "c6c: --emit-ctu: 枚举名 '%s' 在 %s 被多处"
+                            "定义、跨文件引用说不清，保留原名\n",
+                            CTU_REN_TAB[found].name, where);
+                    shown++;
+                }
+                continue;
+            }
+            r++;
+        }
+    }
+    return ctu_apply_edits(in, n, outp, outn);
+}
+
+/* ---- 缺陷 C 的补充：struct tag 与同名函数 ----
+ *
+ * `#include <sys/stat.h>` 里有 `int stat(const char *, struct stat *);`，而
+ * ctu_add_struct_typedefs 给 `struct stat { … }` 补了 `typedef struct stat stat;`
+ * → `'stat' redeclared as different kind of symbol`。补 typedef 前先看整个 TU
+ * 有没有 `int stat(` 这种顶层函数声明/定义，有就跳过（报告）。
+ */
+static int ctu_func_declared(const char *b, size_t n, const char *name,
+                             size_t nl)
+{
+    size_t r = 0;
+    int depth = 0;
+
+    while (r < n) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (b[r] == '{') {
+            depth++;
+            r++;
+            continue;
+        }
+        if (b[r] == '}') {
+            if (depth > 0)
+                depth--;
+            r++;
+            continue;
+        }
+        if (depth == 0 && ctu_idstart(b[r])) {
+            size_t s = r;
+            size_t e = 0;
+            size_t j = 0;
+            size_t p = 0;
+
+            while (r < n && ctu_idch(b[r]))
+                r++;
+            e = r;
+            if (e - s != nl || memcmp(b + s, name, nl) != 0)
+                continue;
+            j = ctu_ws(b, n, e);
+            if (j >= n || b[j] != '(')
+                continue;
+            p = s;
+            while (p > 0 && (b[p - 1] == ' ' || b[p - 1] == '\t'
+                             || b[p - 1] == '\n' || b[p - 1] == '\r'))
+                p--;
+            if (p > 0 && (ctu_idch(b[p - 1]) || b[p - 1] == '*'))
+                return 1;
+            continue;
+        }
+        r++;
+    }
+    return 0;
+}
+
 /* 把一个 TU 预处理成 C 写进去。返回 0 成功，非 0 失败（调用方据此非 0 退出）。 */
 static int ctu_emit(const char *src, const char *out, int nfiles)
 {
@@ -816,6 +2314,28 @@ static int ctu_emit(const char *src, const char *out, int nfiles)
         diag_error_plain("--emit-ctu 输出后处理失败（内存不足？）");
         return 1;
     }
+    /* 缺陷 E：同名方法按接收者类型限定链接名（`init` → `Sha256__init`）。
+     * 放在 UFCS 下降之后：那时调用点已经是普通 C 调用，接收者就是首实参。 */
+    if (ctu_qual_methods(mid, midn, &txt, &tn) != 0) {
+        free(mid);
+        diag_error_plain("--emit-ctu 输出后处理失败（内存不足？）");
+        return 1;
+    }
+    free(mid);
+    mid = txt;
+    midn = tn;
+    txt = NULL;
+    /* 缺陷 F：不同模块的同名 enum 按文件区域加前缀。 */
+    if (ctu_enum_rename(mid, midn, &txt, &tn) != 0) {
+        free(mid);
+        diag_error_plain("--emit-ctu 输出后处理失败（内存不足？）");
+        return 1;
+    }
+    free(mid);
+    mid = txt;
+    midn = tn;
+    txt = NULL;
+    /* 缺陷 C（含与同名函数冲突的 tag）：顶层 struct/union 补 typedef。 */
     if (ctu_add_struct_typedefs(mid, midn, &txt, &tn) != 0) {
         free(mid);
         diag_error_plain("--emit-ctu 输出后处理失败（内存不足？）");
