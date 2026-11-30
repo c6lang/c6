@@ -47,12 +47,13 @@ if(NOT C6_PACKAGE_NAME)
     set(C6_PACKAGE_NAME "c6c")
   endif()
 endif()
+# 安装树统一收敛到 <prefix>/c6/（bin/ 除外）；这些目录默认都在 c6/ 下面。
 set(C6_INSTALL_TCCDIR "" CACHE STRING
-    "运行时库目录；留空 = <CMAKE_INSTALL_FULL_LIBDIR>/tcc；相对值按安装前缀解析")
+    "运行时库目录；留空 = <prefix>/c6/lib/tcc；相对值按安装前缀解析")
 set(C6_INSTALL_DOCDIR "" CACHE STRING
-    "上游 tcc 文档目录（tcc-doc.html）；留空 = <CMAKE_INSTALL_FULL_DATAROOTDIR>/doc/tcc；相对值按安装前缀解析")
+    "上游 tcc 文档目录（tcc-doc.html）；留空 = <prefix>/c6/share/doc/tcc；相对值按安装前缀解析")
 set(C6_INSTALL_C6_DOCDIR "" CACHE STRING
-    "c6 自己的文档目录；留空 = <CMAKE_INSTALL_FULL_DATAROOTDIR>/doc/c6；相对值按安装前缀解析")
+    "c6 自己的文档目录；留空 = <prefix>/c6/share/doc/<包名>（c6 或 c6c）；相对值按安装前缀解析")
 
 ProcessorCount(_c6_ncpu)
 if(_c6_ncpu EQUAL 0)
@@ -100,27 +101,28 @@ endfunction()
 # 归一化写回 cache，而不是用普通 set() 遮蔽用户传入的 cache 值：后者会让
 # 第二次 configure 又读到未归一化的旧值，CMakeCache 里也看不出 -D 的结果。
 set(_c6_tccdir_doc
-    "运行时库目录；留空 = <CMAKE_INSTALL_FULL_LIBDIR>/tcc；相对值按安装前缀解析")
+    "运行时库目录；留空 = <prefix>/c6/lib/tcc；相对值按安装前缀解析")
 set(_c6_docdir_doc
-    "上游 tcc 文档目录（tcc-doc.html）；留空 = <CMAKE_INSTALL_FULL_DATAROOTDIR>/doc/tcc；相对值按安装前缀解析")
+    "上游 tcc 文档目录（tcc-doc.html）；留空 = <prefix>/c6/share/doc/tcc；相对值按安装前缀解析")
 set(_c6_c6docdir_doc
-    "c6 自己的文档目录；留空 = <CMAKE_INSTALL_FULL_DATAROOTDIR>/doc/<包名>（c6 或 c6c）；相对值按安装前缀解析")
+    "c6 自己的文档目录；留空 = <prefix>/c6/share/doc/<包名>（c6 或 c6c）；相对值按安装前缀解析")
 if(NOT C6_INSTALL_TCCDIR)
-  set(C6_INSTALL_TCCDIR "${CMAKE_INSTALL_FULL_LIBDIR}/tcc"
+  set(C6_INSTALL_TCCDIR "${CMAKE_INSTALL_PREFIX}/c6/lib/tcc"
       CACHE STRING "${_c6_tccdir_doc}" FORCE)
 elseif(NOT IS_ABSOLUTE "${C6_INSTALL_TCCDIR}")
   set(C6_INSTALL_TCCDIR "${CMAKE_INSTALL_PREFIX}/${C6_INSTALL_TCCDIR}"
       CACHE STRING "${_c6_tccdir_doc}" FORCE)
 endif()
 if(NOT C6_INSTALL_DOCDIR)
-  set(C6_INSTALL_DOCDIR "${CMAKE_INSTALL_FULL_DATAROOTDIR}/doc/tcc"
+  set(C6_INSTALL_DOCDIR "${CMAKE_INSTALL_PREFIX}/c6/share/doc/tcc"
       CACHE STRING "${_c6_docdir_doc}" FORCE)
 elseif(NOT IS_ABSOLUTE "${C6_INSTALL_DOCDIR}")
   set(C6_INSTALL_DOCDIR "${CMAKE_INSTALL_PREFIX}/${C6_INSTALL_DOCDIR}"
       CACHE STRING "${_c6_docdir_doc}" FORCE)
 endif()
 if(NOT C6_INSTALL_C6_DOCDIR)
-  set(C6_INSTALL_C6_DOCDIR "${CMAKE_INSTALL_FULL_DATAROOTDIR}/doc/${C6_PACKAGE_NAME}"
+  set(C6_INSTALL_C6_DOCDIR
+      "${CMAKE_INSTALL_PREFIX}/c6/share/doc/${C6_PACKAGE_NAME}"
       CACHE STRING "${_c6_c6docdir_doc}" FORCE)
 elseif(NOT IS_ABSOLUTE "${C6_INSTALL_C6_DOCDIR}")
   set(C6_INSTALL_C6_DOCDIR "${CMAKE_INSTALL_PREFIX}/${C6_INSTALL_C6_DOCDIR}"
@@ -130,7 +132,12 @@ endif()
 # install(DESTINATION) 与 configure_package_config_file(PATH_VARS) 都以
 # 「目录位于 CMAKE_INSTALL_PREFIX 内」为前提；prefix 外的绝对路径会让
 # DESTDIR / CPack 的内容落到前缀之外，c6Config.cmake 也无法重定位。
-foreach(_c6_dir IN ITEMS C6_INSTALL_TCCDIR C6_INSTALL_DOCDIR C6_INSTALL_C6_DOCDIR)
+# pkgconf 的 ${pcfiledir} 以这里为基准反推 prefix：从 c6/lib/pkgconfig 往上
+# 三级正好是安装根，装到别的 prefix / DESTDIR 暂存树后仍然指向真正的前缀。
+set(C6_PKGCONFIG_DIR "${CMAKE_INSTALL_PREFIX}/c6/lib/pkgconfig")
+
+foreach(_c6_dir IN ITEMS C6_INSTALL_TCCDIR C6_INSTALL_DOCDIR
+                         C6_INSTALL_C6_DOCDIR C6_PKGCONFIG_DIR)
   file(RELATIVE_PATH _c6_dir_rel "${CMAKE_INSTALL_PREFIX}" "${${_c6_dir}}")
   if(_c6_dir_rel MATCHES "^\\.\\./" OR IS_ABSOLUTE "${_c6_dir_rel}")
     message(FATAL_ERROR
@@ -138,20 +145,22 @@ foreach(_c6_dir IN ITEMS C6_INSTALL_TCCDIR C6_INSTALL_DOCDIR C6_INSTALL_C6_DOCDI
       "请改用相对路径，或把 CMAKE_INSTALL_PREFIX 设为包含它的位置。")
   endif()
 endforeach()
-set(C6_PKGCONFIG_DIR "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig")
 
-# c6c 的自带数据（头文件与 rt.c6）走 prefix 下固定的 c6/，与 `c6c install`
-# 的布局一致；c6c 按 argv[0] 找 <bin>/../c6/...，旧的 <bin>/../lib/c6/...
-# 只作为读取兼容，不再作为安装落点。固定相对路径不依赖 GNUInstallDirs 的
-# libdir，对 DESTDIR / cmake --install --prefix / CPack 都是前缀内安全路径。
+# 除 bin/ 外，所有安装文件都落在 prefix 下固定的 c6/ 树里。c6c 的自带数据
+# （头文件与 rt.c6）就在 c6/include 与 c6/lib，与 `c6c install` 的布局一致；
+# c6c 按 argv[0] 找 <bin>/../c6/...，旧的 <bin>/../lib/c6/... 只作为读取兼容，
+# 不再作为安装落点。宿主 C 头（c6lib.h / libtcc.h）单独走 c6/host/include，
+# 不能和 c6 语言头混放，否则 pkgconf 的 -I 会让 c6 的 stdio.h 盖掉系统头。
+# 固定相对路径不依赖 GNUInstallDirs 的 libdir，对 DESTDIR /
+# cmake --install --prefix / CPack 都是前缀内安全路径。
 set(C6_C6DATADIR_REL "c6")
 
 c6_prefix_relative(C6_BINDIR_REL "${CMAKE_INSTALL_FULL_BINDIR}")
-c6_prefix_relative(C6_LIBDIR_REL "${CMAKE_INSTALL_FULL_LIBDIR}")
-c6_prefix_relative(C6_INCLUDEDIR_REL "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
+c6_prefix_relative(C6_LIBDIR_REL "${CMAKE_INSTALL_PREFIX}/c6/lib")
+c6_prefix_relative(C6_INCLUDEDIR_REL "${CMAKE_INSTALL_PREFIX}/c6/host/include")
 c6_prefix_relative(C6_TCCDIR_REL "${C6_INSTALL_TCCDIR}")
 c6_prefix_relative(C6_DOCDIR_REL "${C6_INSTALL_DOCDIR}")
 c6_prefix_relative(C6_C6_DOCDIR_REL "${C6_INSTALL_C6_DOCDIR}")
-c6_prefix_relative(C6_MANDIR_REL "${CMAKE_INSTALL_FULL_MANDIR}")
-c6_prefix_relative(C6_INFODIR_REL "${CMAKE_INSTALL_FULL_INFODIR}")
+c6_prefix_relative(C6_MANDIR_REL "${CMAKE_INSTALL_PREFIX}/c6/share/man")
+c6_prefix_relative(C6_INFODIR_REL "${CMAKE_INSTALL_PREFIX}/c6/share/info")
 c6_prefix_relative(C6_PKGCONFIG_DIR_REL "${C6_PKGCONFIG_DIR}")

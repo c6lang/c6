@@ -132,26 +132,39 @@ CMake 内置目标。
 只打印重新配置的提示，不再往 `tcc/` 写 `.c6-mode` 并清理产物。
 
 c6 自己的文档由 `C6_INSTALL_DOCS`（默认 `ON`）装到 `C6_INSTALL_C6_DOCDIR`
-（默认 `<datarootdir>/doc/c6`，即 `/usr/share/doc/c6`）：`docs/` 的 33 篇文档
-保留子目录结构放在 `docs/` 下，`README.md` / `CHANGELOG.md` / `copyright` 放在
-它的上一层，因此 `docs/README.md` 里 `../README.md` 之类的相对链接仍然可用。
+（默认 `<prefix>/c6/share/doc/<包名>`，例如 `/usr/c6/share/doc/c6c`）：`docs/` 的
+33 篇文档保留子目录结构放在 `docs/` 下，`README.md` / `CHANGELOG.md` / `copyright`
+放在它的上一层，因此 `docs/README.md` 里 `../README.md` 之类的相对链接仍然可用。
 上游 tcc 的 `tcc-doc.html` 仍装在 `C6_INSTALL_DOCDIR`（默认
-`<datarootdir>/doc/tcc`）。文档里指向 `examples/` / `tests/` 源码的链接只在
+`<prefix>/c6/share/doc/tcc`）。文档里指向 `examples/` / `tests/` 源码的链接只在
 仓库内有效，安装包里不携带源码。
 
 自举编译器 c6c 默认随安装走：`C6_INSTALL_C6C`（默认 `ON`）把它装成 `bin/c6c`，
 另留一个同内容的 `bin/c6` 兼容别名（`C6_ENABLE_TCC=ON` 时 `bin/c6` 让给 tcc 版，
 c6c 只剩 `bin/c6c`）。默认形态下不构建 tcc（`C6_ENABLE_TCC` 默认 `OFF`）：
 c6c 已能自举，tcc 只作语料与参考实现保留，需要 tcc 版 c6 时显式打开。
-两种配置都装 `<prefix>/c6/include/`（c6c 的自带头文件 `stddef.h` / `stdarg.h` /
-`stdint.h` …，**不进** `<prefix>/include`，免得盖掉宿主程序的系统头文件）与
-`<prefix>/c6/lib/rt.c6`（编译时拼进 TU 的运行时源码）。c6c 按 `argv[0]` 推自己的目录
-去找这两样，所以二进制与它们必须成套出现——只装二进制的话它连一个 hello 都编不
-出来，只会报「找不到自带运行时 lib/rt.c6」。旧的 `<prefix>/lib/c6/` 只作既有安装的
-读取兼容回退，不再是安装落点。
+**除 `bin/` 外都装在 `<prefix>/c6/` 下**，CMake 安装与 `c6c install` 给出同一套落点：
+
+| 路径 | 内容 |
+| --- | --- |
+| `<prefix>/c6/include/` | c6c 自带的 c6 语言头（`stddef.h` / `stdarg.h` / `stdint.h` …），**不进** `<prefix>/include` |
+| `<prefix>/c6/host/include/` | 宿主 C 头（`c6lib.h`，tcc 形态还有 `libtcc.h`） |
+| `<prefix>/c6/lib/` | `libc6c.a` / `.so`、`libtcc.*`、`rt.c6`（编译时拼进 TU 的运行时源码） |
+| `<prefix>/c6/lib/pkgconfig/` | `c6.pc` / `c6lib.pc` / `c6c.pc` / `libtcc.pc` |
+| `<prefix>/c6/lib/cmake/c6{,c}/` | `find_package(c6)` / `find_package(c6c)` 三件套 |
+| `<prefix>/c6/lib/tcc/` | tcc 运行库 `libtcc1.a` 与内置头 |
+| `<prefix>/c6/share/doc/c6{,c}/`、`c6/share/doc/tcc/`、`c6/share/man/`、`c6/share/info/` | 文档 |
+
+宿主头单独放 `c6/host/include/`：pkgconf 的 `-I` 只指向这一层；若与 c6 语言头
+混放，`pkgconf --cflags` 会让 c6 的 `stdio.h` 盖掉宿主程序的系统头。c6c 按 `argv[0]`
+推自己的目录去找 `../c6/include` 与 `../c6/lib/rt.c6`，所以二进制与它们必须成套
+出现——只装二进制的话它连一个 hello 都编不出来，只会报「找不到自带运行时」。旧的
+`<prefix>/lib/c6/`、`<prefix>/lib/`、`<prefix>/include/`、`<prefix>/share/doc/`
+只作既有安装的读取兼容回退，不再是安装落点；升级后旧文件的手工清理示例见
+[根 README](../../README.md) 的「升级提示」。
 
 安装包也分两种 flavour：默认（`C6_ENABLE_TCC=OFF`）出 `c6c` 包（自举编译器 +
-`libc6c`，没有一行 tcc，文档在 `share/doc/c6c/`，许可证是 c6c 的 MIT）；
+`libc6c`，没有一行 tcc，文档在 `c6/share/doc/c6c/`，许可证是 c6c 的 MIT）；
 显式 `-DC6_ENABLE_TCC=ON` 时出 `c6` 包（tcc 版编译器 + `libtcc`）。包名与
 文档落点由 `C6_PACKAGE_NAME` 决定，留空时按 flavour 取 `c6c` / `c6`。两种包
 装的是同一批路径，`Provides` / `Conflicts` 让它们互斥，同一个系统只能装一个。

@@ -31,9 +31,13 @@ if(C6_INSTALL_C6C OR NOT C6_ENABLE_TCC)
           RENAME "c6c${C6_TCC_EXESUF}")
 
   # 自带头文件（stddef.h / stdarg.h / stdint.h …）装到 <prefix>/c6/include，
-  # 不装进 <prefix>/include：那一层是给**宿主 C 程序**用的（c6lib.h / libtcc.h），
-  # 把 c6 自己的 stdio.h 塞进去会把系统头文件盖掉，pkgconf 的 Cflags 就没法用了。
+  # 不装进 <prefix>/c6/host/include：那一层是给**宿主 C 程序**用的
+  # （c6lib.h / libtcc.h），把 c6 自己的 stdio.h 塞进去会把系统头文件盖掉，
+  # pkgconf 的 Cflags 就没法用了。c6lib.h 虽然和 c6 语言头同目录存放，却是宿主
+  # API 头：由 C6CInstall.cmake 单独装到 c6/host/include，不能跟着 glob 混进
+  # c6/include（c6c.yaml 的安装清单也按这个分层）。
   file(GLOB _c6c_hdrs "${C6C_DIR}/include/*.h")
+  list(REMOVE_ITEM _c6c_hdrs "${C6C_DIR}/include/c6lib.h")
   install(FILES ${_c6c_hdrs} DESTINATION "${C6_C6DATADIR_REL}/include")
   install(DIRECTORY "${C6C_DIR}/include/sys"
           DESTINATION "${C6_C6DATADIR_REL}/include")
@@ -49,7 +53,7 @@ endif()
 # docs/README.md 的 ../README.md 与 docs/history/ 的 ../../CHANGELOG.md。
 #
 # 两种 flavour 都装（c6c 包没有 tcc 也照样要带文档）；落点跟着包名走：
-# c6 包在 share/doc/c6、c6c 包在 share/doc/c6c。
+# c6 包在 c6/share/doc/c6、c6c 包在 c6/share/doc/c6c。
 # ---------------------------------------------------------------------------
 if(C6_INSTALL_DOCS)
   install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/docs/"

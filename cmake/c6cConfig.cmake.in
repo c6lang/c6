@@ -10,7 +10,8 @@
 # libc6c 顶替（c6Config 里那条兼容路径不受本文件影响）。
 #
 # @PACKAGE_*@ 在 find_package 时按实际安装前缀重定位，DESTDIR 暂存过的安装树
-# 搬走后依然可用。
+# 搬走后依然可用。配置装在 <prefix>/c6/lib/cmake/c6c，PACKAGE_PREFIX_DIR
+# 仍是安装前缀（bin 的上一层），不是 c6/ 子目录。
 
 @PACKAGE_INIT@
 
@@ -19,7 +20,14 @@ set(c6c_EXT_ENABLED @C6_ENABLE_EXT@)
 
 set_and_check(c6c_BINDIR "@PACKAGE_C6C_BINDIR@")
 set_and_check(c6c_LIBDIR "@PACKAGE_C6C_LIBDIR@")
-set_and_check(c6c_INCLUDE_DIR "@PACKAGE_C6C_INCLUDEDIR@")
+# 宿主头目录 c6/host/include 只在装宿主头时才存在（C6_INSTALL_C6LIB=OFF 且
+# C6_ENABLE_TCC=OFF 时整棵目录都没有）；硬 check 会让 find_package(c6c
+# COMPONENTS compiler) 在合法配置下失败。c6Config 里对同一个目录同样处理。
+if("@C6_INSTALL_C6LIB@" STREQUAL "ON" OR "@C6_ENABLE_TCC@" STREQUAL "ON")
+  set_and_check(c6c_INCLUDE_DIR "@PACKAGE_C6C_INCLUDEDIR@")
+else()
+  set(c6c_INCLUDE_DIR "@PACKAGE_C6C_INCLUDEDIR@")
+endif()
 
 # C6_ENABLE_TCC=OFF 时 c6c 同时装成 bin/c6 与 bin/c6c；有 tcc 时只有 bin/c6c。
 set(c6c_EXECUTABLE "${c6c_BINDIR}/c6c@C6_TCC_EXESUF@")

@@ -833,6 +833,7 @@ wait "$kp" 2>/dev/null
 if [ $? -eq 0 ]; then ok "并发：kill -9 后锁自动释放"; else bad "kill 后锁未释放"; fi
 
 # 46) 新安装布局：<prefix>/bin/c6c + <prefix>/c6/lib/rt.c6 + <prefix>/c6/include/*
+# 宿主头 c6lib.h 单独落在 <prefix>/c6/host/include，与 c6 语言头分开。
 # 模块路径（pm_mod_rt_obj）与单 TU 路径（find_runtime）都得自己找到运行时。
 # 用一个独立的迷你工程来 stage install：清单的 pkg_files 与 c6c/c6c.yaml
 # 完全一致，但源是一个不依赖自举的 dummy；bin/c6c 直接放已编好的 $C6C。
@@ -855,7 +856,7 @@ sources:
 pkg_files:
   - build/c6c:bin/c6c
   - lib/rt.c6:c6/lib/rt.c6
-  - include/c6lib.h:c6/include/c6lib.h
+  - include/c6lib.h:c6/host/include/c6lib.h
   - include/ctype.h:c6/include/ctype.h
   - include/errno.h:c6/include/errno.h
   - include/fcntl.h:c6/include/fcntl.h
@@ -883,11 +884,15 @@ LAYOUT_OK=1
 [ -x "$STAGE_MOD/usr/bin/c6c" ] || LAYOUT_OK=0
 [ -f "$STAGE_MOD/usr/c6/lib/rt.c6" ] || LAYOUT_OK=0
 for h in "$SELF"/include/*.h; do
+  # c6lib.h 是宿主头，装到 c6/host/include，不能混进 c6 语言头目录。
+  [ "${h##*/}" = c6lib.h ] && continue
   [ -f "$STAGE_MOD/usr/c6/include/${h##*/}" ] || LAYOUT_OK=0
 done
 [ -f "$STAGE_MOD/usr/c6/include/sys/stat.h" ] || LAYOUT_OK=0
+[ -f "$STAGE_MOD/usr/c6/host/include/c6lib.h" ] || LAYOUT_OK=0
+[ ! -e "$STAGE_MOD/usr/c6/include/c6lib.h" ] || LAYOUT_OK=0
 if [ "$LAYOUT_OK" -eq 1 ]; then
-  ok "stage-install 新布局 bin/c6c + c6/lib/rt.c6 + c6/include/*.h"
+  ok "stage-install 新布局 bin/c6c + c6/lib/rt.c6 + c6/include/*.h + c6/host/include/c6lib.h"
 else
   bad "stage-install 新布局"
 fi

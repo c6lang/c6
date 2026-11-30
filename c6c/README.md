@@ -402,7 +402,8 @@ addr2line -e prog -f 0x…                 # → main prog.c6:10
 
 ## 库形态：把 c6c 嵌进别人的程序
 
-`src/embed.c6` 把编译器包成一套 API（`include/c6lib.h`），同一份源码用
+`src/embed.c6` 把编译器包成一套 API（源码树里的 `include/c6lib.h`，安装后落在
+`c6/host/include/`），同一份源码用
 `-DC6C_NO_MAIN` 关掉 `main()` 就能编成库：
 
 ```sh
@@ -441,18 +442,25 @@ API 一览：`c6_new` / `c6_delete` / `c6_error` / `c6_add_include_path` /
 
 ## 安装与包契约：没有 tcc 也能装出全套
 
-`cmake -DC6_ENABLE_TCC=OFF` 时安装清单按 c6c 自己的搜索规则来定落点：
+`cmake -DC6_ENABLE_TCC=OFF` 时安装清单按 c6c 自己的搜索规则来定落点。
+**除 `bin/` 外一切都在 `<prefix>/c6/` 下**。`c6c install` 与 CMake 安装用同一
+条落点规则，但它是纯文件拷贝，只装 c6c 自己能生成的文件（下表 ★ 的行）：
 
 ```
-bin/c6                                  编译器（c6c 编的）
-include/c6lib.h                         宿主 C 程序用的头（没有 libtcc.h）
-lib/libc6c.a     lib/libc6c.so          嵌入库
-lib/c6/rt.c6     lib/c6/include/*.h     编译器自带的运行时与头文件
-lib/cmake/c6/c6Config.cmake             find_package(c6)
-lib/pkgconfig/{c6,c6lib}.pc             pkgconf
+★ bin/c6c                                 编译器（CMake 另装兼容别名 bin/c6）
+★ c6/include/*.h                          c6 语言自带头（stdio.h / stddef.h / sys/stat.h …）
+★ c6/host/include/c6lib.h                 宿主 C 程序用的头（没有 libtcc.h）
+  c6/lib/libc6c.a   c6/lib/libc6c.so      嵌入库（仅 CMake）
+★ c6/lib/rt.c6                            编译器自带的运行时源码
+  c6/lib/cmake/c6{,c}/...                 find_package(c6) / find_package(c6c)（仅 CMake）
+  c6/lib/pkgconfig/{c6,c6lib,c6c}.pc      pkgconf（仅 CMake）
+  c6/share/doc/c6{,c}/...                 文档（仅 CMake）
 ```
 
-c6c 用 `argv[0]` 推自己的目录去找 `<bin>/../lib/c6/{include,rt.c6}`，所以
+`c6c install` 生成不出 `.pc` 与 CMake Config/Targets，所以 pkgconf /
+`find_package`、嵌入库与文档只有 `cmake --install` 会装。
+
+c6c 用 `argv[0]` 推自己的目录去找 `<bin>/../c6/{include,lib/rt.c6}`，所以
 整棵树搬走、换前缀都还能自己找到自带头文件。
 
 无 tcc 的安装里只能用 c6c 自己的包：
@@ -469,11 +477,14 @@ target_link_libraries(app PRIVATE c6c::libc6c)
 cc $(pkgconf --cflags --libs c6lib) host.c -o host   # → -lc6c
 ```
 
-注意 `include/` 里只放宿主用的 `c6lib.h`：c6 自己的 `stdio.h`/`stddef.h` 在
-`lib/c6/include/`，装到系统 includedir 会把宿主程序的系统头文件盖掉。
+注意宿主头 `c6lib.h` 单独放在 `c6/host/include/`：pkgconf 的 `-I` 只指向这一层；
+c6 自己的 `stdio.h`/`stddef.h` 在 `c6/include/`，两者混放会让宿主程序的系统头
+被盖掉，`c6/include/` 里不装任何宿主头。老的 `<bin>/../lib/c6/`、`<prefix>/lib/`、
+`<prefix>/include/`、`<prefix>/share/doc/` 只作读取兼容回退，不再是安装落点；
+升级后旧文件需手工清理，示例见 [根 README](../README.md) 的「升级提示」。
 
-回归：`cmake --build build --target pkgcheck`（11 条：无 tcc 也能 configure /
-安装树齐全 / 没有 `libtcc.h` / `include/` 干净 / `find_package(c6 COMPONENTS libtcc)`
+回归：`cmake --build build --target pkgcheck`（12 条：无 tcc 也能 configure /
+安装树齐全 / 除 `bin/` 外所有文件/软链都在 `c6/` 下 / 没有 `libtcc.h` / `c6/include/` 不放宿主头 / `find_package(c6 COMPONENTS libtcc)`
 按预期失败 / `find_package(c6c)` 消费者真编真跑 / `pkgconf` 旗子
 `-Wall -Werror` 过得去 / 搬到别的前缀的 `c6` 与 `c6c` 自找头文件与运行时）。
 

@@ -1,5 +1,11 @@
 # c6c build --modules 自带运行时查找 + 安装布局整理
 
+> 注：本文件是上一轮的中间设计记录。安装布局的最终契约（除 `<prefix>/bin/`
+> 外全部在 `<prefix>/c6/` 下，CMake 与 CPack 都按这一条）已由
+> [cmake-install-c6-layout-design.md](cmake-install-c6-layout-design.md) 取代；
+> 下文提到的 `lib/c6/...`、`include/c6lib.h` 等落点只作读取兼容回退，不再是
+> 安装目标。
+
 ## 目标
 
 1. 修复 `~/longcode` 用 PATH 中**已安装**的 `c6c` 跑

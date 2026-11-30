@@ -25,8 +25,10 @@ endif()
 
 if(C6_INSTALL_CMAKE_PACKAGE)
   set(C6_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}")
-  set(C6_LIBDIR "${CMAKE_INSTALL_FULL_LIBDIR}")
-  set(C6_INCLUDEDIR "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
+  # 库与宿主头都在 <prefix>/c6/ 下；@PACKAGE_*@ 仍以安装前缀（而不是 c6/
+  # 子目录）为基准重定位，所以这里必须传 prefix 内的绝对路径。
+  set(C6_LIBDIR "${CMAKE_INSTALL_PREFIX}/${C6_LIBDIR_REL}")
+  set(C6_INCLUDEDIR "${CMAKE_INSTALL_PREFIX}/${C6_INCLUDEDIR_REL}")
   set(C6_TCCDIR "${C6_INSTALL_TCCDIR}")
   # C6CheckInstall.cmake 的 check-install 要按这个落点核对安装树
   set(C6_PACKAGE_DIR "${C6_LIBDIR_REL}/cmake/c6")
