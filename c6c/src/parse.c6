@@ -27977,25 +27977,34 @@ static int pa_finish(const char *out)
             remove(C99_TMP);
         }
         c99_emit_data();
-        c99_sym((u32)PA_MAIN->val, mn, sizeof(mn));
-        fprintf(cf, "int main(int argc, char **argv)\n{\n  uint64_t r = 0;\n  c6c_init_data();\n");
-        for (i = 0; i < NCTOR; i++) {
-            char cn[256] = {0};
+        /* 入口包装：只有本 TU 里有 main 才发。`-c`（PA_RELOC）不要求
+         * main，前面的"缺 main"检查也因此跳过；这里若无条件解引用
+         * PA_MAIN，没有 main 的源文件（例如 TLS 模块的 .c6）就会段错误。
+         * 没有 main 时写完数据段就正常收尾，产出的 .c 可以直接 `cc -c`。
+         * 注意：synth_test_main() 并不看 PA_RELOC——既没有 main 又有 test
+         * 块时它会合成一个 "main" 并回填 PA_MAIN，所以 `-c` 下带 test 块
+         * 的 TU 会走"有 main"分支，维持改动前的行为。 */
+        if (PA_MAIN) {
+            c99_sym((u32)PA_MAIN->val, mn, sizeof(mn));
+            fprintf(cf, "int main(int argc, char **argv)\n{\n  uint64_t r = 0;\n  c6c_init_data();\n");
+            for (i = 0; i < NCTOR; i++) {
+                char cn[256] = {0};
 
-            c99_sym(CTORS[i], cn, sizeof(cn));
-            fprintf(cf, "  ((uint64_t(*)(void))%s)();\n", cn);
-        }
-        fprintf(cf, "  {\n    r = ((uint64_t(*)(uint64_t, uint64_t))%s)"
-                    "((uint64_t)argc, (uint64_t)(uintptr_t)argv);\n", mn);
-        for (i = 0; i < NDTOR; i++) {
-            char dn[256] = {0};
+                c99_sym(CTORS[i], cn, sizeof(cn));
+                fprintf(cf, "  ((uint64_t(*)(void))%s)();\n", cn);
+            }
+            fprintf(cf, "  {\n    r = ((uint64_t(*)(uint64_t, uint64_t))%s)"
+                        "((uint64_t)argc, (uint64_t)(uintptr_t)argv);\n", mn);
+            for (i = 0; i < NDTOR; i++) {
+                char dn[256] = {0};
 
-            c99_sym(DTORS[i], dn, sizeof(dn));
-            fprintf(cf, "    (void)r;\n  }\n  ((uint64_t(*)(void))%s)();\n", dn);
+                c99_sym(DTORS[i], dn, sizeof(dn));
+                fprintf(cf, "    (void)r;\n  }\n  ((uint64_t(*)(void))%s)();\n", dn);
+            }
+            if (NDTOR == 0)
+                fprintf(cf, "    (void)r;\n  }\n");
+            fprintf(cf, "  return (int)r;\n}\n");
         }
-        if (NDTOR == 0)
-            fprintf(cf, "    (void)r;\n  }\n");
-        fprintf(cf, "  return (int)r;\n}\n");
         fclose(cf);
         printf("c6c: %s（C99 后端，%u 个符号）\n", out, X64.nsym);
         return 0;
