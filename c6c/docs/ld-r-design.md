@@ -3,6 +3,11 @@
 > 目标：用 c6c 自己的链接器替代 GNU `ld -r`，这是"去掉 GNU ld"的第一块。
 > 内核构建里最常见的 `LD` 调用就是 `$(LD) -r -o built-in.a <一堆 .o>` 和
 > `$(LD) -r -o vmlinux.o --whole-archive vmlinux.a`。
+>
+> **现状更正**：`c6c -r` / `-Wl,-r` 的 CLI 与部分链接器已实现（`src/main.c6` 的
+> `-r` 分派 → `src/ldr.c6:1349` 的 `ld_partial()`；逐文件 `--whole-archive` 也生效，
+> 回归见 `c6c/tests/ldrcheck.sh`）。下面第 4 节的「实施顺序」是当时的施工计划，
+> 不是当前能力清单。
 
 ## 1. 现状（`src/ld.c6`，2156 行）
 

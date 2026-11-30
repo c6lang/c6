@@ -108,7 +108,9 @@ timeout 130 qemu-system-x86_64 -L <pc-bios> -kernel arch/x86/boot/bzImage \
 ## 5. 后续路线（按优先级）
 
 1. **`.S` 收尾**（docs 362）：宏展开后的语句切分 —— 让 defconfig 全新树也跑到启动。
-2. **GNU ld 支线**：按 `ld-r-design.md` 实现 `c6c -r`（8–12 轮）。
+2. **GNU ld 支线**：`c6c -r` 部分链接已落地（`src/ldr.c6` 的 `ld_partial()`、
+   `c6c/tests/ldrcheck.sh`，`-r` / `-Wl,-r` 见 `src/main.c6`）；这条路线剩下的
+   是把 `c6c -T` 与整条 bzImage 链接链换成 c6c。
 3. **host tools**：把 `modpost` 移植到 `c6c/lib/rt.c6`，去掉 glibc 依赖；
    `fixdep` 同类（它更小，可先用它练手）。
 4. **`make CC=c6c` 直编**：docs 334 的四条（`-P` 真关行标记、`__GNUC__`、

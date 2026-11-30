@@ -15,25 +15,33 @@
 c6c scan              # 只扫描仓库：推断 name/version/kind、源文件、import、test 块
 c6c init [--force] [--from=cmake|cargo|make|auto]
                       # 扫描仓库写 c6c.yaml，可从既有 CMake/Cargo 工程迁移元数据
-c6c build [--force] [--locked] [--release]
-                      # 按清单编译（mtime + 指纹增量 / 锁文件校验 / profile）
+c6c build [--force] [--locked] [--release] [-j N|--jobs=N]
+          [--modules|--single]
+                      # 默认按模块 DAG 并行编译 + 内容寻址缓存（-j 1..16，默认 CPU 核数）；
+                      # firmware / merge_c6 仍走单 TU（mtime + 指纹）旧语义；--single 强制单 TU，
+                      # --modules 是默认路径的兼容写法；两者同时出现时以 --single 为准
 c6c test [--release]  # 编译全部源文件并运行 `test "…" { }` 块
 c6c run [参数...]     # 先 build，再执行产物并把参数透传
 c6c package           # 按 pkg_files 装 staging 树，出 TGZ / DEB
 c6c install [--destdir=pkg] [--prefix=/usr]  # 按 pkg_files 安装（保留执行位）
-c6c publish [--tag]   # package + SHA256SUMS；--tag 再打 v<version>
+c6c publish [--tag] [--dry-run]  # package + SHA256SUMS；--tag 再打 v<version>
 c6c check [--release] # -fsyntax-only，只检查不落盘
 c6c clean [--dry-run] # 只删本清单产物（不删整个 build/）
-c6c env / list [--json]  # 解析后的配置 / 源文件列表
+c6c env / list [--json]  # 解析后的配置 / 源文件列表（--json 只用于 list）
 c6c lock                # 生成 c6c.lock（含本地 #include 依赖）
 c6c doctor              # 检查源文件 / import 是否齐全
-c6c workspace <cmd>     # 多包：init / list / build / test / check / clean / lock / doctor …
+c6c workspace <cmd> [--locked]  # 多包：init / list / build / test / check / clean /
+                      # lock / doctor / env / run / package / install / publish /
+                      # flash / monitor / debug
 c6c flash|monitor|debug [--dry-run]  # 按 *_cmd 模板操作固件
-c6c help                # 子命令帮助
+c6c help                # 子命令帮助（编译器选项看 `c6c -h` / `--help`）
 ```
 
 未知选项、选项用错子命令（如 `test --locked`）都会报错并返回 2；`run` 的
-`--` 之后的内容一律原样透传。
+`--` 之后的内容一律原样透传。通用开关还有 `--profile=release` /
+`--profile=dev`（`--release` 的别名与反向选择）、`--manifest-path=<清单路径>`
+（任意子命令，`env` 也认）、`--destdir=` / `--prefix=`（`install` / `env`）；
+`-j` / `--jobs` 只用于 `build`。实现见 `src/pm.c6:3185-3277`。
 
 ## 扫描与推断
 
@@ -61,7 +69,16 @@ include:
   - .
 flags:
   - -b
+parallel: 8          # build 模块并行的默认并发数（1..16；-j/--jobs 优先）
 ```
+
+**模块并行构建（默认）**：`build` 默认按 `import` 依赖图做模块级 DAG 并行
+编译 + 内容寻址缓存：目标文件、接口与日志在 `<out 目录>/.c6mod/{obj,iface,log}/`，
+内容寻址缓存在 `<out 目录>/.c6cache/`（`pm_build_modules()`，`src/pm.c6:2109-2116`）。
+并发度取清单的 `parallel:`，缺省取 CPU 核数；`-j N` / `-jN` / `--jobs=N`
+覆盖，范围 1..16（`src/pm.c6:3199-3211`）。`firmware` 与 `merge_c6` 工程、
+以及显式 `--single`，走单 TU 的 mtime + 指纹增量路径；`--single` 与
+`--modules` 同时出现时以 `--single` 为准（`src/pm.c6:3342-3356`）。
 
 **多 `.c6` 源合并（`merge_c6`）**：c6c 默认按文件切换 TU。当某个 `.c6`
 调用另一个 `.c6` 里的文件级 `static` 符号时（c6 单遍编译要求定义先于调用），
@@ -138,8 +155,10 @@ members:
 ```
 
 `c6c workspace init` 自动发现含 `c6c.yaml` / `c6c.yml` 的子目录；
-`workspace build|test|check|clean|lock|doctor|list` 逐成员执行（失败即停）。
-越界成员（绝对路径或含 `..`）会被拒绝。
+`workspace build|test|check|clean|lock|doctor|list|env|run|package|install|publish|flash|monitor|debug`
+逐成员执行（失败即停），`--locked` / `--force` / `--release` / `--dry-run`
+会透传给各成员命令（`src/pm.c6:2904-2965`）。越界成员（绝对路径或含 `..`）
+会被拒绝。
 
 ## 迁移、固件与 dogfood
 
@@ -149,8 +168,8 @@ members:
 
 像 go 找 `go.mod` 一样，`c6c` 从当前目录逐级向上找 `c6c.yaml` /
 `c6c.yml`；`--manifest-path=...` 可显式指定（绝对路径也可用）。
-`build --release` 用 `release_flags`，其余用 `dev_flags`；`env` /
-`list --json` 便于脚本读取解析后的配置。
+`build --release`（或 `--profile=release`）用 `release_flags`，其余用
+`dev_flags`；`env` / `list --json` 便于脚本读取解析后的配置。
 
 固件构建是两阶段：c6c 只认 `main` 当 ELF 入口，所以 `_start` 工程先把每个
 源文件 `-c` 成 ET_REL（多源文件各自一个对象），再由宿主
