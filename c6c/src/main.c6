@@ -7,6 +7,8 @@
  * 参数形状（-I/-D/-U/-B/-o）按最终版收，避免以后改 CLI。
  */
 
+#include <sys/stat.h>
+
 #define MAX_INC 32
 #define MAX_DEF 64
 #define MAX_SRC 256
@@ -145,7 +147,7 @@ static void usage(FILE *fp)
         "  -D 名字[=值]         预定义宏（可多次）\n"
         "  -U 名字              取消预定义\n"
         "  -B 目录              只把 <目录>/include 加进头文件搜索路径（自带运行时按 argv[0] 找）\n"
-        "  -o 文件              输出文件\n"
+        "  -o 文件|目录         输出文件；给目录（结尾 '/'）时一个输入一个输出文件\n"
         "  -include 文件        编译前强制包含（-include=文件 同义；kbuild 的 autoconf.h）\n"
         "  -std=c89|c99|c11     `__STDC_VERSION__` 按这个给（语法不变；gnu*/c90/c17/c18 也认）\n"
         "  -x 语言              显式指定输入语言（只认 C；如 -E -P -x c -）\n"
@@ -1342,6 +1344,51 @@ static const char *obj_default_out(const char *src, char *buf, size_t n)
     return buf;
 }
 
+/* -o 给的是目录（结尾带 '/' 或本身就是目录）时，一个输入一个输出文件：
+ *   `build/c99/` + `src/types.c6` → `build/c99/types.c`
+ * 扩展名由后端决定（--emit-c → .c，--emit-llvm → .ll，-c → .o，-S → .s），
+ * 与 tcc 的 text_output_in_dir() 同一个口径。 */
+static int c6c_is_dir_path(const char *path)
+{
+    struct stat st = {0};
+
+    return path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int c6c_has_trailing_dirsep(const char *path)
+{
+    size_t n = path ? strlen(path) : 0;
+
+    return n > 0 && path[n - 1] == '/';
+}
+
+/* "<dir>/<输入文件名去掉 .c6/.c 后缀><ext>"；路径太长返回 NULL */
+static const char *c6c_out_in_dir(const char *dir, const char *src,
+                                  const char *ext, char *buf, size_t n)
+{
+    const char *base = src ? src : "a.c6";
+    const char *slash = strrchr(base, '/');
+    size_t dlen = 0;
+    size_t blen = 0;
+
+    if (slash)
+        base = slash + 1;
+    blen = strlen(base);
+    if (blen > 3 && strcmp(base + blen - 3, ".c6") == 0)
+        blen -= 3;
+    else if (blen > 2 && strcmp(base + blen - 2, ".c") == 0)
+        blen -= 2;
+    dlen = strlen(dir);
+    if (dlen + 1 + blen + strlen(ext) + 1 > n)
+        return NULL;
+    memcpy(buf, dir, dlen);
+    if (dlen && buf[dlen - 1] != '/')
+        buf[dlen++] = '/';
+    memcpy(buf + dlen, base, blen);
+    strcpy(buf + dlen + blen, ext);
+    return buf;
+}
+
 /* 从 argv[0] 推出编译器自己的目录，供自带 include/ 使用 */
 static void setup_self_dir(const char *argv0)
 {
@@ -1686,6 +1733,46 @@ int main(int argc, char **argv)
         char objname[512] = {0};
         char rtpath[1024] = {0};   /* --use-iface 时临时的运行时声明接口 */
         const char *out = O.out ? O.out : "a.out";
+        /* -o 给目录：按后端取扩展名，一个输入一个输出文件（tcc 同口径）。
+         * rtos-c6 的 TLS 规则就是 `--emit-c -c -o build/wifi/tls/c99/ x.c6`。 */
+        char outname[1024] = {0};
+        int out_is_dir = 0;
+
+        if (O.out && O.out[0]
+            && (c6c_has_trailing_dirsep(O.out) || c6c_is_dir_path(O.out))) {
+            const char *ext = NULL;
+
+            if (c6c_has_trailing_dirsep(O.out) && !c6c_is_dir_path(O.out)) {
+                diag_error_plain("输出目录 '%s' 不存在", O.out);
+                return 2;
+            }
+            out_is_dir = 1;
+            if (c99_mode())
+                ext = ".c";
+            else if (llvm_mode())
+                ext = ".ll";
+            else if (O.mode == M_OBJ)
+                ext = ".o";
+            else if (O.mode == M_ASM)
+                ext = ".s";
+            if (!ext) {
+                diag_error_plain("-o 给目录只适用于 -c / -S / --emit-c / --emit-llvm");
+                return 2;
+            }
+            if (O.nfiles < 1) {
+                diag_error_plain("没有输入文件");
+                return 2;
+            }
+            out = c6c_out_in_dir(O.out, O.files[0], ext, outname, sizeof outname);
+            if (!out) {
+                diag_error_plain("输出路径太长：'%s'", O.out);
+                return 2;
+            }
+        }
+        if (out_is_dir && O.nfiles > 1) {
+            diag_error_plain("-o 给目录一次只编一个源文件（多个输入请分别调用）");
+            return 2;
+        }
         /* -run 和"没给 -o 的 -test"都走临时 ELF：编完就地 exec，退出码照抄 */
         int tmp_out = (O.mode == M_RUN) || (O.test && !O.out);
         int rc = 0;
