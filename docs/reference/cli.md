@@ -70,15 +70,28 @@
 
 | 选项 | 作用 |
 |---|---|
-| `-B DIR` | 覆盖运行时查找目录；c6c 按 `argv[0]` 自己找 `lib/c6/`，装好的或树内构建的都不用带（带上也兼容 tcc 习惯） |
+| `-B DIR` | 只把 `<DIR>/include` 加进头文件搜索路径；c6c 没有 `libtcc1.a` / crt 目录概念，自带运行时按 `argv[0]` 自己找（依据 `setup_incdirs()`，`src/main.c6:1388-1394`；`-h` 里 `-B` 行也按此口径写） |
 | `-run file.c6 [...]` | 编译并立刻运行，不落盘 |
 | `-c` / `-o FILE` | 只编译 / 指定输出 |
 | `-I DIR` / `-D` / `-U` | include 路径与宏 |
 | `-E` | 只预处理 |
 | `-g` / `-O0..3` | 调试信息 / 优化 |
 | `-b` | 边界检查（不能与 `async` 同用，C67） |
-| `-shared` / `-r` / `-nostdlib` / `-pthread` / `-Wl,...` | 链接动作与库 |
+| `-pthread` | **仅 tcc 形态**（`-D_REENTRANT` + `-lpthread`）；c6c 不认，实测报「未知选项 '-pthread'」（`main.c6:1100-1123` 兜底），pthread 能力由自带运行时提供 |
 | `-std=c99` 等 | 只影响被编译的 C 语言；`-std=c6` 是错误（后缀才是开关） |
+| `--emit-iface=路径` / `--use-iface` / `--iface-dir=目录` | 仅配 `-c`：额外写声明式模块接口 `.c6i`（无函数体/test 块）/ `import a.b;` 改找 `a/b.c6i` / 接口的附加搜索目录（等价一个 `-I`）。依据 `main.c6:909-920`、`usage()` |
+| `--emit-ctu` | 第三个文本后端：per-TU C，一个输入出一个 `.c`，模式定了之后 `-c` 不改回去（依据 `main.c6:805-811`、`ctu.c6`） |
+| `--llvm-no-prefix` | `--emit-llvm` 时符号不加 `c6_` 前缀（对接 tcc 风格的 C 侧 ABI）；依据 `main.c6:925-926` |
+| `-nostdinc` / `-nostdinc++` / `-include 文件` | 不搜系统 include（编内核必需：避开 `/usr/include` 里同名的 uapi 头；自带 include 与 `-I` 仍在）/ 强制包含头文件可多次；依据 `main.c6:929-952`、`setup_incdirs():1395-1406` |
+| `-P` / `-x <语言>` / `-` / `-E -C\|-CC` / `-dM` | 预处理去行标记 / 输入语言收下即可（只认 C）/ 从 stdin 读（落临时 `.c`）/ `-C\|-CC` 保留注释只在 `-E` 下收下 / `-dM` 只列宏、收下不生效；依据 `main.c6:791-804,1109-1111,1136-1170` |
+| `-print-file-name=<名字>` / `-Wa,--version` / `-Wp,-MMD,<文件>` | gcc 风格文件查询（`include` 返回自带头目录绝对路径，其余原样打回）/ GNU as 身份探针（`GNU assembler (GNU Binutils) 2.42`）/ gcc 风格依赖文件；依据 `main.c6:782-788,1079-1082,1518-1547` |
+| `-r`（或 `-Wl,-r`）/ `-T <脚本>`（或 `--script[=脚本]`、`-Wl,-T,`）/ `-Map=`（或 `-Wl,-Map,`） | 部分链接出 ET_REL / 按链接脚本布局 / 写链接 map；依据 `main.c6:1023-1041`、`src/ldr.c6` |
+| `--whole-archive` / `--no-whole-archive` / `-u <符号>`（`--undefined[=符号]`） | 逐文件控制 `.a` 成员是否全进链接（记录在 `C6C_WHOLE[]`，`main.c6:1172-1176`）/ 把符号记为外部引用（不认识的 `-Wl,...` 会直接报错，不会静默吞掉；`main.c6:836-843,1084-1095`） |
+| `--emit-relocs` / `-pie`（或 `--pie`）/ `--no-dynamic-linker` | 保留重定位（内核 decompressor）/ 静态 PIE（ET_DYN、无 `.dynamic`）/ 无解释器；依据 `main.c6:821-832`、`src/ldscript.c6` |
+| `-fhost-tools` / `-ffreestanding-kernel` | kbuild host 工具形态（预定义 `__must_be_array`）/ 编内核身份宏（隐含 `-nostdlib`，忽略 C89 隐式 int 诊断与一批 gcc `-f*`/`-m*` 开关）；依据 `main.c6:861-865,1050-1061,1112-1120` |
+| `-shared` / `-nostdlib` / `-Wl,--dynamic` / `-Wl,--allow-undefined` / `-fPIC` / `-l<名字>` / `-z ...` / `--hash-style` / `--build-id` / `-W*` | 链接动作与兼容开关：`-Wl,...` 只认列明的几个、其余报错，`-l` 等 kbuild 开关收下不生效（libc/libm 由自带运行时提供，缺符号仍在链接期如实报错）；依据 `main.c6:844-860,1042-1072,1084-1099,1100-1120` |
+| `--check` / `--run` / `--test` / `-test-filter <子串>` | `-fsyntax-only` / `-run` / `-test` 的长别名；`-test-filter` 也支持分开写。另有长别名 `--help=-h`；依据 `main.c6:747-750,780,881-900,214` |
+| `-O` / `-std=c89\|c99\|c11` | `-O` 等价 `-O1`（默认 `-O0`）；`-std` 的 c90/gnu89/gnu99/c17/gnu17/c18/gnu18/iso9899:* 别名也认；依据 `main.c6:876-997` |
 
 典型命令：
 

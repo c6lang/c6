@@ -40,6 +40,36 @@ CI 的 `no-tcc` 作业就是这条路的机器证据（构建完断言 `tcc/c6` 
 | [docs/todo.md](docs/todo.md) | 逐轮账本：做过什么、结论是什么、哪些是硬限制 |
 | [docs/acceptance.md](docs/acceptance.md) | 四条验收的命令、实测数字、还差什么 |
 
+## 帮助入口与用法速查
+
+两套帮助别混：`c6c -h` / `c6c --help` 列**编译器选项**，`c6c help` 列**工程管理
+子命令**（`init` / `build` / `run` / `workspace` …，规范见
+[docs/management.md](docs/management.md)；`c6c build --help` 不是帮助，会被当未知
+选项）。`c6c --version` 首行是 GNU ld 兼容串 `GNU ld (c6c <版本>) 2.42`
+（`scripts/ld-version.sh` 要读它），第二行才是 c6c 版本；`c6c -v` 单独调用只打
+首行，带其它参数时还开详细输出。
+
+下面这些开关代码里都收，但上文各节与
+[docs/reference/cli.md](../docs/reference/cli.md) 没单列（依据为 `src/main.c6`
+的 `parse_args()` / `setup_incdirs()`；互斥关系同上文）：
+
+| 开关 | 作用 |
+|---|---|
+| `-B 目录` | 只把 `<目录>/include` 加进头文件搜索路径；c6c 没有 `libtcc1.a` / crt 目录的概念（自带运行时按 `argv[0]` 找） |
+| `--emit-iface=路径` / `--use-iface` / `--iface-dir=目录` | 只和 `-c` 配套：额外写声明式模块接口 `.c6i` / `import a.b;` 改找 `.c6i` / 接口的附加搜索目录（等价于一个 `-I`） |
+| `--emit-ctu` | 第三个文本后端：per-TU C，一个输入出一个 `.c`；模式定了之后 `-c` 不改回去 |
+| `--llvm-no-prefix` | `--emit-llvm` 时符号不加 `c6_` 前缀（对接 tcc 风格的 C 侧 ABI） |
+| `-nostdinc` / `-include 文件` | 不搜系统 include（编内核必需：避开 `/usr/include` 里同名的 uapi 头）/ 编译前强制包含头文件，可多次 |
+| `-P` / `-x <语言>` / `-` / `-E -C|-CC` | 预处理去行标记 / 输入语言收下即可 / 从 stdin 读（落临时 `.c`）/ 保留注释只在 `-E` 下收下 |
+| `--check` / `--run` / `--test` | `-fsyntax-only` / `-run` / `-test` 的长别名；`-test-filter` 也支持分开写 `-test-filter <子串>` |
+| `-std=c89|c99|c11` | 只决定 `__STDC_VERSION__`，不改语法；c90 / gnu89 / gnu99 / c17 / gnu17 / c18 / gnu18 / iso9899:* 这些别名也认。`-O` 等价 `-O1`（默认 `-O0`） |
+| `-r` / `-Wl,-r`、`-T <脚本>` / `-Wl,-T,<脚本>` / `--script=<脚本>` | 部分链接出 ET_REL（`src/ldr.c6`）/ 按链接脚本布局 |
+| `--whole-archive` / `--no-whole-archive` / `-u <符号>` | 逐文件控制 `.a` 成员是否全进链接 / 把符号记为外部引用（不认识的 `-Wl,...` 会直接报错，不会被静默吞掉） |
+| `--emit-relocs` / `-pie` / `--no-dynamic-linker` | 保留重定位 / 静态 PIE（ET_DYN、无 `.dynamic`）/ 无解释器；内核 decompressor 用这一组 |
+| `-fhost-tools` / `-ffreestanding-kernel` | kbuild host 工具形态 / 编内核身份宏（隐含 `-nostdlib`，内核模式还忽略 C89 隐式 int 诊断与一批 gcc `-f*`/`-m*` 开关） |
+| `-Wp,-MMD,<文件>` / `-Wa,--version` / `-print-file-name=<名字>` | gcc 风格依赖文件 / GNU as 身份探针（`GNU assembler (GNU Binutils) 2.42`）/ gcc 风格文件查询（`include` 返回自带头目录绝对路径，其余原样打回） |
+| `-l<名字>` / `-fPIC` / `-W*` / `-z ...` / `--hash-style` / `--build-id` | kbuild 命令行兼容：收下不生效（常用 libc/libm 面由自带运行时提供，缺符号仍在链接期如实报错） |
+
 ## 现状：四条验收
 
 一条命令（仓库根 `cmake --build` 会把 c6 和 c6c 一起编出来）：
