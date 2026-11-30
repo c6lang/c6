@@ -150,6 +150,11 @@ static int c6_has_module_lines(const char *d, size_t n)
     return 0;
 }
 
+/* ctu.c6 排在 src.c6 后面 include（见 c6c.c6），这里先给模式查询一个
+ * 前置声明：CTU 输出要交给目标平台的真 C 编译器，内建的 module 声明
+ * 它不认识，必须跳掉（下面 c6_rewrite_modules 里用）。 */
+static int ctu_mode(void);
+
 static char *c6_rewrite_modules(const char *data, size_t size, int *out_owned)
 {
     size_t i = 0;
@@ -193,8 +198,13 @@ static char *c6_rewrite_modules(const char *data, size_t size, int *out_owned)
                  * 不能写两次"这些规则在原始文本上看不出来 —— `#if` 的各个
                  * 分支在改写阶段全都还摆在那里（tests/errors/module.c6）。 */
                 while (o + (size_t)mn + 40 > cap) { cap *= 2; out = realloc(out, cap); }
-                o += (size_t)snprintf(out + o, cap - o,
-                                      "__c6_module_decl(\"%s\");", MODHDR.module);
+                /* --emit-ctu 的产物要交给目标平台的 cc（xtensa-esp32s3-elf-gcc），
+                 * 它不认识 __c6_module_decl 这个内建声明。CTU 模式下只保留换行
+                 * （行号和原文件对齐，诊断不乱），MODHDR.module 上面的赋值照旧，
+                 * M2 的模块前缀改写不受影响。别的模式一个字节都不动。 */
+                if (!ctu_mode())
+                    o += (size_t)snprintf(out + o, cap - o,
+                                          "__c6_module_decl(\"%s\");", MODHDR.module);
                 out[o++] = '\n';
                 i = (le < size) ? le + 1 : le;
                 continue;
