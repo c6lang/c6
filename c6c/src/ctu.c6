@@ -89,6 +89,17 @@ static int ctu_out_path(const char *src, const char *out, int nfiles,
  *
  * 缺陷 B（include-once）不在这里做：它要文件身份，放在 src.c6 的 src_load
  * 里给 .c6 预置 pragma_once（见那里的注释）。
+ *
+ * 缺陷 D（UFCS）：c6 允许把模块级函数的首参当接收者写方法调用——
+ *   `u64 next_u64(Rand *self)`  →  `r.next_u64()`；
+ *   `void update(Sha256 *self, …)` → `st.update(p, n)`；`self->st.update(p, n)`。
+ *   c6 的 native / --emit-c 后端在 AST 上解决它，本后端只重排预处理文本，于是
+ *   `r.next_u64()` 原样进 .c，目标 cc 报 `'Rand' has no member named
+ *   'next_u64'`（rtos-c6 的 TLS TU 里 41+ 条，是最大的一类残余错误）。改写在
+ *   ctu_lower_ufcs()：先扫出“首参名叫 self、或首参是指针”的模块级函数名当方法
+ *   表（判据和 native 后端的 meth_add 一致），再把调用点改回普通 C 调用
+ *   （`.` 接收者补 `&`，`->` 接收者原样传）。只动调用点，字面量、注释、成员
+ *   访问（`.x` 后面不是 `(`）和函数定义本身都不碰。
  */
 
 /* 标识符字符（只认 ASCII；非 ASCII 只会出现在字符串里，那些地方不判）。 */
@@ -445,6 +456,338 @@ oom:
     return -1;
 }
 
+/* ---- 缺陷 D：UFCS 方法调用下降 ----
+ *
+ * 方法表口径：收“模块级定义”的函数，两种：
+ *   - 首参名叫 self（`T *self` / `T self`）——本仓库主流写法，指针/值接收者都收；
+ *   - 首参是**指针**、名字不叫 self（x25519.c6 的 `int agree(Dh *d, …)`）。
+ *     这一条跟 native 后端登记方法表的判据一致（parse.c6 的 meth_add 只看
+ *     “首形参是不是指针”），所以 `dh.agree(…)` 在 c6 里本来也是合法的方法糖。
+ * 同名多份时两个标志都留（指针接收者优先），不做模块/类型限定——本仓库的
+ * `init`/`update`/`final` 在多个类型上各有一份，只能按名字记。
+ */
+
+#define CTU_UFCS_MAX 1024
+#define CTU_UFCS_NAMLEN 64
+
+typedef struct {
+    char name[CTU_UFCS_NAMLEN];
+    int len;
+    int ptr_ok;      /* 有 `T *self` / `T *x` 形式的定义 */
+    int val_ok;      /* 有 `T self` 形式的定义 */
+} CtuUfcs;
+
+static CtuUfcs CTU_UFCS_TAB[CTU_UFCS_MAX];
+static int CTU_UFCS_N;
+
+static int ctu_idstart(int c)
+{
+    unsigned char u = (unsigned char)c;
+
+    return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || u == '_';
+}
+
+/* 跳过空白和注释；返回下一个有效字符的位置。 */
+static size_t ctu_ws(const char *b, size_t n, size_t r)
+{
+    for (;;) {
+        while (r < n && (b[r] == ' ' || b[r] == '\t' || b[r] == '\n'
+                         || b[r] == '\r'))
+            r++;
+        if (r + 1 < n && b[r] == '/' && (b[r + 1] == '/' || b[r + 1] == '*')) {
+            size_t v = ctu_skip_lit(b, n, r);
+
+            if (v == r)
+                return r;
+            r = v;
+            continue;
+        }
+        return r;
+    }
+}
+
+/* 登记一条方法（同名只补标志位）。 */
+static void ctu_ufcs_add(const char *name, size_t nl, int is_ptr)
+{
+    int i = 0;
+
+    if (nl == 0 || nl >= CTU_UFCS_NAMLEN)
+        return;
+    for (i = 0; i < CTU_UFCS_N; i++) {
+        if (CTU_UFCS_TAB[i].len == (int)nl
+            && memcmp(CTU_UFCS_TAB[i].name, name, nl) == 0) {
+            if (is_ptr)
+                CTU_UFCS_TAB[i].ptr_ok = 1;
+            else
+                CTU_UFCS_TAB[i].val_ok = 1;
+            return;
+        }
+    }
+    if (CTU_UFCS_N >= CTU_UFCS_MAX)
+        return;
+    memcpy(CTU_UFCS_TAB[CTU_UFCS_N].name, name, nl);
+    CTU_UFCS_TAB[CTU_UFCS_N].name[nl] = 0;
+    CTU_UFCS_TAB[CTU_UFCS_N].len = (int)nl;
+    CTU_UFCS_TAB[CTU_UFCS_N].ptr_ok = is_ptr ? 1 : 0;
+    CTU_UFCS_TAB[CTU_UFCS_N].val_ok = is_ptr ? 0 : 1;
+    CTU_UFCS_N++;
+}
+
+/* 查方法：1 = 指针接收者（优先），2 = 只收值，0 = 不是方法。 */
+static int ctu_ufcs_lookup(const char *name, size_t nl)
+{
+    int i = 0;
+
+    for (i = 0; i < CTU_UFCS_N; i++) {
+        if (CTU_UFCS_TAB[i].len == (int)nl
+            && memcmp(CTU_UFCS_TAB[i].name, name, nl) == 0)
+            return CTU_UFCS_TAB[i].ptr_ok ? 1 : 2;
+    }
+    return 0;
+}
+
+/* r 指向 `(` 之后：看首参是什么形态。
+ *   - 首参有名字 → 返回 1，*is_ptr 指出是不是 `T *name`，*is_self 指出名字是不是
+ *     `self`（本仓库主流写法；非 self 的指针接收者也照样收，见 ctu_ufcs_collect）；
+ *   - 首参没名字（`f(void)` / 纯 `...`）→ 0。 */
+static int ctu_ufcs_first_param(const char *b, size_t n, size_t r, int *is_ptr,
+                                int *is_self)
+{
+    size_t ls = 0;
+    size_t le = 0;
+    int star = 0;
+    int pd = 0;
+    int bd = 0;
+
+    while (r < n) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (b[r] == '(') {
+            pd++;
+        } else if (b[r] == ')') {
+            if (pd == 0)
+                break;
+            pd--;
+        } else if (b[r] == '[') {
+            bd++;
+        } else if (b[r] == ']') {
+            if (bd > 0)
+                bd--;
+        } else if (pd == 0 && bd == 0
+                   && (b[r] == ',' || b[r] == ';' || b[r] == '{' || b[r] == '}')) {
+            break;
+        } else if (ctu_idstart(b[r])) {
+            size_t s = r;
+
+            while (r < n && ctu_idch(b[r]))
+                r++;
+            ls = s;
+            le = r;
+            continue;
+        } else if (b[r] == '*') {
+            star = 1;
+        }
+        r++;
+    }
+    if (le > ls) {
+        *is_ptr = star;
+        *is_self = (le - ls == 4 && memcmp(b + ls, "self", 4) == 0);
+        return 1;
+    }
+    return 0;
+}
+
+/* 扫一遍文本（只在花括号深度 0）收集方法表。 */
+static void ctu_ufcs_collect(const char *b, size_t n)
+{
+    size_t r = 0;
+    int depth = 0;
+
+    CTU_UFCS_N = 0;
+    while (r < n) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (b[r] == '{') {
+            depth++;
+            r++;
+            continue;
+        }
+        if (b[r] == '}') {
+            if (depth > 0)
+                depth--;
+            r++;
+            continue;
+        }
+        if (depth == 0 && ctu_idstart(b[r])) {
+            size_t s = r;
+            size_t e = 0;
+            size_t j = 0;
+            size_t p = 0;
+            int isp = 0;
+            int isself = 0;
+
+            while (r < n && ctu_idch(b[r]))
+                r++;
+            e = r;
+            j = ctu_ws(b, n, e);
+            if (j < n && b[j] == '(') {
+                /* 函数名前面得是返回类型（标识符、`*` 或 `]`），否则是调用/关键字 */
+                p = s;
+                while (p > 0 && (b[p - 1] == ' ' || b[p - 1] == '\t'
+                                 || b[p - 1] == '\n' || b[p - 1] == '\r'))
+                    p--;
+                if (p > 0 && (ctu_idch(b[p - 1]) || b[p - 1] == '*'
+                              || b[p - 1] == ']')
+                    && ctu_ufcs_first_param(b, n, j + 1, &isp, &isself)) {
+                    /* self 接收者（指针/值都收）或非 self 的指针首参 */
+                    if (isself || isp)
+                        ctu_ufcs_add(b + s, e - s, isp);
+                }
+            }
+            continue;
+        }
+        r++;
+    }
+}
+
+/* 把 `<recv>.NAME(` / `<recv>->NAME(` 改写成 `NAME(&<recv>, ` / `NAME(<recv>, `。
+ * 接收者只认 `ident (->|.) ident …` 这种成员访问链；无参调用不改出多余逗号；
+ * 被替换区间里的换行按原数量补回（`# 行` 之后的隐式行号才不串）。
+ * 返回 0 成功，-1 内存不足。 */
+static int ctu_lower_ufcs(const char *in, size_t n, char **outp, size_t *outn)
+{
+    size_t cap = n + n / 2 + 4096;
+    char *out = malloc(cap);
+    size_t o = 0;
+    size_t r = 0;
+
+    if (!out)
+        return -1;
+    ctu_ufcs_collect(in, n);
+    while (r < n) {
+        size_t v = ctu_skip_lit(in, n, r);
+
+        if (v != r) {
+            if (ctu_put(&out, &o, &cap, in + r, v - r) != 0)
+                goto oom;
+            r = v;
+            continue;
+        }
+        if (ctu_idstart(in[r])) {
+            size_t s = r;
+            size_t e = 0;
+            size_t q = 0;
+            size_t recv_e = 0;
+            size_t last_s = 0;
+            size_t sep_at = 0;
+            int sep = 0;
+
+            while (r < n && ctu_idch(in[r]))
+                r++;
+            e = r;
+            q = e;
+            while (q < n) {
+                size_t j = ctu_ws(in, n, q);
+                int sp = 0;
+                size_t at = j;
+
+                if (j + 1 < n && in[j] == '-' && in[j + 1] == '>') {
+                    sp = 2;
+                    j += 2;
+                } else if (j < n && in[j] == '.') {
+                    sp = 1;
+                    j++;
+                } else {
+                    break;
+                }
+                j = ctu_ws(in, n, j);
+                if (j >= n || !ctu_idstart(in[j]))
+                    break;
+                sep = sp;
+                sep_at = at;
+                last_s = j;
+                q = j;
+                while (q < n && ctu_idch(in[q]))
+                    q++;
+                e = q;
+            }
+            if (sep != 0) {
+                size_t j2 = ctu_ws(in, n, e);
+                int kind = ctu_ufcs_lookup(in + last_s, e - last_s);
+
+                if (kind != 0 && j2 < n && in[j2] == '(') {
+                    size_t a = ctu_ws(in, n, j2 + 1);
+                    int noargs = (a < n && in[a] == ')');
+                    size_t stop = noargs ? a : j2;
+                    size_t nl = 0;
+                    size_t k = 0;
+                    int amp = 0;
+
+                    recv_e = sep_at;
+                    while (recv_e > s && (in[recv_e - 1] == ' '
+                                          || in[recv_e - 1] == '\t'
+                                          || in[recv_e - 1] == '\n'
+                                          || in[recv_e - 1] == '\r'))
+                        recv_e--;
+                    for (k = recv_e; k <= stop && k < n; k++)
+                        if (in[k] == '\n')
+                            nl++;
+                    /* `.` 接收者是值：指针接收者补 `&`；`->` 接收者已是指针：
+                     * 指针接收者原样传，值接收者（罕见）解引用。 */
+                    if (sep == 1)
+                        amp = (kind == 1) ? 1 : 0;
+                    else
+                        amp = (kind == 1) ? 0 : 2;
+                    if (ctu_put(&out, &o, &cap, in + last_s, e - last_s) != 0
+                        || ctu_put(&out, &o, &cap, "(", 1) != 0)
+                        goto oom;
+                    if (amp == 1 && ctu_put(&out, &o, &cap, "&", 1) != 0)
+                        goto oom;
+                    if (amp == 2 && ctu_put(&out, &o, &cap, "*", 1) != 0)
+                        goto oom;
+                    if (ctu_put(&out, &o, &cap, in + s, recv_e - s) != 0)
+                        goto oom;
+                    if (noargs) {
+                        if (ctu_put(&out, &o, &cap, ")", 1) != 0)
+                            goto oom;
+                    } else if (ctu_put(&out, &o, &cap, ",", 1) != 0) {
+                        goto oom;
+                    }
+                    for (k = 0; k < nl; k++)
+                        if (ctu_put(&out, &o, &cap, "\n", 1) != 0)
+                            goto oom;
+                    r = noargs ? a + 1 : j2 + 1;
+                    continue;
+                }
+            }
+            /* 不是 UFCS 调用：整条成员访问链原样输出 */
+            if (ctu_put(&out, &o, &cap, in + s, e - s) != 0)
+                goto oom;
+            r = e;
+            continue;
+        }
+        if (ctu_put(&out, &o, &cap, in + r, 1) != 0)
+            goto oom;
+        r++;
+    }
+    if (ctu_put(&out, &o, &cap, "", 1) != 0)
+        goto oom;
+    *outp = out;
+    *outn = o - 1;
+    return 0;
+oom:
+    free(out);
+    return -1;
+}
+
 /* 把一个 TU 预处理成 C 写进去。返回 0 成功，非 0 失败（调用方据此非 0 退出）。 */
 static int ctu_emit(const char *src, const char *out, int nfiles)
 {
@@ -454,6 +797,8 @@ static int ctu_emit(const char *src, const char *out, int nfiles)
     int rc = 0;
     char *txt = NULL;
     size_t tn = 0;
+    char *mid = NULL;
+    size_t midn = 0;
 
     if (ctu_out_path(src, out, nfiles, path, sizeof(path)) != 0)
         return 1;
@@ -463,12 +808,20 @@ static int ctu_emit(const char *src, const char *out, int nfiles)
     /* emit_one 里打不开源文件是 diag_error_plain：那时候别写空文件出去 */
     if (DG.errors != err0)
         return 1;
-    /* 缺陷 A：剥 test 块（原地、只变短）；缺陷 C：顶层 struct/union 补 typedef */
+    /* 缺陷 A：剥 test 块（原地、只变短）；缺陷 D：UFCS 调用下降；
+     * 缺陷 C：顶层 struct/union 补 typedef（放在 UFCS 之后：它要在
+     * `NAME(` 已经是普通调用之后再扫顶层声明，少一层干扰）。 */
     ctu_strip_tests(OUTBUF.buf, &OUTBUF.n);
-    if (ctu_add_struct_typedefs(OUTBUF.buf, OUTBUF.n, &txt, &tn) != 0) {
+    if (ctu_lower_ufcs(OUTBUF.buf, OUTBUF.n, &mid, &midn) != 0) {
         diag_error_plain("--emit-ctu 输出后处理失败（内存不足？）");
         return 1;
     }
+    if (ctu_add_struct_typedefs(mid, midn, &txt, &tn) != 0) {
+        free(mid);
+        diag_error_plain("--emit-ctu 输出后处理失败（内存不足？）");
+        return 1;
+    }
+    free(mid);
     f = fopen(path, "wb");
     if (!f) {
         diag_error_plain("无法写出 %s（上一级目录存在吗？）", path);
