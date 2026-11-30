@@ -23901,6 +23901,36 @@ static void gen_stmt(void)
         pa_expect_ch('(');
         c = value_of(gen_expr());
         pa_expect_ch(')');
+        /* `IS_ENABLED(CONFIG_OFF)` 这类宏在预处理后已经是 `if (0)`，但 -O0
+         * 下 IR 优化器不跑，死分支里的外部调用仍会发出 UND（内核 CONFIG_EFI=n
+         * 时 osl.c 因此冒出虚假的 `efi` 未定义引用）。条件为编译期常量时
+         * 只保留命中的分支：未命中的分支照样解析（声明/语法要处理），但把
+         * 它发出的 IR 整段截掉，并恢复移动语义状态。 */
+        {
+            u64 cv = 0;
+            if (cv_get(c, &cv)) {
+                if (cv) {
+                    gen_stmt();
+                    if (PA_ACCEPT_IDENT("else")) {
+                        u32 n = FN.n;
+                        mv_save_tmp();
+                        gen_stmt();
+                        FN.n = n;
+                        mv_restore();
+                    }
+                } else {
+                    u32 n = FN.n;
+                    mv_save_tmp();
+                    gen_stmt();
+                    FN.n = n;
+                    mv_restore();
+                    if (PA_ACCEPT_IDENT("else"))
+                        gen_stmt();
+                }
+                mv_pop();
+                return;
+            }
+        }
         irfn_push(&FN, IR_BR, IRT_VOID, 0, c, lthen, lelse, 0);
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lthen, 0, 0, 0);
         gen_stmt();
