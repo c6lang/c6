@@ -19,6 +19,7 @@ set(_c6_prefix_rel "@C6_INSTALL_PREFIX_REL@")
 set(_c6_bindir "@C6_BINDIR_REL@")
 set(_c6_libdir "@C6_LIBDIR_REL@")
 set(_c6_includedir "@C6_INCLUDEDIR_REL@")
+set(_c6_c6datadir "@C6_C6DATADIR_REL@")
 set(_c6_pkgconfig "@C6_PKGCONFIG_DIR_REL@")
 set(_c6_packagedir "@C6_PACKAGE_DIR@")
 set(_c6_have_cmake_pkg "@C6_INSTALL_CMAKE_PACKAGE@")
@@ -133,15 +134,15 @@ endif()
 message(STATUS "check-install: c6 -B 编译运行 -> ${_out}")
 
 # c6c：默认（tcc 在）也装一份 bin/c6c，包里就有第二个编译器可用。它的自带头
-# 文件与 rt.c6 全靠 argv[0] 推出来的 <bin>/../lib/c6 找，所以只查文件存在不够，
+# 文件与 rt.c6 全靠 argv[0] 推出来的 <bin>/../c6 找，所以只查文件存在不够，
 # 还要真的用暂存树里的 c6c 编一个程序并运行；装漏了 rt.c6 或 include/ 的时候，
 # 这一步会以「找不到自带运行时 lib/rt.c6」失败。
 if(_c6_have_c6c STREQUAL "ON")
   foreach(_f IN ITEMS
       "${_c6_root}/${_c6_bindir}/c6c${_c6_exe_suf}"
-      "${_c6_root}/${_c6_libdir}/c6/rt.c6"
-      "${_c6_root}/${_c6_libdir}/c6/include/stddef.h"
-      "${_c6_root}/${_c6_libdir}/c6/include/sys/stat.h")
+      "${_c6_root}/${_c6_c6datadir}/lib/rt.c6"
+      "${_c6_root}/${_c6_c6datadir}/include/stddef.h"
+      "${_c6_root}/${_c6_c6datadir}/include/sys/stat.h")
     if(NOT EXISTS "${_f}")
       message(FATAL_ERROR "check-install: 安装树里缺 c6c 的 ${_f}")
     endif()

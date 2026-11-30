@@ -10,6 +10,11 @@ if(NOT C6_ENABLE_TCC)
 endif()
 set(C6_INSTALL_PREFIX_REL "${CMAKE_INSTALL_PREFIX}")
 string(REGEX REPLACE "^/+" "" C6_INSTALL_PREFIX_REL "${C6_INSTALL_PREFIX_REL}")
+# c6c 自带数据的 prefix 相对目录（C6Options.cmake 里定为 c6）；check-install
+# 模板据此核对 <stage>/<prefix>/c6/{lib/rt.c6,include/...}。
+if(NOT C6_C6DATADIR_REL)
+  set(C6_C6DATADIR_REL "c6")
+endif()
 # c6c 的包配置落点（C6CInstall.cmake 只在"这次会装 c6c"时设 C6C_PACKAGE_DIR；
 # 没设时留空，脚本里按空值跳过 find_package(c6c) 那一段）。
 if(NOT DEFINED C6_PACKAGE_DIR)
