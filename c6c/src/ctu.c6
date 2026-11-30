@@ -2286,6 +2286,406 @@ static int ctu_func_declared(const char *b, size_t n, const char *name,
     return 0;
 }
 
+/* ---- 缺陷 G：被 import/include 进来的文件区域里的定义加 static ----
+ *
+ * `import std.encoding.sha256;` 在 -E 里是文本内联（`#include "std/encoding/
+ * sha256.c6"`），于是每个导入方 TU（net/tls12_hs.c6）都带着被导入模块的
+ * **完整函数定义**；模块自己的 TU（sha256.c6 → sha256.o）也定义同名函数，
+ * 链接 libtls.a 时同一符号在多个 .o 里重复（multiple definition）。ctu 输出
+ * 里已有 `# 行 "文件"` 行标记，能区分一个定义来自哪个文件：**主 TU**（
+ * ctu_emit 的 src）里的定义保持外部链接（模块自己的 .o 要把它导出去），其它
+ * 路径区域里的顶层函数定义在定义处加 `static`（每个导入方各留一份私有副本，
+ * 不再向链接器导出重复符号）。
+ *
+ * 主 TU 判据：标记路径 == src，或一方是另一方的**路径尾段**（命令行可能给
+ * 相对/绝对两种写法，`net/tls12_hs.c6` vs `/abs/.../net/tls12_hs.c6`）。
+ * 首个标记之前是编译器生成的序言（`<命令行 -D>` 之类），按主 TU 对待、不改。
+ *
+ * 只动函数**定义**（`<类型> <名字>(<参数>) {`）：typedef、struct/union/enum
+ * 定义、函数声明（`;` 结尾）不碰；已经带 static 的不重复加；同名 extern
+ * 声明存在时也不动（加了会和 extern 声明冲突），并在 stderr 报告（最多 16 条）。
+ * 同名的非 static 声明跟着改 static：定义变 internal linkage 后，前面/后面
+ * 留一条非 static 声明就是链接属性冲突（`static declaration follows
+ * non-static declaration` 或反过来）。
+ *
+ * 文件级变量暂不在本 pass 处理（见任务报告 REMAINING）：本仓库 TLS 模块的
+ * 可变全局本来就手写 `static`，没有重复符号要靠变量来消。
+ */
+#define CTU_IMP_MAX 2048
+#define CTU_IMP_NAMLEN 64
+
+typedef struct {
+    char name[CTU_IMP_NAMLEN];
+    int nl;
+    size_t at;          /* 语句起始（插 "static " 的位置） */
+    int is_main;        /* 定义/声明所在区域是不是主 TU */
+    int is_def;         /* 1 定义，0 声明 */
+    int storage;        /* 0 无，1 static，2 extern */
+    int need;           /* 要加 static */
+} CtuImp;
+
+static CtuImp CTU_IMP_TAB[CTU_IMP_MAX];
+static int CTU_IMP_N;
+
+/* p[0,pl) 与主 TU src（NUL 结尾）是不是同一个文件：去开头的 "./" 后比
+ * 相等，或一方是另一方的路径尾段（尾段前缀必须是 '/'）。 */
+static int ctu_path_is_main(const char *p, size_t pl, const char *src)
+{
+    size_t sl = strlen(src);
+
+    while (pl > 2 && p[0] == '.' && p[1] == '/') {
+        p += 2;
+        pl -= 2;
+    }
+    while (sl > 2 && src[0] == '.' && src[1] == '/') {
+        src += 2;
+        sl -= 2;
+    }
+    if (pl == sl && memcmp(p, src, sl) == 0)
+        return 1;
+    if (pl > sl && p[pl - sl - 1] == '/' && memcmp(p + pl - sl, src, sl) == 0)
+        return 1;
+    if (sl > pl && src[sl - pl - 1] == '/' && memcmp(src + sl - pl, p, pl) == 0)
+        return 1;
+    return 0;
+}
+
+/* b[r]=='#' 且在行首：是 `# 行 "文件"` 标记就给出行内路径区间 [*ps,*pe) 并
+ * 返回 1。只读这一行，不改 r。 */
+static int ctu_marker_path(const char *b, size_t n, size_t r,
+                           size_t *ps, size_t *pe)
+{
+    size_t e = r;
+    size_t p = 0;
+    size_t q = 0;
+
+    while (e < n && b[e] != '\n')
+        e++;
+    p = r + 1;
+    while (p < e && (b[p] == ' ' || b[p] == '\t'))
+        p++;
+    if (p >= e || b[p] < '0' || b[p] > '9')
+        return 0;
+    while (p < e && b[p] >= '0' && b[p] <= '9')
+        p++;
+    while (p < e && (b[p] == ' ' || b[p] == '\t'))
+        p++;
+    if (p >= e || b[p] != '"')
+        return 0;
+    q = ++p;
+    while (q < e && b[q] != '"')
+        q++;
+    *ps = p;
+    *pe = q;
+    return 1;
+}
+
+/* b[r] 处第一个词是不是 w（前面允许空白/注释，w 后面不能接标识符字符）。 */
+static int ctu_word_at(const char *b, size_t n, size_t r, const char *w,
+                       size_t wl)
+{
+    size_t g = ctu_ws(b, n, r);
+
+    if (g + wl > n || memcmp(b + g, w, wl) != 0)
+        return 0;
+    if (g + wl < n && ctu_idch(b[g + wl]))
+        return 0;
+    return 1;
+}
+
+/* 语句 [at, n) 开头的存储类是 static/extern 吗？0/1/2。 */
+static int ctu_storage_at(const char *b, size_t n, size_t at)
+{
+    size_t g = ctu_ws(b, n, at);
+    size_t s = g;
+
+    while (g < n && ctu_idch(b[g]))
+        g++;
+    if (g - s == 6 && memcmp(b + s, "static", 6) == 0)
+        return 1;
+    if (g - s == 6 && memcmp(b + s, "extern", 6) == 0)
+        return 2;
+    return 0;
+}
+
+/* b[close_pos] 是 ')'：它在 [ss, close_pos) 里配对的 '(' 前面的标识符就是
+ * 函数名（`void f(void)` → f，`struct S *f(void)` → f；`int (*fp)(void)` 这种
+ * 函数指针声明没有"名字在 '(' 前面"的形态，返回 0）。名字前面必须像类型
+ * （空白/'*'/标识符），`int x = g(1);` 里的 g 不会被当成声明名。 */
+static int ctu_paren_name(const char *b, size_t n, size_t ss, size_t close_pos,
+                          size_t *ns, size_t *ne)
+{
+    size_t r = ss;
+    size_t open = 0;
+    size_t j = 0;
+    size_t e2 = 0;
+    int d = 0;
+    int have = 0;
+
+    if (close_pos <= ss || b[close_pos] != ')')
+        return 0;
+    while (r < close_pos) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (b[r] == '(') {
+            if (d == 0) {
+                open = r;
+                have = 1;
+            }
+            d++;
+        } else if (b[r] == ')') {
+            if (d > 0)
+                d--;
+        } else if (b[r] == ';' && d == 0) {
+            return 0;
+        }
+        r++;
+    }
+    if (!have || d != 1)
+        return 0;
+    j = open;
+    while (j > ss && (b[j - 1] == ' ' || b[j - 1] == '\t'
+                      || b[j - 1] == '\n' || b[j - 1] == '\r'))
+        j--;
+    e2 = j;
+    while (j > ss && ctu_idch(b[j - 1]))
+        j--;
+    if (j == e2)
+        return 0;
+    if (j > ss) {
+        char c = b[j - 1];
+
+        if (!(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '*'
+              || c == ']' || ctu_idch(c)))
+            return 0;
+    }
+    *ns = j;
+    *ne = e2;
+    return 1;
+}
+
+static void ctu_imp_add(const char *b, size_t ns, size_t ne, size_t at,
+                        int is_main, int is_def, int storage)
+{
+    int i = 0;
+
+    if (CTU_IMP_N >= CTU_IMP_MAX || ne <= ns || ne - ns >= CTU_IMP_NAMLEN)
+        return;
+    i = CTU_IMP_N;
+    memcpy(CTU_IMP_TAB[i].name, b + ns, ne - ns);
+    CTU_IMP_TAB[i].name[ne - ns] = 0;
+    CTU_IMP_TAB[i].nl = (int)(ne - ns);
+    CTU_IMP_TAB[i].at = at;
+    CTU_IMP_TAB[i].is_main = is_main;
+    CTU_IMP_TAB[i].is_def = is_def;
+    CTU_IMP_TAB[i].storage = storage;
+    CTU_IMP_TAB[i].need = 0;
+    CTU_IMP_N++;
+}
+
+/* 扫一遍：跟踪 `# 行 "文件"` 标记决定当前区域、花括号深度决定顶层，收下
+ * 顶层函数定义和函数声明（名字、语句起点、区域、存储类）。不改文本。 */
+static void ctu_imp_collect(const char *b, size_t n, const char *src)
+{
+    size_t r = 0;
+    size_t ss = 0;
+    int have = 0;
+    int depth = 0;
+    int is_main = 1;
+    int bol = 1;
+
+    CTU_IMP_N = 0;
+    while (r < n) {
+        size_t v = ctu_skip_lit(b, n, r);
+
+        if (v != r) {
+            r = v;
+            continue;
+        }
+        if (bol && b[r] == '#') {
+            size_t ps = 0;
+            size_t pe = 0;
+            size_t e = r;
+
+            if (ctu_marker_path(b, n, r, &ps, &pe))
+                is_main = ctu_path_is_main(b + ps, pe - ps, src);
+            while (e < n && b[e] != '\n')
+                e++;
+            r = (e < n) ? e + 1 : n;
+            bol = 1;
+            continue;
+        }
+        if (b[r] == '\n') {
+            bol = 1;
+            r++;
+            continue;
+        }
+        if (b[r] == ' ' || b[r] == '\t' || b[r] == '\r') {
+            r++;
+            continue;
+        }
+        bol = 0;
+        if (depth == 0) {
+            if (!have) {
+                ss = r;
+                have = 1;
+            }
+            if (b[r] == '{') {
+                size_t j = r;
+                size_t ns = 0;
+                size_t ne = 0;
+
+                while (j > ss && (b[j - 1] == ' ' || b[j - 1] == '\t'
+                                  || b[j - 1] == '\n' || b[j - 1] == '\r'))
+                    j--;
+                if (j > ss && b[j - 1] == ')'
+                    && !ctu_word_at(b, n, ss, "typedef", 7)
+                    && ctu_paren_name(b, n, ss, j - 1, &ns, &ne)) {
+                    size_t k = r;
+                    int d = 0;
+
+                    /* 函数定义：跳过函数体，体内不再扫（不是顶层） */
+                    while (k < n) {
+                        size_t v2 = ctu_skip_lit(b, n, k);
+
+                        if (v2 != k) {
+                            k = v2;
+                            continue;
+                        }
+                        if (b[k] == '{') {
+                            d++;
+                        } else if (b[k] == '}') {
+                            d--;
+                            if (d == 0) {
+                                k++;
+                                break;
+                            }
+                        }
+                        k++;
+                    }
+                    ctu_imp_add(b, ns, ne, ss, is_main, 1,
+                                ctu_storage_at(b, n, ss));
+                    r = k;
+                    have = 0;
+                    continue;
+                }
+                depth++;
+                r++;
+                continue;
+            }
+            if (b[r] == ';') {
+                size_t j = r;
+                size_t ns = 0;
+                size_t ne = 0;
+
+                while (j > ss && (b[j - 1] == ' ' || b[j - 1] == '\t'
+                                  || b[j - 1] == '\n' || b[j - 1] == '\r'))
+                    j--;
+                if (j > ss && b[j - 1] == ')'
+                    && !ctu_word_at(b, n, ss, "typedef", 7)
+                    && ctu_paren_name(b, n, ss, j - 1, &ns, &ne))
+                    ctu_imp_add(b, ns, ne, ss, is_main, 0,
+                                ctu_storage_at(b, n, ss));
+                have = 0;
+                r++;
+                continue;
+            }
+            if (b[r] == '}') {
+                have = 0;
+                r++;
+                continue;
+            }
+            r++;
+            continue;
+        }
+        if (b[r] == '{') {
+            depth++;
+        } else if (b[r] == '}') {
+            depth--;
+        }
+        r++;
+    }
+}
+
+/* 定 need：非主 TU 的函数定义 + 同名非 static 声明。同名 extern 声明存在时
+ * 定义跳过（报告），免得 `extern` 与 `static` 冲突。 */
+static void ctu_imp_judge(void)
+{
+    int i = 0;
+    int j = 0;
+    int shown = 0;
+
+    for (i = 0; i < CTU_IMP_N; i++) {
+        CtuImp *d = &CTU_IMP_TAB[i];
+        int ext = 0;
+
+        if (!d->is_def || d->is_main || d->storage != 0)
+            continue;
+        for (j = 0; j < CTU_IMP_N; j++) {
+            if (CTU_IMP_TAB[j].is_def || CTU_IMP_TAB[j].storage != 2)
+                continue;
+            if (CTU_IMP_TAB[j].nl == d->nl
+                && memcmp(CTU_IMP_TAB[j].name, d->name, (size_t)d->nl) == 0) {
+                ext = 1;
+                break;
+            }
+        }
+        if (ext) {
+            if (shown < 16) {
+                fprintf(stderr, "c6c: --emit-ctu: 跳过 `%s` 的 static 化"
+                        "（TU 里已有 extern 声明）\n", d->name);
+                shown++;
+            }
+            continue;
+        }
+        d->need = 1;
+    }
+    for (i = 0; i < CTU_IMP_N; i++) {
+        CtuImp *d = &CTU_IMP_TAB[i];
+        int has_static = 0;
+
+        if (d->is_def || d->storage != 0)
+            continue;
+        for (j = 0; j < CTU_IMP_N; j++) {
+            CtuImp *f = &CTU_IMP_TAB[j];
+
+            if (!f->is_def || f->is_main || f->storage == 2)
+                continue;
+            if (!f->need && f->storage != 1)
+                continue;
+            if (f->nl == d->nl
+                && memcmp(f->name, d->name, (size_t)d->nl) == 0) {
+                has_static = 1;
+                break;
+            }
+        }
+        if (has_static)
+            d->need = 1;
+    }
+}
+
+/* 给非主 TU 区域的顶层函数定义（和它们的非 static 声明）加 static。
+ * 返回 0 成功，-1 内存不足。 */
+static int ctu_static_imports(const char *in, size_t n, const char *src,
+                              char **outp, size_t *outn)
+{
+    int i = 0;
+
+    ctu_imp_collect(in, n, src);
+    ctu_imp_judge();
+    ctu_edit_reset();
+    for (i = 0; i < CTU_IMP_N; i++) {
+        if (!CTU_IMP_TAB[i].need)
+            continue;
+        ctu_edit_add(CTU_IMP_TAB[i].at, 0, "static ", 7);
+    }
+    return ctu_apply_edits(in, n, outp, outn);
+}
+
 /* 把一个 TU 预处理成 C 写进去。返回 0 成功，非 0 失败（调用方据此非 0 退出）。 */
 static int ctu_emit(const char *src, const char *out, int nfiles)
 {
@@ -2342,6 +2742,18 @@ static int ctu_emit(const char *src, const char *out, int nfiles)
         return 1;
     }
     free(mid);
+    /* 缺陷 G：被 import/include 进来的文件区域里的函数定义加 static
+     * （每个导入方 TU 各留一份私有副本，消链接期重复符号）。放最后：
+     * 前面的 pass 都按"声明在 '(' 前面"的形态扫文本，插进来的 static 不
+     * 影响它们，而且这时方法名/枚举名已经改完，判定的是最终符号。 */
+    if (ctu_static_imports(txt, tn, src, &mid, &midn) != 0) {
+        free(txt);
+        diag_error_plain("--emit-ctu 输出后处理失败（内存不足？）");
+        return 1;
+    }
+    free(txt);
+    txt = mid;
+    tn = midn;
     f = fopen(path, "wb");
     if (!f) {
         diag_error_plain("无法写出 %s（上一级目录存在吗？）", path);
