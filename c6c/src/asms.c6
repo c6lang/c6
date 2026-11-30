@@ -876,9 +876,9 @@ static void asms_defer_flush(void)
             if (AS_SYMSEC[sa] != AS_DF_SEC[i]) {
                 /* 跨段 `A - .`（内核 initcall 的 PREL32 条目就是它）：
                  * 汇编期算不出，交给链接器 —— R_X86_64_PC32/PC64 指向 A、
-                 * addend 0，链接结果是 (A 地址) - (本字段地址)，正是
-                 * `fn - .` 的语义。以前这里直接 continue：值留在 0、一条
-                 * 重定位都不发，整张 initcall 表全是 0。 */
+                 * addend 0（GAS 的 `.` 是本字段起始地址，实测 gcc 的 .o
+                 * 也是 0）。以前这里直接 continue：值留在 0、一条重定位
+                 * 都不发，整张 initcall 表全是 0。 */
                 asms_rel_add_sec(AS_DF_SEC[i], AS_DF_OFF[i], AS_DF_A[i],
                                  AS_DF_SZ[i] == 8 ? 1u : 2u, 0);
                 continue;
@@ -5677,6 +5677,7 @@ static int asms_register(u32 base_text)
             const AsmsRel *rl = &AS_REL[r4];
             int sec4 = (rl->sec == 0xFFFF) ? -1 : (int)rl->sec;
             i64 add9 = 0;
+            u32 roff9 = rl->off;    /* 具名段镜像里的 r_offset（见下方换算） */
 
             if (getenv("C6C_RELVERBOSE") && rl->sym
                 && (strstr(rl->sym, "return_thunk") || strstr(rl->sym, "here")))
@@ -5825,6 +5826,15 @@ static int asms_register(u32 base_text)
                                  AS_SEC[sec4].name);
                 return 1;
             }
+            /* `rl->off` 是该 AS_SEC 段镜像内的偏移；obj.c6 的具名段镜像
+             * 可以容纳多个 AS_SEC（同一具名段的多次 `.section` / 多个顶层
+             * asm 块），所以 .rela 的 r_offset 要加上这段在 NAMED_IMG 里的
+             * 起点。以前直接用 rl->off，第二个 `.initcall4.init` 块的表项
+             * 重定位全部落在 0，覆盖第一格 —— 链接后只有一个槽有值，其余
+             * 保持 0，`do_one_initcall()` 跳进全 0 数据（第二次 panic）。 */
+            roff9 = rl->off;
+            if (roff9 < AS_SEC[sec4].im.n)
+                roff9 += AS_SEC_BASE[sec4];
             /* `.discard.*` 的标注记录：GAS 发**段符号 + 偏移**，objtool 用
              * `sym->offset + addend` 找指令起点（docs 472.2）。 */
             if (strncmp(AS_SEC[sec4].name, ".discard.", 9) == 0
@@ -5851,7 +5861,7 @@ static int asms_register(u32 base_text)
                     X64.sym[s9].defined = 1;
                     X64.sym[s9].is_asm = 1;
                     X64.sym[s9].is_static = 1;
-                    obj_add_named_rela_add(AS_SEC_NAMED[sec4], rl->off, s9,
+                    obj_add_named_rela_add(AS_SEC_NAMED[sec4], roff9, s9,
                                            rl->type, 0);
                     continue;
                 }
@@ -5883,7 +5893,7 @@ static int asms_register(u32 base_text)
                     && li9 >= 0 && AS_SYMSEC[li9] < 0) {
                     xs4 = 1u;                       /* .text 段符号 */
                     add9 = (i64)AS_SYMOFF[li9];     /* 标签在段内的偏移 */
-                    obj_add_named_rela_add(AS_SEC_NAMED[sec4], rl->off, xs4,
+                    obj_add_named_rela_add(AS_SEC_NAMED[sec4], roff9, xs4,
                                            rl->type, add9);
                     continue;
                 }
@@ -5891,7 +5901,7 @@ static int asms_register(u32 base_text)
                     add9 = 0;
             }
             xs4 = x64_sym(&X64, rl->sym);
-            obj_add_named_rela_add(AS_SEC_NAMED[sec4], rl->off, xs4, rl->type,
+            obj_add_named_rela_add(AS_SEC_NAMED[sec4], roff9, xs4, rl->type,
                                    add9);
         }
     }
@@ -5940,9 +5950,23 @@ int asms_inline(const char *text, u32 len)
     AS_IFN = 0;
     AS_IF_ACTIVE = 1;
     AS_NSEC = 0;
+    /* 每个顶层 asm 块都是独立的一遍：段表/符号表/重定位表/延迟表达式表
+     * 都必须清空。以前这里漏清 AS_DF_N 和 AS_SEC_NAMED_OK —— 内核
+     * `__define_initcall` 给每个 initcall 发一个独立的顶层 asm 块，第一块
+     * 登记的 `.initcall4.init` 段和它那条 `.long fn - .` 延迟项被第二块
+     * 继承，于是 N 个表项发 N+1 条重定位、且都落在同一个 r_offset 上；
+     * 链接器反复写同一格，真正的表项留在 0 → 第二次 initcall 跳 0 崩溃。 */
+    {
+        u32 k9 = 0;
+
+        for (k9 = 0; k9 < ASMS_MAXSEC; k9++)
+            AS_SEC_NAMED_OK[k9] = 0;
+    }
+    AS_DF_N = 0;
     AX_DEF_LOOKUP = asms_def_lookup;
     AS_NSYM = 0;
     AS_CUR = -1;
+    AS_PREV = -1;
     AS_NSTK = 0;
     AS_NREL = 0;
     AS_NABS = 0;
