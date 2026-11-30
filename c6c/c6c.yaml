@@ -16,6 +16,7 @@ pkg_desc: c6c - the c6 compiler written in c6 (self-hosting)
 pkg_license: MIT
 # 发行版打包用：DESTDIR="${pkgdir}" c6c install --prefix=/usr
 # 命令行 / DESTDIR 环境变量优先于这里的默认值。
+# 布局：可执行在 bin/，自带运行时与全套自带头收进 c6/（旧 lib/c6/ 只作兼容）。
 destdir: pkg
 prefix: /usr
 dev_flags:
@@ -24,8 +25,25 @@ pkg_formats:
   - tgz
 pkg_files:
   - build/c6c:bin/c6c
-  - lib/rt.c6:lib/c6/rt.c6
-  - include/stddef.h:lib/c6/include/stddef.h
-  - include/stdarg.h:lib/c6/include/stdarg.h
-  - include/stdint.h:lib/c6/include/stdint.h
-  - include/c6lib.h:include/c6lib.h
+  - lib/rt.c6:c6/lib/rt.c6
+  - include/c6lib.h:c6/include/c6lib.h
+  - include/ctype.h:c6/include/ctype.h
+  - include/errno.h:c6/include/errno.h
+  - include/fcntl.h:c6/include/fcntl.h
+  - include/float.h:c6/include/float.h
+  - include/fnmatch.h:c6/include/fnmatch.h
+  - include/getopt.h:c6/include/getopt.h
+  - include/iso646.h:c6/include/iso646.h
+  - include/limits.h:c6/include/limits.h
+  - include/stdalign.h:c6/include/stdalign.h
+  - include/stdarg.h:c6/include/stdarg.h
+  - include/stdatomic.h:c6/include/stdatomic.h
+  - include/stdbool.h:c6/include/stdbool.h
+  - include/stddef.h:c6/include/stddef.h
+  - include/stdint.h:c6/include/stdint.h
+  - include/stdio.h:c6/include/stdio.h
+  - include/stdlib.h:c6/include/stdlib.h
+  - include/stdnoreturn.h:c6/include/stdnoreturn.h
+  - include/string.h:c6/include/string.h
+  - include/unistd.h:c6/include/unistd.h
+  - include/sys/stat.h:c6/include/sys/stat.h

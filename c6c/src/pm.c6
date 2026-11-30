@@ -1998,7 +1998,14 @@ static int pm_mod_link_fresh(const PmProject *p, const int *order, int n)
 static int pm_mod_rt_obj(const PmProject *p, const char *self,
                          char *out, size_t cap)
 {
+    /* 与 parse.c6 的 find_runtime() 同一套候选：$C6C_RT 优先，源码树与新/旧
+     * 安装布局都认（<bin>/../c6/ 与 <bin>/../lib/c6/），末尾退回 cwd。 */
+    static const char *cand[7] = {"/lib/rt.c6", "/../lib/rt.c6",
+                                  "/../c6/lib/rt.c6", "/../lib/c6/rt.c6",
+                                  "/../c6c/lib/rt.c6", "/../../c6c/lib/rt.c6",
+                                  "lib/rt.c6"};
     char src[PM_PATH] = {0};
+    char dir[PM_PATH] = {0};
     char tmp[PM_PATH] = {0};
     char buf[PM_FILE_CAP] = {0};
     char *av[8] = {(char *)0};
@@ -2006,16 +2013,34 @@ static int pm_mod_rt_obj(const PmProject *p, const char *self,
     const char *slash = strrchr(self, '/');
     struct stat st = {0};
     FILE *fp = NULL;
+    size_t dn = 0;
+    int i = 0, found = 0;
     int rc = 0;
 
     (void)p;
     snprintf(out, cap, "%s/_c6rt.o", PM_OBJDIR);
-    if (env && env[0] && stat(env, &st) == 0)
+    if (env && env[0] && stat(env, &st) == 0) {
         snprintf(src, sizeof(src), "%s", env);
-    else if (slash)
-        snprintf(src, sizeof(src), "%.*s/../lib/rt.c6",
-                 (int)(slash - self), self);
-    if (!src[0] || stat(src, &st) != 0 || pm_read_file(src, buf, sizeof(buf)) < 0)
+        found = 1;
+    }
+    if (!found && slash) {
+        dn = (size_t)(slash - self);
+        if (dn + 1 < sizeof(dir)) {
+            memcpy(dir, self, dn);
+            dir[dn] = 0;
+            for (i = 0; i < 6 && !found; i++) {
+                snprintf(src, sizeof(src), "%s%s", dir, cand[i]);
+                if (stat(src, &st) == 0)
+                    found = 1;
+            }
+        }
+    }
+    if (!found) {
+        snprintf(src, sizeof(src), "%s", cand[6]);
+        if (stat(src, &st) == 0)
+            found = 1;
+    }
+    if (!found || pm_read_file(src, buf, sizeof(buf)) < 0)
         return -1;
     snprintf(tmp, sizeof(tmp), "%s/_c6rt_src.c", PM_OBJDIR);
     fp = fopen(tmp, "wb");
