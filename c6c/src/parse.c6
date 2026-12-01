@@ -5199,6 +5199,15 @@ static u32 parse_struct_body(u32 complete_id, u32 tag, int is_union)
             if (ty_is_closure(mty, NULL) && in_c6_tu())
                 pa_error("reference cycle: a closure member captures the object that "
                          "holds it; break it with 'weak' or 'own'");
+            /* `Ee!error (*fp)(int)` 这种成员：`!error` 是函数指针类型上的
+             * 注解，成员表里并不存可失败位（函数指针调用本来就查不出来）。
+             * 就地清掉，否则标记会漏到外层 `struct S {…};` 的声明上，报
+             * "'!error' requires a function declarator"（tests/errors/try.c6
+             * 里 `int!error x;` 仍然要报，所以只对函数类型放行）。 */
+            if (PA_FALLIBLE && (ty_is_func(mty)
+                                || (ty_is_ptr(mty) && ty_is_func(ty_target(mty)))
+                                || ty_is_closure(mty, NULL)))
+                PA_FALLIBLE = 0;
             /* 结构体里"看着像函数"的成员：
              *   - 不带体（`T at(int i);`）—— 模板里也不许，方法必须有体；
              *   - 非模板结构体里带体 —— 普通结构体不能内联定义函数。 */
@@ -8075,6 +8084,27 @@ static u32 parse_typespec(void)
         }
         if (t->kind == TK_IDENT) {
             Sym *s = sym_find(tok_data(t), t->len);
+
+            /* `Ee!error f(...)`，而 `Ee` 的定义还没出现（前向枚举）。c6c 里
+             * enum 就是 int，所以先把这个名字登记成"枚举样"的 tag + typedef，
+             * 后面真正的 `enum Ee { … }` 会复用同一个 tag、类型完全一致。
+             * 只认 `名字!error 函数名(` 这一种形状，且只在 .c6 里做：typo
+             * （`vodi!error f()`）也会被当成 int 返回类型，但函数体里一旦
+             * 拿它当结构体用就会在类型检查处报错，不会悄悄生成错代码。 */
+            if (!s && c6_kw() && !sym_find_tag(tok_data(t), t->len)
+                && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+                && pa_peek(1)->len == 1 && tok_data(pa_peek(1))[0] == '!'
+                && pa_peek(2) && pa_peek(2)->kind == TK_IDENT
+                && pa_peek(2)->len == 5 && memcmp(tok_data(pa_peek(2)), "error", 5) == 0
+                && pa_peek(3) && pa_peek(3)->kind == TK_IDENT
+                && pa_peek(4) && pa_peek(4)->kind == TK_PUNCT
+                && pa_peek(4)->len == 1 && tok_data(pa_peek(4))[0] == '(') {
+                Sym *te = sym_add_tag(tok_data(t), t->len, ty_int());
+
+                te->val = (i64)ty_int();
+                c6_auto_typedef(tok_data(t), t->len, ty_int());
+                s = sym_find(tok_data(t), t->len);
+            }
 
             /* 模块限定的类型名 `tu.module.Point`：前缀是命名空间装饰，跳到
              * 最后一段（只在第一段不是 typedef 时才退）。 */
@@ -13642,6 +13672,38 @@ static u32 gen_postfix(void)
             }
             return gen_postfix_ops(a);
         }
+        /* 枚举类型名限定成员：`typedef enum { OK3 } E3;` 之后再写
+         * `E3.OK3`。带 tag 的枚举在 parse_enum_spec 里已经按 "Tag.member"
+         * 登记过（上面第 1 段查得到），但 typedef 出来的匿名枚举没有 tag，
+         * 只有裸成员名；类型名本身是 SC_TYPEDEF，落到这里就报"不能出现在
+         * 表达式里"。C 里类型名本来就不能当表达式，所以 `E3.成员` 只可能
+         * 是枚举限定名：按成员名查枚举常量即可（值已带模块号段）。
+         * 同一段也覆盖模块限定的 `x.y.E3.OK3`：最长前缀会停在 typedef 的
+         * `E3` 上，正好接着这里吃 `.成员`。 */
+        if (s->kind == SC_TYPEDEF && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+            && TOK_EQ(pa_peek(1), ".") && pa_peek(2)
+            && pa_peek(2)->kind == TK_IDENT) {
+            Tok *mt = pa_peek(2);
+            Sym *ms = sym_find(tok_data(mt), mt->len);
+
+            if (ms && ms->kind == SC_ENUMC) {
+                u32 dv = 0;
+
+                if (poison_find(tok_data(mt), mt->len))
+                    pa_error("'%.*s' is the member of more than one enum: "
+                             "the bare name is ambiguous in this translation unit",
+                             (int)mt->len, tok_data(mt));
+                pa_advance();       /* 类型名 */
+                pa_advance();       /* . */
+                pa_advance();       /* 成员名 */
+                dv = gen_int_lit((u64)ms->val, ty_int());
+                GEN_TY = ty_int();
+                PEND_LVAL = 0;
+                PEND_BITS = 0;
+                PEND_BITOFF = 0;
+                return gen_postfix_ops(dv);
+            }
+        }
         pa_error("'%.*s' 不能出现在表达式里", (int)t->len, tok_data(t));
         pa_advance();
         GEN_TY = ty_int();
@@ -13651,10 +13713,12 @@ static u32 gen_postfix(void)
         /* GNU 语句表达式 ({ ... })：值取块里最后一条表达式语句的值 */
         u32 v = 0;
         u32 vt = 0;
+        int sv = PA_LAST_TERM;         /* 块里的 return 属于**这个表达式**，不是外层语句 */
 
         pa_advance();                  /* ( */
         BLOCK_HAS = 0;
         gen_block();
+        PA_LAST_TERM = sv;
         pa_expect_ch(')');
         v = BLOCK_HAS ? BLOCK_VAL : 0;
         vt = BLOCK_HAS ? BLOCK_TY : ty_int();
@@ -16672,9 +16736,13 @@ static u32 gen_cond(void)
             gen_block();
         else
             pa_error("catch 后面要一个 { … } 块");
-        /* catch 体的语义是"就地处理掉错误"：必须以 return / err() / goto
-         * 收尾，否则错误被吞掉接着往下跑（tests/errors/try.c6）。 */
-        if (!PA_LAST_TERM)
+        /* catch 体的语义是"就地处理掉错误"：非 void 函数必须以 return /
+         * err() / goto 收尾，否则错误被吞掉、把错误 id 当成正常值接着往下跑
+         * （tests/errors/try.c6）。void 函数没有值要交出去，"记日志后继续"
+         * 是合法写法——处理块自然走到函数末尾即可，不用写 `return 0;` 那种
+         * 假返回（void 里也写不出来）。块级的终止由 gen_block 算：任意一条
+         * 语句终止、或 if 的两条路都终止，才算不落下。 */
+        if (!PA_LAST_TERM && CUR_RET_TY != ty_void())
             pa_error("'catch' body must end with 'return', 'err()' or 'goto'");
         scope_leave();
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
@@ -16816,6 +16884,22 @@ static u32 gen_assign(void)
              * `uvarint_encoded_len` 因此死循环，std-next 整个卡住）。 */
             if (op == IR_SAR && !ty_is_signed(ty))
                 op = IR_SHR;
+            /* `/=`、`%=` 的 idiv/div 选择跟二元 `/`、`%` 同一个口径：看
+             * **转换后的公共类型**有没有符号（C99 6.3.1.8；gen_mul 就是这么
+             * 判的）。以前这里把 `/=` 一律记成有符号 IR_DIV，`u64 x = ~0ull;
+             * x /= 10;` 于是走 idiv，0xFFFFFFFFFFFFFFFF 被当成 -1，结果是 0
+             * 而不是 1844674407370955161。`%=` 同理。 */
+            if (op == IR_DIV || op == IR_MOD) {
+                u32 cty3 = cmp_common_ty(ty_promote(ty), ty_promote(GEN_TY));
+
+                /* 复数有自己的复合赋值通路（下面 ty_is_cplx 那一支，走
+                 * cplx_bin）；换成了 IR_UDIV 会被它当成不支持的运算。
+                 * 浮点也不用换。 */
+                if (!ty_is_cplx(ty) && !ty_is_cplx(GEN_TY)
+                    && !ty_is_cplx(cty3) && !ty_is_float(cty3)
+                    && !ty_is_signed(cty3))
+                    op = (op == IR_DIV) ? IR_UDIV : IR_UMOD;
+            }
             if (op == 0) {
                 /* 托管引用赋值：先给新值加计数，再存，最后放掉旧值。
                  * 这个顺序让 `p = p` 净变化为 0（先 +1 后 -1）。 */
@@ -20193,6 +20277,12 @@ static void gen_init_obj(u32 addr, u32 ty, u32 off)
 
                 if (pa_is_compound_lit())
                     whole = 1;
+                else if (c6_kw() && (PA_IS_IDENT("try") || PA_IS_IDENT("await")))
+                    /* `struct S s = try f();` / `= await g();`：整个表达式就是
+                     * 一个聚合值（按地址给）。不认这条会掉进"花括号省略"，
+                     * 只初始化第一个成员——首成员本身是聚合时
+                     * （`struct Q { struct P p; long z; }`）z 永远是 0。 */
+                    whole = 1;
                 else if (pa_cur()->kind == TK_IDENT) {
                     Sym *ws = sym_find(tok_data(pa_cur()), pa_cur()->len);
 
@@ -20200,6 +20290,10 @@ static void gen_init_obj(u32 addr, u32 ty, u32 off)
                         whole = 1;
                     /* `struct S s = f();`：f 按地址返回整个聚合 */
                     else if (ws && ws->is_func && ty_is_agg(ty_target(ws->type)))
+                        whole = 1;
+                    /* `struct S s = fp();`：函数指针同样可能返回聚合 */
+                    else if (ws && ty_is_ptr(ws->type) && ty_is_func(ty_target(ws->type))
+                             && ty_is_agg(ty_func_ret(ty_target(ws->type))))
                         whole = 1;
                 }
                 /* `struct S s = *p;`：`*p` 是聚合左值，必须整块拷，
@@ -21486,6 +21580,12 @@ static void gen_destructure(void)
 static void gen_block(void)
 {
     int dead = 0;
+    /* 这个块有没有一条语句会终止（return/goto/break/continue，或所有分支都
+     * 终止的 if）：有的话块尾在运行期根本到不了，整块就算"不可落下"。
+     * 只记最后一条不够——`{ if (c) return 0; log(); }` 的最后一条会落下，
+     * 而 `{ if (c) return 0; else return 1; }` 的最后一条是 if，不能只看
+     * 内层语句的状态。catch 的收尾检查要的是**块级**结论。 */
+    int term = 0;
 
     pa_expect_ch('{');
     scope_enter();
@@ -21493,8 +21593,12 @@ static void gen_block(void)
     blk_chain_push();
     if (NLOOP > 0 && NLOOP - 1 < PA_MAXLOOP && !LOOP_BODY[NLOOP - 1])
         LOOP_BODY[NLOOP - 1] = SCOPE;
-    while (!pa_is_ch('}') && pa_cur()->kind != TK_EOF)
+    while (!pa_is_ch('}') && pa_cur()->kind != TK_EOF) {
         gen_stmt();
+        if (PA_LAST_TERM)
+            term = 1;
+    }
+    PA_LAST_TERM = term;
     /* 块尾不可能落下来（最后一条是 ret/jmp/trap）时，本块的清理体一条都
      * 不用发：运行时根本到不了这里，发了也只是给后面那些出口当样例。
      * 登记表照常弹——弹出是编译期动作，和运行时走不走得到无关。 */
@@ -21644,6 +21748,9 @@ static void gen_switch(void)
     if (!st->has_def)
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, st->def_lbl, 0, 0, 0);
     irfn_push(&FN, IR_LABEL, IRT_VOID, 0, st->end_lbl, 0, 0, 0);
+    /* 没有匹配的 case（或 case 体 break）就落到 switch 后面：switch 语句
+     * 本身可以落下，body 里的 return 不能算到它头上。 */
+    PA_LAST_TERM = 0;
 }
 
 /* 名字标号：goto 与 label 用同一张表，先到先得（前向 goto 也成立） */
@@ -23884,6 +23991,18 @@ static void gen_stmt(void)
                               X64_SLOT(frame_slots_for(rsz2)));
                     v = rv2;
                 }
+                if (C99_MODE && CUR_SRET_ON
+                    && (ty_is_agg(CUR_RET_TY) || ty_is_wide(CUR_RET_TY))
+                    && ty_size(CUR_RET_TY) && !ty_is_agg(rty) && !ty_is_wide(rty)) {
+                    /* C99 后端的 `return err(...)`：结果缓冲是**调用方**给的
+                     * （隐藏的 sret 形参），而错误 id 是标量、不是对象地址，
+                     * 绝不能当 memcpy 的源——issue 1 的 `rep movsb` 读空指针
+                     * 就是这里（native 那段修不了 C99）。错误路径下缓冲内容
+                     * 本来就不可用，直接把 sret 指针原样交回去。 */
+                    defer_run_ret(on_err, CUR_SRET, IRT_PTR);
+                    DF_EXCEPT = MGD_NO_SLOT;
+                    return;
+                }
                 v = ret_agg_copy(v);
                 defer_run_ret(on_err, v, ret_ir_ty());
                 DF_EXCEPT = MGD_NO_SLOT;
@@ -23897,6 +24016,7 @@ static void gen_stmt(void)
         u32 lelse = irfn_label(&FN);
         u32 lend = irfn_label(&FN);
         u32 c = 0;
+        int t1 = 0;             /* then 分支能不能落下来 */
 
         pa_expect_ch('(');
         c = value_of(gen_expr());
@@ -23904,14 +24024,19 @@ static void gen_stmt(void)
         irfn_push(&FN, IR_BR, IRT_VOID, 0, c, lthen, lelse, 0);
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lthen, 0, 0, 0);
         gen_stmt();
+        t1 = PA_LAST_TERM;
         mv_save_tmp();          /* then 分支的状态 */
         mv_restore();           /* else 从"进来时"的状态开始 */
         if (PA_ACCEPT_IDENT("else")) {
             irfn_push(&FN, IR_JMP, IRT_VOID, 0, lend, 0, 0, 0);
             irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lelse, 0, 0, 0);
             gen_stmt();
+            /* 两条路都终止，if 才终止；只有 then 终止（没有 else）时，
+             * 条件为假就从 else 落下来，整个 if 仍然可以落下。 */
+            PA_LAST_TERM = t1 && PA_LAST_TERM;
         } else {
             irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lelse, 0, 0, 0);
+            PA_LAST_TERM = 0;
         }
         mv_union_tmp();         /* 汇合：任一条路移走了就算移走 */
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
@@ -24461,6 +24586,7 @@ static void gen_stmt(void)
         scope_leave();
         (void)bnamed;
         (void)two;
+        PA_LAST_TERM = 0;       /* 循环可能零次执行：执行流能落到下一条 */
         return;
     }
     if (PA_ACCEPT_IDENT("while")) {
@@ -24488,6 +24614,7 @@ static void gen_stmt(void)
         NLOOP--;
         irfn_push(&FN, IR_JMP, IRT_VOID, 0, ltop, 0, 0, 0);
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        PA_LAST_TERM = 0;
         return;
     }
     if (PA_ACCEPT_IDENT("for")) {
@@ -24553,6 +24680,7 @@ static void gen_stmt(void)
                 irfn_push(&FN, IR_SETRSP, IRT_VOID, 0, SCOPE->vla_save, 0, 0, 0);
             irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
             scope_leave();
+            PA_LAST_TERM = 0;
             return;
         }
         irfn_push(&FN, IR_JMP, IRT_VOID, 0, lcont, 0, 0, 0);
@@ -24580,6 +24708,7 @@ static void gen_stmt(void)
             irfn_push(&FN, IR_SETRSP, IRT_VOID, 0, SCOPE->vla_save, 0, 0, 0);
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
         scope_leave();
+        PA_LAST_TERM = 0;
         return;
     }
     if (PA_ACCEPT_IDENT("do")) {
@@ -24609,12 +24738,17 @@ static void gen_stmt(void)
         pa_expect_ch(';');
         irfn_push(&FN, IR_BR, IRT_VOID, 0, c, ltop, lend, 0);
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        PA_LAST_TERM = 0;
         return;
     }
     if (PA_ACCEPT_IDENT("break")) {
         if (PA_IN_DEFER)
             pa_error("'break' is not allowed in a defer body");
         pa_expect_ch(';');
+        /* break/continue 是显式跳转：本语句不会落到下一条，catch 的收尾
+         * 检查要把它们当"已收尾"（`catch e { if (…) break; }` 在循环里
+         * 是合法的显式退出，不该再逼着写假 return）。 */
+        PA_LAST_TERM = 1;
         if (NLOOP > 0) {
             /* `for` 的 init 声明在自己的那一层作用域里：break 跳出整个循环，
              * 那层也要清理（LOOP_DFB + 0）。其它循环没有这一层，照旧 +1。 */
@@ -24630,6 +24764,7 @@ static void gen_stmt(void)
         if (PA_IN_DEFER)
             pa_error("'continue' is not allowed in a defer body");
         pa_expect_ch(';');
+        PA_LAST_TERM = 1;
         if (NLOOP > 0) {
             /* switch 不是 continue 的目标：跳过它，落到外层真正的循环上
              * （`for (…) { switch (i) { case 0: continue; } }` 里循环体那个块
@@ -25216,9 +25351,18 @@ static void pa_func_def(Sym *fn, Declarator *d)
             pa_error("形参太多：聚合按值返回还要多接一个隐藏形参（上限 16 个）");
         } else {
             u32 rs = irfn_vreg(&FN);
+            u32 ra = irfn_vreg(&FN);
+            u32 rv = irfn_vreg(&FN);
 
             FN.params[FN.nparams++] = rs;
-            CUR_SRET = rs;
+            /* C99 后端把形参按值存进各自的帧槽（`c6_st8(rbp + …, pN)`），
+             * 函数体里读形参走"取槽地址再 load"。隐藏的 sret 形参是**指针
+             * 值**，必须从槽里 load 出来再用：直接拿 rs 当地址会让 C99 生成
+             * 的 C 去 memcpy 到从未赋值的 R(rs)——j 就是 issue 1 的
+             * `rep movsb` 读空指针 / 段错误。 */
+            irfn_push(&FN, IR_ADDR, IRT_PTR, ra, 0, 0, 0, X64_SLOT(rs));
+            irfn_push(&FN, IR_LOAD, IRT_PTR, rv, ra, 0, 0, 0);
+            CUR_SRET = rv;
             CUR_SRET_ON = 1;
         }
     }
@@ -25240,6 +25384,9 @@ static void pa_func_def(Sym *fn, Declarator *d)
         FN.ops[FN.n - 1].narg = 0;
     }
     gen_block();
+    /* 函数体里最后一条是 return 是常事：这个状态属于"函数体"，不能漏给
+     * 外层（嵌套的函数字面量定义、函数体内的 catch 收尾检查）。 */
+    PA_LAST_TERM = 0;
     /* 引用过但整个函数里没有定义的标号：后端会把没 emit 的标签 id 当成
      * “还没回填”，跳 0 或上一代同 id 的偏移——静默跳飞，这里报出来
      * （GCC 同款约束；goto / &&label / asm goto 的标号都算）。 */
@@ -27338,8 +27485,12 @@ static void gen_decl_from_spec(u32 base)
         SAW_ALIAS = NULL;
         SAW_ASMNAME = NULL;
         /* `int!error x = 1;`：`!error` 只挂在函数声明符上
-         * （tests/errors/try.c6 的 test_fallible_not_a_function）。 */
-        if (PA_FALLIBLE && !d.is_func) {
+         * （tests/errors/try.c6 的 test_fallible_not_a_function）。
+         * 函数指针 / 闭包类型也是函数声明符的一种写法：`Ee!error (*fp)(int)`
+         * 在局部变量里本来就能过，全局/成员声明不能反而更严。 */
+        if (PA_FALLIBLE && !d.is_func && !ty_is_func(ty)
+            && !(ty_is_ptr(ty) && ty_is_func(ty_target(ty)))
+            && !ty_is_closure(ty, NULL)) {
             pa_error("'!error' requires a function declarator");
             PA_FALLIBLE = 0;
         }

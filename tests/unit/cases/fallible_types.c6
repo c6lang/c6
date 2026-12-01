@@ -1,0 +1,92 @@
+/* c6 单元回归：可失败函数返回**枚举**（issue 2）
+ *
+ * 以前 `Ee!error f()` 在几种声明形状上会报
+ * "'!error' requires a function declarator"：
+ *   * 枚举类型名还没定义（前向枚举）：`E5!error fwd(int);` 写在 `enum` 之前；
+ *   * 函数指针声明：`E3!error (*gfp)(int);`、结构体成员
+ *     `struct H { E3!error (*fp)(int); };`。
+ * 这些形状都不该报错：枚举在 c6c 里就是 int，可失败语义与 `int!error` 相同，
+ * 错误只能从 `err(id, …)` 出来。
+ *
+ * 退出码 0 = 全部通过。
+ */
+
+/* 前向枚举：E5 的定义在本文件后面。fwd 的定义只能先返回 int 字面量。 */
+E5!error fwd(int x);
+
+typedef enum { OK3 = 3, NO3 = 4 } E3;   /* 匿名 enum + typedef */
+enum E4 { E4_OK = 5, E4_BAD = 6 };      /* 带 tag 的 enum */
+
+typedef enum { OK5 = 5, BAD5 = 6 } E5;  /* 前向声明的真正定义 */
+
+E3!error f3(int x)
+{
+    if (x)
+        return err(NO3, "bad3");
+    return OK3;
+}
+
+E4!error f4(int x)
+{
+    if (x)
+        return err(E4_BAD, "bad4");
+    return E4_OK;
+}
+
+E5!error fwd(int x)
+{
+    if (x)
+        return err(9, "bad5");
+    return 5;
+}
+
+struct H { E3!error (*fp)(int); };
+
+static E3!error (*gfp)(int);
+
+static E3!error g3(int x)
+{
+    if (x)
+        return err(11, "g");
+    return OK3;
+}
+
+typedef E3!error (*HF)(int);
+
+static void!error probe(int *ok)
+{
+    *ok = 0;
+    E3 a = f3(0) catch e { *ok = 100 + e.id; };
+    if (a != OK3) { *ok = 1; return; }
+    E3 b = f3(1) catch e { *ok = (e.id == NO3) ? 10 : 200 + e.id; };
+    (void)b;
+    if (*ok != 10) return;
+    E4 c = f4(0) catch e { *ok = 300 + e.id; };
+    if (c != E4_OK) { *ok = 2; return; }
+    E4 d = f4(1) catch e { *ok = (e.id == E4_BAD) ? 11 : 400 + e.id; };
+    (void)d;
+    if (*ok != 11) return;
+    E5 f = fwd(0) catch e { *ok = 500 + e.id; };
+    if (f != OK5) { *ok = 3; return; }
+    E5 g = fwd(1) catch e { *ok = (e.id == 9) ? 12 : 600 + e.id; };
+    (void)g;
+    if (*ok != 12) return;
+    gfp = g3;
+    E3 h = gfp(0) catch e { *ok = 700 + e.id; };
+    if (h != OK3) { *ok = 4; return; }
+    struct H st = { g3 };
+    E3 i = st.fp(0) catch e { *ok = 800 + e.id; };
+    if (i != OK3) { *ok = 5; return; }
+    HF hf = g3;
+    E3 j = hf(0) catch e { *ok = 900 + e.id; };
+    if (j != OK3) { *ok = 6; return; }
+    *ok = 0;
+}
+
+int main(void)
+{
+    int ok = -1;
+
+    probe(&ok) catch e { return 20 + e.id; };
+    return ok;
+}

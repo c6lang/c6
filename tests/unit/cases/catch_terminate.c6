@@ -1,0 +1,111 @@
+/* c6 单元回归：catch 体的收尾检查（issue 4）
+ *
+ * 以前只要 catch 体最后一条不是 return/err()/goto 就报
+ * "'catch' body must end with ..."——连 void 函数里天然落到底、
+ * 或者 if/else 两条路都 return 的写法也要强加一个假 return。
+ * 现在的口径：
+ *   * void 函数：catch 体可以自然结束；
+ *   * 非 void 函数：控制流必须终止（if/else 都 return、goto 都算），
+ *     没有"必须最后一行字面是 return"的限制。
+ * 非 void 函数里"只 return 一条路"的 catch 仍然要报错——那条在
+ * tests/errors/try.c6 的 test_catch_falls_through 里单列。
+ *
+ * 这是普通程序（有 main），退出码 0 = 全部通过。
+ */
+
+static int!error fails(int x)
+{
+    if (x)
+        return err(x, "fail");
+    return 0;
+}
+
+/* void 函数：catch 体最后一句是普通赋值，允许自然落到底 */
+static void!error c_void_assign(int x, int *out)
+{
+    *out = -1;
+    fails(x) catch e { *out = e.id; };
+}
+
+/* void 函数：catch 体最后一句是嵌套块，终止信息要穿过 gen_block */
+static void!error c_void_block(int x, int *out)
+{
+    *out = -1;
+    fails(x) catch e { { *out = e.id; } };
+}
+
+/* void 函数：catch 体最后是循环（不是终止语句）也允许 */
+static void!error c_void_loop(int x, int *out)
+{
+    int i = 0;
+
+    *out = -1;
+    (void)fails(0) catch e { *out = e.id; };
+    fails(x) catch e { for (i = 0; i < 1; i++) *out = e.id; };
+}
+
+/* 非 void 函数：catch 体 if/else 两条路都 return，不需要额外的收尾 return */
+static int!error c_ifelse(int x)
+{
+    int v = fails(x) catch e { if (e.id == 5) return 1; else return 2; };
+
+    return v;
+}
+
+/* 非 void 函数：catch 体用 goto 跳出（也是终止路径） */
+static int!error c_goto(int x)
+{
+    int v = fails(x) catch e { goto bad; };
+
+    return v;
+bad:
+    return 7;
+}
+
+int main(void)
+{
+    int out = -9;
+
+    c_void_assign(0, &out) catch e { return 1; };
+    if (out != -1)
+        return 2;
+    c_void_assign(3, &out) catch e { return 3; };
+    if (out != 3)
+        return 4;
+
+    out = -9;
+    c_void_block(4, &out) catch e { return 5; };
+    if (out != 4)
+        return 6;
+
+    out = -9;
+    c_void_loop(6, &out) catch e { return 7; };
+    if (out != 6)
+        return 8;
+
+    {
+        int r = c_ifelse(5) catch e { return 9; };
+
+        if (r != 1)
+            return 10;
+    }
+    {
+        int r = c_ifelse(8) catch e { return 11; };
+
+        if (r != 2)
+            return 12;
+    }
+    {
+        int r = c_ifelse(0) catch e { return 13; };
+
+        if (r != 0)
+            return 14;
+    }
+    {
+        int r = c_goto(9) catch e { return 15; };
+
+        if (r != 7)
+            return 16;
+    }
+    return 0;
+}

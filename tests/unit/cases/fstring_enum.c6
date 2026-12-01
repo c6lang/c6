@@ -1,0 +1,36 @@
+/* c6 单元回归：f-string 里插值枚举成员（issue 6）
+ *
+ * 以前 `f"{E3.OK3}"` 报错：枚举成员在表达式里只有裸名走 SC_ENUMC 那条路，
+ * `类型名.成员` 会被当成"结构体成员访问"或未声明标识符。现在两种枚举写法
+ * 都要能直接插值：
+ *   * 带 tag 的 `enum E3 { OK3, … }` → `E3.OK3`；
+ *   * 匿名 `typedef enum { A, … } E4;` → `E4.A`（只有 typedef、没有 tag）。
+ *
+ * 这是普通程序（有 main），退出码 0 = 全部通过。
+ */
+#include <string.h>
+
+enum E3 { OK3 = 3, NO3 = 4 };
+typedef enum { A4 = 7, B4 = 8 } E4;
+
+int main(void)
+{
+    /* f".." 是借用缓冲：每个字面量都比较完再用，别同时留多个指针 */
+    if (strcmp(f"{E3.OK3}", "3") != 0)
+        return 1;
+    if (strcmp(f"{E3.NO3}", "4") != 0)
+        return 2;
+    if (strcmp(f"{E4.A4}", "7") != 0)
+        return 3;
+    if (strcmp(f"{E4.B4}", "8") != 0)
+        return 4;
+    if (strcmp(f"x={E3.OK3},y={E3.NO3}", "x=3,y=4") != 0)
+        return 5;
+
+    /* 成员值同时还是一个普通整数表达式：参与算术、和裸名一致 */
+    if (E3.OK3 + E3.NO3 != 7)
+        return 6;
+    if (E4.A4 != A4 || E4.B4 != B4)
+        return 7;
+    return 0;
+}

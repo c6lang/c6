@@ -1,0 +1,36 @@
+/* c6 自测：单段模块名（`module x;`）和"根目录单文件模块"
+ *
+ * 模块名以前只认 `a.b` 这种带点的写法，`module x;` 会被当成"顶层声明缺名字"。
+ * 这里钉住三件事：
+ *   * `module x;`（单段名字）本身能解析；
+ *   * 文件名（不含 .c6）和模块名一致时，作为独立翻译单元编得过、跑得起来；
+ *   * 模块里的名字仍然按模块加前缀，不污染外层。
+ *
+ * 运行（仓库根目录）：
+ *   cmake --build build --target selftest
+ * 或直接：
+ *   c6c -test tests/module_single.c6
+ */
+
+module module_single;
+
+/* 模块内定义，导出符号是 module_single__… 前缀 */
+int twice(int a)
+{
+    return a + a;
+}
+
+int counter = 3;
+
+test "单段模块名可解析" {
+    if (twice(21) != 42)
+        return err(1, "twice(21) != 42");
+}
+
+test "模块内全局量可用" {
+    if (counter != 3)
+        return err(2, "counter != 3");
+    counter++;
+    if (counter != 4)
+        return err(3, "counter++ 没生效");
+}

@@ -1,0 +1,109 @@
+#!/bin/sh
+# `-o` 的路径语义回归：目录只能给"只出文件"的模式，链接模式必须给文件。
+#
+# 口径（issue 7）：
+#   * 链接模式（默认，出可执行文件）的 `-o` 必须是**文件**路径。给一个已存在的
+#     目录（带不带尾斜杠都算）要退出 2 并报错，不能悄悄在目录里造文件、更不能
+#     把目录名当可执行文件写；
+#   * 目录不存在时不能替用户 `mkdir`，报"输出目录不存在"、退出 2；
+#   * `-c` / `-S` / `--emit-c` / `--emit-llvm` 允许 `-o` 给**已有目录**，
+#     产物名取输入文件的 basename（`hello.o` / `hello.s` / `hello.c` /
+#     `hello.ll`），这一条是正常路径，别在修 issue 7 时误伤。
+#
+# 运行：
+#   C6C=./build/c6c ./tests/out-flag.sh
+set -u
+
+C6C=${C6C:-./build/c6c}
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+TMPDIR="$WORK/tmp"
+export TMPDIR
+mkdir -p "$TMPDIR"
+
+pass=0
+fail=0
+ok() { pass=$((pass + 1)); echo "ok   $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1${2:+：$2}"; }
+
+cat > "$WORK/hello.c6" <<'EOF'
+int main(void) { return 0; }
+EOF
+mkdir -p "$WORK/outdir"
+
+# 1) 链接模式：-o 给已存在的目录（带/不带尾斜杠）→ 退出 2 + 明确诊断
+for arg in "$WORK/outdir" "$WORK/outdir/"; do
+    rm -rf "$WORK/outdir"
+    mkdir -p "$WORK/outdir"
+    "$C6C" -o "$arg" "$WORK/hello.c6" >"$WORK/o.log" 2>"$WORK/o.err"
+    rc=$?
+    if [ "$rc" = 2 ] && grep -q -- "-o 给目录只适用于 -c / -S / --emit-c / --emit-llvm" \
+            "$WORK/o.err"; then
+        ok "链接模式 -o 给目录（$(basename "$arg")）明确拒绝"
+    else
+        bad "链接模式 -o 给目录（$(basename "$arg")）" \
+            "退出码 $rc：$(cat "$WORK/o.err")$(cat "$WORK/o.log")"
+    fi
+    # 目录里不能多出任何东西（尤其不能把 hello 写成 hello 目录名）
+    if [ -z "$(ls -A "$WORK/outdir")" ]; then
+        ok "目录里没有留下输出（$(basename "$arg")）"
+    else
+        bad "目录里没有留下输出（$(basename "$arg")）" \
+            "多出：$(ls -A "$WORK/outdir")"
+    fi
+done
+
+# 2) 链接模式：-o 给不存在的目录 → 退出 2、报不存在、不创建目录
+"$C6C" -o "$WORK/newdir/" "$WORK/hello.c6" >"$WORK/n.log" 2>"$WORK/n.err"
+rc=$?
+if [ "$rc" = 2 ] && grep -q "输出目录 '$WORK/newdir/' 不存在" "$WORK/n.err"; then
+    ok "链接模式 -o 给不存在的目录报错"
+else
+    bad "链接模式 -o 给不存在的目录" "退出码 $rc：$(cat "$WORK/n.err")"
+fi
+if [ ! -e "$WORK/newdir" ]; then
+    ok "不替用户创建目录"
+else
+    bad "不替用户创建目录" "$WORK/newdir 被创建了"
+fi
+
+# 3) 只出文件的模式允许目录：-c / --emit-c / --emit-llvm
+for mode in -c --emit-c --emit-llvm; do
+    rm -rf "$WORK/outdir"
+    mkdir -p "$WORK/outdir"
+    "$C6C" "$mode" -o "$WORK/outdir" "$WORK/hello.c6" \
+        >"$WORK/d.log" 2>"$WORK/d.err"
+    rc=$?
+    case "$mode" in
+    -c) want="$WORK/outdir/hello.o" ;;
+    --emit-c) want="$WORK/outdir/hello.c" ;;
+    --emit-llvm) want="$WORK/outdir/hello.ll" ;;
+    esac
+    if [ "$rc" = 0 ] && [ -f "$want" ]; then
+        ok "$mode -o 给目录（落在 $(basename "$want")）"
+    else
+        bad "$mode -o 给目录" "退出码 $rc，缺 $(basename "$want")：$(cat "$WORK/d.err")"
+    fi
+done
+
+# 4) 不存在的目录对 -c 同样不创建（别只在链接模式修）
+"$C6C" -c -o "$WORK/newdir2/" "$WORK/hello.c6" >"$WORK/c.log" 2>"$WORK/c.err"
+rc=$?
+if [ "$rc" = 2 ] && grep -q "输出目录 '$WORK/newdir2/' 不存在" "$WORK/c.err" \
+   && [ ! -e "$WORK/newdir2" ]; then
+    ok "-c -o 给不存在的目录：报错且不创建"
+else
+    bad "-c -o 给不存在的目录" "退出码 $rc：$(cat "$WORK/c.err")"
+fi
+
+# 5) 正常路径：-o 给文件仍然出可执行文件、能跑
+"$C6C" -o "$WORK/hello" "$WORK/hello.c6" >"$WORK/h.log" 2>"$WORK/h.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -x "$WORK/hello" ] && "$WORK/hello"; then
+    ok "链接模式 -o 给文件（对照）"
+else
+    bad "链接模式 -o 给文件" "退出码 $rc：$(cat "$WORK/h.err")"
+fi
+
+echo "c6c -o 路径语义回归：通过 $pass / 失败 $fail"
+[ "$fail" -eq 0 ]

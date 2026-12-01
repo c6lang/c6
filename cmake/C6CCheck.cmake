@@ -43,6 +43,9 @@ c6c_target(hello
 # --- 2.2 前端 / 后端 / 命令行回归 ---
 c6c_target(runflag ENV C6C=${C6C_BIN} COMMAND ./tests/run-flag.sh)
 c6c_target(testflag ENV C6C=${C6C_BIN} COMMAND ./tests/test-flag.sh)
+# `-o` 的路径语义：链接模式必须给文件（给目录 / 不存在的目录都要报错且不留
+# 产物），只出文件的模式才允许给已有目录。issue 7 的回归。
+c6c_target(outflag ENV C6C=${C6C_BIN} COMMAND ./tests/out-flag.sh)
 c6c_target(ctest-c6c ENV C6C=${C6C_BIN} COMMAND ./tests/run.sh
   COMMENT "c6c: ctest-c6c（前端/后端回归，tests/run.sh）")
 
