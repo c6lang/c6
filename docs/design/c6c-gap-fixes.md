@@ -93,7 +93,7 @@ TCC=$PWD/c6c/build/c6c tests/run-errbase.sh         # 14 个行为用例全过
 - 查找顺序：`$C6_STDUB` → `./build/stdub` → `./stdub` → 与 c6c 同目录的 `stdub`；找不到给安装提示。
 - 透传退出码；`c6c --ub file.c6` 等价 `stdub file.c6`。
 - 验收：用自建 `build/tools/stdub`（或 `C6_STDUB`）跑安全样本/越界样本，退出码与直接调用一致；`--ub` 不产生 `.o`；文档更新 `docs/reference/cli.md`、`docs/ubcheck.md`。
-- 实现/验证（2026-12-02）：`src/main.c6` 用 `fork`/`execvp`（不经 shell）转交，`C6_STDUB` 指定时不再猜其它候选；`setup_self_dir` 之后、`parse_args` 之前识别 `argv[1]` 的 `--ub`/`-fub`。手工验收：safe `-W` rc0、oob rc1 且含 `UB-OOB`、目录递归 rc1、无文件 rc2、不存在文件 rc2、`C6_STDUB=/nonexistent` rc2、临时目录无 `.o`，与直接 `stdub` 退出码一致。自动化脚本 `c6c/tests/ub-check.sh` 与 CMake target 作为后续补强（本轮未落地，避免再并行 worker）。
+- 实现/验证（2026-12-02）：`src/main.c6` 用 `fork`/`execvp`（不经 shell）转交，`C6_STDUB` 指定时不再猜其它候选；`setup_self_dir` 之后、`parse_args` 之前识别 `argv[1]` 的 `--ub`/`-fub`。手工验收：safe `-W` rc0、oob rc1 且含 `UB-OOB`、目录递归 rc1、无文件 rc2、不存在文件 rc2、`C6_STDUB=/nonexistent` rc2、临时目录无 `.o`，与直接 `stdub` 退出码一致。自动化脚本 `c6c/tests/ub-check.sh` 已落地（`e796347`，8/8），CMake target `ubcli` 已注册（`4aff7f0`，`cmake --build build --target ubcli` 8/0）；阶段 2 的 `emitheader` target 同批注册（22/0）。
 
 ## 6. 提交与文档
 
