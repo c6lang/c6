@@ -62,6 +62,7 @@ typedef int64_t i64;
 #include "ld.c6"
 #include "ldr.c6"
 #include "ldscript.c6"
+#include "arlib.c6"
 #include "pm.c6"
 #include "main.c6"
 #include "ctu.c6"

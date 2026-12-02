@@ -1,0 +1,5 @@
+/* `-l` 回归的可执行文件 fixture（c6c/tests/lib-check.sh 用）：
+ * 和 lib_mod.c6 一起验证 ".o + libfoo.a → 可执行文件 → 跑出 0"。 */
+int lib_add(int a, int b);
+
+int main(void) { return lib_add(20, 22) - 42; }

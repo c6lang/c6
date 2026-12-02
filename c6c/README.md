@@ -70,7 +70,9 @@ CI 的 `no-tcc` 作业就是这条路的机器证据（构建完断言 `tcc/c6` 
 | `--emit-relocs` / `-pie` / `--no-dynamic-linker` | 保留重定位 / 静态 PIE（ET_DYN、无 `.dynamic`）/ 无解释器；内核 decompressor 用这一组 |
 | `-fhost-tools` / `-ffreestanding-kernel` | kbuild host 工具形态 / 编内核身份宏（隐含 `-nostdlib`，内核模式还忽略 C89 隐式 int 诊断与一批 gcc `-f*`/`-m*` 开关） |
 | `-Wp,-MMD,<文件>` / `-Wa,--version` / `-print-file-name=<名字>` | gcc 风格依赖文件 / GNU as 身份探针（`GNU assembler (GNU Binutils) 2.42`）/ gcc 风格文件查询（`include` 返回自带头目录绝对路径，其余原样打回） |
-| `-l<名字>` / `-fPIC` / `-W*` / `-z ...` / `--hash-style` / `--build-id` | kbuild 命令行兼容：收下不生效（常用 libc/libm 面由自带运行时提供，缺符号仍在链接期如实报错） |
+| `-L 目录` / `-l 名字` | 外部**静态**库：输入是 `.o` 的完整链接里按 `-L` 顺序（最后当前目录）找 `lib名字.a`，把成员全部展开后交给链接器（只支持 `.a`，只找到 `.so` 会明确报错；`-run` / `-c` 等源文件模式仍收下不生效）。见「链接」一节 |
+| `-pthread` | 预定义 `_REENTRANT`（`-D`/`-U` 仍可覆盖/取消）；线程与同步面由自带运行时 `lib/rt.c6` 提供，不链 `-lpthread` |
+| `-fPIC` / `-W*` / `-z ...` / `--hash-style` / `--build-id` | kbuild 命令行兼容：收下不生效（常用 libc/libm 面由自带运行时提供，缺符号仍在链接期如实报错） |
 
 ## 现状：四条验收
 
@@ -225,8 +227,33 @@ cc main.o lib.o -o prog && ./prog          # 交给系统链接器
   恰好一个 `.o` 带 TLS 时，链接器会把它的 `__c6_tls_img/len/delta` 抄给
   其它 `.o`（构造函数在运行时那侧，它得知道有 TLS 块要建）；两个以上就
   如实报错。
-* 不做：`.a` 静态库、段 GC、符号版本、调试信息重定位（`-shared` 出共享库
-  在下一节）。
+* 不做：段 GC、符号版本、调试信息重定位（`-shared` 出共享库在下一节）。
+
+外部**静态库**（`-L` / `-l`）走同一条链接路径：`src/arlib.c6` 先把 GNU `ar`
+归档拆成成员 `.o`（普通归档写到 `$TMPDIR` 下的临时文件、链接结束/失败都删掉；
+thin 归档直接用成员路径），再交给 `ld_link()`：
+
+```sh
+./c6c/build/c6c -c -nostdlib lib_mod.c6 -o lib_mod.o
+ar crs libfoo.a lib_mod.o
+./c6c/build/c6c lib_main.o -L. -lfoo -o prog     # 也认 -L . -l foo 与显式 libfoo.a
+```
+
+口径：
+
+* 只支持**静态** `.a`：只找到 `libfoo.so` 时明确报「只支持静态 .a」，找不到
+  时报出搜索过的目录，退出 2；
+* `-L` 按命令行顺序找，最后查当前目录；`-r` 部分链接仍由 `ldr.c6` 展开归档
+  并按需取成员，`-l` 在 `-r` 下也接；
+* 成员**全部**进链接（等价 `--whole-archive`）：一个库里两个成员定义同一个
+  强符号会报「重复定义」——这是最小实现的已知口径，等 ld.c6 有按需取成员的
+  能力再改；
+* 源文件直接出 ELF 的模式（`-c` / `-run` / 默认）里 `-l` 仍「收下不生效」
+  （`-lm` 兼容；libc/libm 常用面由自带运行时提供）。
+
+回归：`cmake --build build --target libcheck`（19 项：真链真跑 / `-L`/`-l`
+分开写 / `-L` 顺序 / 只有 `.so` 拒绝 / 缺库 / thin 归档 / 显式 `.a` / 重复
+定义口径 / 临时文件清理 / `-pthread` 的宏与 `-D`、`-U` 先后语义）。
 
 回归：`cmake --build build --target ldcheck`（纯自足两个 `.o` / 真实规模的 `rt.o` 564 条
 重定位 / 构造函数顺序 / 跨 `.o` TLS / 缺符号报错 / `readelf` 结构核对）。

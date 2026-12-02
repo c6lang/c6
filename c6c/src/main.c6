@@ -11,6 +11,9 @@
 
 #define MAX_INC 32
 #define MAX_DEF 64
+/* 外部静态库：-L 目录与 -l 名字各留 32 个（够 kbuild / 普通项目用） */
+#define MAX_LIBDIR 32
+#define MAX_LIB 32
 /* 一次运行能收的源文件上限：`-emit-errbase` 要把仓库里所有模块文件
  * （当前 409 个）一次性喂进来，256 不够。 */
 #define MAX_SRC 1024
@@ -41,6 +44,16 @@ typedef struct Opts {
      * push_defines_at：`-D` 只作用于它后面的文件） */
     int fdefs[MAX_SRC];
     int fundefs[MAX_SRC];
+    /* 外部静态库：`-L<目录>` / `-l<名字>`，按命令行出现顺序记录。
+     * 只在 M_LINK（输入是 .o/.a）里生效；源文件直接出 ELF 的那条路没有
+     * 中间 .o，`-l` 照旧"收下不生效"（见 usage 与 docs/reference/cli.md）。 */
+    const char *libdirs[MAX_LIBDIR];
+    int nlibdirs;
+    const char *libs[MAX_LIB];
+    int nlibs;
+    /* `-pthread`：预定义 `_REENTRANT`。c6c 的线程/同步面由 lib/rt.c6 提供，
+     * 不会去链 -lpthread（也没有动态库概念），所以这里只影响宏。 */
+    int pthread;
     /* -emit-errbase[=FILE]：写钉号表就停（是模式，不是开关） */
     const char *emit_errbase;
     /* -emit-header FILE / -emit-header=FILE：-c 时额外写普通 C 头文件 */
@@ -214,7 +227,12 @@ static void usage(FILE *fp)
         "  --emit-relocs        保留重定位（内核 decompressor；-Wl, 同义写法也认）\n"
         "  -pie|--pie           静态 PIE（ET_DYN；配 --no-dynamic-linker）\n"
         "  -Wl,--allow-undefined 未定义符号按 0 处理（只打一条警告）\n"
-        "  -l<名字>            收下但不生效（libc/libm 由自带运行时提供）\n"
+        "  -pthread            预定义 _REENTRANT（线程能力由自带运行时提供，\n"
+        "                       不链 -lpthread；任何模式都接受）\n"
+        "  -L 目录              静态库搜索目录（只用于 .o/.a 链接模式；可多次，\n"
+        "                       按命令行顺序找 lib名字.a）\n"
+        "  -l 名字              链接静态库 lib名字.a（只支持 .a；链接模式下把成员\n"
+        "                       全部拉进链接，源文件直接出 ELF 时照旧不生效）\n"
         "  -m elf_i386           32 位链接整个交给系统 ld（elf_x86_64 走内置）\n"
         "  -s|--strip-debug|--strip-all  strip 类开关：收下不生效\n"
         "  -ggdb*|-g3|-gdwarf*  DWARF 变体：收下不生效（真正调试信息用 -g）\n"
@@ -689,6 +707,13 @@ static void push_defines_at(int ndefs, int nundefs)
         n += (size_t)snprintf(buf + n, cap - n, "#define __STDC_VERSION__ 201112L\n");
     else if (O.std == 0)
         n += (size_t)snprintf(buf + n, cap - n, "#define __STDC_VERSION__ 199901L\n");
+    /* `-pthread`：gcc 的语义是"预定义 _REENTRANT"，不是链 libpthread。
+     * c6c 的线程/同步面由自带 lib/rt.c6 提供，所以只给宏。放在用户 -D/-U
+     * 之前，并且只在没定义过时定义：`-D_REENTRANT=0` 仍能覆盖它，
+     * `-U_REENTRANT` 仍能取消它（`-D`/`-U` 按出现位置作用于后面的文件）。 */
+    if (O.pthread)
+        n += (size_t)snprintf(buf + n, cap - n,
+                              "#ifndef _REENTRANT\n#define _REENTRANT 1\n#endif\n");
     /* `-ffreestanding-kernel`：只在这一条路径上给编译器身份宏。
      *
      * 内核 include/linux/compiler_types.h 的分派是
@@ -1120,12 +1145,51 @@ for (i = 1; i < argc; i++) {
             /* 位置无关代码：native 后端一直是位置无关的（见上面 shared 那条
              * 注释），所以这里收下就够——别让 `-fPIC` 落进未知选项把构建打死。 */
             continue;
-        } else if (strncmp(a, "-l", 2) == 0 && a[2] != 0) {
-            /* `-l<name>`（`-lm` 最常见）：c6c 的产物是静态的，没有动态库可依赖，
-             * 所以这一项**收下但不生效**——libc/libm 的常用面由 c6c/lib/rt.c6
-             * 自带（数学函数那一节从 sqrt 到 hypot 都有，std 的用例就是按
-             * "静态链接也有 libm"这个前提写的）。真的少了某个符号，链接期会
-             * 如实报「未定义的符号」，不会因为收下 `-lm` 而变成运行时炸。 */
+        } else if (strcmp(a, "-pthread") == 0) {
+            /* gcc 的 `-pthread` 是"编译期预定义 _REENTRANT + 链接期 -lpthread"。
+             * c6c 的线程/同步面由 lib/rt.c6 自带（clone + futex，不走 libc），
+             * 所以这里只记开关、在 push_defines_at 里补宏；任何模式都接受，
+             * 免得 `-pthread` 落进未知选项把构建打死。 */
+            O.pthread = 1;
+            continue;
+        } else if (strncmp(a, "-L", 2) == 0) {
+            /* `-L<目录>` 或 `-L <目录>`：静态库搜索目录，可多次。只在
+             * M_LINK 里用来找 lib<名字>.a；其它模式收下不影响产物。 */
+            const char *dir = a + 2;
+
+            if (!dir[0]) {
+                if (i + 1 >= argc) {
+                    diag_error_plain("-L 后面缺目录");
+                    return -1;
+                }
+                dir = argv[++i];
+            }
+            if (O.nlibdirs >= MAX_LIBDIR) {
+                diag_error_plain("-L 目录太多（上限 %d）", MAX_LIBDIR);
+                return -1;
+            }
+            O.libdirs[O.nlibdirs++] = dir;
+            continue;
+        } else if (strncmp(a, "-l", 2) == 0) {
+            /* `-l<名字>`（`-lm` 最常见）与分开写的 `-l <名字>` 都收。
+             * 完整链接（输入是 .o/.a）时按 -L 顺序找 lib<名字>.a 并展开成员
+             * （见 src/arlib.c6）；源文件直接出 ELF / -c / -E 这些模式没有
+             * 中间 .o，仍然照旧"收下不生效"——libc/libm 的常用面由
+             * c6c/lib/rt.c6 自带。真的少了符号，链接期会如实报「未定义」。 */
+            const char *lib = a + 2;
+
+            if (!lib[0]) {
+                if (i + 1 >= argc) {
+                    diag_error_plain("-l 后面缺库名");
+                    return -1;
+                }
+                lib = argv[++i];
+            }
+            if (O.nlibs >= MAX_LIB) {
+                diag_error_plain("-l 库太多（上限 %d）", MAX_LIB);
+                return -1;
+            }
+            O.libs[O.nlibs++] = lib;
             continue;
         } else if (strcmp(a, "-fomit-frame-pointer") == 0 ||
                    strcmp(a, "-fno-omit-frame-pointer") == 0) {
@@ -1721,8 +1785,36 @@ int main(int argc, char **argv)
         ld_set_allow_undef(O.allow_undef);
         ld_set_dynamic(O.dyn_link);
         ld_set_shared(O.so_out);
-        for (i = 0; i < O.nfiles && n < MAX_SRC; i++)
-            files[n++] = O.files[i];
+        /* 输入：`.o` 原样；`.a` 展开成成员 .o（`-r` 例外——ldr.c6 自己会
+         * 展开并按需取成员，那条路不能全拉，否则内核 vmlinux.a 会撞重复
+         * 定义）。外部 `-l` 库放在所有用户输入之后，等价 GNU ld 里 `-l`
+         * 出现在这个位置；c6c 的符号收集不依赖顺序，统一放后面最简单。 */
+        for (i = 0; i < O.nfiles; i++) {
+            const char *f = O.files[i];
+            size_t flen = strlen(f);
+
+            if (n >= MAX_SRC) {
+                fprintf(stderr, "c6c: 链接输入太多（上限 %d）\n", MAX_SRC);
+                arlib_cleanup();
+                return 2;
+            }
+            if (!O.partial && flen > 2 && f[flen - 2] == '.'
+                && f[flen - 1] == 'a') {
+                if (arlib_expand(f, files, &n, MAX_SRC)) {
+                    arlib_cleanup();
+                    return 2;
+                }
+            } else {
+                files[n++] = f;
+            }
+        }
+        for (i = 0; i < O.nlibs; i++) {
+            if (arlib_expand_lib(O.libs[i], O.libdirs, O.nlibdirs,
+                                 files, &n, MAX_SRC)) {
+                arlib_cleanup();
+                return 2;
+            }
+        }
         /* 模块 .o（--emit-iface 产物）里的 err()/libc 调用留给最终链接的
          * 运行时；看到标记就按 allow-undefined 处理，普通 .o 不受影响。 */
         for (i = 0; i < n; i++) {
@@ -1793,15 +1885,24 @@ int main(int argc, char **argv)
                     }
                     rc = ld_link(files, n, out);
                     unlink(tmpl);
+                    arlib_cleanup();
                     return rc;
                 }
             }
         }
-        if (O.ld_script_set && C6C_LD_SCRIPT)
-            return ld_script_link(files, n, out, C6C_LD_SCRIPT);
-        if (O.partial)
-            return ld_partial(files, n, out);
-        return ld_link(files, n, out);
+        if (O.ld_script_set && C6C_LD_SCRIPT) {
+            rc = ld_script_link(files, n, out, C6C_LD_SCRIPT);
+            arlib_cleanup();
+            return rc;
+        }
+        if (O.partial) {
+            rc = ld_partial(files, n, out);
+            arlib_cleanup();
+            return rc;
+        }
+        rc = ld_link(files, n, out);
+        arlib_cleanup();
+        return rc;
     }
     case M_OBJ:
     case M_EXE:

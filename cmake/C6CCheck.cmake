@@ -62,6 +62,10 @@ c6c_target(objcheck ENV C6C=${C6C_BIN} COMMAND ./tests/obj-check.sh)
 c6c_target(stage1check ENV C6C=${C6C_BIN} SRC=${C6C_DIR}/src/c6c.c6
   COMMAND ./tests/stage1-check.sh)
 c6c_target(ldcheck ENV C6C=${C6C_BIN} COMMAND ./tests/ld-check.sh)
+# 外部静态库（`-L` / `-l` / 显式 `.a`）与 `-pthread`：真编 .o → ar 成 .a →
+# 链接运行；缺库 / 只有 .so / thin 归档 / 全成员进链接的重复定义 / 临时文件
+# 清理都各有一条用例（见 tests/lib-check.sh 顶部的口径）。
+c6c_target(libcheck ENV C6C=${C6C_BIN} COMMAND ./tests/lib-check.sh)
 c6c_target(dyncheck ENV C6C=${C6C_BIN} COMMAND ./tests/dyn-check.sh)
 c6c_target(sharedcheck ENV C6C=${C6C_BIN} COMMAND ./tests/shared-check.sh)
 # printf 的口径（宽度/精度/标志/%x/%g/舍入/-0.0）：同一份矩阵用宿主 cc 与 c6c

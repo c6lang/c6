@@ -1,0 +1,436 @@
+/* arlib.c6 —— GNU `ar` 归档展开：给完整链接（ld_link）补 `.a` / `-l` 支持
+ *
+ * 为什么单独一层：ld.c6 只认 ELF64 ET_REL（一个输入一次 ld_load），ldr.c6
+ * 管 `-r` 部分链接（自己展开归档、按需取成员）。这两条路都不适合"完整
+ * 链接 + 外部静态库"，所以这里只做最薄的一层：把归档拆成一串成员 .o 的
+ * 路径，符号解析/重定位仍旧原样交给 ld_link()。
+ *
+ * 支持两种 GNU ar 形态：
+ *   * 普通归档（`!<arch>\n`，`ar crs` 的默认产物）：成员数据内嵌，逐个写到
+ *     $TMPDIR（缺省 /tmp）下的临时 .o，链接结束由 arlib_cleanup() 删掉；
+ *   * thin 归档（`!<thin>\n`，`ar crsT`，kbuild 的 vmlinux.a）：成员是外部
+ *     文件路径（相对归档所在目录，也接受已是可访问路径的写法），直接返回
+ *     路径，不复制、不删除。
+ *
+ * 取舍：**所有成员都进链接**（等价 GNU ld 的 --whole-archive），不做按需
+ * 符号选择。好处是不用碰 ld.c6 的符号解析，代价是：
+ *   * 库内两个成员定义同一个强符号会报「重复定义」（GNU ld 只在按需拉到
+ *     同一个符号时才报）；
+ *   * 只为用一个符号也会把整包拉进产物，可执行文件会偏大。
+ * 按需取成员留给 ldr.c6（`-r`）那条路：它面向内核的 vmlinux.a（几千个成员，
+ * 全拉会撞重复定义），`-l` 面向普通的小静态库，两种口径是有意分开的。
+ *
+ * 名字写法（GNU ar 的四种成员头）：
+ *   * `name/`                  —— 短名，剥掉结尾的 `/`；
+ *   * `/` / `//`               —— 符号索引 / 长名字表，跳过；
+ *   * `/123`                   —— 长名字表里的偏移；
+ *   * `#1/12`                  —— BSD 格式，名字是成员数据开头的 N 字节。
+ *
+ * 本文件是 c6c 自己的源码，会被 c6c 自举编译：所有局部变量声明时初始化
+ * （c6 的硬规则），不要用未声明函数。
+ */
+
+/* 一个进程序列化展开多个库，临时文件总量上限（远大于链接输入上限） */
+#define ARLIB_MAXTMP 4096
+
+static char *ARLIB_TMP[ARLIB_MAXTMP];              /* 每个成员的路径 */
+static unsigned char ARLIB_TMP_OWN[ARLIB_MAXTMP];  /* 1 = 临时文件，要 unlink */
+static int ARLIB_NTMP;
+
+/* 记一条成员路径。临时文件成员 is_tmp=1（链接结束要 unlink）。
+ * 成败都返回 0/-1；路径所有权交给本文件（失败时调用者自己释放）。 */
+static int arlib_add_path(char *path, int is_tmp)
+{
+    if (ARLIB_NTMP >= ARLIB_MAXTMP) {
+        fprintf(stderr, "c6c: 归档成员太多（上限 %d）\n", ARLIB_MAXTMP);
+        return -1;
+    }
+    ARLIB_TMP[ARLIB_NTMP] = path;
+    ARLIB_TMP_OWN[ARLIB_NTMP] = (unsigned char)(is_tmp ? 1 : 0);
+    ARLIB_NTMP++;
+    return 0;
+}
+
+/* 链接结束/失败都要调：删掉本次展开写的临时成员文件并释放路径。
+ * 重复调用无害（清完把计数归零）。 */
+static void arlib_cleanup(void)
+{
+    int i = 0;
+
+    for (i = 0; i < ARLIB_NTMP; i++) {
+        if (!ARLIB_TMP[i])
+            continue;
+        if (ARLIB_TMP_OWN[i])
+            unlink(ARLIB_TMP[i]);
+        free(ARLIB_TMP[i]);
+        ARLIB_TMP[i] = NULL;
+        ARLIB_TMP_OWN[i] = 0;
+    }
+    ARLIB_NTMP = 0;
+}
+
+/* 1 = 是 GNU ar 归档（*thin 区分普通/ thin），0 = 不是或读不了。 */
+static int arlib_is_ar(const char *path, int *thin)
+{
+    FILE *f = NULL;
+    char m[8] = {0};
+    size_t got = 0;
+
+    *thin = 0;
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    got = fread(m, 1, 8, f);
+    fclose(f);
+    if (got < 8)
+        return 0;
+    if (memcmp(m, "!<thin>", 7) == 0) {
+        *thin = 1;
+        return 1;
+    }
+    if (memcmp(m, "!<arch>", 7) == 0)
+        return 1;
+    return 0;
+}
+
+/* 成员头第 48..57 字节是 ASCII 十进制大小（可能带前导空格）。 */
+static unsigned int arlib_size(const char *h)
+{
+    unsigned int v = 0;
+    int i = 0;
+
+    for (i = 48; i < 58; i++) {
+        if (h[i] >= '0' && h[i] <= '9')
+            v = v * 10u + (unsigned int)(h[i] - '0');
+        else if (h[i] == ' ')
+            continue;
+        else
+            break;
+    }
+    return v;
+}
+
+/* 归档所在目录（带结尾 '/'）；没有目录部分就写空串（= 当前目录）。 */
+static void arlib_dirname(const char *path, char *dir, size_t cap)
+{
+    const char *sl = strrchr(path, '/');
+    size_t n = 0;
+
+    dir[0] = 0;
+    if (!sl)
+        return;
+    n = (size_t)(sl - path) + 1u;
+    if (n >= cap)
+        n = cap - 1u;
+    memcpy(dir, path, n);
+    dir[n] = 0;
+}
+
+/* 把一段成员数据写到临时 .o，成功时 *outp = malloc 出来的路径。 */
+static int arlib_write_member(const char *data, unsigned int size, char **outp)
+{
+    const char *tmpdir = getenv("TMPDIR");
+    char tmpl[1024] = {0};
+    char *path = NULL;
+    unsigned int off = 0;
+    int fd = -1;
+
+    if (!tmpdir || !tmpdir[0])
+        tmpdir = "/tmp";
+    snprintf(tmpl, sizeof(tmpl), "%s/c6c-ar-XXXXXX", tmpdir);
+    fd = mkstemp(tmpl);
+    if (fd < 0) {
+        fprintf(stderr, "c6c: 建临时文件失败：%s\n", tmpl);
+        return -1;
+    }
+    while (off < size) {
+        long w = write(fd, data + off, (size_t)(size - off));
+
+        if (w <= 0) {
+            fprintf(stderr, "c6c: 写临时文件失败：%s\n", tmpl);
+            close(fd);
+            unlink(tmpl);
+            return -1;
+        }
+        off += (unsigned int)w;
+    }
+    close(fd);
+    path = (char *)malloc(strlen(tmpl) + 1u);
+    if (!path) {
+        unlink(tmpl);
+        return -1;
+    }
+    strcpy(path, tmpl);
+    *outp = path;
+    return 0;
+}
+
+/* 展开一个归档：成员路径追加到 out[*pn]，最多 max 个。
+ * 返回 0 成功；-1 失败（诊断已打到 stderr）。 */
+static int arlib_expand(const char *path, const char **out, int *pn, int max)
+{
+    FILE *f = NULL;
+    long szl = 0;
+    unsigned int len = 0;
+    unsigned int p = 0;
+    char *img = NULL;
+    char dir[1024] = {0};
+    char *nt = NULL;            /* `//` 长名字表的内容 */
+    unsigned int ntlen = 0;
+    int thin = 0;
+    int rc = 0;
+
+    if (access(path, R_OK) != 0) {
+        fprintf(stderr, "c6c: 打不开归档 '%s'\n", path);
+        return -1;
+    }
+    if (!arlib_is_ar(path, &thin)) {
+        fprintf(stderr, "c6c: '%s' 不是 GNU ar 归档"
+                        "（既没有 !<arch> 也没有 !<thin> 魔数）\n", path);
+        return -1;
+    }
+    f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "c6c: 打不开归档 '%s'\n", path);
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (szl = ftell(f)) <= 0
+        || fseek(f, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "c6c: 读不了归档 '%s'\n", path);
+        fclose(f);
+        return -1;
+    }
+    len = (unsigned int)szl;
+    img = (char *)malloc((size_t)len);
+    if (!img) {
+        fclose(f);
+        return -1;
+    }
+    if (fread(img, 1, len, f) != len) {
+        fprintf(stderr, "c6c: 读 '%s' 不完整\n", path);
+        free(img);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    arlib_dirname(path, dir, sizeof(dir));
+
+    p = 8u;                     /* 跳过 `!<arch>\n` / `!<thin>\n` */
+    while (p + 60u <= len) {
+        const char *h = img + p;
+        unsigned int mtotal = 0;   /* 成员头里的大小：含 BSD 名字字节 */
+        unsigned int msize = 0;    /* 真正的成员数据长度 */
+        unsigned int dataoff = 60u;
+        char name[1024] = {0};
+        int special = 0;        /* `//` / `/`：数据在归档里，跳过 */
+        int embedded = 0;
+
+        if (h[58] != '`' || h[59] != '\n') {
+            fprintf(stderr, "c6c: 归档 '%s' 的成员头损坏（偏移 %u）\n",
+                    path, (unsigned)p);
+            rc = -1;
+            break;
+        }
+        mtotal = arlib_size(h);
+        msize = mtotal;
+
+        if (h[0] == '/' && h[1] == '/') {
+            /* 长名字表：后面的 `/偏移` 从这里取名字 */
+            special = 1;
+            nt = (char *)(h + 60);
+            ntlen = mtotal;
+        } else if (h[0] == '/' && h[1] == 'S') {
+            /* 64 位符号索引 `/SYM64/`（超过 4 GB 的归档才有）：跳过 */
+            special = 1;
+        } else if (h[0] == '/' && (h[1] == ' ' || h[1] == 0)) {
+            /* 符号索引（GNU/SVR4）：链接时不用，符号从成员里重新收集 */
+            special = 1;
+        } else if (h[0] == '/' && h[1] >= '0' && h[1] <= '9') {
+            unsigned int noff = (unsigned int)atoi(h + 1);
+            unsigned int z = 0;
+
+            if (nt && noff < ntlen) {
+                while (noff + z < ntlen && nt[noff + z]
+                       && nt[noff + z] != '\n' && z + 1u < sizeof(name)) {
+                    name[z] = nt[noff + z];
+                    z++;
+                }
+                name[z] = 0;
+                if (z && name[z - 1] == '/')
+                    name[z - 1] = 0;
+            }
+        } else if (h[0] == '#' && h[1] == '1' && h[2] == '/') {
+            /* BSD ar：名字是数据开头的 N 字节 */
+            unsigned int nlen = (unsigned int)atoi(h + 3);
+            unsigned int z = 0;
+
+            if (60u + nlen > mtotal) {
+                fprintf(stderr, "c6c: 归档 '%s' 的 BSD 成员名长度越界（偏移 %u）\n",
+                        path, (unsigned)p);
+                rc = -1;
+                break;
+            }
+            while (z < nlen && h[60u + z] && z + 1u < sizeof(name)) {
+                name[z] = h[60u + z];
+                z++;
+            }
+            name[z] = 0;
+            dataoff = 60u + nlen;
+            msize = mtotal - nlen;
+        } else {
+            unsigned int z = 0;
+
+            while (z < 16u && h[z] && h[z] != ' ' && h[z] != '/') {
+                if (z + 1u < sizeof(name))
+                    name[z] = h[z];
+                z++;
+            }
+            name[z] = 0;
+        }
+
+        /* thin 里只有 `//` / `/` / `/SYM64/` 的数据是内嵌的；普通归档
+         * 每个成员的数据都在归档里。 */
+        embedded = (!thin || special) ? 1 : 0;
+        if (!special) {
+            if (*pn >= max) {
+                fprintf(stderr, "c6c: 链接输入太多（上限 %d），"
+                                "无法再展开归档 '%s' 的成员\n", max, path);
+                rc = -1;
+                break;
+            }
+            if (thin) {
+                char full[2048] = {0};
+                char *cp = NULL;
+
+                /* 成员名可能是相对归档目录的路径，也可能本身就是个可访问
+                 * 的路径（`ar crsT lib.a /abs/a.o`）。 */
+                if (name[0] == '/' || access(name, R_OK) == 0)
+                    snprintf(full, sizeof(full), "%s", name);
+                else
+                    snprintf(full, sizeof(full), "%s%s", dir, name);
+                if (access(full, R_OK) != 0) {
+                    fprintf(stderr, "c6c: thin 归档成员不存在：'%s'（来自 %s）\n",
+                            full, path);
+                    rc = -1;
+                    break;
+                }
+                cp = (char *)malloc(strlen(full) + 1u);
+                if (!cp) {
+                    rc = -1;
+                    break;
+                }
+                strcpy(cp, full);
+                if (arlib_add_path(cp, 0)) {
+                    free(cp);
+                    rc = -1;
+                    break;
+                }
+            } else {
+                char *tp = NULL;
+
+                if (arlib_write_member(h + dataoff, msize, &tp)) {
+                    rc = -1;
+                    break;
+                }
+                if (arlib_add_path(tp, 1)) {
+                    unlink(tp);
+                    free(tp);
+                    rc = -1;
+                    break;
+                }
+            }
+            out[(*pn)++] = ARLIB_TMP[ARLIB_NTMP - 1];
+        }
+
+        /* thin 的成员数据不内嵌，头里只留真实文件大小，只前进 60 字节。 */
+        p += 60u + (embedded ? mtotal : 0u);
+        if (p & 1u)
+            p++;
+    }
+    free(img);
+    return rc;
+}
+
+/* 拼 `dir/lib<name>.a`（dir 为空 / "." 就是当前目录）。 */
+static void arlib_path_join(const char *dir, const char *leaf, char *out, size_t cap)
+{
+    out[0] = 0;
+    if (!dir || !dir[0] || strcmp(dir, ".") == 0) {
+        snprintf(out, cap, "%s", leaf);
+        return;
+    }
+    snprintf(out, cap, "%s%s%s", dir,
+             dir[strlen(dir) - 1] == '/' ? "" : "/", leaf);
+}
+
+/* 按 -L 出现顺序（最后是当前目录）找 lib<name>.a。
+ * 只找到 .so 时明确拒绝——c6c 没有动态链接输入这条路。
+ * 成功把路径写进 found 返回 0；失败打诊断返回 -1。 */
+static int arlib_find(const char *name, const char **dirs, int ndirs,
+                      char *found, size_t cap)
+{
+    char tried[2048] = {0};
+    char so_path[2048] = {0};
+    size_t tpos = 0;
+    int i = 0;
+    int have_so = 0;
+
+    found[0] = 0;
+    so_path[0] = 0;
+    for (i = 0; i <= ndirs; i++) {
+        const char *dir = (i < ndirs) ? dirs[i] : ".";
+        char leaf[1024] = {0};
+        char apath[2048] = {0};
+        char spath[2048] = {0};
+        const char *shown = dir;
+        size_t r = 0;
+
+        if (!shown || !shown[0])
+            shown = ".";
+        /* 诊断里列出实际搜过的目录（引号包住路径，空目录显示为 "."） */
+        if (tpos + 1u < sizeof(tried)) {
+            r = (size_t)snprintf(tried + tpos, sizeof(tried) - tpos, "%s%s",
+                                 tpos ? " " : "", shown);
+            if (r > 0)
+                tpos += r;
+        }
+        snprintf(leaf, sizeof(leaf), "lib%s.a", name);
+        arlib_path_join(shown, leaf, apath, sizeof(apath));
+        if (access(apath, R_OK) == 0) {
+            snprintf(found, cap, "%s", apath);
+            return 0;
+        }
+        if (!have_so) {
+            snprintf(leaf, sizeof(leaf), "lib%s.so", name);
+            arlib_path_join(shown, leaf, spath, sizeof(spath));
+            if (access(spath, R_OK) == 0) {
+                have_so = 1;
+                snprintf(so_path, sizeof(so_path), "%s", spath);
+            }
+        }
+    }
+    if (have_so) {
+        fprintf(stderr, "c6c: 找到动态库 '%s'，但没有静态库 lib%s.a；"
+                        "c6c 只支持静态 .a 链接（-L 目录：%s）\n",
+                so_path, name, tried);
+        return -1;
+    }
+    fprintf(stderr, "c6c: 找不到库 -l%s（找的是 lib%s.a；-L 目录：%s）\n",
+            name, name, tried);
+    return -1;
+}
+
+/* `-l<name>` 一步到位：找库 + 展开成员。 */
+static int arlib_expand_lib(const char *name, const char **dirs, int ndirs,
+                            const char **out, int *pn, int max)
+{
+    char path[2048] = {0};
+
+    if (!name || !name[0]) {
+        fprintf(stderr, "c6c: -l 后面缺库名\n");
+        return -1;
+    }
+    if (arlib_find(name, dirs, ndirs, path, sizeof(path)))
+        return -1;
+    return arlib_expand(path, out, pn, max);
+}

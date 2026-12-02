@@ -104,7 +104,7 @@ c6c 的类型系统只把 `const` 记在**对象**上（`int *const p`），基�
 | `-E` | 只预处理 |
 | `-g` / `-O0..3` | 调试信息 / 优化 |
 | `-b` | 边界检查（不能与 `async` 同用，C67） |
-| `-pthread` | **仅 tcc 形态**（`-D_REENTRANT` + `-lpthread`）；c6c 不认，实测报「未知选项 '-pthread'」（`main.c6:1100-1123` 兜底），pthread 能力由自带运行时提供 |
+| `-pthread` | c6c 与 tcc 形态都接受：c6c 只预定义 `_REENTRANT`（用 `#ifndef` 保护，`-D_REENTRANT=0` 能覆盖、`-U_REENTRANT` 能取消；任何模式都接受），线程/同步面由自带运行时 `lib/rt.c6`（clone + futex）提供，**不会**去链 `-lpthread`；tcc 形态是 `-D_REENTRANT + -lpthread`。依据 `push_defines_at()`、`tests/lib-check.sh` |
 | `-std=c99` 等 | 只影响被编译的 C 语言；`-std=c6` 是错误（后缀才是开关） |
 | `--emit-iface=路径` / `--use-iface` / `--iface-dir=目录` | 仅配 `-c`：额外写声明式模块接口 `.c6i`（无函数体/test 块）/ `import a.b;` 改找 `a/b.c6i` / 接口的附加搜索目录（等价一个 `-I`）。依据 `main.c6:909-920`、`usage()` |
 | `--emit-ctu` | 第三个文本后端：per-TU C，一个输入出一个 `.c`，模式定了之后 `-c` 不改回去（依据 `main.c6:805-811`、`ctu.c6`） |
@@ -116,7 +116,8 @@ c6c 的类型系统只把 `const` 记在**对象**上（`int *const p`），基�
 | `--whole-archive` / `--no-whole-archive` / `-u <符号>`（`--undefined[=符号]`） | 逐文件控制 `.a` 成员是否全进链接（记录在 `C6C_WHOLE[]`，`main.c6:1172-1176`）/ 把符号记为外部引用（不认识的 `-Wl,...` 会直接报错，不会静默吞掉；`main.c6:836-843,1084-1095`） |
 | `--emit-relocs` / `-pie`（或 `--pie`）/ `--no-dynamic-linker` | 保留重定位（内核 decompressor）/ 静态 PIE（ET_DYN、无 `.dynamic`）/ 无解释器；依据 `main.c6:821-832`、`src/ldscript.c6` |
 | `-fhost-tools` / `-ffreestanding-kernel` | kbuild host 工具形态（预定义 `__must_be_array`）/ 编内核身份宏（隐含 `-nostdlib`，忽略 C89 隐式 int 诊断与一批 gcc `-f*`/`-m*` 开关）；依据 `main.c6:861-865,1050-1061,1112-1120` |
-| `-shared` / `-nostdlib` / `-Wl,--dynamic` / `-Wl,--allow-undefined` / `-fPIC` / `-l<名字>` / `-z ...` / `--hash-style` / `--build-id` / `-W*` | 链接动作与兼容开关：`-Wl,...` 只认列明的几个、其余报错，`-l` 等 kbuild 开关收下不生效（libc/libm 由自带运行时提供，缺符号仍在链接期如实报错）；依据 `main.c6:844-860,1042-1072,1084-1099,1100-1120` |
+| `-L 目录` / `-l 名字`（`-L目录`、`-l名字` 也认） | c6c 原生静态库链接：输入是 `.o` 的完整链接里，按 `-L` 命令行顺序（最后查当前目录）找 `lib名字.a`，把归档成员展开成临时 `.o` 交给 `ld_link()`；普通归档（`ar crs`）与 thin 归档（`ar crsT`，成员是外部路径）都支持，显式 `.a` 输入在完整链接里同样展开。成员**全部**进链接（等价 `--whole-archive`），所以同一库两个成员定义同一个强符号会报「重复定义」；只找到 `.so` 时明确报「只支持静态 .a」，找不到时报出搜索过的目录并退出 2。源文件直接出 ELF 的模式（`-c` / `-run` / 默认）里 `-l` 仍「收下不生效」（`-lm` 兼容；libc/libm 常用面由自带运行时提供）。依据 `src/main.c6` 的 `-L`/`-l` 解析、`src/arlib.c6`、`tests/lib-check.sh`（19 项） |
+| `-shared` / `-nostdlib` / `-Wl,--dynamic` / `-Wl,--allow-undefined` / `-fPIC` / `-z ...` / `--hash-style` / `--build-id` / `-W*` | 链接动作与兼容开关：`-Wl,...` 只认列明的几个、其余报错，`-z` / `--hash-style` / `--build-id` 等 kbuild 开关收下不生效；依据 `parse_args()` |
 | `--check` / `--run` / `--test` / `-test-filter <子串>` | `-fsyntax-only` / `-run` / `-test` 的长别名；`-test-filter` 也支持分开写。另有长别名 `--help=-h`；依据 `main.c6:747-750,780,881-900,214` |
 | `-O` / `-std=c89\|c99\|c11` | `-O` 等价 `-O1`（默认 `-O0`）；`-std` 的 c90/gnu89/gnu99/c17/gnu17/c18/gnu18/iso9899:* 别名也认；依据 `main.c6:876-997` |
 

@@ -1,0 +1,5 @@
+module lib_mod;
+
+/* `-l` 回归的库成员 fixture（c6c/tests/lib-check.sh 用）：
+ * 单独 -c 成 .o，再 `ar crs libfoo.a lib_mod.o`，由 lib_main.o 引用。 */
+int lib_add(int a, int b) { return a + b; }
