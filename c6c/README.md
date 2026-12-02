@@ -58,6 +58,7 @@ CI 的 `no-tcc` 作业就是这条路的机器证据（构建完断言 `tcc/c6` 
 | `-B 目录` | 只把 `<目录>/include` 加进头文件搜索路径；c6c 没有 `libtcc1.a` / crt 目录的概念（自带运行时按 `argv[0]` 找） |
 | `--emit-iface=路径` / `--use-iface` / `--iface-dir=目录` | 只和 `-c` 配套：额外写声明式模块接口 `.c6i` / `import a.b;` 改找 `.c6i` / 接口的附加搜索目录（等价于一个 `-I`） |
 | `--emit-ctu` | 第三个文本后端：per-TU C，一个输入出一个 `.c`；模式定了之后 `-c` 不改回去 |
+| `-emit-errbase[=文件]` / `-errbase-file=文件` / `-no-errbase` | 错误码钉号表：按 `-fsyntax-only` 的口径把全部输入各当一个 TU 解析完，写表就停（默认 `./errbase.def`），不出 `.o` / 可执行文件；指定的表必须存在（C128）；`-no-errbase` 不读也不写。语义见 [docs/manual/errors.md](../docs/manual/errors.md) |
 | `--llvm-no-prefix` | `--emit-llvm` 时符号不加 `c6_` 前缀（对接 tcc 风格的 C 侧 ABI） |
 | `-nostdinc` / `-include 文件` | 不搜系统 include（编内核必需：避开 `/usr/include` 里同名的 uapi 头）/ 编译前强制包含头文件，可多次 |
 | `-P` / `-x <语言>` / `-` / `-E -C|-CC` | 预处理去行标记 / 输入语言收下即可 / 从 stdin 读（落临时 `.c`）/ 保留注释只在 `-E` 下收下 |

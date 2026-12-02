@@ -11,7 +11,9 @@
 
 #define MAX_INC 32
 #define MAX_DEF 64
-#define MAX_SRC 256
+/* 一次运行能收的源文件上限：`-emit-errbase` 要把仓库里所有模块文件
+ * （当前 409 个）一次性喂进来，256 不够。 */
+#define MAX_SRC 1024
 
 enum {
     M_SCAN = 0,
@@ -22,7 +24,8 @@ enum {
     M_RUN,      /* -run：编到临时 ELF，exec 它（不落盘、不留输出） */
     M_LINK,     /* 输入是 .o：调自己的静态链接器（ld.c6）链成可执行文件 */
     M_ASM,      /* -S：只出汇编文本（asmout.c6），不写 ELF */
-    M_CTU       /* --emit-ctu：per-TU C 文本（ctu.c6），一个输入一个 .c */
+    M_CTU,      /* --emit-ctu：per-TU C 文本（ctu.c6），一个输入一个 .c */
+    M_ERRBASE   /* -emit-errbase：把输入按 TU 解析完、写钉号表就停 */
 };
 
 typedef struct Opts {
@@ -38,6 +41,8 @@ typedef struct Opts {
      * push_defines_at：`-D` 只作用于它后面的文件） */
     int fdefs[MAX_SRC];
     int fundefs[MAX_SRC];
+    /* -emit-errbase[=FILE]：写钉号表就停（是模式，不是开关） */
+    const char *emit_errbase;
     int nostdlib;
     int partial;      /* -r：部分链接，出 ET_REL（src/ldr.c6）*/
     int ld_script_set; /* -T <script>：按链接脚本布局 */
@@ -165,6 +170,10 @@ static void usage(FILE *fp)
         "  -E                   预处理输出到 stdout\n"
         "  --emit-ctu           per-TU C：一个输入出一个 .c（真 C ABI、不要 main、\n"
         "                       不带运行时；交叉编译用，见 ctu.c6）\n"
+        "  -emit-errbase[=文件] 把这次能看见的模块一次钉进 errbase.def（默认\n"
+        "                       ./errbase.def），写完就停：不出 .o、不连可执行文件\n"
+        "  -errbase-file=文件   改用别的钉号表（必须存在，缺了报 C128）\n"
+        "  -no-errbase          完全不读钉号表（自动号段照旧）\n"
         "  -c                   只编不链：输出可重定位目标文件（ET_REL，.o），\n"
         "                       不带运行时、不查 main；一个输入出一个 .o\n"
         "  --emit-iface=路径    -c 时额外写声明式模块接口 .c6i（无函数体/test 块）\n"
@@ -808,6 +817,29 @@ for (i = 1; i < argc; i++) {
             /* per-TU C 后端（ctu.c6）：模式一旦定下来，后面的 -c 不再把它改回去 */
             O.mode = M_CTU;
             ctu_set_mode();
+        } else if (strcmp(a, "-emit-errbase") == 0) {
+            O.emit_errbase = "errbase.def";
+        } else if (strncmp(a, "-emit-errbase=", 14) == 0) {
+            if (!a[14]) {
+                diag_error_plain("-emit-errbase= 后面要跟文件名");
+                return -1;
+            }
+            O.emit_errbase = a + 14;
+        } else if (strncmp(a, "-errbase-file=", 14) == 0) {
+            if (!a[14]) {
+                diag_error_plain("-errbase-file= 后面要跟文件名");
+                return -1;
+            }
+            MOD_ERRBASE_FILE = a + 14;
+        } else if (strcmp(a, "-errbase-file") == 0) {
+            if (i + 1 >= argc) {
+                diag_error_plain("-errbase-file 后面要跟文件名");
+                return -1;
+            }
+            i++;
+            MOD_ERRBASE_FILE = argv[i];
+        } else if (strcmp(a, "-no-errbase") == 0) {
+            MOD_ERRBASE_OFF = 1;
         } else if (strcmp(a, "-c") == 0) {
             if (!ctu_mode())
                 O.mode = M_OBJ;
@@ -1275,6 +1307,17 @@ for (i = 1; i < argc; i++) {
     if (C6_IFACE_EMIT_PATH && O.mode != M_OBJ) {
         diag_error_plain("--emit-iface 只能和 -c 一起用");
         return -1;
+    }
+    if (O.emit_errbase) {
+        /* `-emit-errbase` 是**模式**：它的产物只有那张表，所以压过 -c/-S/-run。 */
+        if (O.mode == M_LINK) {
+            diag_error_plain("-emit-errbase 不能和 .o/.a 链接输入一起用");
+            return -1;
+        }
+        O.mode = M_ERRBASE;
+        O.run = 0;
+        O.test = 0;
+        O.run_argi = 0;
     }
     return 0;
 }
@@ -1839,6 +1882,11 @@ int main(int argc, char **argv)
         /* 告诉前端"这次编了几个输入文件"：单文件走快路（static 符号不改名），
          * 多文件才需要按 TU 分家。放在分支之前，两种模式都覆盖到。 */
         pa_set_nfiles((u32)(O.nfiles > 0 ? O.nfiles : 1));
+        /* 号段收尾（parse.c6 的 pa_finish）里"没有表就补一份空表"只对真的
+         * 产出可执行文件的形态开：tcc 的口径是 EXE/DLL/MEMORY，c6c 对应
+         * M_EXE / M_RUN / -test（tmp_out）。-c / -S / --emit-c 不建表。 */
+        MOD_ERRBASE_CREATE_OK = ((O.mode == M_EXE || O.mode == M_RUN || tmp_out)
+                                 && !c99_mode() && !llvm_mode()) ? 1 : 0;
         if (O.nfiles > 1) {
             /* 多 TU：一个源文件 = 一个翻译单元。符号表 / 数据段 / 代码段
              * 整份镜像一份（外部符号按名字互认），文件作用域的 static 按
@@ -2023,6 +2071,51 @@ int main(int argc, char **argv)
         PA_SYNTAX_ONLY = 1;
         pa_set_nfiles((u32)(O.nfiles > 0 ? O.nfiles : 1));
         return pa_compile_ex(0, argv[0], !O.nostdlib);
+    }
+    case M_ERRBASE: {
+        /* `-emit-errbase`：按 `-fsyntax-only` 的口径把**每个输入当成独立 TU**
+         * 解析（模块逐个登记，跨 TU 不会撞名），全部解析完写表，然后退出。
+         * 不链接、不产 .o / 可执行文件；表里的错误（C126/C128）与语法错误
+         * 都不写表。tcc 的同名选项也是"编完全部输入 → 写表 → 就停"。 */
+        SrcFile *sf = NULL;
+        int rc = 0;
+        int fi = 0;
+
+        if (O.nfiles < 1) {
+            diag_error_plain("没有输入文件");
+            return 2;
+        }
+        PA_SYNTAX_ONLY = 1;
+        MOD_ERRBASE_EMITTING = 1;
+        pa_set_nfiles((u32)O.nfiles);
+        rc = pa_begin_multi(0, argv[0], !O.nostdlib);
+        macro_snapshot();           /* 多 TU 基线：每个源文件独立预处理 */
+        for (fi = 0; rc == 0 && fi < O.nfiles; fi++) {
+            pp_reset();
+            macro_restore();
+            sf = src_load(O.files[fi]);
+            if (!sf) {
+                diag_error_plain("打不开源文件 '%s'", O.files[fi]);
+                rc = 2;
+                break;
+            }
+            pp_push_file(sf, -1);
+            if (push_forceincs() != 0) {
+                rc = 2;
+                break;
+            }
+            push_defines_at(O.fdefs[fi], O.fundefs[fi]);
+            pa_parse_new_tu();
+            if (DG.errors > 200) {
+                diag_error_plain("错误太多，停止（%d）", DG.errors);
+                rc = 1;
+            }
+        }
+        if (rc == 0)
+            rc = pa_finish(0);
+        if (rc != 0)
+            return rc;
+        return mod_errbase_write(O.emit_errbase) < 0 ? 1 : 0;
     }
     default:
         break;

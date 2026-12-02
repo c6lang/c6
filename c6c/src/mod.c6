@@ -6,7 +6,7 @@
  * 名字改写（`tu__module__` 前缀）是 M2 的事，所以这一步对现有全部用例必须
  * 是零行为变化 —— 唯一能看出来的是 `-v` 多打一行。
  */
-#define MOD_MAX 512
+#define MOD_MAX 1024
 #define MOD_NAME_MAX 128
 #define MOD_IMP_MAX 128
 #define MOD_FILE_MAX 8192
@@ -22,6 +22,10 @@ static u32 NMOD;
 static u32 FILE_MOD[MOD_FILE_MAX];
 static u32 MOD_IMP[MOD_IMP_MAX];
 static u32 NMODIMP;
+/* 这个模块是被**声明**出来的（文件里写了 `module a.b;`），不是只被 import
+ * 过。`-emit-errbase` 只钉声明过的模块：别人家 import 进来的模块不归这张
+ * 表管（和 tcc 形态只在编到模块文件时登记号段是同一个口径）。 */
+static u8 MOD_DECL[MOD_MAX];
 
 /* 登记一个模块名，返回 1-based 下标（0 = 无效） */
 static u32 mod_intern(const char *dotted)
@@ -66,6 +70,8 @@ static void mod_set_file(u32 file_id, u32 mod1)
 {
     if (file_id < MOD_FILE_MAX)
         FILE_MOD[file_id] = mod1;
+    if (mod1 >= 1 && mod1 <= NMOD)
+        MOD_DECL[mod1 - 1] = 1;
 }
 
 static u32 mod_of_file(u32 file_id)
@@ -126,8 +132,20 @@ static void mod_report(void)
  *   area 0 = 应用模块，1 = std（内置）；slot 0 = 不属于模块的文件；
  *   自动池 1..0x5FFF（1 + fnv1a32(模块名) % 0x5FFF）；std 内置池
  *   0x6000..0x60FF；钉号池 0x6100..0x7FFF（errbase.def 里的条目）。
+ *
+ * 表是**严格**解析的：一行要么是注释，要么是 `<模块名> <slot>`。写错的号段
+ * 会把所有下游的错误码带偏，宁可在读表时就报 C126，也不静默接受。
+ * 首次使用时读一次（`-errbase-file=` 只读那一份、必须存在；`-no-errbase`
+ * 一份都不读）。
  */
-#define MOD_PIN_MAX 256
+#define MOD_PIN_MAX 1024
+#define MOD_ERR_AREA_SHIFT 27
+#define MOD_ERR_SLOT_AUTO 0x0001u
+#define MOD_ERR_SLOT_AUTO_SPAN 0x5FFFu
+#define MOD_ERR_SLOT_STD 0x6000u
+#define MOD_ERR_SLOT_STD_SPAN 0xFFu
+#define MOD_ERR_SLOT_PIN 0x6100u
+#define MOD_ERR_SLOT_END 0x7FFFu
 
 typedef struct ModPin {
     char path[MOD_NAME_MAX];
@@ -136,7 +154,19 @@ typedef struct ModPin {
 
 static ModPin MOD_PIN[MOD_PIN_MAX];
 static u32 NMODPIN;
-static int MOD_PIN_LOADED;
+static int MOD_PIN_LOADED;          /* 表只读一次 */
+static int MOD_ERRBASE_FOUND;       /* 这次运行找到了表（不再自动创建） */
+static const char *MOD_ERRBASE_FILE;/* `-errbase-file=`：显式表，必须存在 */
+static int MOD_ERRBASE_OFF;         /* `-no-errbase`：不读也不写 */
+static int MOD_ERRBASE_BAD;         /* 表不合法：别再写产物 */
+static int MOD_ERRBASE_CREATE_OK;   /* 允许「没有表就补一份空表」 */
+static int MOD_ERRBASE_EMITTING;    /* 正在 `-emit-errbase`：只写表 */
+
+/* 每个模块的号段算一次就冻住：`enum Error` 会反复问同一个模块，表读坏之后
+ * 不能再让它翻出不一样的答案。 */
+static u32 MOD_ESLOT[MOD_MAX];
+static u8 MOD_AREA[MOD_MAX];
+static u8 MOD_ESLOT_SET[MOD_MAX];
 
 static u32 mod_fnv1a(const char *p)
 {
@@ -154,48 +184,190 @@ static int mod_is_std(const char *path)
     return path[0] == 's' && path[1] == 't' && path[2] == 'd' && path[3] == '.';
 }
 
-/* 读仓库根的 `errbase.def`（`<模块名> <slot>` 一行一条，`#` 注释）。
- * 谁都没找到就当没有——自动号仍然可用。 */
+/* 表里的诊断。mod.c6 排在 diag.c6 前面，拿不到 pa_error/DG，只好自己往
+ * stderr 写；文案与格式跟 tcc 形态逐字一致（C126 的契约）。 */
+static void mod_err_at(const char *path, int line, const char *fmt, ...)
+{
+    va_list ap;
+    char msg[1024] = {0};
+
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "c6c: error: %s:%d: %s\n", path, line, msg);
+    MOD_ERRBASE_BAD = 1;
+}
+
+/* 模块名：点分的标识符，不能以数字开头，字符集 [A-Za-z0-9_.] */
+static int mod_err_name_ok(const char *name)
+{
+    int i = 0;
+
+    if (!name[0] || (name[0] >= '0' && name[0] <= '9'))
+        return 0;
+    for (i = 0; name[i]; i++)
+        if (!((name[i] >= 'a' && name[i] <= 'z')
+              || (name[i] >= 'A' && name[i] <= 'Z')
+              || (name[i] >= '0' && name[i] <= '9')
+              || name[i] == '_' || name[i] == '.'))
+            return 0;
+    return i > 0;
+}
+
+/* 已经钉住的号（0 = 没钉） */
+static u32 mod_pin_find(const char *path)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NMODPIN; i++)
+        if (strcmp(MOD_PIN[i].path, path) == 0)
+            return MOD_PIN[i].slot;
+    return 0;
+}
+
+static int mod_pin_add(const char *name, u32 slot)
+{
+    if (NMODPIN >= MOD_PIN_MAX)
+        return -1;
+    strncpy(MOD_PIN[NMODPIN].path, name, MOD_NAME_MAX - 1);
+    MOD_PIN[NMODPIN].path[MOD_NAME_MAX - 1] = 0;
+    MOD_PIN[NMODPIN].slot = slot;
+    NMODPIN++;
+    return 0;
+}
+
+/* 解析表里的一行（已经被 fgets 截成一行、去掉了行尾换行）。
+ * 返回 0 = 认下了（或者这行只是注释/空行），-1 = 报过错，别再往下解析。 */
+static int mod_errbase_line(const char *path, int line, char *p)
+{
+    char name[MOD_NAME_MAX] = {0};
+    char *hash = NULL;
+    char *end = NULL;
+    long slot = 0;
+    int n = 0;
+    u32 old = 0;
+    u32 i = 0;
+
+    hash = strchr(p, '#');
+    if (hash)
+        *hash = 0;                  /* 注释到行尾 */
+    while (*p == ' ' || *p == '\t')
+        p++;
+    while (*p && *p != ' ' && *p != '\t' && n < MOD_NAME_MAX - 1)
+        name[n++] = *p++;
+    name[n] = 0;
+    if (!name[0])
+        return 0;                   /* 空行 */
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (!*p) {
+        mod_err_at(path, line, "module '%s' needs a slot", name);
+        return -1;
+    }
+    slot = strtol(p, &end, 0);
+    if (end == p) {
+        mod_err_at(path, line, "'%s' is not a slot number", p);
+        return -1;
+    }
+    while (*end == ' ' || *end == '\t')
+        end++;
+    if (*end) {
+        mod_err_at(path, line, "unexpected '%s' after the slot", end);
+        return -1;
+    }
+    if (!mod_err_name_ok(name)) {
+        mod_err_at(path, line, "'%s' is not a module name", name);
+        return -1;
+    }
+    if (mod_is_std(name)) {
+        mod_err_at(path, line, "the blocks of the std modules are built into "
+                   "the compiler: remove '%s' from errbase.def", name);
+        return -1;
+    }
+    if (slot < (long)MOD_ERR_SLOT_PIN || slot > (long)MOD_ERR_SLOT_END) {
+        mod_err_at(path, line, "slot 0x%lx is outside the pinned pool "
+                   "0x%04x..0x%04x", (unsigned long)slot,
+                   (unsigned)MOD_ERR_SLOT_PIN, (unsigned)MOD_ERR_SLOT_END);
+        return -1;
+    }
+    old = mod_pin_find(name);
+    if (old && old != (u32)slot) {
+        mod_err_at(path, line, "module '%s' is pinned to 0x%04x already",
+                   name, (unsigned)old);
+        return -1;
+    }
+    for (i = 0; i < NMODPIN; i++)
+        if (MOD_PIN[i].slot == (u32)slot && strcmp(MOD_PIN[i].path, name) != 0) {
+            mod_err_at(path, line, "slot 0x%04x is used by '%s' already",
+                       (unsigned)slot, MOD_PIN[i].path);
+            return -1;
+        }
+    if (old)
+        return 0;                   /* 同一行写了两遍，号也一样：无害 */
+    if (mod_pin_add(name, (u32)slot) != 0) {
+        mod_err_at(path, line, "the pinned pool 0x%04x..0x%04x is full: "
+                   "errbase.def cannot grow", (unsigned)MOD_ERR_SLOT_PIN,
+                   (unsigned)MOD_ERR_SLOT_END);
+        return -1;
+    }
+    return 0;
+}
+
+static void mod_errbase_parse(FILE *f, const char *path)
+{
+    char line[512] = {0};
+    int n = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        size_t ln = strlen(line);
+
+        n++;
+        while (ln > 0 && (line[ln - 1] == '\n' || line[ln - 1] == '\r'))
+            line[--ln] = 0;
+        if (mod_errbase_line(path, n, line) != 0)
+            return;                 /* 第一处错误就停：后面的行没有意义 */
+    }
+}
+
+/* 读钉号表。`-no-errbase` 一份都不读；`-errbase-file=` 只读那一份（缺了就是
+ * C128，绝不替用户凭空造一份）；否则按当前目录、上一级找（从 build/ 里跑也
+ * 认仓库根那份）。谁都没找到就当没有——自动号仍然可用。 */
 static void mod_load_errbase(void)
 {
     static const char *const CAND[] = {
         "errbase.def", "../errbase.def", "../../errbase.def", NULL
     };
     FILE *f = NULL;
-    char line[512] = {0};
+    const char *used = NULL;
     int i = 0;
 
     if (MOD_PIN_LOADED)
         return;
     MOD_PIN_LOADED = 1;
-    for (i = 0; CAND[i] && !f; i++)
+    if (MOD_ERRBASE_OFF)
+        return;
+    if (MOD_ERRBASE_FILE) {
+        f = fopen(MOD_ERRBASE_FILE, "r");
+        if (!f) {
+            fprintf(stderr, "c6c: error: cannot read error block table '%s'\n",
+                    MOD_ERRBASE_FILE);
+            MOD_ERRBASE_BAD = 1;
+            return;
+        }
+        MOD_ERRBASE_FOUND = 1;
+        mod_errbase_parse(f, MOD_ERRBASE_FILE);
+        fclose(f);
+        return;
+    }
+    for (i = 0; CAND[i] && !f; i++) {
         f = fopen(CAND[i], "r");
+        if (f)
+            used = CAND[i];
+    }
     if (!f)
         return;
-    while (fgets(line, sizeof(line), f)) {
-        char nm[MOD_NAME_MAX] = {0};
-        char *p2 = line;
-        int k = 0;
-        unsigned long slot = 0;
-
-        while (*p2 == ' ' || *p2 == '\t')
-            p2++;
-        if (*p2 == '#' || *p2 == '\n' || *p2 == 0)
-            continue;
-        while (*p2 && *p2 != ' ' && *p2 != '\t' && *p2 != '\n' && k < MOD_NAME_MAX - 1)
-            nm[k++] = *p2++;
-        nm[k] = 0;
-        while (*p2 == ' ' || *p2 == '\t')
-            p2++;
-        if (!*p2)
-            continue;
-        slot = strtoul(p2, NULL, 0);
-        if (!nm[0] || !slot || NMODPIN >= MOD_PIN_MAX)
-            continue;
-        strncpy(MOD_PIN[NMODPIN].path, nm, MOD_NAME_MAX - 1);
-        MOD_PIN[NMODPIN].slot = (u32)slot;
-        NMODPIN++;
-    }
+    MOD_ERRBASE_FOUND = 1;
+    mod_errbase_parse(f, used);
     fclose(f);
 }
 
@@ -203,36 +375,208 @@ static void mod_load_errbase(void)
 static u32 mod_slot(u32 mod1)
 {
     const char *path = NULL;
-    u32 i = 0;
+    u32 pin = 0;
+    u32 slot = 0;
 
-    if (!mod1)
+    if (mod1 < 1 || mod1 > NMOD)
         return 0;
+    if (MOD_ESLOT_SET[mod1 - 1])
+        return MOD_ESLOT[mod1 - 1];
     path = mod_path(mod1);
     mod_load_errbase();
-    for (i = 0; i < NMODPIN; i++)
-        if (strcmp(MOD_PIN[i].path, path) == 0)
-            return MOD_PIN[i].slot;
-    /* std 内置池：目前只有错误模块钉在 0x6000，其余 std 模块按名散列到
-     * 0x6001..0x60FF，保证同一个 std 模块恒定、不同模块基本不撞。 */
-    if (mod_is_std(path)) {
+    pin = mod_pin_find(path);
+    if (pin) {
+        slot = pin;                 /* errbase.def 里钉死的号 */
+    } else if (mod_is_std(path)) {
+        /* std 内置池：目前只有错误模块钉在 0x6000，其余 std 模块按名散列到
+         * 0x6001..0x60FF，保证同一个 std 模块恒定。 */
         if (strcmp(path, "std.core.err") == 0)
-            return 0x6000;
-        return 0x6001u + (mod_fnv1a(path) % 0xFFu);
+            slot = MOD_ERR_SLOT_STD;
+        else
+            slot = MOD_ERR_SLOT_STD + 1u
+                   + (mod_fnv1a(path) % MOD_ERR_SLOT_STD_SPAN);
+    } else {
+        slot = MOD_ERR_SLOT_AUTO + (mod_fnv1a(path) % MOD_ERR_SLOT_AUTO_SPAN);
     }
-    return 1u + (mod_fnv1a(path) % 0x5FFFu);
+    MOD_ESLOT[mod1 - 1] = slot;
+    MOD_AREA[mod1 - 1] = (u8)(mod_is_std(path) ? 1u : 0u);
+    MOD_ESLOT_SET[mod1 - 1] = 1;
+    return slot;
 }
 
 /* `enum Error` 成员的号段基址：`(area << 27) | (slot << 12)`，没有模块就是 0 */
 static u32 mod_err_base(u32 mod1)
 {
     u32 slot = 0;
-    u32 area = 0;
 
-    if (!mod1)
+    if (mod1 < 1 || mod1 > NMOD)
         return 0;
     slot = mod_slot(mod1);
     if (!slot)
         return 0;
-    area = mod_is_std(mod_path(mod1)) ? 1u : 0u;
-    return (area << 27) | (slot << 12);
+    return ((u32)MOD_AREA[mod1 - 1] << MOD_ERR_AREA_SHIFT) | (slot << 12);
+}
+
+/* 新表的模板：和 tcc 形态逐字一致，读的人照着注释就能加一行。 */
+static const char MOD_ERRBASE_HEAD[] =
+"# c6 错误码号段表（errbase.def）\n"
+"#\n"
+"# 一个模块的 `enum Error` 的成员就落在它自己的号段里：\n"
+"#\n"
+"#     id = (area << 27) | (slot << 12) | code\n"
+"#\n"
+"#   area  0 = 应用（用户模块）  1 = std（内置在编译器里）  2..7 保留\n"
+"#   slot  0              不属于任何模块的文件（main 所在的 TU、tests）\n"
+"#         0x0001..0x5FFF 自动池：1 + fnv1a32(模块名) % 0x5FFF\n"
+"#         0x6000..0x60FF std 内置池（编译器里的常量表，别写进这个文件）\n"
+"#         0x6100..0x7FFF 钉号池：就是这个文件里的条目\n"
+"#   code  0 = 成功，1..0xFFF 是模块内的错误码\n"
+"#\n"
+"# 只有要钉住的模块才写在这里；没列出来的模块按模块名哈希自动拿号，号是\n"
+"# 名字的纯函数，加模块、加错误码、改编译顺序都不会让它变。写在这里的号\n"
+"# 永远不变。'tcc -emit-errbase' 把当前可见的模块一次全钉住（已有行原样\n"
+"# 保留，新模块追加在末尾）。\n"
+"#\n"
+"# 格式：  <模块名>  <slot>       slot 取 0x6100..0x7FFF\n";
+
+/* 没有表又真的在产出可执行文件时，补一份只有注释的空表：空表不改变任何
+ * id，所以创建它永远安全。（`-no-errbase` / `-errbase-file=` / `-emit-errbase`
+ * 都不走这条。） */
+static void mod_errbase_create(void)
+{
+    FILE *f = NULL;
+
+    if (!MOD_ERRBASE_CREATE_OK || MOD_ERRBASE_OFF || MOD_ERRBASE_EMITTING)
+        return;
+    if (MOD_ERRBASE_FILE || MOD_ERRBASE_FOUND || MOD_ERRBASE_BAD)
+        return;
+    f = fopen("errbase.def", "w");
+    if (!f)
+        return;
+    fputs(MOD_ERRBASE_HEAD, f);
+    fclose(f);
+    MOD_ERRBASE_FOUND = 1;
+}
+
+/* 一次运行收尾：两个模块不能落在同一个号段（C127），撞了就报错、不写产物；
+ * 没有表时顺手补一份。std 模块不在检查范围里——它们的号段是编译器内置的
+ * 常量表（tcc 形态），c6c 侧目前还是按名散列，撞了也不影响 id 的稳定性。 */
+static int mod_err_finish(void)
+{
+    u32 i = 0;
+    u32 j = 0;
+    int bad = 0;
+
+    if (MOD_ERRBASE_BAD)
+        return 1;
+    if (MOD_ERRBASE_EMITTING)
+        return 0;                   /* 只写表：C127 是「编程序」的事 */
+    if (!NMOD)
+        return 0;
+    for (i = 1; i <= NMOD; i++)
+        (void)mod_slot(i);          /* 每个模块的号先算出来并冻住 */
+    for (i = 1; i <= NMOD; i++) {
+        if (!MOD_ESLOT_SET[i - 1] || MOD_AREA[i - 1] != 0)
+            continue;
+        for (j = i + 1; j <= NMOD; j++) {
+            if (!MOD_ESLOT_SET[j - 1] || MOD_AREA[j - 1] != 0)
+                continue;
+            if (MOD_ESLOT[i - 1] != MOD_ESLOT[j - 1])
+                continue;
+            bad = 1;
+            fprintf(stderr, "c6c: error: error ids: modules '%s' and '%s' "
+                    "share the block 0x%04x; pin one of them in errbase.def\n",
+                    mod_path(i), mod_path(j), (unsigned)MOD_ESLOT[i - 1]);
+        }
+    }
+    if (!bad)
+        mod_errbase_create();
+    return bad;
+}
+
+/* `-emit-errbase[=FILE]`：把这次运行看见的模块一次全钉住。已钉的原样保留，
+ * 没钉的按模块名排序后从 0x6100 起接着编（跳过已用的号），所以输出与命令行
+ * 顺序无关、第二次跑也不会抖——提交进版本库的表才能当契约用。 */
+static int mod_errbase_write(const char *path)
+{
+    const char **nm = NULL;
+    u32 *sl = NULL;
+    u32 cap = 0;
+    u32 n = 0;
+    u32 i = 0;
+    u32 next = MOD_ERR_SLOT_PIN;
+    FILE *f = NULL;
+
+    if (!path || !path[0])
+        path = "errbase.def";
+    mod_load_errbase();             /* 已有的钉号先读进来 */
+    if (MOD_ERRBASE_BAD)
+        return -1;
+    cap = NMODPIN + NMOD + 8;
+    nm = (const char **)malloc(cap * (u32)sizeof(char *));
+    sl = (u32 *)malloc(cap * (u32)sizeof(u32));
+    if (!nm || !sl) {
+        fprintf(stderr, "c6c: error: 内存不够\n");
+        free(nm);
+        free(sl);
+        return -1;
+    }
+    for (i = 0; i < NMODPIN; i++) {
+        nm[n] = MOD_PIN[i].path;
+        sl[n] = MOD_PIN[i].slot;
+        if (MOD_PIN[i].slot >= next)
+            next = MOD_PIN[i].slot + 1u;
+        n++;
+    }
+    for (i = 1; i <= NMOD; i++) {
+        const char *p = mod_path(i);
+
+        if (!MOD_DECL[i - 1] || mod_is_std(p) || mod_pin_find(p))
+            continue;
+        nm[n] = p;
+        sl[n] = 0;
+        n++;
+    }
+    /* 按模块名排序（插入排序：模块数是几百的量级，够用） */
+    for (i = 1; i < n; i++) {
+        const char *kn = nm[i];
+        u32 ks = sl[i];
+        u32 j = i;
+
+        while (j > 0 && strcmp(nm[j - 1], kn) > 0) {
+            nm[j] = nm[j - 1];
+            sl[j] = sl[j - 1];
+            j--;
+        }
+        nm[j] = kn;
+        sl[j] = ks;
+    }
+    for (i = 0; i < n; i++) {
+        if (sl[i])
+            continue;               /* 钉住的不动 */
+        if (next > MOD_ERR_SLOT_END) {
+            fprintf(stderr, "c6c: error: the pinned pool 0x%04x..0x%04x is "
+                    "full: errbase.def cannot grow\n",
+                    (unsigned)MOD_ERR_SLOT_PIN, (unsigned)MOD_ERR_SLOT_END);
+            free(nm);
+            free(sl);
+            return -1;
+        }
+        sl[i] = next++;
+    }
+    f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "c6c: error: cannot write '%s'\n", path);
+        free(nm);
+        free(sl);
+        return -1;
+    }
+    fputs(MOD_ERRBASE_HEAD, f);
+    fputc('\n', f);
+    for (i = 0; i < n; i++)
+        fprintf(f, "%-24s 0x%04x\n", nm[i], (unsigned)sl[i]);
+    fclose(f);
+    free(nm);
+    free(sl);
+    return 0;
 }

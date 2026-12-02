@@ -1301,18 +1301,20 @@ app.db       0x6100
 app.cli      0x6101
 ```
 
-- 编译器在**项目根**（当前目录，然后各 `-I` 路径）找 `errbase.def`；
-  `-errbase-file=FILE` 指定别的文件（必须存在，C128）。
+- 编译器在**项目根**（当前目录，然后上一级、上两级——从 `build/` 里跑也认
+  仓库根那份）找 `errbase.def`；`-errbase-file=FILE` 指定别的文件（必须
+  存在，C128）。
 - 没给 `-errbase-file` 又找不到表时，链接一个带模块的程序会**自动创建**
   一份只有注释的空表：创建它不会改变任何 id。
 - `-emit-errbase[=FILE]`：把这次编译能看见的所有模块一次全钉住
   （已有行原样保留，新模块按名字排序后从 `max(已用)+1` 接着编号，所以
   输出与命令行顺序无关），写完就停。产出的文件进版本库，之后 id 就冻住了。
 - `-no-errbase`：不读也不写任何表，所有模块走自动池。
-- std 模块的号段内置在编译器里，`errbase.def` 里写 `std.*` 是错误（C126）。
+- std 模块的号段由编译器管理（tcc 形态是内置常量表；c6c 目前把 `std.*` 按模块名
+  散列到 `0x6001..0x60FF`），`errbase.def` 里写 `std.*` 是错误（C126）。
 
 ```sh
-./tcc/c6 -B tcc -I . -emit-errbase       # 钉住模块（tcc 形态专用，需 -DC6_ENABLE_TCC=ON）
+./c6c/build/c6c -B tcc -I . -emit-errbase   # 钉住模块（c6c 与 tcc 形态同一套语义）
 ./c6c/build/c6c -run app/main.c6         # 读 errbase.def，id 不再变
 cmake --build build --target errcheck                             # 表是最新的、约束都还在报错
 ```

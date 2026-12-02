@@ -19,6 +19,7 @@
 # 格式：  <模块名>  <slot>       slot 取 0x6100..0x7FFF
 
 math                     0x6100
+module_single            0x610b
 pick.m                   0x6101
 protoc6.protofile        0x6109
 tu.c6mod                 0x6102

@@ -41,7 +41,8 @@
 ### c6 专用（tcc 形态为主）
 
 下表多数选项属于显式 `-DC6_ENABLE_TCC=ON` 构建的 `tcc/c6`；默认交付的 c6c 也实现了
-`-test` / `-test-filter` 与部分诊断开关，其余以 `./c6c/build/c6c -h` 为准。
+`-test` / `-test-filter`、`-emit-errbase` / `-errbase-file` / `-no-errbase` 与部分诊断
+开关，其余以 `./c6c/build/c6c -h` 为准。
 
 | 选项 | 作用 |
 |---|---|

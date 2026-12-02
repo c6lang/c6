@@ -28069,6 +28069,13 @@ static int pa_finish(const char *out)
         diag_emit(msg);
         return 1;
     }
+    /* 号段表不合法（C126/C128）：诊断已经打过，这里只负责别写出产物。 */
+    if (MOD_ERRBASE_BAD)
+        return 1;
+    /* C127：两个模块撞进同一个号段就报错、不写输出（链接与执行都别想接着走）。
+     * 必须在出码**之前**，否则产物会留在盘上。没有表时这里顺手补一份空表。 */
+    if (mod_err_finish())
+        return 1;
     if (PA_LINK_UNDEF && !PA_RELOC) {
         /* `extern __thread` 到最后没人定义：tls_finish 已经按链接期的口径
          * 报过名字了，这里只负责别写出一个读 0 的产物。
