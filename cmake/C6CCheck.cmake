@@ -55,6 +55,9 @@ c6c_target(pmtest ENV C6C=${C6C_BIN} COMMAND ./tests/pm-tests.sh
 
 # --- 2.3 各后端 / 各特性的专项回归 ---
 c6c_target(objcheck ENV C6C=${C6C_BIN} COMMAND ./tests/obj-check.sh)
+# -emit-header FILE：模块导出写成普通 C 头；头必须能被宿主 cc 以
+# `-std=c99 -Wall -Wextra -Werror` 编过，且 C 侧能按原型调用（见 tests/emit-header.sh）。
+c6c_target(emitheader ENV C6C=${C6C_BIN} COMMAND ./tests/emit-header.sh)
 # stage1 自编：c6c（不带运行时）直接编 c6c.c6。tcc 用 C89 口径收隐式声明，
 # 会遮住"头文件里少一个声明"这类问题（实测：memchr 只在 lib/rt.c6 里有定义，
 # string.h 里没声明，tcc 编得出、c6c 编不出）。放进 fast：它只编一遍全量源码，
@@ -81,6 +84,11 @@ c6c_target(tmplcheck ENV C6C=${C6C_BIN} COMMAND ./tests/tmpl-check.sh)
 # c6c/tests/regression-c6c.list）。交付物要能不带 tcc，这批回归就得能只靠 c6c 跑。
 c6c_target(regression-c6c ENV C6C=${C6C_BIN} COMMAND ./tests/regression-c6c.sh)
 c6c_target(bcheck ENV C6C=${C6C_BIN} COMMAND ./tests/bcheck.sh)
+# --ub/-fub 命令行回归（tests/ub-check.sh）。stdub 由 std-ub 用例构到
+# out/tests/std-ub/ 下；默认构建（C6_ENABLE_TCC=OFF）里 std-ub target 只是转发
+# CTest、不产二进制，所以这里不挂 DEPENDS，直接用仓库里已有的那份。
+c6c_target(ubcli ENV C6C=${C6C_BIN} STDUB=${C6C_ROOT}/out/tests/std-ub/stdub
+  COMMAND ./tests/ub-check.sh)
 # 原生 bf16：2 字节存储 + RNE 舍入，native / C99 / LLVM 三个后端跑同一份断言；
 # 顺带钉住"`.c` 里 bf16 仍是普通标识符"这条软门控（老代码不能断）。
 c6c_target(dbgcheck ENV C6C=${C6C_BIN} COMMAND ./tests/dbgcheck.sh)
