@@ -1,0 +1,17 @@
+/* -emit-header 的回归样例：模块导出 struct/typedef/全局量/函数原型/枚举。
+ * enum 在 c6c 里折叠成 int，枚举常量不进对象文件，所以头里只留 int 别名。 */
+module header_mod;
+
+struct Point {
+    int x;
+    int y;
+};
+
+typedef struct Point Point;
+
+int g = 7;
+
+int add(int a, int b);
+struct Point *make(void);
+
+enum Color { RED, GREEN };

@@ -1827,6 +1827,31 @@ static int agg_member_named(u32 ty, u32 idx)
     return 0;
 }
 
+/* 成员 i 的名字和长度（token 指针，不保证 NUL 结尾）；无名成员返回 NULL。
+ * header.c6 用：同构匿名结构共用 type id、成员名可能不同，这里按 agg_norm
+ * 的规矩取第一条名字对得上的条目。 */
+static const char *agg_member_name(u32 ty, u32 idx, u32 *len)
+{
+    u32 j = 0;
+
+    ty = agg_norm(ty);
+    j = AGG_HEAD[ty % AGG_NB];
+    while (j) {
+        AggInfo *e = &AGG[j - 1];
+
+        if (e->ty == ty && idx < e->n && e->names && e->names[idx]
+            && e->lens && e->lens[idx] > 0) {
+            if (len)
+                *len = e->lens[idx];
+            return e->names[idx];
+        }
+        j = e->next_same;
+    }
+    if (len)
+        *len = 0;
+    return NULL;
+}
+
 static void agg_names_set(u32 ty, const char **names, const u32 *lens, u32 n)
 {
     u32 i = 0;
@@ -26898,6 +26923,7 @@ static void pa_parse_tu(void)
             continue;
         }
         decl_file = pa_cur()->file;
+        SYM_FILE_ID = pa_cur()->file;
         any_decl = 1;
         /* `co f();` 是语句，文件作用域上没有意义（软关键字：后面跟
          * `标识符 (` 才算，`co` 自己也还能是普通名字）。 */
@@ -28035,6 +28061,14 @@ static void alias_apply(void)
 
 static int pa_finish(const char *out);
 
+/* header.c6 排在 parse.c6 之后 include：`-emit-header` 的入口在这里前置声明。
+ * 头文本必须在 scope_leave() **之前**生成（符号表里还有文件作用域的声明），
+ * 但文件要等所有检查都过了、确定会写 .o 时才落盘。 */
+extern const char *C6_HEADER_EMIT_PATH;
+extern u32 C6_HEADER_FILE_ID;
+static int header_build(u32 file_id, char **out, size_t *outn);
+static int header_write_file(const char *path, const char *buf, size_t n);
+
 static int pa_compile_ex(const char *out, const char *argv0, int with_rt)
 {
     int rc = 0;
@@ -28056,11 +28090,21 @@ static int pa_finish(const char *out)
 {
     int rc = 0;
     u32 code_len = 0;       /* 报"字节数"用的是纯代码长度（不含回填期补的跳板） */
+    char *hdr_text = NULL;
+    size_t hdr_len = 0;
+    int hdr_rc = 0;
 
     alias_apply();              /* 别名属性：目标偏移现在定下来了 */
     tls_finish();
     gc_cycle_check();
     synth_test_main();          /* 全局作用域还在，才能找到 printf */
+    /* `-emit-header` 的收集/打印必须在 scope_leave() 之前（文件作用域符号
+     * 还在），但要在 alias_apply() **之后**：方法的短名别名这时才被标成
+     * defined，头里才能挑到纯 C 侧用的那个名字。生成失败（模块声明缺失、
+     * 匿名聚合无 typedef……）时 header_build 已经打过诊断，后面的错误检查
+     * 会统一拦下、不写产物。 */
+    if (C6_HEADER_EMIT_PATH && !PA_ERRS && !DG.errors)
+        hdr_rc = header_build(C6_HEADER_FILE_ID, &hdr_text, &hdr_len);
     scope_leave();
     if (PA_ERRS || DG.errors) {
         char msg[128] = {0};
@@ -28069,6 +28113,8 @@ static int pa_finish(const char *out)
         diag_emit(msg);
         return 1;
     }
+    if (hdr_rc != 0)
+        return 1;
     /* 号段表不合法（C126/C128）：诊断已经打过，这里只负责别写出产物。 */
     if (MOD_ERRBASE_BAD)
         return 1;
@@ -28215,6 +28261,22 @@ static int pa_finish(const char *out)
             }
             x64_resolve(&X64);
             code_len = CODE_IMG.n;
+            /* 同一个路径：先写头再写 .o 会把头悄悄覆盖成 ELF，直接报。 */
+            if (C6_HEADER_EMIT_PATH && out
+                && strcmp(out, C6_HEADER_EMIT_PATH) == 0) {
+                diag_error_plain("-emit-header 和 -o 指向同一个文件 '%s'："
+                                 "头文件和目标文件不能共用一个路径", out);
+                free(hdr_text);
+                return 1;
+            }
+            /* 头文件和 .o 是一对：先落头、失败就不写 .o。 */
+            if (C6_HEADER_EMIT_PATH
+                && header_write_file(C6_HEADER_EMIT_PATH,
+                                     hdr_text ? hdr_text : "", hdr_len) != 0) {
+                free(hdr_text);
+                return 1;
+            }
+            free(hdr_text);
             obj_write(out);
             return rc;
         }

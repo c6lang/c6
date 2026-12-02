@@ -1,0 +1,1633 @@
+/* header.c6 —— `-emit-header FILE`：把一个 c6 模块的导出写成普通 C 头文件。
+ *
+ * 语义对齐 tcc 的 c6_emit_header（c6/tcc/tccgen.c）：
+ *   - 只导出**主模块文件**里声明的、非 static 的文件作用域符号；文本内联
+ *     进来的 import 模块、系统头里的声明都不算导出；
+ *   - struct/union 先统一前置声明，再按依赖顺序出定义；标签名沿用 c6c 里
+ *     的短名（c6c 目前不给标签加模块前缀，见 mod.c6 的 M1 口径）；
+ *   - 切片/元组不能直接写进 C，按 `<module>__slice_N` / `<module>__tuple_N`
+ *     生成 typedef（切片只含一个指针，元组的字段按值展开）；
+ *   - c6c 里 enum 的标签类型就是 int、枚举常量不进对象文件，所以头里也写
+ *     int（常量本身没有导出符号，见 docs/reference/cli.md 的说明）；
+ *   - 闭包/thread/task 都是单字句柄，打印成 void *（ABI 尺寸一致，但 C 侧
+ *     拿不到调用协议，文档里明确写"不保证能调"）；
+ *   - 匿名聚合尽量在成员位置内联成 `struct { … }`；出现在函数参数/全局
+ *     对象这种"必须有个名字"的位置、又没有 typedef 时按 tcc 的口径报错，
+ *     绝不悄悄写一个 ABI 对不上的头。
+ *
+ * 生成头只是**声明**的镜像，不能代替链接：变量定义在 .o 里，函数原型只是
+ * 让 C 侧能编译、链接时按名字对上。c6c 的模块导出名目前不加模块前缀
+ * （`-c` 出来的 .o 里 `nm` 看到的就是短名），所以这里也写短名。
+ */
+
+/* main.c6 在调用 pa_compile_ex 之前填；parse.c6 的 pa_finish 消费。
+ * parse.c6 先 include，那边用 extern 声明。 */
+const char *C6_HEADER_EMIT_PATH = NULL;
+u32 C6_HEADER_FILE_ID = 0;
+
+typedef struct HdrBuf {
+    char *p;
+    size_t n;
+    size_t cap;
+    int oom;
+} HdrBuf;
+
+static void hb_grow(HdrBuf *b, size_t add);
+
+static void hb_putn(HdrBuf *b, const char *s, size_t n)
+{
+    if (!s || !n)
+        return;
+    hb_grow(b, n);
+    if (b->oom)
+        return;
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+
+static void hb_puts(HdrBuf *b, const char *s)
+{
+    if (s)
+        hb_putn(b, s, strlen(s));
+}
+
+static void hb_putc(HdrBuf *b, char c)
+{
+    hb_putn(b, &c, 1);
+}
+
+static void hb_grow(HdrBuf *b, size_t add)
+{
+    size_t need = 0;
+    size_t nc = 0;
+    char *np = NULL;
+
+    if (b->oom)
+        return;
+    need = b->n + add + 1;
+    if (need <= b->cap)
+        return;
+    nc = b->cap ? b->cap : 1024;
+    while (nc < need) {
+        if (nc > ((size_t)1 << 30)) {
+            b->oom = 1;
+            return;
+        }
+        nc *= 2;
+    }
+    np = (char *)realloc(b->p, nc);
+    if (!np) {
+        b->oom = 1;
+        return;
+    }
+    b->p = np;
+    b->cap = nc;
+}
+
+static void hb_printf(HdrBuf *b, const char *fmt, ...)
+{
+    char tmp[512] = {0};
+    int n = 0;
+    va_list ap = {0};
+
+    va_start(ap, fmt);
+    n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if ((size_t)n < sizeof(tmp)) {
+        hb_putn(b, tmp, (size_t)n);
+        return;
+    }
+    {
+        char *big = (char *)malloc((size_t)n + 1);
+
+        if (!big) {
+            b->oom = 1;
+            return;
+        }
+        va_start(ap, fmt);
+        vsnprintf(big, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+        hb_putn(b, big, (size_t)n);
+        free(big);
+    }
+}
+
+/* ---- 收集用的表 ---- */
+
+typedef struct HdrTag {
+    const char *name;      /* 短标签名（C 的 struct/union 标签） */
+    u32 ty;                /* 类型 id */
+    u8 has_body;           /* 有成员表（不是前置声明） */
+    u8 from_main;          /* 定义在主模块文件里 */
+    u8 emitted;
+    u8 visiting;
+    u8 scanned;
+} HdrTag;
+
+typedef struct HdrTd {
+    const char *name;
+    u32 ty;
+    u8 emitted;
+    u8 visiting;
+} HdrTd;
+
+typedef struct HdrDecl {
+    const char *name;      /* 实际发射名（.o 里 nm 看到的名字） */
+    u32 ty;
+    u8 is_func;
+    u8 is_tls;
+} HdrDecl;
+
+typedef struct HdrExtra {
+    u32 ty;
+    u8 tuple;
+    u8 emitted;
+    u8 visiting;
+    char name[256];
+} HdrExtra;
+
+static HdrTag *HDTAG;
+static u32 NHDTAG;
+static u32 CAPHDTAG;
+static HdrTd *HDTD;
+static u32 NHDTD;
+static u32 CAPHDTD;
+static HdrDecl *HDECL;
+static u32 NHDECL;
+static u32 CAPHDECL;
+static HdrExtra *HEXTRA;
+static u32 NHEXTRA;
+static u32 CAPHEXTRA;
+
+static int HDR_BAD;              /* 生成失败：不写任何东西 */
+static int HDR_INLINE_AGGS;      /* 成员/元组字段位置：匿名聚合内联展开 */
+static int HDR_ANON_ERR;         /* 匿名聚合报错只报一次 */
+static int HDR_LAYOUT_ERR;       /* packed/aligned 布局不可复现，只报一次 */
+static HdrBuf *HDR_OUT;          /* 依赖递归时往哪个缓冲写 */
+static u32 HDR_MOD1;             /* 主模块的 1-based 下标 */
+static u32 HDR_SLICE_SEQ;
+static u32 HDR_TUPLE_SEQ;
+static u32 HDR_DEPTH;            /* 当前结构体体的嵌套层数（只影响缩进） */
+static u8 *HDR_SEEN;             /* hdr_scan_type 的去重位图（按类型 id） */
+static u32 HDR_SEEN_N;
+
+static void hdr_fail(const char *fmt, ...)
+{
+    char msg[512] = {0};
+    va_list ap = {0};
+
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    diag_error_plain("%s", msg);
+    HDR_BAD = 1;
+}
+
+/* 按我们**写出来的 C 声明**（没有 __attribute__）算 C 编译器的自然布局。
+ * 返回 0 = 算出来了；-1 = 判断不了（位域/不完整数组/函数类型），跳过检查。 */
+static int hdr_nat_layout(u32 ty, u32 *sz, u32 *al)
+{
+    C6Type *t = TY_AT(ty);
+    u32 i = 0;
+
+    switch (t->kind) {
+    case TY_PTR:
+    case TY_CLOSURE:
+    case TY_THREAD:
+    case TY_TASK:
+        *sz = 8;
+        *al = 8;
+        return 0;
+    case TY_ARRAY:
+        if (!t->a)
+            return -1;
+        {
+            u32 esz = 0;
+            u32 eal = 0;
+
+            if (hdr_nat_layout(t->kids[0], &esz, &eal))
+                return -1;
+            *sz = esz * t->a;
+            *al = eal;
+            return 0;
+        }
+    case TY_STRUCT:
+    case TY_UNION:
+        if (ty_is_slice(ty)) {
+            *sz = 16;
+            *al = 8;
+            return 0;
+        }
+        {
+            u32 off = 0;
+            u32 a = 1;
+
+            for (i = 0; i < t->a; i++) {
+                u32 msz = 0;
+                u32 mal = 0;
+
+                if (ty_member_is_bf(ty, i))
+                    return -1;      /* 位域布局按目标 ABI，另算一套不值得 */
+                if (hdr_nat_layout(t->kids[i], &msz, &mal))
+                    return -1;
+                if (t->kind == TY_UNION) {
+                    if (msz > off)
+                        off = msz;
+                } else {
+                    off = (off + mal - 1) / mal * mal;
+                    off += msz;
+                }
+                if (mal > a)
+                    a = mal;
+            }
+            *al = a;
+            *sz = (off + a - 1) / a * a;
+            return 0;
+        }
+    case TY_FUNC:
+        return -1;
+    default:
+        *sz = ty_size(ty);
+        *al = ty_align_of(ty);
+        return 0;
+    }
+}
+
+/* packed / __attribute__((aligned)) 的布局没法用普通 C 声明写出来：直接报，
+ * 不生成一个"字段偏移全错"的头。位域结构体跳过（GCC 位域布局由 ABI 定，
+ * c6c 跟它一致；硬校验会把正常结构体误判）。 */
+static void hdr_layout_check(u32 ty, const char *what, const char *name)
+{
+    u32 sz = 0;
+    u32 al = 0;
+
+    if (HDR_LAYOUT_ERR)
+        return;
+    if (hdr_nat_layout(ty, &sz, &al))
+        return;
+    if (sz == ty_size(ty) && al == ty_align_of(ty))
+        return;
+    HDR_LAYOUT_ERR = 1;
+    hdr_fail("cannot write a C header for %s '%s': its packed/aligned layout "
+             "(size %u, align %u) is not reproducible by a plain C declaration "
+             "(natural size %u, align %u)", what, name, (unsigned)ty_size(ty),
+             (unsigned)ty_align_of(ty), (unsigned)sz, (unsigned)al);
+}
+
+static void hdr_anon_fail(void)
+{
+    if (HDR_ANON_ERR)
+        return;
+    HDR_ANON_ERR = 1;
+    hdr_fail("cannot write a C header for an anonymous struct type; "
+             "give it a typedef first");
+}
+
+static void hdr_arg_fail(HdrBuf *b)
+{
+    if (b->oom) {
+        b->oom = 0;
+        hdr_fail("out of memory while writing the header");
+    }
+}
+
+static void hdr_tag_grow(void)
+{
+    u32 nc = CAPHDTAG ? CAPHDTAG * 2 : 32;
+    HdrTag *np = (HdrTag *)realloc(HDTAG, (size_t)nc * sizeof(HdrTag));
+
+    if (!np) {
+        hdr_fail("out of memory while writing the header");
+        return;
+    }
+    HDTAG = np;
+    CAPHDTAG = nc;
+}
+
+static void hdr_tag_add(const char *name, u32 ty, int has_body, int from_main)
+{
+    if (!name || !name[0])
+        return;
+    if (NHDTAG >= CAPHDTAG)
+        hdr_tag_grow();
+    if (NHDTAG >= CAPHDTAG)
+        return;
+    memset(&HDTAG[NHDTAG], 0, sizeof(HdrTag));
+    HDTAG[NHDTAG].name = name;
+    HDTAG[NHDTAG].ty = ty;
+    HDTAG[NHDTAG].has_body = (u8)(has_body ? 1 : 0);
+    HDTAG[NHDTAG].from_main = (u8)(from_main ? 1 : 0);
+    NHDTAG++;
+}
+
+static int hdr_tag_find_name(const char *name)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NHDTAG; i++)
+        if (HDTAG[i].name && strcmp(HDTAG[i].name, name) == 0)
+            return (int)i;
+    return -1;
+}
+
+static int hdr_tag_find_ty(u32 ty)
+{
+    u32 tg = TY_AT(ty)->tag;
+    u32 i = 0;
+
+    for (i = 0; i < NHDTAG; i++) {
+        if (HDTAG[i].ty == ty)
+            return (int)i;
+        if (tg && TY_AT(HDTAG[i].ty)->tag == tg)
+            return (int)i;
+    }
+    return -1;
+}
+
+/* 标签名反查：先按类型 id，再按 tag 序号（限定符/同构副本会换 id）。 */
+static const char *hdr_tag_lookup_name(u32 ty)
+{
+    u32 tg = TY_AT(ty)->tag;
+    u32 i = 0;
+    const char *nm = sym_tag_name(ty);
+
+    if (nm)
+        return nm;
+    if (!tg)
+        return NULL;
+    for (i = 0; i < NTAGNAME; i++) {
+        if (TAGNAME_NM[i] && TAGNAME_TY[i] < 0x7FFFFFFFu
+            && TY_AT(TAGNAME_TY[i])->tag == tg)
+            return TAGNAME_NM[i];
+    }
+    return NULL;
+}
+
+/* 确保类型有个标签条目；返回下标，失败 -1（非命名聚合不要调用）。 */
+static int hdr_tag_ensure(u32 ty)
+{
+    int idx = hdr_tag_find_ty(ty);
+    const char *nm = NULL;
+
+    if (idx >= 0)
+        return idx;
+    nm = hdr_tag_lookup_name(ty);
+    if (!nm || !nm[0]) {
+        hdr_fail("cannot write a C header for a struct/union type without a "
+                 "tag name; give it a typedef first");
+        return -1;
+    }
+    hdr_tag_add(nm, ty, 0, 0);
+    if (HDR_BAD)
+        return -1;
+    return (int)(NHDTAG - 1);
+}
+
+static void hdr_td_grow(void)
+{
+    u32 nc = CAPHDTD ? CAPHDTD * 2 : 32;
+    HdrTd *np = (HdrTd *)realloc(HDTD, (size_t)nc * sizeof(HdrTd));
+
+    if (!np) {
+        hdr_fail("out of memory while writing the header");
+        return;
+    }
+    HDTD = np;
+    CAPHDTD = nc;
+}
+
+static void hdr_td_add(const char *name, u32 ty)
+{
+    u32 i = 0;
+
+    if (!name || !name[0] || !ty)
+        return;
+    for (i = 0; i < NHDTD; i++)
+        if (HDTD[i].name && strcmp(HDTD[i].name, name) == 0)
+            return;
+    if (NHDTD >= CAPHDTD)
+        hdr_td_grow();
+    if (NHDTD >= CAPHDTD)
+        return;
+    memset(&HDTD[NHDTD], 0, sizeof(HdrTd));
+    HDTD[NHDTD].name = name;
+    HDTD[NHDTD].ty = ty;
+    NHDTD++;
+}
+
+static void hdr_decl_grow(void)
+{
+    u32 nc = CAPHDECL ? CAPHDECL * 2 : 32;
+    HdrDecl *np = (HdrDecl *)realloc(HDECL, (size_t)nc * sizeof(HdrDecl));
+
+    if (!np) {
+        hdr_fail("out of memory while writing the header");
+        return;
+    }
+    HDECL = np;
+    CAPHDECL = nc;
+}
+
+/* 原生后端的聚合按值 ABI 与 SysV 不一致：参数传的是"指向调用方临时量的
+ * 指针"，返回值是"被调方栈上的地址"（见 parse.c6 的 agg_ret_abi：只有 C99
+ * 后端接隐藏 sret 形参）。纯 C 侧按普通 struct 传参/接收会把整数当指针用，
+ * 所以这种导出直接拒绝，不生成"能编过、一跑就崩"的头。 */
+static int hdr_is_fp(u8 k)
+{
+    return k == TY_FLOAT || k == TY_DOUBLE || k == TY_LDOUBLE || k == TY_BF16;
+}
+
+static int hdr_abi_unsafe(u32 ty)
+{
+    C6Type *t = TY_AT(ty);
+    u32 i = 0;
+
+    switch (t->kind) {
+    case TY_PTR:
+        return TY_AT(t->kids[0])->kind == TY_FUNC ? hdr_abi_unsafe(t->kids[0]) : 0;
+    case TY_ARRAY:
+        return hdr_abi_unsafe(t->kids[0]);
+    case TY_FUNC:
+        /* 浮点（含 bf16）在 native 后端走**整数寄存器**传/返回（实测
+         * `double addd(double,double)` 的实参在 %rdi/%rsi、结果在 %rax），
+         * 不是 SysV 的 xmm0/xmm1；C 侧按标准原型调只会拿到 0/垃圾。 */
+        if (hdr_is_fp(TY_AT(t->kids[0])->kind))
+            return 3;
+        if (ty_size(t->kids[0])
+            && (ty_is_agg(t->kids[0]) || ty_is_wide(t->kids[0])))
+            return 1;
+        for (i = 0; i < t->a; i++) {
+            u32 p = t->kids[i + 1];
+
+            if (hdr_is_fp(TY_AT(p)->kind))
+                return 3;
+            if (ty_is_agg(p) || ty_is_wide(p))
+                return 1;
+        }
+        return 0;
+    case TY_STRUCT:
+    case TY_UNION:
+        return 1;
+    default:
+        return ty_is_wide(ty) ? 1 : 0;
+    }
+}
+
+static int hdr_decl_is_fn(Sym *s)
+{
+    if (!s || !s->type)
+        return 0;
+    if (s->is_func || ty_is_func(s->type))
+        return 1;
+    return ty_is_ptr(s->type) && ty_is_func(ty_target(s->type));
+}
+
+static void hdr_decl_add(Sym *s, const char *name)
+{
+    u32 i = 0;
+
+    if (!s || !name || !name[0] || !s->type)
+        return;
+    if (hdr_decl_is_fn(s)) {
+        int abi = hdr_abi_unsafe(s->type);
+
+        if (abi == 3) {
+            hdr_fail("cannot write a C header for '%s': floating-point "
+                     "parameters and returns (float/double/bf16) use the native "
+                     "backend's integer-register convention, not SysV; export a "
+                     "wrapper that takes/returns bit patterns or pointers",
+                     name);
+            return;
+        }
+        if (abi) {
+            hdr_fail("cannot write a C header for '%s': the native backend's "
+                     "by-value aggregate ABI is not C-compatible; pass structs, "
+                     "slices and tuples by pointer", name);
+            return;
+        }
+    }
+    for (i = 0; i < NHDECL; i++)
+        if (HDECL[i].name && strcmp(HDECL[i].name, name) == 0)
+            return;
+    if (NHDECL >= CAPHDECL)
+        hdr_decl_grow();
+    if (NHDECL >= CAPHDECL)
+        return;
+    memset(&HDECL[NHDECL], 0, sizeof(HdrDecl));
+    HDECL[NHDECL].name = name;
+    HDECL[NHDECL].ty = s->type;
+    HDECL[NHDECL].is_func = (u8)((s->is_func || ty_is_func(s->type)) ? 1 : 0);
+    HDECL[NHDECL].is_tls = (u8)(s->is_tls ? 1 : 0);
+    NHDECL++;
+}
+
+static int hdr_extra_find(u32 ty)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NHEXTRA; i++)
+        if (HEXTRA[i].ty == ty)
+            return (int)i;
+    return -1;
+}
+
+static void hdr_extra_grow(void)
+{
+    u32 nc = CAPHEXTRA ? CAPHEXTRA * 2 : 16;
+    HdrExtra *np = (HdrExtra *)realloc(HEXTRA, (size_t)nc * sizeof(HdrExtra));
+
+    if (!np) {
+        hdr_fail("out of memory while writing the header");
+        return;
+    }
+    HEXTRA = np;
+    CAPHEXTRA = nc;
+}
+
+static void hdr_extra_add(u32 ty, int tuple)
+{
+    u32 seq = 0;
+
+    if (hdr_extra_find(ty) >= 0)
+        return;
+    if (NHEXTRA >= CAPHEXTRA)
+        hdr_extra_grow();
+    if (NHEXTRA >= CAPHEXTRA)
+        return;
+    seq = tuple ? HDR_TUPLE_SEQ++ : HDR_SLICE_SEQ++;
+    memset(&HEXTRA[NHEXTRA], 0, sizeof(HdrExtra));
+    HEXTRA[NHEXTRA].ty = ty;
+    HEXTRA[NHEXTRA].tuple = (u8)(tuple ? 1 : 0);
+    snprintf(HEXTRA[NHEXTRA].name, sizeof(HEXTRA[NHEXTRA].name), "%s%s_%u",
+             mod_prefix(HDR_MOD1), tuple ? "tuple" : "slice", (unsigned)seq);
+    NHEXTRA++;
+}
+
+static void hdr_tag_sort(void)
+{
+    u32 i = 0;
+
+    for (i = 1; i < NHDTAG; i++) {
+        HdrTag key = {0};
+        u32 j = i;
+
+        key = HDTAG[i];
+        while (j > 0 && strcmp(HDTAG[j - 1].name, key.name) > 0) {
+            HDTAG[j] = HDTAG[j - 1];
+            j--;
+        }
+        HDTAG[j] = key;
+    }
+}
+
+static void hdr_td_sort(void)
+{
+    u32 i = 0;
+
+    for (i = 1; i < NHDTD; i++) {
+        HdrTd key = {0};
+        u32 j = i;
+
+        key = HDTD[i];
+        while (j > 0 && strcmp(HDTD[j - 1].name, key.name) > 0) {
+            HDTD[j] = HDTD[j - 1];
+            j--;
+        }
+        HDTD[j] = key;
+    }
+}
+
+static void hdr_decl_sort(void)
+{
+    u32 i = 0;
+
+    for (i = 1; i < NHDECL; i++) {
+        HdrDecl key = {0};
+        u32 j = i;
+
+        key = HDECL[i];
+        while (j > 0 && strcmp(HDECL[j - 1].name, key.name) > 0) {
+            HDECL[j] = HDECL[j - 1];
+            j--;
+        }
+        HDECL[j] = key;
+    }
+}
+
+/* ---- 类型打印 ---- */
+
+static void hdr_type(HdrBuf *b, u32 ty, const char *var);
+static void hdr_struct_body(HdrBuf *b, u32 ty);
+static void hdr_slice_body(HdrBuf *b, u32 ty);
+static void hdr_tuple_body(HdrBuf *b, u32 ty);
+static void hdr_tag_emit(HdrBuf *b, u32 idx);
+static void hdr_extra_emit(HdrBuf *b, u32 idx);
+static void hdr_typedef_emit(HdrBuf *b, u32 idx);
+static void hdr_decl_emit(HdrBuf *b, u32 idx);
+static void hdr_dep_emit(u32 ty);
+
+static void hdr_qual(HdrBuf *b, u8 q)
+{
+    if (q & TQ_CONST)
+        hb_puts(b, "const ");
+    if (q & TQ_VOLATILE)
+        hb_puts(b, "volatile ");
+    if (q & TQ_RESTRICT)
+        hb_puts(b, "restrict ");
+}
+
+/* 基础类型名。聚合/切片/元组不走这里。 */
+static const char *hdr_base_name(u8 k)
+{
+    switch (k) {
+    case TY_VOID:
+        return "void";
+    case TY_BOOL:
+        return "_Bool";
+    case TY_CHAR:
+        return "char";
+    case TY_SCHAR:
+        return "signed char";
+    case TY_UCHAR:
+        return "unsigned char";
+    case TY_SHORT:
+        return "short";
+    case TY_USHORT:
+        return "unsigned short";
+    case TY_INT:
+        return "int";
+    case TY_UINT:
+        return "unsigned int";
+    case TY_LONG:
+        return "long";
+    case TY_ULONG:
+        return "unsigned long";
+    case TY_LLONG:
+        return "long long";
+    case TY_ULLONG:
+        return "unsigned long long";
+    case TY_I128:
+        return "__int128";
+    case TY_U128:
+        return "unsigned __int128";
+    case TY_FLOAT:
+        return "float";
+    case TY_DOUBLE:
+        return "double";
+    case TY_LDOUBLE:
+        return "long double";
+    case TY_BF16:
+        return "unsigned short";     /* bf16 的存储单元；语义不是 C 的 */
+    case TY_ENUM:
+        return "int";                /* c6c 的枚举折叠成 int */
+    default:
+        return NULL;
+    }
+}
+
+/* 切片/元组的 typedef 名；没有收集到就返回 NULL。 */
+static const char *hdr_extra_name(u32 ty)
+{
+    int ei = hdr_extra_find(ty);
+
+    if (ei < 0)
+        return NULL;
+    return HEXTRA[ei].name;
+}
+
+static void hdr_indent(HdrBuf *b)
+{
+    u32 i = 0;
+
+    for (i = 0; i < HDR_DEPTH; i++)
+        hb_puts(b, "    ");
+}
+
+static void hdr_var_suffix(HdrBuf *b, const char *var)
+{
+    if (var && var[0]) {
+        hb_putc(b, ' ');
+        hb_puts(b, var);
+    }
+}
+
+static void hdr_type(HdrBuf *b, u32 ty, const char *var)
+{
+    C6Type *t = TY_AT(ty);
+    u8 k = t->kind;
+
+    if (k == TY_PTR) {
+        u32 tg = t->kids[0];
+        HdrBuf v = {0};
+
+        if (TY_AT(tg)->kind == TY_ARRAY) {
+            hb_puts(&v, "(*");
+            hdr_qual(&v, t->qual);
+            if (var)
+                hb_puts(&v, var);
+            hb_putc(&v, ')');
+            hb_putc(&v, '[');
+            if (ty_array_n(tg))
+                hb_printf(&v, "%u", (unsigned)ty_array_n(tg));
+            hb_putc(&v, ']');
+            hdr_type(b, ty_target(tg), v.p ? v.p : "");
+            free(v.p);
+            hdr_arg_fail(b);
+            return;
+        }
+        hb_putc(&v, '*');
+        hdr_qual(&v, t->qual);
+        if (var)
+            hb_puts(&v, var);
+        hdr_type(b, tg, v.p ? v.p : "");
+        free(v.p);
+        hdr_arg_fail(b);
+        return;
+    }
+    if (k == TY_ARRAY) {
+        HdrBuf v = {0};
+
+        if (var)
+            hb_puts(&v, var);
+        hb_putc(&v, '[');
+        if (t->a)
+            hb_printf(&v, "%u", (unsigned)t->a);
+        hb_putc(&v, ']');
+        hdr_type(b, t->kids[0], v.p ? v.p : "");
+        free(v.p);
+        hdr_arg_fail(b);
+        return;
+    }
+    if (k == TY_FUNC) {
+        HdrBuf p = {0};
+        HdrBuf v = {0};
+        u32 np = t->a;
+        u32 i = 0;
+
+        for (i = 0; i < np; i++) {
+            if (i)
+                hb_puts(&p, ", ");
+            hdr_type(&p, t->kids[i + 1], NULL);
+        }
+        if (t->b) {
+            if (np)
+                hb_puts(&p, ", ");
+            hb_puts(&p, "...");
+        }
+        if (np == 0 && t->b == 0)
+            hb_puts(&p, "void");
+        if (var && var[0] == '*') {
+            hb_putc(&v, '(');
+            hb_puts(&v, var);
+            hb_putc(&v, ')');
+        } else if (var) {
+            hb_puts(&v, var);
+        }
+        hb_putc(&v, '(');
+        hb_puts(&v, p.p ? p.p : "");
+        hb_putc(&v, ')');
+        hdr_type(b, t->kids[0], v.p ? v.p : "");
+        free(p.p);
+        free(v.p);
+        hdr_arg_fail(b);
+        return;
+    }
+    if (k == TY_CLOSURE || k == TY_THREAD || k == TY_TASK) {
+        HdrBuf v = {0};
+
+        hb_putc(&v, '*');
+        if (var)
+            hb_puts(&v, var);
+        hdr_type(b, ty_void(), v.p ? v.p : "");
+        free(v.p);
+        return;
+    }
+    if (k == TY_STRUCT || k == TY_UNION) {
+        if (ty_is_slice(ty)) {
+            if (HDR_INLINE_AGGS)
+                hdr_slice_body(b, ty);
+            else {
+                const char *nm = hdr_extra_name(ty);
+
+                if (!nm) {
+                    hdr_fail("internal: slice type was not registered for the header");
+                    nm = "struct __c6_slice";
+                }
+                hb_puts(b, nm);
+            }
+            hdr_var_suffix(b, var);
+            return;
+        }
+        if (ty_is_tuple(ty)) {
+            if (HDR_INLINE_AGGS)
+                hdr_tuple_body(b, ty);
+            else {
+                const char *nm = hdr_extra_name(ty);
+
+                if (!nm) {
+                    hdr_fail("internal: tuple type was not registered for the header");
+                    nm = "struct __c6_tuple";
+                }
+                hb_puts(b, nm);
+            }
+            hdr_var_suffix(b, var);
+            return;
+        }
+        hdr_qual(b, t->qual);
+        if (t->tag) {
+            int ti = hdr_tag_ensure(ty);
+
+            hb_puts(b, k == TY_UNION ? "union " : "struct ");
+            if (ti >= 0 && ti < (int)NHDTAG)
+                hb_puts(b, HDTAG[ti].name);
+            else
+                hb_puts(b, "__c6_unknown");
+            hdr_var_suffix(b, var);
+            return;
+        }
+        if (HDR_INLINE_AGGS) {
+            hb_puts(b, k == TY_UNION ? "union " : "struct ");
+            hdr_struct_body(b, ty);
+            hdr_var_suffix(b, var);
+            return;
+        }
+        {
+            const char *nm = NULL;
+            u32 i = 0;
+
+            for (i = 0; i < NHDTD; i++) {
+                if (HDTD[i].ty == ty
+                    || ty_unqual(HDTD[i].ty) == ty_unqual(ty)) {
+                    nm = HDTD[i].name;
+                    break;
+                }
+            }
+            if (nm) {
+                hb_puts(b, nm);
+            } else {
+                hdr_anon_fail();
+                hb_puts(b, k == TY_UNION ? "union __c6_anon" : "struct __c6_anon");
+            }
+            hdr_var_suffix(b, var);
+            return;
+        }
+    }
+    {
+        const char *bn = hdr_base_name(k);
+
+        if (!bn) {
+            hdr_fail("cannot write a C header for this c6 type");
+            bn = "void";
+        }
+        hdr_qual(b, t->qual);
+        hb_puts(b, bn);
+        hdr_var_suffix(b, var);
+    }
+}
+
+/* 结构体里的函数指针成员：C 侧会照原型**直接调用**，签名必须走 C 能接的
+ * ABI。普通数据成员（哪怕是指针）不受影响。 */
+static int hdr_bad_callback(u32 ty)
+{
+    C6Type *t = TY_AT(ty);
+
+    if (t->kind == TY_ARRAY)
+        return hdr_bad_callback(t->kids[0]);
+    if (t->kind == TY_PTR && TY_AT(t->kids[0])->kind == TY_FUNC)
+        return hdr_abi_unsafe(t->kids[0]) != 0;
+    return 0;
+}
+
+static void hdr_struct_body(HdrBuf *b, u32 ty)
+{
+    u32 n = ty_member_n(ty);
+    u32 i = 0;
+    int save = HDR_INLINE_AGGS;
+
+    HDR_INLINE_AGGS = 1;
+    hb_puts(b, "{\n");
+    HDR_DEPTH++;
+    for (i = 0; i < n; i++) {
+        u32 mt = ty_member(ty, i);
+        u32 nl = 0;
+        const char *nm = agg_member_name(ty, i, &nl);
+        char nb[256] = {0};
+
+        if (nm && nl) {
+            if (nl >= sizeof(nb))
+                nl = sizeof(nb) - 1;
+            memcpy(nb, nm, nl);
+            nb[nl] = 0;
+        }
+        if (hdr_bad_callback(mt)) {
+            hdr_fail("cannot write a C header for function-pointer member '%s': "
+                     "its signature is not callable from C through c6c's "
+                     "native ABI", nb[0] ? nb : "?");
+            continue;
+        }
+        hdr_indent(b);
+        hdr_type(b, mt, nb[0] ? nb : NULL);
+        if (ty_member_is_bf(ty, i))
+            hb_printf(b, " : %u", (unsigned)ty_member_bits(ty, i));
+        hb_puts(b, ";\n");
+    }
+    HDR_DEPTH--;
+    HDR_INLINE_AGGS = save;
+    hdr_indent(b);
+    hb_puts(b, "}");
+}
+
+static void hdr_slice_body(HdrBuf *b, u32 ty)
+{
+    u32 et = ty_slice_elem(ty);
+    int save = HDR_INLINE_AGGS;
+
+    HDR_INLINE_AGGS = 1;
+    hb_puts(b, "struct {\n");
+    HDR_DEPTH++;
+    if (hdr_bad_callback(et)) {
+        hdr_fail("cannot write a C header for a slice of non-C-callable "
+                 "function pointers");
+        et = ty_void();
+    }
+    hdr_indent(b);
+    hdr_type(b, et, "*data");
+    hb_puts(b, ";\n");
+    hdr_indent(b);
+    hb_puts(b, "size_t len;\n");
+    HDR_DEPTH--;
+    HDR_INLINE_AGGS = save;
+    hdr_indent(b);
+    hb_puts(b, "}");
+}
+
+static void hdr_tuple_body(HdrBuf *b, u32 ty)
+{
+    u32 n = ty_member_n(ty);
+    u32 i = 0;
+    int save = HDR_INLINE_AGGS;
+
+    HDR_INLINE_AGGS = 1;
+    hb_puts(b, "struct {\n");
+    HDR_DEPTH++;
+    for (i = 0; i < n; i++) {
+        char fn[32] = {0};
+
+        snprintf(fn, sizeof(fn), "f%u", (unsigned)i);
+        if (hdr_bad_callback(ty_member(ty, i))) {
+            hdr_fail("cannot write a C header for tuple member '%s': its "
+                     "function-pointer signature is not callable from C "
+                     "through c6c's native ABI", fn);
+            continue;
+        }
+        hdr_indent(b);
+        hdr_type(b, ty_member(ty, i), fn);
+        hb_puts(b, ";\n");
+    }
+    HDR_DEPTH--;
+    HDR_INLINE_AGGS = save;
+    hdr_indent(b);
+    hb_puts(b, "}");
+}
+
+/* ---- 依赖：按值出现的类型必须先完整；指针后面只要求前置声明 ---- */
+
+static void hdr_dep_emit_pointee(u32 ty)
+{
+    C6Type *t = TY_AT(ty);
+
+    if (t->kind == TY_PTR)
+        return;
+    if (t->kind == TY_ARRAY) {
+        hdr_dep_emit(t->kids[0]);       /* `struct S (*p)[3]` 需要 S 完整 */
+        return;
+    }
+    if (t->kind == TY_FUNC) {
+        hdr_dep_emit(ty);               /* 原型里的按值参数需要完整类型 */
+        return;
+    }
+    if (t->kind == TY_STRUCT || t->kind == TY_UNION) {
+        if (ty_is_slice(ty) || ty_is_tuple(ty)) {
+            int ei = hdr_extra_find(ty);
+
+            if (ei >= 0)
+                hdr_extra_emit(HDR_OUT, (u32)ei);
+            else
+                hdr_fail("internal: slice/tuple type was not registered for the header");
+        }
+        /* 命名 tag：前置声明已够；匿名聚合必须靠 typedef 名，打印时再报错 */
+        return;
+    }
+}
+
+static void hdr_dep_emit(u32 ty)
+{
+    C6Type *t = TY_AT(ty);
+    u32 i = 0;
+
+    switch (t->kind) {
+    case TY_ARRAY:
+        hdr_dep_emit(t->kids[0]);
+        break;
+    case TY_FUNC:
+        hdr_dep_emit(t->kids[0]);
+        for (i = 0; i < t->a; i++)
+            hdr_dep_emit(t->kids[i + 1]);
+        break;
+    case TY_PTR:
+        hdr_dep_emit_pointee(t->kids[0]);
+        break;
+    case TY_STRUCT:
+    case TY_UNION:
+        if (ty_is_slice(ty)) {
+            int ei = hdr_extra_find(ty);
+
+            if (ei >= 0)
+                hdr_extra_emit(HDR_OUT, (u32)ei);
+            else
+                hdr_fail("internal: slice type was not registered for the header");
+            break;
+        }
+        if (ty_is_tuple(ty)) {
+            int ei = hdr_extra_find(ty);
+
+            if (ei >= 0)
+                hdr_extra_emit(HDR_OUT, (u32)ei);
+            else
+                hdr_fail("internal: tuple type was not registered for the header");
+            break;
+        }
+        if (t->tag) {
+            int ti = hdr_tag_ensure(ty);
+
+            if (ti < 0)
+                break;
+            if (!HDTAG[ti].from_main) {
+                hdr_fail("cannot write a C header for '%s %s': it is defined "
+                         "in another module",
+                         t->kind == TY_UNION ? "union" : "struct",
+                         HDTAG[ti].name);
+                break;
+            }
+            if (HDTAG[ti].has_body)
+                hdr_tag_emit(HDR_OUT, (u32)ti);
+            break;
+        }
+        for (i = 0; i < t->a; i++)
+            hdr_dep_emit(t->kids[i]);
+        break;
+    default:
+        break;
+    }
+}
+
+static void hdr_tag_emit(HdrBuf *b, u32 idx)
+{
+    HdrTag *e = NULL;
+    u32 i = 0;
+
+    if (!b || idx >= NHDTAG)
+        return;
+    e = &HDTAG[idx];
+    if (e->emitted || e->visiting)
+        return;
+    if (!e->from_main || !e->has_body)
+        return;
+    e->visiting = 1;
+    hdr_layout_check(e->ty, ty_is_union(e->ty) ? "union" : "struct", e->name);
+    if (HDR_BAD) {
+        e->visiting = 0;
+        return;
+    }
+    for (i = 0; i < ty_member_n(e->ty); i++)
+        hdr_dep_emit(ty_member(e->ty, i));
+    hb_puts(b, ty_is_union(e->ty) ? "union " : "struct ");
+    hb_puts(b, e->name);
+    hb_putc(b, ' ');
+    hdr_struct_body(b, e->ty);
+    hb_puts(b, ";\n\n");
+    e->visiting = 0;
+    e->emitted = 1;
+}
+
+static void hdr_extra_emit(HdrBuf *b, u32 idx)
+{
+    HdrExtra *e = NULL;
+    u32 i = 0;
+
+    if (!b || idx >= NHEXTRA)
+        return;
+    e = &HEXTRA[idx];
+    if (e->emitted || e->visiting)
+        return;
+    e->visiting = 1;
+    hdr_layout_check(e->ty, "tuple/slice typedef", e->name);
+    if (HDR_BAD) {
+        e->visiting = 0;
+        return;
+    }
+    if (e->tuple) {
+        for (i = 0; i < ty_member_n(e->ty); i++)
+            hdr_dep_emit(ty_member(e->ty, i));
+        hb_puts(b, "typedef ");
+        hdr_tuple_body(b, e->ty);
+        hb_putc(b, ' ');
+        hb_puts(b, e->name);
+        hb_puts(b, ";\n\n");
+    } else {
+        hb_puts(b, "typedef ");
+        hdr_slice_body(b, e->ty);
+        hb_putc(b, ' ');
+        hb_puts(b, e->name);
+        hb_puts(b, ";\n\n");
+    }
+    e->visiting = 0;
+    e->emitted = 1;
+}
+
+static void hdr_typedef_emit(HdrBuf *b, u32 idx)
+{
+    HdrTd *d = NULL;
+    C6Type *t = NULL;
+
+    if (idx >= NHDTD)
+        return;
+    d = &HDTD[idx];
+    if (d->emitted || d->visiting)
+        return;
+    d->visiting = 1;
+    t = TY_AT(d->ty);
+    hdr_dep_emit(d->ty);
+    if (ty_is_slice(d->ty) || ty_is_tuple(d->ty)) {
+        int ei = hdr_extra_find(d->ty);
+
+        if (ei >= 0)
+            hdr_extra_emit(b, (u32)ei);
+        if (ei >= 0) {
+            hb_puts(b, "typedef ");
+            hb_puts(b, HEXTRA[ei].name);
+            hb_putc(b, ' ');
+            hb_puts(b, d->name);
+            hb_puts(b, ";\n\n");
+        } else {
+            hdr_fail("internal: slice/tuple type was not registered for '%s'", d->name);
+        }
+    } else if ((t->kind == TY_STRUCT || t->kind == TY_UNION) && !t->tag) {
+        const char *chosen = NULL;
+        u32 i = 0;
+
+        for (i = 0; i < NHDTD; i++) {
+            if (HDTD[i].ty == d->ty
+                || ty_unqual(HDTD[i].ty) == ty_unqual(d->ty)) {
+                chosen = HDTD[i].name;
+                break;
+            }
+        }
+        if (chosen && strcmp(chosen, d->name) == 0) {
+            int save = HDR_INLINE_AGGS;
+
+            hdr_layout_check(d->ty, t->kind == TY_UNION ? "union" : "struct", d->name);
+            if (HDR_BAD) {
+                d->visiting = 0;
+                return;
+            }
+            HDR_INLINE_AGGS = 1;
+            hb_puts(b, "typedef ");
+            hb_puts(b, t->kind == TY_UNION ? "union " : "struct ");
+            hdr_struct_body(b, d->ty);
+            hb_putc(b, ' ');
+            hb_puts(b, d->name);
+            hb_puts(b, ";\n\n");
+            HDR_INLINE_AGGS = save;
+        } else {
+            hb_puts(b, "typedef ");
+            hb_puts(b, chosen ? chosen : d->name);
+            hb_putc(b, ' ');
+            hb_puts(b, d->name);
+            hb_puts(b, ";\n\n");
+        }
+    } else {
+        hb_puts(b, "typedef ");
+        hdr_type(b, d->ty, d->name);
+        hb_puts(b, ";\n\n");
+    }
+    d->visiting = 0;
+    d->emitted = 1;
+}
+
+static void hdr_decl_emit(HdrBuf *b, u32 idx)
+{
+    HdrDecl *d = NULL;
+
+    if (idx >= NHDECL)
+        return;
+    d = &HDECL[idx];
+    hdr_dep_emit(d->ty);
+    if (!d->is_func)
+        hb_puts(b, "extern ");
+    if (d->is_tls && !d->is_func)
+        hb_puts(b, "__thread ");
+    hdr_type(b, d->ty, d->name);
+    hb_puts(b, ";\n");
+}
+
+/* ---- 收集 ---- */
+
+static int hdr_internal_name(const char *nm)
+{
+    if (!nm || !nm[0])
+        return 1;
+    if (nm[0] == '_' && nm[1] == '_')
+        return 1;                       /* __c6_* / __fnlit_* / __vt_* … */
+    if (strncmp(nm, "c6test_", 7) == 0)
+        return 1;                       /* test 块合成出来的函数 */
+    if (strcmp(nm, "main") == 0)
+        return 1;
+    if (strncmp(nm, "c6m_", 4) == 0)
+        return 1;                       /* 结构体方法的真名 */
+    if (strncmp(nm, "c6c_spawn_", 10) == 0)
+        return 1;
+    return 0;
+}
+
+/* 实际发射名：-c 的 .o 里 X64 符号表才是链接时看到的那个名字。 */
+/* 目标文件里有没有一个**已定义**的、叫这个名字的全局数据符号。变量没有
+ * 方法别名，短名在就是它。 */
+static int hdr_x64_has_data(const char *nm)
+{
+    u32 i = 0;
+
+    if (!nm || !nm[0])
+        return 0;
+    for (i = 1; i < X64.nsym; i++) {
+        X64Sym *x = &X64.sym[i];
+
+        if (!x->name || !x->defined || x->is_static || !x->is_data)
+            continue;
+        if (strcmp(x->name, nm) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* 普通函数一旦"首形参是指针"就会进方法表：真名落成 `<模块>__<类型>_<名>`，
+ * 源码短名是同一段代码的别名（默认 -c 下叫 `sum`，--emit-iface 的模块 .o
+ * 里叫 `<模块>__sum`）。头里要挑**纯 C TU 能用的那个**：在同一个代码偏移
+ * 上找以 `_<源码名>` 结尾、或者正好等于源码名的已定义函数符号，取最短的。 */
+static const char *hdr_short_alias(Sym *s, const char *xn)
+{
+    const char *best = NULL;
+    u32 off = 0;
+    size_t sn = 0;
+    u32 i = 0;
+
+    if (!s->is_func || !xn || s->val <= 0 || (u32)s->val >= X64.nsym)
+        return NULL;
+    if (!X64.sym[(u32)s->val].defined)
+        return NULL;
+    off = X64.sym[(u32)s->val].off;
+    sn = strlen(s->name);
+    for (i = 1; i < X64.nsym; i++) {
+        X64Sym *x = &X64.sym[i];
+        size_t n = 0;
+
+        if (!x->name || !x->defined || x->is_static || x->is_data)
+            continue;
+        if (x->off != off)
+            continue;
+        n = strlen(x->name);
+        if (n < sn || strcmp(x->name + n - sn, s->name) != 0)
+            continue;
+        if (n > sn && x->name[n - sn - 1] != '_')
+            continue;
+        if (!best || n < strlen(best))
+            best = x->name;
+    }
+    return best;
+}
+
+static const char *hdr_sym_emit_name(Sym *s)
+{
+    const char *xn = NULL;
+    const char *al = NULL;
+
+    /* TLS 引用的 X64 符号是 `__c6_tlsoff.t` 这种编译器内部名（里面装的是
+     * 偏移量的那格数据），C 侧要的是对象自己的名字。 */
+    if (s->is_tls)
+        return s->name;
+    if (s->val > 0 && (u32)s->val < X64.nsym) {
+        const char *n = X64.sym[(u32)s->val].name;
+
+        if (n && n[0])
+            xn = n;
+    }
+    if (s->is_func) {
+        al = hdr_short_alias(s, xn);
+        if (al)
+            return al;
+    } else if (hdr_x64_has_data(s->name)) {
+        return s->name;
+    }
+    /* `__asm__("别的名字")` / alias 属性：短名在 .o 里不存在，只能用长名。 */
+    return xn ? xn : s->name;
+}
+
+static int hdr_sym_ok(Sym *s, u32 file_id, int kind)
+{
+    if (!s || s->file != file_id || s->sid != 1)
+        return 0;
+    if (s->kind != (u8)kind)
+        return 0;
+    if (s->is_static)
+        return 0;
+    if (!s->name || !s->name[0])
+        return 0;
+    return 1;
+}
+
+static void hdr_scan_type(u32 ty);
+
+static void hdr_collect(u32 file_id)
+{
+    u32 b = 0;
+
+    for (b = 0; b < SYM_NBUCKET; b++) {
+        Sym *s = SYM_BUCKET[b];
+
+        while (s) {
+            if (hdr_sym_ok(s, file_id, SC_TAG)) {
+                u32 ty = s->type;
+
+                if (!ty_is_agg(ty) && ty_is_agg((u32)s->val))
+                    ty = (u32)s->val;
+                if (ty_is_agg(ty) && TY_AT(ty)->tag
+                    && !ty_is_slice(ty) && !ty_is_tuple(ty)) {
+                    int old = hdr_tag_find_name(s->name);
+                    int body = agg_has_entry(agg_norm(ty));
+
+                    if (old < 0) {
+                        hdr_tag_add(s->name, ty, body, 1);
+                    } else if (body) {
+                        HDTAG[old].ty = ty;
+                        HDTAG[old].has_body = 1;
+                    }
+                }
+            } else if (hdr_sym_ok(s, file_id, SC_TYPEDEF)) {
+                hdr_td_add(s->name, s->type);
+            } else if (hdr_sym_ok(s, file_id, SC_GLOBAL)) {
+                const char *nm = hdr_sym_emit_name(s);
+
+                if (hdr_internal_name(nm))
+                    ;               /* 编译器内部符号，不是模块 API */
+                else if (s->is_tls)
+                    hdr_fail("cannot write a C header for thread-local variable '%s': "
+                             "c6c's native TLS image is not ELF TLS", nm);
+                else if (s->fallible)
+                    hdr_fail("cannot write a C header for fallible function '%s': "
+                             "'T!error' has no C spelling", nm);
+                else
+                    hdr_decl_add(s, nm);
+            }
+            s = s->next;
+        }
+    }
+}
+
+/* 指针后面遇到的东西：只收集切片/元组 typedef 和函数原型里的按值依赖。 */
+static void hdr_scan_pointee(u32 ty)
+{
+    C6Type *t = TY_AT(ty);
+
+    if (t->kind == TY_PTR)
+        return;
+    if (t->kind == TY_ARRAY) {
+        hdr_scan_type(t->kids[0]);
+        return;
+    }
+    hdr_scan_type(ty);
+}
+
+static void hdr_scan_type(u32 ty)
+{
+    C6Type *t = NULL;
+    u32 i = 0;
+
+    if (!ty || ty >= HDR_SEEN_N)
+        return;
+    if (HDR_SEEN[ty])
+        return;
+    HDR_SEEN[ty] = 1;
+    t = TY_AT(ty);
+    switch (t->kind) {
+    case TY_PTR:
+        hdr_scan_pointee(t->kids[0]);
+        break;
+    case TY_ARRAY:
+        hdr_scan_type(t->kids[0]);
+        break;
+    case TY_FUNC:
+        hdr_scan_type(t->kids[0]);
+        for (i = 0; i < t->a; i++)
+            hdr_scan_type(t->kids[i + 1]);
+        break;
+    case TY_STRUCT:
+    case TY_UNION:
+        if (ty_is_slice(ty)) {
+            hdr_scan_type(ty_slice_elem(ty));
+            hdr_extra_add(ty, 0);
+            break;
+        }
+        if (ty_is_tuple(ty)) {
+            for (i = 0; i < t->a; i++)
+                hdr_scan_type(t->kids[i]);
+            hdr_extra_add(ty, 1);
+            break;
+        }
+        if (t->tag) {
+            int ti = hdr_tag_ensure(ty);
+
+            if (ti >= 0 && HDTAG[ti].from_main && HDTAG[ti].has_body
+                && !HDTAG[ti].scanned) {
+                HDTAG[ti].scanned = 1;
+                for (i = 0; i < t->a; i++)
+                    hdr_scan_type(t->kids[i]);
+            }
+            break;
+        }
+        for (i = 0; i < t->a; i++)
+            hdr_scan_type(t->kids[i]);
+        break;
+    default:
+        break;
+    }
+}
+
+static void hdr_scan_all(void)
+{
+    u32 i = 0;
+
+    HDR_SEEN_N = TT.n ? TT.n : 1;
+    HDR_SEEN = (u8 *)calloc(HDR_SEEN_N, 1);
+    if (!HDR_SEEN) {
+        hdr_fail("out of memory while writing the header");
+        return;
+    }
+    for (i = 0; i < NHDTAG; i++)
+        if (HDTAG[i].from_main && HDTAG[i].has_body)
+            hdr_scan_type(HDTAG[i].ty);
+    for (i = 0; i < NHDTD; i++)
+        hdr_scan_type(HDTD[i].ty);
+    for (i = 0; i < NHDECL; i++)
+        hdr_scan_type(HDECL[i].ty);
+    free(HDR_SEEN);
+    HDR_SEEN = NULL;
+    HDR_SEEN_N = 0;
+}
+
+static void hdr_guard_name(const char *mod, char *buf, size_t cap)
+{
+    size_t o = 0;
+    size_t i = 0;
+
+    if (cap < 8)
+        return;
+    buf[o++] = 'C';
+    buf[o++] = '6';
+    buf[o++] = '_';
+    for (i = 0; mod && mod[i] && o + 3 < cap; i++) {
+        unsigned char ch = (unsigned char)mod[i];
+
+        if (ch >= 'a' && ch <= 'z')
+            buf[o++] = (char)(ch - 'a' + 'A');
+        else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
+            buf[o++] = (char)ch;
+        else
+            buf[o++] = '_';
+    }
+    buf[o++] = '_';
+    buf[o++] = 'H';
+    buf[o] = 0;
+}
+
+static void hdr_state_free(void)
+{
+    free(HDTAG);
+    free(HDTD);
+    free(HDECL);
+    free(HEXTRA);
+    HDTAG = NULL;
+    HDTD = NULL;
+    HDECL = NULL;
+    HEXTRA = NULL;
+    NHDTAG = CAPHDTAG = 0;
+    NHDTD = CAPHDTD = 0;
+    NHDECL = CAPHDECL = 0;
+    NHEXTRA = CAPHEXTRA = 0;
+    HDR_SLICE_SEQ = 0;
+    HDR_TUPLE_SEQ = 0;
+    HDR_MOD1 = 0;
+    HDR_OUT = NULL;
+    HDR_DEPTH = 0;
+    HDR_BAD = 0;
+    HDR_ANON_ERR = 0;
+    HDR_LAYOUT_ERR = 0;
+    HDR_INLINE_AGGS = 0;
+}
+
+static int header_build(u32 file_id, char **out, size_t *outn)
+{
+    HdrBuf b = {0};
+    const char *mod = NULL;
+    char guard[320] = {0};
+    u32 i = 0;
+
+    *out = NULL;
+    *outn = 0;
+    /* file_id == 0 是合法 id（第一个加载的源文件），不能用它当哨兵。 */
+    HDR_MOD1 = mod_of_file(file_id);
+    if (!HDR_MOD1) {
+        diag_error_plain("-emit-header requires a 'module NAME;' declaration");
+        return -1;
+    }
+    mod = mod_path(HDR_MOD1);
+    hdr_guard_name(mod, guard, sizeof(guard));
+    hdr_collect(file_id);
+    if (HDR_BAD)
+        goto fail;
+    hdr_tag_sort();
+    hdr_td_sort();
+    hdr_decl_sort();
+    hdr_scan_all();
+    if (HDR_BAD)
+        goto fail;
+
+    hb_printf(&b, "/* generated by c6c -emit-header from the c6 module '%s'; "
+                  "do not edit */\n", mod);
+    hb_printf(&b, "#ifndef %s\n#define %s\n\n", guard, guard);
+    hb_puts(&b, "#include <stddef.h>\n#include <stdint.h>\n\n");
+
+    for (i = 0; i < NHDTAG; i++) {
+        if (!HDTAG[i].name || !TY_AT(HDTAG[i].ty)->tag)
+            continue;
+        hb_puts(&b, ty_is_union(HDTAG[i].ty) ? "union " : "struct ");
+        hb_puts(&b, HDTAG[i].name);
+        hb_puts(&b, ";\n");
+    }
+    hb_puts(&b, "\n");
+
+    HDR_OUT = &b;
+    for (i = 0; i < NHDTAG; i++)
+        if (HDTAG[i].from_main && HDTAG[i].has_body)
+            hdr_tag_emit(&b, i);
+    for (i = 0; i < NHEXTRA; i++)
+        hdr_extra_emit(&b, i);
+    for (i = 0; i < NHDTD; i++)
+        hdr_typedef_emit(&b, i);
+    for (i = 0; i < NHDECL; i++)
+        hdr_decl_emit(&b, i);
+    HDR_OUT = NULL;
+
+    hb_printf(&b, "\n#endif /* %s */\n", guard);
+    if (b.oom) {
+        hdr_fail("out of memory while writing the header");
+        goto fail;
+    }
+    if (HDR_BAD)
+        goto fail;
+    *out = b.p;
+    *outn = b.n;
+    hdr_state_free();
+    return 0;
+fail:
+    free(b.p);
+    hdr_state_free();
+    return -1;
+}
+
+static int header_write_file(const char *path, const char *buf, size_t n)
+{
+    FILE *fp = NULL;
+
+    if (!path || !path[0]) {
+        diag_error_plain("-emit-header needs a non-empty output path");
+        return -1;
+    }
+    fp = fopen(path, "wb");
+    if (!fp) {
+        diag_error_plain("cannot write '%s'", path);
+        return -1;
+    }
+    if (n && fwrite(buf, 1, n, fp) != n) {
+        fclose(fp);
+        diag_error_plain("cannot write '%s'", path);
+        return -1;
+    }
+    if (fclose(fp) != 0) {
+        diag_error_plain("cannot write '%s'", path);
+        return -1;
+    }
+    return 0;
+}

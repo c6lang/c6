@@ -43,6 +43,8 @@ typedef struct Opts {
     int fundefs[MAX_SRC];
     /* -emit-errbase[=FILE]：写钉号表就停（是模式，不是开关） */
     const char *emit_errbase;
+    /* -emit-header FILE / -emit-header=FILE：-c 时额外写普通 C 头文件 */
+    const char *emit_header;
     int nostdlib;
     int partial;      /* -r：部分链接，出 ET_REL（src/ldr.c6）*/
     int ld_script_set; /* -T <script>：按链接脚本布局 */
@@ -177,6 +179,8 @@ static void usage(FILE *fp)
         "  -c                   只编不链：输出可重定位目标文件（ET_REL，.o），\n"
         "                       不带运行时、不查 main；一个输入出一个 .o\n"
         "  --emit-iface=路径    -c 时额外写声明式模块接口 .c6i（无函数体/test 块）\n"
+        "  -emit-header 文件    -c 时把模块导出写成普通 C 头（struct/typedef/\n"
+        "                       函数原型；切片/元组自动生成 typedef）\n"
         "  --use-iface          import a.b; 改找 a/b.c6i 而不是 a/b.c6\n"
         "  --iface-dir=目录     接口的附加搜索目录（等价于一个 -I）\n"
         "  -run 文件 [参数...]   编成临时 ELF 后立刻执行（参数原样传给 main；\n"
@@ -940,6 +944,25 @@ for (i = 1; i < argc; i++) {
             }
             O.run = 1;
             O.mode = M_RUN;
+        } else if (strncmp(a, "-emit-header=", 13) == 0
+                   || strncmp(a, "--emit-header=", 14) == 0) {
+            /* 普通 C 头文件：tcc 的 `-emit-header FILE` 形态（tcc 只有单横线，
+             * 这里双横线也收）。生成在 pa_finish 里，和 .o 成对写。 */
+            const char *hv = a[1] == '-' ? a + 14 : a + 13;
+
+            if (!hv[0]) {
+                diag_error_plain("-emit-header= 后面要跟文件名");
+                return -1;
+            }
+            O.emit_header = hv;
+        } else if (strcmp(a, "-emit-header") == 0
+                   || strcmp(a, "--emit-header") == 0) {
+            if (i + 1 >= argc) {
+                diag_error_plain("-emit-header 后面要跟文件名");
+                return -1;
+            }
+            i++;
+            O.emit_header = argv[i];
         } else if (strncmp(a, "--emit-iface=", 13) == 0) {
             /* 声明式模块接口：只和 -c 一起生效（生成时不动默认 import 路径） */
             C6_IFACE_EMIT_PATH = a + 13;
@@ -1306,6 +1329,24 @@ for (i = 1; i < argc; i++) {
     }
     if (C6_IFACE_EMIT_PATH && O.mode != M_OBJ) {
         diag_error_plain("--emit-iface 只能和 -c 一起用");
+        return -1;
+    }
+    if (O.emit_header && O.mode != M_OBJ) {
+        diag_error_plain("-emit-header 只能和 -c 一起用");
+        return -1;
+    }
+    if (O.emit_header && O.nfiles > 1) {
+        /* 头是按"一个 module 的导出"写的；多输入时 main 走的是逐 TU 解析
+         * 那条路，不会设置 C6_HEADER_FILE_ID，静默不写比报错更难查。 */
+        diag_error_plain("-emit-header 一次只能配一个源文件"
+                         "（多文件请分别 -c 各自出头）");
+        return -1;
+    }
+    if (O.emit_header && (c99_mode() || llvm_mode() || ctu_mode())) {
+        /* 头的名字要按 .o 里的实际符号写：C99/LLVM/CTU 后端的符号规则不同
+         * （c6_ 前缀、per-TU 改名），混用会生成一个链接不上的头。 */
+        diag_error_plain("-emit-header 只支持 native 目标文件"
+                         "（不能和 --emit-c/--emit-llvm/--emit-ctu 一起用）");
         return -1;
     }
     if (O.emit_errbase) {
@@ -1972,6 +2013,10 @@ int main(int argc, char **argv)
                 return 2;
             }
             push_defines();
+            if (O.emit_header) {
+                C6_HEADER_EMIT_PATH = O.emit_header;
+                C6_HEADER_FILE_ID = sf->id;
+            }
             rc = pa_compile_ex(out, argv[0],
                                (O.mode == M_EXE || O.mode == M_RUN || O.mode == M_ASM
                                 || tmp_out) && !O.nostdlib);

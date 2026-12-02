@@ -57,6 +57,7 @@ CI 的 `no-tcc` 作业就是这条路的机器证据（构建完断言 `tcc/c6` 
 |---|---|
 | `-B 目录` | 只把 `<目录>/include` 加进头文件搜索路径；c6c 没有 `libtcc1.a` / crt 目录的概念（自带运行时按 `argv[0]` 找） |
 | `--emit-iface=路径` / `--use-iface` / `--iface-dir=目录` | 只和 `-c` 配套：额外写声明式模块接口 `.c6i` / `import a.b;` 改找 `.c6i` / 接口的附加搜索目录（等价于一个 `-I`） |
+| `-emit-header 文件` / `-emit-header=文件` / `--emit-header=文件` | 只和 `-c` 配套：把主模块文件自己的顶层导出写成普通 C 头，声明的名字按 `.o` 里的实际符号来（切片/元组生成 `<module>__slice_N` / `__tuple_N` typedef）。`#include`/`import` 进来的声明不导出；函数的形参/返回值必须是 C 能调的（整数/指针/`_Bool`/整数签名回调；float/double/bf16、按值聚合、`__int128` 会被拒绝），匿名聚合无 typedef、`T!error`、`__thread`、packed/aligned 布局、结构体里的浮点回调成员都会报错而不写头（理由见 [docs/reference/cli.md](../docs/reference/cli.md)） |
 | `--emit-ctu` | 第三个文本后端：per-TU C，一个输入出一个 `.c`；模式定了之后 `-c` 不改回去 |
 | `-emit-errbase[=文件]` / `-errbase-file=文件` / `-no-errbase` | 错误码钉号表：按 `-fsyntax-only` 的口径把全部输入各当一个 TU 解析完，写表就停（默认 `./errbase.def`），不出 `.o` / 可执行文件；指定的表必须存在（C128）；`-no-errbase` 不读也不写。语义见 [docs/manual/errors.md](../docs/manual/errors.md) |
 | `--llvm-no-prefix` | `--emit-llvm` 时符号不加 `c6_` 前缀（对接 tcc 风格的 C 侧 ABI） |

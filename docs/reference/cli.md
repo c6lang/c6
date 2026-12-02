@@ -41,14 +41,40 @@
 ### c6 专用（tcc 形态为主）
 
 下表多数选项属于显式 `-DC6_ENABLE_TCC=ON` 构建的 `tcc/c6`；默认交付的 c6c 也实现了
-`-test` / `-test-filter`、`-emit-errbase` / `-errbase-file` / `-no-errbase` 与部分诊断
-开关，其余以 `./c6c/build/c6c -h` 为准。
+`-test` / `-test-filter`、`-emit-header`、`-emit-errbase` / `-errbase-file` /
+`-no-errbase` 与部分诊断开关，其余以 `./c6c/build/c6c -h` 为准。
+
+c6c 的 `-emit-header` 是按**实际 .o 里的符号名**写声明的（模块前缀、方法真名都以
+`nm` 看到的名字为准），并且只导出主模块文件自己的顶层声明：`#include` 进来的头、
+`import` 进来的模块都不算。切片/元组生成 `<module>__slice_N` /
+`<module>__tuple_N` 的 typedef；`enum` 在 c6c 里就是 `int`，枚举常量不进对象文件。
+**导出的函数签名必须是 C 真能调到的**：整数、指针、`_Bool`、枚举（就是 `int`）、
+以及整数签名的函数指针可以（实测 C 侧传回调、取回调、按头里的原型调用都能跑）；
+float/double/bf16 的形参/返回值不行——native 后端用**整数寄存器**传它们（`double
+f(double,double)` 的实参在 `%rdi`/`%rsi`、结果在 `%rax`），不是 SysV 的 xmm0；
+按值传/返回聚合和 `__int128` 也不行（参数是临时量指针、返回值是被调方栈地址，
+见 `src/parse.c6` 的 `agg_ret_abi`，只有 C99 后端接隐藏 sret 形参）。变参函数
+只验证了整数/指针实参（`int sumv(int, ...)` 从 C 侧调用通过）；C 侧往 `...`
+里塞 double 仍会错位，头里没法表达这个限制。
+
+以下情况会**报错、不写头**，不会生成"能编过但 ABI 不对"的头：上面这些不可调的
+签名（含结构体里指向这类函数的指针成员）、匿名聚合没有 typedef
+（`cannot write a C header for an anonymous struct type; give it a typedef first`）、
+`T!error` 导出函数、`__thread` 变量（c6c 的 TLS 是自管影像，不是 ELF TLS）、
+`#pragma pack` / `__attribute__((aligned))` 改过的布局（普通 C 声明写不出来），
+以及另一个模块里定义的类型被按值使用。没有 `module NAME;` 声明时报
+`-emit-header requires a 'module NAME;' declaration`。
+
+c6c 的类型系统只把 `const` 记在**对象**上（`int *const p`），基类型/指针指向
+类型的 `const` 不保留，头里可能少写 `const`（ABI 不变）。枚举常量、宏、`#define`
+不导出；`typedef int Color;` 这类别名会保留，但没有 `RED`/`GREEN`。同一个头只按
+一个模块写：tag 名是短名，两个模块的同名 `struct` 不要放进同一个 C TU。
 
 | 选项 | 作用 |
 |---|---|
 | `-test` | 跑源文件里的 `test "描述" { ... }` 块；没有 `main` 也能跑，有 `main` 时被测试运行器替换 |
 | `-test-filter=PATTERN` | 只跑名字匹配的 test 块（配合 `-test`） |
-| `-emit-header FILE` | 配合 `-c`，把 `module` 的导出写成普通 C 头文件（切片/元组生成 `NAME__slice_N` / `NAME__tuple_N` typedef） |
+| `-emit-header FILE` | 配合 `-c`（tcc 形态也支持 `-emit-header=FILE` / `--emit-header=FILE`），把 `module` 的导出写成普通 C 头文件（切片/元组生成 `NAME__slice_N` / `NAME__tuple_N` typedef）；c6c 侧的支持范围与限制见本节开头 |
 | `-emit-errbase[=FILE]` | 把这次编译能看见的所有模块的错误码号段一次钉住；不带 `=FILE` 写 `./errbase.def` |
 | `-errbase-file=FILE` | 指定别的钉号表（必须存在，否则报 C128） |
 | `-no-errbase` | 完全不读钉号表（自动号段照旧） |
@@ -101,7 +127,8 @@
 ./c6c/build/c6c -test tests/defer.c6                      # 跑 test 块
 ./c6c/build/c6c -c -o shape.o geo/shape.c6                # 出可重定位目标文件
 ./c6c/build/c6c --emit-c -o out.c prog.c6 && cc -std=c99 -o prog out.c  # C99 后端
-./tcc/c6 -B tcc -c -emit-header geo/shape.h geo/shape.c6  # 导出 C 头文件（tcc 形态）
+./c6c/build/c6c -c -emit-header geo/shape.h -o geo/shape.o geo/shape.c6  # 导出 C 头文件
+./tcc/c6 -B tcc -c -emit-header geo/shape.h geo/shape.c6  # 同一选项的 tcc 形态
 ```
 
 ## CMake 构建目标与 CTest 用例

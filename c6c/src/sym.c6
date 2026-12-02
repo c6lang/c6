@@ -37,6 +37,7 @@ typedef struct Sym {
     u8 is_tls;             /* `__thread`：线程局部量，寻址走 %fs + goff */
     u8 tls_ref;            /* `extern __thread`：值在别的 TU，偏移从 tls_slot 里读 */
     u32 tu;                /* 哪个翻译单元登记的（文件作用域 static 的隔离用） */
+    u32 file;              /* 顶层声明所在的源文件 id（-emit-header 的来源过滤） */
     u32 sid;               /* 登记时所在作用域的 id；0 = 已从作用域链摘掉 */
     u32 vla_cnt;           /* VLA 对象：长度（vreg，运行期算好的）；0 = 不是 VLA */
     u32 vla_esz;           /* VLA 对象：元素大小（sizeof 要按 cnt*esz 现算） */
@@ -68,6 +69,13 @@ static u32 SYM_COUNT;
  * 名字登记时把它抄进 Sym.tu：文件作用域的 `static` 只在本 TU 可见，
  * 下一个 TU 的同名 `static` 必须是**另一个**符号。 */
 static u32 SYM_TU;
+/* 当前**顶层声明**所在的文件 id（parse.c6 的 pa_parse_tu 在每条声明开头写）。
+ * sym_add_ns 把它抄进 Sym.file：`-emit-header` 只导出主模块文件里的声明，
+ * 文本内联进来的 import 模块、系统头文件里的声明都不算导出。
+ *
+ * 为什么不用 CUR_FILE：那是"刚读到哪个文件的 token"，解析器的前瞻可能已经
+ * 越过文件尾把 CUR_FILE 换掉；声明的起点才是可靠的来源。 */
+static u32 SYM_FILE_ID;
 
 /* 全局数据段（已初始化的全局变量/字符串字面量都放这里） */
 static Image DATA_IMG;
@@ -459,6 +467,7 @@ static Sym *sym_add_ns(const char *name, u32 len, u32 type, u8 kind, int ns)
         p->sid = SCOPE->id;
     }
     p->tu = SYM_TU;
+    p->file = SYM_FILE_ID;
     SYM_COUNT++;
     return p;
 }

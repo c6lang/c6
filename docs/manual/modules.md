@@ -59,11 +59,14 @@ int main(void)
 - 导入只带**声明**：函数只取原型、跳过函数体，全局变量只取 `extern`、跳过初始化器。
   代码仍在模块自己的目标文件里，链接时把它（或库）放上命令行；
 - `-emit-header FILE`（配合 `-c`）可把模块导出写成普通 C 头文件：
-  `./tcc/c6 -B tcc -c -emit-header geo/shape.h geo/shape.c6`（tcc 形态专用，需
-  `-DC6_ENABLE_TCC=ON`）。头文件里是
-  `struct geo__shape__Point`、`geo__shape__add`、`geo__shape__Point_area` 这些
-  真正的 C 名；切片和元组会生成 `geo__shape__slice_N` / `geo__shape__tuple_N`
-  typedef。纯 C 一侧 `#include` 就能调用，不需要知道模块的存在；
+  `./c6c/build/c6c -c -emit-header geo/shape.h -o geo/shape.o geo/shape.c6`
+  （tcc 形态同选项：`./tcc/c6 -B tcc -c -emit-header geo/shape.h geo/shape.c6`，
+  需 `-DC6_ENABLE_TCC=ON`）。c6c 的头按**实际 `.o` 符号名**写：默认 `-c` 下是
+  `Point` / `add` 这类短名，`--emit-iface` 的模块 `.o` 下是
+  `geo__shape__Point` / `geo__shape__add` 这类带前缀的名字；切片和元组会生成
+  `<模块前缀>slice_N` / `<模块前缀>tuple_N` typedef。纯 C 一侧 `#include` 就能
+  调用，不需要知道模块的存在。浮点/按值聚合签名、`__thread`、packed 布局等
+  当前会报错而不写头，清单见 [cli.md](../reference/cli.md)；
 - 直接编译一个模块文件时**不**检查它放在哪里：路径约束是给消费者（`import`）用的，
   单元测试把文件放在任意位置单独编译仍然成立。
 

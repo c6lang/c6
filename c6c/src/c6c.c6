@@ -52,6 +52,7 @@ typedef int64_t i64;
 #include "iface.c6"
 #include "sym.c6"
 #include "parse.c6"
+#include "header.c6"
 #include "llvm.c6"
 #include "obj.c6"
 #include "asms.c6"
