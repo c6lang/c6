@@ -39,7 +39,8 @@ WebRTC 文档阶段实测出四类 c6c 缺口（tcc 形态已实现，c6c 未实
 - 槽位：钉号优先；未钉号走 `1 + fnv1a32(module) % 0x5FFF`；std 内置池不变。
 - C127：一次运行结束时检查所有已见模块，两模块同 area 同 slot → stderr `error ids: modules 'a' and 'b' share the block 0xNNNN; pin one of them in errbase.def`，退出非 0。
 - `-emit-errbase`：
-  - 收集本次运行看到的全部模块（含没有 `enum Error` 的模块；跳过 std、跳过无 module 文件）。
+  - 收集本次运行看到的全部模块（含没有 `enum Error` 的模块；跳过无 module 文件）。
+  - **顶层 std 输入直接跳过**（路径以 `std/` 开头或含 `/std/`）：std 号段由编译器内置，std 源码不参与表生成；这同时避开 c6c 当前的 std 前端缺口，不能把 std 源码表项写进 `errbase.def`。
   - 已有钉号原样保留；未钉号按模块名排序，从 `0x6100` 起找空号追加；池满报错。
   - 写头（与 `errbase.def` 完全一致的注释头）+ 每行 `%-24s 0x%04x`。
   - 写完即停，不产出 `.o`/可执行文件；退出 0。
@@ -49,17 +50,18 @@ WebRTC 文档阶段实测出四类 c6c 缺口（tcc 形态已实现，c6c 未实
 
 ```sh
 cmake --build build --target c6c                    # 实际产物 c6c/build/c6c
-TCC=$PWD/c6c/build/c6c tests/run-errbase.sh         # 14 个行为用例全过
-# 非 std 模块（去掉 MAIN_MODULES 后）一次喂入：
+TCC=$PWD/c6c/build/c6c tests/run-errbase.sh         # 15 通过 / 0 失败
+# 全量输入（脚本会把 std 源码也喂进来）：c6c 跳过顶层 std 输入，生成表与仓库表逐字节一致
 #   c6c/build/c6c -B tcc -I . $inc -emit-errbase=/tmp/fresh.def $mods
-#   diff -u errbase.def /tmp/fresh.def   # 应为空（含 module_single 0x610b）
+#   diff -u errbase.def /tmp/fresh.def   # 应为空
 ```
 
-全量 `tests/run-errbase.sh` 的 check #1 仍红，但红因不在 errbase：c6c 现有前端编不过
-`std/container/{deque,map,pqueue}.c6` 等（`'try' 要求当前函数返回 'T!error'`），
-而该用例会把这些 std 模块一并喂给 `-emit-errbase`。这是既有的 std 前端缺口，
-另行修复；本阶段以“非 std 模块生成表逐字节一致 + 14 个 C126/C127/C128 行为用例”
-为门槛。仓库表本次补 `module_single 0x610b`（单段 module 回归新增）。
+2026-12-02 收尾：`run-errbase.sh` 由 14/15 变为 **15/15**。check #1 原先红是因为脚本把
+`std/container/{deque,map,pqueue}.c6` 等也喂给 `-emit-errbase`，而 c6c 现有前端编不过
+其中少数文件（`'try' 要求当前函数返回 'T!error'`）。现在 `-emit-errbase` 对顶层 std
+输入直接跳过（std 号段内置，本来就不进表），check #1 生成表与仓库表完全一致；std
+前端本身仍是既有缺口，按非本阶段问题记录。仓库表本次补 `module_single 0x610b`
+（单段 module 回归）、`header_mod 0x610c`、`lib_mod 0x610d`（阶段 2/3 测试 fixture）。
 
 ### 2.3 风险
 

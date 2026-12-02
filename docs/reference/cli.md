@@ -75,7 +75,7 @@ c6c 的类型系统只把 `const` 记在**对象**上（`int *const p`），基�
 | `-test` | 跑源文件里的 `test "描述" { ... }` 块；没有 `main` 也能跑，有 `main` 时被测试运行器替换 |
 | `-test-filter=PATTERN` | 只跑名字匹配的 test 块（配合 `-test`） |
 | `-emit-header FILE` | 配合 `-c`（tcc 形态也支持 `-emit-header=FILE` / `--emit-header=FILE`），把 `module` 的导出写成普通 C 头文件（切片/元组生成 `NAME__slice_N` / `NAME__tuple_N` typedef）；c6c 侧的支持范围与限制见本节开头 |
-| `-emit-errbase[=FILE]` | 把这次编译能看见的所有模块的错误码号段一次钉住；不带 `=FILE` 写 `./errbase.def` |
+| `-emit-errbase[=FILE]` | 把这次编译能看见的应用模块错误码号段一次钉住；顶层 `std/` 输入跳过（std 号段内置）；不带 `=FILE` 写 `./errbase.def` |
 | `-errbase-file=FILE` | 指定别的钉号表（必须存在，否则报 C128） |
 | `-no-errbase` | 完全不读钉号表（自动号段照旧） |
 | `-Wgeneric-depth` / `-Wno-generic-depth` | 泛型实例嵌套深度告警（默认开） |
