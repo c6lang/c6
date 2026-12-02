@@ -2305,6 +2305,12 @@ int main(int argc, char **argv)
         rc = pa_begin_multi(0, argv[0], !O.nostdlib);
         macro_snapshot();           /* 多 TU 基线：每个源文件独立预处理 */
         for (fi = 0; rc == 0 && fi < O.nfiles; fi++) {
+            /* std 模块的号段由编译器内置（和 tcc 同口径），std 源码不参与
+             * `-emit-errbase` 的表生成；这也避开 c6c 当前的 std 前端缺口——
+             * 不能把 std 源码的表项写进 errbase.def。 */
+            if (strncmp(O.files[fi], "std/", 4) == 0 ||
+                strstr(O.files[fi], "/std/") != NULL)
+                continue;
             pp_reset();
             macro_restore();
             sf = src_load(O.files[fi]);

@@ -18,6 +18,8 @@
 #
 # 格式：  <模块名>  <slot>       slot 取 0x6100..0x7FFF
 
+header_mod               0x610c
+lib_mod                  0x610d
 math                     0x6100
 module_single            0x610b
 pick.m                   0x6101
