@@ -188,7 +188,7 @@ static int mod_is_std(const char *path)
  * stderr 写；文案与格式跟 tcc 形态逐字一致（C126 的契约）。 */
 static void mod_err_at(const char *path, int line, const char *fmt, ...)
 {
-    va_list ap;
+    va_list ap = {0};
     char msg[1024] = {0};
 
     va_start(ap, fmt);
