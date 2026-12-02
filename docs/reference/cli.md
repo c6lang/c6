@@ -42,7 +42,7 @@
 
 下表多数选项属于显式 `-DC6_ENABLE_TCC=ON` 构建的 `tcc/c6`；默认交付的 c6c 也实现了
 `-test` / `-test-filter`、`-emit-header`、`-emit-errbase` / `-errbase-file` /
-`-no-errbase` 与部分诊断开关，其余以 `./c6c/build/c6c -h` 为准。
+`-no-errbase`、`--ub` / `-fub` 与部分诊断开关，其余以 `./c6c/build/c6c -h` 为准。
 
 c6c 的 `-emit-header` 是按**实际 .o 里的符号名**写声明的（模块前缀、方法真名都以
 `nm` 看到的名字为准），并且只导出主模块文件自己的顶层声明：`#include` 进来的头、

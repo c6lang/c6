@@ -211,6 +211,7 @@ static void usage(FILE *fp)
         "                       用系统 cc/gcc 链接后可 gdb/addr2line）\n"
         "  -b                   数组下标边界检查（越界打印一行、退出码 2；\n"
         "                       只查编译期知道长度的数组）\n"
+        "  --ub|-fub            转交 stdub 做 UB 检查（不编译）\n"
         "  -O0|-O1|-O2|-O3      IR 分级优化（默认 -O0；-O 等价于 -O1）\n"
         "  -nostdlib            不自动带上 c6c 自带运行时（lib/rt.c6）\n"
         "  -nostdinc            不要系统 include 目录（-nostdinc++ 同义；编内核用）\n"
@@ -1700,6 +1701,70 @@ static int run_elf(char **pargv)
     return 128 + (st & 0x7f);
 }
 
+/* --ub / -fub：把参数原样交给 stdub，不编译。 */
+static int c6c_run_ub(int argc, char **argv)
+{
+    const char *env = getenv("C6_STDUB");
+    char self[640] = {0};
+    const char *cand[3] = {0};
+    int ncand = 0;
+    int i = 0, k = 0, nfiles = 0;
+
+    for (i = 0; i < argc; i++)
+        if (argv[i][0] != '-')
+            nfiles++;
+    if (nfiles == 0) {
+        fprintf(stderr, "c6c: --ub 需要至少一个源文件\n");
+        return 2;
+    }
+    if (env && env[0]) {
+        cand[ncand++] = env;
+    } else {
+        cand[ncand++] = "build/stdub";
+        cand[ncand++] = "stdub";
+        if (C6C_SELF_DIR[0]) {
+            snprintf(self, sizeof(self), "%s/stdub", C6C_SELF_DIR);
+            cand[ncand++] = self;
+        }
+    }
+    for (k = 0; k < ncand; k++) {
+        int pid = fork();
+        int st = 0;
+        char **cargv = NULL;
+        int j = 0;
+
+        if (pid < 0)
+            break;
+        if (pid == 0) {
+            cargv = (char **)malloc((size_t)(argc + 2) * sizeof(char *));
+            if (!cargv)
+                _exit(127);
+            cargv[0] = (char *)cand[k];
+            for (j = 0; j < argc; j++)
+                cargv[j + 1] = argv[j];
+            cargv[argc + 1] = NULL;
+            execvp(cand[k], cargv);
+            _exit(127);
+        }
+        if (waitpid(pid, &st, 0) < 0)
+            break;
+        if ((st & 0x7f) == 0) {
+            int rc = (st >> 8) & 0xff;
+
+            if (rc == 127)
+                continue;
+            return rc;
+        }
+        return 128 + (st & 0x7f);
+    }
+    if (env && env[0])
+        fprintf(stderr, "c6c: C6_STDUB 指向的 '%s' 跑不起来\n", env);
+    else
+        fprintf(stderr, "c6c: 找不到 UB 检查器 stdub"
+                        "（先跑 'make std-ub'，或用 C6_STDUB=/path/to/stdub 指定）\n");
+    return 2;
+}
+
 /* 库形态（libc6c）不要 main：宿主程序自己有。见 src/c6c-lib.c6。 */
 #ifndef C6C_NO_MAIN
 int main(int argc, char **argv)
@@ -1719,6 +1784,9 @@ int main(int argc, char **argv)
     }
     C6C_ARGV0 = argv[0];
     }
+    setup_self_dir(argv[0]);
+    if (argc > 1 && (!strcmp(argv[1], "--ub") || !strcmp(argv[1], "-fub")))
+        return c6c_run_ub(argc - 2, argv + 2);
     {
         int pmrc = (argc >= 2) ? pm_dispatch(argc, argv) : PM_NOT_SUB;
         if (pmrc != PM_NOT_SUB)

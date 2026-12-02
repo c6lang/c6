@@ -60,6 +60,7 @@ CI 的 `no-tcc` 作业就是这条路的机器证据（构建完断言 `tcc/c6` 
 | `-emit-header 文件` / `-emit-header=文件` / `--emit-header=文件` | 只和 `-c` 配套：把主模块文件自己的顶层导出写成普通 C 头，声明的名字按 `.o` 里的实际符号来（切片/元组生成 `<module>__slice_N` / `__tuple_N` typedef）。`#include`/`import` 进来的声明不导出；函数的形参/返回值必须是 C 能调的（整数/指针/`_Bool`/整数签名回调；float/double/bf16、按值聚合、`__int128` 会被拒绝），匿名聚合无 typedef、`T!error`、`__thread`、packed/aligned 布局、结构体里的浮点回调成员都会报错而不写头（理由见 [docs/reference/cli.md](../docs/reference/cli.md)） |
 | `--emit-ctu` | 第三个文本后端：per-TU C，一个输入出一个 `.c`；模式定了之后 `-c` 不改回去 |
 | `-emit-errbase[=文件]` / `-errbase-file=文件` / `-no-errbase` | 错误码钉号表：按 `-fsyntax-only` 的口径把全部输入各当一个 TU 解析完，写表就停（默认 `./errbase.def`），不出 `.o` / 可执行文件；指定的表必须存在（C128）；`-no-errbase` 不读也不写。语义见 [docs/manual/errors.md](../docs/manual/errors.md) |
+| `--ub 文件/目录...` / `-fub` | 不编译：把参数原样交给 `stdub`（`-W` 安全门 / `-S` 健全 / `-q` 透传；目录递归由 stdub 负责），查找顺序 `$C6_STDUB` → `build/stdub` → `stdub` → 与 c6c 同目录的 `stdub`，退出码原样返回，不产 `.o`；找不到时给 `make std-ub` / `C6_STDUB=/path` 提示 |
 | `--llvm-no-prefix` | `--emit-llvm` 时符号不加 `c6_` 前缀（对接 tcc 风格的 C 侧 ABI） |
 | `-nostdinc` / `-include 文件` | 不搜系统 include（编内核必需：避开 `/usr/include` 里同名的 uapi 头）/ 编译前强制包含头文件，可多次 |
 | `-P` / `-x <语言>` / `-` / `-E -C|-CC` | 预处理去行标记 / 输入语言收下即可 / 从 stdin 读（落临时 `.c`）/ 保留注释只在 `-E` 下收下 |
