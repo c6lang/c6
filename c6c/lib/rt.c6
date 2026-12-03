@@ -1873,8 +1873,18 @@ static long c6c_co2_wait_all(long nio)
         return c6c_co2_poll_all(nio);
     for (i = 0; i < nio; i++) {
         int fd = C6_CO2_FDS[i];
+        long ev = C6_CO2_EVS[i];
+        long need = ((ev & 1) ? C6C_EPOLLIN : 0)
+                  | ((ev & 2) ? C6C_EPOLLOUT : 0);
+        long was = 0;
+        int armed = 0;
 
-        if (c6c_co2_arm(epfd, fd, C6_CO2_EVS[i]) != 0)
+        if (fd >= 0 && (long)fd < C6_CO2_CAPREG) {
+            was = C6_CO2_REG[fd];
+            armed = (was & C6C_REG_ARMED) != 0
+                 && ((was & ~C6C_REG_ARMED) & need) == need;
+        }
+        if (!armed && c6c_co2_arm(epfd, fd, ev) != 0)
             return -1;
         if (fd >= 0 && (long)fd < C6_CO2_CAPREG) {
             if (C6_CO2_SLOT[fd] < 0) {
@@ -2151,7 +2161,8 @@ static long c6c_co2_pump(void)
                             leaf->poisoned = 1;
                             if (leaf->detached)
                                 C6_CO2_REAPNEED = 1;
-                        } else if (c6c_co2_room(nio + 1)) {
+                        } else if (nio < C6_CO2_CAP
+                                   || c6c_co2_room(nio + 1)) {
                             C6_CO2_FDS[nio] = leaf->wait_fd;
                             C6_CO2_EVS[nio] = leaf->wait_ev;
                             C6_CO2_LEAFS[nio] = leaf;
