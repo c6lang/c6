@@ -317,3 +317,47 @@ value = child->val                  ; child 指针在帧槽里，跨挂起有效
    改成 ready 队列 + 只 step 就绪者，否则达不到 tokio 门槛。
 6. selfhost：rt.c6 进自举产物，任何未定义行为/地址相关值会让 fixpoint 偶发红。
 7. 变参/VLA/async 函数指针首版拒绝；文档要写清楚，避免用户撞到。
+
+## 10. 实施结果与 v1 限制（代码已落地）
+
+### 10.1 与设计稿的差异（实现时发现，已按此为准）
+
+- 恢复分发里 `__c6_co_restore(task)` 的“取 task”必须发在 `Ldispatch` 标签
+  **之后**：序言的 `jne` 直接跳过分发块之前的指令，先取 task 会把槽里的旧值
+  传给 restore（首版踩过，已修）。
+- x86 条件码直接用原始 `0x5`（jne）；IR 层的 `IRCC_NE` 编出来是 `jf 81`
+  （jno），等于无条件跳转（首版踩过，已修）。
+- 任务体序言固定预留 4 槽：`0=task / 1=frame / 2=resume / 3=进入体时的 rsp`；
+  用户局部量从槽 4 开始。尾声 `mov rsp,[rbp-64]; pop rbp; ret`，callee-saved
+  的恢复仍在它之前（有内联汇编时）。
+- 站点表在编译期按需 `realloc`（不是固定数组）；恢复分发是逐站点
+  `cmp resume, site / je site` 的比较链，没有站点数上限。
+- 任务结构 `val` 偏移：具体类型静态给出；通用 `task` 句柄按
+  `32 + 8*(long*)(task+16)` 运行时算（`nmgd` 在 `task+16`）。
+- 运行时 `__c6_co_finish(task, kind)` 把任何非 0 kind 映射成对外 `ERR(1)`；
+  对外 `kind()` 仍只有 `0=DONE / 1=ERR`。
+
+### 10.2 已验证的运行时性质
+
+- 1000 个任务同时挂起时 `/proc/self/status` 的 `Threads=1`（不 clone 线程）。
+- 200 个任务挂同一个 fd：一次事件全部唤醒；200 个不同 fd 同时挂起全部等到。
+- fd 号 2000 可挂起（无 `FD_SETSIZE`/1024 窗口）；无 epoll 时 poll(2) 回退
+  用动态数组。
+- 任务表双向链表 + freelist 复用；2000 次建/销不增长；`destroy` 挂起任务
+  会回卷并跑 defer/清理；`__c6_co_run()` 返回失败任务数。
+- 竞态：`send/recv` 的 weak 包装原用 4 参 `c6c_sys4` 发 6 参
+  sendto/recvfrom，内核读到的 addr/len 是寄存器垃圾（HTTP 压测暴露
+  `EFAULT`）；已改成 `c6c_sys6(..., 0, 0)`。
+
+### 10.3 v1 明确限制（编译器报错，不静默错编）
+
+1. `await` 只接受“一次 async 调用”或 `await c6_io(fd, ev)`；`await t`
+   （t 是已创建的任务句柄）暂不支持，用 `t->wait()` 后读 `t->val`。
+2. async 函数不能取地址/当函数指针传递；不能是变参函数；body 内不能用
+   VLA、`alloca`、`__attribute__((cleanup))`。
+3. async 只在 native x64 后端实现；`--emit-c` / `--emit-llvm` 遇到 async
+   body 直接报错退出（rc=1），不会输出半截 C/LLVM。
+4. 跨 TU 的 async 原型必须可见（`pa_async_proto_fix` 会重建同一张任务字段
+   表）；没有原型的老式隐式声明不在支持范围。
+5. 旧的每任务一线程协程 ABI（`__c6_co_new/launch/publish`）已不被代码生成
+   引用；运行时保留它是迁移期的兼容层，后续删除时不影响源码语义。
