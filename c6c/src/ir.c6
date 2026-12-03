@@ -834,6 +834,31 @@ static void ir_jumps(IrFn *f)
                 changed = 1;
                 continue;
             }
+            if (o->op == IR_BR) {
+                u32 t[2];
+                int k = 0;
+
+                t[0] = o->b;
+                t[1] = o->c;
+                for (k = 0; k < 2; k++) {
+                    u32 lb = t[k];
+                    u32 li = 0;
+
+                    if (lb >= f->nlbl)
+                        continue;
+                    li = lmap[lb];
+                    if (li != 0xffffffffu && li + 1 < f->n
+                        && f->ops[li + 1].op == IR_JMP
+                        && f->ops[li + 1].a != lb) {
+                        if (k == 0)
+                            o->b = f->ops[li + 1].a;
+                        else
+                            o->c = f->ops[li + 1].a;
+                        changed = 1;
+                    }
+                }
+                continue;
+            }
             if (o->op == IR_JMP && o->a < f->nlbl) {
                 u32 li = lmap[o->a];
 
