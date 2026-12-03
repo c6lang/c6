@@ -313,6 +313,11 @@ static void c6c_mem_copy(void *dst, const void *src, long n)
 /* 最近一次 err(id, msg) 的消息指针。`catch e { e.msg }` 从这里取。 */
 char *c6c_err_msg = 0;
 
+/* 错误槽的存储本身。定义放前面，协程 park/restore 直接读写，省掉
+ * __tcc_err_* 的跨函数调用（c6c 没有内联器）。 */
+static int c6c_err_flag;
+static int c6c_err_id;
+
 /* 错误槽的读写口子：c6 的 err()/try/catch 是前端直接发的，但"当前有没有
  * 错误"这件事得有地方存，测试和用户代码都按 __tcc_err_* 这组名字访问。 */
 /* spawn 起的线程入口：参数块的头两个字是 { 代码指针, 目标 }, 代码按
@@ -1645,10 +1650,14 @@ static long c6c_co2_task_state(void *task)
  * 单线程下错误槽是全局的，不 park 就会被下一个跑的任务串味。 */
 static void c6c_co2_park_err(C6Co *c)
 {
-    c->err_flag = __tcc_err_flag_get();
-    c->err_id = __tcc_err_id_get();
-    c->err_msg = (char *)__tcc_err_msg_get();
-    __tcc_err_clear();
+    c->err_flag = c6c_err_flag;
+    c->err_id = c6c_err_id;
+    c->err_msg = c6c_err_msg;
+    if (c6c_err_flag) {
+        c6c_err_flag = 0;
+        c6c_err_id = 0;
+        c6c_err_msg = 0;
+    }
 }
 
 /* 工作区扩容：本运行时的 realloc 会按**新尺寸**从旧块拷（会读越界），所以
@@ -2422,10 +2431,15 @@ long __c6_co_restore(void *task)
 
     if (!c)
         return 0;
-    if (c->err_flag)
-        __tcc_err_set(c->err_id, c->err_msg);
-    else
-        __tcc_err_clear();
+    if (c->err_flag) {
+        c6c_err_flag = 1;
+        c6c_err_id = c->err_id;
+        c6c_err_msg = c->err_msg;
+    } else if (c6c_err_flag) {
+        c6c_err_flag = 0;
+        c6c_err_id = 0;
+        c6c_err_msg = 0;
+    }
     c->err_flag = 0;
     c->err_id = 0;
     c->err_msg = 0;
@@ -2945,9 +2959,6 @@ void atomic_flag_clear(void *object)
 {
     *(unsigned char *)object = 0;      /* store 后 xchg 的等待者立刻可见 */
 }
-
-static int c6c_err_flag;
-static int c6c_err_id;
 
 int __tcc_err_flag_get(void)
 {
