@@ -19,16 +19,25 @@
  *     ./c6c/build/c6c -I . -O2 -o build/bench_http_c6 bench/http/bench_c6.c6
  *
  *   运行时现状（c6c 0.6.7，本文件实际被测的编译器）
- *   设计文档假设「单线程 + epoll」，但 c6c 自带 lib/rt.c6 的 async 调度是
- *   「一任务一 OS 线程（1 MiB 栈、令牌严格交接）+ poll(2)」，且
- *   c6c_co_poll_ready() 一次最多 poll 64 个等待 fd。后果：
- *   - c=64 时 64 条连接 + 监听 fd = 65 个等待者，监听 fd 会掉出窗口；
- *     wrk 一次性建连、连接不关，实测 64 条都能收下（nlwp=66），但运行中
- *     再来的新连接要等有连接空出窗口才被 accept；
- *   - c=256 / 1000 空闲连接实测只 accept 了约 120 / 632 条，其余留在
- *     backlog：吞吐和「RSS/连接」会偏低或失真。
- *   这是 c6c 运行时的限制，不是本文件能规避的（按契约每连接一个
- *   await c6_io，等待者数量就是连接数）；不为它做特殊 workaround。
+ *   c6c 自带 lib/rt.c6 的 async 调度是「单线程状态机 + epoll」：编译器把每个
+ *   async 函数拆成 wrapper + body，挂起只是 body 直接 return，恢复时按站点
+ *   号跳回原来的帧；同一时刻只有一个任务在跑，等 fd 的任务收集起来一次
+ *   epoll_wait。任务表、并发 fd、挂起点都按需增长，没有固定窗口（既不是
+ *   「一任务一 OS 线程」，也没有 poll(2) 的 64 fd 上限）。所以 c=256/1000
+ *   个空闲连接不会掉出窗口，每连接一个 `await c6_io` 也不消耗线程/栈。
+ *   本文件按这个口径测，不做任何运行时 workaround。
+ *
+ *   读路径为什么是「先 await 可读、再 read」而不是 tokio 的 poll-first
+ *   tokio 的 AsyncReadExt::read 先 poll read、返回 WouldBlock 才登记
+ *   readiness；本文件也按同口径试过「先非阻塞 read、只有 EAGAIN 才
+ *   await c6_io」。但在 c6c「单线程状态机 + 持久 level-triggered epoll」下
+ *   这是净亏：注册常驻，请求字节已在缓冲时 await 一次只是一轮立即返回的
+ *   epoll_wait，而 read-first 会在每次响应后多打一次必然 EAGAIN 的 read。
+ *   同机同 runtime 实测 c=64：await-first 118.6k/120.2k/124.0k rps，
+ *   read-first 103.0k/106.8k/113.4k rps；c=128/256 同样低约 10%；c=1 两者
+ *   持平。所以保留 await-first——poll-first 是给「登记 readiness 有成本」的
+ *   运行时省钱的，对常驻注册的 LT epoll 不适用。语义（keep-alive /
+ *   pipelining 缓冲）两种写法相同。
  *
  *   写响应为什么用 send(MSG_NOSIGNAL) 而不是 write()
  *   c6c 自带运行时没有忽略 SIGPIPE，客户端（wrk）断开时正好在写就会
@@ -38,10 +47,9 @@
  *
  *   写响应为什么内联在 serve_conn 里
  *   抽成 `async int send_response(int fd)` 再 `await` 它，在 c6 语义下等于
- *   **每个请求建一个任务再等它结束**：c6c 当前的线程模拟后端为此要
- *   __c6_co_new + clone 一条线程 + __c6_co_await 回收一次。实测这就是
- *   c=64 延迟 ~42ms 的主因（每请求多一次建/销协程），与 Nagle/分段写无关
- *   ——响应本来就一次 send 发完。内联后本机 c=64 p50 从 29ms 降到 4.6ms。
+ *   **每个请求建一个任务再等它结束**：多一次任务块分配、一次 body 调度
+ *   往返、一次回收。响应本来就一次 send 发完，与 Nagle/分段写无关，所以
+ *   把这层 await 内联掉纯粹是省每请求的建/销协程开销，不改协议语义。
  *
  *   任务生命周期
  *   `co serve_conn(fd);` 是语言级游离任务：没有句柄，跑完由
@@ -73,15 +81,38 @@ static const char RESP[] =
     "hello, world\n";
 
 /* 找到请求头结束（\r\n\r\n）之后的下标；没有就返回 -1。
- * 逐个字节扫，缓冲最多 1024 字节，扫一遍是常数开销。 */
+ *
+ * 逐字节的 && 链在 c6c 的 codegen 下每字节 ~38 条指令（perf：head_end
+ * 占用户态指令的一半）。这里按 4 字节 word 比较、4x 展开：一个
+ * load+cmp 顶 4 个字节，循环条件/指针推进摊到 4 个起点上；实测
+ * 41 字节请求 1550 -> 493 条指令/次（perf stat，见 P4 报告）。
+ * 语义与逐字节版完全一致：返回最小的 i 使 b[i..i+3] == "\r\n\r\n"
+ * 时的 i + 4，没有则 -1。x86-64 非对齐 32 位 load 合法且不越界
+ * （主循环保证 left > 7 才读 p+3..p+6）。 */
 static int head_end(const char *b, int n)
 {
-    int i = 0;
+    const unsigned int PAT = 0x0A0D0A0DU;   /* LE bytes: 0D 0A 0D 0A */
+    const char *p = b;
+    int left = n;
 
-    for (i = 0; i + 3 < n; i++)
-        if (b[i] == '\r' && b[i + 1] == '\n'
-            && b[i + 2] == '\r' && b[i + 3] == '\n')
-            return i + 4;
+    while (left > 7) {
+        if (*(const unsigned int *)(const void *)p == PAT)
+            return (int)(p - b) + 4;
+        if (*(const unsigned int *)(const void *)(p + 1) == PAT)
+            return (int)(p - b) + 5;
+        if (*(const unsigned int *)(const void *)(p + 2) == PAT)
+            return (int)(p - b) + 6;
+        if (*(const unsigned int *)(const void *)(p + 3) == PAT)
+            return (int)(p - b) + 7;
+        p += 4;
+        left -= 4;
+    }
+    while (left > 3) {
+        if (*(const unsigned int *)(const void *)p == PAT)
+            return (int)(p - b) + 4;
+        p++;
+        left--;
+    }
     return -1;
 }
 
@@ -126,11 +157,8 @@ async int serve_conn(int fd)
          *
          * 这段循环**内联**在 serve_conn 里，不抽成独立 async 函数：
          * `await send_response(fd)` 在 c6 语义下是"建一个任务再等它结束"，
-         * c6c 当前的线程模拟后端每次调用都要 __c6_co_new + clone 一条线程 +
-         * __c6_co_await 再回收——每请求多一次建/销协程。本机实测（c6c
-         * 0.6.7）抽成 async 函数时 c=1 单连接闭环 5912 rps / p50 165µs，
-         * 内联后 ~36k rps / p50 26µs；c=64 的 wrk 从 2178 rps / p50 29ms
-         * 变成 ~13800 rps / p50 4.6ms。这是纯热路径开销，不是协议语义。 */
+         * c6c 单线程状态机每次调用都要多一次任务块分配 + body 调度往返 +
+         * 回收——每请求多一次建/销协程。这是纯热路径开销，不是协议语义。 */
         {
             const char *p = RESP;
             int left = (int)sizeof RESP - 1;
