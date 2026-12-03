@@ -34,6 +34,11 @@ typedef struct SrcFile {
     u8 owned;               /* 1 = data 是 malloc 的（命令行内容） */
     u8 pragma_once;         /* 见过 #pragma once */
     u8 included;            /* 已经被 include 过（配合 pragma_once） */
+    /* 1 = 这个文件按 c6 的规矩解析（软关键字、"必须初始化"……）。由 pp.c6 在
+     * 压栈时按**来源**定：`.c6`/`.c6i` 根文件是 c6；`.h`/`.c` 继承包含它的
+     * 那个文件的身份。纯 C 的 TU 里，外部头不会因为 c6c 自己挂了 rt.c6 就
+     * 跟着按 c6 查。 */
+    u8 c6_ctx;
 } SrcFile;
 
 typedef struct SrcTable {

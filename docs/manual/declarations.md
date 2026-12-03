@@ -89,6 +89,12 @@ int main(void)
 扩展模式下，**每个变量定义都必须带初始化器**，否则编译报错
 （`variable 'x' must be initialized`）。两处例外：`static` 变量和 VLA。
 
+「扩展模式」由**文件后缀和包含链**决定，不是整个编译进程的开关：`.c6` /
+`.c6i` 文件按 c6 查；从它们 include 进来的头文件也按 c6 查（所以 `.c6` 里的
+`#include "x.h"` 里不能写 `int bytes;`）；纯 `.c` 文件、以及它 include 的
+外部头按 C 的规矩来——`int bytes;` 在那里是合法的，不受这条约束。c6c 自己
+挂的运行时 `rt.c6` 不会把用户的纯 C 翻译单元带成 c6。
+
 ```c
 int counter = 0;                  /* 文件作用域的定义也要写 */
 static int instances;             /* static 变量豁免：C 保证它清零 */

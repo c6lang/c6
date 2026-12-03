@@ -1195,21 +1195,20 @@ static void init_restore(InitSave *st);
  * 大文件（比如 tcc.h）里所有独立的错误点。 */
 static int pa_err_cap = -1;
 
-/* 当前 token 所在的源文件是不是 c6 翻译单元（扩展名 `.c6`）？c6 的语法与
- * 诊断只对 `.c6` 生效：纯 C 的 TU（`tests/abi/*_plain.c`、tcc 的源码）照 C
- * 的规矩来——那边"未初始化"是合法的。 */
+/* 当前 token 所在的源文件是不是按 c6 解析（`.c6`/`.c6i` 根文件，或者从它们
+ * include 进来的头文件）？c6 的语法与诊断只对这些文件生效：纯 C 的 TU
+ * （`tests/abi/*_plain.c`、tcc 的源码）和它 include 的外部头照 C 的规矩来
+ * ——那边"未初始化"是合法的。 */
 static int DEF_DEPTH;      /* 前向声明：块嵌套深度（定义在后面，见 gen_block） */
-
-static int C6_TU_SEEN;      /* 这个编译单元里有 .c6 文件（主文件就是） */
 
 
 /* 自动挂上的自带运行时（lib/rt.c6）的源文件 id，0 = 还没挂。
  *
- * 它**不参与** C6_TU_SEEN 的判定：运行时是 c6c 自己无条件塞进来的，跟用户
- * 这一单编的是不是 c6 无关。少了这一条，编任何纯 C 文件都会因为 rt.c6 被
- * 预处理到而把整个 TU 认成 c6——于是**外部头文件**里的函数体开始按 c6 的
- * 规矩查，"`int bytes;` 必须初始化"在内核 include/linux/overflow.h 上直接
- * 开火（实测：只 include <linux/list.h> 就多出 3 条这一类假诊断）。 */
+ * 它**不参与** c6 身份判定：运行时是 c6c 自己无条件塞进来的，跟用户这一单
+ * 编的是不是 c6 无关。运行时本身按后缀是 c6（in_c6_tu() 用这个 id 把它摘
+ * 出去），但它 include 进来的头文件继承的是压栈时当前文件的身份——纯 C 的
+ * TU 不会因为 rt.c6 被预处理到，就把外部头里的 `int bytes;` 也按 c6 的
+ * "必须初始化"查（实测：只 include <linux/list.h> 会多出 3 条这类假诊断）。 */
 /* 0 是第一个被 src_new 分配的文件 id（用户源文件通常就是它），不能拿 0 当
  * "还没挂运行时"的哨兵：-c（ET_REL）不挂 rt.c6，C6_RT_FILE 就一直是 0，
  * in_c6_tu() 会把用户 .c6 的每个 token 都当成运行时的、一律关掉软关键字
@@ -1225,8 +1224,8 @@ extern int C6_IFACE_MODULE_OBJ;
  * 这个判断每个 token 都要被问一次（`c6_kw()` 撒在声明、表达式、语句解析的每个
  * 岔路口），原来每问一次就 strlen(路径) + memcmp 走一遍路径字符串——c6c 自己
  * 1.2 MB 源码上有几百万次，profiler 里占 2.7%。后缀不会变，按文件 id 记一次就
- * 够；`.h` 的答案还取决于 C6_TU_SEEN（从 .c6 里 include 进来的头文件也按 c6 的
- * 规矩查），所以这一位每次现判。 */
+ * 够；`.h` 的答案还要看它是从哪个文件压进来的（SrcFile.c6_ctx），那一位在
+ * pp_push_file_ex() 里定，这里不用重算。 */
 #define C6K_MAX 8192
 static u8 C6K_CLASS[C6K_MAX];
 
@@ -1310,15 +1309,18 @@ static int in_c6_tu(void)
     }
     if (k == 1) {
         /* 自动挂上的运行时不算数：它是 c6c 自己塞的，不代表用户编的是 c6 */
-        if ((u32)id == C6_RT_FILE)
-            return 0;
-        /* 记一笔：从 .c6 里 include 进来的头文件（`.h`）也按 c6 的规矩查
-         * （tests/errors/loc.c6 的 test_sizeof_in_header：头文件里不能
-         * `int g;` 这样定义未初始化的对象）。 */
-        C6_TU_SEEN = 1;
-        return 1;
+        return ((u32)id == C6_RT_FILE) ? 0 : 1;
     }
-    return (k == 2 && C6_TU_SEEN) ? 1 : 0;
+    if (k == 2) {
+        /* 头文件跟着包含链走：从 .c6 里 include 进来的按 c6 的规矩查
+         * （tests/errors/loc.c6 的 test_sizeof_in_header），从纯 C 的
+         * .c/.h 里进来的照 C 的规矩来。身份在 pp_push_file_ex() 压栈时
+         * 按"从哪里来"算好，不存在跨 TU 的全局开关。 */
+        if (!f)
+            f = file_by_id(id);
+        return (f && f->c6_ctx) ? 1 : 0;
+    }
+    return 0;
 }
 
 /* c6 的软关键字（`shared` / `weak` / `own` / `closure` / `try` / `@` …）只在
@@ -26858,16 +26860,6 @@ static void pa_parse_tu(void)
     u16 decl_file = 0xFFFF;      /* 上一个顶层声明在哪个文件里（MODFIRST 用） */
     int any_decl = 0;
 
-    /* TU 的第一批 token 可能就是头文件里的（`#include` 写在文件开头），那会儿
-     * 还没轮到 .c6 的 token 去做后缀分类，头里的声明会被当成外部 C 头。
-     * 按**主文件后缀**先把这个 TU 的身份定下来（tests/errors/loc.c6 的
-     * test_sizeof_in_header：头里 `int g;` 也要报"必须初始化"）。 */
-    if (PP_TU_MAIN) {
-        size_t n0 = strlen(PP_TU_MAIN);
-
-        C6_TU_SEEN = (n0 > 3 && memcmp(PP_TU_MAIN + n0 - 3, ".c6", 3) == 0) ? 1 : 0;
-    }
-
     while (pa_cur()->kind != TK_EOF) {
         u32 base = 0;
         Declarator d = {0};
@@ -27985,9 +27977,11 @@ static int pa_push_rt(const char *argv0)
 
         if (rf) {
             /* 记下来：c6 判定要能认出它、并且不因为它就把整个 TU 认成 c6
-             * （见 C6_RT_FILE 的说明）。 */
+             * （见 C6_RT_FILE 的说明）。压栈时传 tu_main=0：运行时不是用户
+             * 的根文件，它和它 include 的头文件继承当前文件的身份——纯 C 的
+             * TU 里不能因为挂了 rt.c6 就按 c6 查外部头。 */
             C6_RT_FILE = rf->id;
-            pp_push_file(rf, -1);
+            pp_push_file_ex(rf, -1, 0);
         }
     }
     return 0;

@@ -149,16 +149,35 @@ static int pp_active(void)
     return COND == NULL || COND->active;
 }
 
-/* 这个 TU 的主文件路径（驱动 push 的 dir_index = -1 那一层）。parse.c6 在
- * TU 开头按它判断"这个 TU 是不是 .c6"——头文件可能是 TU 的第一批 token
- * （`#include` 写在文件开头），只看第一个 token 所在的文件会误判。 */
-static const char *PP_TU_MAIN;
+/* 文件名是不是 c6 源（`.c6` / `.c6i`）。后缀是唯一的开关，命令行没有
+ * `-std=c6`（见 README）。 */
+static int pp_c6_suffix(const char *p)
+{
+    size_t n = p ? strlen(p) : 0;
 
+    return (n > 3 && memcmp(p + n - 3, ".c6", 3) == 0)
+        || (n > 4 && memcmp(p + n - 4, ".c6i", 4) == 0);
+}
+
+/* `tu_main` = 1：这是本 TU 的根文件，c6 身份只看它自己的后缀。
+ * `tu_main` = 0：include / 运行时 / -include 压进来的文件，继承**当前**文件
+ * （也就是包含它的那个文件）的 c6 身份。
+ *
+ * 为什么身份要跟着包含链走、而不是用"见过 .c6 就整个进程算 c6"的全局开关：
+ * c6c 给每个 TU 都挂自带运行时 rt.c6，而 rt.c6 会 include c6c 自带的
+ * <stdio.h> 等头；全局开关一旦被这些文件置上，同一进程里后面编的纯 `.c`
+ *（以及它们 include 的外部头）就全被当成 c6——`int bytes;` 这种合法 C 会
+ * 报"变量必须初始化"。身份按 SrcFile 记，.c → .h 继承下去，.c6 → .h 也
+ * 继承下去，两边都不串。 */
 static void pp_push_file_ex(SrcFile *f, int dir_index, int tu_main)
 {
     Src *s = pp_new_src();
-    if (tu_main && dir_index < 0 && f)
-        PP_TU_MAIN = f->path;
+    if (f) {
+        if (tu_main)
+            f->c6_ctx = (u8)pp_c6_suffix(f->path);
+        else
+            f->c6_ctx = CUR_FILE ? CUR_FILE->c6_ctx : 0;
+    }
     s->emark = exp_mark();
     s->up = PP_TOP;
     s->is_file = 1;
@@ -175,10 +194,8 @@ static void pp_push_file(SrcFile *f, int dir_index)
     pp_push_file_ex(f, dir_index, 1);
 }
 
-/* 合成文件（-D / 内建宏）只是让宏定义走同一条预处理路径，不是 TU 的主文件。
- * 不能让它改 PP_TU_MAIN：单文件 -o 后面还会压 rt.c6 掩盖这一点，但 -c 不挂
- * rt.c6，PP_TU_MAIN 就一直停在 "<命令行 -D>"，pa_parse_tu() 把整个 TU 判成
- * 非 c6（软关键字全失效，头文件也不按 c6 的规矩查）。 */
+/* 合成文件（-D / 内建宏）只是让宏定义走同一条预处理路径，不是 TU 的主文件；
+ * 它也不改变任何一个文件的 c6 身份（继承当前文件的就行）。 */
 static void pp_push_synth_file(SrcFile *f)
 {
     pp_push_file_ex(f, -1, 0);
@@ -1066,7 +1083,9 @@ static void do_include(int is_next)
         return;
     f->included = 1;
     INCLUDE_DEPTH++;
-    pp_push_file(f, dir_index);
+    /* include 进来的文件继承**包含它的**那个文件的 c6 身份（tu_main=0）：
+     * 从 .c6 include 的头按 c6 查，从纯 C 的 .c/.h include 的照 C 查。 */
+    pp_push_file_ex(f, dir_index, 0);
     CUR_FILE = f;
 }
 

@@ -482,7 +482,10 @@ static int emit_needs_space(int prev_kind, int kind)
  * 于是展开顺序正好是"各 -include → 源文件"。
  *
  * 打不开就直接报错，不静默跳过：内核编译里缺一个配置头，后面会炸出几百条
- * 连锁诊断，早报比晚报好。 */
+ * 连锁诊断，早报比晚报好。
+ *
+ * 压栈用 tu_main=0：-include 是"注入到头文件位置"的文件，不是 TU 的根文件。
+ * 它的 c6 身份继承刚压进去的源文件（.c6 的 TU 里按 c6 查，纯 .c 里按 C 查）。 */
 static int push_forceincs(void)
 {
     int i = 0;
@@ -494,7 +497,7 @@ static int push_forceincs(void)
             diag_error_plain("打不开 -include 的头文件 '%s'", O.forceincs[i]);
             return 1;
         }
-        pp_push_file(f, -1);
+        pp_push_file_ex(f, -1, 0);
     }
     return 0;
 }
