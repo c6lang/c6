@@ -702,7 +702,7 @@ typedef struct C6Co {
     int busy;                   /* 正在被 step（防嵌套 pump 重入） */
     int entered;                /* body 至少跑过一次 */
     int inrun;                  /* 在 runlist 上 */
-    int want_io;                /* 本次挂起是等 fd（`__c6_co_set_io` 置位）：
+    int want_io;                /* 本次挂起是等 fd（`__c6_co_io_wait` / `__c6_co_set_io` 置位）：
                                  * 调度器只认这个标志，不认编译器给的 kind 数值，
                                  * 于是 kind 常量怎么定都不会让任务挂错地方 */
     long wslot;                 /* 等待集下标（-1 = 不在等待集里） */
@@ -1396,9 +1396,10 @@ int c6_io(int fd, int ev)
     short want = (short)(ev == C6_CO_EV_WRITE ? 4 : 1);   /* POLLOUT : POLLIN */
 
     /* v2 body 里直接调 c6_io：新编译器把 `await c6_io` 编成
-     * `__c6_co_set_io` + `__c6_co_suspend`，正常不会走到这里；真走到这里就
-     * 退化成一次非阻塞 poll —— 单线程调度器里**绝不能**走老口径的
-     * `c6c_co_yield`（那是在等一个永远不会来的令牌，直接死锁）。 */
+     * `__c6_co_io_wait`（老编译器是 `__c6_co_set_io` + `__c6_co_suspend`），
+     * 正常不会走到这里；真走到这里就退化成一次非阻塞 poll —— 单线程调度器里
+     * **绝不能**走老口径的 `c6c_co_yield`（那是在等一个永远不会来的令牌，
+     * 直接死锁）。 */
     if (C6_CO2_CUR) {
         if (fd < 0)
             return -1;
@@ -1517,9 +1518,10 @@ static C6Co **C6_CO2_LEAFS;
 static struct c6c_epev *C6_CO2_EVBUF;
 static struct c6c_pollfd *C6_CO2_PFDS;
 static long *C6_CO2_REG;        /* reg[fd]：已注册事件位 | ARMED */
-static long *C6_CO2_SLOT;       /* slot[fd]：本轮 fd -> leaf 下标（-1 = 无） */
+static long *C6_CO2_SLOT;       /* slot[fd]：当前 fd -> leaf 下标（-1 = 不在等待集） */
 static long C6_CO2_CAPREG;
 static long C6_CO2_NIO;         /* 等待集大小：挂起时加入，唤醒/销毁时删除 */
+static long C6_CO2_WDUP;        /* 同一 fd 上出现过多个等待者：1 之后一直走全扫慢路径 */
 static long C6_CO2_NARMED;      /* 还挂在核里的 fd 数（REG 里 ARMED 的个数） */
 
 static long c6c_co2_align(long n)
@@ -1618,7 +1620,7 @@ static C6Co *c6c_co2_find(void *task)
     return 0;
 }
 
-/* body 运行期的调用点（set_io / rev / restore / arg2 / finish）都是当前任务
+/* body 运行期的调用点（io_wait / set_io / rev / restore / arg2 / finish）都是当前任务
  * 自己在调：C6_CO2_CUR 就是它，省掉 `task->__co` 的反查与校验。不在 body
  * 里（destroy 等路径）自动退回 c6c_co2_find，语义不变。 */
 static C6Co *c6c_co2_self(void *task)
@@ -1854,12 +1856,13 @@ static long c6c_co2_poll_all(long nio)
     return 0;
 }
 
-/* 等待集：任务挂起等 fd 时加入，唤醒 / 销毁时删除。pump 不再每轮重建数组，
- * 只增量维护这一个。arm 仍然由 c6c_co2_wait_all 每轮按数组现做。 */
+/* 等待集：任务挂起等 fd 时加入（顺带 arm 一次），唤醒 / 销毁时删除。pump
+ * 不再每轮重建数组，只增量维护这一个。 */
 static void c6c_co2_wait_add(C6Co *c)
 {
     long i = 0;
     int fd = 0;
+    int epfd = 0;
 
     if (!c || c->wslot >= 0)
         return;
@@ -1872,31 +1875,57 @@ static void c6c_co2_wait_add(C6Co *c)
     if (!c6c_co2_room(C6_CO2_NIO + 1))
         return;
     fd = c->wait_fd;
+    epfd = c6c_co2_epfd();
+    if (epfd < 0 || c6c_co2_arm(epfd, fd, c->wait_ev) != 0) {
+        /* 注册失败：按"永不就绪"处理（与 fd<0 同口径），任务留在 poisoned 上由 destroy 回卷 */
+        c->poisoned = 1;
+        if (c->detached)
+            C6_CO2_REAPNEED = 1;
+        return;
+    }
     i = C6_CO2_NIO;
     C6_CO2_FDS[i] = fd;
     C6_CO2_EVS[i] = c->wait_ev;
     C6_CO2_LEAFS[i] = c;
     c->wslot = i;
     C6_CO2_NIO = i + 1;
+    if (fd >= 0 && (long)fd < C6_CO2_CAPREG) {
+        if (C6_CO2_SLOT[fd] < 0)
+            C6_CO2_SLOT[fd] = i;
+        else
+            C6_CO2_WDUP = 1;
+    }
 }
 
 static void c6c_co2_wait_del(C6Co *c)
 {
     long i = 0;
     long last = 0;
+    long wasslot = -1;
+    int fd = 0;
+    int mfd = 0;
 
     if (!c || c->wslot < 0)
         return;
     i = c->wslot;
     c->wslot = -1;
     last = C6_CO2_NIO - 1;
+    fd = C6_CO2_FDS[i];
+    if (fd >= 0 && (long)fd < C6_CO2_CAPREG)
+        wasslot = C6_CO2_SLOT[fd];
     if (i != last) {
         C6_CO2_FDS[i] = C6_CO2_FDS[last];
         C6_CO2_EVS[i] = C6_CO2_EVS[last];
         C6_CO2_LEAFS[i] = C6_CO2_LEAFS[last];
         C6_CO2_LEAFS[i]->wslot = i;
+        mfd = C6_CO2_FDS[i];
+        if (mfd >= 0 && (long)mfd < C6_CO2_CAPREG
+            && C6_CO2_SLOT[mfd] == last)
+            C6_CO2_SLOT[mfd] = i;
     }
     C6_CO2_NIO = last;
+    if (fd >= 0 && (long)fd < C6_CO2_CAPREG && wasslot == i)
+        C6_CO2_SLOT[fd] = -1;
 }
 
 /* 单次 epoll_wait 最多取多少个就绪事件（批大小）。**不是任务/fd 容量上限**：
@@ -1906,8 +1935,8 @@ static void c6c_co2_wait_del(C6Co *c)
 #define C6_CO2_MAXEV 32
 
 /* 等 NIO 个挂起 fd 里至少一个就绪，把就绪掩码交给对应的叶子。
- * epoll 一次等：先把每个 fd 武装好（持久注册，重复 await 同方向不发 syscall），
- * wait 一次，然后按 fd 唤醒**全部**等待者（同 fd 300 个任务的用例）。
+ * epoll 一次等：fd 在加入等待集时已经 arm 好（持久注册，重复 await 同方向不发
+ * syscall），wait 一次，然后按 fd 唤醒**全部**等待者（同 fd 300 个任务的用例）。
  * 没有 epoll 就退回 poll(2)，同一套动态数组，一样没有 64 窗口。 */
 static long c6c_co2_wait_all(long nio)
 {
@@ -1915,9 +1944,7 @@ static long c6c_co2_wait_all(long nio)
     long i = 0;
     long j = 0;
     long nready = 0;
-    long dup = 0;
     long woke = 0;
-    long ndist = 0;             /* 本批不同 fd 数 */
     long nev = 0;               /* 本次 epoll_wait 的事件槽上限（批大小） */
 
     if (nio <= 0)
@@ -1925,42 +1952,18 @@ static long c6c_co2_wait_all(long nio)
     epfd = c6c_co2_epfd();
     if (epfd < 0)
         return c6c_co2_poll_all(nio);
-    for (i = 0; i < nio; i++) {
-        int fd = C6_CO2_FDS[i];
-        long ev = C6_CO2_EVS[i];
-        long need = ((ev & 1) ? C6C_EPOLLIN : 0)
-                  | ((ev & 2) ? C6C_EPOLLOUT : 0);
-        long was = 0;
-        int armed = 0;
-
-        if (fd >= 0 && (long)fd < C6_CO2_CAPREG) {
-            was = C6_CO2_REG[fd];
-            armed = (was & C6C_REG_ARMED) != 0
-                 && ((was & ~C6C_REG_ARMED) & need) == need;
-        }
-        if (!armed && c6c_co2_arm(epfd, fd, ev) != 0)
-            return -1;
-        if (fd >= 0 && (long)fd < C6_CO2_CAPREG) {
-            if (C6_CO2_SLOT[fd] < 0) {
-                C6_CO2_SLOT[fd] = i;
-                ndist++;
-            } else {
-                dup = 1;        /* 同一个 fd 上有多个等待者：得全扫 */
-            }
-        }
-    }
     /* 持久注册不会自己消失：某个任务不再等这个 fd（跑完 / 换去等别的）之后，
      * 它还会一直报就绪。留着有两个坏处：epoll_wait 的事件槽被它占掉，这一批
      * 里真就绪的 fd 可能一次报不全，多个等待者的唤醒顺序就被打乱了；空闲 fd
-     * 上还会让 epoll_wait 永远立刻返回。所以要把"不在本批"的注册摘掉。
-     * 已注册数 == 本批不同 fd 数时（稳态：注册的就是正在等的）一个都不摘，
-     * 这条就是一次 long 比较，不扫数组。 */
-    if (C6_CO2_NARMED > ndist) {
+     * 上还会让 epoll_wait 永远立刻返回。所以要把"不在等待集"的注册摘掉。
+     * 已注册数 <= 等待者数时（稳态：每个等待者至少对应一个 fd）不扫数组，
+     * 这条就是一次 long 比较；真的多了才扫一遍。 */
+    if (C6_CO2_NARMED > C6_CO2_NIO) {
         for (i = 0; i < C6_CO2_CAPREG; i++) {
             if (!(C6_CO2_REG[i] & C6C_REG_ARMED))
                 continue;
             if (C6_CO2_SLOT[i] >= 0)
-                continue;           /* 本批要等它 */
+                continue;           /* 等待集里还要等它 */
             c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_DEL, i, 0);
             c6c_co2_fd_forget((int)i);
         }
@@ -1968,7 +1971,7 @@ static long c6c_co2_wait_all(long nio)
     /* 批大小封顶：一次只从核里取 C6_CO2_MAXEV 个就绪事件。没取到的等待者
      * 不在别处——它们仍在本批的等待表/已 arm 的 fd 上，pump 下一轮会继续取；
      * 这不是任务或 fd 的容量上限，唤醒语义不变。 */
-    nev = nio > C6_CO2_MAXEV ? C6_CO2_MAXEV : nio;
+    nev = C6_CO2_NIO > C6_CO2_MAXEV ? C6_CO2_MAXEV : C6_CO2_NIO;
     nready = c6c_sys4(C6C_SYS_EPOLL_WAIT, epfd, (long)C6_CO2_EVBUF, nev, -1);
     if (nready >= 0) {
         for (i = 0; i < nready; i++) {
@@ -1982,7 +1985,7 @@ static long c6c_co2_wait_all(long nio)
                 c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_DEL, rfd, 0);
                 c6c_co2_fd_forget((int)rfd);
             }
-            if (!dup && rfd >= 0 && rfd < C6_CO2_CAPREG
+            if (!C6_CO2_WDUP && rfd >= 0 && rfd < C6_CO2_CAPREG
                 && C6_CO2_SLOT[rfd] >= 0) {
                 C6Co *lf = C6_CO2_LEAFS[C6_CO2_SLOT[rfd]];
                 long rev = c6c_co2_rev_of(re, lf->wait_ev);
@@ -2014,12 +2017,6 @@ static long c6c_co2_wait_all(long nio)
                 woke++;
             }
         }
-    }
-    for (i = 0; i < nio; i++) {
-        int fd = C6_CO2_FDS[i];
-
-        if (fd >= 0 && (long)fd < C6_CO2_CAPREG)
-            C6_CO2_SLOT[fd] = -1;   /* 注册留着，只清这一轮的 fd->leaf 映射 */
     }
     if (nready < 0)
         return -1;
@@ -2063,7 +2060,7 @@ static long c6c_co2_call(C6Co *c)
     c->wait_kind = 0;
     c->want_io = 0;
     c->state = 1;
-    /* body 里的 `__c6_co_unwind_pending()` / 老 `c6_io` 靠这两个全局判断
+    /* body 里的回卷闸门 / 老 `c6_io` 靠这两个全局判断
      * "现在在跑谁"；单线程，进来存、出去还原。 */
     C6_CO_CUR = c;
     C6_CO2_CUR = c;
