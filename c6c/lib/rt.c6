@@ -732,6 +732,7 @@ typedef struct C6Co {
 #define C6_CO2_K_ABORT   4    /* 回卷：`__c6_co_finish` 把它映射成对外 ERR */
 
 static C6Co *C6_CO2_CUR;        /* 正在跑的 v2 任务（c6_io 的判据） */
+long __c6_co_unwind_flag;       /* 正在回卷的 v2 任务计数（>0 时恢复点的闸门跳清理） */
 static long C6_CO2_REAPNEED;    /* detached 任务里有可回收的（reap 的快速判据） */
 
 static C6Co *C6_CO_ALL;         /* 还活着的协程 */
@@ -1166,7 +1167,7 @@ void __c6_co_gate(void)
 /* 体里每个挂起点之后都会问一句：正被回卷吗？（编译器发的检查） */
 int __c6_co_unwind_pending(void)
 {
-    return (C6_CO_CUR && C6_CO_CUR->unwind) ? 1 : 0;
+    return __c6_co_unwind_flag > 0 ? 1 : 0;
 }
 
 /* `async @T f()` 的返回值由任务的 val 槽持有一份，销毁时放掉 */
@@ -2113,6 +2114,10 @@ static void c6c_co2_abort(C6Co *c)
 
     if (!c || c->done)
         return;
+    /* 回卷标记是给恢复点闸门看的：只有真正开始回卷的这段窗口里 >0。
+     * 用全局计数而不是逐任务标志——恢复点的检查在 body 里，拿到的就是
+     * "当前正在回卷"这件事本身；递归 abort 子任务时靠计数嵌套。 */
+    __c6_co_unwind_flag++;
     /* 子任务的帧也停着：先回卷子任务（它自己的清理在它自己的帧里） */
     if (c->child) {
         C6Co *ch = c6c_co2_find(c->child);
@@ -2124,6 +2129,7 @@ static void c6c_co2_abort(C6Co *c)
     if (!c->entered) {
         /* 从没进过 body：没有清理可跑 */
         c6c_co2_force_done(c, C6_CO_KIND_DONE);
+        __c6_co_unwind_flag--;
         return;
     }
     /* 回卷标记：恢复点上的 unwind 检查会跳到回卷出口，把 defer/errdefer 和
@@ -2139,6 +2145,7 @@ static void c6c_co2_abort(C6Co *c)
     c->unwind = 0;
     if (!c->done)
         c6c_co2_force_done(c, C6_CO_KIND_ERR);
+    __c6_co_unwind_flag--;
 }
 
 static void c6c_co2_destroy(void *task)
@@ -2409,13 +2416,15 @@ void __c6_co_suspend(void *task, long kind, long site)
     c6c_co2_park_err(c);
 }
 
-/* 恢复分发前把错误槽放回去，然后清零（一次挂起对应一次恢复） */
-void __c6_co_restore(void *task)
+/* 恢复分发前把错误槽放回去，然后清零（一次挂起对应一次恢复）。
+ * 返回值是本轮就绪掩码：`await c6_io` 的恢复点直接读它，省掉一次
+ * `__c6_co_rev` 调用。 */
+long __c6_co_restore(void *task)
 {
     C6Co *c = c6c_co2_self(task);
 
     if (!c)
-        return;
+        return 0;
     if (c->err_flag)
         __tcc_err_set(c->err_id, c->err_msg);
     else
@@ -2423,6 +2432,7 @@ void __c6_co_restore(void *task)
     c->err_flag = 0;
     c->err_id = 0;
     c->err_msg = 0;
+    return c->wait_rev;
 }
 
 /* `await c6_io(fd, ev)`：ev 用 c6 口径（1 读 / 2 写），rev 用 1/2/3 */
@@ -2436,6 +2446,26 @@ void __c6_co_set_io(void *task, long fd, long ev)
     c->wait_ev = (int)ev;
     c->wait_rev = 0;
     c->want_io = 1;             /* 下一次 suspend 按"等 fd"处理 */
+}
+
+/* `await c6_io(fd,ev)` 合并入口：登记 + 挂起一次完成 */
+long __c6_co_io_wait(void *task, long fd, long ev, long site)
+{
+    C6Co *c = c6c_co2_self(task);
+
+    if (!c)
+        return 0;
+    c->wait_fd = (int)fd;
+    c->wait_ev = (int)ev;
+    c->wait_rev = 0;
+    c->want_io = 1;
+    c->resume = site;
+    c->wait_kind = C6_CO2_K_IO;
+    c->waiting = 1;
+    c->state = 2;
+    c6c_co2_wait_add(c);
+    c6c_co2_park_err(c);
+    return 0;
 }
 
 long __c6_co_rev(void *task)

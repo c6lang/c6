@@ -3216,9 +3216,14 @@ static void async_unwind_gate(void)
     if (!CUR_TASK_TY)
         return;
     uv = irfn_vreg(&FN);
-    irfn_push(&FN, IR_CALL, IRT_I64, uv, 0, 0, 0,
-              x64_sym(&X64, "__c6_co_unwind_pending"));
-    FN.ops[FN.n - 1].narg = 0;
+    {
+        u32 av = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, av, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_unwind_flag"));
+        FN.ops[FN.n - 1].flags = 2;
+        irfn_push(&FN, IR_LOAD, IRT_I64, uv, av, 0, 0, 0);
+    }
     z = irfn_vreg(&FN);
     cc = irfn_vreg(&FN);
     irfn_push(&FN, IR_CONST, IRT_U64, z, 0, 0, 0, 0);
@@ -3391,33 +3396,32 @@ static void async_suspend(u32 taskv, u32 kind, u32 site)
     irfn_push(&FN, IR_RET, IRT_VOID, 0, 0, 0, 0, 0);
 }
 
-/* `await c6_io(fd, ev)`：登记 fd/ev → 挂起 → 恢复后取 rev。
+/* `await c6_io(fd, ev)`：登记 + 挂起一次完成，恢复后取 rev（存在 FN.async_rev，
+ * 由 `__c6_co_restore` 的返回值直接给出）。
  * 返回 rev（c6 口径：1 可读 / 2 可写 / 3 HUP/ERR）。 */
 static u32 async_io_wait(u32 fd, u32 ev)
 {
     u32 taskv = task_get();
     u32 site = 0;
     u32 z = 0;
-    u32 rv = 0;
+    u32 cv = 0;
 
+    site = irfn_label(&FN);
+    async_site_add(site);
     irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
     irfn_push(&FN, IR_ARG, IRT_U64, 0, fd, 0, 0, 1);
     irfn_push(&FN, IR_ARG, IRT_U64, 0, ev, 0, 0, 2);
+    cv = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, cv, 0, 0, 0, site);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, cv, 0, 0, 3);
     z = irfn_vreg(&FN);
     irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
-              x64_sym(&X64, "__c6_co_set_io"));
-    FN.ops[FN.n - 1].narg = 3;
-    site = irfn_label(&FN);
-    async_site_add(site);
-    async_suspend(taskv, 1, site);
+              x64_sym(&X64, "__c6_co_io_wait"));
+    FN.ops[FN.n - 1].narg = 4;
+    irfn_push(&FN, IR_RET, IRT_VOID, 0, 0, 0, 0, 0);
     irfn_push(&FN, IR_LABEL, IRT_VOID, 0, site, 0, 0, 0);
-    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
-    rv = irfn_vreg(&FN);
-    irfn_push(&FN, IR_CALL, IRT_I64, rv, 0, 0, 0,
-              x64_sym(&X64, "__c6_co_rev"));
-    FN.ops[FN.n - 1].narg = 1;
     async_unwind_gate();
-    return rv;
+    return FN.async_rev;
 }
 
 /* `await child`：孩子没结束就挂起父任务，孩子在调度器下钻时继续跑。
@@ -3468,8 +3472,9 @@ static void async_body_dispatch(void)
     irfn_push(&FN, IR_LABEL, IRT_VOID, 0, FN.async_dispatch, 0, 0, 0);
     taskv = task_get();
     irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
-    z = irfn_vreg(&FN);
-    irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+    if (!FN.async_rev)
+        FN.async_rev = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_I64, FN.async_rev, 0, 0, 0,
               x64_sym(&X64, "__c6_co_restore"));
     FN.ops[FN.n - 1].narg = 1;
     ra = irfn_vreg(&FN);
@@ -25596,6 +25601,10 @@ static void pa_func_def(Sym *fn, Declarator *d)
          * 用户局部量从槽 4 开始。 */
         for (i = 0; i < ASYNC_RSV_SLOTS; i++)
             (void)irfn_vreg(&FN);
+        /* `__c6_co_restore` 的返回值固定落这个 vreg：所有 `await c6_io`
+         * 恢复点都读它，必须在解析 body 之前就把槽占好（分发在 body 之后
+         * 才补，晚了的话恢复点拿到的是空槽号）。 */
+        FN.async_rev = irfn_vreg(&FN);
         TASK_SLOT = 0;          /* 槽0 就是 task 指针（序言写进去的） */
         TASK_MG_N = 0;
         async_site_reset();
