@@ -18,12 +18,11 @@ c6 的 async **设计口径**是「状态机 + 单线程协作式」：
 - 参考实现：`tcc/lib/libtcc1.c` 的 `__c6_co_new` / `__c6_co_suspend` /
   `__c6_co_restore` / `tcc_co_wait_all`，源码生成在 `tcc/tccgen.c`。
 
-但**当前默认编译器 c6c 的 native 后端还没有移植状态机**。`c6c/lib/rt.c6`
-用「一任务一 OS 线程（1 MiB 栈）+ futex 令牌严格交接 + `poll(2)`（单次最多
-64 个 fd）」模拟挂起；`c6c/docs/todo.md` 的「接手先看」第 2 项仍把
-「async / await 无栈协程（状态机）」列为未完成。实测后果：
+**历史背景**：本任务开始时，默认编译器 c6c 的 native 后端还没有移植状态机，
+`c6c/lib/rt.c6` 用「一任务一 OS 线程（1 MiB 栈）+ futex 令牌严格交接 +
+`poll(2)`（单次最多 64 个 fd）」模拟挂起。实测差距：
 
-| | c6 设计口径（tcc 参考后端） | c6c 当前默认后端 |
+| | c6 设计口径（tcc 参考后端） | c6c 移植前（线程模拟） |
 |---|---|---|
 | 每任务 | 一次 malloc（任务 + 帧），几百 B | 一个 `clone()` 线程 + 1 MiB 栈 |
 | 挂起 | 写 `state` 标签，返回调度器 | futex 令牌交接，线程阻塞 |
@@ -32,10 +31,14 @@ c6 的 async **设计口径**是「状态机 + 单线程协作式」：
 | 实测 c=64 HTTP | 待测 | ~0.9–1.5k rps / 40–70 ms |
 | 1000 空闲连接 | 待测（设计上支持） | 只 accept ~632 条（64-fd 窗口） |
 
-所以本文档给**两行 c6**：`c6`（tcc 参考后端，代表设计口径）与 `c6c`
-（默认后端，代表当前 `cmake --build` 出货的实际行为）。这不是「给 c6 挑一个
-好看的实现」，而是把设计意图和实现现状都摆出来——两者差 1–2 个数量级这件事
-本身就是结论，并且指向下一步：把状态机后端移植进 c6c。
+这份差距促成了后续修复：c6c 的 async/await 已按设计口径重写为
+**状态机 + 单线程协作式**——帧住在任务块里（`await` 只写恢复站点号并返回
+调度器）、调度器一个线程用持久 level-triggered `epoll`（无 epoll 时才退回
+`poll(2)`）；任务表、等待 fd、挂起点都按需增长，没有固定上限。实现见
+`c6c/lib/rt.c6` 与 `c6c/src/{parse,ir,x64}.c6`，设计文档
+[c6c-async-state-machine-design.md](c6c-async-state-machine-design.md)。
+本文档 §6 的验收硬门槛按**修复后的 c6c 单线程实现**写；`c6`（tcc 参考后端）
+行保留作设计口径对照，`c6c 移植前` 的数据只作为差距证据。
 
 ## 2. 目标 / 非目标
 
@@ -56,8 +59,9 @@ c6 的 async **设计口径**是「状态机 + 单线程协作式」：
 
 **非目标**
 
-- 本任务**不重写 c6c 的协程后端**：状态机移植是独立的大改动（要动 c6c 的
-  帧分配、恢复标签和 IR），先由基准量化差距并留证据；是否开工由后续任务决定。
+- ~~本任务不重写 c6c 的协程后端~~：该条已被用户要求推翻——c6c 的状态机
+  单线程运行时与编译器 v2 任务 ABI 已在本次完成，并纳入 §6 性能硬门槛
+  （原「先量化、后决定」的差距数据保留在 §1）。
 - 不做 HTTP 功能对比（路由、TLS、HTTP/2、静态文件）。
 - 不做多核扩展性对比；Go 固定 `GOMAXPROCS=1`，tokio 用 `current_thread`，
   与 c6/Python 的单线程口径对齐，多核另作文字说明。
@@ -114,13 +118,13 @@ c6 的 async **设计口径**是「状态机 + 单线程协作式」：
    - c=1：`wrk -t1 -c1 -d2s --latency`（wrk 的 -c1 有已知缺陷时用
      `ab -t2 -c1 -k` 兜底，CSV 里记 `rps_c1_ab` 口径）
    - c=64：`wrk -t2 -c64 -d3s --latency`
-   - c=256：`wrk -t2 -c256 -d4s --latency`；**c6c 行不跑**（64-fd 窗口，
-     跑了也只代表约 120 条连接），表里该格显示 `SKIP(c6c 64-fd 窗口)`
+   - c=256：`wrk -t2 -c256 -d4s --latency`；c6c 行同样跑（等待集/任务表
+     按需增长，没有固定 fd 窗口）
 4. RSS/线程：重启干净进程 → 基线 `VmRSS`/`Threads` → `idle_hold.py` 开
    64 条空闲连接 → 等 2 s → 再读 `VmRSS`/`Threads` → RSS 差值/64（B/连接）。
 5. 打 CSV（`lang,metric,value`）到 `$out/bench-http.csv`，同时把 markdown
    表打到 stdout 和 `$out/bench-http.md`。行标签：
-   `c6 (tcc 参考后端：状态机 + epoll)`、`c6c (当前默认后端：线程模拟)`、
+   `c6 (tcc 参考后端：状态机 + epoll)`、`c6c (状态机 + epoll)`、
    `Go (net/http, GOMAXPROCS=1)`、`Rust (tokio current_thread)`、
    `Python (asyncio)`。
 
@@ -141,7 +145,7 @@ c6 的 async **设计口径**是「状态机 + 单线程协作式」：
   `ctest --test-dir build -R '^bench-http$' --output-on-failure` 通过。
 - `docs/async-http-comparison.md` 的数字来自同一次 `run.sh` 输出；索引
   `docs/README.md` 与 `docs/async-comparison.md` 有链接；文档明确写出
-  「设计口径 vs c6c 现状」和 c6c 的 64-fd/线程模拟证据。
+  「设计口径 vs c6c 修复后实现」，并保留 c6c 移植前 64-fd/线程模拟的证据。
 - 既有构建不受影响：`cmake --build build --target c6c` 仍通过。
 - **性能硬门槛**：同机、同一次 `run.sh`、c6c 已是修复后的状态机单线程实现，
   并且 c6c 行是最终交付形态（不是 tcc 参考后端）。c=1 与 c=64 的 rps 三次
@@ -162,5 +166,5 @@ c6 的 async **设计口径**是「状态机 + 单线程协作式」：
 | Rust crates 离线缓存不全 | 本机代理 `http://localhost:2334` 建 lock；run.sh 先离线后联网回退；Cargo.lock 一并提交 |
 | wrk 与服务端同机抢 CPU，数字抖动 | 每口径 3 次取中位数；文档给数量级结论，不吹微秒级差异 |
 | wrk 4.1.0-3 的 -c1 已知缺陷 | run.sh 检测 0 请求 + connect 错误时用 `ab -t2 -c1 -k` 兜底，并在 CSV/表里标注口径 |
-| 1000 连接超过默认 fd 限制 | run.sh 先 `ulimit -n 8192`；c6c 行本来就到不了 1000，单独注明 |
-| 把 c6c 的线程开销误读成 c6 语言/设计成本 | 文档与表头强制两行 c6，结论段明确「c6c 现状 ≠ async 设计」 |
+| 1000 连接超过默认 fd 限制 | run.sh 先 `ulimit -n 8192`；c6c v2 的等待集按需增长，1000 连接可测 |
+| 把 c6c 的线程开销误读成 c6 语言/设计成本 | 文档与表头把「移植前线程模拟」与「修复后状态机实现」分开列，结论段明确二者不是一回事 |
