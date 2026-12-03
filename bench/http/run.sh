@@ -7,10 +7,10 @@
 #            数组；见 tcc/lib/libtcc1.c 的帧驻留任务块 / __c6_co_suspend 恢复
 #            标签）。产物由另一个 worker 构建，编译器按 $BENCH_HTTP_C6_TCC →
 #            ./tcc/c6 的顺序找；找不到或编不过只 SKIP 这一行，不影响退出码。
-#   c6c   —— 当前默认后端（**现状口径**：一任务一 OS 线程 + futex 令牌交接 +
-#            poll(2) 64-fd 窗口，c6c/lib/rt.c6）。它是当前默认被测对象，编不
-#            出来直接 exit 1。poll 窗口只有 64 个 fd，所以 c=256 口径**不测**：
-#            表格写 SKIP(64-fd)、CSV 写 SKIP，免得把「接不下来」误读成性能数字。
+#   c6c   —— 当前默认后端（**现状口径**：单线程状态机 + epoll，c6c/lib/rt.c6
+#            的 v2 运行时：不 clone 线程、不再有固定 fd 窗口，epoll 数组按需
+#            增长、任务表无上限）。它是当前默认被测对象，编不出来直接 exit 1。
+#            c=1 / c=64 / c=256 三个口径与其它语言完全相同，不做任何特判。
 #   go    —— net/http，GOMAXPROCS=1（对齐单线程事件循环）。
 #   rust  —— tokio current_thread。
 #   python—— asyncio。
@@ -25,7 +25,7 @@
 #   C6_CC=./c6c/build/c6c ./...               # 指定 c6c 编译器（默认值即此）
 #
 # 每个语言**串行**（打流端和服务端同机，串行才不会互相抢 CPU）：
-#   编译 → 起服务 → curl 探活（≤10 s）→ 预热 → c=1/c=64(/c=256) 各跑 N 次取
+#   编译 → 起服务 → curl 探活（≤10 s）→ 预热 → c=1/c=64/c=256 各跑 N 次取
 #   中位数 → 重启干净进程，量 64 条空闲连接前后的 VmRSS/Threads → 立刻把
 #   lang,metric,value 追加进 CSV。全部跑完把 markdown 表打到 stdout 并写
 #   $out/bench-http.md。
@@ -36,8 +36,9 @@
 #     失败时按 `wrk -t1 -c2`（必须「有请求完成 + connect 错误恰好 1」，否则不认）
 #     → `ab -t2 -c1 -k`（真单连接 keep-alive）三级兜底；兜底来源在表里标
 #     `(wrk -c2)` / `(ab)`，CSV 里另有 rps_c1_src 一行，绝不冒充 wrk 数字。
-#   * 线程数（threads_idle64）是 c6c「线程模拟」与其它「单线程事件循环」最直观
-#     的对比项：64 条空闲连接下 c6c 会多出几十个 OS 线程，其余语言基本不变。
+#   * 线程数（threads_idle64）是「单线程事件循环」口径的直观校验项：c6c 的 v2
+#     运行时是单线程状态机 + epoll，64 条空闲连接下应与 Go(GOMAXPROCS=1) /
+#     Rust(tokio current_thread) / Python(asyncio) 一样基本不变（约 1 个线程）。
 #
 # SKIP 语义：c6c 是被测对象，编不出/起不来 exit 1；c6(tcc) 是参考后端，缺编译
 # 器或编译失败只 SKIP 该行；go/rust/python 缺工具链、缺源码或构建失败同样只
@@ -83,8 +84,8 @@ esac
 
 skip_rss=${BENCH_HTTP_SKIP_RSS:-0}
 
-# 64 条空闲连接：足够把「每连接内存 / 每连接线程」的差异拉开，也是 c6c 现状
-# （poll(2) 64-fd 窗口）能稳定接下的规模。
+# 64 条空闲连接：足够把「每连接内存 / 每连接线程」的差异拉开；所有后端
+# （含单线程状态机的 c6c）都能稳定接下这个规模。
 idle_conns=${BENCH_HTTP_IDLE_CONNS:-64}
 case $idle_conns in
 '' | *[!0-9]*)
@@ -296,7 +297,7 @@ median() {
 label_of() {
     case $1 in
     c6) printf '%s' 'c6 (tcc 参考后端：状态机 + epoll)' ;;
-    c6c) printf '%s' 'c6c (当前默认后端：线程模拟)' ;;
+    c6c) printf '%s' 'c6c (当前默认后端：单线程状态机 + epoll)' ;;
     go) printf '%s' 'Go (net/http, GOMAXPROCS=1)' ;;
     rust) printf '%s' 'Rust (tokio current_thread)' ;;
     python) printf '%s' 'Python (asyncio)' ;;
@@ -504,12 +505,6 @@ run_one() {
             r_d=4
             ;;
         esac
-        # c6c 的 c=256 是设计上不测（c6c/lib/rt.c6 的 poll(2) 只有 64-fd 窗口），
-        # 不是「没测出来」：直接跳过采样，表和 CSV 里写 SKIP(64-fd)/SKIP。
-        if [ "$r_lang" = c6c ] && [ "$r_conc" = 256 ]; then
-            echo "  c=256: 跳过（c6c 的 poll 窗口只有 64 fd，c=256 口径不适用）"
-            continue
-        fi
         echo "  c=$r_conc: wrk -t$r_t -c$r_conc -d${r_d}s --latency x$repeat"
         r_i=1
         while [ "$r_i" -le "$repeat" ]; do
@@ -619,11 +614,7 @@ run_one() {
     ab) r_c1_tag=" (ab)" ;;
     wrk-c2) r_c1_tag=" (wrk -c2)" ;;
     esac
-    if [ "$r_lang" = c6c ]; then
-        echo "  rps 中位数:    c=1 $(or_skip "$rps_c1")$r_c1_tag   c=64 $(or_skip "$rps_c64")   c=256 SKIP(64-fd)"
-    else
-        echo "  rps 中位数:    c=1 $(or_skip "$rps_c1")$r_c1_tag   c=64 $(or_skip "$rps_c64")   c=256 $(or_skip "$rps_c256")"
-    fi
+    echo "  rps 中位数:    c=1 $(or_skip "$rps_c1")$r_c1_tag   c=64 $(or_skip "$rps_c64")   c=256 $(or_skip "$rps_c256")"
     echo "  c=64 延迟中位: avg $(or_skip "$avg_ms_c64") ms   p50 $(or_skip "$p50_ms_c64") ms   p99 $(or_skip "$p99_ms_c64") ms"
     if [ -z "$rps_c1$rps_c64$rps_c256" ]; then
         echo "  ! $r_lang: wrk 没解析出 Requests/sec，明细见 $out/wrk/" >&2
@@ -697,22 +688,13 @@ run_one() {
         r_metric=${r_pair%%:*}
         r_value=${r_pair#*:}
         if [ -z "$r_value" ]; then
-            # c6c 的 c=256 是设计上不测：显式写 SKIP，方便文档直接引用
-            if [ "$r_metric" = rps_c256 ] && [ "$r_lang" = c6c ]; then
-                r_value=SKIP
-            else
-                continue
-            fi
+            continue
         fi
         printf '%s,%s,%s\n' "$r_lang" "$r_metric" "$r_value" >>"$csv"
     done
 
     # 表行也按语言顺序当场攒好，最后统一打（缺格显示 SKIP）
-    if [ "$r_lang" = c6c ]; then
-        r_c256_cell='SKIP(64-fd)'
-    else
-        r_c256_cell=$(or_skip "$rps_c256")
-    fi
+    r_c256_cell=$(or_skip "$rps_c256")
     if [ -n "$rps_c1" ]; then
         r_c1_cell="$rps_c1$r_c1_tag"
     else
