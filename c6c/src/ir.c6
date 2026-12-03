@@ -451,6 +451,12 @@ typedef struct IrFn {
     u64 *kpool;         /* 64 位字面量池（每函数一份，函数结束即可丢） */
     u32 nk;
     u32 kcap;
+    /* async 任务体（`__c6_body_f`）：ABI 不是普通函数，序言/尾声/恢复分发
+     * 都和普通函数不同（见 docs/design/c6c-async-state-machine-design.md §2.3）。
+     * 任务体没有形参（task/frame/resume 三个寄存器由序言直接落进保留槽），
+     * 用户局部量从槽 4 开始。 */
+    u8 is_async_body;
+    u32 async_dispatch; /* 恢复分发标签号（is_async_body 时有效） */
 } IrFn;
 
 static void irfn_push(IrFn *f, u8 op, u8 type, u32 dst, u32 a, u32 b, u32 c, u32 imm);
@@ -487,6 +493,8 @@ static void irfn_reset(IrFn *f, const char *name)
     f->name = name;
     f->nk = 0;
     f->cur_line = 0;
+    f->is_async_body = 0;
+    f->async_dispatch = 0;
     /* -g：ops 的容量是固定 4096 起步的，别只靠在 push 里扩容那条路分配 */
     if (IR_LINES && (!f->lines || f->lcap < f->cap)) {
         f->lines = arena_zalloc(&A_main, (size_t)f->cap * sizeof(u32));
@@ -1013,6 +1021,10 @@ static void ir_unreachable(IrFn *f)
     u32 j = 0;
 
     if (!f->n || !f->nlbl)
+        return;
+    /* async 任务体的恢复分发块只有机器序言里那条 `jne` 能进来，IR 层看不到
+     * 这条边；照常做可达性分析会把整段分发（连同所有恢复站点）当死代码删掉。 */
+    if (f->is_async_body)
         return;
     for (i = 0; i < f->n; i++)
         if (f->ops[i].op == IR_JMPIND || f->ops[i].op == IR_LABELADDR)

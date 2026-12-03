@@ -3120,46 +3120,84 @@ static u32 task_val_off(void)
     return task_off("val", 3);
 }
 
-/* 托管形参前缀：任务持有每个托管实参的一份引用（创建时 +1，销毁时 −1），
- * 最多 4 个。 */
-#define TASK_MG_CAP 4
+/* 托管形参前缀：任务持有每个托管实参的一份引用（body 入口 +1，销毁时 −1）。
+ * 个数不再有上限：m[] 按实际托管形参个数生成（见 task_struct_build），
+ * 填到第几个由任务结构的 nmgd 字段说明。 */
 
-/* 任务结构在函数**入口**就 calloc 好：形参拷进来的时候要往引用前缀里填，
- * 各条 return 出口只是把同一个指针交出去。 */
-static void task_new(void)
+/* 当前 async 函数的任务结构信息（pa_func_def 里填，体里到处用）：
+ *   CUR_TASK_VAL_IDX = val 在成员里的下标（4 + nmgd），mgdst_add 要用；
+ *   CUR_BODY_SYM     = 隐藏符号 `__c6_body_f` 的符号 id（wrapper 引用）；
+ *   CUR_TASK_VAL_OFF = val 的字节偏移（= align8(32 + 8*N)）。
+ * 任务结构 v2 的布局是运行时的契约（设计文档 §2.1/§3）：
+ *   long kind@0; long state@8; long nmgd@16; void *__co@24;
+ *   void *m0..m{N-1}@32; T val@align8(32+8*N)
+ * 老布局把 m0..m3 放在**前面**且写死 4 个，超过 4 个托管形参就静默丢引用。 */
+static u32 CUR_TASK_VAL_IDX;
+static u32 CUR_TASK_VAL_OFF;
+static u32 CUR_BODY_SYM;
+
+/* 这个 async 函数体里出现过的恢复站点号（按出现顺序）。恢复分发要逐站点
+ * 比 resume 再跳过去，所以站点表是**按需增长**的，没有固定上限。 */
+static u32 *ASYNC_SITE;
+static u32 NASYNC_SITE;
+static u32 ASYNC_SITE_CAP;
+
+/* 任务结构体的合成：定义处（pa_func_def）和跨 TU 的原型处
+ * （pa_async_proto_fix）必须走同一段，否则 val 偏移两边对不上。 */
+static u32 task_struct_build(const char *fnname, u32 fnlen, u32 rty, u32 nmgd)
 {
-    u32 c1 = 0;
-    u32 c2 = 0;
-    u32 t = 0;
-    u32 a = 0;
+    char tnm[300] = {0};
+    char *mnm = NULL;
+    const char *fnm[PA_ARG_MAX + 8] = {0};
+    u32 flen[PA_ARG_MAX + 8] = {0};
+    u32 ftys[PA_ARG_MAX + 8] = {0};
+    u32 n = 0;
+    u32 i = 0;
+    u32 tty = 0;
+    Sym *ts = NULL;
 
-    TASK_SLOT = frame_slots_for(8);
-    TASK_MG_N = 0;
-    c1 = irfn_vreg(&FN);
-    c2 = irfn_vreg(&FN);
-    irfn_push(&FN, IR_CONST, IRT_U64, c1, 0, 0, 0, 1);
-    irfn_push(&FN, IR_CONST, IRT_U64, c2, 0, 0, 0,
-              ty_size(CUR_TASK_TY) ? ty_size(CUR_TASK_TY) : 8);
-    irfn_push(&FN, IR_ARG, IRT_U64, 0, c1, 0, 0, 0);
-    irfn_push(&FN, IR_ARG, IRT_U64, 0, c2, 0, 0, 1);
-    t = irfn_vreg(&FN);
-    irfn_push(&FN, IR_CALL, IRT_PTR, t, 0, 0, 0, x64_sym(&X64, "calloc"));
-    FN.ops[FN.n - 1].narg = 2;
-    a = irfn_vreg(&FN);
-    irfn_push(&FN, IR_ADDR, IRT_PTR, a, 0, 0, 0, X64_SLOT(TASK_SLOT));
-    irfn_push(&FN, IR_STORE, IRT_U64, a, t, 0, 0, 0);
-    /* 任务结构登记到协程上：函数体可能停在某个 `await`，创建者那时还没拿到
-     * 返回值，只能从协程记录里取（__c6_co_start 就是读它）。 */
-    {
-        u32 pa2 = irfn_vreg(&FN);
-        u32 pv2 = irfn_vreg(&FN);
-
-        irfn_push(&FN, IR_ARG, IRT_U64, 0, t, 0, 0, 0);
-        irfn_push(&FN, IR_CALL, IRT_VOID, pv2, 0, 0, 0,
-                  x64_sym(&X64, "__c6_co_publish"));
-        FN.ops[FN.n - 1].narg = 1;
-        (void)pa2;
+    if (nmgd > PA_ARG_MAX)
+        nmgd = PA_ARG_MAX;
+    memset(fnm, 0, sizeof(fnm));
+    memset(flen, 0, sizeof(flen));
+    memset(ftys, 0, sizeof(ftys));
+    snprintf(tnm, sizeof(tnm), "%.*s_task", (int)fnlen, fnname);
+    fnm[0] = "kind";
+    flen[0] = 4;
+    ftys[0] = ty_long();
+    fnm[1] = "state";
+    flen[1] = 5;
+    ftys[1] = ty_long();
+    fnm[2] = "nmgd";
+    flen[2] = 4;
+    ftys[2] = ty_long();
+    fnm[3] = "__co";
+    flen[3] = 4;
+    ftys[3] = ty_ptr(ty_void());
+    n = 4;
+    if (nmgd) {
+        /* 成员名要活到类型系统查表的时候，放 arena 里（每项 8 字节："m" +
+         * 最多 5 位十进制 + 结束符）。 */
+        mnm = arena_alloc(&A_main, (size_t)nmgd * 8);
+        for (i = 0; i < nmgd; i++) {
+            snprintf(mnm + i * 8, 8, "m%u", i);
+            fnm[n] = mnm + i * 8;
+            flen[n] = (u32)strlen(mnm + i * 8);
+            ftys[n] = ty_ptr(ty_void());
+            n++;
+        }
     }
+    fnm[n] = "val";
+    flen[n] = 3;
+    ftys[n] = rty;
+    n++;
+    tty = ty_agg(ftys, 0, n, 0,
+                 1u + (u32)(sym_hash_str(tnm, (u32)strlen(tnm)) & 0x7FFFFFFFu));
+    agg_names_set(tty, fnm, flen, n);
+    ts = sym_add_tag(tnm, (u32)strlen(tnm), tty);
+    if (ts)
+        ts->val = (i64)tty;
+    return tty;
 }
 
 /* 挂起点之后问一句"正被回卷吗"：是就跳到回卷出口。只有 async 体才有。 */
@@ -3215,12 +3253,13 @@ static u32 task_get(void)
     return t;
 }
 
-/* 收尾：带 `!error` 的 async 函数把"这次是不是失败"记进 kind。
+/* 收尾：把"这次是不是失败"和"任务结束了"交给运行时。
  *
- * 判据是"现在的错误标志 != 进入任务体时的标志"——创建任务的人手上可能已经
+ * 失败判据是"现在的错误标志 != 进入任务体时的标志"——创建任务的人手上可能已经
  * 带着一个待处理的错误（前一次调用留下的），那不能算到这个任务头上
  * （tests/task_method.c6 "成功的任务与失败的任务相邻" 就是这条）。
- * 记完之后把标志清掉：错误已经搬到任务里了。 */
+ * 写 kind/state 是运行时的契约（设计文档 §3 的 __c6_co_finish），编译器不再
+ * 自己算任务结构的固定偏移；记完之后把标志清掉：错误已经搬到任务里了。 */
 static void task_seal(u32 tsk)
 {
     u32 f = 0;
@@ -3228,36 +3267,235 @@ static void task_seal(u32 tsk)
     u32 e = 0;
     u32 c = 0;
 
-    if (!CUR_FALLIBLE)
-        return;
-    f = irfn_vreg(&FN);
-    irfn_push(&FN, IR_CALL, IRT_I64, f, 0, 0, 0,
-              x64_sym(&X64, "__tcc_err_flag_get"));
-    FN.ops[FN.n - 1].narg = 0;
-    if (TASK_ERR_SLOT) {
-        a = irfn_vreg(&FN);
-        e = irfn_vreg(&FN);
-        c = irfn_vreg(&FN);
-        irfn_push(&FN, IR_ADDR, IRT_PTR, a, 0, 0, 0, X64_SLOT(TASK_ERR_SLOT));
-        irfn_push(&FN, IR_LOAD, IRT_I64, e, a, 0, 0, 0);
-        irfn_push(&FN, IR_CMP, IRT_I64, c, f, e, 0, 0);
-        FN.ops[FN.n - 1].flags = (u8)IRCC_NE;
-        f = c;
+    if (CUR_FALLIBLE) {
+        f = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_I64, f, 0, 0, 0,
+                  x64_sym(&X64, "__tcc_err_flag_get"));
+        FN.ops[FN.n - 1].narg = 0;
+        if (TASK_ERR_SLOT) {
+            a = irfn_vreg(&FN);
+            e = irfn_vreg(&FN);
+            c = irfn_vreg(&FN);
+            irfn_push(&FN, IR_ADDR, IRT_PTR, a, 0, 0, 0, X64_SLOT(TASK_ERR_SLOT));
+            irfn_push(&FN, IR_LOAD, IRT_I64, e, a, 0, 0, 0);
+            irfn_push(&FN, IR_CMP, IRT_I64, c, f, e, 0, 0);
+            FN.ops[FN.n - 1].flags = (u8)IRCC_NE;
+            f = c;
+        }
+    } else {
+        f = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, f, 0, 0, 0, 0);
     }
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, tsk, 0, 0, 0);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, f, 0, 0, 1);
     {
-        u32 ka = irfn_vreg(&FN);
+        u32 z = irfn_vreg(&FN);
 
-        irfn_push(&FN, IR_LEA, IRT_PTR, ka, tsk, 0, 0,
-                  task_off("kind", 4));
-        irfn_push(&FN, IR_STORE, IRT_U64, ka, f, 0, 0, 0);
+        irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_finish"));
+        FN.ops[FN.n - 1].narg = 2;
     }
-    if (TASK_ERR_SLOT) {
+    if (CUR_FALLIBLE && TASK_ERR_SLOT) {
         u32 z = irfn_vreg(&FN);
 
         irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
                   x64_sym(&X64, "__tcc_err_clear"));
         FN.ops[FN.n - 1].narg = 0;
     }
+}
+
+/* ---------- async 状态机：恢复站点 / 挂起出口（设计文档 §2.3-§2.5） ----------
+ *
+ * 挂起 = body 直接 return（任务结构的 state 不写，运行期看到 C6Co 里 resume
+ * 有效就保持挂起）。恢复 = 序言的 `jne Ldispatch` → `__c6_co_restore` → 逐站点
+ * 比 resume → 跳到那个站点的标签。站点号是**函数内唯一**的标签号，由
+ * async_site_add 按出现顺序登记，body 末尾统一发分发链。 */
+
+#define ASYNC_RSV_SLOTS 4   /* 槽0 task / 槽1 frame / 槽2 resume / 槽3 saved rsp */
+
+static void async_site_reset(void)
+{
+    NASYNC_SITE = 0;
+}
+
+static void async_site_add(u32 lbl)
+{
+    if (NASYNC_SITE >= ASYNC_SITE_CAP) {
+        u32 nc = ASYNC_SITE_CAP ? ASYNC_SITE_CAP * 2 : 64;
+        u32 *np = (u32 *)malloc((size_t)nc * sizeof(u32));
+
+        if (!np)
+            return;
+        if (NASYNC_SITE)
+            memcpy(np, ASYNC_SITE, (size_t)NASYNC_SITE * sizeof(u32));
+        if (ASYNC_SITE)
+            free(ASYNC_SITE);
+        ASYNC_SITE = np;
+        ASYNC_SITE_CAP = nc;
+    }
+    ASYNC_SITE[NASYNC_SITE++] = lbl;
+}
+
+/* 起点闸门：参数绑定、托管实参 retain 都做完了，先把句柄交回创建者。
+ * `co f()` 由运行期按 run=1 直接放行（gate2 返回 0）。
+ *   if (__c6_co_gate2(task, SITE)) return;   // 挂起出口，不 seal
+ * SITE:
+ *   unwind_gate();                            // 恢复后照常检查回卷
+ * 闸门本身是一个恢复站点，所以也要进站点表。 */
+static void async_gate(void)
+{
+    u32 taskv = task_get();
+    u32 site = irfn_label(&FN);
+    u32 g = 0;
+    u32 lsus = 0;
+    u32 lcont = 0;
+    u32 cv = 0;
+
+    async_site_add(site);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    cv = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, cv, 0, 0, 0, site);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, cv, 0, 0, 1);
+    g = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_I64, g, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_gate2"));
+    FN.ops[FN.n - 1].narg = 2;
+    lsus = irfn_label(&FN);
+    lcont = irfn_label(&FN);
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, g, lsus, lcont, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lsus, 0, 0, 0);
+    irfn_push(&FN, IR_RET, IRT_VOID, 0, 0, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, site, 0, 0, 0);
+    async_unwind_gate();
+}
+
+/* 挂起出口：记下恢复站点和挂起种类，然后 return。
+ * kind 是运行期私有值（1 = 等 fd，2 = 等子任务），对外 kind 仍然只有 0/1。 */
+static void async_suspend(u32 taskv, u32 kind, u32 site)
+{
+    u32 c = 0;
+    u32 z = 0;
+
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    c = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, kind);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 1);
+    c = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, site);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 2);
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_suspend"));
+    FN.ops[FN.n - 1].narg = 3;
+    irfn_push(&FN, IR_RET, IRT_VOID, 0, 0, 0, 0, 0);
+}
+
+/* `await c6_io(fd, ev)`：登记 fd/ev → 挂起 → 恢复后取 rev。
+ * 返回 rev（c6 口径：1 可读 / 2 可写 / 3 HUP/ERR）。 */
+static u32 async_io_wait(u32 fd, u32 ev)
+{
+    u32 taskv = task_get();
+    u32 site = 0;
+    u32 z = 0;
+    u32 rv = 0;
+
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, fd, 0, 0, 1);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, ev, 0, 0, 2);
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_set_io"));
+    FN.ops[FN.n - 1].narg = 3;
+    site = irfn_label(&FN);
+    async_site_add(site);
+    async_suspend(taskv, 1, site);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, site, 0, 0, 0);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    rv = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_I64, rv, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_rev"));
+    FN.ops[FN.n - 1].narg = 1;
+    async_unwind_gate();
+    return rv;
+}
+
+/* `await child`：孩子没结束就挂起父任务，孩子在调度器下钻时继续跑。
+ * 恢复后（或本来就已完成）照常检查回卷；值由调用处读 `child->val`。 */
+static void async_child_wait(u32 taskv, u32 child)
+{
+    u32 need = 0;
+    u32 lneed = 0;
+    u32 lcont = 0;
+    u32 site = 0;
+
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, child, 0, 0, 0);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 1);
+    need = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_I64, need, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_await2"));
+    FN.ops[FN.n - 1].narg = 2;
+    lneed = irfn_label(&FN);
+    lcont = irfn_label(&FN);
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, need, lneed, lcont, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lneed, 0, 0, 0);
+    site = irfn_label(&FN);
+    async_site_add(site);
+    async_suspend(taskv, 2, site);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, site, 0, 0, 0);
+    async_unwind_gate();
+}
+
+/* 恢复分发（body 末尾，只由序言的 `jne Ldispatch` 进入）：
+ *   __c6_co_restore(task);
+ *   if (resume == site) goto Lsite;   // 逐站点
+ *   __c6_co_finish(task, ABORT);      // 站点号对不上：任务按失败回卷
+ *   return;
+ * 注意：这段和正常出口之间没有 IR 跳转边，IR 层的可达性分析会把它当死代码
+ * （见 ir.c6 里 is_async_body 的例外）。 */
+static void async_body_dispatch(void)
+{
+    u32 taskv = 0;
+    u32 z = 0;
+    u32 ra = 0;
+    u32 rv = 0;
+    u32 i = 0;
+
+    /* 标签必须在所有"取 task 指针"的 op **之前**发：序言的 jne 直接跳到这里，
+     * 跳过的那些 op 不会执行，槽里的值也就是旧的（踩过：task_get 发在标签
+     * 前，恢复路径把垃圾当 task 传给 __c6_co_restore）。 */
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, FN.async_dispatch, 0, 0, 0);
+    taskv = task_get();
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_restore"));
+    FN.ops[FN.n - 1].narg = 1;
+    ra = irfn_vreg(&FN);
+    rv = irfn_vreg(&FN);
+    irfn_push(&FN, IR_ADDR, IRT_PTR, ra, 0, 0, 0, X64_SLOT(2));
+    irfn_push(&FN, IR_LOAD, IRT_I64, rv, ra, 0, 0, 0);
+    for (i = 0; i < NASYNC_SITE; i++) {
+        u32 sv = irfn_vreg(&FN);
+        u32 cc = irfn_vreg(&FN);
+        u32 nx = irfn_label(&FN);
+
+        irfn_push(&FN, IR_CONST, IRT_U64, sv, 0, 0, 0, ASYNC_SITE[i]);
+        irfn_push(&FN, IR_CMP, IRT_I64, cc, rv, sv, 0, 0);
+        FN.ops[FN.n - 1].flags = (u8)IRCC_EQ;
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, cc, ASYNC_SITE[i], nx, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, nx, 0, 0, 0);
+    }
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, z, 0, 0, 0, 4 /* C6_CO2_K_ABORT */);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, z, 0, 0, 1);
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_finish"));
+    FN.ops[FN.n - 1].narg = 2;
+    irfn_push(&FN, IR_RET, IRT_VOID, 0, 0, 0, 0, 0);
 }
 static u32 NSTATIC;
 /* `extern __thread` 的引用表：偏移要等所有 TU 解析完（tls_finish）才知道，
@@ -10561,6 +10799,10 @@ static u32 gen_call(Sym *fs)
     u32 a0ty = 0;
     u8 argmgd[PA_ARG_MAX] = {0};       /* 哪个实参是托管引用（async 要把它挂住） */
     u32 mgdmask2 = 0;
+    /* 这个调用是不是 async 函数（返回类型是任务结构指针）？ */
+    int is_async_call = (fs && fs->is_func && ty_is_func(fs->type)
+                         && ty_is_ptr(ty_func_ret(fs->type))
+                         && ty_is_task(ty_target(ty_func_ret(fs->type))));
 
     pa_expect_ch('(');
     if (!pa_accept_ch(')')) {
@@ -10721,6 +10963,10 @@ static u32 gen_call(Sym *fs)
     if (!ty_func_variadic(fs->type)) {
         u32 np0 = ty_func_nparams(fs->type);
 
+        /* async 函数类型末尾那个隐藏的 `long run` 不是调用方写出来的实参：
+         * 它由下面 async 分支显式给（`co` = 1，其余 = 0），这里别补 0。 */
+        if (is_async_call && np0 > 0)
+            np0--;
         while (narg < np0 && narg < 16) {
             u32 z0 = irfn_vreg(&FN);
 
@@ -10729,49 +10975,25 @@ static u32 gen_call(Sym *fs)
             narg++;
         }
     }
-    /* `async` 函数的调用：不能就地调用（任务体要能停在第一个 `await` 上）。
-     * 照 spawn 的样子搭实参块 {中转函数, 目标地址, 实参…}，起一个协程并推进
-     * 到第一个挂起/结束点，表达式的值就是 `__c6_co_task()` 交出的任务结构。 */
-    if (ty_is_ptr(ty_target(fs->type)) && ty_is_task(ty_target(ty_target(fs->type)))) {
-        /* mgdmask 传 0：async 的托管实参引用归**任务前缀**（创建时 retain、
-         * 销毁时 release），不能交给中转函数在返回时放掉。 */
-        u32 thunk2 = spawn_thunk((int)narg, 0);
-        u32 env2 = clos_alloc(thunk2, 16 + 8 * narg);
-        u32 tgv2 = irfn_vreg(&FN);
-        u32 cov = irfn_vreg(&FN);
-        u32 tsk2 = 0;
+    /* `async` 函数的调用：调用的是对外那个 wrapper（普通函数，原参数 + 末尾
+     * 隐藏 `long run`），它负责建任务块并 launch 到 gate/第一个挂起点。
+     * 表达式值就是任务结构指针（设计文档 §2.2）。 */
+    if (is_async_call) {
+        u32 runv = irfn_vreg(&FN);
 
-        irfn_push(&FN, IR_ADDR, IRT_PTR, tgv2, 0, 0, 0, (u32)fs->val);
-        FN.ops[FN.n - 1].flags = 2;
-        irfn_push(&FN, IR_STORE, IRT_U64, gen_addr_off(env2, 8), tgv2, 0, 0, 0);
-        for (i = 0; i < narg; i++) {
-            irfn_push(&FN, IR_STORE, IRT_U64, gen_addr_off(env2, 16 + 8 * i),
-                      args[i], 0, 0, 0);
-            /* 这里**不** retain：任务体在入口处会为每个托管形参在前缀里留一份
-             * （见函数声明那一段），创建者手上那份照旧归自己。 */
+        irfn_push(&FN, IR_CONST, IRT_U64, runv, 0, 0, 0,
+                  (u32)(PA_CO_STMT ? 1 : 0));
+        if (narg < PA_ARG_MAX) {
+            args[narg] = runv;
+            narg++;
         }
-        {
-            u32 nf = irfn_vreg(&FN);
-
-            irfn_push(&FN, IR_CONST, IRT_U64, nf, 0, 0, 0,
-                      (u32)(PA_CO_STMT ? 1 : 0));
-            irfn_push(&FN, IR_ARG, IRT_U64, 0, env2, 0, 0, 0);
-            irfn_push(&FN, IR_ARG, IRT_U64, 0, nf, 0, 0, 1);
-        }
-        /* 两个实参都要传：第二个是 `nogate`（`co` 语句处先跑到第一个挂起点，
-         * 不参与调度门）。以前这里紧接着被改回 `narg = 1`，第二个实参就没人
-         * 填，`__c6_co_new` 拿到寄存器里的垃圾——`std-https` 的 co 那两路就是
-         * 这么看到 `wfd=1 / bcap=4592989` 这种值的（第 290 轮）。 */
-        irfn_push(&FN, IR_CALL, IRT_PTR, cov, 0, 0, 0,
-                  x64_sym(&X64, "__c6_co_new"));
-        FN.ops[FN.n - 1].narg = 2;
-        irfn_push(&FN, IR_ARG, IRT_U64, 0, cov, 0, 0, 0);
-        tsk2 = irfn_vreg(&FN);
-        irfn_push(&FN, IR_CALL, IRT_PTR, tsk2, 0, 0, 0,
-                  x64_sym(&X64, "__c6_co_launch"));
-        FN.ops[FN.n - 1].narg = 1;
-        dst = tsk2;
-        GEN_TY = ty_target(fs->type);
+        /* wrapper 是普通 SysV 函数：实参照常一个个进寄存器/栈。 */
+        for (i = 0; i < narg; i++)
+            irfn_push(&FN, IR_ARG, IRT_U64, 0, args[i], 0, 0, i);
+        dst = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_PTR, dst, 0, 0, 0, (u32)fs->val);
+        FN.ops[FN.n - 1].narg = (u8)narg;
+        GEN_TY = ty_func_ret(fs->type);
         E_WAS_CALL = 1;
         return dst;
     }
@@ -11200,26 +11422,40 @@ static u32 gen_postfix_ops(u32 v)
         /* 任务句柄上的内建成员：`t->wait()` / `t->done()` / `t->kind()` /
          * `t->cancel()` / `t->start()`。c6c 没有调度器，任务在创建时就同步
          * 跑完了，所以 start()/done() 都按"已结束"处理（和 __c6_co_state 一致）。 */
-        /* 通用 `task` 句柄上的 `t->val`：val 在 {kind, state, val} 的偏移 16，
-         * 按 long 读（具体任务结构是 `struct f_task *`，那种走普通成员）。 */
-        /* `t->val`：`task` 句柄（TY_TASK）。手写 `struct X_task *` 的成员访问
-         * 走下面的通用路径，只有成员是托管引用时才需要在这里接管。 */
+        /* 通用 `task` 句柄上的 `t->val`：任务结构的 val 在
+         * `align8(32 + 8*nmgd)`（后头跟着不定长的托管形参 m[]），泛型句柄
+         * 拿不到具体类型，只能在运行时按 nmgd 算偏移：
+         *   val = *(long *)(task + 32 + 8**(long *)(task + 16))
+         * 具体任务结构（`struct f_task *`）走下面的普通成员路径，偏移由类型
+         * 静态给出。 */
         if (pa_is_punct("->") && ty_is_taskh(GEN_TY) && pa_peek(1)->kind == TK_IDENT
             && TOK_EQ(pa_peek(1), "val")) {
             u32 ao = 0;
+            u32 an = 0;
+            u32 nv = 0;
+            u32 ap = 0;
+            u32 ac = 0;
+            u32 ap2 = 0;
             u32 av3 = 0;
-            u32 vv3 = 0;
 
             pa_advance();
             pa_advance();
             ao = value_of(v);
+            an = irfn_vreg(&FN);
+            irfn_push(&FN, IR_LEA, IRT_PTR, an, ao, 0, 0, 16);
+            nv = irfn_vreg(&FN);
+            irfn_push(&FN, IR_LOAD, IRT_I64, nv, an, 0, 0, 0);
+            ap = irfn_vreg(&FN);
+            irfn_push(&FN, IR_LEA, IRT_PTR, ap, ao, nv, 0, 8);
+            ac = irfn_vreg(&FN);
+            irfn_push(&FN, IR_CONST, IRT_I64, ac, 0, 0, 0, 32);
+            ap2 = irfn_vreg(&FN);
+            irfn_push(&FN, IR_ADD, IRT_PTR, ap2, ap, ac, 0, 0);
             av3 = irfn_vreg(&FN);
-            irfn_push(&FN, IR_LEA, IRT_PTR, av3, ao, 0, 0, 56);
-            vv3 = irfn_vreg(&FN);
-            irfn_push(&FN, IR_LOAD, IRT_I64, vv3, av3, 0, 0, 0);
+            irfn_push(&FN, IR_LOAD, IRT_I64, av3, ap2, 0, 0, 0);
             GEN_TY = ty_long();
             PEND_LVAL = 0;
-            v = vv3;
+            v = av3;
             continue;
         }
         if (pa_is_punct("->")
@@ -13645,6 +13881,17 @@ static u32 gen_postfix(void)
              * 把 __SCT__WARN_trap 登记成"函数指针变量"，而内核
              * arch/x86/include/asm/bug.h 要的是函数本身——`(&__SCT__…)(args)`
              * 于是成了"对指针取址再调用"，报"这里要 ';'（当前是 '('）"。 */
+            {
+                /* async 函数的"值"是任务句柄，对外符号却是 wrapper（参数表
+                 * 末尾多一个隐藏的 run）。取函数地址/当值传出去会绕过那套
+                 * 约定，首版直接拦下来（设计文档 §2.2）。 */
+                u32 rt0 = ty_func_ret(s->type);
+
+                if (ty_is_ptr(rt0) && ty_is_task(ty_target(rt0)))
+                    pa_error("'%.*s' is an 'async' function: taking its address "
+                             "or passing it as a value is not supported",
+                             (int)t->len, tok_data(t));
+            }
             pa_advance();
             {
                 u32 a2 = ident_addr(s);
@@ -14699,8 +14946,13 @@ static u32 gen_unary(void)
         FSTR_DEPTH = (int)fdt;
         return gen_postfix_ops(aptr);
     }
-    /* `await expr`：任务都同步跑完了，await 就是取它的值（和 __c6_co_wait
-     * 那组桩一致）。软关键字：后面跟 `=`/`;`/`)` 之类时是普通标识符。 */
+    /* `await expr`：状态机挂起点（设计文档 §2.4）。
+     *   await c6_io(fd, ev) → set_io + suspend(KIND_IO) + return；恢复后取 rev
+     *   await child         → await2 +（没结束则）suspend(KIND_CHILD) + return；
+     *                         恢复后读 child->val
+     * 挂起只是 body 直接 return（不 seal 任务结构）；恢复由 body 末尾的分发链
+     * 按 resume 站点号跳到 SITE，帧一直住在任务块里。软关键字：后面跟
+     * `=`/`;`/`)` 之类时是普通标识符。 */
     if (PA_IS_IDENT("await") && c6_kw() && pa_peek(1)
         && !(pa_peek(1)->kind == TK_PUNCT
              && (TOK_EQ(pa_peek(1), "=") || TOK_EQ(pa_peek(1), ";")
@@ -14708,8 +14960,6 @@ static u32 gen_unary(void)
                  || TOK_EQ(pa_peek(1), ".") || TOK_EQ(pa_peek(1), "[")))) {
         u32 av = 0;
         u32 aty = 0;
-
-        int was_io = 0;
 
         pa_advance();
         /* await 只能在 async 函数里；defer 体里不行（defer 必须同步跑完）、
@@ -14720,21 +14970,51 @@ static u32 gen_unary(void)
             pa_error("'await' 不能出现在 defer 体里");
         else if (PA_UNEVAL)
             pa_error("'await' 不能出现在 sizeof/typeof 这种不求值上下文里");
-        /* `await c6_io(fd, ev)` 是合法形态；c6_io 单独调用见标识符那边。 */
-        was_io = (pa_cur()->kind == TK_IDENT && TOK_EQ(pa_cur(), "c6_io")) ? 1 : 0;
-        {
-            int io_save = PA_AWAIT_IO;
+        /* `await c6_io(fd, ev)`：真正的挂起原语。实参在这里自己解析，
+         * 不走 c6_io 的普通调用（那个函数只是个同步 poll 兜底）。 */
+        if (pa_cur()->kind == TK_IDENT && TOK_EQ(pa_cur(), "c6_io")
+            && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+            && tok_eq(pa_peek(1), "(")) {
+            u32 fd = 0;
+            u32 ev = 0;
+            u32 rv2 = 0;
+            u32 ioty = 0;
 
-            PA_AWAIT_IO = was_io;
-            av = gen_unary();
-            /* 按值返回聚合体的调用给出的是**地址**，别再取值（元组/struct
-             * 结果被 `await` 时多 load 一次就是一堆垃圾，踩过）。 */
-            if (!ty_is_agg(GEN_TY) && !ty_is_array(GEN_TY))
-                av = value_of(av);
-            PA_AWAIT_IO = io_save;
+            pa_advance();               /* c6_io */
+            pa_expect_ch('(');
+            fd = value_of(gen_assign());
+            if (ty_is_scalar(GEN_TY) && ty_is_int(GEN_TY) && ty_size(GEN_TY) < 8)
+                fd = gen_convert(fd, GEN_TY, ty_long());
+            pa_expect_ch(',');
+            ev = value_of(gen_assign());
+            if (ty_is_scalar(GEN_TY) && ty_is_int(GEN_TY) && ty_size(GEN_TY) < 8)
+                ev = gen_convert(ev, GEN_TY, ty_long());
+            pa_expect_ch(')');
+            ioty = ty_int();
+            {
+                Sym *ios = sym_find("c6_io", 5);
+
+                if (ios && ios->is_func)
+                    ioty = ty_func_ret(ios->type);
+            }
+            if (CUR_TASK_TY) {
+                rv2 = async_io_wait(fd, ev);
+                if (ty_is_int(ioty) && ty_size(ioty) < 8)
+                    rv2 = gen_convert(rv2, ty_long(), ioty);
+            } else {
+                /* 已经报过"await 只能在 async 里"：给个 0 让后面的代码接着编 */
+                rv2 = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CONST, IRT_U64, rv2, 0, 0, 0, 0);
+            }
+            GEN_TY = ty_is_scalar(ioty) ? ioty : ty_int();
+            PEND_LVAL = 0;
+            return gen_postfix_ops(rv2);
         }
-        if (was_io)
-            async_unwind_gate();          /* `await c6_io(…)` 的挂起点 */
+        av = gen_unary();
+        /* 按值返回聚合体的调用给出的是**地址**，别再取值（元组/struct
+         * 结果被 `await` 时多 load 一次就是一堆垃圾，踩过）。 */
+        if (!ty_is_agg(GEN_TY) && !ty_is_array(GEN_TY))
+            av = value_of(av);
         aty = GEN_TY;
         /* 任务结构指针：值在 `t->val` */
         if (ty_is_ptr(aty)) {
@@ -14742,19 +15022,13 @@ static u32 gen_unary(void)
             u32 moff2 = 0;
 
             if (agg_find_promoted(ty_target(aty), "val", 3, &mty2, &moff2)) {
-                u32 lv = irfn_vreg(&FN);
-                u32 la = irfn_vreg(&FN);
-                u32 aw = irfn_vreg(&FN);
+                u32 la = 0;
+                u32 lv = 0;
 
-                /* 任务还没结束就在这里挂起（`await` 的语义），结束时返回 */
-                if (!was_io) {
-                    irfn_push(&FN, IR_ARG, IRT_U64, 0, av, 0, 0, 0);
-                    irfn_push(&FN, IR_CALL, IRT_I64, aw, 0, 0, 0,
-                              x64_sym(&X64, "__c6_co_await"));
-                    FN.ops[FN.n - 1].narg = 1;
-                    async_unwind_gate();
-                }
-
+                /* 孩子没结束就在这里挂起；child 指针在帧槽里，跨挂起有效 */
+                if (CUR_TASK_TY)
+                    async_child_wait(task_get(), av);
+                la = irfn_vreg(&FN);
                 irfn_push(&FN, IR_LEA, IRT_PTR, la, av, 0, 0, (u32)moff2);
                 if (ty_is_agg(mty2) || ty_is_array(mty2)) {
                     /* `t->val` 本身是聚合体：按地址约定，地址就是那个 LEA */
@@ -14762,14 +15036,14 @@ static u32 gen_unary(void)
                     PEND_LVAL = 0;
                     return gen_postfix_ops(la);
                 }
+                lv = irfn_vreg(&FN);
                 irfn_push(&FN, IR_LOAD, ir_ty_of(mty2), lv, la, 0, 0, 0);
                 GEN_TY = mty2;
                 PEND_LVAL = 0;
                 return gen_postfix_ops(lv);
             }
         }
-        if (!was_io)
-            pa_error("'await' 的操作数必须是一次 async 调用（或 await c6_io(fd, ev)）");
+        pa_error("'await' 的操作数必须是一次 async 调用（或 await c6_io(fd, ev)）");
         GEN_TY = aty;
         return gen_postfix_ops(av);
     }
@@ -20906,6 +21180,11 @@ static void gen_local_decl(int need_semi)
             Sym *vs = sym_find(d.name, d.nlen);
             Sym *cs = sym_find(dc, dcl);
 
+            /* cleanup 钩子要在作用域出口跑，而出口可能在挂起点之后：首版
+             * 没有 scratch 语义，组合起来就是"恢复后调一个已经出块的钩子"，
+             * 直接禁掉（设计文档 §2.3）。 */
+            if (CUR_TASK_TY)
+                pa_error("async 函数里不能用 __attribute__((cleanup))（首版）");
             if (vs && cs && cs->is_func)
                 gen_cleanup_defer(vs, cs);
         }
@@ -23861,10 +24140,11 @@ static void gen_stmt(void)
                  * val 槽（不加计数、也不在出口放掉），销毁任务时由运行时放。
                  * tests/gc_async.c6 "托管返回值由任务的 val 槽持有"。 */
                 u32 tsk = 0;
-                /* 顺手把任务结构的 `val`（第 8 个成员，下标 7）登记成托管
-                 * 字段：`t->val` 这样的读才是"借"，赋值处才会加计数。 */
+                /* 顺手把任务结构的 `val` 登记成托管字段：`t->val` 这样的读
+                 * 才是"借"，赋值处才会加计数。成员下标随 m[] 的个数变
+                 * （4 + nmgd），不能写死 7。 */
                 {
-                    u8 vi8[1] = {7};
+                    u8 vi8[1] = {(u8)CUR_TASK_VAL_IDX};
                     u8 vk8[1] = {0};
                     u8 vc8[1] = {0};
 
@@ -23973,7 +24253,7 @@ static void gen_stmt(void)
                      * （tests/gc_async.c6 的 t4_make_fresh 这条）。 */
                     if (v_took) {
                         u32 ov2 = irfn_vreg(&FN);
-                        u8 vi9[1] = {7};
+                        u8 vi9[1] = {(u8)CUR_TASK_VAL_IDX};
                         u8 vk9[1] = {0};
                         u8 vc9[1] = {0};
 
@@ -25086,9 +25366,106 @@ static void pa_vla_param_prep(Sym *p, PVla *pv)
         p->vla_str[i] = str[i];
 }
 
+/* wrapper（对外符号就是 f）：原签名 + 末尾隐藏 `long run`，返回任务指针。
+ *
+ *   env = malloc(8*n);  env[i] = p_i;          // 实参块，8 字节/项
+ *   h = __c6_co_new2(__c6_body_f, tsize, fsz, env, run, val_off);
+ *   return __c6_co_launch2(h);                 // 同步跑 body 到 gate/挂起点
+ *
+ * 托管实参的 retain 在 body 入口（state 0）做：launch 是同步跑进 body 的，
+ * 所以调用方放手之前引用已经加上了（设计文档 §2.2）。
+ * tsize/fsz/val_off 要等 body 编译完才知道，所以 wrapper 在 body 之后发。 */
+static void async_emit_wrapper(Sym *fn, Declarator *d, u32 body_sym, u32 tsize,
+                               u32 fsz, u32 voff)
+{
+    u32 n = 0;
+    u32 i = 0;
+    u32 env = 0;
+    u32 runv = 0;
+    u32 h = 0;
+    u32 t = 0;
+    u32 c = 0;
+
+    n = d->nparams;
+    if (n > PA_ARG_MAX)
+        n = PA_ARG_MAX;
+    irfn_reset(&FN, X64.sym[(u32)fn->val].name);
+    cv_next();
+    FN.is_variadic = 0;
+    /* 形参槽：ABI 寄存器由普通函数序言落好；末尾多一个 run */
+    for (i = 0; i < n; i++)
+        FN.params[FN.nparams++] = irfn_vreg(&FN);
+    runv = irfn_vreg(&FN);
+    FN.params[FN.nparams++] = runv;
+    /* env 块：n 个 8 字节项。n == 0 时是空指针（body 不会去取）。 */
+    env = irfn_vreg(&FN);
+    if (n) {
+        u32 msz = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_CONST, IRT_U64, msz, 0, 0, 0, 8u * n);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, msz, 0, 0, 0);
+        irfn_push(&FN, IR_CALL, IRT_PTR, env, 0, 0, 0, x64_sym(&X64, "malloc"));
+        FN.ops[FN.n - 1].narg = 1;
+    } else {
+        irfn_push(&FN, IR_CONST, IRT_U64, env, 0, 0, 0, 0);
+    }
+    for (i = 0; i < n; i++) {
+        u32 sa = irfn_vreg(&FN);
+        u32 sv = irfn_vreg(&FN);
+
+        /* 形参在 ABI 里已经是 8 字节一格（窄类型由调用方提升/规范位宽），
+         * 原样 8 字节搬进 env 就是 body 要的值。 */
+        irfn_push(&FN, IR_ADDR, IRT_PTR, sa, 0, 0, 0, X64_SLOT(FN.params[i]));
+        irfn_push(&FN, IR_LOAD, IRT_PTR, sv, sa, 0, 0, 0);
+        irfn_push(&FN, IR_STORE, IRT_U64, gen_addr_off(env, 8u * i), sv, 0, 0, 0);
+    }
+    {
+        u32 ra = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, ra, 0, 0, 0, X64_SLOT(runv));
+        irfn_push(&FN, IR_LOAD, IRT_PTR, runv, ra, 0, 0, 0);
+    }
+    {
+        u32 fv = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, fv, 0, 0, 0, body_sym);
+        FN.ops[FN.n - 1].flags = 2;   /* 代码符号：rip 相对 + 重定位 */
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, fv, 0, 0, 0);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, tsize);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 1);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, fsz);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 2);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, env, 0, 0, 3);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, runv, 0, 0, 4);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, voff);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 5);
+        h = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_PTR, h, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_new2"));
+        FN.ops[FN.n - 1].narg = 6;
+    }
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, h, 0, 0, 0);
+    t = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_PTR, t, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_launch2"));
+    FN.ops[FN.n - 1].narg = 1;
+    irfn_push(&FN, IR_RET, IRT_PTR, 0, t, 0, 0, 0);
+    ir_optimize(&FN);
+    x64_compile(&X64, &FN, (u32)fn->val);
+}
+
 static void pa_func_def(Sym *fn, Declarator *d)
 {
     u32 i = 0;
+    /* async 定义的任务结构信息（后面对 wrapper/body 分工时还要用；
+     * 嵌套函数字面量的发射会把 CUR_TASK_TY 之类清掉，所以先存本地） */
+    u32 task_ty = 0;
+    u32 task_tsize = 0;
+    u32 task_voff = 0;
+    u32 task_body = 0;
 
     fndef_check(fn);
     irfn_reset(&FN, fn->name);
@@ -25164,6 +25541,14 @@ static void pa_func_def(Sym *fn, Declarator *d)
             }
             if (was_inline)
                 pa_error("'async' 不能和 'inline' 一起用");
+            /* body 的帧布局是编译期算好的，变参要 `reg_save_area` 那种
+             * scratch 语义，首版不做（设计文档 §2.3）。 */
+            if (ty_func_variadic(fn->type))
+                pa_error("'async' 不支持变参（首版）");
+            /* 任务帧住在任务块里，C99/LLVM 后端只会发普通函数（帧在 OS 栈），
+             * 两者不能混。首版显式报错，别静默生成错的代码。 */
+            if (C99_MODE || llvm_mode() || aso_on())
+                pa_error("async 帧在任务里，该后端未实现；请用 native x64");
         }
     }
     CUR_RET_TY = ty_target(fn->type);
@@ -25171,52 +25556,21 @@ static void pa_func_def(Sym *fn, Declarator *d)
     CUR_TASK_VAL = 0;
     CUR_UNWIND_LBL = 0;
     if (PA_ASYNC) {
-        /* `async T f(…)`：建 `struct f_task { T val; }` 并登记成普通 tag，
-         * 函数的返回类型改成指向它的指针。调用方拿到任务结构地址，
-         * `await t` 就是 `t->val`。 */
-        char tnm[256] = {0};
+        /* `async T f(…)` → wrapper + body（设计文档 §2.2）。函数类型改成
+         * "返回任务结构指针"，调用方拿到的是任务句柄；真正的函数体编译成
+         * 隐藏符号 `__c6_body_f(long (*)(void *task, void *frame, long resume))`，
+         * 局部量住在任务块的 frame 区里（见 x64.c6 的 async 序言/尾声）。 */
         u32 tty = 0;
-        u32 tag = 0;
-        const char *fnm[8] = {0};
-        u32 flen[8] = {0};
-        u32 ftys[8] = {0};
         u32 rty0 = CUR_RET_TY;
         u32 ps[TY_PARAM_MAX] = {0};
         u32 np = 0;
         u32 pi = 0;
-        Sym *tsym = NULL;
+        u32 nmgd = 0;
 
-        snprintf(tnm, sizeof(tnm), "%.*s_task", (int)fn->len, fn->name);
-        tag = 1u + (u32)(sym_hash_str(tnm, (u32)strlen(tnm)) & 0x7FFFFFFFu);
-        ftys[0] = ty_ptr(ty_void());    /* m0..m3：托管形参的引用前缀 */
-        ftys[1] = ftys[0];
-        ftys[2] = ftys[0];
-        ftys[3] = ftys[0];
-        ftys[4] = ty_long();            /* kind：0 = 成功，1 = 出错 */
-        ftys[5] = ty_long();            /* state：0 = NEW，-1 = DONE */
-        ftys[6] = ty_long();            /* nmgd：前缀里填了几个 */
-        ftys[7] = rty0;
-        tty = ty_agg(ftys, NULL, 8, 0, tag);
-        fnm[0] = "m0";
-        flen[0] = 2;
-        fnm[1] = "m1";
-        flen[1] = 2;
-        fnm[2] = "m2";
-        flen[2] = 2;
-        fnm[3] = "m3";
-        flen[3] = 2;
-        fnm[4] = "kind";
-        flen[4] = 4;
-        fnm[5] = "state";
-        flen[5] = 5;
-        fnm[6] = "nmgd";
-        flen[6] = 4;
-        fnm[7] = "val";
-        flen[7] = 3;
-        agg_names_set(tty, fnm, flen, 8);
-        /* 和 `struct X` 一样：标签符号的 val 才是类型 id（漏了这步查不到） */
-        tsym = sym_add_tag(tnm, (u32)strlen(tnm), tty);
-        tsym->val = (i64)tty;
+        for (i = 0; i < d->nparams && i < PA_ARG_MAX; i++)
+            if (d->pmgd[i])
+                nmgd++;
+        tty = task_struct_build(fn->name, fn->len, rty0, nmgd);
         np = ty_func_nparams(fn->type);
         if (np > TY_PARAM_MAX)
             np = TY_PARAM_MAX;
@@ -25234,6 +25588,27 @@ static void pa_func_def(Sym *fn, Declarator *d)
             PA_DBG_TASK = getenv("C6C_DBG_TASK") != NULL;
         if (PA_DBG_TASK)
             fprintf(stderr, "[reg] tty=%u n=%d\n", tty, (int)NTASKTY);
+        CUR_TASK_TY = tty;
+        CUR_TASK_VAL = rty0;
+        CUR_TASK_VAL_IDX = (u32)agg_find_member(tty, "val", 3);
+        CUR_TASK_VAL_OFF = task_off("val", 3);
+        /* body 的四个保留槽（0..3）先占位：序言里由 x64 直接写，
+         * 用户局部量从槽 4 开始。 */
+        for (i = 0; i < ASYNC_RSV_SLOTS; i++)
+            (void)irfn_vreg(&FN);
+        TASK_SLOT = 0;          /* 槽0 就是 task 指针（序言写进去的） */
+        TASK_MG_N = 0;
+        async_site_reset();
+        FN.is_async_body = 1;
+        FN.async_dispatch = irfn_label(&FN);
+        /* 隐藏的 body 符号：只能本 TU 引用（static），避免和别的 TU 撞名。 */
+        {
+            char bnm[320] = {0};
+
+            snprintf(bnm, sizeof(bnm), "%s$body", X64.sym[(u32)fn->val].name);
+            CUR_BODY_SYM = x64_sym(&X64, bnm);
+            X64.sym[CUR_BODY_SYM].is_static = 1;
+        }
         if (CUR_FALLIBLE) {
             u32 e1 = irfn_vreg(&FN);
             u32 e3 = irfn_vreg(&FN);
@@ -25248,9 +25623,10 @@ static void pa_func_def(Sym *fn, Declarator *d)
         } else {
             TASK_ERR_SLOT = 0;
         }
-        CUR_TASK_TY = tty;
-        task_new();
-        CUR_TASK_VAL = rty0;
+        task_ty = tty;
+        task_tsize = ty_size(tty) ? ty_size(tty) : 8;
+        task_voff = CUR_TASK_VAL_OFF;
+        task_body = CUR_BODY_SYM;
         PA_ASYNC = 0;
     }
     /* 函数字面量的 `...` 只在声明符里记着（它的符号类型是先造出来的），
@@ -25278,10 +25654,28 @@ static void pa_func_def(Sym *fn, Declarator *d)
         ps->slot = s0;
     }
     for (i = 0; i < d->nparams; i++) {
-        u32 slot = irfn_vreg(&FN);
+        u32 slot = 0;
         Sym *p = NULL;
 
-        FN.params[FN.nparams++] = slot;
+        if (CUR_TASK_TY) {
+            /* async 任务体：形参不在 ABI 寄存器里，创建者已经按原顺序写进
+             * env 块（8 字节/项），launch 同步跑进 body 的 state 0，这里把
+             * 它们取出来放进任务帧的槽（槽是它们跨挂起的家）。
+             * task->__co 反查在运行期是 O(1)，所以走 __c6_co_arg2。 */
+            u32 tk = task_get();
+            u32 ea = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_ARG, IRT_U64, 0, tk, 0, 0, 0);
+            irfn_push(&FN, IR_CALL, IRT_PTR, ea, 0, 0, 0,
+                      x64_sym(&X64, "__c6_co_arg2"));
+            FN.ops[FN.n - 1].narg = 1;
+            slot = irfn_vreg(&FN);
+            irfn_push(&FN, IR_LOAD, IRT_U64, slot, gen_addr_off(ea, 8u * i),
+                      0, 0, 0);
+        } else {
+            slot = irfn_vreg(&FN);
+            FN.params[FN.nparams++] = slot;
+        }
         /* 形参声明成数组（典型：va_list ap）时，C 语义是"退化成指针"，
          * 槽里存的是指针本身——不退化的话 ap 会变成"槽的地址"（踩过一次）。 */
         {
@@ -25353,8 +25747,10 @@ static void pa_func_def(Sym *fn, Declarator *d)
                 pa_vla_param_prep(p, pv);
         }
         /* 托管形参：任务自己持有一份引用（形参本身照旧是借来的）。
-         * 这样创建者随后放手，任务也不会立刻断掉（tests/gc_async.c6）。 */
-        if (CUR_TASK_TY && p->is_mgd && TASK_MG_N < TASK_MG_CAP) {
+         * 这样创建者随后放手，任务也不会立刻断掉（tests/gc_async.c6）。
+         * m[] 从任务结构偏移 32 起连续排（运行时契约 C6_CO2_MGD_BASE），
+         * 个数没有上限。 */
+        if (CUR_TASK_TY && p->is_mgd) {
             u32 pa = irfn_vreg(&FN);
             u32 pv = irfn_vreg(&FN);
             u32 tk = task_get();
@@ -25364,7 +25760,7 @@ static void pa_func_def(Sym *fn, Declarator *d)
             irfn_push(&FN, IR_LOAD, IRT_PTR, pv, pa, 0, 0, 0);
             mgd_retain(pv);
             irfn_push(&FN, IR_LEA, IRT_PTR, ma, tk, 0, 0,
-                      task_off("m0", 2) + 8 * TASK_MG_N);
+                      32u + 8u * TASK_MG_N);
             irfn_push(&FN, IR_STORE, IRT_U64, ma, pv, 0, 0, 0);
             TASK_MG_N++;
         }
@@ -25373,7 +25769,9 @@ static void pa_func_def(Sym *fn, Declarator *d)
      * 往里写、再把它原样返回。见 CUR_SRET。 */
     CUR_SRET = 0;
     CUR_SRET_ON = 0;
-    if (agg_ret_abi(fn->type, CUR_RET_TY)) {
+    /* async 任务体不走聚合 sret 那条路：返回值写进任务的 val 槽，
+     * 多接一个隐藏指针形参只会把 body 的 ABI 弄乱。 */
+    if (!CUR_TASK_TY && agg_ret_abi(fn->type, CUR_RET_TY)) {
         if (FN.nparams >= 16) {
             pa_error("形参太多：聚合按值返回还要多接一个隐藏形参（上限 16 个）");
         } else {
@@ -25404,11 +25802,7 @@ static void pa_func_def(Sym *fn, Declarator *d)
     }
     if (CUR_TASK_TY) {
         /* 起点闸门：任务结构和托管实参前缀都备好了，先把句柄交回创建者 */
-        u32 gv = irfn_vreg(&FN);
-
-        irfn_push(&FN, IR_CALL, IRT_VOID, gv, 0, 0, 0,
-                  x64_sym(&X64, "__c6_co_gate"));
-        FN.ops[FN.n - 1].narg = 0;
+        async_gate();
     }
     gen_block();
     /* 函数体里最后一条是 return 是常事：这个状态属于"函数体"，不能漏给
@@ -25452,6 +25846,27 @@ static void pa_func_def(Sym *fn, Declarator *d)
     }
     /* fnlit_drain 已经把 FN.ops 恢复成当前函数本体，这里才是 native 的
      * "函数 IR 完稿"时刻；C99/LLVM 路在上面 pa_emit_fn 里做同一件事。 */
+    if (task_ty) {
+        /* async：先给 body 补上恢复分发，再出码；wrapper 要等 body 的
+         * tsize/fsz/val_off 都定了才能发（设计文档 §2.2）。 */
+        u32 fsz = 0;
+
+        async_body_dispatch();
+        ir_optimize(&FN);
+        fsz = 16u * (FN.nvreg + 8u + 2u);
+        x64_compile(&X64, &FN, task_body);
+        async_emit_wrapper(fn, d, task_body, task_tsize, fsz, task_voff);
+        if (fn->alias) {
+            u32 to = x64_sym(&X64, emit_name(fn->alias));
+
+            if (!X64.sym[to].defined) {
+                x64_alias_idx(&X64, to, (u32)fn->val);
+                pa_weak_module_alias(to);
+            }
+            fn->alias = NULL;
+        }
+        return;
+    }
     ir_optimize(&FN);
     if (pa_defer_enabled()) {
         /* 两遍发射：缓存 IR，等 TU 解析完、可达集算出来再决定是否发射。 */
@@ -27431,31 +27846,26 @@ static void tmpl_restore_state(TmplSaved *sv)
  * 换成任务指针：定义走 pa_func_def 里那段转换，原型走不到。`co f()` / `await f()`
  * 全靠返回类型认 async 调用，漏掉就报 "'co' 的操作数必须是一次 async 调用"。
  * 不生成函数体/IR，只建任务结构 tag 并登记类型。 */
-static void pa_async_proto_fix(Sym *fn)
+static void pa_async_proto_fix(Sym *fn, Declarator *d)
 {
-    char tnm[256] = {0};
-    const char *fnm[8] = {"m0", "m1", "m2", "m3", "kind", "state", "nmgd", "val"};
-    u32 flen[8] = {2, 2, 2, 2, 4, 5, 4, 3};
-    u32 ftys[8] = {0};
     u32 ps[TY_PARAM_MAX] = {0};
     u32 tty = 0;
     u32 np = 0;
     u32 pi = 0;
-    Sym *tsym = NULL;
+    u32 nmgd = 0;
 
     if (!fn || !fn->is_func || !ty_is_func(fn->type))
         return;
     if (ty_is_task_ptr(ty_func_ret(fn->type)))
         return;             /* 先声明后定义：定义那次已经转过了 */
-    snprintf(tnm, sizeof(tnm), "%.*s_task", (int)fn->len, fn->name);
-    ftys[0] = ftys[1] = ftys[2] = ftys[3] = ty_ptr(ty_void());
-    ftys[4] = ftys[5] = ftys[6] = ty_long();
-    ftys[7] = ty_func_ret(fn->type);
-    tty = ty_agg(ftys, NULL, 8, 0,
-                 1u + (u32)(sym_hash_str(tnm, (u32)strlen(tnm)) & 0x7FFFFFFFu));
-    agg_names_set(tty, fnm, flen, 8);
-    tsym = sym_add_tag(tnm, (u32)strlen(tnm), tty);
-    tsym->val = (i64)tty;
+    /* 托管形参个数按声明符上的 `@T` 标记数（和定义处同一口径），任务结构的
+     * m[]/val 偏移两边必须一致（跨 TU 的 val_off 是调用方直接用的）。 */
+    if (d) {
+        for (pi = 0; pi < d->nparams && pi < PA_ARG_MAX; pi++)
+            if (d->pmgd[pi])
+                nmgd++;
+    }
+    tty = task_struct_build(fn->name, fn->len, ty_func_ret(fn->type), nmgd);
     np = ty_func_nparams(fn->type);
     if (np > TY_PARAM_MAX)
         np = TY_PARAM_MAX;
@@ -27625,10 +28035,12 @@ static void gen_decl_from_spec(u32 base)
                     PA_FALLIBLE = 0;
                 }
                 if (pa_is_ch(';')) {
-                    /* 纯 async 原型只出现在接口（.c6i）里；默认单 TU 路径
-                     * 不做这个类型修补，保持自举产物字节不变。 */
-                    if (PA_ASYNC && C6_IFACE_MODULE_OBJ)
-                        pa_async_proto_fix(s);
+                    /* async 原型也得把返回类型改成任务结构指针，否则调用点
+                     * 认不出这是 async 调用（少压隐藏的 `run`）、`struct
+                     * f_task` 的 val 偏移和定义处对不上。c6c 自己的源码里没有
+                     * async，自举产物不受影响。 */
+                    if (PA_ASYNC)
+                        pa_async_proto_fix(s, &d);
                     pa_advance();
                     break;
                 }
