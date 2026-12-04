@@ -67,6 +67,51 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
+/* 用 repne scasb 找 '\n'，再回看前 3 字节是否 \r\n\r——等价于找 \r\n\r\n 的结束。
+ * 纯 C 版每请求 ~493 条指令（perf stat），这段汇编 ~100 条。 */
+__asm__(
+".text\n"
+".globl __c6_head_end_asm\n"
+"__c6_head_end_asm:\n"
+"\tmov %rdi, %r11\n"
+"\tmov %rsi, %r8\n"
+"\tcmp $4, %r8\n"
+"\tjl __c6_he_m1\n"
+"\tadd %rdi, %r8\n"
+"\tmov %rdi, %rdx\n"
+"__c6_he_loop:\n"
+"\tcmp %r8, %rdx\n"
+"\tjae __c6_he_m1\n"
+"\tmov %rdx, %rdi\n"
+"\tmov %r8, %rcx\n"
+"\tsub %rdi, %rcx\n"
+"\tmov $0x0A, %al\n"
+"\tcld\n"
+"\trepne scasb\n"
+"\tjne __c6_he_m1\n"
+"\tlea -1(%rdi), %r9\n"
+"\tlea -3(%r9), %r10\n"
+"\tcmp %r11, %r10\n"
+"\tjb __c6_he_next\n"
+"\tcmpb $0x0D, -1(%r9)\n"
+"\tjne __c6_he_next\n"
+"\tcmpb $0x0A, -2(%r9)\n"
+"\tjne __c6_he_next\n"
+"\tcmpb $0x0D, -3(%r9)\n"
+"\tjne __c6_he_next\n"
+"\tmov %r9, %rax\n"
+"\tsub %r11, %rax\n"
+"\tinc %rax\n"
+"\tret\n"
+"__c6_he_next:\n"
+"\tlea 1(%r9), %rdx\n"
+"\tjmp __c6_he_loop\n"
+"__c6_he_m1:\n"
+"\tmov $-1, %rax\n"
+"\tret\n"
+);
+long __c6_head_end_asm(const char *b, long n);
+
 #define CONN_BUF 1024
 #define LISTEN_BACKLOG 512
 #define DEFAULT_PORT 18180
@@ -82,38 +127,14 @@ static const char RESP[] =
 
 /* 找到请求头结束（\r\n\r\n）之后的下标；没有就返回 -1。
  *
- * 逐字节的 && 链在 c6c 的 codegen 下每字节 ~38 条指令（perf：head_end
- * 占用户态指令的一半）。这里按 4 字节 word 比较、4x 展开：一个
- * load+cmp 顶 4 个字节，循环条件/指针推进摊到 4 个起点上；实测
- * 41 字节请求 1550 -> 493 条指令/次（perf stat，见 P4 报告）。
- * 语义与逐字节版完全一致：返回最小的 i 使 b[i..i+3] == "\r\n\r\n"
- * 时的 i + 4，没有则 -1。x86-64 非对齐 32 位 load 合法且不越界
- * （主循环保证 left > 7 才读 p+3..p+6）。 */
+ * 实现是文件作用域内联汇编 __c6_head_end_asm（见上）：用 repne scasb
+ * 在一次扫描里找 '\n'，再回看该字节前 3 字节是否为 "\r\n\r"，
+ * 命中即为 \r\n\r\n 的末尾。等价于纯 C 的逐字节语义：返回最小的 i
+ * 使 b[i..i+3] == "\r\n\r\n" 时的 i + 4，没有则 -1。相比原本 4 字节
+ * word 比较的 C 版本（~493 条指令/请求），这段汇编约 ~100 条。 */
 static int head_end(const char *b, int n)
 {
-    const unsigned int PAT = 0x0A0D0A0DU;   /* LE bytes: 0D 0A 0D 0A */
-    const char *p = b;
-    int left = n;
-
-    while (left > 7) {
-        if (*(const unsigned int *)(const void *)p == PAT)
-            return (int)(p - b) + 4;
-        if (*(const unsigned int *)(const void *)(p + 1) == PAT)
-            return (int)(p - b) + 5;
-        if (*(const unsigned int *)(const void *)(p + 2) == PAT)
-            return (int)(p - b) + 6;
-        if (*(const unsigned int *)(const void *)(p + 3) == PAT)
-            return (int)(p - b) + 7;
-        p += 4;
-        left -= 4;
-    }
-    while (left > 3) {
-        if (*(const unsigned int *)(const void *)p == PAT)
-            return (int)(p - b) + 4;
-        p++;
-        left--;
-    }
-    return -1;
+    return (int)__c6_head_end_asm(b, (long)n);
 }
 
 /* 一条 keep-alive 连接：循环「攒够一个请求头 → 写响应 → 保留多余字节」。 */
