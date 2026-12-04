@@ -2064,7 +2064,8 @@ static long c6c_co2_call(C6Co *c)
     if (!c || c->done || !c->fn3 || !c->task)
         return 0;
     c->busy++;
-    c6c_co2_wait_del(c);        /* 被调起来就不再是等待者（防御性：正常已删） */
+    if (c->wslot >= 0)          /* 正常唤醒时 wslot 已是 -1，省一次函数调用 */
+        c6c_co2_wait_del(c);    /* 被调起来就不再是等待者（防御性：正常已删） */
     c->waiting = 0;
     c->wait_kind = 0;
     c->want_io = 0;
@@ -2078,7 +2079,7 @@ static long c6c_co2_call(C6Co *c)
     C6_CO_CUR = save;
     c->busy--;
     c->entered = 1;
-    if (c6c_co2_task_state(c->task) == C6_CO_STATE_DONE) {
+    if (*(long *)((char *)c->task + C6_CO2_STATE_OFF) == C6_CO_STATE_DONE) {
         c->done = 1;
         if (c->detached)
             C6_CO2_REAPNEED = 1;
@@ -2427,8 +2428,11 @@ void __c6_co_suspend(void *task, long kind, long site)
  * `__c6_co_rev` 调用。 */
 long __c6_co_restore(void *task)
 {
-    C6Co *c = c6c_co2_self(task);
+    /* 恢复点在 body 里跑：C6_CO2_CUR 命中时省一次 find 调用。 */
+    C6Co *c = C6_CO2_CUR;
 
+    if (!c || c->task != task)
+        c = c6c_co2_find(task);
     if (!c)
         return 0;
     if (c->err_flag) {
@@ -2462,8 +2466,11 @@ void __c6_co_set_io(void *task, long fd, long ev)
 /* `await c6_io(fd,ev)` 合并入口：登记 + 挂起一次完成 */
 long __c6_co_io_wait(void *task, long fd, long ev, long site)
 {
-    C6Co *c = c6c_co2_self(task);
+    /* 挂起点就在 body 里：C6_CO2_CUR 命中时省一次 find 调用。 */
+    C6Co *c = C6_CO2_CUR;
 
+    if (!c || c->task != task)
+        c = c6c_co2_find(task);
     if (!c)
         return 0;
     c->wait_fd = (int)fd;
