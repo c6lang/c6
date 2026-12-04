@@ -112,6 +112,31 @@ __asm__(
 );
 long __c6_head_end_asm(const char *b, long n);
 
+/* 裸 syscall 包装：绕开 libc 的 6 参数 syscall + errno 分支，返回值就是
+ * 内核的原始返回值（负数是 -errno，不设 errno）。x86-64 syscall 约定：
+ * 第 4 参数走 %r10，%rax 为系统调用号，clobber %rcx/%r11 由编译器处理。 */
+__asm__(
+".text\n"
+".globl __c6_read_asm\n"
+"__c6_read_asm:\n"
+"\txor %eax, %eax\n"          /* SYS_read = 0 */
+"\tsyscall\n"
+"\tret\n"
+);
+__asm__(
+".text\n"
+".globl __c6_send_asm\n"
+"__c6_send_asm:\n"
+"\tmov %rcx, %r10\n"          /* 第 4 参数 flags -> syscall 的 r10 */
+"\txor %r8, %r8\n"
+"\txor %r9, %r9\n"
+"\tmov $44, %eax\n"           /* SYS_sendto = 44; NULL addr/len */
+"\tsyscall\n"
+"\tret\n"
+);
+long __c6_read_asm(int fd, void *buf, long n);
+long __c6_send_asm(int fd, const void *buf, long n, long flags);
+
 #define CONN_BUF 1024
 #define LISTEN_BACKLOG 512
 #define DEFAULT_PORT 18180
@@ -159,9 +184,10 @@ async int serve_conn(int fd)
                 close(fd);
                 return -1;
             }
-            n = read(fd, buf + len, (size_t)(CONN_BUF - len));
+            n = __c6_read_asm(fd, buf + len, (long)(CONN_BUF - len));
             if (n < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                /* 裸 syscall 返回 -errno（不设 errno）：-4=EINTR, -11=EAGAIN */
+                if (n == -4 || n == -11)
                     continue;           /* 重试，不丢已经攒下的字节 */
                 close(fd);
                 return -1;
@@ -185,12 +211,13 @@ async int serve_conn(int fd)
             int left = (int)sizeof RESP - 1;
 
             while (left > 0) {
-                long n = send(fd, p, (size_t)left, MSG_NOSIGNAL);
+                long n = __c6_send_asm(fd, p, (long)left, MSG_NOSIGNAL);
 
                 if (n < 0) {
-                    if (errno == EINTR)
+                    /* 裸 syscall 返回 -errno：-4=EINTR, -11=EAGAIN/EWOULDBLOCK */
+                    if (n == -4)
                         continue;
-                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    if (n != -11) {
                         close(fd);
                         return -1;
                     }
