@@ -7,6 +7,10 @@
 数据由 `cmake --build build --target bench-async`（脚本 `bench/async/run.sh`，源码 `bench/async/`）
 产生，每个指标单独跑一个进程，结果同时写进 `build/bench-async.csv`。
 
+> 本文是 **fd 就绪层**、无网络 IO 的机制对比；HTTP/1.1 keep-alive 层的实测对比
+> （c6/c6c vs Go/Rust tokio/Python asyncio）见
+> [async-http-comparison.md](async-http-comparison.md)。
+
 实测环境：Linux x86_64，gcc/g++ 12.3、clang 19、go 1.2x、rustc 1.81、
 tokio 1.40（Rust 最主流的异步框架）、uya 0.11.0；除 tokio 的 multi_thread
 一栏（4 线程）外都是单线程口径（Go 固定 `GOMAXPROCS=1`），热缓存、无网络 IO

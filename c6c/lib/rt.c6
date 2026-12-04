@@ -75,14 +75,30 @@ static long c6c_sys_errno(long r)
 #define C6C_SYS_DUP2 33
 #define C6C_SYS_PIPE 22
 
+/* close/dup2 会改变 fd 的生命周期：v2 调度器用的是**持久** level-triggered
+ * epoll 注册（见协程段的 c6c_co2_arm），内核在 close/dup2 时会把这个 fd 从
+ * epoll 集里摘掉，用户态那份"已经注册过"的记录（REG/SLOT）必须跟着失效，
+ * 否则同一个 fd 号被复用时会因为"已经注册过"而跳过 EPOLL_CTL_ADD，事件永远
+ * 等不到。钩在系统调用这一层，连运行期内部的 close 也一并覆盖。
+ * 定义在协程段（那时 REG/SLOT 才存在），这里是前置声明。 */
+static void c6c_co2_fd_forget(int fd);
+
 static long c6c_sys1(long nr, long a)
 {
-    return c6c_sys_errno(__builtin_syscall(nr, a));
+    long r = c6c_sys_errno(__builtin_syscall(nr, a));
+
+    if (nr == C6C_SYS_CLOSE && r == 0)
+        c6c_co2_fd_forget((int)a);
+    return r;
 }
 
 static long c6c_sys2(long nr, long a, long b)
 {
-    return c6c_sys_errno(__builtin_syscall(nr, a, b));
+    long r = c6c_sys_errno(__builtin_syscall(nr, a, b));
+
+    if (nr == C6C_SYS_DUP2 && r >= 0)
+        c6c_co2_fd_forget((int)b);      /* dup2 隐式关掉了 newfd */
+    return r;
 }
 
 static long c6c_sys3(long nr, long a, long b, long c)
@@ -118,7 +134,7 @@ long write(long fd, const void *buf, unsigned long n)
 
 long read(long fd, void *buf, unsigned long n)
 {
-    return c6c_sys3(C6C_SYS_READ, fd, (long)buf, (long)n);
+    return c6c_sys_errno(__builtin_syscall(C6C_SYS_READ, fd, (long)buf, (long)n));
 }
 
 long close(long fd)
@@ -296,6 +312,11 @@ static void c6c_mem_copy(void *dst, const void *src, long n)
 
 /* 最近一次 err(id, msg) 的消息指针。`catch e { e.msg }` 从这里取。 */
 char *c6c_err_msg = 0;
+
+/* 错误槽的存储本身。定义放前面，协程 park/restore 直接读写，省掉
+ * __tcc_err_* 的跨函数调用（c6c 没有内联器）。 */
+static int c6c_err_flag;
+static int c6c_err_id;
 
 /* 错误槽的读写口子：c6 的 err()/try/catch 是前端直接发的，但"当前有没有
  * 错误"这件事得有地方存，测试和用户代码都按 __tcc_err_* 这组名字访问。 */
@@ -570,11 +591,11 @@ long __c6_gc_drain_budget(long n)
     return 0;
 }
 
-/* 协程内建：c6c 没有协程调度器，任务就是同步跑完的函数。所以
- * `__c6_co_wait()` 永远返回 0（已完成）、`destroy` 无事可做、`kind` 报 0。
- * 语义和实现一致：`async` 函数现在就是普通函数。 */
-/* 协程状态/事件码（c6 源码里按名字用）。任务同步跑完，所以 kind 只可能
- * 是 DONE 或 ERR；事件码目前没有真正的等待。 */
+/* 协程内建：v2 是单线程状态机调度器（无栈、epoll、无固定上限）；
+ * 老的"每任务一线程"协程实现已经删除。`__c6_co_wait()` 对已结束的任务
+ * 返回 0、`destroy` 回卷挂起的任务、`kind` 报对外结果。 */
+
+/* 协程状态/事件码（c6 源码里按名字用）。 */
 enum {
     C6_CO_KIND_DONE = 0,
     C6_CO_KIND_ERR = 1,
@@ -585,21 +606,11 @@ enum {
     C6_CO_EV_WRITE = 2
 };
 
-/* 任务结构的头两个字段是编译器织进去的：
- *     long kind;   0 = 成功，1 = 出错（async 函数收尾时按错误标志写）
- *     long state;  0 = C6_CO_STATE_NEW，-1 = C6_CO_STATE_DONE
- * 第三个字段才是返回值 val。c6c 没有调度器，任务体在创建时同步跑完，
- * 所以 `wait()` 做的只是"把它标成已结束"；`done()` 之前是 0，之后是 1，
- * 这正是句柄方法的可观察语义。 */
-/* 任务结构的布局由编译器织出来（parse.c6 里的合成），固定是
- *     { void *m0..m3; long kind; long state; long nmgd; T val; }
- * 前 32 字节是托管实参的引用前缀，nmgd 说明填了几个。 */
-#define C6_TASK_M0_OFF    0
-#define C6_TASK_MG_CAP    4
+/* 老布局的任务结构偏移：只有 `__c6_co_finish` / `__c6_co_kind` /
+ * `__c6_co_state` 的"不是 v2 任务"兜底路径会读。v2 的偏移见下面的
+ * C6_CO2_* 定义（任务结构的布局由编译器织出来）。 */
 #define C6_TASK_KIND_OFF  32
 #define C6_TASK_STATE_OFF 40
-#define C6_TASK_NMGD_OFF  48
-#define C6_TASK_VAL_OFF   56
 
 #define C6C_SYS_FUTEX_ 202
 #define C6C_SYS_GETTID_ 186
@@ -623,32 +634,22 @@ struct c6c_pollfd {
     short revents;
 };
 
-/* ---------- 协程调度器（`async` / `await` / `co`） ----------
+/* ---------- 协程任务结构 ----------
  *
- * 每个任务有自己的栈，但**任何时刻只有一个在跑**：谁跑由一对计数器交接决定
- * （in = 允许跑的格数，out = 交回控制权的次数）。
- *
- *   co_resume(c)：c->in++、唤醒 in，然后阻塞等 c->out 涨一格；
- *   co_yield(c) ：c->out++、唤醒 out，然后等 c->in 涨一格。
- *
- * 于是"挂起"就是把控制权交回调度侧。`await t` 在 t 还没结束时把当前协程标成
- * `blocked_on = t`、让出；调度侧（c6c_co_pump）顺着等待链挑下一个能跑的推进。
- *
- * 没有对应 C6Co 的任务（老口径：任务体在创建时同步跑完）照旧按"已结束"处理。
+ * v2 任务：单线程状态机，没有协程栈、不 clone。任务块一次 malloc：
+ * [C6Co][pad][task][pad][frame]，帧就住在任务块里，见下面的调度器实现。
  */
-/* 1 MiB：协程里可能有同步的重活（TUI 的 fork 子进程在协程栈上继续跑
- * agent）。64 KiB 时 longcode 的 AGENT 初始化快照就会踩穿栈边界，见
- * tests/async_frame.c6 的 128 KiB 局部数组用例。 */
-#define C6_CO_STACK (1024 * 1024)
-
 typedef struct C6Co {
-    struct C6Co *resumer;       /* 谁把我恢复起来的（让出时交回给它） */
-    void *(*fn)(void *);
-    void *arg;
+    /* 放在**第一个**：`c6c_co2_find()` 拿 task->__co 反查时要先读它校验。
+     * 旧任务的偏移 24 是 m3，要么 0、要么指向 GC 对象，而 GC 对象的第一个
+     * 字是引用计数（小的正整数），所以读这里最多读到那个计数，绝不会越界，
+     * 也绝不可能等于魔数。 */
+    long v2;                    /* C6_CO2_MAGIC：这个槽是 new2 建的 */
+    void *arg;                  /* wrapper 填好的实参块（`__c6_co_arg2` 取） */
     void *task;                 /* 任务结构（函数体的返回值 / publish） */
     long done;
+    long kind;                  /* 对外 kind（DONE=0 / ERR=1）：v2 收尾时记一份 */
     long state;                 /* 0 new 1 running 2 blocked 3 done */
-    void *blocked_on;
     int wait_fd;                /* `await c6_io(fd, ev)`：挂在哪个 fd 上 */
     int wait_ev;
     int waiting;
@@ -657,653 +658,1252 @@ typedef struct C6Co {
     int unwind;                 /* 销毁挂起的任务：下次恢复就回卷 */
     int val_mgd;                /* 任务的 val 槽持有一份托管引用 */
     int nogate;                 /* `co f()`：语句处就直接跑，不停在起点闸门上 */
-    int exited;                 /* 线程已经走到 epilogue 了（退役判据看 tid，见 c6c_co_retire） */
-    void *stack;
-    long tid;
-    struct C6Co *next;
+    /* ---- v2：单线程状态机任务（`__c6_co_new2` 建的那些） ---- */
+    long (*fn3)(void *, void *, long);   /* body(task, frame, resume) */
+    void *frame;                /* 帧顶（body 的 rbp 指向它） */
+    long resume;                /* 恢复站点号（body 按它跳恢复标签） */
+    long wait_kind;             /* C6_CO2_K_*：挂起种类（对外 kind 仍是 0/1） */
+    long wait_rev;              /* 本次就绪掩码（c6 口径：1 读 / 2 写 / 3 HUP） */
+    void *parent;               /* `await` 的父任务（task 指针） */
+    void *child;                /* 正在等的子任务（task 指针） */
+    int err_flag;               /* park 的错误槽：挂起时存这里，恢复时放回去 */
+    int err_id;
+    char *err_msg;
+    long val_off;               /* task->val 的偏移（每个 async 函数不同） */
+    long tsize;                 /* task 结构大小 */
+    long fsz;                   /* 帧大小 */
+    long bsize;                 /* 整块字节数（freelist 复用判据） */
+    int busy;                   /* 正在被 step（防嵌套 pump 重入） */
+    int entered;                /* body 至少跑过一次 */
+    int inrun;                  /* 在 runlist 上 */
+    int want_io;                /* 本次挂起是等 fd（`__c6_co_io_wait` / `__c6_co_set_io` 置位）：
+                                 * 调度器只认这个标志，不认编译器给的 kind 数值 */
+    long wslot;                 /* 等待集下标（-1 = 不在等待集里） */
+    struct C6Co *dnext;         /* 任务表（双向链表，无固定上限） */
+    struct C6Co *dprev;
+    struct C6Co *rnext;         /* runlist（根任务，头插） */
+    struct C6Co *fnext;         /* 任务块 freelist（free 是 no-op，必须自己复用） */
 } C6Co;
 
-static C6Co *C6_CO_ALL;         /* 还活着的协程 */
-static C6Co *C6_CO_IDLE;        /* 跑完了、栈还能再用的槽 */
-static C6Co *C6_CO_CUR;         /* 当前在跑的那个（同一时刻只有一个） */
+/* ---- v2 任务结构 v2 的固定偏移与内部挂起种类（与编译器的契约，见
+ * docs/design/c6c-async-state-machine-design.md §2.1 / §3） ----
+ * 任务结构：{ long kind@0; long state@8; long nmgd@16; void *__co@24;
+ *             void *m[N]@32; T val@val_off }
+ * `kind/state/nmgd/__co/mgd 数组` 的偏移是运行期写死的；val 的偏移每个 async
+ * 函数不同，由 wrapper 通过 `__c6_co_new2(..., val_off)` 传进来，存进 C6Co。 */
+#define C6_CO2_MAGIC     0x4336434f32534d31L  /* C6Co->v2：这个槽是 new2 建的 */
+#define C6_CO2_KIND_OFF  0
+#define C6_CO2_STATE_OFF 8
+#define C6_CO2_NMGD_OFF  16
+#define C6_CO2_CO_OFF    24
+#define C6_CO2_MGD_BASE  32
+/* C6Co->wait_kind 的私有值：对外 kind 仍然只有 DONE=0 / ERR=1 */
+#define C6_CO2_K_IO      1    /* 挂在 fd 上等就绪（epoll/poll） */
+#define C6_CO2_K_CHILD   2    /* 等子任务 */
+#define C6_CO2_K_GATE    3    /* 停在起点闸门（创建 / start 之间） */
+#define C6_CO2_K_ABORT   4    /* 回卷：`__c6_co_finish` 把它映射成对外 ERR */
 
-long __c6_co_spawn(unsigned long flags, void *sp, void *slot, void *ctid);
+static C6Co *C6_CO2_CUR;        /* 正在跑的 v2 任务（c6_io 的判据） */
+long __c6_co_unwind_flag;       /* 正在回卷的 v2 任务计数（>0 时恢复点的闸门跳清理） */
+static long C6_CO2_REAPNEED;    /* detached 任务里有可回收的（reap 的快速判据） */
 
-/* 执行权令牌：同一时刻只有 TURN 指向的那个在跑，NULL 表示主线程在跑。
- *
- *   co_give(to)      ：把令牌交出去（TURN = to，序号 +1，唤醒所有等待者）
- *   co_await_turn(me)：等到令牌指向 me
- *
- * 用一根令牌而不是给每对线程记交接计数：计数要在"查值 → 进内核"之间取期望值，
- * 嵌套 resume（协程里再起协程）时很容易错一拍就卡死（踩过）。令牌只有一个
- * 变量，谁醒来谁重查，错了最多多醒一次。 */
-static C6Co *C6_CO_TURN;
-static long C6_CO_SEQ;
+/* ---- v2 调度器的内部入口（实现见协程段末尾） ---- */
+static C6Co *c6c_co2_find(void *task);
+static void *c6c_co2_new(void *body, long tsize, long fsz, void *env,
+                         long run, long val_off);
+static void *c6c_co2_launch(void *h);
+static long c6c_co2_run(void);
+static long c6c_co2_wait(void *task);
+static long c6c_co2_start(void *task);
+static void c6c_co2_destroy(void *task);
+static long c6c_co2_kind(void *task);
+static long c6c_co2_state(void *task);
 
-static void c6c_co_give(C6Co *to)
-{
-    C6_CO_TURN = to;
-    __c6_atomic_inc(&C6_CO_SEQ);
-    c6c_sys6(C6C_SYS_FUTEX_, (long)&C6_CO_SEQ, C6C_FUTEX_WAKE_, 0x7fffffff, 0, 0, 0);
-}
-
-static void c6c_co_await_turn(C6Co *me)
-{
-    while (C6_CO_TURN != me) {
-        long seen = C6_CO_SEQ;
-
-        if (C6_CO_TURN == me)
-            break;
-        c6c_sys6(C6C_SYS_FUTEX_, (long)&C6_CO_SEQ, C6C_FUTEX_WAIT_, seen, 0, 0, 0);
-    }
-}
-
-/* 协程入口：由 __c6_co_spawn 在新线程上调用。永不返回。 */
-void __c6_co_entry(void *slot)
-{
-    C6Co *c = (C6Co *)slot;
-    void *r = 0;
-
-    c6c_co_await_turn(c);               /* 等第一次 resume */
-    C6_CO_CUR = c;
-    c->state = 1;
-    r = c->fn ? c->fn(c->arg) : 0;
-    if (r)
-        c->task = r;
-    /* 撞过"永不就绪"的等待点（`await c6_io(-1, …)`）：任务按失败结 */
-    if (c->poisoned && r)
-        *(long *)((char *)r + C6_TASK_KIND_OFF) = C6_CO_KIND_ERR;
-    c->done = 1;
-    c->state = 3;
-    C6_CO_CUR = 0;
-    /* 交出控制权之前把 resumer 存进本地：进了 c6c_co_give 之后这一槽随时可能
-     * 被下一个协程复用（槽里的字段会被改写），再去读 c->resumer 就晚了。 */
-    {
-        C6Co *back = c->resumer;
-
-        c->exited = 1;
-        c6c_co_give(back);              /* 交回控制权，之后不再醒来 */
-    }
-    c6c_sys1(C6C_SYS_EXIT, 0);
-    for (;;)
-        ;
-}
-
-/* 协程侧让出（被再次 resume 时从这里继续） */
-static void c6c_co_yield(C6Co *c)
-{
-    C6Co *back = c->resumer;
-
-    /* 交令牌之前先把"谁在跑"清掉：不然恢复方醒来时读到的是**上一个**跑过的
-     * 协程，resume 就会把它当成自己的调用者（resumer 变成自己 → 自己给自己
-     * 令牌 → 死循环，踩过）。 */
-    C6_CO_CUR = 0;
-    c6c_co_give(back);
-    c6c_co_await_turn(c);
-    C6_CO_CUR = c;
-    c->state = 1;
-}
-
-/* 调度侧：把 c 推进一格（跑到下一个挂起点或结束） */
-static void c6c_co_resume(C6Co *c)
-{
-    C6Co *save = C6_CO_CUR;
-
-    /* 协程不能恢复自己（resumer 变成自己就是一个死循环：给自己令牌、
-     * 立刻又拿回来）。调度侧挑错了对象时退回"主线程"。 */
-    if (save == c)
-        save = 0;
-    c->resumer = save;
-    C6_CO_CUR = c;
-    c6c_co_give(c);
-    c6c_co_await_turn(save);
-    /* 恢复"谁在跑"：从协程里起协程（`co` 写在 async 体里）时，回来的是那个
-     * 协程自己，不是调度侧。 */
-    C6_CO_CUR = save;
-}
-
-static C6Co *c6c_co_find(void *task)
-{
-    C6Co *c = C6_CO_ALL;
-
-    if (!task)
-        return 0;
-    for (; c; c = c->next)
-        if (c->task == task)
-            return c;
-    return 0;
-}
-
-/* 一次 poll：把在等 fd 的协程里**已经就绪**的放行（清 waiting）。timeout < 0
- * 表示阻塞等（没有等待者时立刻返回 0）。返回就绪的个数。 */
-static long c6c_co_poll_ready(long timeout)
-{
-    struct c6c_pollfd pf[64] = {0};
-    long np = 0;
-    long r = 0;
-    C6Co *c = 0;
-    long k = 0;
-
-    for (c = C6_CO_ALL; c; c = c->next) {
-        int seen = 0;
-
-        if (c->done || !c->waiting || c->wait_fd < 0)
-            continue;
-        for (k = 0; k < np; k++)
-            if (pf[k].fd == c->wait_fd)
-                seen = 1;
-        if (seen || np >= 64)
-            continue;
-        pf[np].fd = c->wait_fd;
-        pf[np].events = (short)c->wait_ev;
-        pf[np].revents = 0;
-        np++;
-    }
-    if (np == 0)
-        return 0;
-    r = c6c_sys3(7 /* poll */, (long)pf, np, timeout);
-    if (r <= 0)
-        return 0;
-    for (c = C6_CO_ALL; c; c = c->next) {
-        if (c->done || !c->waiting || c->wait_fd < 0)
-            continue;
-        for (k = 0; k < np; k++)
-            if (pf[k].fd == c->wait_fd && pf[k].revents) {
-                c->waiting = 0;
-                break;
-            }
-    }
-    return r;
-}
-
-/* 推进一格：等待点已经放行的直接恢复；还在等 fd 的就单独 poll 到就绪。 */
-static void c6c_co_step(C6Co *c)
-{
-    long r = 0;
-
-    if (!c || c->done)
-        return;
-    if (c->waiting) {
-        struct c6c_pollfd p[1] = {0};
-
-        p[0].fd = c->wait_fd;
-        p[0].events = (short)c->wait_ev;
-        p[0].revents = 0;
-        r = c6c_sys3(7 /* poll */, (long)p, 1, -1);
-        if (r < 0)
-            return;
-        c->waiting = 0;
-    }
-    c6c_co_resume(c);
-}
-
-/* 把 target 推到结束。路上顺手推进别的协程（"co 出去的顶层任务"不能被外层的
- * 挂起冻住）：先非阻塞 poll 把就绪的等待者放行，再在"别人"里挑一个能跑的，
- * 没有才顺着 target 的等待链走，实在都在等 fd 才阻塞。 */
-static void c6c_co_pump(C6Co *target)
-{
-    long guard = 0;
-
-    while (target && !target->done && guard++ < 1000000) {
-        C6Co *c = 0;
-        C6Co *nx = 0;
-        C6Co *chain = 0;
-        int depth = 0;
-
-        (void)c6c_co_poll_ready(0);
-        for (nx = C6_CO_ALL; nx; nx = nx->next)
-            if (nx != target && nx != C6_CO_CUR && !nx->done && !nx->waiting
-                && !nx->blocked_on) {
-                c = nx;
-                break;
-            }
-        if (!c) {
-            chain = target;
-            while (chain && !chain->done && chain->blocked_on && depth++ < 64) {
-                C6Co *n = c6c_co_find(chain->blocked_on);
-
-                if (!n || n->done)
-                    break;
-                chain = n;
-            }
-            if (chain && chain != target && !chain->done && !chain->waiting)
-                c = chain;
-        }
-        if (!c && !target->waiting)
-            c = target;
-        if (!c) {
-            if (c6c_co_poll_ready(-1) <= 0)
-                break;              /* 没有等待者了也没得跑 */
-            continue;
-        }
-        c6c_co_resume(c);
-    }
-}
-
-/* 分一个协程槽：空闲链表里有就复用（栈留着给下一个），没有就新开一个 */
-static C6Co *c6c_co_alloc(void)
-{
-    C6Co *c = C6_CO_IDLE;
-
-    if (c) {
-        C6_CO_IDLE = c->next;
-    } else {
-        c = (C6Co *)calloc(1, sizeof(C6Co));
-        if (!c)
-            return 0;
-        c->stack = (void *)c6c_sys6(C6C_SYS_MMAP, 0, C6_CO_STACK, 3,
-                                    0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
-        if ((long)c->stack < 0 && (long)c->stack > -4096) {
-            free(c);
-            return 0;
-        }
-    }
-    c->next = C6_CO_ALL;
-    C6_CO_ALL = c;
-    c->resumer = 0;
-    c->fn = 0;
-    c->arg = 0;
-    c->task = 0;
-    c->done = 0;
-    c->state = 0;
-    c->blocked_on = 0;
-    c->wait_fd = -1;
-    c->wait_ev = 0;
-    c->waiting = 0;
-    c->detached = 0;
-    c->poisoned = 0;
-    c->unwind = 0;
-    c->val_mgd = 0;
-    c->nogate = 0;
-    c->exited = 0;
-    c->tid = 0;
-    return c;
-}
-
-/* 退役：从"活着"的链表摘下来，挂回空闲链表（栈跟着槽复用）。
- *
- * 挂回之前必须等**线程真的退出**。exited 标志是线程自己在 epilogue 里置的，
- * 置完它还站在自己的栈上跑 c6c_co_give() 和 exit 那几条指令；这时候把栈交给
- * 下一个协程，新线程一 push 就把旧线程的返回地址踩成垃圾，旧线程 ret 到地址 0
- * （CI 上 async 用例偶发段错误就是这个）。线程退出时内核把 CLONE_CHILD_CLEARTID
- * 指的那个字清零并 futex 唤醒，所以这里等 c->tid 变 0 就够了——不用自旋，
- * 也不用赌调度。等不到（这个槽的线程还活着）就不挂回空闲链：漏一个槽也比
- * 两个线程共用一份栈强。 */
-static void c6c_co_retire(C6Co *c)
-{
-    C6Co **pp = &C6_CO_ALL;
-    long spins = 0;
-
-    for (; *pp; pp = &(*pp)->next)
-        if (*pp == c) {
-            *pp = c->next;
-            break;
-        }
-    /* 等线程退出：每轮最多睡 10ms，上限 200 轮（正常情况第一次就醒）。 */
-    while (c->tid && spins++ < 200) {
-        struct timespec ts = {0};
-        long tid = c->tid;
-
-        if (!tid)
-            break;                      /* 已经退干净了 */
-        ts.tv_sec = 0;
-        ts.tv_nsec = 10000000l;
-        c6c_sys6(C6C_SYS_FUTEX_, (long)&c->tid, C6C_FUTEX_WAIT_, tid,
-                 (long)&ts, 0, 0);
-    }
-    if (c->tid) {
-        /* 等了 2 秒还没退：说明这个槽的线程还活着（被退休的协程卡在挂起点上
-         * 之类）。这份栈**绝对不能**再给别人——宁可漏掉一个槽，也不能让两个
-         * 线程踩同一份栈。 */
-        return;
-    }
-    c->next = C6_CO_IDLE;
-    C6_CO_IDLE = c;
-}
-
-/* 编译器把 `async f(a)` 编成：__c6_co_new(实参块) →
- * __c6_co_launch(co)。launch 里起线程并**立刻恢复一次**，于是 `co f()` 的
- * 语义就是"语句处先跑到第一个挂起点"。（名字不能叫 __c6_co_start：那是个
- * 老的汇编跳板名，重名会让调用点落到 1 字节的 ret 上，返回垃圾。） */
-void *__c6_co_new(void *env, long nogate)
-{
-    C6Co *c = 0;
-
-    c = c6c_co_alloc();
-
-    if (!c)
-        return 0;
-    c->nogate = nogate ? 1 : 0;
-    /* 实参块的头两个字是 { 代码指针, 目标 }，代码按 `void *(*)(void *env)` 的
-     * 约定接收整块（和 spawn 的线程入口一个口径，见 __c6_thr_start）。 */
-    c->fn = *(void *(**)(void *))env;
-    c->arg = env;
-    return c;
-}
-
-void *__c6_co_launch(void *h)
-{
-    C6Co *c = (C6Co *)h;
-    unsigned long sp = 0;
-    long tid = 0;
-
-    if (!c)
-        return 0;
-    sp = ((unsigned long)c->stack + C6_CO_STACK) / 16ul * 16ul - 16ul;
-    /* SETTID + CLEARTID 指向同一个字 c->tid：线程一退出，内核把它清零并 futex
-     * 唤醒，c6c_co_retire() 就靠这个字判断"栈能不能给别人了"。 */
-    tid = __c6_co_spawn(C6C_CLONE_VM | C6C_CLONE_FS | C6C_CLONE_FILES
-                        | C6C_CLONE_SIGHAND | C6C_CLONE_THREAD | C6C_CLONE_SYSVSEM
-                        | C6C_CLONE_CHILD_SETTID | C6C_CLONE_CHILD_CLEARTID,
-                        (void *)sp, c, (void *)&c->tid);
-    if (tid < 0)
-        return 0;
-    c->tid = tid;
-    c6c_co_resume(c);                  /* 立刻跑到第一个挂起点 */
-    return c->task;
-}
-
-/* 协程体里拿到任务结构之后回填（编译器在 task_new 末尾发这条） */
-void __c6_co_publish(void *task)
-{
-    if (C6_CO_CUR && task)
-        C6_CO_CUR->task = task;
-}
-
-void *__c6_co_task(void *h)
-{
-    C6Co *c = (C6Co *)h;
-
-    return c ? c->task : 0;
-}
+void __c6_co_destroy(void *task);
 
 /* `co f()`：跑完由调度侧自动回收（不产生句柄）。参数是任务指针（`co` 那一侧
  * 拿到的是表达式值，也就是任务结构），按任务反查协程。 */
 void __c6_co_detach(void *task)
 {
-    C6Co *c = c6c_co_find(task);
+    C6Co *c = c6c_co2_find(task);
 
-    if (c)
-        c->detached = 1;
-}
-
-/* `await t`：t 还没跑完就把自己挂到它上面，一直让到它结束。返回 kind。 */
-/* 起点闸门：`task t = f(a);` 建完就该把句柄交回去，函数体等第一次驱动
- * （`__c6_co_wait` / `await` / `__c6_co_run`）才开始跑。闸门放在任务结构
- * （含托管实参前缀）都准备好之后，所以创建者立刻就能看到 +1 的计数。
- * `co f(a);` 是同步起点，跳过闸门直接跑到第一个挂起点。 */
-void __c6_co_gate(void)
-{
-    C6Co *self = C6_CO_CUR;
-
-    if (!self || self->nogate)
+    if (!c)
         return;
-    self->state = 2;
-    c6c_co_yield(self);           /* 只停一轮：下一次驱动就直接进函数体 */
-    self->state = 1;
-}
-
-/* 体里每个挂起点之后都会问一句：正被回卷吗？（编译器发的检查） */
-int __c6_co_unwind_pending(void)
-{
-    return (C6_CO_CUR && C6_CO_CUR->unwind) ? 1 : 0;
+    c->detached = 1;
+    if (c->done || c->poisoned)
+        C6_CO2_REAPNEED = 1;
 }
 
 /* `async @T f()` 的返回值由任务的 val 槽持有一份，销毁时放掉 */
 void __c6_co_ownval(void *task)
 {
-    C6Co *c = c6c_co_find(task);
+    C6Co *c = c6c_co2_find(task);
 
     if (c)
         c->val_mgd = 1;
 }
 
-long __c6_co_await(void *task)
+/* 老的 `__c6_co_spawn` 汇编跳板（src/asmblob.c6）仍会被 C99/LLVM 后端原样
+ * 发出去，它的重定位指向这个符号；老协程调度器删除后没人再启动它。保留
+ * 一个空入口只为链接期符号解析，真被调用就直接结束线程。 */
+void __c6_co_entry(void *slot)
 {
-    C6Co *self = C6_CO_CUR;
+    (void)slot;
+    c6c_sys1(C6C_SYS_EXIT, 0);
+    for (;;)
+        ;
+}
+
+/* `await c6_io(fd, ev)`：c6 里这是"挂起到 fd 就绪"。真正的挂起由编译器发
+ * `__c6_co_io_wait` 完成；这个函数只在老代码/直接调用里兜底成一次**非阻塞**
+ * poll：立刻就绪返回 1，否则返回 0（不会挂起）。fd < 0 一律报 -1。 */
+int c6_io(int fd, int ev)
+{
+    struct c6c_pollfd p[1] = {0};
+    long r = 0;
+    short want = (short)(ev == C6_CO_EV_WRITE ? 4 : 1);   /* POLLOUT : POLLIN */
+
+    if (fd < 0)
+        return -1;
+    p[0].fd = fd;
+    p[0].events = want;
+    p[0].revents = 0;
+    r = c6c_sys3(7 /* poll */, (long)p, 1, 0);
+    return r > 0 ? 1 : 0;
+}
+
+/* 线程错误槽的存取器（实现在后面）：v2 的 park/restore 要用 */
+int __tcc_err_flag_get(void);
+int __tcc_err_id_get(void);
+const char *__tcc_err_msg_get(void);
+void __tcc_err_clear(void);
+void __tcc_err_set(int id, const char *msg);
+
+/* ---------- 协程调度器 v2：单线程状态机（无栈、epoll、无固定上限） ----------
+ *
+ * 编译器把每个 `async` 函数拆成 wrapper + body：
+ *
+ *     wrapper:  h = __c6_co_new2(__c6_body_f, tsize, fsz, env, run, val_off);
+ *               t = __c6_co_launch2(h);        // 同步跑到 gate / 第一个挂起点
+ *
+ *     body:     long __c6_body_f(void *task, void *frame, long resume);
+ *
+ * 任务块一次 malloc：[C6Co][pad][task][pad][frame]；frame 顶 =
+ * align16(task + tsize) + fsz，body 的 rbp 指向 frame 顶、槽在
+ * rbp - 16*(n+1)。挂起只是 body 直接 return；恢复时 body 按 `resume` 站点号
+ * 跳到恢复标签——帧一直住在任务块里，所以没有拷贝、没有每任务栈、没有 1 MiB
+ * 上限，`&local` 跨 await 也稳定。
+ *
+ * 调度只有一个线程：runlist 上的根任务沿 `parent->child` 下钻到最深未完成
+ * 的子任务；能跑的就调一次 body，等 fd 的收集起来用 epoll(ONESHOT) 一次等，
+ * 同一个 fd 上的等待者一次全部唤醒。任务表是双向链表，任务块走 freelist
+ * （本运行时的 free 是 no-op，不复用就是每任务泄漏），epoll 的工作区
+ * （fds/evs/leafs/evbuf/reg/slot）全部按需增长：任务数、并发 fd 数、挂起点
+ * 数都没有固定窗口。设计见 docs/design/c6c-async-state-machine-design.md §4/§5。
+ */
+#define C6C_SYS_EPOLL_WAIT    232
+#define C6C_SYS_EPOLL_CTL     233
+#define C6C_SYS_EPOLL_CREATE1 291
+
+#define C6C_EPOLLIN   0x001
+#define C6C_EPOLLOUT  0x004
+#define C6C_EPOLLERR  0x008
+#define C6C_EPOLLHUP  0x010
+#define C6C_EPOLL_ADD 1
+#define C6C_EPOLL_DEL 2
+#define C6C_EPOLL_MOD 3
+/* **持久 level-triggered**：注册一次就一直挂在核里（事件到达后内核不摘），
+ * 同一个 fd 上重复 await 同一个方向只花第一次那次 epoll_ctl——keep-alive
+ * 每请求都要 await 同一个连接的读，这次系统调用就是热路径上省掉的那个。
+ * 退注册只发生在两种场合：fd 被 close/dup2（c6c_co2_fd_forget），以及
+ * 事件带 HUP/ERR（wait_all 里 EPOLL_CTL_DEL，否则 LT 会一直报就绪）。 */
+/* reg[fd] 的"还挂在核里"位；低位是上次告诉内核的事件位 */
+#define C6C_REG_ARMED     0x80000000L
+
+/* 内核的 struct epoll_event 是 packed：4 字节 events + 8 字节 data。全用
+ * 32 位成员拼出来（sizeof == 12），payload 存 fd，不用 packed 属性。 */
+struct c6c_epev {
+    unsigned int events;
+    unsigned int data_lo;
+    unsigned int data_hi;
+};
+
+/* 单线程的进程级状态（没有 per-thread 结构：调度器只有一个） */
+static C6Co *C6_CO2_TASKS;      /* 全部 v2 任务（双向链表，没有 C6_CO_MAX） */
+static C6Co *C6_CO2_RUN;        /* 根任务 runlist（头插，LIFO 轮转） */
+static C6Co *C6_CO2_FREE;       /* 任务块 freelist */
+static long C6_CO2_NLIVE;
+static int C6_CO2_EPFD = -2;    /* -2 未初始化 / -1 不可用 / >= 0 epoll fd */
+static long C6_CO2_CAP;         /* 工作区容量（按需翻倍） */
+static int *C6_CO2_FDS;
+static long *C6_CO2_EVS;
+static C6Co **C6_CO2_LEAFS;
+static struct c6c_epev *C6_CO2_EVBUF;
+static struct c6c_pollfd *C6_CO2_PFDS;
+static long *C6_CO2_REG;        /* reg[fd]：已注册事件位 | ARMED */
+static long *C6_CO2_SLOT;       /* slot[fd]：当前 fd -> leaf 下标（-1 = 不在等待集） */
+static long C6_CO2_CAPREG;
+static long C6_CO2_NIO;         /* 等待集大小：挂起时加入，唤醒/销毁时删除 */
+static long C6_CO2_WDUP;        /* 同一 fd 上出现过多个等待者：1 之后一直走全扫慢路径 */
+static long C6_CO2_NARMED;      /* 还挂在核里的 fd 数（REG 里 ARMED 的个数） */
+
+static long c6c_co2_align(long n)
+{
+    return (n + 15) & ~15L;
+}
+
+/* 任务块：[C6Co][pad][task][pad][frame]，一次分配。freelist 里挑一块够大的
+ * 复用（同一个 async 函数的块一样大，命中的总是表头）。 */
+static C6Co *c6c_co2_block(long need)
+{
+    C6Co **pp = &C6_CO2_FREE;
+
+    while (*pp) {
+        C6Co *c = *pp;
+
+        if (c->bsize >= need) {
+            *pp = c->fnext;
+            c->fnext = 0;
+            return c;
+        }
+        pp = &c->fnext;
+    }
+    return (C6Co *)malloc(need);
+}
+
+static void c6c_co2_recycle(C6Co *c)
+{
+    c->v2 = 0;                  /* 陈旧的任务指针反查立刻失效 */
+    c->fnext = C6_CO2_FREE;
+    C6_CO2_FREE = c;
+}
+
+static void c6c_co2_tlink(C6Co *c)
+{
+    c->dprev = 0;
+    c->dnext = C6_CO2_TASKS;
+    if (C6_CO2_TASKS)
+        C6_CO2_TASKS->dprev = c;
+    C6_CO2_TASKS = c;
+    C6_CO2_NLIVE++;
+}
+
+static void c6c_co2_tunlink(C6Co *c)
+{
+    if (c->dprev)
+        c->dprev->dnext = c->dnext;
+    else if (C6_CO2_TASKS == c)
+        C6_CO2_TASKS = c->dnext;
+    if (c->dnext)
+        c->dnext->dprev = c->dprev;
+    c->dnext = 0;
+    c->dprev = 0;
+    if (C6_CO2_NLIVE > 0)
+        C6_CO2_NLIVE--;
+}
+
+static void c6c_co2_rlink(C6Co *c)
+{
+    if (c->inrun)
+        return;
+    c->rnext = C6_CO2_RUN;
+    C6_CO2_RUN = c;
+    c->inrun = 1;
+}
+
+static void c6c_co2_runlink(C6Co *c)
+{
+    C6Co **pp = &C6_CO2_RUN;
+
+    c->inrun = 0;
+    for (; *pp; pp = &(*pp)->rnext)
+        if (*pp == c) {
+            *pp = c->rnext;
+            c->rnext = 0;
+            return;
+        }
+}
+
+/* task 指针 -> C6Co。v2 任务用 task->__co 直接反查（O(1)）；校验魔数 +
+ * 回指，旧任务的偏移 24 是 m3（要么 0、要么指向 GC 对象，首字是引用计数，
+ * 不可能是魔数），所以不会误认。校验不过再线性扫一遍任务表兜底。 */
+static C6Co *c6c_co2_find(void *task)
+{
     C6Co *c = 0;
-    long guard = 0;
 
     if (!task)
         return 0;
-    if (!self)
-        return *(long *)((char *)task + C6_TASK_KIND_OFF);
-    for (;;) {
-        c = c6c_co_find(task);
-        if (!c || c->done)
-            break;
-        if (guard++ > 1000000 || self->unwind)
-            break;                      /* 被销毁：别等一个永远不结束的任务 */
-        self->blocked_on = task;
-        self->state = 2;
-        c6c_co_yield(self);
-    }
-    self->blocked_on = 0;
-    self->state = 1;
-    return *(long *)((char *)task + C6_TASK_KIND_OFF);
+    c = (C6Co *)*(void **)((char *)task + C6_CO2_CO_OFF);
+    if (c && ((unsigned long)c & 7ul) == 0 && c->v2 == C6_CO2_MAGIC
+        && c->task == task)
+        return c;
+    for (c = C6_CO2_TASKS; c; c = c->dnext)
+        if (c->task == task)
+            return c;
+    return 0;
 }
 
-static long c6c_co_reap_done(void);
-void __c6_co_destroy(void *task);
-
-/* 事件循环（`__c6_co_run()`）：把还活着的协程都推到结束——有能跑的就先跑
- * 一格（链表头是最后建的，也就是 LIFO 轮转），都在等 fd 才阻塞 poll。
- * 返回这一轮里失败的 detached 任务数。 */
-long __c6_co_run(void)
+/* body 运行期的调用点（io_wait / set_io / rev / restore / arg2 / finish）都是当前任务
+ * 自己在调：C6_CO2_CUR 就是它，省掉 `task->__co` 的反查与校验。不在 body
+ * 里（destroy 等路径）自动退回 c6c_co2_find，语义不变。 */
+static C6Co *c6c_co2_self(void *task)
 {
-    long bad = 0;
-    long guard = 0;
+    C6Co *c = C6_CO2_CUR;
+    if (c && c->task == task)
+        return c;
+    return c6c_co2_find(task);
+}
 
+static long c6c_co2_task_kind(void *task)
+{
+    return task ? *(long *)((char *)task + C6_CO2_KIND_OFF) : C6_CO_KIND_DONE;
+}
 
-    for (;;) {
-        C6Co *c = 0;
+static long c6c_co2_task_state(void *task)
+{
+    return task ? *(long *)((char *)task + C6_CO2_STATE_OFF) : C6_CO_STATE_DONE;
+}
 
-        bad += c6c_co_reap_done();      /* 跑完的 `co` 任务就地回收并计数 */
-        if (guard++ > 1000000)
-            break;
-        /* `blocked_on` 非空表示这个协程正在 `await` 另一个任务：唤醒它只会让它在
-         * `__c6_co_await` 的循环里再让一次，真正该跑的是它等的那个任务。
-         * 以前这里漏了这个条件：父子两条协程同时在册时，主循环每轮都挑到被挡住
-         * 的父任务并"恢复"它，子任务一直排不上队——实测同一个协程被恢复到 guard
-         * 上限（`examples/stdhttps.c6` 的 co 段、最小复现 `/tmp/cm9`）。 */
-        for (c = C6_CO_ALL; c; c = c->next) {
-            C6Co *t = 0;
+/* 挂起时把线程错误槽 park 进任务；恢复（body 的恢复分发）时放回去再清零。
+ * 单线程下错误槽是全局的，不 park 就会被下一个跑的任务串味。 */
+static void c6c_co2_park_err(C6Co *c)
+{
+    c->err_flag = c6c_err_flag;
+    c->err_id = c6c_err_id;
+    c->err_msg = c6c_err_msg;
+    if (c6c_err_flag) {
+        c6c_err_flag = 0;
+        c6c_err_id = 0;
+        c6c_err_msg = 0;
+    }
+}
 
-            if (c->done || c->waiting)
-                continue;
-            /* `blocked_on` 只在"等的那个任务还没结束"时才跳过。以前这里无条件
-             * 跳过 blocked_on 的协程，被等的任务一结束父任务就再也没人叫醒它；
-             * 不跳过又会在父任务上空转（第 301 轮实测恢复到 guard 上限）。 */
-            if (c->blocked_on) {
-                t = c6c_co_find(c->blocked_on);
-                if (t && !t->done)
-                    continue;
-            }
-            c6c_co_resume(c);
-            break;
+/* 工作区扩容：本运行时的 realloc 会按**新尺寸**从旧块拷（会读越界），所以
+ * 自己 malloc + 只拷已用字节；旧块留着（free 是 no-op）。 */
+static void *c6c_co2_grow(void *old, long oldcap, long newcap, long esz)
+{
+    char *p = (char *)malloc(newcap * esz);
+    char *q = (char *)old;
+    long i = 0;
+
+    if (!p)
+        return 0;
+    for (i = 0; i < newcap * esz; i++)
+        p[i] = 0;
+    if (q && oldcap > 0)
+        for (i = 0; i < oldcap * esz; i++)
+            p[i] = q[i];
+    return p;
+}
+
+static long c6c_co2_room(long n)
+{
+    long cap = C6_CO2_CAP;
+    void *nf = 0;
+    void *ne = 0;
+    void *nl = 0;
+    void *nb = 0;
+    void *np = 0;
+
+    if (n <= cap)
+        return 1;
+    if (cap <= 0)
+        cap = 16;
+    while (cap < n)
+        cap *= 2;
+    nf = c6c_co2_grow(C6_CO2_FDS, C6_CO2_CAP, cap, (long)sizeof(int));
+    ne = c6c_co2_grow(C6_CO2_EVS, C6_CO2_CAP, cap, (long)sizeof(long));
+    nl = c6c_co2_grow(C6_CO2_LEAFS, C6_CO2_CAP, cap, (long)sizeof(C6Co *));
+    nb = c6c_co2_grow(C6_CO2_EVBUF, C6_CO2_CAP, cap,
+                      (long)sizeof(struct c6c_epev));
+    np = c6c_co2_grow(C6_CO2_PFDS, C6_CO2_CAP, cap,
+                      (long)sizeof(struct c6c_pollfd));
+    if (!nf || !ne || !nl || !nb || !np)
+        return 0;
+    C6_CO2_FDS = (int *)nf;
+    C6_CO2_EVS = (long *)ne;
+    C6_CO2_LEAFS = (C6Co **)nl;
+    C6_CO2_EVBUF = (struct c6c_epev *)nb;
+    C6_CO2_PFDS = (struct c6c_pollfd *)np;
+    C6_CO2_CAP = cap;
+    return 1;
+}
+
+/* reg[fd]/slot[fd] 按 fd 号增长：fd 2000 这种用例不能有 1024 窗口 */
+static long c6c_co2_regroom(long n)
+{
+    long cap = C6_CO2_CAPREG;
+    long *nr = 0;
+    long *ns = 0;
+    long i = 0;
+
+    if (n <= cap)
+        return 1;
+    if (cap <= 0)
+        cap = 64;
+    while (cap < n)
+        cap *= 2;
+    nr = (long *)malloc(cap * (long)sizeof(long));
+    ns = (long *)malloc(cap * (long)sizeof(long));
+    if (!nr || !ns)
+        return 0;
+    for (i = 0; i < cap; i++) {
+        nr[i] = 0;
+        ns[i] = -1;
+    }
+    if (C6_CO2_REG)
+        for (i = 0; i < C6_CO2_CAPREG; i++) {
+            nr[i] = C6_CO2_REG[i];
+            ns[i] = C6_CO2_SLOT[i];
         }
-        if (c)
-            continue;
-        if (c6c_co_poll_ready(-1) <= 0)
-            break;                      /* 没人等了也没得跑：收工 */
-    }
-    bad += c6c_co_reap_done();
-    return bad;
+    C6_CO2_REG = nr;
+    C6_CO2_SLOT = ns;
+    C6_CO2_CAPREG = cap;
+    return 1;
 }
 
-/* 收掉跑完的 detached 协程（`co f()` 没有句柄），返回其中失败的个数 */
-static long c6c_co_reap_done(void)
+/* fd 就绪位 -> c6 口径：1 可读 / 2 可写 / 3 错误或挂断（body 靠它看见 EOF）。
+ * EV 是这个等待者要的方向：持久 level-triggered 注册下，内核会把"上一个 await
+ * 留下的、这次没人要"的位也一起报出来，不要的必须丢掉，否则一次 READ 等待会
+ * 被一个 OUT 事件唤醒（而且 REV 会算成 3，看起来像挂断）。ERR/HUP 无论等哪个
+ * 方向都报。 */
+static long c6c_co2_rev_of(unsigned int re, long ev)
 {
-    long bad = 0;
-    C6Co *c = C6_CO_ALL;
+    long rev = 0;
 
+    if ((ev & 1) && (re & (unsigned int)C6C_EPOLLIN))
+        rev |= 1;
+    if ((ev & 2) && (re & (unsigned int)C6C_EPOLLOUT))
+        rev |= 2;
+    if (re & (unsigned int)(C6C_EPOLLERR | C6C_EPOLLHUP))
+        rev |= 3;
+    return rev;
+}
+
+/* fd 生命周期钩子（close/dup2 成功时由 c6c_sys1/c6c_sys2 调）：内核已经把这个
+ * fd 从 epoll 集里摘掉了，用户态的 REG/SLOT 也必须清，否则同一个 fd 号被复用
+ * 时 arm 会因为"已经注册过"而跳过 ADD，事件永远等不到。 */
+static void c6c_co2_fd_forget(int fd)
+{
+    if (fd < 0 || (long)fd >= C6_CO2_CAPREG)
+        return;
+    if (C6_CO2_REG[fd] & C6C_REG_ARMED) {
+        if (C6_CO2_NARMED > 0)
+            C6_CO2_NARMED--;
+    }
+    C6_CO2_REG[fd] = 0;
+    C6_CO2_SLOT[fd] = -1;
+}
+
+static int c6c_co2_epfd(void)
+{
+    if (C6_CO2_EPFD == -2) {
+        long r = c6c_sys1(C6C_SYS_EPOLL_CREATE1, 0);
+
+        C6_CO2_EPFD = (r >= 0) ? (int)r : -1;
+    }
+    return C6_CO2_EPFD;
+}
+
+/* 把 fd 按 c6 事件位（1 读 / 2 写）登记成**持久 level-triggered**；同一个 fd
+ * 上的等待者合并 events（内核一个 fd 只能注册一次）。reg[fd] 记住上次告诉内核
+ * 的事件位，"这次要的位已经都在"就是一次 O(1) 数组读，**不发系统调用**。
+ * 注册一直留着，直到 fd 被 close/dup2（c6c_co2_fd_forget）或事件带 HUP/ERR
+ * （wait_all 里 EPOLL_CTL_DEL）。 */
+static long c6c_co2_arm(int epfd, int fd, long ev)
+{
+    long need = 0;
+    long was = 0;
+    long cur = 0;
+    struct c6c_epev e = {0, 0, 0};
+
+    if (fd < 0)
+        return -1;
+    if (!c6c_co2_regroom((long)fd + 1))
+        return -1;
+    need = ((ev & 1) ? C6C_EPOLLIN : 0) | ((ev & 2) ? C6C_EPOLLOUT : 0);
+    was = C6_CO2_REG[fd];
+    cur = was & ~C6C_REG_ARMED;
+    if ((was & C6C_REG_ARMED) && (cur & need) == need)
+        return 0;               /* 已经按这套位挂在核里：0 次系统调用 */
+    e.events = (unsigned int)(cur | need);
+    e.data_lo = (unsigned int)fd;
+    e.data_hi = 0;
+    if (!cur) {
+        if (c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_ADD, fd, (long)&e) < 0)
+            return -1;
+    } else if (c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_MOD, fd,
+                        (long)&e) < 0) {
+        /* 内核把它忘了（fd 被关过）：重新 ADD 一次 */
+        if (c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_ADD, fd,
+                     (long)&e) < 0)
+            return -1;
+    }
+    C6_CO2_REG[fd] = (cur | need) | C6C_REG_ARMED;
+    if (!(was & C6C_REG_ARMED))
+        C6_CO2_NARMED++;
+    return 0;
+}
+
+/* 用 poll(2) 等这一批 fd（同一套动态数组，没有 64 窗口）。两个用途：没有
+ * epoll 时的回退；以及 epoll 一次等下来**一个等待者都没唤醒**时的兜底——
+ * 持久注册里可能有"已经没人等"的 fd 一直在报就绪，不能原地空转。 */
+static void c6c_co2_wait_del(C6Co *c);
+static long c6c_co2_poll_all(long nio)
+{
+    long i = 0;
+
+    for (i = 0; i < nio; i++) {
+        C6_CO2_PFDS[i].fd = C6_CO2_FDS[i];
+        C6_CO2_PFDS[i].events = (short)(((C6_CO2_EVS[i] & 1) ? 1 : 0)
+                                      | ((C6_CO2_EVS[i] & 2) ? 4 : 0));
+        C6_CO2_PFDS[i].revents = 0;
+    }
+    if (c6c_sys3(7 /* poll */, (long)C6_CO2_PFDS, nio, -1) <= 0)
+        return -1;
+    for (i = 0; i < nio; i++) {
+        short re = C6_CO2_PFDS[i].revents;
+        long rev = 0;
+
+        if (re & 56)            /* POLLERR|POLLHUP|POLLNVAL */
+            rev |= 3;
+        if ((C6_CO2_EVS[i] & 1) && (re & 1))
+            rev |= 1;
+        if ((C6_CO2_EVS[i] & 2) && (re & 4))
+            rev |= 2;
+        if (!rev)
+            continue;
+        C6_CO2_LEAFS[i]->wait_rev = rev;
+        C6_CO2_LEAFS[i]->waiting = 0;
+    }
+    /* 从后往前删：wait_del 会把表尾搬过来，倒序删不会漏元素 */
+    for (i = nio - 1; i >= 0; i--)
+        if (!C6_CO2_LEAFS[i]->waiting)
+            c6c_co2_wait_del(C6_CO2_LEAFS[i]);
+    return 0;
+}
+
+/* 等待集：任务挂起等 fd 时加入（顺带 arm 一次），唤醒 / 销毁时删除。pump
+ * 不再每轮重建数组，只增量维护这一个。 */
+static void c6c_co2_wait_add(C6Co *c)
+{
+    long i = 0;
+    int fd = 0;
+    int epfd = 0;
+
+    if (!c || c->wslot >= 0)
+        return;
+    if (c->wait_fd < 0) {
+        c->poisoned = 1;
+        if (c->detached)
+            C6_CO2_REAPNEED = 1;
+        return;
+    }
+    if (!c6c_co2_room(C6_CO2_NIO + 1))
+        return;
+    fd = c->wait_fd;
+    epfd = c6c_co2_epfd();
+    if (epfd < 0 || c6c_co2_arm(epfd, fd, c->wait_ev) != 0) {
+        /* 注册失败：按"永不就绪"处理（与 fd<0 同口径），任务留在 poisoned 上由 destroy 回卷 */
+        c->poisoned = 1;
+        if (c->detached)
+            C6_CO2_REAPNEED = 1;
+        return;
+    }
+    i = C6_CO2_NIO;
+    C6_CO2_FDS[i] = fd;
+    C6_CO2_EVS[i] = c->wait_ev;
+    C6_CO2_LEAFS[i] = c;
+    c->wslot = i;
+    C6_CO2_NIO = i + 1;
+    if (fd >= 0 && (long)fd < C6_CO2_CAPREG) {
+        if (C6_CO2_SLOT[fd] < 0)
+            C6_CO2_SLOT[fd] = i;
+        else
+            C6_CO2_WDUP = 1;
+    }
+}
+
+static void c6c_co2_wait_del(C6Co *c)
+{
+    long i = 0;
+    long last = 0;
+    long wasslot = -1;
+    int fd = 0;
+    int mfd = 0;
+
+    if (!c || c->wslot < 0)
+        return;
+    i = c->wslot;
+    c->wslot = -1;
+    last = C6_CO2_NIO - 1;
+    fd = C6_CO2_FDS[i];
+    if (fd >= 0 && (long)fd < C6_CO2_CAPREG)
+        wasslot = C6_CO2_SLOT[fd];
+    if (i != last) {
+        C6_CO2_FDS[i] = C6_CO2_FDS[last];
+        C6_CO2_EVS[i] = C6_CO2_EVS[last];
+        C6_CO2_LEAFS[i] = C6_CO2_LEAFS[last];
+        C6_CO2_LEAFS[i]->wslot = i;
+        mfd = C6_CO2_FDS[i];
+        if (mfd >= 0 && (long)mfd < C6_CO2_CAPREG
+            && C6_CO2_SLOT[mfd] == last)
+            C6_CO2_SLOT[mfd] = i;
+    }
+    C6_CO2_NIO = last;
+    if (fd >= 0 && (long)fd < C6_CO2_CAPREG && wasslot == i)
+        C6_CO2_SLOT[fd] = -1;
+}
+
+/* 单次 epoll_wait 最多取多少个就绪事件（批大小）。**不是任务/fd 容量上限**：
+ * 本次没被返回的等待者仍然留在等待表里，fd 也还是持久的 level-triggered
+ * 注册，pump 下一轮会接着取（LT 下就绪状态不会丢）。它只决定一轮处理多少
+ * 事件，语义不变。 */
+#define C6_CO2_MAXEV 32
+
+/* 等 NIO 个挂起 fd 里至少一个就绪，把就绪掩码交给对应的叶子。
+ * epoll 一次等：fd 在加入等待集时已经 arm 好（持久注册，重复 await 同方向不发
+ * syscall），wait 一次，然后按 fd 唤醒**全部**等待者（同 fd 300 个任务的用例）。
+ * 没有 epoll 就退回 poll(2)，同一套动态数组，一样没有 64 窗口。 */
+static long c6c_co2_wait_all(long nio)
+{
+    int epfd = 0;
+    long i = 0;
+    long j = 0;
+    long nready = 0;
+    long woke = 0;
+    long nev = 0;               /* 本次 epoll_wait 的事件槽上限（批大小） */
+
+    if (nio <= 0)
+        return 0;
+    epfd = c6c_co2_epfd();
+    if (epfd < 0)
+        return c6c_co2_poll_all(nio);
+    /* 持久注册不会自己消失：某个任务不再等这个 fd（跑完 / 换去等别的）之后，
+     * 它还会一直报就绪。留着有两个坏处：epoll_wait 的事件槽被它占掉，这一批
+     * 里真就绪的 fd 可能一次报不全，多个等待者的唤醒顺序就被打乱了；空闲 fd
+     * 上还会让 epoll_wait 永远立刻返回。所以要把"不在等待集"的注册摘掉。
+     * 已注册数 <= 等待者数时（稳态：每个等待者至少对应一个 fd）不扫数组，
+     * 这条就是一次 long 比较；真的多了才扫一遍。 */
+    if (C6_CO2_NARMED > C6_CO2_NIO) {
+        for (i = 0; i < C6_CO2_CAPREG; i++) {
+            if (!(C6_CO2_REG[i] & C6C_REG_ARMED))
+                continue;
+            if (C6_CO2_SLOT[i] >= 0)
+                continue;           /* 等待集里还要等它 */
+            c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_DEL, i, 0);
+            c6c_co2_fd_forget((int)i);
+        }
+    }
+    /* 批大小封顶：一次只从核里取 C6_CO2_MAXEV 个就绪事件。没取到的等待者
+     * 不在别处——它们仍在本批的等待表/已 arm 的 fd 上，pump 下一轮会继续取；
+     * 这不是任务或 fd 的容量上限，唤醒语义不变。 */
+    nev = C6_CO2_NIO > C6_CO2_MAXEV ? C6_CO2_MAXEV : C6_CO2_NIO;
+    nready = c6c_sys4(C6C_SYS_EPOLL_WAIT, epfd, (long)C6_CO2_EVBUF, nev, -1);
+    if (nready >= 0) {
+        for (i = 0; i < nready; i++) {
+            long rfd = (long)C6_CO2_EVBUF[i].data_lo;
+            unsigned int re = C6_CO2_EVBUF[i].events;
+
+            if (re & (unsigned int)(C6C_EPOLLERR | C6C_EPOLLHUP)) {
+                /* HUP/ERR 在 level-triggered 下会**一直**就绪，不撤注册的话
+                 * epoll_wait 每次都立刻返回它，pump 变成忙循环。fd 没关也不要
+                 * 紧：body 之后再 await 会自动重新 ADD（会再看到 HUP，符合预期）。 */
+                c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_DEL, rfd, 0);
+                c6c_co2_fd_forget((int)rfd);
+            }
+            if (!C6_CO2_WDUP && rfd >= 0 && rfd < C6_CO2_CAPREG
+                && C6_CO2_SLOT[rfd] >= 0) {
+                C6Co *lf = C6_CO2_LEAFS[C6_CO2_SLOT[rfd]];
+                long rev = c6c_co2_rev_of(re, lf->wait_ev);
+
+                if (rev) {
+                    lf->wait_rev = rev;
+                    lf->waiting = 0;
+                    C6_CO2_SLOT[rfd] = -1;   /* 这个 fd 的叶子马上从等待集消失 */
+                    c6c_co2_wait_del(lf);
+                    woke++;
+                }
+                continue;
+            }
+            /* 慢路径（同一 fd 上多个等待者）：从后往前扫。wait_del 会把表尾
+             * 元素搬到删除位，倒序处理时搬过来的都已经扫过，不会漏。 */
+            if (rfd >= 0 && rfd < C6_CO2_CAPREG)
+                C6_CO2_SLOT[rfd] = -1;
+            for (j = C6_CO2_NIO - 1; j >= 0; j--) {
+                long rev = 0;
+
+                if ((long)C6_CO2_FDS[j] != rfd)
+                    continue;
+                rev = c6c_co2_rev_of(re, C6_CO2_EVS[j]);
+                if (!rev)
+                    continue;
+                C6_CO2_LEAFS[j]->wait_rev = rev;
+                C6_CO2_LEAFS[j]->waiting = 0;
+                c6c_co2_wait_del(C6_CO2_LEAFS[j]);
+                woke++;
+            }
+        }
+    }
+    if (nready < 0)
+        return -1;
+    if (woke > 0)
+        return 0;
+    /* 一个等待者都没唤醒（事件全是别人留下的、这次没人要的方向）。别原地空转：
+     * 用 poll 精确等本批 fd 一次。常规路径走不到这里。 */
+    return c6c_co2_poll_all(nio);
+}
+
+static void c6c_co2_force_done(C6Co *c, long kind)
+{
+    if (!c || !c->task)
+        return;
+    *(long *)((char *)c->task + C6_CO2_KIND_OFF) = kind;
+    *(long *)((char *)c->task + C6_CO2_STATE_OFF) = C6_CO_STATE_DONE;
+    c->done = 1;
+    c6c_co2_wait_del(c);
+    if (c->detached)
+        C6_CO2_REAPNEED = 1;
+    c->state = 3;
+    c->waiting = 0;
+    c->wait_kind = 0;
+    c->want_io = 0;
+    c->resume = 0;
+}
+
+/* 调一次 body：从当前 resume 站点跑到下一个挂起点或结束。
+ * 结束判据是任务结构的 state（编译器收尾时写 -1），不看返回值——挂起的
+ * body 直接 return，不写 state。 */
+static long c6c_co2_call(C6Co *c)
+{
+    long k = 0;
+
+    if (!c || c->done || !c->fn3 || !c->task)
+        return 0;
+    c->busy++;
+    if (c->wslot >= 0)          /* 正常唤醒时 wslot 已是 -1，省一次函数调用 */
+        c6c_co2_wait_del(c);    /* 被调起来就不再是等待者（防御性：正常已删） */
+    c->waiting = 0;
+    c->wait_kind = 0;
+    c->want_io = 0;
+    c->state = 1;
+    /* body 里的回卷闸门 / `c6_io` 靠 C6_CO2_CUR 判断"现在在跑谁" */
+    C6_CO2_CUR = c;
+    k = c->fn3(c->task, c->frame, c->resume);
+    C6_CO2_CUR = 0;
+    c->busy--;
+    c->entered = 1;
+    if (*(long *)((char *)c->task + C6_CO2_STATE_OFF) == C6_CO_STATE_DONE) {
+        c->done = 1;
+        if (c->detached)
+            C6_CO2_REAPNEED = 1;
+        c->state = 3;
+        c->waiting = 0;
+        c->wait_kind = 0;
+        c->resume = 0;
+    } else if (!c->waiting) {
+        /* 体返回了却既没结束也没挂起（编译器漏了 suspend/finish）：按失败结，
+         * 免得 pump 在同一处空转。 */
+        c6c_co2_force_done(c, C6_CO_KIND_ERR);
+    } else {
+        c->state = 2;
+    }
+    return k;
+}
+
+/* 沿 parent->child 下钻到最深未完成子任务 */
+static C6Co *c6c_co2_leaf(C6Co *t)
+{
+    long depth = 0;
+
+    while (t && depth++ < 1000000) {
+        C6Co *ch = 0;
+
+        if (!t->child)
+            break;
+        ch = c6c_co2_find(t->child);
+        if (!ch || ch->done)
+            break;
+        t = ch;
+    }
+    return t;
+}
+
+static void c6c_co2_abort(C6Co *c)
+{
+    long rounds = 0;
+
+    if (!c || c->done)
+        return;
+    /* 回卷标记是给恢复点闸门看的：只有真正开始回卷的这段窗口里 >0。
+     * 用全局计数而不是逐任务标志——恢复点的检查在 body 里，拿到的就是
+     * "当前正在回卷"这件事本身；递归 abort 子任务时靠计数嵌套。 */
+    __c6_co_unwind_flag++;
+    /* 子任务的帧也停着：先回卷子任务（它自己的清理在它自己的帧里） */
+    if (c->child) {
+        C6Co *ch = c6c_co2_find(c->child);
+
+        if (ch && !ch->done)
+            c6c_co2_abort(ch);
+        c->child = 0;
+    }
+    if (!c->entered) {
+        /* 从没进过 body：没有清理可跑 */
+        c6c_co2_force_done(c, C6_CO_KIND_DONE);
+        __c6_co_unwind_flag--;
+        return;
+    }
+    /* 回卷标记：恢复点上的 unwind 检查会跳到回卷出口，把 defer/errdefer 和
+     * 帧里的托管引用收拾干净，再 `__c6_co_finish(task, ABORT)`。 */
+    c6c_co2_wait_del(c);
+    c->unwind = 1;
+    c->waiting = 0;
+    c->wait_kind = 0;
+    if (c->task)
+        *(long *)((char *)c->task + C6_CO2_KIND_OFF) = C6_CO2_K_ABORT;
+    while (!c->done && rounds++ < 64)
+        c6c_co2_call(c);
+    c->unwind = 0;
+    if (!c->done)
+        c6c_co2_force_done(c, C6_CO_KIND_ERR);
+    __c6_co_unwind_flag--;
+}
+
+static void c6c_co2_destroy(void *task)
+{
+    C6Co *c = c6c_co2_find(task);
+    long n = 0;
+    long i = 0;
+
+    if (!c || !task)
+        return;
+    if (!c->done)
+        c6c_co2_abort(c);
+    c6c_co2_runlink(c);
+    c6c_co2_tunlink(c);
+    if (c->val_mgd && c->val_off > 0)
+        __c6_gc_release(*(void **)((char *)task + c->val_off));
+    n = *(long *)((char *)task + C6_CO2_NMGD_OFF);
+    for (i = 0; i < n; i++)
+        __c6_gc_release(*(void **)((char *)task + C6_CO2_MGD_BASE + i * 8));
+    *(long *)((char *)task + C6_CO2_NMGD_OFF) = 0;
+    c->done = 1;
+    c6c_co2_wait_del(c);
+    c->state = 3;
+    c->task = 0;                /* 让 __co 反查立刻失效 */
+    c6c_co2_recycle(c);
+}
+
+/* 回收跑完 / 撞上"永不就绪"的 detached 任务（`co f()` 没有句柄）。
+ * 返回**回收了几个**（调用方据此决定要不要再跑一轮），失败的个数累加到 *badp。 */
+static long c6c_co2_reap(long *badp)
+{
+    long n = 0;
+    C6Co *c = C6_CO2_RUN;
+
+    if (!C6_CO2_REAPNEED)
+        return 0;
+    C6_CO2_REAPNEED = 0;
     while (c) {
-        C6Co *nx = c->next;
+        C6Co *nx = c->rnext;
 
         if (c->detached && (c->done || c->poisoned)) {
-            if (c->poisoned
-                || (c->task && *(long *)((char *)c->task + C6_TASK_KIND_OFF) == C6_CO_KIND_ERR))
-                bad++;
-            if (c->poisoned && c->task)
-                *(long *)((char *)c->task + C6_TASK_KIND_OFF) = C6_CO_KIND_ERR;
-            if (c->task)
-                __c6_co_destroy(c->task);
-            else
-                c6c_co_retire(c);
+            void *task = c->task;
+
+            if (c->poisoned || c6c_co2_task_kind(task) == C6_CO_KIND_ERR) {
+                if (badp)
+                    (*badp)++;
+            }
+            c6c_co2_destroy(task);
+            n++;
         }
         c = nx;
     }
-    return bad;
+    return n;
 }
 
-long __c6_co_wait(void *task)
+/* 一轮 pump：step 每个根（沿 child 链下钻），能跑的就跑，等 fd 的收集起来
+ * 一次 epoll_wait；有进展就再来一轮，没人能跑也没人等才收工。 */
+static long c6c_co2_pump(void)
 {
-    C6Co *c = 0;
+    long bad = 0;
 
-    if (!task)
-        return -1;
-    c = c6c_co_find(task);
-    /* 挂在"永不就绪"的等待点（`await c6_io(-1, …)`）上的任务：帧留在原地等
-     * destroy 来回卷，wait 直接报失败，不能傻等（约束 C32）。 */
-    if (c && !c->done && c->poisoned)
-        return -1;
-    if (c && !c->done)
-        c6c_co_pump(c);
-    /* 挂在"永不就绪"的等待点上的：按失败报，别谎报成功。等真 fd 的
-     * 继续往下推（poll 到就绪就接着跑），有上限免得死循环。 */
-    if (c && !c->done && c->poisoned && c->waiting)
-        return -1;
-    {
-        long rounds = 0;
+    if (C6_CO2_CUR)
+        return 0;               /* 从 body 里重入：让外层 pump 继续 */
+    for (;;) {
+        long ran = 0;
+        C6Co *c = C6_CO2_RUN;
 
-        while (c && !c->done && rounds++ < 1000) {
-            if (c->poisoned && c->waiting)
-                return -1;
-            if (!c6c_co_pump(c))
-                break;
+        c6c_co2_reap(&bad);
+        /* 只走本轮开始时那一段：body 里新建的根是头插的，rnext 指不到，
+         * 下一轮再跑（不会漏，也不会把链表走成环）。 */
+        while (c) {
+            C6Co *nx = c->rnext;
+
+            if (!c->done) {
+                C6Co *leaf = c;
+
+                if (leaf->child)
+                    leaf = c6c_co2_leaf(c);
+                if (leaf && !leaf->done && !leaf->busy) {
+                    if (leaf->waiting && leaf->want_io) {
+                        /* 已在等待集（挂起时加入，唤醒 / 销毁时删除） */
+                    } else {
+                        /* CHILD（子已完成）/ GATE / 其它：直接恢复一格 */
+                        c6c_co2_call(leaf);
+                        ran = 1;
+                    }
+                }
+            }
+            c = nx;
         }
-    }
-    *(long *)((char *)task + C6_TASK_STATE_OFF) = C6_CO_STATE_DONE;
-    return *(long *)((char *)task + C6_TASK_KIND_OFF) == C6_CO_KIND_ERR ? -1 : 0;
-}
-
-/* 回收：挂起的任务先驱动到结束（这样帧里的托管引用会照常按作用域放掉，
- * "销毁挂起的任务会回卷"就是这条），再放手任务结构的引用前缀，最后 free。
- * 协程槽退役回 C6_CO_IDLE，栈留着给下一个协程用。 */
-void __c6_co_destroy(void *task)
-{
-    long n = 0;
-    long i = 0;
-    C6Co *c = 0;
-
-    if (!task)
-        return;
-    c = c6c_co_find(task);
-    if (c) {
-        if (!c->done && (c->waiting || c->poisoned)) {
-            /* 挂着：别硬推（它等的 fd 永远不会就绪）。设 unwind 再恢复一次，
-             * 体里挂起点的检查会跳到回卷出口，把 defer/errdefer 和栈上那些
-             * 托管局部量都收拾干净，然后正常结束。 */
-            c->waiting = 0;
-            c->unwind = 1;
-            c6c_co_resume(c);
-            c->unwind = 0;
+        if (ran)
+            continue;           /* 有人推进了：再跑一轮（别急着阻塞） */
+        if (C6_CO2_NIO > 0) {
+            if (c6c_co2_wait_all(C6_CO2_NIO) < 0)
+                return bad;     /* 等待失败：别死循环 */
+            continue;
         }
-        if (!c->done)
-            c6c_co_pump(c);
-        if (c->val_mgd)
-            __c6_gc_release(*(void **)((char *)task + C6_TASK_VAL_OFF));
-        c6c_co_retire(c);
+        /* 本轮新标出来的"永不就绪"任务就地回收；回收可能让等它的父任务变
+         * 得可跑，所以回收到了就再走一轮。 */
+        if (c6c_co2_reap(&bad) > 0)
+            continue;
+        return bad;
     }
-    n = *(long *)((char *)task + C6_TASK_NMGD_OFF);
-    if (n > C6_TASK_MG_CAP)
-        n = C6_TASK_MG_CAP;
-    for (i = 0; i < n; i++)
-        __c6_gc_release(*(void **)((char *)task + C6_TASK_M0_OFF + i * 8));
-    free(task);
 }
 
-long __c6_co_kind(void *task)
+static long c6c_co2_run(void)
 {
-    return task ? *(long *)((char *)task + C6_TASK_KIND_OFF) : C6_CO_KIND_DONE;
+    if (C6_CO2_CUR)
+        return 0;
+    return c6c_co2_pump();
 }
 
-/* `t->start()`：把任务跑到第一个挂起点（或者跑完），返回 kind。
- * `task t = f(a);` 只是建任务（体停在起点闸门上），`start()` 才真正跑；
- * 跑完返回 C6_CO_KIND_DONE(0)，挂在等待点上返回 C6_CO_KIND_RUNNING(2)。 */
-long __c6_co_start(void *task)
+static long c6c_co2_wait(void *task)
 {
-    C6Co *c = 0;
+    C6Co *c = c6c_co2_find(task);
 
-    if (!task)
-        return C6_CO_KIND_DONE;
-    c = c6c_co_find(task);
+    if (!c)
+        return -1;
+    if (c->poisoned && !c->done)
+        return -1;              /* 永不就绪：不能傻等（约束 C32） */
+    if (!c->done)
+        c6c_co2_pump();
+    if (!c->done)
+        return -1;
+    return c6c_co2_task_kind(task) == C6_CO_KIND_ERR ? -1 : 0;
+}
+
+static long c6c_co2_start(void *task)
+{
+    C6Co *c = c6c_co2_find(task);
+
     if (!c)
         return C6_CO_KIND_DONE;
-    if (!c->done && !c->unwind)
-        c6c_co_resume(c);
     if (c->done)
-        return *(long *)((char *)task + C6_TASK_KIND_OFF);
+        return c6c_co2_task_kind(task);
+    if (!c->busy)
+        c6c_co2_call(c);
+    if (c->done)
+        return c6c_co2_task_kind(task);
     return c->poisoned ? C6_CO_KIND_ERR : C6_CO_KIND_RUNNING;
 }
 
-long __c6_co_kind(void *task);
-
-long __c6_co_state(void *task)
+static long c6c_co2_kind(void *task)
 {
+    C6Co *c = c6c_co2_find(task);
+
+    if (c)
+        return c6c_co2_task_kind(task);
+    return task ? *(long *)((char *)task + C6_TASK_KIND_OFF) : C6_CO_KIND_DONE;
+}
+
+static long c6c_co2_state(void *task)
+{
+    C6Co *c = c6c_co2_find(task);
+
+    if (c)
+        return c6c_co2_task_state(task);
     if (!task)
         return C6_CO_STATE_DONE;
     return *(long *)((char *)task + C6_TASK_STATE_OFF);
 }
 
-/* `await c6_io(fd, ev)`：c6 里这是"挂起到 fd 就绪"。c6c 没有协程调度器，
- * 任务都是同步跑完的，所以这里退化成一次**非阻塞** poll：立刻就绪返回 1，
- * 否则返回 0（不会挂起）。fd < 0 一律报 0（永不就绪）。 */
-int c6_io(int fd, int ev)
+/* ---- 任务块分配 / 启动（编译器 wrapper 调这两个） ---- */
+
+static void *c6c_co2_new(void *body, long tsize, long fsz, void *env,
+                         long run, long val_off)
 {
-    struct c6c_pollfd p[1] = {0};
-    long r = 0;
-    long g = 0;
-    short want = (short)(ev == C6_CO_EV_WRITE ? 4 : 1);   /* POLLOUT : POLLIN */
+    long co_sz = c6c_co2_align((long)sizeof(C6Co));
+    long need = 0;
+    C6Co *c = 0;
+    char *task = 0;
+    char *fbase = 0;
 
-    if (fd < 0) {
-        /* 永不就绪（约束 C32）：任务按失败结，协程**挂在这里**——帧不散，
-         * 等 `__c6_co_destroy()` 来回收（那时会设 unwind，醒过来走回卷）。 */
-        C6Co *self = C6_CO_CUR;
+    if (!body)
+        return 0;
+    if (tsize < 32)
+        tsize = 32;
+    if (fsz < 0)
+        fsz = 0;
+    need = co_sz + c6c_co2_align(tsize) + fsz + 16;
+    c = c6c_co2_block(need);
+    if (!c)
+        return 0;
+    memset(c, 0, need);         /* 复用块里可能留着上一个任务的内容 */
+    c->bsize = need;
+    c->v2 = C6_CO2_MAGIC;
+    c->fn3 = (long (*)(void *, void *, long))body;
+    c->arg = env;
+    task = (char *)c + co_sz;
+    fbase = task + c6c_co2_align(tsize);
+    c->task = task;
+    c->frame = fbase + fsz;     /* body 的 rbp 指向这里 */
+    c->resume = 0;
+    c->wait_fd = -1;
+    c->wslot = -1;
+    c->wait_ev = 0;
+    c->wait_rev = 0;
+    c->wait_kind = 0;
+    c->val_off = val_off;
+    c->tsize = tsize;
+    c->fsz = fsz;
+    c->nogate = run ? 1 : 0;    /* `co f()`：语句处直接过闸门 */
+    c->detached = run ? 1 : 0;  /* `co f()`：跑完由调度器回收 */
+    c->state = 0;
+    c->kind = C6_CO_KIND_DONE;
+    *(void **)(task + C6_CO2_CO_OFF) = c;
+    c6c_co2_tlink(c);
+    return c;
+}
 
-        if (!self)
-            return -1;
-        self->poisoned = 1;
-        self->state = 2;
-        self->wait_fd = -1;
-        self->wait_ev = 0;
-        self->waiting = 1;
-        while (self->waiting && !self->unwind && g++ < 1000000)
-            c6c_co_yield(self);
-        self->waiting = 0;
-        self->state = 1;
-        return -1;
-    }
-    if (!C6_CO_CUR) {              /* 不在协程里：退化成一次非阻塞 poll */
-        p[0].fd = fd;
-        p[0].events = want;
-        p[0].revents = 0;
-        r = c6c_sys3(7 /* poll */, (long)p, 1, 0);
-        return r > 0 ? 1 : 0;
-    }
-    /* 在协程里：挂到 (fd, ev) 上**停一轮**（即使已经就绪也停，约束 C31），
-     * 由调度器（__c6_co_run）poll 到就绪后再恢复。 */
-    C6_CO_CUR->wait_fd = fd;
-    C6_CO_CUR->wait_ev = (int)want;
-    C6_CO_CUR->waiting = 1;
-    C6_CO_CUR->state = 2;
-    while (C6_CO_CUR->waiting && !C6_CO_CUR->unwind && g++ < 1000000)
-        c6c_co_yield(C6_CO_CUR);
-    C6_CO_CUR->state = 1;
+static void *c6c_co2_launch(void *h)
+{
+    C6Co *c = (C6Co *)h;
+
+    if (!c || c->v2 != C6_CO2_MAGIC)
+        return 0;
+    c6c_co2_rlink(c);
+    if (!c->done && !c->entered)
+        c6c_co2_call(c);        /* 同步跑到 gate / 第一个挂起点 / 完成 */
+    return c->task;
+}
+
+/* ---- 编译器按这套 ABI 调用（设计文档 §3） ---- */
+
+void *__c6_co_new2(void *body, long tsize, long fsz, void *env, long run,
+                   long val_off)
+{
+    return c6c_co2_new(body, tsize, fsz, env, run, val_off);
+}
+
+void *__c6_co_launch2(void *h)
+{
+    return c6c_co2_launch(h);
+}
+
+/* 起点闸门：`t = f(x)`（run=0）跑到这里挂起，参数绑定 / retain 已经做完，
+ * `t->start()` / wait / run 才恢复；`co f(x)`（run=1）直接过。 */
+long __c6_co_gate2(void *task, long site)
+{
+    C6Co *c = c6c_co2_find(task);
+
+    if (!c)
+        return 0;
+    if (c->nogate)
+        return 0;
+    c->resume = site;
+    c->wait_kind = C6_CO2_K_GATE;
+    c->waiting = 1;
+    c->want_io = 0;
+    c->state = 2;
+    c6c_co2_park_err(c);
     return 1;
 }
 
+/* 挂起：记恢复站点和挂起种类，park 错误槽；返回后 body 立即 return */
+void __c6_co_suspend(void *task, long kind, long site)
+{
+    C6Co *c = c6c_co2_find(task);
 
+    if (!c)
+        return;
+    c->resume = site;
+    c->wait_kind = kind;
+    c->waiting = 1;
+    c->state = 2;
+    if (c->want_io)
+        c6c_co2_wait_add(c);
+    c6c_co2_park_err(c);
+}
+
+/* 恢复分发前把错误槽放回去，然后清零（一次挂起对应一次恢复）。
+ * 返回值是本轮就绪掩码：`await c6_io` 的恢复点直接读它，省掉一次
+ * `__c6_co_rev` 调用。 */
+long __c6_co_restore(void *task)
+{
+    /* 恢复点在 body 里跑：C6_CO2_CUR 命中时省一次 find 调用。 */
+    C6Co *c = C6_CO2_CUR;
+
+    if (!c || c->task != task)
+        c = c6c_co2_find(task);
+    if (!c)
+        return 0;
+    if (c->err_flag) {
+        c6c_err_flag = 1;
+        c6c_err_id = c->err_id;
+        c6c_err_msg = c->err_msg;
+    } else if (c6c_err_flag) {
+        c6c_err_flag = 0;
+        c6c_err_id = 0;
+        c6c_err_msg = 0;
+    }
+    c->err_flag = 0;
+    c->err_id = 0;
+    c->err_msg = 0;
+    return c->wait_rev;
+}
+
+/* `await c6_io(fd, ev)`：ev 用 c6 口径（1 读 / 2 写），rev 用 1/2/3 */
+void __c6_co_set_io(void *task, long fd, long ev)
+{
+    C6Co *c = c6c_co2_self(task);
+
+    if (!c)
+        return;
+    c->wait_fd = (int)fd;
+    c->wait_ev = (int)ev;
+    c->wait_rev = 0;
+    c->want_io = 1;             /* 下一次 suspend 按"等 fd"处理 */
+}
+
+/* `await c6_io(fd,ev)` 合并入口：登记 + 挂起一次完成 */
+long __c6_co_io_wait(void *task, long fd, long ev, long site)
+{
+    /* 挂起点就在 body 里：C6_CO2_CUR 命中时省一次 find 调用。 */
+    C6Co *c = C6_CO2_CUR;
+
+    if (!c || c->task != task)
+        c = c6c_co2_find(task);
+    if (!c)
+        return 0;
+    c->wait_fd = (int)fd;
+    c->wait_ev = (int)ev;
+    c->wait_rev = 0;
+    c->want_io = 1;
+    c->resume = site;
+    c->wait_kind = C6_CO2_K_IO;
+    c->waiting = 1;
+    c->state = 2;
+    c6c_co2_wait_add(c);
+    c6c_co2_park_err(c);
+    return 0;
+}
+
+long __c6_co_rev(void *task)
+{
+    C6Co *c = c6c_co2_self(task);
+
+    return c ? c->wait_rev : 0;
+}
+
+/* `await child`：0 = 已完成（直接读 child->val，不挂起），1 = 要等。
+ * 要等时建 parent->child 边，调度器下一轮沿这条边下钻。 */
+long __c6_co_await2(void *child, void *parent)
+{
+    C6Co *pc = c6c_co2_find(parent);
+    C6Co *cc = c6c_co2_find(child);
+    long done = 0;
+
+    if (!child || !cc)
+        return 0;
+    done = c6c_co2_task_state(child) == C6_CO_STATE_DONE ? 1 : 0;
+    if (pc)
+        pc->child = child;
+    if (!done)
+        cc->parent = parent;
+    return done ? 0 : 1;
+}
+
+/* 任务收尾：写 kind/state。ABORT 是内部值（回卷出口用），对外映射成 ERR，
+ * 这样 `wait()` 报 -1、`run()` 也计失败。 */
+void __c6_co_finish(void *task, long kind)
+{
+    C6Co *c = 0;
+    long ext = kind;
+
+    if (!task)
+        return;
+    /* 对外只有 DONE(0) / ERR(1)：ABORT 或任何内部 kind 都按失败记 */
+    if (kind != C6_CO_KIND_DONE)
+        ext = C6_CO_KIND_ERR;
+    c = c6c_co2_self(task);
+    if (!c) {
+        /* 老布局兜底（新编译器不会走到） */
+        *(long *)((char *)task + C6_TASK_KIND_OFF) = ext;
+        *(long *)((char *)task + C6_TASK_STATE_OFF) = C6_CO_STATE_DONE;
+        return;
+    }
+    *(long *)((char *)task + C6_CO2_KIND_OFF) = ext;
+    *(long *)((char *)task + C6_CO2_STATE_OFF) = C6_CO_STATE_DONE;
+    c->done = 1;
+    c6c_co2_wait_del(c);
+    if (c->detached)
+        C6_CO2_REAPNEED = 1;
+    c->state = 3;
+    c->waiting = 0;
+    c->wait_kind = 0;
+    c->resume = 0;
+    c->kind = ext;
+}
+
+/* body 的 state 0 参数绑定用：拿 wrapper 填好的实参块 */
+void *__c6_co_arg2(void *task)
+{
+    C6Co *c = c6c_co2_self(task);
+
+    return c ? c->arg : 0;
+}
+
+/* ---- 公开入口：v2 任务（唯一路径） ---- */
+
+/* 事件循环：跑 v2 单线程调度器。返回这一轮里失败的 detached 任务数。 */
+long __c6_co_run(void)
+{
+    return c6c_co2_run();
+}
+
+long __c6_co_wait(void *task)
+{
+    if (!c6c_co2_find(task))
+        return -1;
+    return c6c_co2_wait(task);
+}
+
+long __c6_co_start(void *task)
+{
+    return c6c_co2_start(task);
+}
+
+void __c6_co_destroy(void *task)
+{
+    if (!task)
+        return;
+    /* 找不到：已经销毁过（句柄悬空）或者根本不是任务指针，什么都不做。 */
+    if (!c6c_co2_find(task))
+        return;
+    c6c_co2_destroy(task);
+}
+
+long __c6_co_kind(void *task)
+{
+    return c6c_co2_kind(task);
+}
+
+long __c6_co_state(void *task)
+{
+    return c6c_co2_state(task);
+}
 
 /* ---------- 真线程（clone 系统调用 + 编译器自带的汇编跳板） ----------
  *
@@ -1667,9 +2267,6 @@ void atomic_flag_clear(void *object)
 {
     *(unsigned char *)object = 0;      /* store 后 xchg 的等待者立刻可见 */
 }
-
-static int c6c_err_flag;
-static int c6c_err_id;
 
 int __tcc_err_flag_get(void)
 {
@@ -3672,15 +4269,21 @@ __attribute__((weak)) int connect(int fd, const void *addr, unsigned int len)
     return (int)c6c_sys3(C6C_SYS_CONNECT, fd, (long)addr, (long)len);
 }
 
-/* send / recv 就是 sendto / recvfrom 去掉地址那一半 */
+/* send / recv 就是 sendto / recvfrom 去掉地址那一半：**内核仍然读 6 个参数**
+ * （sockfd/buf/len/flags/dest_addr/addrlen），所以必须走 c6c_sys6 把第 5、6 个
+ * 补成 NULL, 0。以前用 c6c_sys4 只填 rdi/rsi/rdx/r10，内核读 r8/r9 时拿到的是
+ * 寄存器里的垃圾，sendto 直接返回 EFAULT（strace 里就是
+ * `sendto(8, "...", 102, MSG_NOSIGNAL, 0x4000, 32) = -1 EFAULT`），
+ * 而这几个 weak 符号又会遮蔽 libc 的同名函数，所有 c6c socket 代码都中招。 */
 __attribute__((weak)) long send(int fd, const void *buf, unsigned long n, int flags)
 {
-    return c6c_sys4(C6C_SYS_SENDTO, fd, (long)buf, (long)n, (long)flags);
+    return c6c_sys_errno(__builtin_syscall(C6C_SYS_SENDTO, fd, (long)buf, (long)n,
+                                           (long)flags, 0, 0));
 }
 
 __attribute__((weak)) long recv(int fd, void *buf, unsigned long n, int flags)
 {
-    return c6c_sys4(C6C_SYS_RECVFROM, fd, (long)buf, (long)n, (long)flags);
+    return c6c_sys6(C6C_SYS_RECVFROM, fd, (long)buf, (long)n, (long)flags, 0, 0);
 }
 
 __attribute__((weak)) long sendto(int fd, const void *buf, unsigned long n, int flags,

@@ -62,8 +62,10 @@ list(REMOVE_ITEM _c6_cases "test-plain")
 #   ubcheck     std-ub 的派生封装
 #   safegate    运行时 -b 冒烟
 #   bench-async 需要 g++/rustc/go/uya 等额外工具链，是有副作用的性能基准
+#   bench-http  需要 wrk/python3 等工具，起真实服务端打流的 HTTP 异步基准；
+#               被测对象是 c6c（不是 tcc），C6_ENABLE_TCC=OFF 也有注册（见第 4 节）
 # 它们仍可用 ctest -R / --target <用例> 单独运行。
-set(_c6_aux_cases check-tcc ubcheck safegate bench-async)
+set(_c6_aux_cases check-tcc ubcheck safegate bench-async bench-http)
 
 # 被测 c6 程序内部写死了相对 CWD 的 build/... 路径：std/os/{io,fs,walk,
 # lock,mmap,temp}.c6 与 std/net/{assets,resolver,uds}.c6 的 test 块（只有
@@ -206,11 +208,22 @@ if(BUILD_TESTING AND C6_ENABLE_TCC)
       list(APPEND _locks "c6-source-tree-build")
     endif()
 
+    # HTTP 异步基准（bench/http/run.sh）：被测对象是 c6c，不进 c6c 门禁。
+    # 单独一个 bench 标签（ctest -L bench）；CTest 里只打一轮
+    # （BENCH_HTTP_REPEAT=1，约 1 分钟），600 s 超时足够。C6_CC 显式指到本
+    # 构建树编出来的 c6c（run.sh 自己的默认值是相对路径 ./c6c/build/c6c）。
+    set(_case_timeout 1800)
+    if(_case STREQUAL "bench-http")
+      list(APPEND _labels "bench")
+      list(APPEND _case_env "C6_CC=${C6C_BIN}" "BENCH_HTTP_REPEAT=1")
+      set(_case_timeout 600)
+    endif()
+
     set_tests_properties("${_case}" PROPERTIES
       WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
       ENVIRONMENT "${_case_env}"
       LABELS "${_labels}"
-      TIMEOUT 1800)
+      TIMEOUT ${_case_timeout})
     foreach(_lock IN LISTS _locks)
       set_property(TEST "${_case}" APPEND PROPERTY RESOURCE_LOCK "${_lock}")
     endforeach()
@@ -243,6 +256,19 @@ elseif(BUILD_TESTING)
       LABELS "regression-c6c;c6c"
       TIMEOUT 1800)
   endforeach()
+  # bench-http（HTTP 层异步基准，bench/http/run.sh）的被测对象是 c6c，跟 tcc
+  # 无关，所以这一支也要注册（上面的通用循环只在 C6_ENABLE_TCC=ON 时跑）。
+  # 入口仍是 tests/regression.sh 的 `bench-http)` 分支（与 bench-async 同一个
+  # 机制）；标签 aux;bench，不进 `ctest -L c6c` 门禁，只打一轮（约 1 分钟）。
+  set(_c6_bench_http_root "${CMAKE_CURRENT_BINARY_DIR}/tests/bench-http")
+  file(MAKE_DIRECTORY "${_c6_bench_http_root}")
+  add_test(NAME bench-http
+           COMMAND "${_c6_regression_script}" bench-http)
+  set_tests_properties(bench-http PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "C6_CC=${C6C_BIN};BENCH_HTTP_REPEAT=1;C6_CASE_OUT=${_c6_bench_http_root}"
+    LABELS "regression;aux;bench"
+    TIMEOUT 600)
   message(STATUS
     "c6: C6_ENABLE_TCC=OFF —— 注册 ${_c6_c6c_count} 个 c6c 回归用例（label "
     "`regression-c6c`，被测编译器 ${C6C_BIN}）；tcc 侧用例不注册。"
@@ -268,7 +294,15 @@ set(_c6_reserved_targets
   selfhost selftest stdtest c99test)
 foreach(_case IN LISTS _c6_cases)
   if(NOT _case IN_LIST _c6_reserved_targets)
+    # bench-http 的被测对象是 c6c，C6_ENABLE_TCC=OFF 时也注册了 CTest 用例
+    # （见第 4 节），所以它照样转发给 ctest，而不是走"未注册"的提示分支。
+    set(_c6_forward 0)
     if(BUILD_TESTING AND C6_ENABLE_TCC)
+      set(_c6_forward 1)
+    elseif(BUILD_TESTING AND _case STREQUAL "bench-http")
+      set(_c6_forward 1)
+    endif()
+    if(_c6_forward)
       add_custom_target("${_case}"
         COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_CURRENT_BINARY_DIR}"
                 -R "^${_case}$" --output-on-failure
@@ -282,6 +316,10 @@ foreach(_case IN LISTS _c6_cases)
         VERBATIM)
     endif()
     add_dependencies("${_case}" c6)
+    if(_case STREQUAL "bench-http")
+      # bench/http/run.sh 要拿 c6c 编服务端：先把它编出来（-O2 探针也靠它）
+      add_dependencies("${_case}" c6c)
+    endif()
   endif()
 endforeach()
 

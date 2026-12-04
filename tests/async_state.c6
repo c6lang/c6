@@ -1,0 +1,366 @@
+/* c6 自测：async 单线程状态机的运行时性质
+ *
+ * 运行（仓库根目录）：
+ *   ./c6c/build/c6c -test tests/async_state.c6 -o /tmp/async_state
+ *   /tmp/async_state
+ * 或走全量运行器（tests/*.c6 会被自动发现，不用注册）：
+ *   tests/run-tests.sh async_state
+ *
+ * async 的语义（await 的返回值、局部变量跨挂起、defer 顺序……）由
+ * tests/async.c6 / async_frame.c6 / task_method.c6 覆盖；这里钉的是**运行时
+ * 实现**必须一直成立、编译器管不到的性质：
+ *
+ *   1. 挂起不占 OS 线程：1000 个任务停在同一个 fd 上时，进程仍然只有 1 个
+ *      线程（一任务一线程的老实现会在这里看到 1001）。
+ *   2. 同一个 fd 上的 200 个等待者被一次事件全部唤醒：只写 1 个字节、只等
+ *      可读事件，body 不 read，字节不会被人"抢走"；一次 __c6_co_run() 之后
+ *      200 个全部完成。
+ *   3. 起点闸门：`task t = f(...)` 只创建、不跑；`t->start()` 才跑到第一个
+ *      挂起点；`t->wait()` 之后 done()/kind()/val 一致。
+ *   4. 超过 4 个托管形参：每个形参在任务前缀里各持一份引用、跨挂起仍可用，
+ *      任务回收后引用计数正确回落。
+ *   5. 挂起的任务被销毁时回卷：defer/errdefer 各跑一次、帧里的托管引用还
+ *      回去、进程不崩。
+ *
+ * 句柄用具体的 `struct <函数>_task *` 数组而不是 `task ts[N]`：后者是两个
+ * 前端里只有 c6c 接受，前者两边一致。只用到 pipe/fcntl/open/read/close，不
+ * 依赖固定端口、外部网络或计时。
+ */
+#include <fcntl.h>
+#include <unistd.h>
+
+int pipe(int *fds);
+
+/* ---- 当前进程的线程数：/proc/self/status 的 "Threads:" 行 ---- */
+static int read_threads(void)
+{
+    char buf[4096] = {0};
+    long fd = 0;
+    long n = 0;
+    long i = 0;
+    int v = -1;
+
+    fd = open("/proc/self/status", O_RDONLY, 0);
+    if (fd < 0)
+        return -1;
+    n = read((int)fd, buf, (int)sizeof(buf) - 1);
+    close((int)fd);
+    if (n <= 0)
+        return -1;
+    buf[n] = 0;
+    for (i = 0; i + 8 < n; i++) {
+        if (buf[i] == 'T' && buf[i + 1] == 'h' && buf[i + 2] == 'r'
+            && buf[i + 3] == 'e' && buf[i + 4] == 'a' && buf[i + 5] == 'd'
+            && buf[i + 6] == 's' && buf[i + 7] == ':') {
+            long j = i + 8;
+
+            while (j < n && (buf[j] == ' ' || buf[j] == '\t'))
+                j++;
+            v = 0;
+            while (j < n && buf[j] >= '0' && buf[j] <= '9') {
+                v = v * 10 + (int)(buf[j] - '0');
+                j++;
+            }
+            break;
+        }
+    }
+    return v;
+}
+
+/* ---- 1. 1000 个任务挂在同一个 fd 上，仍然是单线程 ---- */
+
+#define WAITERS 1000
+
+static int g_waiter_started = 0;
+static int g_waiter_awake = 0;
+
+async int state_waiter(int fd)
+{
+    int rev = 0;
+
+    g_waiter_started++;             /* 用户体的第一句：start() 前不该执行 */
+    rev = await c6_io(fd, C6_CO_EV_READ);
+    if (rev > 0)
+        g_waiter_awake++;
+    return rev > 0;
+}
+
+test "1000 个任务挂起时只有 1 个线程" {
+    int fds[2] = {0, 0};
+    struct state_waiter_task *ts[WAITERS] = {0};
+    int i = 0;
+    int pending = 1;
+    int round = 0;
+    int threads = 0;
+
+    if (pipe(fds))
+        return err(1, "pipe 失败");
+    /* 读端设成非阻塞：body 只等可读事件、不 read，但读端不该有阻塞语义 */
+    if (fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK) < 0)
+        return err(2, "把读端设成非阻塞失败");
+    g_waiter_started = 0;
+    g_waiter_awake = 0;
+    for (i = 0; i < WAITERS; i++) {
+        ts[i] = state_waiter(fds[0]);
+        if (!ts[i]) {
+            close(fds[0]);
+            close(fds[1]);
+            return err(3, "任务创建失败");
+        }
+        /* start() 把任务跑到 await c6_io 处挂起，不阻塞调用方 */
+        (void)ts[i]->start();
+        if (ts[i]->done()) {
+            close(fds[0]);
+            close(fds[1]);
+            return err(4, "任务应当挂在 await 上，而不是已经结束");
+        }
+    }
+    if (g_waiter_started != WAITERS) {
+        close(fds[0]);
+        close(fds[1]);
+        return err(5, "不是 1000 个任务都跑到了挂起点");
+    }
+    /* 1000 个任务都挂起之后再看进程的线程数 */
+    threads = read_threads();
+    /* 一个字节 -> 一个可读事件。先写再断言：万一这里失败提前返回，后面的
+     * pump 也不会卡在一条没人写的管道上。 */
+    write(fds[1], "x", 1);
+    if (threads != 1) {
+        close(fds[0]);
+        close(fds[1]);
+        return err(6, "1000 个挂起任务对应的应当是 1 个线程");
+    }
+    while (pending && round++ < 8) {
+        __c6_co_run();
+        pending = 0;
+        for (i = 0; i < WAITERS; i++) {
+            if (ts[i]->done())
+                continue;
+            (void)ts[i]->wait();    /* 前端不把 task 句柄挂上 runlist 时兜底 */
+            if (!ts[i]->done())
+                pending = 1;
+        }
+    }
+    if (pending)
+        return err(7, "还有任务没有完成");
+    for (i = 0; i < WAITERS; i++) {
+        if (ts[i]->kind() != C6_CO_KIND_DONE)
+            return err(8, "任务没有以 DONE 结束");
+        if (ts[i]->val == 0)
+            return err(9, "任务没看见可读事件");
+        __c6_co_destroy(ts[i]);
+        ts[i] = NULL;
+    }
+    if (g_waiter_awake != WAITERS)
+        return err(10, "不是 1000 个等待者都被同一次可读事件唤醒");
+    close(fds[0]);
+    close(fds[1]);
+}
+
+/* ---- 2. 同一个 fd 上 200 个等待者被一次事件全部唤醒 ---- */
+
+#define EVENTERS 200
+
+static int g_event_awake = 0;
+static int g_event_bad = 0;
+
+async void event_waiter(int fd)
+{
+    int rev = await c6_io(fd, C6_CO_EV_READ);   /* 只等可读，不 read */
+
+    if (rev == 1)
+        g_event_awake++;
+    else
+        g_event_bad++;
+}
+
+test "同 fd 上 200 个任务一次事件全部唤醒" {
+    int fds[2] = {0, 0};
+    char one = 0;
+    int i = 0;
+
+    if (pipe(fds))
+        return err(1, "pipe 失败");
+    if (fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK) < 0)
+        return err(2, "把读端设成非阻塞失败");
+    g_event_awake = 0;
+    g_event_bad = 0;
+    for (i = 0; i < EVENTERS; i++)
+        co event_waiter(fds[0]);        /* 每条都停在 await 上 */
+    if (g_event_awake != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return err(3, "写之前就有等待者被唤醒了");
+    }
+    write(fds[1], "x", 1);              /* 只有 1 个字节、1 个可读事件 */
+    if (__c6_co_run() != 0)
+        return err(4, "__c6_co_run 报告了失败的任务");
+    if (g_event_awake != EVENTERS)
+        return err(5, "同一个可读事件没有唤醒全部 200 个等待者");
+    if (g_event_bad != 0)
+        return err(6, "有等待者拿到的就绪位不是可读");
+    /* 没人 read：那一个字节还在，唤醒靠的是事件而不是抢数据 */
+    if (read(fds[0], &one, 1) != 1)
+        return err(7, "那 1 个字节被等待者抢走了（body 不该 read）");
+    close(fds[0]);
+    close(fds[1]);
+}
+
+/* ---- 3. 起点闸门 ---- */
+
+static int g_gate_runs = 0;
+
+async int gate_helper(int k)
+{
+    return k + 1;
+}
+
+async int gate_body(int k)
+{
+    int r = 0;
+
+    g_gate_runs++;                      /* 闸门没放行就不该执行这里 */
+    r = await gate_helper(k);
+    g_gate_runs += 10;
+    return r * 10;
+}
+
+test "task t = f() 是闸门：start() 才跑，wait() 才结束" {
+    task t = gate_body(5);
+
+    if (t->done())
+        return err(1, "还没驱动就说完成了");
+    if (g_gate_runs != 0)
+        return err(2, "创建之后用户体就跑了（闸门没生效）");
+    (void)t->start();
+    if (t->done())
+        return err(3, "start() 之后应当停在第一个挂起点");
+    if (g_gate_runs != 1)
+        return err(4, "start() 应当让用户体跑到第一个挂起点");
+    if (t->wait() != 0)
+        return err(5, "wait 失败");
+    if (!t->done())
+        return err(6, "wait 之后应当完成");
+    if (t->kind() != C6_CO_KIND_DONE)
+        return err(7, "kind 应为 DONE");
+    if (t->val != 60)
+        return err(8, "返回值不对");
+    if (g_gate_runs != 11)
+        return err(9, "wait 之后尾段没有跑");
+}
+
+/* ---- 4. 超过 4 个托管形参 ---- */
+
+struct Node { int v; };
+
+/* 首形参不能是托管对象指针：那会按"显式接收者"登记成方法，而 async 不能是
+ * 方法（tests/errors/async.c6 的 test_async_method），所以普通参数放第一个。 */
+async int many_params(int k, shared @Node a, shared @Node b, shared @Node c,
+                      shared @Node d, shared @Node e)
+{
+    int s1 = 0;
+    int s2 = 0;
+
+    s1 = a->v + b->v * 2 + c->v * 3 + d->v * 4 + e->v * 5;
+
+    await gate_helper(k);               /* 挂起一次：托管前缀要跨挂起 */
+
+    s2 = a->v + b->v * 2 + c->v * 3 + d->v * 4 + e->v * 5;
+    return s1 * 1000 + s2 + k;
+}
+
+test "5 个托管形参跨挂起不丢、回收后计数回落" {
+    unsigned long base = __c6_gc_live();
+    shared @Node a = new shared Node;
+    shared @Node b = new shared Node;
+    shared @Node c = new shared Node;
+    shared @Node d = new shared Node;
+    shared @Node e = new shared Node;
+
+    a->v = 1;
+    b->v = 2;
+    c->v = 3;
+    d->v = 4;
+    e->v = 5;
+    if (__c6_gc_live() != base + 5)
+        return err(1, "new 之后存活对象数不对");
+    {
+        struct many_params_task *t = many_params(7, a, b, c, d, e);
+
+        if (!t)
+            return err(2, "任务创建失败");
+        if (__c6_gc_refcount(a) != 2)
+            return err(3, "任务前缀应当为每个托管形参持有 +1");
+        (void)t->start();
+        if (t->done())
+            return err(4, "任务应当挂在 await 上");
+        if (__c6_gc_refcount(e) != 2)
+            return err(5, "第 5 个托管形参没有被任务前缀持有");
+        if (t->wait() != 0)
+            return err(6, "wait 失败");
+        /* s1 = s2 = 1*1 + 2*2 + 3*3 + 4*4 + 5*5 = 55 */
+        if (t->val != 55 * 1000 + 55 + 7)
+            return err(7, "托管形参跨挂起串了/丢了");
+        __c6_co_destroy(t);
+        t = NULL;
+    }
+    if (__c6_gc_refcount(a) != 1 || __c6_gc_refcount(e) != 1)
+        return err(8, "任务回收后托管形参的引用没有全部 -1");
+    if (__c6_gc_live() != base + 5)
+        return err(9, "任务回收不该释放创建者手里的对象");
+    a = NULL;
+    b = NULL;
+    c = NULL;
+    d = NULL;
+    e = NULL;
+    if (__c6_gc_live() != base)
+        return err(10, "全部放手后对象应当释放");
+}
+
+/* ---- 5. 销毁挂起的任务触发回卷 ---- */
+
+static int g_abort_defer = 0;
+static int g_abort_errdefer = 0;
+
+async int parked_body(int fd)
+{
+    @Node n = new Node;
+
+    n->v = 9;
+    defer { g_abort_defer += n->v; }
+    errdefer { g_abort_errdefer += 1; }
+    await c6_io(fd, C6_CO_EV_READ);     /* 读端没有数据：挂在这里 */
+    return n->v;
+}
+
+test "销毁挂起的任务会回卷" {
+    int fds[2] = {0, 0};
+    unsigned long base = __c6_gc_live();
+
+    if (pipe(fds))
+        return err(1, "pipe 失败");
+    g_abort_defer = 0;
+    g_abort_errdefer = 0;
+    {
+        task t = parked_body(fds[0]);
+
+        (void)t->start();
+        if (t->done())
+            return err(2, "任务应当挂在 fd 上，而不是已经结束");
+        if (g_abort_defer != 0 || g_abort_errdefer != 0)
+            return err(3, "挂起时不该跑清理");
+        if (__c6_gc_live() != base + 1)
+            return err(4, "任务的帧里应当持有那个对象");
+        /* 公开的销毁入口（c6c 的 `t->cancel()` 也落到这里）：回卷 + 还引用 */
+        __c6_co_destroy(t);
+        t = NULL;
+        if (g_abort_defer != 9)
+            return err(5, "回卷没有跑 defer");
+        if (g_abort_errdefer != 1)
+            return err(6, "回卷按错误路径派发，errdefer 也该跑一次");
+        if (__c6_gc_live() != base)
+            return err(7, "回卷没有把帧里的托管引用还回来");
+    }
+    close(fds[0]);
+    close(fds[1]);
+}

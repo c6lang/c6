@@ -1100,7 +1100,8 @@ static void x64_report_undef(void)
 static void x64_patch_labels(X64State *st);
 static void x64_branch(X64State *st, int cc, u32 id);
 
-static void x64_func_begin(X64State *st, const char *name, u32 nslot)
+static void x64_func_begin(X64State *st, const char *name, u32 nslot, int is_async,
+                           u32 dispatch)
 {
     u32 sym = x64_sym(st, name);
 
@@ -1135,9 +1136,25 @@ static void x64_func_begin(X64State *st, const char *name, u32 nslot)
      * 内核 head_64.S 把 boot_params 放在 r15 跨 C 调用；我们不写它，它自然
      * 就是保留的。 */
     x_push(st->im, R_RBP);
-    x_mov_rr64(st->im, R_RBP, R_RSP);
-    if (st->frame)
-        x_alu_ri64(st->im, 5, R_RSP, st->frame);   /* 81 /5 = sub */
+    if (is_async) {
+        /* async 任务体（`__c6_body_f(void *task, void *frame, long resume)`）：
+         * 局部量不在栈上，在任务块的帧区里，所以 **不 sub rsp** —— rbp 直接
+         * 指到 rsi 给的帧顶，槽号相对它算。rsp 保持"刚 push 完 rbp"的位置：
+         * 任务体里的同步调用照常用调度栈，挂起时 [rbp-64] 里的值就是这一格，
+         * 恢复后不变量仍然成立。
+         *   槽0=task 槽1=frame 槽2=resume 槽3=进入时的 rsp（尾声 mov rsp 用）
+         * 尾部的 `test rdx,rdx; jne Ldispatch` 是"恢复"入口：resume != 0
+         * 就跳过函数头直接去恢复分发（见 x64_compile 的 async 尾声）。 */
+        x_mov_rr64(st->im, R_RBP, R_RSI);
+        x_st64(st->im, R_RBP, X64_SLOT(0), R_RDI);
+        x_st64(st->im, R_RBP, X64_SLOT(1), R_RSI);
+        x_st64(st->im, R_RBP, X64_SLOT(2), R_RDX);
+        x_st64(st->im, R_RBP, X64_SLOT(3), R_RSP);
+    } else {
+        x_mov_rr64(st->im, R_RBP, R_RSP);
+        if (st->frame)
+            x_alu_ri64(st->im, 5, R_RSP, st->frame);   /* 81 /5 = sub */
+    }
     if (st->need_saved) {
         x_push(st->im, R_RAX);                     /* 对齐填充（dummy） */
         x_push(st->im, R_RBX);
@@ -1145,6 +1162,10 @@ static void x64_func_begin(X64State *st, const char *name, u32 nslot)
         x_push(st->im, R_R13);
         x_push(st->im, R_R14);
         x_push(st->im, R_R15);
+    }
+    if (is_async) {
+        x_alu_rr64(st->im, 0x85, R_RDX, R_RDX);    /* test rdx,rdx */
+        x64_branch(st, 0x5 /* jne：cc 是 x86 条件码低 4 位 */, dispatch);
     }
 }
 
@@ -1684,6 +1705,14 @@ img_u8(im, 0x48);                           /* xor rsi, rdx */
             x_pop(im, R_RBX);
             x_alu_ri64(im, 0, R_RSP, 8);   /* 00 /0 = add rsp,8，跳 dummy */
         }
+        if (st->fn && st->fn->is_async_body) {
+            /* 挂起出口：局部量在任务块里，rsp 恢复到**进入体时**的位置（槽3），
+             * 不能 leave（rsp=rbp 会把任务块当栈用）。 */
+            x_memop(im, 0x8B, R_RSP, R_RBP, X64_SLOT(3));   /* mov rsp,[rbp-64] */
+            x_pop(im, R_RBP);
+            x_ret(im);
+            return 0;
+        }
         x_leave(im);                  /* rsp=rbp; pop rbp -> rsp 指向返回地址 */
         x_ret(im);
         return 0;
@@ -1813,7 +1842,7 @@ static int x64_hello(const char *out)
     ops[1].type = IRT_I32;
     ops[1].a = 1;
 
-    x64_func_begin(&st, "main", 2);
+    x64_func_begin(&st, "main", 2, 0, 0);
     for (i = 0; i < 2; i++)
         if (x64_emit_ir(&st, &ops[i]) < 0) {
             fprintf(stderr, "c6c: IR op %u 在 x86-64 后端未实现\n", ops[i].op);
@@ -2396,7 +2425,8 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
      * 也是函数体的一部分；从它之后量会整整短 21 字节，objtool 顺着
      * size 反汇编就会漏掉序言、从函数中间开始。 */
     u32 c6c_fn_start = st->im->n;
-    x64_func_begin(st, st->sym[func_sym].name, f->nvreg + 8);
+    x64_func_begin(st, st->sym[func_sym].name, f->nvreg + 8,
+                   f->is_async_body, f->async_dispatch);
     /* 形参：ABI 寄存器 → 槽 */
     for (i = 0; i < f->nparams; i++) {
         if (i < 6) {
@@ -2777,16 +2807,21 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
         case IR_SHR:
         case IR_SAR: {
             u8 ext = 4;                                    /* shl */
+            u32 iv = 0;
 
             if (o.op == IR_SHR)
                 ext = 5;
             else if (o.op == IR_SAR)
                 ext = 7;
             (void)x64_pend_take(st, o.a, 1);
-            x_ld64(st->im, R_RCX, R_RBP, X64_SLOT(o.b));
-            img_u8(st->im, 0x48);                          /* shl rax, cl */
-            img_u8(st->im, 0xD3);
-            x_modrm(st->im, 3, ext, R_RAX);
+            if (x64_imm_of(st, o.b, &iv)) {
+                /* 常量移位量：C1 /ext ib（6 位截断与 cl 硬件语义一致） */
+                x_shift_imm(st->im, ext, R_RAX, iv);
+            } else {
+                /* 变量移位量：从槽读进 rcx，用 cl */
+                x_ld64(st->im, R_RCX, R_RBP, X64_SLOT(o.b));
+                x_shift_cl(st->im, ext, R_RAX);
+            }
             x64_pend_set(st, o.dst);
             break;
         }

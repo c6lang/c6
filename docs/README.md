@@ -23,7 +23,8 @@ tests2 / c-testsuite 的**编译语料**，以及 c6c 的**差分 oracle**（`bu
 3. [stdlib.md](stdlib.md) —— 标准库 `std/` 的 API 与写法约定。
    - 覆盖面： [stdlib-coverage.md](stdlib-coverage.md) —— 逐族盘点「还缺什么」与「什么时候到头」。
    - 异步： [async-framework.md](async-framework.md) —— 语言级 `async`/`await`/`co` 框架整体与本机实测开销；
-     [async-comparison.md](async-comparison.md) —— 六种语言（c6/C/C++/Go/Rust/Uya）的异步写法与实测对比。
+     [async-comparison.md](async-comparison.md) —— 六种语言（c6/C/C++/Go/Rust/Uya）的异步写法与实测对比；
+     [async-http-comparison.md](async-http-comparison.md) —— HTTP/1.1 keep-alive 层 c6/c6c vs Go/Rust(tokio)/Python(asyncio) 实测。
    - 静态分析： [ubcheck.md](ubcheck.md) —— 用 c6 写的 c6 分析工具链（lex/parse/ub）与 `stdub` 命令行：13 类 UB 检查、一定/可能口径、每条附具体修法与整行代码。
 4. [reference/grammar.md](reference/grammar.md) —— 需要精确语法时查 EBNF。
 5. 报错看不懂 → [reference/diagnostics.md](reference/diagnostics.md) 按消息文本查编号。

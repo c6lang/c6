@@ -1,0 +1,321 @@
+/* 异步 HTTP/1.1 基准：c6 服务端（语言级 async/await + c6_io 事件循环）
+ *
+ * 口径见 docs/design/async-http-benchmark-design.md：和 Go(net/http)、
+ * Rust(tokio current_thread)、Python(asyncio) 三个单线程服务端逐项对齐。
+ *
+ *   契约
+ *   - 监听 127.0.0.1，端口取 argv[1]，backlog 512，SO_REUSEADDR；
+ *   - 任意路径都回同一段 102 字节响应（13 字节 body "hello, world\n"）；
+ *   - HTTP/1.1 keep-alive：一条连接上处理到 read 返回 0 / 出错为止；
+ *   - 每连接读缓冲 1024 字节，请求头可以跨多次 read；
+ *   - 一次 read 里多出来的字节（pipelining / 下一个请求）留在缓冲里，
+ *     下一轮直接解析，不丢；
+ *   - 接受连接后设 TCP_NODELAY；客户端 fd 也设 O_NONBLOCK（写路径的
+ *     EAGAIN 分支才有意义；监听 fd 必须非阻塞，否则 accept 内层第二次
+ *     就会阻塞住整个事件循环）；
+ *   - 不打印每请求日志。
+ *
+ *   编译（自包含，只用 libc 头，不 import std 模块）
+ *     ./c6c/build/c6c -I . -O2 -o build/bench_http_c6 bench/http/bench_c6.c6
+ *
+ *   运行时现状（c6c 0.6.7，本文件实际被测的编译器）
+ *   c6c 自带 lib/rt.c6 的 async 调度是「单线程状态机 + epoll」：编译器把每个
+ *   async 函数拆成 wrapper + body，挂起只是 body 直接 return，恢复时按站点
+ *   号跳回原来的帧；同一时刻只有一个任务在跑，等 fd 的任务收集起来一次
+ *   epoll_wait。任务表、并发 fd、挂起点都按需增长，没有固定窗口（既不是
+ *   「一任务一 OS 线程」，也没有 poll(2) 的 64 fd 上限）。所以 c=256/1000
+ *   个空闲连接不会掉出窗口，每连接一个 `await c6_io` 也不消耗线程/栈。
+ *   本文件按这个口径测，不做任何运行时 workaround。
+ *
+ *   读路径为什么是「先 await 可读、再 read」而不是 tokio 的 poll-first
+ *   tokio 的 AsyncReadExt::read 先 poll read、返回 WouldBlock 才登记
+ *   readiness；本文件也按同口径试过「先非阻塞 read、只有 EAGAIN 才
+ *   await c6_io」。但在 c6c「单线程状态机 + 持久 level-triggered epoll」下
+ *   这是净亏：注册常驻，请求字节已在缓冲时 await 一次只是一轮立即返回的
+ *   epoll_wait，而 read-first 会在每次响应后多打一次必然 EAGAIN 的 read。
+ *   同机同 runtime 实测 c=64：await-first 118.6k/120.2k/124.0k rps，
+ *   read-first 103.0k/106.8k/113.4k rps；c=128/256 同样低约 10%；c=1 两者
+ *   持平。所以保留 await-first——poll-first 是给「登记 readiness 有成本」的
+ *   运行时省钱的，对常驻注册的 LT epoll 不适用。语义（keep-alive /
+ *   pipelining 缓冲）两种写法相同。
+ *
+ *   写响应为什么用 send(MSG_NOSIGNAL) 而不是 write()
+ *   c6c 自带运行时没有忽略 SIGPIPE，客户端（wrk）断开时正好在写就会
+ *   以 141（128+SIGPIPE）整个进程退出；MSG_NOSIGNAL 让内核只返回
+ *   EPIPE，进程继续服务。除此之外和 write() 完全同一条直接写路径：
+ *   一次 send，只有 EAGAIN/EWOULDBLOCK 或部分写才 await 可写。
+ *
+ *   写响应为什么内联在 serve_conn 里
+ *   抽成 `async int send_response(int fd)` 再 `await` 它，在 c6 语义下等于
+ *   **每个请求建一个任务再等它结束**：多一次任务块分配、一次 body 调度
+ *   往返、一次回收。响应本来就一次 send 发完，与 Nagle/分段写无关，所以
+ *   把这层 await 内联掉纯粹是省每请求的建/销协程开销，不改协议语义。
+ *
+ *   任务生命周期
+ *   `co serve_conn(fd);` 是语言级游离任务：没有句柄，跑完由
+ *   __c6_co_run() 的调度侧回收（c6c 运行时按任务反查协程并退役栈），
+ *   所以不需要、也不应该由调用方 destroy。accept_loop 本身也由 main 用
+ *   `co` 起，再由 `for (;;) __c6_co_run();` 一直驱动。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+
+/* 用 repne scasb 找 '\n'，再回看前 3 字节是否 \r\n\r——等价于找 \r\n\r\n 的结束。
+ * 纯 C 版每请求 ~493 条指令（perf stat），这段汇编 ~100 条。 */
+__asm__(
+".text\n"
+".globl __c6_head_end_asm\n"
+"__c6_head_end_asm:\n"
+"\tmov %rdi, %r11\n"
+"\tmov %rsi, %r8\n"
+"\tcmp $4, %r8\n"
+"\tjl __c6_he_m1\n"
+"\tadd %rdi, %r8\n"
+"\tmov %rdi, %rdx\n"
+"__c6_he_loop:\n"
+"\tcmp %r8, %rdx\n"
+"\tjae __c6_he_m1\n"
+"\tmov %rdx, %rdi\n"
+"\tmov %r8, %rcx\n"
+"\tsub %rdi, %rcx\n"
+"\tmov $0x0A, %al\n"
+"\tcld\n"
+"\trepne scasb\n"
+"\tjne __c6_he_m1\n"
+"\tlea -1(%rdi), %r9\n"
+"\tlea -3(%r9), %r10\n"
+"\tcmp %r11, %r10\n"
+"\tjb __c6_he_next\n"
+"\tcmpb $0x0D, -1(%r9)\n"
+"\tjne __c6_he_next\n"
+"\tcmpb $0x0A, -2(%r9)\n"
+"\tjne __c6_he_next\n"
+"\tcmpb $0x0D, -3(%r9)\n"
+"\tjne __c6_he_next\n"
+"\tmov %r9, %rax\n"
+"\tsub %r11, %rax\n"
+"\tinc %rax\n"
+"\tret\n"
+"__c6_he_next:\n"
+"\tlea 1(%r9), %rdx\n"
+"\tjmp __c6_he_loop\n"
+"__c6_he_m1:\n"
+"\tmov $-1, %rax\n"
+"\tret\n"
+);
+long __c6_head_end_asm(const char *b, long n);
+
+/* 裸 syscall 包装：绕开 libc 的 6 参数 syscall + errno 分支，返回值就是
+ * 内核的原始返回值（负数是 -errno，不设 errno）。x86-64 syscall 约定：
+ * 第 4 参数走 %r10，%rax 为系统调用号，clobber %rcx/%r11 由编译器处理。 */
+__asm__(
+".text\n"
+".globl __c6_read_asm\n"
+"__c6_read_asm:\n"
+"\txor %eax, %eax\n"          /* SYS_read = 0 */
+"\tsyscall\n"
+"\tret\n"
+);
+__asm__(
+".text\n"
+".globl __c6_send_asm\n"
+"__c6_send_asm:\n"
+"\tmov %rcx, %r10\n"          /* 第 4 参数 flags -> syscall 的 r10 */
+"\txor %r8, %r8\n"
+"\txor %r9, %r9\n"
+"\tmov $44, %eax\n"           /* SYS_sendto = 44; NULL addr/len */
+"\tsyscall\n"
+"\tret\n"
+);
+long __c6_read_asm(int fd, void *buf, long n);
+long __c6_send_asm(int fd, const void *buf, long n, long flags);
+
+#define CONN_BUF 1024
+#define LISTEN_BACKLOG 512
+#define DEFAULT_PORT 18180
+
+/* 逐字节固定的响应：102 字节（89 字节头 + 13 字节 body "hello, world\n"）。 */
+static const char RESP[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/plain\r\n"
+    "Content-Length: 13\r\n"
+    "Connection: keep-alive\r\n"
+    "\r\n"
+    "hello, world\n";
+
+/* 找到请求头结束（\r\n\r\n）之后的下标；没有就返回 -1。
+ *
+ * 实现是文件作用域内联汇编 __c6_head_end_asm（见上）：用 repne scasb
+ * 在一次扫描里找 '\n'，再回看该字节前 3 字节是否为 "\r\n\r"，
+ * 命中即为 \r\n\r\n 的末尾。等价于纯 C 的逐字节语义：返回最小的 i
+ * 使 b[i..i+3] == "\r\n\r\n" 时的 i + 4，没有则 -1。相比原本 4 字节
+ * word 比较的 C 版本（~493 条指令/请求），这段汇编约 ~100 条。 */
+static int head_end(const char *b, int n)
+{
+    return (int)__c6_head_end_asm(b, (long)n);
+}
+
+/* 一条 keep-alive 连接：循环「攒够一个请求头 → 写响应 → 保留多余字节」。 */
+async int serve_conn(int fd)
+{
+    char buf[CONN_BUF] = { 0 };
+    int len = 0;
+
+    for (;;) {
+        int end = head_end(buf, len);
+
+        while (end < 0) {
+            int rev = 0;
+            long n = 0;
+
+            if (len >= CONN_BUF) {      /* 头比 1024 还长：这个客户端不合法 */
+                close(fd);
+                return -1;
+            }
+            rev = await c6_io(fd, C6_CO_EV_READ);
+            if (rev <= 0) {
+                close(fd);
+                return -1;
+            }
+            n = __c6_read_asm(fd, buf + len, (long)(CONN_BUF - len));
+            if (n < 0) {
+                /* 裸 syscall 返回 -errno（不设 errno）：-4=EINTR, -11=EAGAIN */
+                if (n == -4 || n == -11)
+                    continue;           /* 重试，不丢已经攒下的字节 */
+                close(fd);
+                return -1;
+            }
+            if (n == 0) {               /* 对端关闭（正常收尾） */
+                close(fd);
+                return 0;
+            }
+            len += (int)n;
+            end = head_end(buf, len);
+        }
+        /* 写响应：整段 RESP（102 字节）优先一次 send 发完；只有 EAGAIN 或
+         * 部分写（EINTR 先重试）才挂起等可写。返回 -1 表示对端关闭/出错。
+         *
+         * 这段循环**内联**在 serve_conn 里，不抽成独立 async 函数：
+         * `await send_response(fd)` 在 c6 语义下是"建一个任务再等它结束"，
+         * c6c 单线程状态机每次调用都要多一次任务块分配 + body 调度往返 +
+         * 回收——每请求多一次建/销协程。这是纯热路径开销，不是协议语义。 */
+        {
+            const char *p = RESP;
+            int left = (int)sizeof RESP - 1;
+
+            while (left > 0) {
+                long n = __c6_send_asm(fd, p, (long)left, MSG_NOSIGNAL);
+
+                if (n < 0) {
+                    /* 裸 syscall 返回 -errno：-4=EINTR, -11=EAGAIN/EWOULDBLOCK */
+                    if (n == -4)
+                        continue;
+                    if (n != -11) {
+                        close(fd);
+                        return -1;
+                    }
+                    n = 0;              /* 缓冲满了：不前进，等可写 */
+                }
+                if (n > 0) {
+                    p += (int)n;
+                    left -= (int)n;
+                }
+                if (left > 0) {
+                    int rev = await c6_io(fd, C6_CO_EV_WRITE);
+
+                    if (rev <= 0) {
+                        close(fd);
+                        return -1;
+                    }
+                }
+            }
+        }
+        /* 把这一条请求从缓冲里切掉；后面若还有字节（pipelining 或下一个
+         * 请求已经到齐），memmove 到头部，下一轮直接解析，不再 read。 */
+        len -= end;
+        if (len > 0)
+            memmove(buf, buf + end, (size_t)len);
+    }
+}
+
+/* 接受循环：一次就绪把 backlog 里能拿的都拿完，再回去等监听 fd。 */
+async int accept_loop(int lfd)
+{
+    for (;;) {
+        int rev = await c6_io(lfd, C6_CO_EV_READ);
+
+        if (rev <= 0)
+            return -1;
+        for (;;) {
+            int fd = accept(lfd, (struct sockaddr *)0, (socklen_t *)0);
+
+            if (fd < 0)
+                break;                  /* O_NONBLOCK：EAGAIN 就退出内层 */
+            {
+                int one = 1;
+                int fl = 0;
+
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one,
+                           (socklen_t)sizeof one);
+                fl = fcntl(fd, F_GETFL, 0);
+                if (fl >= 0)
+                    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            }
+            co serve_conn(fd);          /* 游离任务，跑完由调度侧回收 */
+        }
+    }
+}
+
+static int set_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+
+    if (fl < 0)
+        return -1;
+    if (fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0)
+        return -1;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int port = DEFAULT_PORT;
+    int lfd = 0;
+    int one = 1;
+    struct sockaddr_in addr = { 0 };
+
+    if (argc > 1 && argv[1] && *argv[1])
+        port = atoi(argv[1]);
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        fprintf(stderr, "bench_c6: socket: errno=%d\n", errno);
+        return 1;
+    }
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof one);
+    if (set_nonblock(lfd) != 0) {
+        fprintf(stderr, "bench_c6: fcntl(O_NONBLOCK): errno=%d\n", errno);
+        return 1;
+    }
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(0x7f000001u);   /* 127.0.0.1 */
+    addr.sin_port = htons((unsigned short)port);
+    if (bind(lfd, (struct sockaddr *)&addr, (socklen_t)sizeof addr) != 0) {
+        fprintf(stderr, "bench_c6: bind(127.0.0.1:%d): errno=%d\n", port, errno);
+        return 1;
+    }
+    if (listen(lfd, LISTEN_BACKLOG) != 0) {
+        fprintf(stderr, "bench_c6: listen: errno=%d\n", errno);
+        return 1;
+    }
+    co accept_loop(lfd);
+    for (;;)
+        __c6_co_run();
+    return 0;
+}

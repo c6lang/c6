@@ -18,5 +18,10 @@
 /packages/
 # tokio 基准的 cargo 产物
 bench/async/tokio_bench/target/
+# HTTP 异步基准（bench/http/run.sh）的产物。
+# run.sh 的 C6_CASE_OUT 默认落到仓库根 build/（已被 /build/ 忽略），没有单独
+# 的固定输出目录；这里只补「直接在该目录跑 cargo / python 时会生成」的两处。
+bench/http/tokio_http/target/
+bench/http/__pycache__/
 # uya 构建缓存（bench/async/run.sh 会建）
 .uyacache/

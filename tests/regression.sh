@@ -1038,6 +1038,10 @@ bench-async)
   ./bench/async/run.sh
   ;;
 
+bench-http)
+  ./bench/http/run.sh
+  ;;
+
 c6selfcheck)
   mkdir -p "$C6_SELFHOST/c6"
   cp "$C6_TCC_DIR/tcc.c" "$C6_SELFHOST/c6/selfcheck.c6"
