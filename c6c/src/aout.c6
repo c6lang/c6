@@ -290,10 +290,24 @@ static void aout_compile(X64State *st, IrFn *f, u32 func_sym)
             break;
         case IR_ADDR:
             if (o.flags & 2u) {
+                /* flags&4：`sym +- 常量` 的链接期 addend（kpool 里的 i64）。
+                 * clang 的汇编器收 `sym+add` / `:lo12:sym+add`，addend 直接进
+                 * 重定位（R_AARCH64_ADR_PREL_PG_HI21 / ADD_ABS_LO12_NC），
+                 * 和 native 后端一样是链接期常量，不是运行时加法。 */
+                i64 add = (o.flags & 4u) ? (i64)(f->kpool ? f->kpool[o.c] : 0) : 0;
+
                 aout_emit("\tadrp\tx0, ");
                 aout_sym(o.imm);
+                if (add) {
+                    snprintf(b, sizeof(b), "%+lld", (long long)add);
+                    aout_emit(b);
+                }
                 aout_emit("\n\tadd\tx0, x0, :lo12:");
                 aout_sym(o.imm);
+                if (add) {
+                    snprintf(b, sizeof(b), "%+lld", (long long)add);
+                    aout_emit(b);
+                }
                 aout_emit("\n");
             } else if (o.flags & 1u) {
                 aout_mov_imm("x0", (u64)o.imm);

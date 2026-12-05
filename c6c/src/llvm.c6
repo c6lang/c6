@@ -414,6 +414,14 @@ static void llvm_emit_fn(IrFn *f, u32 func_sym)
                 }
                 snprintf(r1, sizeof(r1), "%%t%d", LL_TMP++);
                 fprintf(out, "  %s = ptrtoint ptr %s to i64\n", r1, p1);
+                if (o->flags & 4) {
+                    /* flags&4：`sym +- 常量` 的链接期 addend（kpool 里的 i64）。
+                     * ptrtoint 之后加，正负都按有符号常量发。 */
+                    snprintf(t1, sizeof(t1), "%%t%d", LL_TMP++);
+                    fprintf(out, "  %s = add i64 %s, %lld\n", t1, r1,
+                            (long long)(i64)(f->kpool ? f->kpool[o->c] : 0));
+                    snprintf(r1, sizeof(r1), "%s", t1);
+                }
             } else if (o->flags & 1) {
                 snprintf(r1, sizeof(r1), "%u", (unsigned)o->imm);
             } else {
