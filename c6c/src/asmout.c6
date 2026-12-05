@@ -361,7 +361,18 @@ static void aso_compile(X64State *st, IrFn *f, u32 func_sym)
             if (o.flags & 2u) {
                 aso_emit("\tlea\trax, ");
                 aso_sym(o.imm);
-                aso_emit("[rip]\n");
+                if (o.flags & 4u) {
+                    /* flags&4：`sym +- 常量` 的链接期 addend（kpool 里的 i64）。
+                     * GNU as 的 Intel 语法收 `sym[rip+add]`（实测负的更是一样），
+                     * addend 进重定位，和 native 后端同一条 lea。 */
+                    i64 add = (i64)(f->kpool ? f->kpool[o.c] : 0);
+
+                    snprintf(b, sizeof(b), "[rip%+lld]", (long long)add);
+                    aso_emit(b);
+                } else {
+                    aso_emit("[rip]");
+                }
+                aso_emit("\n");
             } else if (o.flags & 1u) {
                 snprintf(b, sizeof(b), "\tmov\trax, %u\n", (unsigned)o.imm);
                 aso_emit(b);

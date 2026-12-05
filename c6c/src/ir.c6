@@ -837,7 +837,7 @@ static void ir_jumps(IrFn *f)
                 continue;
             }
             if (o->op == IR_BR) {
-                u32 t[2];
+                u32 t[2] = {0};
                 int k = 0;
 
                 t[0] = o->b;

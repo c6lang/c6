@@ -704,7 +704,7 @@ typedef struct C6Co {
 #define C6_CO2_K_ABORT   4    /* 回卷：`__c6_co_finish` 把它映射成对外 ERR */
 
 static C6Co *C6_CO2_CUR;        /* 正在跑的 v2 任务（c6_io 的判据） */
-long __c6_co_unwind_flag;       /* 正在回卷的 v2 任务计数（>0 时恢复点的闸门跳清理） */
+long __c6_co_unwind_flag = 0;   /* 正在回卷的 v2 任务计数（>0 时恢复点的闸门跳清理） */
 static long C6_CO2_REAPNEED;    /* detached 任务里有可回收的（reap 的快速判据） */
 
 /* ---- v2 调度器的内部入口（实现见协程段末尾） ---- */
@@ -819,6 +819,13 @@ void __tcc_err_set(int id, const char *msg);
  * 事件带 HUP/ERR（wait_all 里 EPOLL_CTL_DEL，否则 LT 会一直报就绪）。 */
 /* reg[fd] 的"还挂在核里"位；低位是上次告诉内核的事件位 */
 #define C6C_REG_ARMED     0x80000000L
+/* reg[fd] 的"内核不收这个 fd"位。普通文件、`/dev/null` 这类 fd 没有 poll
+ * 回调，`epoll_ctl(ADD)` 对它们返回 EPERM（`fd 1` 重定向到文件时就是这种）。
+ * 这种 fd 只能交给 poll(2)：poll 对它们恒报就绪——和重写前的 v1 调度器
+ * （全程 poll）同一个语义。当成"永不就绪"会把正常任务误判成失败。 */
+#define C6C_REG_NOPOLL    0x40000000L
+/* 等待项里的"只能用 poll(2) 等"位（EVS 的低位才是事件位：1 读 / 2 写） */
+#define C6C_EV_POLLONLY   0x100L
 
 /* 内核的 struct epoll_event 是 packed：4 字节 events + 8 字节 data。全用
  * 32 位成员拼出来（sizeof == 12），payload 存 fd，不用 packed 属性。 */
@@ -846,6 +853,7 @@ static long C6_CO2_CAPREG;
 static long C6_CO2_NIO;         /* 等待集大小：挂起时加入，唤醒/销毁时删除 */
 static long C6_CO2_WDUP;        /* 同一 fd 上出现过多个等待者：1 之后一直走全扫慢路径 */
 static long C6_CO2_NARMED;      /* 还挂在核里的 fd 数（REG 里 ARMED 的个数） */
+static long C6_CO2_NPOLL;       /* 等待集里挂在"内核不收的 fd"上的等待者数 */
 
 static long c6c_co2_align(long n)
 {
@@ -1109,12 +1117,16 @@ static int c6c_co2_epfd(void)
  * 上的等待者合并 events（内核一个 fd 只能注册一次）。reg[fd] 记住上次告诉内核
  * 的事件位，"这次要的位已经都在"就是一次 O(1) 数组读，**不发系统调用**。
  * 注册一直留着，直到 fd 被 close/dup2（c6c_co2_fd_forget）或事件带 HUP/ERR
- * （wait_all 里 EPOLL_CTL_DEL）。 */
+ * （wait_all 里 EPOLL_CTL_DEL）。
+ *
+ * 返回值：0 = 已经挂在核里；1 = 内核不收这个 fd（EPERM，普通文件等），
+ * 调用方要用 poll(2) 等它；-1 = 真失败（ENOMEM / EBADF）。 */
 static long c6c_co2_arm(int epfd, int fd, long ev)
 {
     long need = 0;
     long was = 0;
     long cur = 0;
+    long r = 0;
     struct c6c_epev e = {0, 0, 0};
 
     if (fd < 0)
@@ -1123,6 +1135,8 @@ static long c6c_co2_arm(int epfd, int fd, long ev)
         return -1;
     need = ((ev & 1) ? C6C_EPOLLIN : 0) | ((ev & 2) ? C6C_EPOLLOUT : 0);
     was = C6_CO2_REG[fd];
+    if (was & C6C_REG_NOPOLL)
+        return 1;               /* 已知内核不收：0 次系统调用，走 poll */
     cur = was & ~C6C_REG_ARMED;
     if ((was & C6C_REG_ARMED) && (cur & need) == need)
         return 0;               /* 已经按这套位挂在核里：0 次系统调用 */
@@ -1130,14 +1144,23 @@ static long c6c_co2_arm(int epfd, int fd, long ev)
     e.data_lo = (unsigned int)fd;
     e.data_hi = 0;
     if (!cur) {
-        if (c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_ADD, fd, (long)&e) < 0)
-            return -1;
-    } else if (c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_MOD, fd,
-                        (long)&e) < 0) {
-        /* 内核把它忘了（fd 被关过）：重新 ADD 一次 */
-        if (c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_ADD, fd,
-                     (long)&e) < 0)
-            return -1;
+        r = c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_ADD, fd, (long)&e);
+    } else {
+        r = c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_MOD, fd, (long)&e);
+        if (r < 0) {
+            /* 内核把它忘了（fd 被关过）：重新 ADD 一次 */
+            r = c6c_sys4(C6C_SYS_EPOLL_CTL, epfd, C6C_EPOLL_ADD, fd,
+                         (long)&e);
+        }
+    }
+    if (r < 0) {
+        if (r == -1) {          /* EPERM：没有 poll 回调的 fd，退回 poll(2) */
+            if ((was & C6C_REG_ARMED) && C6_CO2_NARMED > 0)
+                C6_CO2_NARMED--;    /* 这条注册记录作废，别再算作挂在核里 */
+            C6_CO2_REG[fd] = C6C_REG_NOPOLL;
+            return 1;
+        }
+        return -1;
     }
     C6_CO2_REG[fd] = (cur | need) | C6C_REG_ARMED;
     if (!(was & C6C_REG_ARMED))
@@ -1188,6 +1211,7 @@ static long c6c_co2_poll_all(long nio)
 static void c6c_co2_wait_add(C6Co *c)
 {
     long i = 0;
+    long ar = 0;
     int fd = 0;
     int epfd = 0;
 
@@ -1203,8 +1227,12 @@ static void c6c_co2_wait_add(C6Co *c)
         return;
     fd = c->wait_fd;
     epfd = c6c_co2_epfd();
-    if (epfd < 0 || c6c_co2_arm(epfd, fd, c->wait_ev) != 0) {
-        /* 注册失败：按"永不就绪"处理（与 fd<0 同口径），任务留在 poisoned 上由 destroy 回卷 */
+    /* epoll 不可用（epfd < 0）或这个 fd 内核不收（ar > 0：普通文件、/dev/null，
+     * epoll_ctl 报 EPERM）都不是"永不就绪"：等待集照样记下它，wait_all 用
+     * poll(2) 等。只有真失败（ENOMEM / EBADF）才按"永不就绪"处理，任务留在
+     * poisoned 上由 destroy 回卷。 */
+    ar = (epfd >= 0) ? c6c_co2_arm(epfd, fd, c->wait_ev) : 1;
+    if (ar < 0) {
         c->poisoned = 1;
         if (c->detached)
             C6_CO2_REAPNEED = 1;
@@ -1212,10 +1240,14 @@ static void c6c_co2_wait_add(C6Co *c)
     }
     i = C6_CO2_NIO;
     C6_CO2_FDS[i] = fd;
-    C6_CO2_EVS[i] = c->wait_ev;
+    /* "只能 poll"记在等待项自己身上（不记在 reg[fd] 上）：fd 被关掉再复用
+     * 不会让这个计数失真。位在 0x100，读 EVS 事件位的地方都是 `& 1` / `& 2`。 */
+    C6_CO2_EVS[i] = c->wait_ev | (ar > 0 ? C6C_EV_POLLONLY : 0);
     C6_CO2_LEAFS[i] = c;
     c->wslot = i;
     C6_CO2_NIO = i + 1;
+    if (ar > 0)
+        C6_CO2_NPOLL++;
     if (fd >= 0 && (long)fd < C6_CO2_CAPREG) {
         if (C6_CO2_SLOT[fd] < 0)
             C6_CO2_SLOT[fd] = i;
@@ -1238,6 +1270,10 @@ static void c6c_co2_wait_del(C6Co *c)
     c->wslot = -1;
     last = C6_CO2_NIO - 1;
     fd = C6_CO2_FDS[i];
+    if (C6_CO2_EVS[i] & C6C_EV_POLLONLY) {
+        if (C6_CO2_NPOLL > 0)
+            C6_CO2_NPOLL--;     /* 这个等待者走了：不再需要 poll 兜底 */
+    }
     if (fd >= 0 && (long)fd < C6_CO2_CAPREG)
         wasslot = C6_CO2_SLOT[fd];
     if (i != last) {
@@ -1278,6 +1314,11 @@ static long c6c_co2_wait_all(long nio)
         return 0;
     epfd = c6c_co2_epfd();
     if (epfd < 0)
+        return c6c_co2_poll_all(nio);
+    /* 等待集里有内核不收的 fd（普通文件 / /dev/null）：epoll_wait 永远等不到
+     * 它，整批改用 poll(2)——poll 对这类 fd 恒报就绪，和重写前 v1 的语义一致。
+     * 常规路径上这条是一次 long 比较（NPOLL 恒为 0）。 */
+    if (C6_CO2_NPOLL > 0)
         return c6c_co2_poll_all(nio);
     /* 持久注册不会自己消失：某个任务不再等这个 fd（跑完 / 换去等别的）之后，
      * 它还会一直报就绪。留着有两个坏处：epoll_wait 的事件槽被它占掉，这一批

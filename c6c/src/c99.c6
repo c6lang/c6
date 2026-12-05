@@ -329,15 +329,24 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
         case IR_ADDR:
             if (o->flags & 2) {
                 char sn[256] = {0};
+                /* flags&4：前端 `sym +- 常量` 折出来的链接期 addend（kpool 里的
+                 * i64，正负都可能有）。它必须和符号地址一起算进去，否则
+                 * `sym + 8` 会被静默当成 `sym`。用 uintptr_t 做整数加法而不是
+                 * 指针加减：addend 可能把地址带到对象边界之外，指针运算是 UB。 */
+                i64 add = (o->flags & 4) ? (i64)(f->kpool ? f->kpool[o->c] : 0) : 0;
 
                 if (o->imm < X64.nsym && X64.sym[o->imm].is_data) {
-                    /* 数据符号：&符号 就是数据段里那一块 */
-                    fprintf(out, "  R(%u) = (uint64_t)(uintptr_t)(D + %d)", o->dst,
-                            (int)(X64.sym[o->imm].off - (u32)ELF_HDR));
+                    /* 数据符号：&符号 就是数据段里那一块；addend 直接折进偏移 */
+                    i64 off = (i64)(int)(X64.sym[o->imm].off - (u32)ELF_HDR) + add;
+
+                    fprintf(out, "  R(%u) = (uint64_t)(uintptr_t)D + (uint64_t)(int64_t)%lld",
+                            o->dst, (long long)off);
                     goto c99_addr_tail;
                 }
                 c99_sym(o->imm, sn, sizeof(sn));
                 fprintf(out, "  R(%u) = (uint64_t)(uintptr_t)&%s", o->dst, sn);
+                if (add)
+                    fprintf(out, " + (uint64_t)(int64_t)%lld", (long long)add);
             } else if (o->flags & 1) {
                 fprintf(out, "  R(%u) = (uint64_t)%u;\n", o->dst, o->imm);
                 break;
