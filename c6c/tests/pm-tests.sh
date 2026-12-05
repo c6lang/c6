@@ -208,7 +208,7 @@ if grep -q 'name=app' "$WORK/mp.log"; then ok "--manifest-path"; else bad "--man
 # 10) cargo 风格辅助命令：env / list --json / check / clean / profile
 (cd "$WORK/app" && "$C6C" list --json > list.json 2>&1 && "$C6C" check > check.log 2>&1)
 check_rc=$?
-if grep -q '"sources": \["src/util.c6", "src/main.c6"\]' "$WORK/app/list.json"; then
+if grep -q '"sources": \["src/main.c6", "src/util.c6"\]' "$WORK/app/list.json"; then
   ok "list --json"
 else
   bad "list --json"
@@ -934,6 +934,28 @@ if [ "$single_rc" -eq 0 ] && [ "$hello_rc" -eq 42 ]; then
   ok "新布局单 TU 编译经 parse.c6 找到 rt.c6"
 else
   bad "新布局单 TU 编译"
+fi
+
+# 47) scan/init/list 的 sources 顺序确定化：与源文件创建顺序、readdir 顺序无关。
+# 前面 $WORK/app 是先写 main.c6 再写 util.c6，这里 $WORK/order 反过来写，
+# 两边的 list --json 都必须给出同一个字典序（src/main.c6 在 src/util.c6 前）。
+want='  "sources": ["src/main.c6", "src/util.c6"]'
+mkdir -p "$WORK/order/src"
+cat > "$WORK/order/src/util.c6" <<'EOF'
+int util_answer(void) { return 42; }
+EOF
+cat > "$WORK/order/src/main.c6" <<'EOF'
+int util_answer(void);
+int main(void) { return util_answer() == 42 ? 0 : 1; }
+EOF
+(cd "$WORK/order" && "$C6C" init > /dev/null 2>&1 && "$C6C" list --json > list.json 2>&1)
+(cd "$WORK/app" && "$C6C" list --json > list-order.json 2>&1)
+got_order=$(grep '"sources":' "$WORK/order/list.json" 2>/dev/null)
+got_app=$(grep '"sources":' "$WORK/app/list-order.json" 2>/dev/null)
+if [ "$got_order" = "$want" ] && [ "$got_app" = "$want" ]; then
+  ok "sources 字典序（与创建/readdir 顺序无关）"
+else
+  bad "sources 顺序不确定" "order=$got_order app=$got_app"
 fi
 
 echo "c6c pm: 通过 $pass / 失败 $fail"

@@ -279,6 +279,10 @@ static int pm_skip_dir(const char *name)
     return 0;
 }
 
+/* readdir 的返回顺序由文件系统决定（ext4/tmpfs 的哈希序互不相同），
+ * 所以扫描收完文件后要排一遍字典序；实现在文件后半段，这里先声明。 */
+static void pm_sort_sources(PmProject *p);
+
 static void pm_scan_dir(PmProject *p, const char *dir, int depth)
 {
     DIR *d = opendir(dir);
@@ -346,6 +350,9 @@ static void pm_scan(PmProject *p)
     if (slash)
         memmove(p->name, slash + 1, strlen(slash + 1) + 1);
     pm_scan_dir(p, ".", 0);
+    /* 扫描结果确定化：init 写出的 c6c.yaml、list / list --json 的 sources
+     * 都按字典序输出，与 readdir 顺序 / 文件系统 / 机器无关。 */
+    pm_sort_sources(p);
     pm_read_version_up(ver, sizeof(ver));
     if (ver[0])
         pm_field(p->version, sizeof(p->version), ver);
@@ -462,7 +469,6 @@ static int pm_spawn(char **av);
 static int pm_spawn_file(char **av, const char *path);
 static int pm_write_text(const char *path, const char *text);
 static void pm_rm_rf(const char *path);
-static void pm_sort_sources(PmProject *p);
 static void pm_expand_includes(PmProject *p);
 static int pm_proj_lock(const char *manifest);
 static void pm_proj_unlock(void);
