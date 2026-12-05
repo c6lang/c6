@@ -704,7 +704,7 @@ typedef struct C6Co {
 #define C6_CO2_K_ABORT   4    /* 回卷：`__c6_co_finish` 把它映射成对外 ERR */
 
 static C6Co *C6_CO2_CUR;        /* 正在跑的 v2 任务（c6_io 的判据） */
-long __c6_co_unwind_flag;       /* 正在回卷的 v2 任务计数（>0 时恢复点的闸门跳清理） */
+long __c6_co_unwind_flag = 0;   /* 正在回卷的 v2 任务计数（>0 时恢复点的闸门跳清理） */
 static long C6_CO2_REAPNEED;    /* detached 任务里有可回收的（reap 的快速判据） */
 
 /* ---- v2 调度器的内部入口（实现见协程段末尾） ---- */
