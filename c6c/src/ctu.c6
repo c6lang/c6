@@ -256,7 +256,7 @@ static const char *ctu_find(const char *b, size_t n, size_t from,
 static int ctu_has_tag_typedef(const char *b, size_t n, const char *kind,
                                size_t kl, const char *tag, size_t gl)
 {
-    char pat[512];
+    char pat[512] = {0};
     size_t pl = 0;
     const char *p = NULL;
     size_t from = 0;
@@ -1192,8 +1192,8 @@ static void ctu_mem_parse(const char *b, size_t n, int owner, size_t bs,
 {
     size_t r = bs + 1;
     int d = 1;
-    size_t ids[8];
-    size_t ide[8];
+    size_t ids[8] = {0};
+    size_t ide[8] = {0};
     int nid = 0;
 
     while (r < be) {
@@ -1701,7 +1701,7 @@ static void ctu_sites_edits(const char *b, size_t n)
     for (i = 0; i < CTU_SITE_N; i++) {
         int ni = CTU_SITE_TAB[i].ni;
         int ri = 0;
-        char buf[CTU_EDIT_REP];
+        char buf[CTU_EDIT_REP] = {0};
 
         if (!ctu_ufcs_need(ni))
             continue;
@@ -1724,7 +1724,7 @@ static void ctu_sites_edits(const char *b, size_t n)
     }
     /* 被整名跳过的（有调用点解析不出接收者类型）：报告，保持原样 */
     for (i = 0; i < CTU_BAD_N && i < 24; i++) {
-        char where[320];
+        char where[320] = {0};
 
         ctu_at_line(b, n, CTU_BAD_POS[i], where, sizeof(where));
         fprintf(stderr, "c6c: --emit-ctu: 方法 '%s' 在 %s 解析不出接收者类型，"
@@ -2212,7 +2212,7 @@ static int ctu_enum_rename(const char *in, size_t n, char **outp, size_t *outn)
                     ctu_edit_add(s, e - s, CTU_REN_TAB[found].rep,
                                  (size_t)CTU_REN_TAB[found].replen);
                 } else if (shown < 16) {
-                    char where[320];
+                    char where[320] = {0};
 
                     ctu_at_line(in, n, s, where, sizeof(where));
                     fprintf(stderr, "c6c: --emit-ctu: 枚举名 '%s' 在 %s 被多处"
