@@ -5474,9 +5474,16 @@ static u32 parse_struct_body(u32 complete_id, u32 tag, int is_union)
              * 就地清掉，否则标记会漏到外层 `struct S {…};` 的声明上，报
              * "'!error' requires a function declarator"（tests/errors/try.c6
              * 里 `int!error x;` 仍然要报，所以只对函数类型放行）。 */
-            if (PA_FALLIBLE && (ty_is_func(mty)
-                                || (ty_is_ptr(mty) && ty_is_func(ty_target(mty)))
-                                || ty_is_closure(mty, NULL)))
+            /* 例外：带体的 c6 方法（`int!error push(T v) { … }`）上的 `!error`
+             * 是**这条方法自身**的可失败位，必须留给下面的 pa_func_def 去置
+             * ms->fallible。在这里清掉，方法体里的 `try` 就看不到"当前函数可
+             * 失败"，报假的 "'try' 要求当前函数返回 'T!error'"——std/container/
+             * vec.c6 的 push / reserve 就是这么红的。 */
+            if (PA_FALLIBLE
+                && !(ty_is_func(mty) && d.name && pa_is_ch('{'))
+                && (ty_is_func(mty)
+                    || (ty_is_ptr(mty) && ty_is_func(ty_target(mty)))
+                    || ty_is_closure(mty, NULL)))
                 PA_FALLIBLE = 0;
             /* 结构体里"看着像函数"的成员：
              *   - 不带体（`T at(int i);`）—— 模板里也不许，方法必须有体；
