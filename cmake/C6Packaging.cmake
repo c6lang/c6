@@ -177,4 +177,22 @@ set(CPACK_RPM_PACKAGE_AUTOREQ OFF)
 set(CPACK_RPM_PACKAGE_AUTOPROV OFF)
 set(CPACK_RPM_PACKAGE_RELOCATABLE OFF)
 
+# rpmbuild 的打包钩子会给带 build-id 的 ELF 自动在 /usr/lib/.build-id/ 下建
+# 链接，发行版默认开 debuginfo 时还会另出 -debuginfo 子包（/usr/lib/debug/**、
+# /usr/src/debug/**）。这些内容都不在 install() 清单里，会把包内布局撑到
+# usr/bin 与 <prefix>/c6 之外，破坏本仓库的「<prefix>/c6」规范。
+# CPackRPM 把 CPACK_RPM_SPEC_MORE_DEFINE 原样插进生成的 spec 前导区
+# （%description、%files 之前），在这里关掉它们：
+#   _build_id_links none         rpmbuild 不再造 usr/lib/.build-id/**
+#   debug_package %{nil}         不再生成 -debuginfo 子包
+#   __debug_install_post %{nil}  即使发行版默认启用 debuginfo 也不执行收集钩子
+# 只作用于 RPM spec；DEB/TGZ 生成器不读这些宏，包内清单不受影响。
+if(CPACK_RPM_SPEC_MORE_DEFINE)
+  string(APPEND CPACK_RPM_SPEC_MORE_DEFINE "\n")
+endif()
+string(APPEND CPACK_RPM_SPEC_MORE_DEFINE
+  "%define _build_id_links none\n"
+  "%define debug_package %{nil}\n"
+  "%define __debug_install_post %{nil}")
+
 include(CPack)
