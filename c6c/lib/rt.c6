@@ -778,6 +778,7 @@ int __tcc_err_id_get(void);
 const char *__tcc_err_msg_get(void);
 void __tcc_err_clear(void);
 void __tcc_err_set(int id, const char *msg);
+void __tcc_error_peek(void *out);
 
 /* ---------- 协程调度器 v2：单线程状态机（无栈、epoll、无固定上限） ----------
  *
@@ -2329,6 +2330,21 @@ void __tcc_err_clear(void)
     c6c_err_flag = 0;
     c6c_err_id = 0;
     c6c_err_msg = 0;
+}
+
+/* 把错误槽里的 { id, msg } 拷进 OUT，但**不清空**槽。`catch` 用的是
+ * __tcc_error_take（拷完就清）；defer 体里的 `err()` 只是看一眼当前错误，
+ * 清掉会让外面的 try/catch 收不到，所以单独留一个"只读快照"。 */
+void __tcc_error_peek(void *out)
+{
+    int *idp = (int *)out;
+    char **msgp = 0;
+
+    if (!out)
+        return;
+    *idp = c6c_err_id;
+    msgp = (char **)((char *)out + 8);
+    *msgp = c6c_err_msg;
 }
 
 void __tcc_err_set(int id, const char *msg)

@@ -1165,6 +1165,20 @@ void __tcc_error_take(void *out)
     __tcc_err_clear();
 }
 
+/* Copy the error slot into OUT but keep it set: this is what 'err()' inside a
+   'defer' body reads.  'catch' consumes the error, so it uses
+   __tcc_error_take above; a cleanup body only looks at what is propagating. */
+void __tcc_error_peek(void *out)
+{
+    TccThCtx *th = tcc_th();
+
+    if (out) {
+        TccErrorValue *e = (TccErrorValue *)out;
+        e->id = th->err_id;
+        e->msg = th->err_msg;
+    }
+}
+
 /* Safety net emitted at the end of every 'catch' body: the body must leave
    the handler by itself (return / err() / goto), so reaching the end is a
    path the compiler could not prove unreachable.  libtcc1 is freestanding

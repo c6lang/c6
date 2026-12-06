@@ -1,0 +1,74 @@
+/* c6 编译期诊断：iserr() / err() 只能在 defer 体里用（C16）
+ *
+ * 两者回答的都是「正在服务的这次清理是不是错误出口」，只有在 defer 体里
+ * 才有意义。err(id, msg) 的用法见 errors/err_usage.c6。
+ *
+ * 每个片段单独用 -D<片段名> 编译，`// EXPECT` 行声明该片段必须产生的诊断；
+ * 不带任何 -D 时是本文件的正常路径，必须编译并运行通过。
+ */
+// EXPECT iserr_cond: error: 'iserr()' can only be used in a 'defer' body
+// EXPECT iserr_stmt: error: 'iserr()' can only be used in a 'defer' body
+// EXPECT err_init: error: 'err()' can only be used in a 'defer' body
+// EXPECT err_stmt: error: 'err()' can only be used in a 'defer' body
+
+static int seen = 0;
+
+/* 正常路径：defer 体里读 iserr()，正常出口拿到 2 */
+static int!error ok(void)
+{
+    defer {
+        if (iserr())
+            seen = 1;
+        else
+            seen = 2;
+    }
+    return 0;
+}
+
+#if defined iserr_cond
+/* 表达式位置：普通 if 条件里 */
+static int bad(int c)
+{
+    if (c && iserr())
+        return 1;
+    return 0;
+}
+int main(void) { return bad(0); }
+
+#elif defined iserr_stmt
+/* 语句位置 */
+static int bad(void)
+{
+    iserr();
+    return 0;
+}
+int main(void) { return bad(); }
+
+#elif defined err_init
+/* 声明初始化器位置 */
+static int bad(void)
+{
+    int v = err().id;
+    return v;
+}
+int main(void) { return bad(); }
+
+#elif defined err_stmt
+/* 语句位置的无参形式 */
+static int bad(void)
+{
+    err();
+    return 0;
+}
+int main(void) { return bad(); }
+
+#else
+int main(void)
+{
+    ok() catch e {
+        seen = (int)e.id;
+        return 1;
+    };
+    return seen == 2 ? 0 : 1;
+}
+#endif

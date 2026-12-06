@@ -3049,6 +3049,7 @@ static const struct LlvmProto {
     { "__tcc_err_msg_get",   "ptr",  "" },
     { "__tcc_err_set",       "void", "i32, ptr" },
     { "__tcc_err_set_copy",  "i32",  "i64, i64" },
+    { "__tcc_error_peek",    "void", "ptr" },
     { "__tcc_iface_init",    "i32",  "i64, i64, i64" },
     { "__tcc_slice_index",   "i32",  "i64, i64, i64, i64" },
     { "__tcc_slice_sub",     "i32",  "i64, i64, i64, i64, i64" },

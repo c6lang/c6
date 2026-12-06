@@ -56,6 +56,47 @@ int main(void)
 | `return err(id, msg)` | 写入错误槽（`flag=1`），逆序执行本帧的 `errdefer` 与 `defer`，然后返回哨兵 `-1`；`err(..)` 只能写成 `return err(..)` |
 | `defer stmt;` | 任何离开作用域的路径都执行（正常 `return`、`break`、`continue`、`goto`、`err`） |
 | `errdefer stmt;` | 仅在错误路径（本帧执行了 `err`）执行，正常返回时跳过 |
+| `iserr()` | 只在 `defer` / `errdefer` 体里可用：这次清理是不是错误出口（判据和 `errdefer` 完全一样） |
+| `err()` | 只在 `defer` / `errdefer` 体里可用：错误载荷 `err().id` / `err().msg`，只读不清槽 |
+
+
+## 不想用 `errdefer` 时：`iserr()` / `err()`
+
+`errdefer` 能做的事，在普通 `defer` 体里用 `iserr()` 判断也可以——两者问的是同一个
+问题（这次出口是不是错误路径），只是 `iserr()` 可以写在任意条件里：
+
+```c
+int!error copy_file(const char *dst, const char *src)
+{
+    char *buf = malloc(4096);
+    if (!buf)
+        return err(1, "out of memory");
+
+    defer {                                /* 只登记一次清理 */
+        free(buf);                         /* 成功、失败都要做 */
+        if (iserr())                       /* 失败才追加的报告/回滚 */
+            printf("copy failed: %d %s\n", err().id, err().msg);
+    }
+
+    if (read_all(src, buf) < 0)
+        return err(2, "read failed");      /* iserr() == 1，err() 是 2 / "read failed" */
+    return 0;                              /* iserr() == 0；err() 的值不要用 */
+}
+```
+
+| 写法 | 类型 | 行为 |
+|---|---|---|
+| `iserr()` | `int` | 正在服务的这次清理是错误出口（本帧执行了 `return err(..)` 或 `try` 传播）时为 `1`，正常出口为 `0`。判据与 `errdefer` 一致：错误出口上它一定为 `1` 的那一次，`errdefer` 也一定跑 |
+| `err()` | `error` 形状 | `err().id` / `err().msg`，内容和同一个错误在 `catch e` 里绑的 `e` 一样；**只读**——错误槽不清，后面的 `catch` 仍然拿得到同一个错误 |
+
+两条都很便宜：`iserr()` 读本帧里「正在服务的请求是不是错误出口」那一个 `int`
+（c6c 形态是纯编译期展开，每条出口直接折成常量 0/1）；`err()` 调一次
+`__tcc_error_peek(&tmp)` 把错误槽拷进局部量（和 `catch` 的 `__tcc_error_take`
+不同，它**不**清槽）。
+
+只能写在 `defer` / `errdefer` 体里（C16）：别处没有「正在服务的清理请求」，
+写在那里是编译错误。`err(id, msg)` 与它们无关——那个仍然只能写成
+`return err(id, msg)`（C124）。
 
 
 ## 错误码是模块自己的号段
@@ -129,7 +170,8 @@ app.cli      0x6101
 - `err` 没有“重抛”形式：要原样转发错误，用 `try`（见下一节），它会带着错误槽一起
   返回给调用者；
 - `err` 会离开**整个函数帧**（循环/嵌套块里的 `defer` 都会执行），无法只退出内层块；
-- `err` 不能出现在 `defer`/`errdefer` 体内（会编译报错）；
+- `return err(id, msg)` 不能出现在 `defer`/`errdefer` 体内（会编译报错）；
+  体里要判断/读取错误请用 `iserr()` / `err()`（见上一节）；
 - 返回类型为 `void` 的函数里 `err` 直接返回，不产生哨兵值。
 
 
@@ -148,8 +190,8 @@ app.cli      0x6101
 都是**本帧的局部变量**：
 
 - 哪些清理点已经注册——帧里的一块位图，函数入口清零；
-- 正在服务哪个清理请求——两个 `int`（目标作用域深度 + 恢复点号），只在
-  派发清理的时候写。
+- 正在服务哪个清理请求——三个 `int`（目标作用域深度、恢复点号、是不是错误出口），
+  只在派发清理的时候写。
 
 于是：
 
@@ -167,7 +209,8 @@ app.cli      0x6101
   小），清理体最多嵌套 **8 层**（第 9 层报错）。
 - 帧开销：c6 的翻译单元（`.c6`）里每个函数帧固定多 4 × `int` 位图 + 1 × `int` 已注册计数
   （序言里清零——单趟编译器没法在序言处知道后面会不会出现清理点）；有清理点
-  的函数再加 2 × `int` 的派发状态，清理体每嵌套一层再加 2 × `int`。派发器
+  的函数再加 3 × `int` 的派发状态（过滤、恢复点号、是不是错误出口——`iserr()`
+  读的就是最后一个），清理体每嵌套一层再加 2 × `int`。派发器
   本身也只在有清理点时才生成。旧实现在每个函数开头调一次
   `__tcc_defer_func_enter()`（一次调用 + `tcc_th()`），现在换成 5 条清零 store。
 - 派发代价与函数里**总共有多少清理点无关**：每个请求在编译期就定好了入口
@@ -229,7 +272,8 @@ int handle(const char *s)
 - `catch` 的操作数也必须是一次调用，被调函数要返回 `T!error`；
 - `catch` 处理块必须自己离开：`return` / `return err(id, msg)` / `goto`；编译器判断
   不出来时会在处理块末尾插入一个陷阱，运行时崩溃而不是悄悄走成功路径；
-- `try` / `catch` / `err` 不能写在 `defer` / `errdefer` 体内；
+- `try` / `catch` / `return err(id, msg)` 不能写在 `defer` / `errdefer` 体内；
+  清理体里要判断/读取错误用 `iserr()` / `err()`；
 - `T!error` 函数的返回值**必须**被 `try` 或 `catch` 消费；直接赋值、参与运算、
   作条件、`return` 出去或者当语句丢弃都会编译报错；
 - `error` 是**只出不进**的类型：可以作为返回值，但不能作为函数参数

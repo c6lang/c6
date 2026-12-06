@@ -196,6 +196,7 @@ static struct {
     int narmed_off;   /* how many sites are armed right now */
     int dtgt_off;     /* filter of the request being served */
     int dres_off;     /* resume id of the request being served */
+    int iserr_off;    /* is the request being served an error exit? */
     int disp_ready;   /* the two locals above have been allocated */
     C6DeferDisp **disps;            /* one entry point per distinct filter */
     int ndisps;
@@ -844,6 +845,10 @@ static void c6_defer_begin(int mode, int depth);
 static void c6_defer_parse(int kind);
 static void c6_err_parse(void);
 static void c6_errdefer_parse(void);
+/* 'iserr()' / blockless 'err()': the error state of the cleanup request being
+   served, readable from a 'defer' body */
+static void c6_iserr_expr(void);
+static void c6_err_value_expr(void);
 static void c6_emit_propagate(void);
 static void c6_try_parse(void);
 static void c6_catch_parse(void);
@@ -11245,12 +11250,30 @@ special_math_val:
 
 #ifdef C6_EXT
     case TOK_C6_ERR:
-        /* err() produces the value of the 'error' channel; the only
-           consumer is a 'return', so anywhere else it is an error.  In a
-           plain C file 'err' is an ordinary name. */
-        if (tcc_state->c6_ext)
+        /* blockless 'err()' is the error channel's current value and only
+           makes sense while a cleanup body runs.  Anything else ('err(id,
+           msg)' outside a 'return', or 'return err()') is an error: the
+           'return err(id, msg)' spelling is consumed by the statement
+           parser before this point.  In a plain C file 'err' is an ordinary
+           name. */
+        if (!tcc_state->c6_ext)
+            goto tok_identifier;
+        next();                     /* 'err' */
+        skip('(');
+        if (tok != ')')
             tcc_error("'err' can only be used as 'return err(id, msg)'");
-        goto tok_identifier;
+        next();
+        c6_err_value_expr();
+        break;
+    case TOK_C6_ISERR:
+        /* 'iserr()': is the cleanup request being served an error exit? */
+        if (!tcc_state->c6_ext)
+            goto tok_identifier;
+        next();                     /* 'iserr' */
+        skip('(');
+        skip(')');
+        c6_iserr_expr();
+        break;
 #endif
 
     default:
@@ -16648,6 +16671,13 @@ static void c6_defer_func_init(void)
     defer_state.narmed_off = c6_local_alloc(sizeof(int), 4);
     vpushi(0);
     c6_store_int(defer_state.narmed_off);
+    /* 'iserr()' answers from here.  It cannot look at the filter: a scope exit
+       inside a cleanup body starts a nested request whose filter is a positive
+       depth, while the exit that started the whole cascade may have been an
+       error exit. */
+    defer_state.iserr_off = c6_local_alloc(sizeof(int), 4);
+    vpushi(0);
+    c6_store_int(defer_state.iserr_off);
 }
 
 /* Start a cleanup request.  MODE 0 serves the sites of the scopes above DEPTH,
@@ -16692,6 +16722,12 @@ static void c6_defer_begin(int mode, int depth)
     key = mode == 0 ? depth : -mode;
     vpushi(key);
     c6_store_int(defer_state.dtgt_off);
+    /* the exit that starts the cascade decides what 'iserr()' says; the
+       requests a cleanup body starts on its own inherit it */
+    if (lvl == 0) {
+        vpushi(mode == 2 ? 1 : 0);
+        c6_store_int(defer_state.iserr_off);
+    }
     vpushi(rid);
     c6_store_int(defer_state.dres_off);
     /* land on the first site that can match this filter, not on the top of
@@ -16802,6 +16838,48 @@ static void c6_emit_propagate(void)
         gfunc_return(&func_vt);
     rsym = gjmp(rsym);
     CODE_OFF();
+}
+
+/* push 'iserr()': the cleanup request being served right now is an error
+   exit.  This reads the frame slot the outermost request wrote, not the
+   filter: a scope exit inside a cleanup body starts a nested request whose
+   filter is a positive depth, while the exit that started the cascade may
+   have been an error exit.  Only a cleanup body can be reached from a
+   request; anywhere else the answer would be meaningless, so it is a
+   compile error there. */
+static void c6_iserr_expr(void)
+{
+    if (defer_state.body_depth <= 0)
+        tcc_error("'iserr()' can only be used in a 'defer' body");
+    c6_defer_disp_alloc();
+    vset(&int_type, VT_LOCAL | VT_LVAL, defer_state.iserr_off);
+}
+
+/* push 'err()': the error channel's current value, as the same
+   'struct __tcc_error { int id; const char *msg; }' that 'catch e' binds.
+   The value is a copy (__tcc_error_peek), not a take: the slot must stay set
+   for the 'try' / 'catch' that is still propagating the error. */
+static void c6_err_value_expr(void)
+{
+    Sym *tags = struct_find(tok_alloc_const("__tcc_error"));
+    CType et = {0};
+    int align = 0, size = 0, off = 0;
+
+    if (defer_state.body_depth <= 0)
+        tcc_error("'err()' can only be used in a 'defer' body");
+    if (!tags || !(tags->v & SYM_STRUCT))
+        tcc_error("internal error: 'struct __tcc_error' is missing");
+    et.t = VT_STRUCT;
+    et.ref = tags;
+    size = type_size(&et, &align);
+    loc = (loc - size) & -align;
+    off = loc;
+    vpush_helper_func(tok_alloc_const("__tcc_error_peek"));
+    vset(&et, VT_LOCAL | VT_LVAL, off);
+    gaddrof();
+    mk_pointer(&vtop->type);
+    gfunc_call(1);
+    vset(&et, VT_LOCAL | VT_LVAL, off);
 }
 
 /* parse "return err(ID, MSG)": record the error, run the error-path cleanups
@@ -17814,9 +17892,12 @@ again:
     } else if (t == TOK_C6_ERR) {
         if (!c6_ext_on())
             tcc_error("'err' requires a .c6 source file");
-        /* err() yields the value of the 'error' channel; it is not a
-           statement, so a bare call would leave the error unreturned */
-        tcc_error("'err' can only be used as 'return err(id, msg)'");
+        /* 'return err(id, msg)' is consumed by the statement parser, so a
+           bare 'err' here is either the blockless form (a value, only valid
+           in a 'defer' body) or the id/msg form used as a statement.  Push
+           the token back and let the expression parser name the mistake. */
+        unget_tok(t);
+        goto expr;
 
     } else if (t == TOK_C6_TRY) {
         /* 'try f();' is an ordinary expression statement */

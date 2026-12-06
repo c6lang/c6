@@ -936,7 +936,9 @@ errdefer-statement     = "errdefer" , statement ;
 
 err-statement          = "err" , "(" , expression , "," , expression ,
                          ")" , ";" ;
-                         (* 没有无参数形式：要转发错误请用 try *)
+                         (* 语句位置没有无参形式：要转发错误请用 try。
+                            'iserr()' / 'err()' 是清理体里读错误状态的
+                            表达式，见第 5 节与 8.3 *)
 
 try-statement          = "try" , try-operand , ";" ;
                          (* 见第 5 节；作为语句时返回值被丢弃 *)
@@ -1043,8 +1045,15 @@ primary-expression     = …
                        | qualified-identifier
                        | try-expression
                        | await-expression
+                       | err-query
                        | f-string ;                  (* 见 5.1 *)
                        | function-literal ;          (* 见 3.10 *)
+
+err-query              = "iserr" , "(" , ")"
+                       | "err" , "(" , ")" ;
+                         (* 只能写在 'defer' / 'errdefer' 体里（C16）：
+                            'iserr()' 是 int，'err()' 是
+                            { int id; const char *msg; }，见 8.3 *)
 
 f-string               = "f" , string-literal ;      (* const char *，借用的文本 *)
                        | "@" , "f" , string-literal ;
@@ -1265,7 +1274,8 @@ return err(id, msg);
 ```
 
 `err` 是**语法糖**，不是函数，`error` 也不是一等类型：它俩只能在
-`T!error` 函数的 `return` 位置出现（C124）。`err` 的 id 在模块里通常写成
+`T!error` 函数的 `return` 位置出现（C124）。清理体里读错误状态的是无参的
+`iserr()` / `err()`，那是另一件事（见 8.3）。`err` 的 id 在模块里通常写成
 本模块 `enum Error` 的成员，这样自然落在模块自己的号段里（见 §8.1）。
 
 ### 8.1 错误码号段与 `errbase.def`
@@ -1587,6 +1597,7 @@ typedef、函数和全局变量写成普通 C 头文件，符号名就是带前�
 (* 函数序言；只有函数里有清理点时才分配 *)
 int arm[C6_DEFER_WORDS] = {0};      (* 已注册的清理点：一位一个 site *)
 int dtgt, dres;                     (* 正在服务的请求：深度过滤 + 恢复点号 *)
+int iserr;                          (* 正在服务的请求是不是错误出口 *)
 int dtgt_save[8], dres_save[8];     (* 清理体里再发起请求时保存外层 *)
 
 (* 'defer S;' / 'errdefer S;'：注册只置位，然后跳过清理体 *)
@@ -1600,6 +1611,8 @@ goto after;  S: …;  after:
 ```
     if (narmed == 0) goto rs;               (* 什么都没注册：这个请求没事可做 *)
     dtgt = <filter>;  dres = ++rid;  goto entry[filter];   rs: …   (* 恢复点 *)
+    (* 只有最外层的请求写 iserr = (<filter> == -2)；清理体内部再发起的请求
+       继承它——整串级联都来自同一个出口 *)
 
 entry[key]:   (* 每个 filter 一个入口：第一个可能匹配的 site 的位置 *)
     <该 filter 的请求直接落到这里，不经过下面的开关>
@@ -1643,8 +1656,36 @@ comp:                                       (* 这一轮做完了 *)
 
 - 帧开销：位图 4 × `int` 加 `narmed` 1 × `int` 在**每个** c6 函数帧里都有并
   在序言清零（单趟编译器在序言处还不知道后面会不会出现清理点）；派发状态
-  2 × `int` 和派发器本身只在函数里真有清理点时才有，清理体每嵌套一层再加
-  2 × `int`。
+  3 × `int`（`dtgt` / `dres` / `iserr`）和派发器本身只在函数里真有清理点时才有，
+  清理体每嵌套一层再加 2 × `int`。
+
+### 8.3 `iserr()` / `err()`
+
+清理体里读「正在服务的这次清理是不是错误出口」：
+
+```
+iserr();      =>  iserr                       (* 1 = 错误出口，0 = 正常出口 *)
+err();        =>  struct __tcc_error tmp;
+                  __tcc_error_peek(&tmp);     (* 只拷贝，不清错误槽 *)
+                  tmp                         (* err().id / err().msg 是它的成员 *)
+```
+
+- `iserr` 是函数帧里的一个 `int`（和 `arm` / `narmed` 一样是帧局部量）：发起一次
+  **最外层**请求时写一次——mode 2（错误出口）写 1，其余写 0；清理体内部再发起的
+  请求（清理体里退出一个带 `defer` 的块）**继承**这次的值，因为整串级联都来自
+  同一个出口。
+- 因此 `iserr()` 与 `errdefer` 的判据一致：错误出口上它一定是 1 的那一次，
+  `errdefer` 也一定跑；正常出口上一定是 0。
+- 两侧实现不同、语义相同：`-B tcc` 是运行期派发，读上面那个 `int`；c6c 是纯
+  编译期展开，每条出口重新发清理体 IR 时**直接把 `iserr()` 折成常量 0/1**
+  （所以 c6c 里它没有运行期代价，`err()` 只剩一次 `__tcc_error_peek` 调用）。
+  清理体里再嵌 `defer` 时，内层站点的 IR 先原样抄进外层的清理体，等外层真正
+  发射时再一起折叠。
+- `err()` 返回的形状与 `catch e` 绑的 `e` 相同（`{ int id; const char *msg; }`），
+  但它是**只读**的：错误槽不清，传播还在继续，后面的 `catch` 仍然拿得到同一个
+  错误；`catch` 用的是 `__tcc_error_take`，那个才会清槽。
+- 两条查询都只能写在 `defer` / `errdefer` 体里（C16）：别处没有「正在服务的
+  清理请求」，写在那里是编译错误。
 
 ## 9. 示例
 
@@ -2109,8 +2150,8 @@ int main(void)
 | `int v = 0; try v;` | 约束 C1/C2 |
 | `typedef int A[3]; A!error f(void)` | 约束 C9：数组不是 C 的返回类型；`float`/`double`/`long double` 与 struct / union / 元组都可以 |
 | `int!error x;` | 约束 C8 |
-| `try` / `catch` / `err` 写在 `defer` 体内 | 约束 C11 |
-| `err();`（无参数重抛） | 约束 C16，请改用 `try` |
+| `try` / `catch` / `return err(id, msg)` 写在 `defer` 体内 | 约束 C11 |
+| `iserr()` / `err()` 写在 `defer` / `errdefer` 体之外 | 约束 C16：只有清理体里才有「正在服务的请求」，别处没有可答的语义 |
 | `void f(error e);` / `void f(error *e);` | 约束 C18：错误只从返回值出来 |
 | `f() catch e;`（无处理块） | 语法错误 |
 | `catch e { … }` 单独出现 | 约束 C7 |

@@ -1,0 +1,315 @@
+/* c6 自测：defer 体里的 iserr() / err()
+ *
+ * iserr() 的判据和 errdefer 完全一样 —— 这次出口是不是错误路径 —— 区别只是
+ * 它可以写在 defer 体里的普通条件里，不必为它单独注册一个 errdefer。err()
+ * 则给出正在传播的错误载荷（err().id / err().msg，和 'catch e' 绑的 e 形状
+ * 相同），而且只读不清：后面的 catch 仍然拿得到同一个错误。
+ *
+ * 运行：
+ *   ./tcc/c6 -B tcc -run tests/defer_iserr.c6      （native）
+ *   ./c6c/build/c6c tests/defer_iserr.c6           （c6c）
+ */
+#include <string.h>
+
+static int hits = 0;                /* iserr() 为真的次数 */
+static int misses = 0;              /* iserr() 为假的次数 */
+static int deep_hits = 0;           /* 嵌套 defer 里的 iserr() 为真 */
+static int defer_id = 0;            /* 清理体里 err().id 读到的值 */
+static char defer_msg[64] = {0};    /* 清理体里 err().msg 读到的值 */
+static int catch_id = 0;            /* catch 随后读到的 id */
+static char order[16] = {0};        /* defer / errdefer 的执行顺序 */
+static int noder = 0;
+
+static void copy_str(char *dst, int cap, const char *s)
+{
+    int i = 0;
+
+    if (!s)
+        s = "";
+    while (s[i] != '\0' && i < cap - 1) {
+        dst[i] = s[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static void reset(void)
+{
+    hits = 0;
+    misses = 0;
+    deep_hits = 0;
+    defer_id = 0;
+    defer_msg[0] = '\0';
+    catch_id = 0;
+    order[0] = '\0';
+    noder = 0;
+}
+
+/* 同一个 defer 判两条出口：正常出口 iserr() 为假，错误出口为真 */
+static int!error pick(int fail)
+{
+    defer {
+        if (iserr()) {
+            hits++;
+            defer_id = err().id;
+            copy_str(defer_msg, (int)sizeof(defer_msg), err().msg);
+        } else {
+            misses++;
+        }
+    }
+    if (fail)
+        return err(7, "boom");
+    return 0;
+}
+
+static int run_pick(int fail)
+{
+    return pick(fail) catch e {
+        catch_id = e.id;
+        return -1;
+    };
+}
+
+/* 跨帧：内层 err，外层 defer 里的 err() 看到的是内层的原始错误 */
+static int!error inner(int fail)
+{
+    if (fail)
+        return err(9, "inner");
+    return 5;
+}
+
+static int!error outer(int fail)
+{
+    int v = 0;
+
+    defer {
+        if (iserr()) {
+            hits++;
+            defer_id = err().id;
+            copy_str(defer_msg, (int)sizeof(defer_msg), err().msg);
+        } else {
+            misses++;
+        }
+    }
+    v = (try inner(fail));
+    return v;
+}
+
+static int run_outer(int fail)
+{
+    return outer(fail) catch e {
+        catch_id = e.id;
+        return -1;
+    };
+}
+
+/* 嵌套 defer：外层的清理体里再注册一个 defer，两层的 iserr() 必须一致 */
+static int!error nested(int fail)
+{
+    defer {
+        defer {
+            if (iserr())
+                deep_hits++;
+        }
+        if (iserr())
+            hits++;
+        else
+            misses++;
+    }
+    if (fail)
+        return err(3, "nested");
+    return 0;
+}
+
+static int run_nested(int fail)
+{
+    return nested(fail) catch e {
+        catch_id = e.id;
+        return -1;
+    };
+}
+
+/* defer 和 errdefer 并排：iserr() 为真的那一次，errdefer 也一定跑 */
+static int!error mixed(int fail)
+{
+    defer {
+        order[noder++] = iserr() ? 'E' : 'N';
+    }
+    errdefer {
+        order[noder++] = 'e';
+    }
+    if (fail)
+        return err(4, "mixed");
+    return 0;
+}
+
+static int run_mixed(int fail)
+{
+    return mixed(fail) catch e {
+        catch_id = e.id;
+        return -1;
+    };
+}
+
+/* 多个错误出口共用一条清理链：每条出口的 iserr() 各折各的，不能串味 */
+static int!error two(int k)
+{
+    defer {
+        if (iserr())
+            hits++;
+        else
+            misses++;
+    }
+    if (k == 1)
+        return err(1, "one");
+    if (k == 2)
+        return err(2, "two");
+    return 0;
+}
+
+static int run_two(int k)
+{
+    return two(k) catch e {
+        catch_id = e.id;
+        return -1;
+    };
+}
+
+/* 块作用域的 defer，块是正常结束的 */
+static int blk(void)
+{
+    int seen = 0;
+
+    {
+        defer {
+            if (iserr())
+                seen += 100;
+            else
+                seen += 1;
+        }
+    }
+    return seen;
+}
+
+/* 循环里注册的 defer：错误出口那一次 iserr() 为真 */
+static int!error loop_defer(int fail_at)
+{
+    int i = 0;
+
+    for (i = 0; i < 3; i++) {
+        defer {
+            if (iserr())
+                hits++;
+            else
+                misses++;
+        }
+        if (i == fail_at)
+            return err(5, "loop");
+    }
+    return 0;
+}
+
+static int run_loop(int fail_at)
+{
+    return loop_defer(fail_at) catch e {
+        catch_id = e.id;
+        return -1;
+    };
+}
+
+test "正常出口 iserr() 为假，错误出口为真，err() 读到载荷且不清槽" {
+    reset();
+    if (run_pick(0) != 0)
+        return err(1, "正常出口的返回值不对");
+    if (hits != 0 || misses != 1)
+        return err(2, "正常出口的 iserr() 不是假");
+    if (defer_id != 0 || defer_msg[0] != '\0')
+        return err(3, "正常出口不该读到错误载荷");
+
+    reset();
+    if (run_pick(1) != -1)
+        return err(4, "错误出口没有返回哨兵");
+    if (hits != 1 || misses != 0)
+        return err(5, "错误出口的 iserr() 不是真");
+    if (defer_id != 7)
+        return err(6, "清理体里 err().id 不对");
+    if (strcmp(defer_msg, "boom") != 0)
+        return err(7, "清理体里 err().msg 不对");
+    if (catch_id != 7)
+        return err(8, "err() 把错误槽清掉了，catch 读不到");
+}
+
+test "try 传播时外层 defer 的 err() 读到内层的原始错误" {
+    reset();
+    if (run_outer(0) != 5)
+        return err(1, "正常出口的返回值不对");
+    if (hits != 0 || misses != 1)
+        return err(2, "正常出口的 iserr() 不是假");
+
+    reset();
+    if (run_outer(1) != -1)
+        return err(3, "错误出口没有返回哨兵");
+    if (hits != 1 || misses != 0)
+        return err(4, "错误出口的 iserr() 不是真");
+    if (defer_id != 9 || strcmp(defer_msg, "inner") != 0)
+        return err(5, "try 传播后 err() 读到的不是原始错误");
+    if (catch_id != 9)
+        return err(6, "跨帧传播的错误码不对");
+}
+
+test "嵌套 defer 里的 iserr() 同样正确" {
+    reset();
+    if (run_nested(0) != 0)
+        return err(1, "正常出口的返回值不对");
+    if (hits != 0 || misses != 1 || deep_hits != 0)
+        return err(2, "正常出口的嵌套 iserr() 不是假");
+
+    reset();
+    if (run_nested(1) != -1)
+        return err(3, "错误出口没有返回哨兵");
+    if (hits != 1 || deep_hits != 1)
+        return err(4, "错误出口的嵌套 iserr() 不是真");
+}
+
+test "iserr() 为真的那一次，errdefer 也一定跑" {
+    reset();
+    run_mixed(0);
+    if (strcmp(order, "N") != 0)
+        return err(1, "正常出口的执行顺序不对");
+    reset();
+    run_mixed(1);
+    if (strcmp(order, "eE") != 0)
+        return err(2, "错误出口的执行顺序不对");
+}
+
+test "多个错误出口共用清理链时 iserr() 不会被串味" {
+    reset();
+    if (run_two(0) != 0 || hits != 0 || misses != 1)
+        return err(1, "正常出口的 iserr() 不对");
+    reset();
+    if (run_two(1) != -1 || hits != 1 || misses != 0)
+        return err(2, "第一条错误出口的 iserr() 不对");
+    reset();
+    if (run_two(2) != -1 || hits != 1 || misses != 0)
+        return err(3, "第二条错误出口的 iserr() 不对");
+}
+
+test "块作用域的 defer 正常退出时 iserr() 为假" {
+    reset();
+    if (blk() != 1)
+        return err(1, "块作用域的 iserr() 判断不对");
+}
+
+test "循环里注册的 defer 在错误出口上 iserr() 为真" {
+    reset();
+    if (run_loop(-1) != 0)
+        return err(1, "循环正常结束的返回值不对");
+    if (hits != 0 || misses != 3)
+        return err(2, "循环正常结束时 iserr() 不是全假");
+
+    reset();
+    if (run_loop(1) != -1)
+        return err(3, "循环里的 err 没有返回哨兵");
+    if (hits != 1 || misses != 1)
+        return err(4, "循环错误出口的 iserr() 计数不对");
+}

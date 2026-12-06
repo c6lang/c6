@@ -2828,6 +2828,10 @@ static u8 PA_DECL_INIT_MGD;
 static int PA_IN_DEFER;
 static int PA_DEFER_DEPTH;   /* defer 体的嵌套层数（上限 8） */
 static int PA_DEFER_SITES;   /* 本函数的清理点个数（上限 128） */
+/* `iserr()` 的占位调用符号：清理体在**登记时**就编好了，而"这次出口是不是
+ * 错误路径"要到出口处（defer_emit）才知道。所以先发一条 `IR_CALL` 到这个名字，
+ * defer_emit 发射时把它换成常量 0/1；`err()` 不需要占位，它读运行时的错误槽。 */
+static u32 PA_ISERR_SYM;
 static int PA_RET_EXPR;      /* 正在编 `return` 的操作数（err() 只许在这里） */
 /* 刚编完的那次调用可不可失败：0 = 不是调用，1 = 返回 T!error，2 = 普通函数，
  * 3 = 可失败性看不出来（方法/函数指针调用），4 = 已经被 catch 处理过。 */
@@ -12258,6 +12262,30 @@ static u32 gen_postfix(void)
     if (t->kind == TK_IDENT && TOK_EQ(t, "c6_io") && pa_peek(1)
         && pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "(") && !PA_AWAIT_IO)
         pa_error("c6_io 只能写成 'await c6_io(fd, ev)'");
+    /* c6 的 `iserr()`：当前这次清理请求是不是错误出口——和 errdefer 的判据
+     * 完全一样，只是可以在 defer 体里当普通条件用（`if (iserr()) unlink(p);`）。
+     * 清理体在登记时就编好了，那时还不知道出口走哪条路，所以先发一条占位调用，
+     * 由 defer_emit() 在发射时换成常量 0/1（见 PA_ISERR_SYM）。 */
+    if (t->kind == TK_IDENT && TOK_EQ(t, "iserr") && pa_peek(1)
+        && pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "(")
+        && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT && tok_eq(pa_peek(2), ")")
+        && !(sym_find("iserr", 5) && sym_find("iserr", 5)->is_func)) {
+        u32 iv = 0;
+
+        if (!PA_IN_DEFER)
+            pa_error("'iserr()' can only be used in a 'defer' body");
+        pa_advance();               /* iserr */
+        pa_advance();               /* ( */
+        pa_advance();               /* ) */
+        if (!PA_ISERR_SYM)
+            PA_ISERR_SYM = x64_sym(&X64, "__c6_iserr");
+        iv = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_I32, iv, 0, 0, 0, PA_ISERR_SYM);
+        FN.ops[FN.n - 1].narg = 0;
+        GEN_TY = ty_int();
+        PEND_LVAL = 0;
+        return gen_postfix_ops(iv);
+    }
     /* 如果当前 TU **声明**了一个叫 err 的函数（主机工具的 <err.h> 就是
      * 这样：`void err(int, const char *, ...)`），那就按普通函数调用走，
      * 不当成 c6 的错误构造子（否则 vdso2c/relocs 这类编不过）。 */
@@ -12265,6 +12293,45 @@ static u32 gen_postfix(void)
         && pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "(")
         && !(sym_find("err", 3) && sym_find("err", 3)->is_func)) {
         u32 d = 0;
+
+        /* `err()`（无参数）：错误通道的当前值，只能在 defer 体里读。返回的是
+         * 错误载荷 `{ int id; const char *msg; }`，和 `catch e` 绑定的 `e` 同一个
+         * 形状，所以最常用的写法是 `err().id` / `err().msg`。只读快照，不清槽，
+         * 外面传播中的 try/catch 照常收得到（tests/defer_iserr.c6）。 */
+        if (pa_peek(2) && pa_peek(2)->kind == TK_PUNCT && tok_eq(pa_peek(2), ")")) {
+            u32 eslot = 0;
+            u32 eaddr = 0;
+            u32 eid = 0;
+            u32 emsg = 0;
+
+            if (PA_RET_EXPR) {
+                /* `return err();` 是"原样重抛"的位置：没有这种形式（C16）。
+                 * 保持老的诊断文本，别把 tests/errors/try.c6 挂掉。 */
+                pa_error("'err' requires an error id and a message");
+            } else if (!PA_IN_DEFER) {
+                pa_error("'err()' can only be used in a 'defer' body");
+            }
+            pa_advance();               /* err */
+            pa_advance();               /* ( */
+            pa_advance();               /* ) */
+            eslot = frame_slots_for(16);
+            eaddr = irfn_vreg(&FN);
+            irfn_push(&FN, IR_ADDR, IRT_PTR, eaddr, 0, 0, 0, X64_SLOT(eslot));
+            eid = irfn_vreg(&FN);
+            irfn_push(&FN, IR_CALL, IRT_I32, eid, 0, 0, 0,
+                      x64_sym(&X64, "__tcc_err_id_get"));
+            FN.ops[FN.n - 1].narg = 0;
+            store_conv(eaddr, ty_int(), eid, ty_int());
+            emsg = irfn_vreg(&FN);
+            irfn_push(&FN, IR_CALL, IRT_PTR, emsg, 0, 0, 0,
+                      x64_sym(&X64, "__tcc_err_msg_get"));
+            FN.ops[FN.n - 1].narg = 0;
+            store_conv(gen_addr_off(eaddr, 8), ty_ptr(ty_char()), emsg,
+                       ty_ptr(ty_char()));
+            GEN_TY = ty_errpay();
+            PEND_LVAL = 0;
+            return gen_postfix_ops(eaddr);
+        }
 
         /* 错误只走"返回"这一条路：`err(..)` 写在语句/条件/初始化器里都拦下来
          * （tests/errors/err_usage.c6）。 */
@@ -21410,7 +21477,11 @@ static u32 defer_map_label(u32 *oldl, u32 *newl, int *nl, u32 id)
     return newl[*nl - 1];
 }
 
-static void defer_emit(int idx)
+/* 把第 idx 条清理体重新发一遍。HAVE_MODE 为真时知道这次出口是不是错误路径
+ * （ON_ERROR），`iserr()` 的占位调用就地折成常量；为假（在 defer 体**内部**
+ * 正常结束的嵌套块，发射只是往外层清理体的 IR 里搬）时占位调用原样抄过去，
+ * 留给外层那次真正发射再折。 */
+static void defer_emit(int idx, int have_mode, int on_error)
 {
     u32 oldl[64] = {0};
     u32 newl[64] = {0};
@@ -21421,6 +21492,17 @@ static void defer_emit(int idx)
         IrOp o = DF_OPS[idx][k];
         u8 m = o.op < IRK_N ? IR_LABELS[o.op] : 0;
 
+        /* `iserr()` 的占位：一条 0 实参的 IR_CALL 指向内部符号 __c6_iserr */
+        if (PA_ISERR_SYM && o.op == IR_CALL && o.narg == 0 && o.imm == PA_ISERR_SYM) {
+            if (!have_mode) {
+                irfn_push(&FN, o.op, o.type, o.dst, o.a, o.b, o.c, o.imm);
+                FN.ops[FN.n - 1].narg = o.narg;
+                FN.ops[FN.n - 1].flags = o.flags;
+                continue;
+            }
+            irfn_push(&FN, IR_CONST, IRT_I32, o.dst, 0, 0, 0, on_error ? 1 : 0);
+            continue;
+        }
         if (m & IRF_A)
             o.a = defer_map_label(oldl, newl, &nl, o.a);
         if (m & IRF_B)
@@ -21527,7 +21609,7 @@ static void defer_run(int from_scope, int on_error)
         if (DF_MGD[i] && DF_MSLOT[i] == DF_EXCEPT)
             continue;
         if (on_error || !DF_ERR[i])
-            defer_emit(i);
+            defer_emit(i, 1, on_error);
     }
     PA_IN_DEFER = was_defer;
 }
@@ -21545,7 +21627,7 @@ static void defer_run_pop(int from_scope)
         if (DF_MGD[i] && DF_MSLOT[i] == DF_EXCEPT)
             continue;
         if (!DF_ERR[i])
-            defer_emit(i);
+            defer_emit(i, PA_IN_DEFER ? 0 : 1, 0);
     }
     NDF = i;
 }
@@ -21626,6 +21708,8 @@ typedef struct RetEpi {
     u32 ncl;
     u8  type;          /* IR_RET 的值类型 */
     u8  live;          /* 已经材料化：后续出口直接 jmp */
+    u8  on_error;      /* 这条链是错误出口的（errdefer 也跑） */
+    u8  has_iserr;     /* 链里有 iserr()：不同 on_error 的链不能合并 */
 } RetEpi;
 
 static RetEpi RET_EPI[RET_EPI_MAX];
@@ -21635,11 +21719,26 @@ static u32 NRET_EPI;       /* 已经记下的组数 */
 static u32 NRET_EPI_REC;   /* 已提交快照占掉的清理体槽数 */
 static u32 NRET_EPI_CL;    /* 已提交快照占掉的属性槽数 */
 
+/* 这条清理体里有没有 iserr() 的占位调用。有的话，同一条链在正常出口和错误
+ * 出口上折出来的常量不同，**不能**共用一份尾声（见 ret_epi_same）。 */
+static int site_has_iserr(u32 idx)
+{
+    u32 k = 0;
+
+    if (!PA_ISERR_SYM)
+        return 0;
+    for (k = 0; k < DF_CNT[idx]; k++)
+        if (DF_OPS[idx][k].op == IR_CALL && DF_OPS[idx][k].narg == 0
+            && DF_OPS[idx][k].imm == PA_ISERR_SYM)
+            return 1;
+    return 0;
+}
+
 /* 把"这条 return 要跑的清理计划"抄进池子尾部（未提交），返回链长（IR 条
  * 数，不含最后那条 ret）。计划太大 / 池子不够就返回 0，调用方走老路。
  * 顺序必须和 defer_run(1,on_error) 发的一致：cleanup 属性先（逆序），
  * 再是清理体（逆序）。 */
-static u32 ret_epi_plan(int on_error, u32 *nrecp, u32 *clnp)
+static u32 ret_epi_plan(int on_error, u32 *nrecp, u32 *clnp, int *iserrp)
 {
     u32 cap_rec = RET_EPI_MAX * RET_EPI_REC_MAX;
     u32 cap_cl = RET_EPI_MAX * RET_EPI_CL_MAX;
@@ -21647,6 +21746,7 @@ static u32 ret_epi_plan(int on_error, u32 *nrecp, u32 *clnp)
     u32 ncl = 0;
     u32 len = 0;
     int i = 0;
+    int has_iserr = 0;
 
     i = (int)CL_N;
     while (i > 0 && CL_RECS[i - 1].depth >= 1) {
@@ -21670,11 +21770,14 @@ static u32 ret_epi_plan(int on_error, u32 *nrecp, u32 *clnp)
             return 0;
         RET_EPI_REC[NRET_EPI_REC + nrec].ops = DF_OPS[i];
         RET_EPI_REC[NRET_EPI_REC + nrec].cnt = DF_CNT[i];
+        if (site_has_iserr((u32)i))
+            has_iserr = 1;
         nrec++;
         len += DF_CNT[i];
     }
     *nrecp = nrec;
     *clnp = ncl;
+    *iserrp = has_iserr;
     return len;
 }
 
@@ -21745,6 +21848,7 @@ static void defer_run_ret(int on_error, u32 v, u8 irty)
     u32 minlen = 0;
     u32 g = 0;
     int hit = -1;
+    int has_iserr = 0;
 
     /* 没有清理体（直接 ret），或者返回值是个"空"寄存器（后端本来就不读）：
      * 不合并。 */
@@ -21755,10 +21859,14 @@ static void defer_run_ret(int on_error, u32 v, u8 irty)
     }
     /* void 出口不用为返回值插 MOV，链再短也值得合并 */
     minlen = (irty == IRT_VOID) ? 1 : RET_EPI_MIN;
-    len = ret_epi_plan(on_error, &nrec, &ncl);
+    len = ret_epi_plan(on_error, &nrec, &ncl, &has_iserr);
     if (len >= minlen) {
         for (g = 0; g < NRET_EPI; g++) {
             if (RET_EPI[g].type != irty)
+                continue;
+            /* iserr() 的常量是**按出口**折的：同一条链在正常出口和错误出口
+             * 上行为不同，共用尾声会把其中一条出口的判断折错。 */
+            if (has_iserr && RET_EPI[g].on_error != (u8)(on_error ? 1 : 0))
                 continue;
             if (ret_epi_same(g, nrec, ncl)) {
                 hit = (int)g;
@@ -21791,6 +21899,8 @@ static void defer_run_ret(int on_error, u32 v, u8 irty)
         e->ncl = ncl;
         e->type = irty;
         e->live = 0;
+        e->on_error = (u8)(on_error ? 1 : 0);
+        e->has_iserr = (u8)(has_iserr ? 1 : 0);
         NRET_EPI_REC += nrec;
         NRET_EPI_CL += ncl;
         NRET_EPI++;

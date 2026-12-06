@@ -840,7 +840,7 @@ static const char * const c99_runtime_names[] = {
     "__tcc_err_clear", "__tcc_err_set", "__tcc_err_set_copy",
     "__tcc_err_flag_peek",
     "__tcc_err_flag_get", "__tcc_err_id_get", "__tcc_err_msg_get",
-    "__tcc_error_take", "__tcc_catch_fallthrough",
+    "__tcc_error_take", "__tcc_error_peek", "__tcc_catch_fallthrough",
     /* f"..{expr}.." builder */
     "__c6_fmt_beg", "__c6_fmt_l", "__c6_fmt_s", "__c6_fmt_c", "__c6_fmt_ch",
     "__c6_fmt_sl",
