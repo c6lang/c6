@@ -40,6 +40,15 @@ CMake 只取数值段给 `project(VERSION)`，原串留在 `C6_VERSION_RAW` 给�
    找不到才退到「最后一个动 `VERSION` 的提交」，再退到 tag 注解。
    两者都空时 job 直接失败：`版本提交 <sha> 没有正文，tag 注解也是空的`。
    所以：**把「改了什么、怎么验收的」写进版本提交的正文**，别指望 GitHub 自动生成。
+
+   CI 在 `package` job 的 **Check version identity** 一步硬挡（三个包都会红）：
+   `VERSION` == `C6C_VERSION`、`CHANGELOG.md` 有 `## <VERSION> — ` 段落、
+   `git log HEAD` 里**有一条主题正好是 `c6 <VERSION>` 的提交且正文非空**。
+   注意它扫的是 `HEAD`：tag 运行里 `HEAD` 就是 tag 指向的提交，所以版本提交必须
+   **在 tag 上可达**（通常是 tag 的顶点）。
+   版本提交可以**没有文件改动**（号与 CHANGELOG 在上一条提交里改好了的时候）：
+   `git commit --allow-empty -m "c6 <VERSION>" -m "<发布说明正文>"` 就是合法做法，
+   别为了"让提交有内容"塞无关改动。
 4. tag 打在 `main` 上，且 `main` 已推送：先 `git push origin main`，再 `git push origin vX.Y.Z`。
 5. 同一个版本号只发一次。要改只能删 tag 重推
    （`git tag -d vX && git push origin :refs/tags/vX`），GitHub 上会留下一条旧 Release
@@ -96,8 +105,12 @@ pkgconf 校验），改过安装布局时才需要本地跑。
 
 ```bash
 git add -A && git commit -m "c6 0.6.8" -m "<发布说明正文：改了什么 + 门禁结果>"
+
+# 号与 CHANGELOG 已经在功能提交里改好了时，版本提交只承载"说明"：
+git commit --allow-empty -m "c6 0.6.8" -m "<发布说明正文>"
 ```
 正文会被直接排版成 GitHub Release 的说明，按外面看的读者写，不是给评审看的。
+功能提交仍可用自己的 `feat(...)`/`fix(...)` 主题；**发版说明只看这条 `c6 <版本>`**。
 
 ### 5. 打附注 tag 并推送
 
@@ -126,6 +139,7 @@ gh release view v0.6.8 --json assets --jq '.assets[].name'   # deb / rpm / tar.g
 | 现象 | 原因 / 处理 |
 |---|---|
 | GitHub Release 停在旧版本，CHANGELOG 却是新的 | 没推 tag（或 tag 是轻量/打在别的提交上）。`git ls-remote --tags origin` 对一下，补 `git tag -a` + `git push origin vX` |
+| `package` job 红：`找不到主题为「c6 <ver>」的版本提交` | 版本提交主题写成了描述性标题（`feat: … 发布 0.6.8`）。补一条 `git commit --allow-empty -m "c6 <ver>" -m "<说明>"`，再把 tag 移到它：`git tag -d vX && git push origin :refs/tags/vX && git tag -a vX -m "c6 <ver>" <sha> && git push origin vX`（Release 还没发出时这么做是安全的） |
 | `release` job 报`版本提交 … 没有正文，tag 注解也是空的` | 版本提交正文空、tag 注解只写了短标题。给版本提交补正文（amend 后重推 tag） |
 | Release 标题变成某条提交的标题 | tag 是轻量的，或 tag 注解主题为空。删了重打成附注 tag |
 | 门禁红在 `c6c-check-all` | 先看是不是自举 fixpoint（两遍编译产物不一致）或某个后端 diff，别急着发版 |
