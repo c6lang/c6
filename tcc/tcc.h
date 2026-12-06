@@ -2325,7 +2325,9 @@ static inline void post_sem(TCCSem *p) {
     sem_post(&p->sem);
 }
 #endif
-#define TCC_SEM(s) TCCSem s = {0}
+/* storage class must precede the type: every use is a file-scope static,
+   and `TCCSem static s` is misparsed as implicit-int by some compilers */
+#define TCC_SEM(s) static TCCSem s = {0}
 #define WAIT_SEM wait_sem
 #define POST_SEM post_sem
 #else

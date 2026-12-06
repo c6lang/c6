@@ -438,7 +438,7 @@ static int pm_write_yaml(const PmProject *p, const char *path)
         fprintf(fp, "merge_c6: true   # sources 中多个 .c6 合并为单 TU\n");
     fprintf(fp, "pkg_name: %s\npkg_desc: %s\npkg_license: %s\n",
             p->pkg_name[0] ? p->pkg_name : p->name, p->pkg_desc, p->pkg_license);
-    fprintf(fp, "# install 默认落点；发行版可用 DESTDIR=\$pkgdir c6c install 覆盖\n");
+    fprintf(fp, "# install 默认落点；发行版可用 DESTDIR=$pkgdir c6c install 覆盖\n");
     fprintf(fp, "destdir: %s\nprefix: %s\n", p->destdir, p->prefix);
     fprintf(fp, "dev_flags:\nrelease_flags:\n");
     fprintf(fp, "pkg_formats:\n");
@@ -1767,7 +1767,7 @@ static void pm_mod_cache_store(int idx, u64 key)
 }
 
 /* 后台起一个编译子进程：输出收进每模块日志，避免 N 路并发把终端写花。 */
-static int pm_spawn_bg(char **av, const char *log, int *pid_out)
+static int pm_spawn_bg(const char *const av[], const char *log, int *pid_out)
 {
     int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     int pid = 0;
@@ -1781,7 +1781,7 @@ static int pm_spawn_bg(char **av, const char *log, int *pid_out)
         if (dup2(fd, 1) < 0 || dup2(fd, 2) < 0)
             _exit(127);
         close(fd);
-        execvp(av[0], av);
+        execvp(av[0], (char *const *)av);
         fprintf(stderr, "c6c: 无法执行 %s\n", av[0]);
         _exit(127);
     }
@@ -1797,7 +1797,7 @@ static int pm_spawn_bg(char **av, const char *log, int *pid_out)
 static int pm_mod_launch(const PmProject *p, const char *self, int release,
                          int idx, int *pid)
 {
-    char *av[PM_MAX_ARGS] = {(char *)0};
+    const char *av[PM_MAX_ARGS] = {(char *)0};
     char ifarg[PM_PATH + 32] = {0};
     char stage[PM_PATH] = {0};
     char srcdir[PM_PATH] = {0};
@@ -2073,7 +2073,7 @@ static int pm_mod_rt_obj(const PmProject *p, const char *self,
 static int pm_mod_link(const PmProject *p, const char *self, int release,
                        int force, const int *order, int n)
 {
-    char *av[PM_MAX_ARGS] = {(char *)0};
+    const char *av[PM_MAX_ARGS] = {(char *)0};
     char rt[PM_PATH] = {0};
     int x = 0, i = 0, rc = 0;
     if (!force && pm_mod_link_fresh(p, order, n)) {
@@ -2102,7 +2102,7 @@ static int pm_mod_link(const PmProject *p, const char *self, int release,
     for (i = 0; i < n && x + 1 < PM_MAX_ARGS; i++)
         av[x++] = PM_MODS.m[order[i]].obj;
     av[x] = (char *)0;
-    rc = pm_spawn(av);
+    rc = pm_spawn((char **)av);
     if (rc != 0)
         fprintf(stderr, "c6c: build --modules: 链接 %s 失败（退出 %d）\n",
                 p->out, rc);

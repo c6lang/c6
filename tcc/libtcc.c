@@ -76,7 +76,7 @@
 
 /* XXX: get rid of this ASAP (or maybe not) */
 ST_DATA struct TCCState *tcc_state = 0;
-TCC_SEM(static tcc_compile_sem);
+TCC_SEM(tcc_compile_sem);
 /* an array of pointers to memory to be free'd after errors */
 ST_DATA void** stk_data = 0;
 ST_DATA int nb_stk_data = 0;
@@ -346,7 +346,7 @@ struct mem_debug_header {
 
 typedef struct mem_debug_header mem_debug_header_t;
 
-TCC_SEM(static mem_sem);
+TCC_SEM(mem_sem);
 static mem_debug_header_t *mem_debug_chain;
 static unsigned mem_cur_size;
 static unsigned mem_max_size;

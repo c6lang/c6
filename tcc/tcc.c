@@ -638,11 +638,6 @@ static int c6_run_ub(int argc, char **argv)
 int main(int argc, char **argv)
 {
     TCCState *s = 0, *s1 = 0;
-#ifdef C6_EXT
-    /* `c6 --ub 文件.c6`：直接跑 UB 检查，不编译 */
-    if (argc > 1 && (!strcmp(argv[1], "--ub") || !strcmp(argv[1], "-fub")))
-        return c6_run_ub(argc - 2, argv + 2);
-#endif
     int ret = 0, opt = 0, n = 0, t = 0, done = 0;
 #ifdef TCC_TARGET_TEXT_OUT
     int out_dir = 0;
@@ -652,6 +647,11 @@ int main(int argc, char **argv)
     int argc0 = argc;
     char **argv0 = argv;
     FILE *ppfp = NULL;
+#ifdef C6_EXT
+    /* `c6 --ub 文件.c6`：直接跑 UB 检查，不编译 */
+    if (argc > 1 && (!strcmp(argv[1], "--ub") || !strcmp(argv[1], "-fub")))
+        return c6_run_ub(argc - 2, argv + 2);
+#endif
 
 
 
