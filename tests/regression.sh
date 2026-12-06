@@ -562,7 +562,7 @@ std-mesh)
 
 std-https)
   mkdir -p "$C6_OUT"
-  "$C6_CC" -B "$C6_TCC_DIR" -I . -o $C6_OUT/stdhttps examples/stdhttps.c6 std/core/types.c6 std/text/str.c6 std/core/bits.c6 std/encoding/sha256.c6 std/encoding/hkdf.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/net/tlskdf.c6 std/net/tlsrec.c6 std/net/https.c6 std/net/httpsa.c6 std/os/time.c6 std/async/abench.c6
+  "$C6_CC" -B "$C6_TCC_DIR" -I . -o $C6_OUT/stdhttps examples/stdhttps.c6 std/core/types.c6 std/text/str.c6 std/core/bits.c6 std/encoding/sha256.c6 std/encoding/hkdf.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/encoding/aead.c6 std/encoding/aes.c6 std/net/tlskdf.c6 std/net/tlsrec.c6 std/net/https.c6 std/net/httpsa.c6 std/os/time.c6 std/async/abench.c6
   $C6_OUT/stdhttps
   ;;
 
@@ -922,9 +922,10 @@ stdtest)
   std/data/ply.c6) deps="std/text/str.c6" ;;
   std/data/mtl.c6) deps="std/text/str.c6" ;;
   std/net/tlskdf.c6) deps="std/text/str.c6 std/core/bits.c6 std/encoding/sha256.c6 std/encoding/hkdf.c6" ;;
-  std/net/tlsrec.c6) deps="std/text/str.c6 std/core/bits.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6" ;;
-  std/net/https.c6) deps="std/text/str.c6 std/core/bits.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/net/tlsrec.c6" ;;
-  std/net/httpsa.c6) deps="std/text/str.c6 std/core/bits.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/net/tlsrec.c6" ;;
+  std/net/tlsrec.c6) deps="std/text/str.c6 std/core/bits.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/encoding/aead.c6 std/encoding/aes.c6" ;;
+  std/net/https.c6) deps="std/text/str.c6 std/core/bits.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/encoding/aead.c6 std/encoding/aes.c6 std/net/tlsrec.c6" ;;
+  std/net/httpsa.c6) deps="std/text/str.c6 std/core/bits.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/encoding/aead.c6 std/encoding/aes.c6 std/net/tlsrec.c6" ;;
+  std/net/tlsclient.c6) deps="std/net/tcp.c6 std/net/tlsrec.c6 std/net/quictls.c6 std/net/x25519.c6 std/net/tlskdf.c6 std/encoding/sha256.c6 std/encoding/random.c6 std/encoding/hkdf.c6 std/encoding/aes.c6 std/encoding/aead.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/core/bits.c6 std/text/str.c6 std/data/x509.c6 std/encoding/asn1.c6" ;;
   std/async/abench.c6) deps="std/text/str.c6 std/os/time.c6" ;;
   std/async/abudget.c6) deps="std/text/str.c6 std/os/time.c6" ;;
   std/async/agroup.c6) deps="std/text/str.c6 std/async/aio.c6" ;;
