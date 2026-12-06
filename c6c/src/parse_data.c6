@@ -1,0 +1,2694 @@
+/* parse_data.c6 —— 由 parse.c6（28,889 行）拆出的第 15 段，原文件行 26199–28889。
+ * 内容：数据段重定位 / 一次编译公共前半段（pa_setup）/ 多 TU 驱动。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+/* ---------- 数据段重定位 ----------
+ * 全局指针初始化器可能是"某个函数/全局的地址"，解析到这里时它的 VA 还没定
+ * （函数甚至还没编译），所以先记 (数据偏移, 符号, 加数) 的三元组，等布局完成
+ * 再回填。
+ *
+ * 加数是 C99 6.6p9 里那个"整数常量偏移"：`int *p = A + 2;`、`&s.m`、
+ * `&a[3].x` 都是"符号地址 + 常量"，落地时只有一条重定位——三个后端
+ * （native / C99 / LLVM）都按这一份记录算地址，不必各写一遍。 */
+/* 每个 `.o` 的数据段重定位上限。原来 4096，内核里带 tracepoint 的目标
+ * （include/trace/trace_events.h）单个 .o 就有上万个，内核目标与用户态
+ * 一视同仁地按 262144 开（5 个数组 × 4~8 字节 ≈ 6 MB 静态区，可接受）。 */
+#define DFIX_MAX 262144
+static u32 DFIX_OFF[DFIX_MAX];
+static u32 DFIX_SYM[DFIX_MAX];
+static i64 DFIX_ADD[DFIX_MAX];
+/* 每条数据重定位所属**全局对象的起始 DATA_IMG 偏移**（0xFFFFFFFF = 未知）。
+ * 归属判定必须用"这个全局是谁"，不能用"偏移落在谁的区间里"——具名段对象的
+ * 初始化字节先在 DATA_IMG 里暂存一份，大对象（initramfs 的 actions[8192]）
+ * 的暂存区会把后面普通静态变量的偏移包住，按区间判就会判错。 */
+static u32 DFIX_BASE[DFIX_MAX];
+/* 属于 `.data..percpu` 的 fixup：出 .o 时要发到 `.rela.data..percpu`，
+ * 而不是 `.rela.data`（两者的偏移空间是两套）。 */
+static u8 DFIX_PCPU[DFIX_MAX];
+static u32 NDFIX;
+/* `.data..percpu` 专用的数据重定位表。不能和 DFIX 混在一起：DFIX 的
+ * 偏移是 DATA_IMG 空间，percpu 的是段内偏移，两套空间会互相"覆盖区间"
+ * 误删（`data_fixup_drop_range` 按偏移删，percpu 的 8 会被普通全局的
+ * [0,52) 覆盖操作顺手删掉）。 */
+#define PCPU_FIX_MAX 8192
+static u32 PCPU_FIX_OFF[PCPU_FIX_MAX];
+static u32 PCPU_FIX_SYM[PCPU_FIX_MAX];
+static i64 PCPU_FIX_ADD[PCPU_FIX_MAX];
+static u32 NPCPU_FIX;
+/* percpu 全局初始化器暂存：解析期只会往 DATA_IMG 写，解析完由
+ * gen_one_global() 拷进 PERCPU_IMG。 */
+static u32 PCPU_STAGE;
+static u32 PCPU_OFF;
+static u32 PCPU_SZ;
+static u32 PCPU_DFIX0;
+
+/* 数据段里 `&&label` 的重定位：地址要等代码段起点定下来才能算，所以先记
+ * （数据段偏移，函数序号，标签 id），最后统一补。 */
+#define CODE_LBL_MAX 4096
+static u32 CLBL_OFF[CODE_LBL_MAX];
+static u32 CLBL_FN[CODE_LBL_MAX];
+static u32 CLBL_LBL[CODE_LBL_MAX];
+static u32 NCLBL;
+
+static void code_lbl_fixup_add(u32 data_off, u32 fnseq, u32 lbl)
+{
+    if (NCLBL >= CODE_LBL_MAX) {
+        pa_error("数据段里的 &&标号 太多（上限 %d）", CODE_LBL_MAX);
+        return;
+    }
+    CLBL_OFF[NCLBL] = data_off;
+    CLBL_FN[NCLBL] = fnseq;
+    CLBL_LBL[NCLBL] = lbl;
+    NCLBL++;
+}
+
+/* 两遍发射的第二节：TU 解析完、IR 全缓存好后，从全局根沿 IR_CALL 引用图
+ * 算可达集，只发射 live 函数。死函数根本不生成字节——.text 从根上只有
+ * 可达代码，不需要出 .o 后搬字节（那会因为拍死的 rel32 分支而错位）。 */
+static void pa_emit_deferred(void)
+{
+    u32 *sym2def = NULL;
+    u32 *work = NULL;
+    u32 nwork = 0;
+    u32 wi = 0;
+    u32 i = 0;
+    u32 k = 0;
+    u32 nemit = 0;
+
+    if (!NDEF)
+        return;
+    sym2def = (u32 *)calloc(X64.nsym ? X64.nsym : 1, sizeof(u32));
+    work = (u32 *)calloc(NDEF ? NDEF : 1, sizeof(u32));
+    if (!sym2def || !work) {
+        free(sym2def);
+        free(work);
+        return;
+    }
+    for (i = 0; i < NDEF; i++)
+        sym2def[DEF_FNS[i].sym] = i + 1;    /* 0 = 不在缓存里 */
+
+    /* 根集：全局函数（外部可能调用）+ ctor/dtor + 数据里引用的函数符号。
+     * 带别名（`__attribute__((alias))` 或方法别名）的函数也要算：
+     * `SYSCALL_DEFINE` 生成的 do_sys_* 是 static，但它有全局别名 __x64_sys_*
+     * （system call table 通过它引用）。别名存在即意味着外部可见入口，
+     * 目标函数必须发射，否则 alias_apply 接不上、链接期 undefined。 */
+    for (i = 0; i < NDEF; i++) {
+        DefFn *d = &DEF_FNS[i];
+
+        if (!d->is_static)
+            d->emitted = 1;
+    }
+    for (i = 0; i < NCTOR; i++)
+        if (CTORS[i] < X64.nsym && sym2def[CTORS[i]])
+            DEF_FNS[sym2def[CTORS[i]] - 1].emitted = 1;
+    for (i = 0; i < NDTOR; i++)
+        if (DTORS[i] < X64.nsym && sym2def[DTORS[i]])
+            DEF_FNS[sym2def[DTORS[i]] - 1].emitted = 1;
+    for (i = 0; i < NDFIX; i++) {
+        u32 ds = DFIX_SYM[i];
+
+        if (ds >= X64.nsym)
+            continue;
+        if (sym2def[ds]) {
+            DEF_FNS[sym2def[ds] - 1].emitted = 1;
+        } else if (!X64.sym[ds].defined && X64.sym[ds].name && X64.sym[ds].name[0]) {
+            /* 数据段函数指针（如 thermal_genl_cmd[] 中的 static 函数）可能
+             * 指向前向声明的符号 id，与定义的符号 id 不同 → sym2def 落空
+             * → 定义被 DCE 剔除 → 链接期 undefined。同 TU 内 static 函数名
+             * 唯一，按名字/后缀兜底标记（与 IR_CALL 的兜底一致）。 */
+            u32 di = 0;
+            const char *dn = NULL;
+
+            for (di = 0; di < NDEF; di++) {
+                DefFn *dd = &DEF_FNS[di];
+
+                if (!dd->is_static || !dd->sym || dd->sym >= X64.nsym)
+                    continue;
+                dn = X64.sym[dd->sym].name;
+                if (dn && !dd->emitted
+                    && (strcmp(dn, X64.sym[ds].name) == 0
+                        || (strlen(dn) > strlen(X64.sym[ds].name)
+                            && strcmp(dn + strlen(dn) - strlen(X64.sym[ds].name),
+                                      X64.sym[ds].name) == 0)))
+                    dd->emitted = 1;
+            }
+        }
+    }
+    for (i = 0; i < NCLBL; i++)
+        if (CLBL_FN[i] < NDEF)
+            DEF_FNS[CLBL_FN[i]].emitted = 1;
+    /* 全局 alias 的目标必须发射：SYSCALL_DEFINE0 的 __x64_sys_gettid 是
+     * __do_sys_gettid 的 alias（纯声明无函数体），system call table 跨 TU
+     * 引用。只有 ALIAS_FROM 登记的 __attribute__((alias)) 才算外部入口；
+     * 普通方法别名（首形参指针自动生成的 pt_regs___*）不是外部入口，
+     * 不能当根——否则几千个死函数被误留。 */
+    for (k = 0; k < NALIAS; k++) {
+        u32 as = x64_sym(&X64, ALIAS_FROM[k]);
+
+        if (as >= X64.nsym || X64.sym[as].is_static)
+            continue;
+        for (i = 0; i < NDEF; i++) {
+            DefFn *d = &DEF_FNS[i];
+            const char *an = NULL;
+
+            if (d->alias_sym && d->alias_sym < X64.nsym) {
+                an = X64.sym[d->alias_sym].name;
+                if (an && strcmp(an, ALIAS_TO[k]) == 0)
+                    d->emitted = 1;
+            }
+            /* 纯 alias 声明（`int f() __attribute__((alias("g")));`）没有函数体，
+             * 目标 g 是普通 static 定义、自身没有 alias_sym，上面的匹配接不住。
+             * g 只经别名在数据数组里被引用、无直接 call 边 → 两遍 DCE 把它剔除
+             * → alias_apply 报「未定义的符号 g」→ 链接期 undefined（内核
+             * drivers/thermal/thermal_netlink.c 的 thermal_genl_event_tz_* 即此形）。
+             * 按目标自身名字（含 TU 名前缀后缀）兜底标记。 */
+            if (d->sym < X64.nsym) {
+                const char *dn = X64.sym[d->sym].name;
+                u32 tl = strlen(ALIAS_TO[k]);
+
+                if (dn && ((strcmp(dn, ALIAS_TO[k]) == 0)
+                           || (strlen(dn) > tl
+                               && strcmp(dn + strlen(dn) - tl, ALIAS_TO[k]) == 0)))
+                    d->emitted = 1;
+            }
+        }
+    }
+    for (i = 0; i < NDEF; i++)
+        if (DEF_FNS[i].emitted)
+            work[nwork++] = i;
+
+    /* 传递闭包：live 函数体里的 IR_CALL 目标也 live。 */
+    while (wi < nwork) {
+        DefFn *d = &DEF_FNS[work[wi++]];
+        IrFn *f = &d->ir;
+
+        for (i = 0; i < f->n; i++) {
+            u32 t = 0;
+
+            if (f->ops[i].op == IR_CALL) {
+                t = f->ops[i].imm;
+            } else if (f->ops[i].op == IR_ADDR && (f->ops[i].flags & 2)) {
+                /* 函数指针：cmp_ex_search 作为 bsearch(..., cmp) 的参数被
+                 * `addr [f2] #sym` 取地址，并非 IR_CALL。只看 IR_CALL 会把
+                 * 这类函数当死代码不发射 → 链接后符号为 0 → 间接调用跳 0
+                 * 崩溃（early_fixup_exception → search_extable → bsearch）。
+                 * flags&2 表示 imm 是符号 id；sym2def 只对函数 def 非 0，
+                 * 数据/字符串符号自动跳过。 */
+                t = f->ops[i].imm;
+            } else {
+                continue;
+            }
+            if (t < X64.nsym && sym2def[t] && !DEF_FNS[sym2def[t] - 1].emitted) {
+                DEF_FNS[sym2def[t] - 1].emitted = 1;
+                if (nwork < NDEF)
+                    work[nwork++] = sym2def[t] - 1;
+            } else if (t < X64.nsym && !sym2def[t] && !X64.sym[t].defined
+                       && X64.sym[t].name && X64.sym[t].name[0]) {
+                /* 前向声明（`static bool f();`）与后面的定义可能落成不同的
+                 * 符号 id：调用点指向前者（UND），sym2def 只登记后者，直接
+                 * 映射落空 → 定义被当死函数剔除 → 链接后符号为 UND、调用
+                 * 解析成 0 #PF（内核 mm/page_alloc.c 的 page_contains_unaccepted
+                 * 即此形）。同一 TU 里 static 函数名唯一，按名字兜底标记。 */
+                u32 di = 0;
+
+                for (di = 0; di < NDEF; di++) {
+                    DefFn *dd = &DEF_FNS[di];
+                    const char *dn = NULL;
+
+                    if (!dd->is_static || !dd->sym || dd->sym >= X64.nsym)
+                        continue;
+                    dn = X64.sym[dd->sym].name;
+                    /* static 函数可能被冠以 TU 名前缀（page_page_contains_unaccepted
+                     * 与引用点 page_contains_unaccepted 同址），故用后缀匹配。 */
+                    if (dn && !dd->emitted
+                        && (strcmp(dn, X64.sym[t].name) == 0
+                            || (strlen(dn) > strlen(X64.sym[t].name)
+                                && strcmp(dn + strlen(dn) - strlen(X64.sym[t].name),
+                                          X64.sym[t].name) == 0))) {
+                        dd->emitted = 1;
+                        if (nwork < NDEF)
+                            work[nwork++] = di;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 按缓存顺序发射 live 函数（保持 clabel fnseq 语义稳定）。 */
+    for (i = 0; i < NDEF; i++) {
+        DefFn *d = &DEF_FNS[i];
+
+        if (!d->emitted)
+            continue;
+        x64_compile(&X64, &d->ir, d->sym);
+        if (d->alias_sym && !X64.sym[d->alias_sym].defined) {
+            x64_alias_idx(&X64, d->alias_sym, d->sym);
+            pa_weak_module_alias(d->alias_sym);
+        }
+        nemit++;
+    }
+    fprintf(stderr, "c6c: 两遍发射：缓存 %u 函数，发射 %u（剔除 %u 死函数）\n",
+            NDEF, nemit, NDEF - nemit);
+    free(sym2def);
+    free(work);
+}
+
+static void data_fixup_drop_range(u32 lo, u32 hi)
+{
+    u32 i = 0;
+    u32 k = 0;
+
+    for (i = 0; i < NDFIX; i++) {
+        if (DFIX_OFF[i] >= lo && DFIX_OFF[i] < hi)
+            continue;
+        DFIX_OFF[k] = DFIX_OFF[i];
+        DFIX_SYM[k] = DFIX_SYM[i];
+        DFIX_ADD[k] = DFIX_ADD[i];
+        DFIX_BASE[k] = DFIX_BASE[i];
+        k++;
+    }
+    NDFIX = k;
+}
+
+static void data_fixup_add_ex(u32 data_off, u32 sym, i64 add)
+{
+    if (NDFIX >= DFIX_MAX) {
+        pa_error("数据段重定位太多（上限 %d）", DFIX_MAX);
+        return;
+    }
+    DFIX_OFF[NDFIX] = data_off;
+    DFIX_SYM[NDFIX] = sym;
+    DFIX_ADD[NDFIX] = add;
+    DFIX_BASE[NDFIX] = INIT_BASE_OK ? INIT_GOFF : 0xFFFFFFFFu;
+    NDFIX++;
+}
+
+static void data_fixup_add(u32 data_off, u32 sym)
+{
+    data_fixup_add_ex(data_off, sym, 0);
+}
+
+/* C99 后端的数据段：一块字节数组 + 初始化函数里补重定位 */
+static void c99_emit_data(void)
+{
+    FILE *f = C99_OUT;
+    u32 i = 0;
+    u32 last = 0;
+    u32 part = 0;
+    u32 cnt = 0;
+
+    for (i = 0; i < DATA_IMG.n; i++)
+        if (DATA_IMG.p[i])
+            last = i + 1;
+    /* 单个函数里塞几万条 D[i]=v 会让 wasm 编译器报
+     * `local count too large`（LLVM 把每条语句的临时值算成局部变量）。
+     * 按每 500 个非零字节拆一个函数；主函数依次调用。 */
+    for (i = 0; i < last; i++) {
+        if (!DATA_IMG.p[i])
+            continue;
+        if (cnt == 0) {
+            if (part)
+                fprintf(f, "}\n\n");
+            fprintf(f, "static void c6c_init_data_%u(void)\n{\n", part);
+            part++;
+        }
+        fprintf(f, "  D[%u] = %u;\n", i, (unsigned)DATA_IMG.p[i]);
+        cnt++;
+        if (cnt == 500)
+            cnt = 0;
+    }
+    if (part)
+        fprintf(f, "}\n\n");
+    fprintf(f, "static void c6c_init_data(void)\n{\n");
+    for (i = 0; i < part; i++)
+        fprintf(f, "  c6c_init_data_%u();\n", i);
+    for (i = 0; i < NDFIX; i++) {
+        char sn[256] = {0};
+
+        c99_sym(DFIX_SYM[i], sn, sizeof(sn));
+        /* 加数是解析期算好的字节偏移（`A + 2` / `&s.m`），直接折进地址里 */
+        if (X64.sym[DFIX_SYM[i]].is_data)
+            fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %d));\n",
+                    DFIX_OFF[i],
+                    (int)((i64)(X64.sym[DFIX_SYM[i]].off - (u32)ELF_HDR) + DFIX_ADD[i]));
+        else
+            fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)((char *)&%s + %d));\n",
+                    DFIX_OFF[i], sn, (int)DFIX_ADD[i]);
+    }
+    for (i = 0; i < C99_NRL; i++)
+        fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %u));\n", C99_RLOFF[i],
+                C99_RLTGT[i]);
+    fprintf(f, "}\n\n");
+}
+
+static void data_fixups_apply(void)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NDFIX; i++) {
+        u64 va = (u64)X64.sym[DFIX_SYM[i]].va + (u64)DFIX_ADD[i];
+        u32 k = 0;
+
+        for (k = 0; k < 8; k++)
+            DATA_IMG.p[DFIX_OFF[i] + k] = (u8)(va >> (8 * k));
+    }
+}
+
+/* 具名段登记：对象字节留在 DATA_IMG（初值照旧写），出 .o 时由 obj.c6
+ * 把切片复制到独立段、把段内重定位分发到 `.rela<段名>`。
+ * 以前只有"普通全局定义"那一条路登记，`char s[] = "…"` 的字符串专用
+ * 早退路径漏了，于是 `static const char __setup_str_x[] __section(
+ * ".init.rodata") = "console"` 落进 .data（.init.rodata 段空着），
+ * `.init.setup` 表里的 str 指针就没有落脚点（docs 584）。 */
+static void named_sec_data_register(int in_named, u32 symidx, u32 goff, u32 sz,
+                               u32 align)
+{
+    u32 base = 0;
+
+    if (in_named < 0 || in_named >= (int)C6C_NAMED_MAX)
+        return;
+    if (!align)
+        align = 1;
+    /* 段的 sh_addralign 取段内对象对齐的最大值。不设就一直是 1，链接器
+     * 于是把 `.data..ro_after_init` 这种段摆到奇数地址上——里面全是 8
+     * 字节指针，符号落在 addr≡7(mod 8) 的地方（docs 585）。 */
+    named_sec_set_align(in_named, align);
+    /* 同一具名段可以有多个对象：按对齐依次排进段镜像，各记各的段内偏移
+     * （以前直接覆盖 NAMED_OFF/NAMED_SZ，一个 TU 只有最后一个对象真的进
+     * 了段，__setup 表只剩一条）。 */
+    base = NAMED_SZ[in_named];
+    if (base)
+        base = (base + align - 1) / align * align;
+    X64.sym[symidx].named_sec = (u8)(in_named + 1);
+    X64.sym[symidx].nsec_off = base;
+    X64.sym[symidx].nsec_size = sz;
+    NAMED_SZ[in_named] = base + sz;
+    if (base == 0)
+        NAMED_OFF[in_named] = goff;
+}
+
+/* 一个全局变量（声明已解析完类型和名字） */
+static void gen_one_global_inner(u32 ty, Declarator *d)
+{
+    Sym *s = NULL;
+    u32 sz = 0;
+    int was_inc = 0;
+    int was_big = 0;
+    int ate_eq = 0;      /* `[] = {…}` 那条路已经把 `=` 吃掉、把体重新压回源栈了 */
+    u32 was_min = 0;     /* 收缩时不许低于这个长度（前面那条声明写死了长度时用） */
+    u32 goff = 0;        /* 分配好的数据段偏移；初始化器解析期间符号表可能搬家 */
+    u32 gal = 8;         /* 这次分配的（含 __aligned 提升后的）对齐，BSS 要用同一份 */
+    int in_percpu = 0;
+    int in_named = -1;
+
+    /* 段属性在 parse_typespec 的 skip_attributes 里被记下；这里立即取走并清零，
+     * 免得 extern 声明的早退路径把标志漏给下一个全局声明。 */
+    in_percpu = PA_IN_PERCPU;
+    PA_IN_PERCPU = 0;
+    in_named = PA_NAMED_SEC;
+    PA_NAMED_SEC = -1;
+    /* 块作用域（函数内）的 static 局部永远进 .data/.bss，不能继承外层函数的
+     * 具名段：`noinstr` 函数带 `.noinstr.text` 属性，那个段是可执行只读段，
+     * 把 static 存储发进去，等 mark_rodata_ro 之后一写就 Oops。
+     * 内核里已经有三处踩到：get_stack_info.10、pt_regs_nr.13、
+     * __sysvec_error_interrupt.26（都落在 .noinstr.text）。 */
+    if (SCOPE && SCOPE->up)
+        in_named = -1;
+    /* 数据定义不能落进**可执行**的具名段：`__init`/`noinstr` 之类的段属性
+     * 属于函数，但属性解析是独立的，函数定义不"消费"它，于是下一个全局
+     * 数据定义会继承过来。内核里已踩两处：
+     *   - DEFINE_PER_CPU(storm_desc) 继承 .noinstr.text（percpu off 还会把
+     *     DATA_IMG 头部字面量池拷进去）；
+     *   - struct console early_dbgp_console 继承 .init.text（"earlydbg" 字符串
+     *     落在代码段里），objtool 反汇编到就报 can't decode instruction。 */
+    if (in_named >= 0) {
+        int nsf = 0;
+
+        if (named_sec_flags(in_named, &nsf) & 0x4u)   /* SHF_EXECINSTR */
+            in_named = -1;
+    }
+
+    if (!d->name)
+        return;
+    /* 文件作用域的**函数类型**声明：`typeof(fn) v;`、`typedef typeof(fn) fnt;
+     * fnt other;` 里那个 `other`。
+     *
+     * C 里函数类型的对象根本不存在，这种声明只能按函数声明处理（GCC 也是
+     * 这么做的）。不认的话它会被当成普通变量登记，于是后面
+     * `(&other)(args)` 就报"这里要 ';'"——内核 arch/x86/include/asm/bug.h
+     * 的 static_call_mod() 展开成
+     *     ( { ( &__SCT__WARN_trap) ; } ) ( args )
+     * 而 extern typeof(__WARN_trap) __SCT__WARN_trap; 正是这个形态
+     * （实测：panic.c / fork.c / slub.c 等每一个 TU 都卡在这一行）。 */
+    if (ty_is_func(ty)) {
+        const char *fm = arena_strndup(&A_main, d->name, d->nlen);
+        Sym *ffs = sym_find(fm, d->nlen);
+
+        if (!ffs) {
+            ffs = sym_add(fm, d->nlen, ty, SC_GLOBAL);
+            ffs->is_func = 1;
+            ffs->val = (i64)x64_sym(&X64, emit_name(fm));
+        }
+        if (pa_accept_ch('=')) {
+            if (pa_is_ch('{'))
+                skip_init_list();
+            else
+                init_skip_value();
+        }
+        return;
+    }
+    /* 数据别名：`extern typeof(x) y __attribute__((alias("x")));`
+     * （arch/x86 的 `PI_ALIAS(gdt_page)` 就是它）。以前这里被当成一个新
+     * 变量定义，`__pi_gdt_page` 于是在 `.data` 里拿到一份 4 KB 副本，
+     * 早期 `lgdt` 装的是副本地址、`mov %ds` 直接 #GP（docs 580）。
+     * 别名的值和段完全由目标决定，靠 alias_apply() 在收尾时接上。 */
+    if (SAW_ALIAS) {
+        const char *tgt = SAW_ALIAS;
+
+        SAW_ALIAS = NULL;
+        s = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
+        s->val = (i64)x64_data_sym(&X64, s->name, 0);
+        alias_register(s->name, tgt);
+        return;
+    }
+    /* c6：文件作用域的对象也是"定义"，一样要写初始化器。`static`/`extern`
+     * 例外：前者本来就落在数据段里（0），后者只是引用。 */
+    if (in_c6_tu() && !PA_TMPL_BODY && !PA_SIG_ONLY && !PA_STATIC && !PA_EXTERN && !ty_is_func(ty)
+        && !pa_is_ch('=') && !pa_is_ch('{'))
+        pa_error("variable '%s' must be initialized",
+                 arena_strndup(&A_main, d->name, d->nlen));
+    if (ty_is_array(ty) && ty_array_n(ty) == 0 && pa_is_ch('=')
+        && pa_peek(1)->kind == TK_STR) {
+        /* `char s[] = "…"`（可能带相邻字面量拼接）：先把数据段写出来才知道
+         * 元素个数，所以顺序反过来——先取字符串，再定类型、再登记符号。 */
+        u32 off = 0;
+        u32 n = 0;
+
+        pa_advance();                  /* 吃掉 '=' */
+        off = str_lit_data();
+        n = STR_LIT_N + 1;
+        ty = ty_array(ty_target(ty), n);
+        s = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
+        {
+            u32 al2 = ty_align_of(ty);
+            if ((u32)DECL_ALIGN_REQ > al2) al2 = (u32)DECL_ALIGN_REQ;
+            if (al2 > GLOB_MAX_ALIGN) GLOB_MAX_ALIGN = al2;
+            s->goff = data_alloc(ty_size(ty), al2);
+        }
+        s->val = (i64)x64_data_sym(&X64, s->name, ELF_HDR + s->goff);
+        /* `static const char x[] = "lit"`（内核里极常见）走这条字符串专用路，
+         * 提前 return 不会经过下面 22887 的文件作用域 static 分支——漏设
+         * STB_LOCAL，两个 TU 的同名 static 表就 multiple definition。 */
+        if (SCOPE && !SCOPE->up && PA_STATIC) {
+            s->is_static = 1;
+            X64.sym[(u32)s->val].is_static = 1;
+        }
+        X64.sym[(u32)s->val].size = ty_size(ty);
+        named_sec_data_register(in_named, (u32)s->val, s->goff, ty_size(ty),
+                           ty_align_of(ty));
+        memcpy(DATA_IMG.p + s->goff, DATA_IMG.p + off,
+               (size_t)ty_size(ty) < (size_t)(WIDE_LIT ? n * 4 : n)
+               ? (size_t)ty_size(ty) : (size_t)(WIDE_LIT ? n * 4 : n));
+        return;
+    }
+    if (ty_is_array(ty) && ty_array_n(ty) == 0 && pa_is_ch('=')
+        && pa_peek(1)->kind == TK_PUNCT && TOK_EQ(pa_peek(1), "{")
+        && pa_peek(2)->kind == TK_STR
+        && !ty_is_ptr(ty_target(ty)) && ty_size(ty_target(ty)) == 1) {
+        /* `char s[] = { "abc" };`：长度按字面量定（C99 6.7.8p22），不是按
+         * 花括号体里的**条数**。body_capture 数出来是 1 条，于是数组被开成
+         * 1 个字符，`static char joined[] = { "file\npipe" "\nsocket" };`
+         * 只剩首字节（内核 fs/coredump.c 的 core_modes[] 正是这个形状）。 */
+        u32 k2 = 2;
+        u32 off = 0;
+        u32 n = 0;
+
+        while (pa_peek(k2)->kind == TK_STR)
+            k2++;
+        if (pa_peek(k2)->kind == TK_PUNCT && TOK_EQ(pa_peek(k2), "}")) {
+            pa_advance();              /* 吃掉 '=' */
+            pa_advance();              /* 吃掉 '{' */
+            off = str_lit_data();
+            n = STR_LIT_N + 1;
+            ty = ty_array(ty_target(ty), n);
+            s = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
+            {
+            u32 al2 = ty_align_of(ty);
+            if ((u32)DECL_ALIGN_REQ > al2) al2 = (u32)DECL_ALIGN_REQ;
+            if (al2 > GLOB_MAX_ALIGN) GLOB_MAX_ALIGN = al2;
+            s->goff = data_alloc(ty_size(ty), al2);
+        }
+            s->val = (i64)x64_data_sym(&X64, s->name, ELF_HDR + s->goff);
+            if (SCOPE && !SCOPE->up && PA_STATIC) {
+                s->is_static = 1;
+                X64.sym[(u32)s->val].is_static = 1;
+            }
+            X64.sym[(u32)s->val].size = ty_size(ty);
+            named_sec_data_register(in_named, (u32)s->val, s->goff, ty_size(ty),
+                               ty_align_of(ty));
+            memcpy(DATA_IMG.p + s->goff, DATA_IMG.p + off,
+                   (size_t)ty_size(ty) < (size_t)(STR_LIT_ESZ * n)
+                   ? (size_t)ty_size(ty) : (size_t)(STR_LIT_ESZ * n));
+            pa_expect_ch('}');
+            return;
+        }
+    }
+    if (ty_is_array(ty) && ty_array_n(ty) == 0 && pa_is_ch('=')) {
+        was_inc = 1;
+        Tok *nx = pa_peek(1);
+
+        if (nx->kind == TK_STR)
+            ty = ty_array(ty_target(ty), (u32)(nx->len > 1 ? nx->len - 1 : 1));
+        else if (nx->kind == TK_PUNCT && TOK_EQ(nx, "{")) {
+            u32 esz = ty_size(ty_target(ty)) ? ty_size(ty_target(ty)) : 1;
+            /* 以设计符开头的初始化器可能直接用很大的下标（`{[127] = …}`、
+             * `{[0 ... 255] = …}`），按 1 KB 留地方会不够——够不着元素就只能
+             * 把游标卡在末尾，数组长度和内容全错。这种给 64 KB 的余量，
+             * 填完再把尾巴收回去（见下面 was_inc 那段）。 */
+            Tok *a2 = pa_peek(2);
+
+            if (a2 && a2->kind == TK_PUNCT && (TOK_EQ(a2, "[") || TOK_EQ(a2, "."))) {
+                /* 8 KB 的余量：够 `{[0 ... 255] = …}` 这种（指针 2 KB、char 256 B），
+                 * 又不至于把叶子数顶过 INIT_LF_MAX（16384）——顶过去会整块退回旧
+                 * 实现，那边不认设计符，长度会算成 0。 */
+                ty = ty_array(ty_target(ty), 8192u / esz);
+                was_big = 1;
+            } else {
+                /* 顺序初始化：先把整个花括号体抓下来数顶层逗号，按数出来的
+                 * 条数开数组，再放回去正常解析。前瞻窗口只有 16 个 token，
+                 * 边解析边看是看不到头的；早先按 1 KB 估，元素一多就静默
+                 * 截断（`struct S a[] = {…}` 只要 28 字节一条，36 条就满）。 */
+                u32 ncap = 0;
+                u32 bound = 0;
+                Tok *body = NULL;
+                u32 bodycap = 0;
+
+                pa_advance();              /* 吃掉 `=`，游标停到 `{` */
+                ncap = body_capture(&body, &bodycap);
+                bound = CAP_BOUND;
+                /* `extern int a[10]; int a[] = {1, 2};`：长度按**前面那条
+                 * 声明**走（C11 6.7.6.2p5），不能按初始化器的条数缩成 2。 */
+                {
+                    Sym *prev = sym_find(d->name, d->nlen);
+
+                    if (prev && prev->kind == SC_GLOBAL && ty_is_array(prev->type)
+                        && ty_array_n(prev->type) > bound) {
+                        bound = ty_array_n(prev->type);
+                        was_min = bound;
+                    }
+                }
+                ty = ty_array(ty_target(ty), bound > 0 ? bound : 1);
+                /* 预留按数出来的上界开（不再截断），最终长度仍按 INIT_COUNT
+                 * 收——用实际写进去的元素数，才不会出现"声明得比写得多、
+                 * 尾巴是垃圾"的情况。 */
+                was_big = 1;
+                ate_eq = 1;
+                pa_src_push_back(body, ncap);
+            }
+        }
+    }
+    /* `extern int math__counter;`（纯 C 一侧引用模块全局）：符号已经有了，
+     * 绑定过去就行，别再给它另开一段存储——另开的话读到的是 0（tests/abi/
+     * module.c6 的 `math__counter != 7` 就是这么来的）。`sym_find` 里带着
+     * "剥模块前缀再查一遍"的回退，所以 `math__counter` 会落到 `counter` 上。 */
+    if (PA_EXTERN) {
+        Sym *ex = sym_find(d->name, d->nlen);
+
+        if (ex && ex->kind == SC_GLOBAL && ex->goff && !ex->tls_ref) {
+            ex->is_extern = 1;
+            return;
+        }
+        /* `extern __thread T x;`：值在**别的 TU** 里定义，编译这一刻还看不到
+         * 它的数据段偏移。所以这里不分配存储，只登记一个"引用"符号，偏移装
+         * 在一格数据里，等所有 TU 解析完由 tls_finish() 回填（寻址见
+         * ident_addr 的 TLS 分支）。单 TU 里也走这条路：`extern __thread`
+         * 后面才定义是合法的。 */
+        if (PA_TLS) {
+            Sym *r = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
+            char sn[256] = {0};
+
+            r->is_tls = 1;
+            r->is_extern = 1;
+            r->tls_ref = 1;
+            r->tls_slot = data_alloc(8, 8);
+            snprintf(sn, sizeof(sn), "__c6_tlsoff.%s", r->name);
+            r->val = (i64)x64_data_sym(&X64, sn, ELF_HDR + r->tls_slot);
+            if (NTLS_REF < TLS_REF_MAX)
+                TLS_REF[NTLS_REF++] = r;
+            return;
+        }
+        /* 纯 C 的 `extern T x;`（本 TU 没声明过这个对象，定义在别处）：
+         * **出 .o 时**只登记一个"引用"符号，不分配存储——C99 6.9.2p2 里带
+         * extern 的文件作用域声明不是定义，给了空间就会在两个 .o 里各定义
+         * 一次、链接期重复定义。地址走 X64 符号表（此时未定义），由 -c 落成
+         * 一条重定位，链接器去别的 .o 里找。
+         *
+         * 单镜像（-c 之外）这条路上历史行为是"给一格零初始化的存储"：
+         * rt.c6 的 `extern char **environ;` 就靠这格（只有调 execve 时才读），
+         * 改成纯引用会让每个程序都报"未定义的符号 environ"。所以这里按模式
+         * 分叉，而不是一刀切——等运行时有自己的 environ 定义再统一。 */
+        if (PA_RELOC) {
+            Sym *r2 = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
+
+            r2->is_extern = 1;
+            r2->val = (i64)x64_data_ref(&X64, r2->name);
+            return;
+        }
+    }
+    s = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
+    sz = ty_size(ty) ? ty_size(ty) : 8;
+    {
+        u32 al = ty_align_of(ty);
+        /* 声明符尾部的 `__aligned(N)` 提高对齐要求（内核 __page_aligned_bss）。 */
+        if ((u32)DECL_ALIGN_REQ > al)
+            al = (u32)DECL_ALIGN_REQ;
+        if (al > GLOB_MAX_ALIGN)
+            GLOB_MAX_ALIGN = al;
+        gal = al;
+        if (in_percpu) {
+            /* percpu 段：和 DATA_IMG 一样按对齐分配，但落到独立 buffer，
+             * 出 .o 时发到 .data..percpu 段。 */
+            u32 off = PERCPU_IMG.n;
+
+            if (al > 1)
+                off = (off + al - 1) / al * al;
+            if (off + sz > PERCPU_IMG.cap)
+                img_grow(&PERCPU_IMG, off + sz);
+            memset(PERCPU_IMG.p + off, 0, sz);
+            PERCPU_IMG.n = off + sz;
+            s->goff = off;
+            /* 初始化字节先落在 DATA_IMG 的独立暂存区，解析完再拷进
+             * PERCPU_IMG（见 gen_one_global 包装）。以前直接往
+             * DATA_IMG[percpu 偏移] 写、且不拷贝，于是 .o 的
+             * `.data..percpu` 全是 0、也没有任何重定位。 */
+            PCPU_STAGE = data_alloc(sz, al);
+            PCPU_OFF = off;
+            PCPU_SZ = sz;
+            PCPU_DFIX0 = NDFIX;
+        } else {
+            s->goff = data_alloc(sz, al);
+        }
+    }
+    DECL_ALIGN_REQ = 0;
+    /* 文件作用域的 static：发射名带 TU 后缀，两个 TU 的同名 static 是
+     * 两段互不相干的数据（符号表里仍是短名，见 tu_static_name） */
+    if (SCOPE && !SCOPE->up && PA_STATIC) {
+        s->is_static = 1;
+        s->val = (i64)x64_data_sym(&X64, tu_static_name(s->name), ELF_HDR + s->goff);
+        X64.sym[(u32)s->val].is_static = 1;
+    } else {
+        s->val = (i64)x64_data_sym(&X64, s->name, ELF_HDR + s->goff);
+        /* 块作用域的 static 局部（发射名 `<函数>.<N>`）也是本 TU 私有 */
+        if (PA_STATIC)
+            X64.sym[(u32)s->val].is_static = 1;
+    }
+    /* 数据符号也要写 st_size：modpost 的 MODULE_DEVICE_TABLE 校验用
+     * `size % id_size` 判断表类型，size=0 会报
+     * "type mismatch between X[] and MODULE_DEVICE_TABLE(...)"。 */
+    X64.sym[(u32)s->val].size = sz;
+    if (in_percpu)
+        X64.sym[(u32)s->val].is_percpu = 1;
+    if (in_named >= 0 && in_named < (int)C6C_NAMED_MAX)
+        named_sec_data_register(in_named, (u32)s->val, s->goff, sz, ty_align_of(ty));
+    /* `s` 指向符号表里的槽：解析初始化器的过程中只要再 `sym_add` 一次
+     * （字符串字面量、枚举、匿名聚合……），符号表就可能扩容搬家，`s` 就成了
+     * 悬垂指针。之前就是这样把 `static int g = 42` 的 42 写到了别的偏移上，
+     * 于是代码读 `D+83` 拿到 0（LLVM 后端上一整类"静态初值读出来是 0"的
+     * 现象都出自这里）。分配到的 goff 先抄进局部量，后面只用它。 */
+    goff = s->goff;
+    if (in_percpu && PCPU_SZ)
+        goff = PCPU_STAGE;      /* 初始化器写暂存区，结束后拷回 percpu */
+    /* `void __weak (*pm_power_off)(void);`：weak 修饰的是函数指针**变量**，
+     * 走数据符号路径。不设 STB_WEAK 就和 arch/x86 的强定义 multiple definition。
+     * 函数定义的 weak 在 24037 附近单独处理，这里覆盖数据/变量定义。 */
+    if (SAW_WEAK && (u32)s->val < X64.nsym)
+        X64.sym[(u32)s->val].is_weak = 1;
+    /* `__thread`：存储照旧在数据段里（初始化器一条都不用改），只是访问换成
+     * `%fs + goff`，并把 [goff, goff+sz) 记进 TLS 影像范围。 */
+    if (PA_TLS) {
+        s->is_tls = 1;
+        tls_note(s->goff, sz);
+    }
+    if (d->mgd)
+        s->is_mgd = (u8)(d->mgd_kind == 1 ? 2 : 1);
+    if (ty == ty_thread() && PA_TASK_KW == 1)
+        pa_error("task 只能在函数里声明");   /* 全局托管量：2 = 弱 */
+    if (!ate_eq && !pa_accept_ch('=')) {
+        /* 静态存储期 + 没有初始化器 = 全零。零块留在数据段里要原样写进
+         * ELF（自举编译器自己的几张大表就有 27 MB），挪到代码段之后的 BSS
+         * 尾巴：文件里一个字节不占，内核按 p_memsz 清零。这里必须还是数据
+         * 段末尾（没有初始化器，就不会有字面量插在后面），才能把这块还给
+         * 后面的分配；TLS 的寻址硬编码了 goff（见 ident_addr），排除。
+         * 小于 PA_BSS_MIN 的不折腾：BSS 区对齐填充可能比它本身还大。 */
+        if (pa_bss_ok() && !PA_TLS && !d->mgd && sz >= PA_BSS_MIN
+            && goff + sz == DATA_IMG.n && (u32)s->val < X64.nsym) {
+            (void)x64_bss_sym(&X64, X64.sym[(u32)s->val].name, sz, gal);
+            DATA_IMG.n = goff;
+        }
+        return;
+    }
+    if (pa_is_ch('{')) {
+        u32 et = ty_is_array(ty) ? ty_target(ty) : 0;
+        u32 end_alloc = DATA_IMG.n;
+
+        gen_glob_braced_new(goff, ty, 0);
+        if (was_inc && et && ty_is_array(s->type)) {
+            u32 real = INIT_CNT_OK ? INIT_COUNT : 1;
+
+            if (real < was_min)
+                real = was_min;
+            s = sym_find(d->name, d->nlen);
+            if (s)
+                s->type = ty_array(et, real);
+            /* 预留的尾巴收回来。只有当它仍是数据段末尾时才安全（初始化器里
+             * 要是有字符串字面量，字面量已经排在后面了，那就留着这块空地）。 */
+            if (was_big && DATA_IMG.n == end_alloc) {
+                u32 real = goff + ty_size(s->type);
+
+                if (real < DATA_IMG.n) {
+                    DATA_IMG.n = real;
+                    /* 收回去之后符号的 st_size 必须跟着缩。以前只收计数器、
+                     * 尺寸停在预留值上：符号表声明的范围比真正留的地大，
+                     * 后面分配的对象就落进这段"名义范围"（objtool / modpost
+                     * 按 st_size 划边界、链接期也可能把它当成本数组的一部分，
+                     * 读到的是别人的字节）。设计符初始化 `{ [255] = … }`
+                     * 预留 8 KB 再收尾，就靠这一步把尺寸改对。 */
+                    if (s && (u32)s->val < X64.nsym)
+                        X64.sym[(u32)s->val].size = ty_size(s->type);
+                }
+            }
+        }
+        return;
+    }
+    if ((ty_is_agg(ty) || ty_is_array(ty)) && pa_is_compound_lit()) {
+        /* `struct P g = (struct P){ 1, 2 };` —— 数据段也吃复合字面量 */
+        u32 ex = pa_take_paren_type();
+
+        gen_glob_braced_new(goff, ty, 0);
+        while (ex--)
+            pa_expect_ch(')');
+        return;
+    }
+    if (pa_cur()->kind == TK_STR) {
+        u32 off = str_lit_data();
+        u32 n = 0;
+
+        while (DATA_IMG.p[off + n] && n < sz)
+            n++;
+        if (ty_is_array(ty)) {
+            u32 k = n + 1 < sz ? n + 1 : sz;
+
+            memcpy(DATA_IMG.p + goff, DATA_IMG.p + off, k);
+        } else if (ty_is_ptr(ty)) {
+            u64 va = (u64)DATA_VA(off);
+            u32 i2 = 0;
+
+            for (i2 = 0; i2 < 8; i2++)
+                DATA_IMG.p[goff + i2] = (u8)(va >> (8 * i2));
+            c99_reloc_add(goff, off);
+        } else {
+            pa_error("字符串初始化器只能给数组或指针");
+        }
+        return;
+    }
+    /* 文件作用域的函数字面量：`static int (*f)(int) = int(int v) { … };`
+     * 数据段里存的就是那个隐藏函数的地址（和 `&func` 同一套重定位）。 */
+    if (ty_is_ptr(ty) && pa_at_typename() && pa_peek(1)->kind == TK_PUNCT
+        && tok_eq(pa_peek(1), "(")) {
+        int ldep = 0;
+        int lq = 0;
+        int lhit = 0;
+
+        for (lq = 1; lq < PA_LOOK; lq++) {
+            Tok *t2 = pa_peek(lq);
+
+            if (t2->kind != TK_PUNCT)
+                continue;
+            if (tok_eq(t2, "(")) {
+                ldep++;
+            } else if (tok_eq(t2, ")")) {
+                ldep--;
+                if (ldep == 0) {
+                    Tok *nx = pa_peek(lq + 1);
+
+                    lhit = (nx->kind == TK_PUNCT && TOK_EQ(nx, "{"));
+                    break;
+                }
+            }
+        }
+        if (lhit) {
+            Sym *fs = fnlit_parse_sym();
+
+            if (fs)
+                data_fixup_add(s->goff, (u32)fs->val);
+            return;
+        }
+    }
+    /* `&&label`：计算 goto 的标号地址（数据段里也照样支持） */
+    if (ty_is_ptr(ty) && pa_is_punct("&&") && pa_peek(1)->kind == TK_IDENT) {
+        u32 l = goto_label(tok_data(pa_peek(1)), pa_peek(1)->len);
+
+        pa_advance();
+        pa_advance();
+        code_lbl_fixup_add(s->goff, x64_cur_fnseq(&X64), l);
+        return;
+    }
+    /* `&x` / 函数名 / `&arr[0]` / `A + 2` / `&s.m` 这类地址常量：留给布局后回填。
+     * 加数（成员偏移、常量下标）在 glob_addr_parse 里就算好，三个后端共用。 */
+    if (ty_is_ptr(ty)) {
+        int amp = 0;
+        int ak = 0;
+
+        /* `&((T *)0)->m[i]`（offsetof，内核 net/core/neighbour.c 的
+         * NEIGH_PARMS_DATA_OFFSET）：在 `&` 被吃掉之前整条交给 const_expr，
+         * 它的 `&` 分支本来就支持带常量下标的成员偏移。否则下面的
+         * glob_addr_start 把 `struct` 当符号名，报"'&struct' 不是地址常量"。 */
+        {
+            u32 lp = 0;
+
+            /* 宏里常把整条地址括起来：`( &((T *)0)->m[i] )`。先数前导 `(`。 */
+            while (pa_peek(lp) && pa_peek(lp)->kind == TK_PUNCT
+                   && TOK_EQ(pa_peek(lp), "("))
+                lp++;
+            if (pa_peek(lp) && pa_peek(lp)->kind == TK_PUNCT
+                && TOK_EQ(pa_peek(lp), "&")
+                && pa_peek(lp + 1) && pa_peek(lp + 1)->kind == TK_PUNCT
+                && TOK_EQ(pa_peek(lp + 1), "(")
+                && pa_peek(lp + 2) && pa_peek(lp + 2)->kind == TK_PUNCT
+                && TOK_EQ(pa_peek(lp + 2), "(")
+                && pa_peek(lp + 3) && is_typename_tok(pa_peek(lp + 3))
+                && pa_is_offsetof_ahead((int)lp + 3)) {
+                i64 offv = 0;
+                u32 j = 0;
+
+                for (j = 0; j < lp; j++)
+                    pa_advance();              /* 前导 `(` */
+                offv = const_expr();           /* &((T *)0)->m[i] */
+                for (j = 0; j < lp; j++)
+                    pa_expect_ch(')');
+                glob_store(s->goff, 0, ty, (u64)offv);
+                return;
+            }
+        }
+        amp = pa_accept_ch('&');
+
+        if (amp && gen_glob_compound_addr(s->goff))
+            return;
+        ak = glob_addr_start(amp);
+        if (ak) {
+            glob_addr_parse(s->goff, amp, ak == 2, 0);
+            return;
+        }
+        if (!amp) {
+            /* 没有 `&` 的数组名/函数名：它们**退化**成指向首元素的指针，
+             * 本身就是地址常量。glob_addr_start() 返回 0 表示"后面没有
+             * `[`/`.`/`->`/`(`/`+`/`-`"，那就是裸名字，照地址常量收。
+             *
+             * 内核 include/linux/sysfs.h:297 的 ATTRIBUTE_GROUPS 展开成
+             *     .attrs = _Generic(_name##_attrs,
+             *                        struct attribute **: _name##_attrs, …)
+             * 常量层选中那个分支以后，值就是数组名本身。不认它就掉到下面
+             * 的 const_expr，把数组当"整数"求出来写进数据段（静默错值）。 */
+            Tok *t0 = pa_cur();
+            Sym *as = NULL;
+
+            if (t0 && t0->kind == TK_IDENT)
+                as = sym_find(tok_data(t0), t0->len);
+            if (as && (as->kind == SC_GLOBAL || as->is_func)
+                && (ty_is_array(as->type) || as->is_func)) {
+                glob_addr_parse(s->goff, 0, 0, 0);
+                return;
+            }
+        }
+        if (amp)
+            pa_error("全局地址初始化器只支持 &全局/函数");
+    }
+    /* 文件作用域切片的初始化器：`{ data, len }` 才对，拿数组/指针直接初始化
+     * 只会把符号索引当 data、len 留 0（静默错）。两条诊断分开报：
+     * 长度未知的数组根本切不了，其他情况是"静态初始化器要写成两个字"。
+     * （tests/errors/slice.c6 的 test_file_scope_array / test_unknown_length） */
+    /* 静态存储期的闭包（文件作用域或块作用域的 `static`）：闭包对象是运行期
+     * 现开的，不是常量表达式，只能用 NULL 起步
+     * （tests/errors/closure_convert.c6 的 test_static / test_static_local）。 */
+    if (ty_is_closure(ty, NULL) && in_c6_tu()) {
+        Tok *c0 = pa_cur();
+        int cnull = 0;
+
+        if (c0 && c0->kind == TK_NUM && tok_data(c0)[0] == '0')
+            cnull = 1;
+        if (c0 && c0->kind == TK_IDENT
+            && (TOK_EQ(c0, "NULL") || TOK_EQ(c0, "nullptr")))
+            cnull = 1;
+        /* `((void *)0)` 这种（NULL 的展开）也算空值 */
+        if (c0 && c0->kind == TK_PUNCT && tok_eq(c0, "("))
+            cnull = 1;
+        if (!cnull)
+            pa_error("a closure is not a constant expression: initialize it at run "
+                     "time ('NULL' is fine at file scope)");
+    }
+    if (ty_is_slice(ty) && in_c6_tu()) {
+        Tok *t0 = pa_cur();
+        int unknown_len = 0;
+
+        if (t0 && t0->kind == TK_IDENT) {
+            Sym *is = sym_find(tok_data(t0), t0->len);
+
+            if (is && ty_is_array(is->type) && ty_array_n(is->type) == 0)
+                unknown_len = 1;
+        }
+        if (unknown_len)
+            pa_error("cannot slice an array of unknown length");
+        else
+            pa_error("a slice cannot be initialized from an array in a static "
+                     "initializer; use '{ data, len }'");
+    }
+    if (ty_is_cplx(ty)) {
+        /* 复数全局：`static double _Complex g = 2.0;`（C99 6.7.8p13 允许拿实数
+         * 初始化复数对象）。交给 gen_glob_obj 的复数分支：实部按分量类型落盘，
+         * 虚部保持数据段本来就有的 0。不走下面那些标量分支——它们按整数的
+         * const_expr 取值，`2.0` 会以位模式 2 落地（读出来 9.88e-324）。 */
+        gen_glob_obj(goff, ty, 0);
+        return;
+    }
+    if (ty_is_float(ty)) {
+        /* 全局浮点初始化器：字面量（或整型常量）→ IEEE-754 位模式。
+         * 以前这里走整型的 const_expr，`double x = 0.1;` 直接变成 0。 */
+        u64 bits = 0;
+        int neg = 0;
+
+        (void)neg;
+        {
+            double dv = 0;
+
+            if (pa_cur()->kind == TK_NUM || pa_is_ch('-') || pa_is_ch('+')
+                || pa_is_ch('(')) {
+                int ok = 1;
+
+                dv = const_fexpr(&ok);
+                if (!ok)
+                    dv = 0;
+            } else {
+                dv = (double)const_expr();
+            }
+            if (ty_kind(ty) == TY_BF16) {
+                u32 b32 = 0;
+
+                *(float *)&b32 = (float)dv;
+                bits = (u64)bf16_bits_of_f32(b32);
+            } else if (ty_size(ty) == 4) {
+                u32 b32 = 0;
+                float fv = (float)dv;
+
+                *(float *)&b32 = fv;
+                bits = (u64)b32;
+            } else {
+                *(double *)&bits = dv;
+            }
+        }
+        glob_store(goff, 0, ty, bits);
+        return;
+    }
+    if (ty_is_ptr(ty)) {
+        /* 全局指针的初始化器交给 gen_glob_obj：那里有完整的"地址常量"处理
+         * （`&sym`、函数名、`A + 2`、`&g.m`），还有"剥掉外层标量强制转换再认"
+         * 的那一段。这条路径以前没有指针分支，`static void *p = (void *)&f;`
+         * 直接掉进下面的 const_expr —— 而常量求值只认
+         * `&((T *)0)->member`，于是内核 EXPORT_SYMBOL 的每一个
+         * `(void *)(uintptr_t)&sym` 都成了一条"常量表达式里只支持…"
+         * （实测 lib/string.c 21 条）。
+         *
+         * 交给 gen_glob_obj 不会递归回来：它认不出地址时自己走
+         * parse_const_u64，和这里原来的行为一致。 */
+        gen_glob_obj(goff, ty, 0);
+        return;
+    }
+    {
+        i64 v = 0;
+        u32 save_sym2 = CONST_SYM;
+        int is_sym2 = 0;
+        i64 sym_add2 = 0;
+
+        CONST_SYM = 0;
+        CONST_SYM_ADD = 0;
+        v = const_expr();
+        is_sym2 = (int)CONST_SYM;
+        sym_add2 = CONST_SYM_ADD;
+        CONST_SYM = save_sym2;
+        if (is_sym2) {
+            /* 整型字段里装的是**地址常量**：`(kernel_ulong_t)(&i830_early_ops)`、
+             * `(unsigned long)&g`。往常量求值拿到的是符号下标，直接当整数存进去
+             * 就编成了 0xC2 这种"下标"（内核 arch/x86/kernel/early-quirks.c 的
+             * intel_early_ids、kernel/watchdog.c 的 watchdog_cpumask_bits 都是
+             * 这个形状）。和指针那条路一样补一条重定位。 */
+            glob_store(goff, 0, ty, 0);
+            data_fixup_add_ex(goff, (u32)v, sym_add2);
+            return;
+        }
+        glob_store(goff, 0, ty, (u64)v);
+    }
+}
+
+/* 引用环：托管字段（`@T` / `@T[]`，不含 `own`/`weak`）连起来的图里如果有环，
+ * 对象永远退不到 0，等于泄漏。从每个类型出发做一遍 DFS，回到自己就报
+ * （tests/errors/gc_cycle.c6）。
+ *
+ * 检查在**所有翻译单元都解析完之后**跑一次（pa_compile_ex 里 pa_parse_tu()
+ * 之后）：命令行上的多个源文件是接连压进预处理器文件栈、当成一个 TU 解析的
+ * （main.c6），所以第二个单元定义的结构体也在同一张类型/MGDST 表里。环上
+ * 的节点定义在不同文件时报「跨翻译单元」的形状
+ * （tests/errors/gc_cycle_cross_tu.c6 + tests/tu/gc_cycle_cross_tu.c6）。 */
+#define CYC_STACK 16
+static void gen_one_global(u32 ty, Declarator *d)
+{
+    u32 i = 0;
+
+    PCPU_SZ = 0;
+    gen_one_global_inner(ty, d);
+    if (!PCPU_SZ)
+        return;
+    if ((u32)PERCPU_IMG.cap < PCPU_OFF + PCPU_SZ)
+        img_grow(&PERCPU_IMG, PCPU_OFF + PCPU_SZ);
+    memcpy(PERCPU_IMG.p + PCPU_OFF, DATA_IMG.p + PCPU_STAGE, PCPU_SZ);
+    /* 这段初始化器新增的 DFIX 全部属于这个 percpu 对象，搬进独立表，
+     * 再从 DFIX 里删掉（偏移空间不同，留着会被区间覆盖逻辑误删）。 */
+    for (i = PCPU_DFIX0; i < NDFIX; i++) {
+        if (NPCPU_FIX < PCPU_FIX_MAX) {
+            u32 off = DFIX_OFF[i];
+
+            /* 两条记录路径给的偏移不一样：有的记 percpu 段内偏移
+             * （s->goff），有的记暂存区的 DATA_IMG 偏移（局部 goff）。
+             * 落在暂存区间的换算成段内偏移，已经在段内区间的原样保留。 */
+            if (off >= PCPU_STAGE && off < PCPU_STAGE + PCPU_SZ)
+                off = PCPU_OFF + (off - PCPU_STAGE);
+            else if (!(off >= PCPU_OFF && off < PCPU_OFF + PCPU_SZ))
+                off = PCPU_OFF + (off - PCPU_STAGE);
+            PCPU_FIX_OFF[NPCPU_FIX] = off;
+            PCPU_FIX_SYM[NPCPU_FIX] = DFIX_SYM[i];
+            PCPU_FIX_ADD[NPCPU_FIX] = DFIX_ADD[i];
+            NPCPU_FIX++;
+        }
+    }
+    NDFIX = PCPU_DFIX0;
+    PCPU_SZ = 0;
+}
+
+static u32 CYC_PATH[CYC_STACK];
+static int CYC_N;
+static int CYC_ERR_SEEN;
+
+static int cyc_edges(u32 ty, u32 *out, int cap)
+{
+    u32 k = mgdst_find(ty);
+    int n = 0;
+    u32 j = 0;
+
+    if (k == 0xFFFFFFFFu)
+        return 0;
+    for (j = 0; j < MGDST_N[k] && n < cap; j++) {
+        u32 idx = (u32)MGDST_IDX[k][j];
+        u8 kind = MGDST_KIND[k][j];
+        u32 mty = 0;
+
+        if (kind == 2 || kind == 4)
+            continue;                   /* 弱引用 / own 都不是强边 */
+        if (idx >= ty_member_n(ty))
+            continue;
+        mty = ty_member(ty, idx);
+        /* `@T[]` 字段：先看元素类型 */
+        if (ty_is_array(mty))
+            mty = ty_target(mty);
+        if (ty_is_ptr(mty))
+            mty = ty_target(mty);
+        if (ty_is_agg(mty))
+            out[n++] = mty;
+    }
+    return n;
+}
+
+/* 往诊断文案里拼一节：snprintf 返回的是"本该写多长"，缓冲区满了还按它
+ * 累加偏移就越界了（16 层的环配上 "struct XXX" 比 512 字节长）。 */
+static u32 cyc_put(char *buf, u32 cap, u32 o, const char *fmt, const char *s)
+{
+    if (o + 1 < cap)
+        o += (u32)snprintf(buf + o, (size_t)(cap - o), fmt, s);
+    return o < cap ? o : cap - 1;
+}
+
+static void cyc_dfs(u32 start, u32 ty, int depth)
+{
+    u32 nxt[16] = {0};
+    int n = 0;
+    int i = 0;
+
+    if (depth > CYC_STACK - 2 || CYC_ERR_SEEN)
+        return;
+    n = cyc_edges(ty, nxt, 16);
+    for (i = 0; i < n; i++) {
+        if (nxt[i] == start) {
+            char chain[512] = {0};
+            u32 q = 0;
+            u32 o = 0;
+            int cross = 0;
+            u32 f0 = mgd_file(start);
+
+            /* 环上的节点是不是都定义在同一个翻译单元里？不是就是跨 TU 的
+             * 环：这次编译把命令行上的所有 TU 接连编在一起（main.c6），
+             * 所以类型表里看得见第二个 TU 定义的结构体
+             * （tests/errors/gc_cycle_cross_tu.c6）。 */
+            for (q = 0; q < (u32)CYC_N; q++)
+                if (mgd_file(CYC_PATH[q]) != f0)
+                    cross = 1;
+            if (cross) {
+                const char *tn = sym_tag_name(start);
+
+                /* 跨 TU 的文案跟上游一致：不带字段名，节点用裸标签名。 */
+                o = cyc_put(chain, (u32)sizeof(chain), o, "%s",
+                            tn ? tn : ty_disp(start));
+                for (q = 0; q < (u32)CYC_N; q++) {
+                    const char *tq = sym_tag_name(CYC_PATH[q]);
+
+                    o = cyc_put(chain, (u32)sizeof(chain), o, " -> %s",
+                                tq ? tq : ty_disp(CYC_PATH[q]));
+                }
+                o = cyc_put(chain, (u32)sizeof(chain), o, " -> %s",
+                            tn ? tn : ty_disp(start));
+                pa_error("reference cycle across translation units: %s; "
+                         "break it with 'weak' or 'own'", chain);
+                CYC_ERR_SEEN = 1;
+                return;
+            }
+            o = cyc_put(chain, (u32)sizeof(chain), o, "%s", ty_disp(start));
+            for (q = 0; q < (u32)CYC_N; q++)
+                o = cyc_put(chain, (u32)sizeof(chain), o, " -> %s",
+                            ty_disp(CYC_PATH[q]));
+            o = cyc_put(chain, (u32)sizeof(chain), o, " -> %s", ty_disp(start));
+            pa_error("reference cycle: %s; break it with 'weak' or 'own'", chain);
+            CYC_ERR_SEEN = 1;
+            return;
+        }
+        {
+            int seen = 0;
+            u32 q2 = 0;
+            int d2 = depth;
+
+            for (q2 = 0; q2 < (u32)CYC_N; q2++)
+                if (CYC_PATH[q2] == nxt[i])
+                    seen = 1;
+            if (seen || nxt[i] == start)
+                continue;
+            CYC_PATH[CYC_N++] = nxt[i];
+            cyc_dfs(start, nxt[i], d2 + 1);
+            CYC_N--;
+        }
+    }
+}
+
+static void gc_cycle_check(void)
+{
+    u32 k = 0;
+
+    CYC_ERR_SEEN = 0;
+    for (k = 0; k < NMGDST; k++) {
+        u32 ty = MGDST_TY[k];
+
+        CYC_N = 0;
+        cyc_dfs(ty, ty, 0);
+        if (CYC_ERR_SEEN)
+            return;
+    }
+}
+
+static void pa_parse_tu(void)
+{
+    u16 decl_file = 0xFFFF;      /* 上一个顶层声明在哪个文件里（MODFIRST 用） */
+    int any_decl = 0;
+
+    while (pa_cur()->kind != TK_EOF) {
+        u32 base = 0;
+        Declarator d = {0};
+        u32 ty = 0;
+        Sym *s = NULL;
+
+        if (pa_accept_ch(';'))
+            continue;
+        /* 文件作用域 asm（定义符号用）：必须在 parse_typespec 之前认——
+         * 那边 skip_attributes 会把 `asm` 当属性关键字默默吃掉。 */
+        if (try_toplevel_asm())
+            continue;
+        if (PA_IS_IDENT("foreach") && c6_kw())
+            pa_error("'foreach' can only be used inside a function");
+        /* 模块声明（改写阶段把 `module a.b;` 换成了这条）：
+         *   - 必须是本文件里的第一个声明；
+         *   - 同一个文件不许写两次；
+         *   - 模块里不许有 `main`（见下面定义处）。
+         * 判定放在这儿才看得见 `#if` 之后剩下的那份文本
+         * （tests/errors/module.c6）。 */
+        if (PA_IS_IDENT("__c6_module_decl") && pa_peek(1)
+            && pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "(")) {
+            char mnm[200] = {0};
+            u32 ml = 0;
+            u16 mfile = pa_cur()->file;   /* CUR_FILE 在解析期是 NULL，用 token 的 */
+
+            pa_advance();
+            pa_advance();
+            if (pa_cur()->kind == TK_STR) {
+                const char *sd = tok_data(pa_cur());
+                u32 sl = pa_cur()->len;
+
+                /* 字符串 token 的文本带引号，去掉 */
+                if (sl >= 2 && sd[0] == '"') {
+                    sd++;
+                    sl -= 2;
+                }
+                ml = sl < sizeof(mnm) - 1 ? sl : sizeof(mnm) - 1;
+                memcpy(mnm, sd, ml);
+                mnm[ml] = 0;
+                pa_advance();
+            }
+            pa_expect_ch(')');
+            (void)pa_accept_ch(';');
+            if (ml) {
+                if (mod_of_file((u32)mfile))
+                    pa_error("module '%s' already declared in this file", mnm);
+                else if (any_decl && decl_file == mfile)
+                    pa_error("'module' must be the first declaration in the file");
+                else
+                    mod_set_file((u32)mfile, mod_intern(mnm));
+            }
+            continue;
+        }
+        decl_file = pa_cur()->file;
+        SYM_FILE_ID = pa_cur()->file;
+        any_decl = 1;
+        /* `co f();` 是语句，文件作用域上没有意义（软关键字：后面跟
+         * `标识符 (` 才算，`co` 自己也还能是普通名字）。 */
+        if (PA_IS_IDENT("co") && c6_kw() && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+            && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT && tok_eq(pa_peek(2), "(")
+            && !sym_find(tok_data(pa_cur()), pa_cur()->len))
+            pa_error("'co' 只能在函数里用");
+        /* c6 角色宏定义：`stmt swap(expr a, expr b) { … }` */
+        if (cm_try_define())
+            continue;
+        /* 文件作用域上也能用宏展开出声明：展开了就重来一轮 */
+        if (cm_expand(-1))
+            continue;
+        /* c6 的 `test "名字" { … }` 块：当函数编，失败返回非 0 */
+        if (PA_IS_IDENT("test") && c6_kw()
+            && (pa_peek(1)->kind == TK_STR || TOK_EQ(pa_peek(1), "{"))) {
+            char nm[128] = {0};
+            char desc[128] = {0};
+            Declarator td = {0};
+
+            pa_advance();
+            if (pa_cur()->kind == TK_STR) {
+                /* 名字太长就截断，但别把 UTF-8 多字节字符从中间切开——
+                 * 中文名 3 字节一个字，卡在中间就输出半个字符（报告里全是
+                 * "失败样例：…任务前缀持有"这种断尾巴）。 */
+                u32 nl0 = pa_cur()->len > 100 ? 100 : pa_cur()->len;
+                const char *nd0 = tok_data(pa_cur());
+
+                while (nl0 > 0 && nl0 < pa_cur()->len && ((u8)nd0[nl0] & 0xC0) == 0x80)
+                    nl0--;
+                snprintf(nm, sizeof(nm), "test:%.*s", (int)nl0, nd0);
+                /* 字符串 token 的文本带引号，报告行只写描述本身（和 tcc 的
+                 * C6TestEntry.desc 一样），否则 PASS/FAIL 行会多一对引号。 */
+                if (nl0 >= 2 && nd0[0] == '"' && nd0[nl0 - 1] == '"')
+                    snprintf(desc, sizeof(desc), "%.*s", (int)(nl0 - 2), nd0 + 1);
+                else
+                    snprintf(desc, sizeof(desc), "%.*s", (int)nl0, nd0);
+                pa_advance();
+            } else {
+                snprintf(nm, sizeof(nm), "test#%u", NTESTS);
+                snprintf(desc, sizeof(desc), "#%u", NTESTS);
+            }
+            {
+                char fn[64] = {0};
+
+                snprintf(fn, sizeof(fn), "c6test_%u", NTESTS);
+                td.name = arena_strdup(&A_main, fn);
+                td.nlen = (u32)strlen(fn);
+                td.is_func = 1;
+                td.type = ty_func(ty_int(), NULL, 0, 0);
+                PA_FALLIBLE = 1;    /* test 块可以把错误往上报（try/catch） */
+                s = sym_add(td.name, td.nlen, td.type, SC_GLOBAL);
+                s->is_func = 1;
+                s->val = (i64)x64_sym(&X64, emit_name(td.name));
+                if (NTESTS < 512) {
+                    TESTS[NTESTS] = (u32)s->val;
+                    TEST_NAMES[NTESTS] = arena_strdup(&A_main, nm);
+                    /* 报告行/过滤用描述本身（"test:" 前缀和引号已经去掉） */
+                    TEST_DESCS[NTESTS] = arena_strdup(&A_main, desc);
+                    NTESTS++;
+                }
+                pa_func_def(s, &td);
+            }
+            continue;
+        }
+        /* c6 的模块头：`module a.b.c;` / `import a.b.c;`（可能带 `as x`）。
+         * c6c 是 C 前端，模块/导入暂不作语义处理——先把它们当"声明"吃掉，
+         * 这样一个模块文件本身就能按 C 编译（c6 的扩展语法另算）。 */
+        if (c6_kw() && (PA_IS_IDENT("module") || PA_IS_IDENT("import"))) {
+            int is_mod = PA_IS_IDENT("module");
+            char path[256] = {0};
+            int pn = 0;
+
+            pa_advance();
+            /* `import a.b.c;` → 模块文件 a/b/c.c6。单 TU 口径：把模块源码
+             * 文本内联进来（模块系统真正的导出改名/pic 还没做，见 todo）。 */
+            while (pa_cur()->kind != TK_EOF && !pa_is_ch(';')) {
+                if (pa_cur()->kind == TK_IDENT && pn < 240) {
+                    u32 k = 0;
+
+                    for (k = 0; k < pa_cur()->len && pn < 240; k++)
+                        path[pn++] = tok_data(pa_cur())[k];
+                } else if (pa_is_ch('.') && pn < 240) {
+                    path[pn++] = '/';
+                } else if (pa_is_ch('{')) {
+                    skip_paren_group();
+                    continue;
+                }
+                pa_advance();
+            }
+            if (pa_is_ch(';'))
+                pa_advance();
+            if (pn + 4 < 250) {
+                path[pn] = 0;
+                path[pn] = '.';
+                path[pn + 1] = 'c';
+                path[pn + 2] = '6';
+                path[pn + 3] = 0;
+                /* TODO(modules)：这里应该把模块源码内联进来。先把语法吃掉，
+                 * 真导入等 pp 栈与解析器当前 token 的同步理清（见 todo P6-1b）。 */
+                (void)is_mod;
+            }
+            continue;
+        }
+        if (try_pack_directive())
+            continue;
+        if (PA_ACCEPT_IDENT("_Static_assert") || PA_ACCEPT_IDENT("static_assert")) {
+            parse_static_assert_rest();
+            continue;
+        }
+        if (c6_kw() && PA_ACCEPT_IDENT("interface")) {
+            const char *inm = pa_cur()->kind == TK_IDENT ? tok_data(pa_cur()) : "";
+            u32 iln = pa_cur()->kind == TK_IDENT ? pa_cur()->len : 0;
+            u32 idx = iface_find(inm, iln);
+            int store = 0;
+
+            if (pa_cur()->kind == TK_IDENT)
+                pa_advance();
+            /* 模块是文本内联的：同一个 interface 会在每个 import 它的 TU 里
+             * 再解析一遍。按名字复用已有条目，避免 NIFACE 被重复登记撑满
+             * （IFACE_MAX 只有 32；撑满后成员解析会跳过参数括号，把后面的
+             * `Str name();` 误判成语法错，见 c6c/tests/errors/iface_reimport.c6）。 */
+            if (idx >= IFACE_MAX && NIFACE < IFACE_MAX && iln) {
+                idx = NIFACE;
+                store = 1;
+                IFACE_NAME[NIFACE] = arena_strndup(&A_main, inm, iln);
+                IFACE_NLEN[NIFACE] = iln;
+                IFACE_NM[NIFACE] = 0;
+                IFACE_TY[NIFACE] = 0;
+                NIFACE++;
+            } else if (idx >= IFACE_MAX) {
+                idx = IFACE_MAX;
+            }
+            pa_expect_ch('{');
+            PA_IN_PROTO = 1;
+            while (!pa_is_ch('}') && pa_cur()->kind != TK_EOF) {
+                u32 rty = parse_typespec();
+                int mfall = 0;
+
+                while (pa_accept_ch('*'))
+                    rty = ty_ptr(rty);
+                /* `int!error f(...)`：parse_typespec 把标记留在 PA_FALLIBLE。
+                 * interface 成员以前不消费它，标记泄漏到下一条声明，报
+                 * "'!error' requires a function declarator"。这里记下并清掉。 */
+                if (PA_FALLIBLE) {
+                    mfall = 1;
+                    PA_FALLIBLE = 0;
+                }
+                if (pa_cur()->kind == TK_IDENT) {
+                    if (store && IFACE_NM[idx] < IFACE_NMET) {
+                        u32 k = IFACE_NM[idx];
+
+                        IFACE_RET[idx][k] = rty;
+
+                        IFACE_MET[idx][k] = arena_strndup(&A_main, tok_data(pa_cur()),
+                                                          pa_cur()->len);
+                        IFACE_MLEN[idx][k] = pa_cur()->len;
+                        IFACE_NM[idx] = k + 1;
+                    }
+                    pa_advance();
+                }
+                /* 形参类型要记下来：判断"某个类型实现了这个接口"时要逐个比。
+                 * 即使不登记（重复定义或表满），括号也要照常吃干净，否则后面
+                 * 的成员会被连累。 */
+                if (pa_is_ch('(')) {
+                    int keep = store && IFACE_NM[idx] > 0;
+                    u32 kk = keep ? IFACE_NM[idx] - 1 : 0;
+                    u32 npf = 0;
+
+                    pa_advance();
+                    if (!pa_accept_ch(')')) {
+                        for (;;) {
+                            Declarator pd2 = {0};
+                            int new_tag = 0;
+                            u32 pt2 = 0;
+
+                            if ((PA_IS_IDENT("struct") || PA_IS_IDENT("union")
+                                 || PA_IS_IDENT("enum"))
+                                && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+                                && !sym_find_tag(tok_data(pa_peek(1)), pa_peek(1)->len))
+                                new_tag = 1;
+                            pt2 = parse_typespec();
+                            if (new_tag && ty_is_agg(pt2))
+                                proto_tag_mark(pt2);
+
+                            (void)parse_declarator(pt2, &pd2);
+                            if (pd2.type)
+                                pt2 = pd2.type;
+                            if (keep && npf < IFACE_NPARAM)
+                                IFACE_PTY[idx][kk][npf] = pt2;
+                            npf++;
+                            if (!pa_accept_ch(','))
+                                break;
+                        }
+                        pa_expect_ch(')');
+                    }
+                    if (keep) {
+                        IFACE_NP[idx][kk] = npf;
+                        IFACE_FALL[idx][kk] = (u8)mfall;
+                    }
+                }
+                /* 也接受 `int f(...)!error` 的后缀写法。 */
+                if (pa_is_ch('!') && pa_peek(1)
+                    && pa_peek(1)->kind == TK_IDENT) {
+                    mfall = 1;
+                    pa_advance();
+                    pa_advance();
+                }
+                if (!pa_accept_ch(';'))
+                    break;
+            }
+            PA_IN_PROTO = 0;
+            PA_FALLIBLE = 0;   /* 成员标记必须就地消费，不能漏给下一条声明 */
+            pa_expect_ch('}');
+            (void)pa_accept_ch(';');
+            if (idx < IFACE_MAX) {
+                (void)ty_iface(idx);
+            }
+            continue;
+        }
+        if (PA_ACCEPT_IDENT("typedef")) {
+            Declarator d2 = {0};
+            u32 b2 = parse_typespec();
+            u32 t2 = 0;
+
+            /* typedef 的声明符表可以有**多个**（C89 6.5.7：`typedef struct
+             * { … } Rec_Type, *Rec_Pointer;`）。以前只认第一个，遇到逗号就报
+             * "这里要 ';'（当前是 ','）"，而且这名字没登记上，后面整段 TU 的
+             * 声明全被连锁带错（内核 lib/dhry.h:344 就是这个形状，
+             * lib/dhry_1.c / dhry_2.c / dhry_run.c 三个文件都挂在这）。 */
+            for (;;) {
+                memset(&d2, 0, sizeof(d2));
+                t2 = parse_declarator(b2, &d2);
+                if (d2.name)
+                    sym_add(d2.name, d2.nlen, t2, SC_TYPEDEF);
+                if (!pa_accept_ch(','))
+                    break;
+            }
+            pa_expect_ch(';');
+            continue;
+        }
+        SAW_CTOR = 0;
+        SAW_DTOR = 0;
+        SAW_WEAK = 0;
+        SAW_ALIAS = NULL;
+        SAW_ASMNAME = NULL;
+        SAW_REGISTER = 0;
+        PA_STATIC = 0;
+        PA_EXTERN = 0;
+        /* 函数模板定义：`|T| T f(…) { … }`——只捕获 token，调用点再重放 */
+        if (pa_is_ch('|')) {
+            const char *pn[4] = {0};
+            u32 pl[4] = {0};
+            int pk[4] = {0};
+            u32 pvty[4] = {0};
+            u32 np = 0;
+            u32 ntok = 0;
+            u32 i2 = 0;
+            u32 name_i = 0;
+            u32 body_i = 0;
+            int found_name = 0;
+            int found_body = 0;
+
+            pa_advance();
+            while (np < 4 && pa_cur()->kind == TK_IDENT) {
+                /* `|T|` 类型形参；`|int N|` 值形参（按常量绑定） */
+                if (pa_peek(1)->kind == TK_IDENT) {
+                    u32 vpty = parse_typespec();
+
+                    /* 值形参按常量绑定，比 int 宽的整型搬不动
+                     * （tests/errors/generic.c6 的 test_value_param_type）。 */
+                    if (vpty && ty_size(vpty) > 4)
+                        pa_error("a value parameter must be an integer type no wider "
+                                 "than 'int'");
+                    if (pa_cur()->kind != TK_IDENT)
+                        break;
+                    pn[np] = tok_data(pa_cur());
+                    pl[np] = pa_cur()->len;
+                    pk[np] = 1;
+                } else if (is_typename_tok(pa_cur())) {
+                    /* `|int| void f(void);`：值形参得写 `<类型> 名字>` */
+                    pa_error("a value parameter is written '<type> NAME'");
+                    pn[np] = tok_data(pa_cur());
+                    pl[np] = pa_cur()->len;
+                    pk[np] = 0;
+                } else {
+                    u32 dj = 0;
+
+                    for (dj = 0; dj < np; dj++)
+                        if (pl[dj] == pa_cur()->len
+                            && memcmp(pn[dj], tok_data(pa_cur()), pl[dj]) == 0)
+                            pa_error("duplicate type parameter '%.*s'",
+                                     (int)pl[dj], pn[dj]);
+                    /* 形参名和已有模板同名：`|Vect| … Vect@…` 里那个 Vect 到底
+                     * 是形参还是模板看不出来（tests/errors/generic.c6 的
+                     * test_same_name）。 */
+                    if (tmpl_find(tok_data(pa_cur()), pa_cur()->len))
+                        pa_error("a type parameter cannot have the same name as its "
+                                 "template");
+                    pn[np] = tok_data(pa_cur());
+                    pl[np] = pa_cur()->len;
+                    pk[np] = 0;
+                }
+                np++;
+                pa_advance();
+                if (!pa_accept_ch(','))
+                    break;
+            }
+            pa_expect_ch('|');
+            ntok = tmpl_capture_body();
+            /* `|T| typedef <spec> <名字>;`：typedef 模板。体里没有 `{`，
+             * 实例化时按 `typedef` 后面那段重新解析一遍。 */
+            if (ntok >= 3 && CAP_TOK[0].kind == TK_IDENT
+                && TOK_EQ(&CAP_TOK[0], "typedef")) {
+                u32 lastid = ntok;
+                u32 q3 = 0;
+                int has_brace = 0;
+
+                for (q3 = 0; q3 < ntok; q3++)
+                    if (CAP_TOK[q3].kind == TK_PUNCT && TOK_EQ(&CAP_TOK[q3], "{"))
+                        has_brace = 1;
+                if (!has_brace) {
+                    /* `|T| typedef T *Ptr;`：体里没有花括号，`tmpl_capture_body`
+                     * 一直吃到了文件尾，这里截到第一个 `;`。 */
+                    for (q3 = 0; q3 < ntok; q3++)
+                        if (CAP_TOK[q3].kind == TK_PUNCT && TOK_EQ(&CAP_TOK[q3], ";")) {
+                            ntok = q3 + 1;
+                            break;
+                        }
+                } else {
+                    /* 有花括号时捕捉停在 `}`，后面的 `<名字> ;` 还没吃到——
+                     * 解析器正好停在那里，接着收。 */
+                    while (ntok < CAP_MAX && pa_cur()->kind != TK_EOF) {
+                        int done = pa_is_ch(';');
+
+                        CAP_TOK[ntok++] = *pa_cur();
+                        pa_advance();
+                        if (done)
+                            break;
+                    }
+                }
+                for (q3 = ntok; q3 > 0; q3--)
+                    if (CAP_TOK[q3 - 1].kind == TK_IDENT
+                        && !TOK_EQ(&CAP_TOK[q3 - 1], "typedef")) {
+                        lastid = q3 - 1;
+                        break;
+                    }
+                if (lastid < ntok && NTMPL < TMPL_MAX) {
+                    Tmpl *t2 = &TMPL[NTMPL++];
+
+                    memset(t2, 0, sizeof(*t2));
+                    t2->name = arena_strndup(&A_main, tok_data(&CAP_TOK[lastid]),
+                                             CAP_TOK[lastid].len);
+                    t2->nlen = CAP_TOK[lastid].len;
+                    t2->nparam = np;
+                    for (q3 = 0; q3 < np; q3++) {
+                        t2->param[q3] = arena_strndup(&A_main, pn[q3], pl[q3]);
+                        t2->plen[q3] = pl[q3];
+                        t2->pkind[q3] = pk[q3];
+                    }
+                    t2->is_typedef = 1;
+                    t2->n = ntok - 1;
+                    t2->toks = arena_alloc(&A_main,
+                                           (size_t)(t2->n ? t2->n : 1) * sizeof(Tok));
+                    if (t2->n)
+                        memcpy(t2->toks, &CAP_TOK[1], (size_t)t2->n * sizeof(Tok));
+                    continue;
+                }
+            }
+            for (i2 = 0; i2 < ntok; i2++) {
+                Tok *q = &CAP_TOK[i2];
+
+                if (!found_body && q->kind == TK_PUNCT && TOK_EQ(q, "{")) {
+                    body_i = i2;
+                    found_body = 1;
+                }
+            }
+            /* 没有体（前置声明）时名字仍要找到，所以扫到 `ntok` 为止。 */
+            for (i2 = 0; i2 < (found_body ? body_i : ntok); i2++) {
+                Tok *q = &CAP_TOK[i2];
+
+                /* 函数名 = 紧挨在 `(` 前面的**标识符**。`Map@(K, V)` 里的
+                 * `@` 也是紧挨着 `(` 的，那不是名字。 */
+                if (q->kind == TK_PUNCT && tok_eq(q, "(") && i2 > 0
+                    && CAP_TOK[i2 - 1].kind == TK_IDENT) {
+                    name_i = i2 - 1;
+                    found_name = 1;
+                    break;
+                }
+            }
+            /* 只有名字、没有体：那是**前置声明**（`|K, V| V second(Map@… *m);`），
+             * 登记一个 `n == 0` 的模板，实例化时按"没有体"处理即可。 */
+            if (!found_name) {
+                pa_error("函数模板：找不到函数名");
+                continue;
+            }
+            /* 前置声明：同名的模板已经有**带体**的登记就直接跳过——后面那个
+             * 才是能实例化出函数体的那个（`tmpl_find` 只返回第一个）。 */
+            if (!found_body) {
+                Tmpl *ex = tmpl_find(tok_data(&CAP_TOK[name_i]), CAP_TOK[name_i].len);
+
+                if (ex)
+                    continue;
+            }
+            if (NTMPL < TMPL_MAX) {
+                Tmpl *t = &TMPL[NTMPL++];
+                u32 q2 = 0;
+
+                /* 带体的定义来了：如果同名模板只有**前置声明**（n == 0），
+                 * 就地替换掉它——`tmpl_find` 只返回第一个，留着声明就永远
+                 * 实例化不出函数体。 */
+                if (found_body && t > TMPL) {
+                    Tmpl *old_t = tmpl_find(tok_data(&CAP_TOK[name_i]),
+                                            CAP_TOK[name_i].len);
+
+                    if (old_t && old_t->n == 0) {
+                        t = old_t;
+                        NTMPL--;
+                    }
+                }
+                memset(t, 0, sizeof(*t));
+                t->name = arena_strndup(&A_main, tok_data(&CAP_TOK[name_i]),
+                                        CAP_TOK[name_i].len);
+                t->nlen = CAP_TOK[name_i].len;
+                t->nparam = np;
+                for (q2 = 0; q2 < np; q2++) {
+                    t->param[q2] = arena_strndup(&A_main, pn[q2], pl[q2]);
+                    t->plen[q2] = pl[q2];
+                    t->pkind[q2] = pk[q2];
+                }
+                t->is_func = 1;
+                t->name_i = name_i;
+                t->body_i = body_i;
+                t->n = found_body ? ntok : 0;
+                t->toks = arena_alloc(&A_main, (size_t)(ntok ? ntok : 1) * sizeof(Tok));
+                if (ntok)
+                    memcpy(t->toks, CAP_TOK, (size_t)ntok * sizeof(Tok));
+            }
+            continue;
+        }
+        /* 每条顶层声明独立判断 inline：PA_INLINE_SEEN 是 parse_typespec 里
+         * 见到 inline 关键字时置位的，上一条纯声明（无函数体，走不到 pa_func_def
+         * 的清零）的残留会污染下一条，使 rb_next 这类非 inline 全局函数被误
+         * 本地化成 STB_LOCAL，链接期 undefined。 */
+        PA_INLINE_SEEN = 0;
+        /* 同理：`async T f(...);` 是接口（.c6i）里很常见的**纯声明**，走不到
+         * pa_func_def 里那句清零，残留会让下一条带 inline 的声明（系统头里的
+         * `static __inline ...`）报 "'async' 不能和 'inline' 一起用"。
+         * 只在模块/接口路径上清：默认单 TU 的字节行为必须与 HEAD 一致。 */
+        if (C6_IFACE_MODULE_OBJ)
+            PA_ASYNC = 0;
+        /* 段属性只属于它所在的那条声明。以前只在 gen_one_global_inner 里
+         * 取走清零，可一条声明完全可能走别的路径（纯声明 / typedef / 函数
+         * 定义的早退），残留就漏给下一条：dmi_scan.c 里 `__ADDRESSABLE`、
+         * `__init` 之后紧跟的 dmi_kobj / dmi_base / dmi_ident 于是被当成
+         * `.init.text` 里的对象（C 前端不填 NAMED_FLAGS，"可执行段必须拒收"
+         * 那道检查对 C 端形同虚设），st_value 变成具名段内偏移
+         * 8/0x10/0x18 —— `.data` 里三个全局量全指向别人的字节，DMI 表读
+         * 出垃圾、`strlen` 拿到字符数据当指针。 */
+        PA_NAMED_SEC = -1;
+        PA_AT_DECL = 1;             /* 这条声明里认 alias / asm 标签 */
+        base = parse_typespec();
+        if (ty_is_taskh(base))
+            pa_error("'task' can only be used inside a function");
+        gen_decl_from_spec(base);
+        PA_AT_DECL = 0;
+        tmpl_drain();
+    }
+    /* 最后一次顶层声明里登记的模板实例化（以及函数字面量）还要再排空一次，
+     * 否则它们只在符号表里有个名字、没有函数体，链接时才报"未定义的符号"。 */
+    tmpl_drain();
+}
+static void tmpl_save_state(TmplSaved *sv)
+{
+    sv->fn = FN;
+    sv->ret = CUR_RET_TY;
+    sv->sret = CUR_SRET;
+    sv->sret_on = CUR_SRET_ON;
+    sv->self_ty = METHOD_SELF_TY;
+    sv->loop = NLOOP;
+    sv->sw = NSW;
+    sv->nglbl = NGLBL;
+    sv->dd = DEF_DEPTH;
+    sv->ndf = NDF;
+    sv->nfwd = NFWD_GOTO;
+    sv->fwd = NULL;
+    if (NFWD_GOTO > 0) {
+        sv->fwd = arena_alloc(&A_main, (size_t)NFWD_GOTO * sizeof(FwdGoto));
+        memcpy(sv->fwd, FWD_GOTO, (size_t)NFWD_GOTO * sizeof(FwdGoto));
+    }
+}
+
+static void tmpl_restore_state(TmplSaved *sv)
+{
+    FN = sv->fn;
+    CUR_RET_TY = sv->ret;
+    CUR_SRET = sv->sret;
+    CUR_SRET_ON = sv->sret_on;
+    METHOD_SELF_TY = sv->self_ty;
+    NLOOP = sv->loop;
+    NSW = sv->sw;
+    NGLBL = sv->nglbl;
+    DEF_DEPTH = sv->dd;
+    NDF = sv->ndf;
+    if (sv->nfwd > 0 && sv->fwd) {
+        fwd_goto_reserve(sv->nfwd);
+        memcpy(FWD_GOTO, sv->fwd, (size_t)sv->nfwd * sizeof(FwdGoto));
+    }
+    NFWD_GOTO = sv->nfwd;
+}
+
+/* `async T f(...);` 这样的**纯声明**（.c6i 接口里全是这种）也要把返回类型
+ * 换成任务指针：定义走 pa_func_def 里那段转换，原型走不到。`co f()` / `await f()`
+ * 全靠返回类型认 async 调用，漏掉就报 "'co' 的操作数必须是一次 async 调用"。
+ * 不生成函数体/IR，只建任务结构 tag 并登记类型。 */
+static void pa_async_proto_fix(Sym *fn, Declarator *d)
+{
+    u32 ps[TY_PARAM_MAX] = {0};
+    u32 tty = 0;
+    u32 np = 0;
+    u32 pi = 0;
+    u32 nmgd = 0;
+
+    if (!fn || !fn->is_func || !ty_is_func(fn->type))
+        return;
+    if (ty_is_task_ptr(ty_func_ret(fn->type)))
+        return;             /* 先声明后定义：定义那次已经转过了 */
+    /* 托管形参个数按声明符上的 `@T` 标记数（和定义处同一口径），任务结构的
+     * m[]/val 偏移两边必须一致（跨 TU 的 val_off 是调用方直接用的）。 */
+    if (d) {
+        for (pi = 0; pi < d->nparams && pi < PA_ARG_MAX; pi++)
+            if (d->pmgd[pi])
+                nmgd++;
+    }
+    tty = task_struct_build(fn->name, fn->len, ty_func_ret(fn->type), nmgd);
+    np = ty_func_nparams(fn->type);
+    if (np > TY_PARAM_MAX)
+        np = TY_PARAM_MAX;
+    for (pi = 0; pi < np; pi++)
+        ps[pi] = ty_func_param(fn->type, pi);
+    fn->type = ty_func(ty_ptr(tty), ps, np, ty_func_variadic(fn->type));
+    if (NTASKTY < TASK_TY_MAX)
+        TASK_TY[NTASKTY++] = tty;
+    PA_ASYNC = 0;
+}
+
+/* 一条普通的外部声明（从类型说明符之后开始）：函数定义走 pa_func_def，其它是
+ * 全局变量。顶层循环和**函数模板实例化**共用这一段。 */
+static void gen_decl_from_spec(u32 base)
+{
+    Declarator d = {0};
+    Sym *s = NULL;
+    const char *al = NULL;
+    u32 ty = 0;
+    int base_mgd_ptr = PA_MGD_PTR;      /* `@T a, b;` 的 @ 要给每个声明符 */
+    int base_mgd_kind = PA_MGD_KIND;
+    int base_tls = PA_TLS;              /* `__thread a, b;` 每个声明符都要 */
+
+    /* 注意：**不要**在这里重置 SAW_CTOR / SAW_DTOR / PA_STATIC——它们是
+     * parse_typespec() 在解析 `__attribute__((constructor))` 和 `static` 时
+     * 置上的，调用方已经在调 parse_typespec 之前清过了。 */
+    for (;;) {
+        memset(&d, 0, sizeof(d));
+        PA_MGD_PTR = base_mgd_ptr;
+        PA_MGD_KIND = base_mgd_kind;
+        PA_TLS = base_tls;
+        ty = parse_declarator(base, &d);
+        /* 声明符尾部的 `__aligned(N)` 由 parse_declarator 里的 skip_attributes
+         * 记进 SAW_ALIGN；抄出来给下面 gen_one_global 分配存储时用。函数声明
+         * 分支不用它，随它进函数体前会被下一次 parse 清掉。 */
+        DECL_ALIGN_REQ = SAW_ALIGN;
+        SAW_ALIGN = 0;
+        /* tcc 口径：隐式 int 只对非函数声明告警（见 PA_II_PENDING）。 */
+        if (PA_II_PENDING && !d.is_func)
+            pa_warn_tcc("type defaults to int");
+        PA_II_PENDING = 0;
+        /* `name __attribute__((alias("目标")))` / `name __asm__("目标")`：
+         * 属性可能写在后缀（参数表 / 数组）之后，所以只能等声明符解析完再看。 */
+        al = SAW_ALIAS ? SAW_ALIAS : SAW_ASMNAME;
+        SAW_ALIAS = NULL;
+        SAW_ASMNAME = NULL;
+        /* `int!error x = 1;`：`!error` 只挂在函数声明符上
+         * （tests/errors/try.c6 的 test_fallible_not_a_function）。
+         * 函数指针 / 闭包类型也是函数声明符的一种写法：`Ee!error (*fp)(int)`
+         * 在局部变量里本来就能过，全局/成员声明不能反而更严。 */
+        if (PA_FALLIBLE && !d.is_func && !ty_is_func(ty)
+            && !(ty_is_ptr(ty) && ty_is_func(ty_target(ty)))
+            && !ty_is_closure(ty, NULL)) {
+            pa_error("'!error' requires a function declarator");
+            PA_FALLIBLE = 0;
+        }
+        if (!d.name) {
+            /* `struct S { ... };` / `enum { ... };`：定义本身就是全部内容 */
+            if (!pa_accept_ch(';'))
+                pa_error("顶层声明缺名字");
+            break;
+        }
+        if (d.is_func) {
+            const char *nm = arena_strndup(&A_main, d.name, d.nlen);
+            const char *enf = NULL;     /* 落到镜像里的名字（static 带 TU 后缀） */
+            int fscope_static = (SCOPE && !SCOPE->up && PA_STATIC);
+            int had_proto = 0;
+
+            /* 内核模式：inline 函数本地化（发射名带 TU 后缀）。c6c 不做内联，
+             * 会在每个 TU 全量发射 inline 函数体；GCC 的 inline 语义是"每个 TU
+             * 一份、不跨 TU 冲突"，而 c6c 以前发成全局符号，导致 `native_save_fl`
+             * 等与真实定义 multiple definition。按 static 的路子本地化即可。 */
+            /* 带 alias 的名字是外部可见入口（SYSCALL_DEFINE 的 __x64_sys_*
+             * = __do_sys_* 的别名，system call table 跨 TU 引用），不能被
+             * inline 本地化——否则发成 STB_LOCAL，链接期 undefined。
+             * SYSCALL_DEFINEn(n>0) 的 x64/ia32 两个 sys_ 入口是真实函数
+             * （首形参 pt_regs 指针），同样必须全局：syscall table 跨 TU 引用。 */
+            {
+                /* `__x64_sys_*` / `__ia32_sys_*`：第 3 个字符区分 */
+                int is_sysentry = (d.nlen > 3 && d.name[0] == '_'
+                                   && d.name[1] == '_'
+                                   && (d.name[2] == 'x' || d.name[2] == 'i'));
+
+                if (PA_KERNEL_MODE && PA_INLINE_SEEN && SCOPE && !SCOPE->up
+                    && !al && !is_sysentry)
+                    fscope_static = 1;
+            }
+            enf = fscope_static ? tu_static_name(nm) : nm;
+            s = sym_find(nm, d.nlen);
+            if (s && s->is_func && ty_func_nparams(s->type) > 0)
+                had_proto = 1;
+            /* 同名但首形参不同 = 另一个"方法"（`int abs(int)` 之外又有
+             * `Fix abs(Fix *self)`）。当成新符号登记，否则返回类型和元数都
+             * 还是那个旧的（std/core/fixed.c6 的 abs / neg 就这样丢了）。 */
+            /* 同名但签名不同的，是**另一个**函数（方法重载）：形参个数不同
+             * 也算。`plain_area()` 与 `plain_area(struct Box *)`、libc 的
+             * `getpid()` 与 `getpid(struct Pid *)` 都是这种，不分开的话第二个
+             * 定义会把第一个的符号槽改掉（tests/method.c6 的两组断言）。 */
+            if (s && s->is_func
+                && (ty_func_nparams(s->type) != ty_func_nparams(ty)
+                    || (ty_func_nparams(ty) > 0
+                        && ty_func_param(s->type, 0) != ty_func_param(ty, 0))))
+                s = NULL;
+            {
+                const char *tin = NULL;
+
+                if (!s || !s->is_func) {
+                    s = sym_add(nm, d.nlen, ty, SC_GLOBAL);
+                    s->is_func = 1;
+                    /* 文件作用域的 static：只在本 TU 可见（sym_tu_begin 靠这个
+                     * 标记摘符号），发射名带 TU 后缀 */
+                    if (fscope_static)
+                        s->is_static = 1;
+                    /* 首形参是指针的普通函数也进方法表：`int port(Tcp *self)`
+                     * 这种"显式接收者"风格的方法调用糖要靠它挑对重载。 */
+                    if (ty_func_nparams(ty) > 0 && ty_is_ptr(ty_func_param(ty, 0))) {
+                        u32 self_ty2 = ty_target(ty_func_param(ty, 0));
+
+                        tin = tmpl_inst_name(self_ty2);
+                        if (!tin)
+                            tin = sym_tag_name(self_ty2);
+                        meth_add(s, self_ty2);
+                        /* 模块接口（--use-iface）：声明来自提供者的 .c6i，
+                         * 定义处真名是 `<模块前缀><类型>_<方法>`。纯声明若只建
+                         * 一个全局短名（如 next），消费者 TU 的重定位就只是
+                         * `next`，链接器会把它接到**任意**一个模块的同名方法
+                         * 上（实测 lc.cli 调到 std.text.str 的 Split_next，
+                         * 参数布局不对 → 段错误）。按声明所在文件的模块把
+                         * 短名解析成提供者的真名，跨模块才接得对。
+                         * 默认单 TU 路径不变（C6_IFACE_MODULE_OBJ=0）。 */
+                        if (C6_IFACE_MODULE_OBJ && tin && pa_cur()) {
+                            const char *pfx = mod_prefix(mod_of_file(
+                                (u32)pa_cur()->file));
+
+                            if (pfx && pfx[0]) {
+                                u32 pn = (u32)strlen(pfx);
+                                u32 tn = (u32)strlen(tin);
+                                char *nb = arena_alloc(&A_main,
+                                    (size_t)(pn + tn + d.nlen + 2));
+
+                                snprintf(nb, pn + tn + d.nlen + 2,
+                                         "%s%s_%.*s", pfx, tin,
+                                         (int)d.nlen, nm);
+                                enf = nb;
+                            }
+                        }
+                    }
+                    s->val = (i64)x64_sym(&X64, enf);
+                    if (fscope_static)
+                        X64.sym[(u32)s->val].is_static = 1;
+                }
+                /* `__attribute__((alias("target")))` / `__asm__("target")`：
+                 * 这个名字只是 target 的另一个入口，没有自己的代码/存储。 */
+                if (al && s)
+                    alias_register(enf, al);
+                /* `__attribute__((weak, alias("target")))`（内核 cpu_show_*）：
+                 * 这是纯声明（`;` 结尾），走不到函数定义的 SAW_WEAK 应用处。
+                 * 在这里把 weak 落到符号，否则发成强定义与真实实现 multiple
+                 * definition。 */
+                if (SAW_WEAK && s && (u32)s->val < X64.nsym)
+                    X64.sym[(u32)s->val].is_weak = 1;
+                /* `!error` 是这一条声明上的事实：立刻落到符号上。原型没有
+                 * 函数体、走不到 pa_func_def，留着会把标记传给下一条声明
+                 * （`tests/errors/drop_bad.c6` 顶上那条 `int!error boom(void);`）。 */
+                if (PA_FALLIBLE && s) {
+                    s->fallible = 1;
+                    PA_FALLIBLE = 0;
+                }
+                if (pa_is_ch(';')) {
+                    /* async 原型也得把返回类型改成任务结构指针，否则调用点
+                     * 认不出这是 async 调用（少压隐藏的 `run`）、`struct
+                     * f_task` 的 val 偏移和定义处对不上。c6c 自己的源码里没有
+                     * async，自举产物不受影响。 */
+                    if (PA_ASYNC)
+                        pa_async_proto_fix(s, &d);
+                    pa_advance();
+                    break;
+                }
+                /* `int f(int a), g(int a), x;`：函数声明符后面跟 ','，这一条是
+                 * **声明**而不是定义（C99 6.7 的 init-declarator-list）。以前
+                 * 这里直接掉进 pa_func_def，于是报"这里要 '{'"。剩下的声明符和
+                 * 本条共用同一个基础类型，递归回去接着按声明表处理。 */
+                if (pa_is_ch(',')) {
+                    pa_advance();
+                    gen_decl_from_spec(base);
+                    break;
+                }
+                /* 首形参是"有名字的结构体指针"时，**再补一个**
+                 * `<结构体>_<函数名>` 的符号指向同一份代码（模板实例叫
+                 * `<实例名>_<函数名>`，比如 `Vect_int_vect_sum`）。C 层面
+                 * 方法就是这么命名的，纯 C 的 TU 按那个名字调；c6 这边照旧
+                 * 用短名（源码名相当于弱别名）。只改名不行——同一个名字在
+                 * 别处还按短名被调用着（`tests/generic.c6`、
+                 * `tests/generic_fn.c6`，以及 tests/abi/method.c6 里纯 C
+                 * 按原名调 `c6_area` 那种）。 */
+                /* 注意这里不能复用上面那个 `tin`：它只在**新建符号**那条
+                 * 分支里赋值，而"c6 先声明、纯 C 文件再定义"时符号已经存在
+                 * （tests/abi/method.c6 的 `plain_area`），那条分支根本不走。 */
+                if (!PA_KERNEL_MODE && ty_func_nparams(ty) > 0 && ty_is_ptr(ty_func_param(ty, 0))) {
+                    u32 st = ty_target(ty_func_param(ty, 0));
+                    const char *tn2 = tmpl_inst_name(st);
+
+                    PA_IN_DROP = 0;     /* 每条声明重新判定 */
+
+                    if (!tn2)
+                        tn2 = sym_tag_name(st);
+                    if (tn2) {
+                        char mn[320] = {0};
+                        /* 真符号是 `<结构体>_<方法>`（c6 的 C 层面命名），
+                         * 源码名当弱别名：纯 C 的 TU 才写得出的那个名字，
+                         * 和"同名方法按接收者区分"靠的都是它。 */
+                        snprintf(mn, sizeof(mn), "%s_%s", tn2, s->name);
+                        /* static 的函数名带 TU 后缀（见 tu_static_name）：
+                         * 方法真名也得带，否则两个 TU 各自的同名 static 方法
+                         * 会撞到同一个符号上。 */
+                        {
+                            /* 前向声明那条已经按**短名**建过一条 ELF 符号，
+                             * 而且这之前的调用点（`poke(b)` 写在定义之前）已经
+                             * 按它发过重定位。这里要换成真名，就得把旧的那条
+                             * 也接到同一份代码上，否则那些引用永远悬着——
+                             * 链接期报的 `poke$2` 未定义就是这么来的。
+                             * 接的动作留到 `alias_apply()`（偏移定下来之后）。 */
+                            u32 old_val = (u32)s->val;
+                            const char *sn = s->is_static
+                                ? tu_static_name(s->name) : s->name;
+
+                            if (s->is_static)
+                                s->val = (i64)x64_sym(&X64, emit_name(tu_static_name(mn)));
+                            else
+                                s->val = (i64)x64_sym(&X64, emit_name(mn));
+                            if (s->is_static)
+                                X64.sym[(u32)s->val].is_static = 1;
+                            /* 只有"旧的那条确实是按短名建出来的"才记账：
+                             * 没建过符号时 s->val 也可能是 0，别把 0 号符号
+                             * （可能是别的函数）接过去。 */
+                            /* 声明那条的发射名是 `tu_static_name(nm)`，**不带**
+                             * 模块前缀（`s->val = x64_sym(&X64, enf)` 里那个
+                             * enf），所以这里按同一个口径比。 */
+                            if (old_val != (u32)s->val && X64.sym[old_val].name
+                                && strcmp(X64.sym[old_val].name, sn) == 0)
+                                meth_alias_register(old_val, (u32)s->val);
+                            /* 方法别名(<Struct>_<fn>)已经分到新符号槽；weak 必须
+                             * 同时设到短名符号 old_val 上，否则 __weak 的默认实现
+                             * （内核 fork.c 的 arch_release_task_struct）短名那条
+                             * 发成 GLOBAL，和 arch/x86 的强定义 multiple definition。 */
+                            if (SAW_WEAK && old_val < X64.nsym)
+                                X64.sym[old_val].is_weak = 1;
+                        }
+                        if (s->len == 4 && memcmp(s->name, "drop", 4) == 0
+                            && ty_func_nparams(ty) == 1) {
+                            if (ty_func_ret(ty) != ty_void())
+                                pa_error("'drop' 必须返回 void：它在对象释放时跑，返回值没处去");
+                            if (s->fallible)
+                                pa_error("'drop' 不能失败（'!error'）：它在释放时跑，错误没处去");
+                            if (drop_of(st))
+                                pa_error("重复定义了析构函数");
+                            if (CUR_ASYNC_DEF || PA_ASYNC)
+                                pa_error("'async' 函数不能做方法：'drop'");
+                            /* 体还没解析，先把"这是析构函数体"记下来 */
+                            PA_IN_DROP = 1;
+                            drop_reg(st, (u32)s->val);
+                        }
+                        if (!fn_overload_taken(s->name, s->len, s->type))
+                            s->alias = s->is_static ? tu_static_name(s->name) : s->name;
+                    }
+                }
+            }
+            if (d.nlen == 4 && memcmp(d.name, "main", 4) == 0)
+                PA_MAIN = s;
+            if (SAW_CTOR && NCTOR < 256)
+                CTORS[NCTOR++] = (u32)s->val;
+            if (SAW_DTOR && NDTOR < 256)
+                DTORS[NDTOR++] = (u32)s->val;
+            if (SAW_WEAK && (u32)s->val < X64.nsym)
+                X64.sym[(u32)s->val].is_weak = 1;
+            /* K&R 旧式定义：`int f(a, b) float a; float b; { … }`
+             * 参数表里只有名字（类型默认 int），真正的类型写在 `{` 前面的
+             * 声明列表里。这里把声明里的类型回填到参数上。 */
+            while (d.knr && !pa_is_ch('{') && pa_cur()->kind != TK_EOF) {
+                u32 b2 = parse_typespec();
+
+                for (;;) {
+                    Declarator dd = {0};
+                    u32 t2 = parse_declarator(b2, &dd);
+                    int k = 0;
+
+                    if (dd.name) {
+                        for (k = 0; k < (int)d.nparams; k++)
+                            if (d.plen[k] == dd.nlen && d.pname[k]
+                                && memcmp(d.pname[k], dd.name, dd.nlen) == 0) {
+                                d.ptype[k] = t2;
+                                d.pknr[k] = 1;
+                            }
+                    }
+                    if (!pa_accept_ch(','))
+                        break;
+                }
+                pa_expect_ch(';');
+            }
+            d.knr_conv = (u8)(d.knr && !had_proto);
+            pa_func_def(s, &d);
+            /* 旧式（K&R）定义对**调用方**来说没有原型：实参按默认提升传，
+             * 被调方入口再转回来。所以函数体生成完再把符号类型换成无原型。 */
+            if (d.knr && !had_proto)
+                s->type = ty_func(ty_target(ty), NULL, 0, 0);
+            break;
+        }
+        /* `int alias_int __attribute__((alias("g_int")));`：这个名字没有自己
+         * 的存储，只是目标的另一个入口（偏移等所有 TU 解析完再接）。 */
+        /* register-asm 变量不是符号别名：给它分配正常存储，避免把 `asm("rsp")`
+         * 当成目标符号而产生未定义的 `rsp` 引用。 */
+        if (al && !SAW_REGISTER) {
+            Sym *va = sym_find(d.name, d.nlen);
+
+            if (!va || va->kind != SC_GLOBAL) {
+                va = sym_add(d.name, d.nlen, ty, SC_GLOBAL);
+                va->val = (i64)x64_sym(&X64, va->name);
+            }
+            alias_register(va->name, al);
+            if (!pa_accept_ch(','))
+                break;
+            continue;
+        }
+        /* 文件作用域 register-asm 变量（内核的 current_stack_pointer）在每个
+         * 包含头文件的 TU 里都声明一次。GCC 把它当单一寄存器绑定，不占存储；
+         * c6c 给它分配存储时必须发成 weak，否则每个 TU 一份强定义，链接期
+         * 报几十个 multiple definition。 */
+        if (SAW_REGISTER && al)
+            SAW_WEAK = 1;
+        gen_one_global(ty, &d);
+        if (!pa_accept_ch(','))
+            break;
+    }
+}
+
+/* 找到自带运行时。部署形态不同，搜索顺序也就不同：
+ * 1) $C6C_RT；2) <编译器目录>/lib/rt.c6；3) <编译器目录>/../lib/rt.c6；
+ * 4) <编译器目录>/../c6/lib/rt.c6（新安装布局，数据全收进 <prefix>/c6/）；
+ * 5) <编译器目录>/../lib/c6/rt.c6（旧安装布局）；
+ * 6) <编译器目录>/../c6c/lib/rt.c6（源码树里 build/c6c 的位置）；
+ * 7) <编译器目录>/../../c6c/lib/rt.c6；8) ./lib/rt.c6 */
+/* 库形态（src/embed.c6）没有 argv[0] 可推，得由宿主程序告诉我们在哪儿：
+ * c6_set_runtime_path() 落到这个变量上，搜索顺序里排第一。 */
+static const char *PA_RT_OVERRIDE;
+
+static void pa_set_runtime(const char *path) { PA_RT_OVERRIDE = path; }
+
+static const char *find_runtime(const char *argv0)
+{
+    static const char *cand[] = {"/lib/rt.c6", "/../lib/rt.c6",
+                                 "/../c6/lib/rt.c6", "/../lib/c6/rt.c6",
+                                 "/../c6c/lib/rt.c6", "/../../c6c/lib/rt.c6"};
+    char buf[1024] = {0};
+    char dir[512] = {0};
+    const char *slash = argv0 ? strrchr(argv0, '/') : NULL;
+    size_t dn = 0;
+    u32 i = 0;
+
+    if (PA_RT_OVERRIDE && src_load(PA_RT_OVERRIDE))
+        return arena_strdup(&A_main, PA_RT_OVERRIDE);
+    {
+        const char *env = getenv("C6C_RT");
+
+        if (env && src_load(env))
+            return arena_strdup(&A_main, env);
+    }
+    {
+        const char *basedir = (const char *)0;
+
+        if (slash) {
+            dn = (size_t)(slash - argv0);
+            if (dn < sizeof(dir)) {
+                memcpy(dir, argv0, dn);
+                dir[dn] = 0;
+                basedir = dir;
+            }
+        } else {
+            /* 从 PATH 里以裸 `c6c` 启动时 argv[0] 没有 '/'，推不出编译器
+             * 目录；和 pm_self() 一样退回 /proc/self/exe 拿真实路径。 */
+            ssize_t n = readlink("/proc/self/exe", dir, sizeof(dir) - 1);
+
+            if (n > 0 && (size_t)n < sizeof(dir)) {
+                char *s = (char *)0;
+
+                dir[n] = 0;
+                s = strrchr(dir, '/');
+                if (s && s > dir) {
+                    *s = 0;
+                    basedir = dir;
+                }
+            }
+        }
+        if (basedir) {
+            for (i = 0; i < 6; i++) {
+                snprintf(buf, sizeof(buf), "%s%s", basedir, cand[i]);
+                if (src_load(buf))
+                    return arena_strdup(&A_main, buf);
+            }
+        }
+    }
+    if (src_load("lib/rt.c6"))
+        return "lib/rt.c6";
+    return NULL;
+}
+
+/* 三个交接量本身也是数据段里的全局量：**永远**定义（哪怕这次编译没有
+ * 任何 `__thread`），因为 lib/rt.c6 无条件引用它们。偏移 0 留空——符号表里
+ * goff==0 的意思是"还没有存储"，占着它会让 rt.c6 里的 `extern` 声明再开一份。 */
+static void tls_globals_init(void)
+{
+    (void)data_alloc(8, 8);
+    SYM_TLS_IMG = sym_add("__c6_tls_img", 12, ty_ptr(ty_void()), SC_GLOBAL);
+    SYM_TLS_IMG->goff = data_alloc(8, 8);
+    SYM_TLS_IMG->val = (i64)x64_data_sym(&X64, "__c6_tls_img", ELF_HDR + SYM_TLS_IMG->goff);
+    SYM_TLS_LEN = sym_add("__c6_tls_len", 12, ty_ulong(), SC_GLOBAL);
+    SYM_TLS_LEN->goff = data_alloc(8, 8);
+    SYM_TLS_LEN->val = (i64)x64_data_sym(&X64, "__c6_tls_len", ELF_HDR + SYM_TLS_LEN->goff);
+    SYM_TLS_DELTA = sym_add("__c6_tls_delta", 14, ty_ulong(), SC_GLOBAL);
+    SYM_TLS_DELTA->goff = data_alloc(8, 8);
+    SYM_TLS_DELTA->val = (i64)x64_data_sym(&X64, "__c6_tls_delta",
+                                           ELF_HDR + SYM_TLS_DELTA->goff);
+}
+
+/* 解析完再回填：影像范围只有全部声明过完才知道。 */
+static void tls_finish(void)
+{
+    u32 i = 0;
+
+    /* `extern __thread` 的引用：偏移现在定得下来了（所有 TU 都解析完），
+     * 写进各自的数据槽。没人定义就按"未定义的符号"报——和链接期同一口径，
+     * 而且这时候还没写产物。 */
+    for (i = 0; i < NTLS_REF; i++) {
+        Sym *r = TLS_REF[i];
+        Sym *d = sym_find_def(r->name, r->len);
+
+        if (d && d->is_tls && d->goff)
+            glob_store(r->tls_slot, 0, ty_ulong(), (u64)d->goff);
+        else {
+            fprintf(stderr, "c6c: 未定义的符号 '%s'\n", r->name);
+            PA_LINK_UNDEF = 1;
+        }
+    }
+    if (NTLS == 0) {
+        glob_store(SYM_TLS_IMG->goff, 0, ty_ptr(ty_void()), 0);
+        glob_store(SYM_TLS_LEN->goff, 0, ty_ulong(), 0);
+        glob_store(SYM_TLS_DELTA->goff, 0, ty_ulong(), 0);
+        return;
+    }
+    glob_store(SYM_TLS_IMG->goff, 0, ty_ptr(ty_void()), (u64)DATA_VA(TLS_LO));
+    glob_store(SYM_TLS_LEN->goff, 0, ty_ulong(), (u64)(TLS_HI - TLS_LO));
+    glob_store(SYM_TLS_DELTA->goff, 0, ty_ulong(), (u64)TLS_LO);
+}
+
+/* vreg/label 是 16 位的（见 src/ir.c6 的说明）：用超了以前是静默绕回、算错结果，
+ * 现在由 ir.c6 回调到这里报一条明确的编译错误。 */
+static void ir_overflow_error(void)
+{
+    pa_error("函数太大：虚拟寄存器/标号超过 16 位上限（65535）");
+}
+
+/* ---- 一次编译的公共前半段 ----
+ *
+ * 多 TU 和单 TU 都从这里起步：清全局状态、开输出后端。**不解析任何 TU**，
+ * 也不碰预处理栈——那是调用方的事（单 TU 时源文件已经在栈里了；多 TU 时
+ * 每个 TU 由 main.c6 压、由 pa_parse_new_tu() 解析）。 */
+static int pa_setup(const char *out)
+{
+    sym_init();
+    tt_init();
+    tykw_init();
+    ir_set_overflow_hook(ir_overflow_error);
+    memset(&FN, 0, sizeof(FN));
+    memset(&X64, 0, sizeof(X64));
+    img_init(&CODE_IMG, 8192);
+    X64.im = &CODE_IMG;
+    TLS_LO = 0;
+    TLS_HI = 0;
+    NTLS = 0;
+    NTLS_REF = 0;
+    PA_TLS = 0;
+    PA_TU = 0;
+    tls_globals_init();
+    NLOOP = 0;
+    PA_MAIN = NULL;
+    scope_enter();
+    PP_SKIP_NL = 1;
+    if (c99_mode()) {
+        C99_OUT = fopen(out, "w");
+
+        if (!C99_OUT) {
+            fprintf(stderr, "c6c: 写不了 %s\n", out);
+            return 1;
+        }
+        /* 函数体先写进临时文件：前向声明要排在所有函数体前面，而函数体是
+         * 流式发出去的，没法回头补。 */
+        snprintf(C99_TMP, sizeof(C99_TMP), "%s.fn", out);
+        C99_FNOUT = fopen(C99_TMP, "w");
+        if (!C99_FNOUT) {
+            fprintf(stderr, "c6c: 写不了 %s\n", C99_TMP);
+            return 1;
+        }
+    }
+    if (llvm_mode() && !llvm_open(out))
+        return 1;
+    return 0;
+}
+
+/* 自带运行时压进预处理栈（找不着就报错）。压完由调用方决定它属于哪个 TU：
+ * 单 TU 时它接在调用方的文件后面（同一个 TU），多 TU 时它就是 TU 0。 */
+static int pa_push_rt(const char *argv0)
+{
+    const char *rt = find_runtime(argv0);
+
+    if (!rt) {
+        fprintf(stderr, "c6c: 找不到自带运行时 lib/rt.c6（可用 $C6C_RT 指定，"
+                        "或用 -nostdlib 关掉）\n");
+        return 1;
+    }
+    {
+        SrcFile *rf = src_load(rt);
+
+        if (rf) {
+            /* 记下来：c6 判定要能认出它、并且不因为它就把整个 TU 认成 c6
+             * （见 C6_RT_FILE 的说明）。压栈时传 tu_main=0：运行时不是用户
+             * 的根文件，它和它 include 的头文件继承当前文件的身份——纯 C 的
+             * TU 里不能因为挂了 rt.c6 就按 c6 查外部头。 */
+            C6_RT_FILE = rf->id;
+            pp_push_file_ex(rf, -1, 0);
+        }
+    }
+    return 0;
+}
+
+/* ---- 多 TU 驱动 ----
+ *
+ * 单文件调用和以前完全一样（一个 TU，自带运行时接在同一个 TU 里）；
+ * 命令行上有多个源文件时才逐个走 pa_parse_new_tu()。 */
+static void pa_parse_new_tu(void)
+{
+    PA_TU++;
+    /* 前一个 TU 的文件作用域 static 到此为止（符号表 + TU 后缀，见 sym.c6） */
+    sym_tu_begin(PA_TU);
+    /* 预处理器栈是调用方刚 reset 干净的，解析窗口里却还可能留着上一个 TU
+     * 尾巴上的 token（含 EOF）：不清掉的话新 TU 一进来就看见 EOF，整个 TU
+     * 静默空跑。 */
+    pa_win_clear();
+    NSRC = 0;
+    PA_HEAD = 0;
+    pa_parse_tu();
+}
+
+/* 多 TU 的起手：初始化 + 自带运行时作为 TU 0 单独解析。
+ * 返回 0 表示可以开始逐个 pa_parse_new_tu()。 */
+static int pa_begin_multi(const char *out, const char *argv0, int with_rt)
+{
+    if (pa_setup(out))
+        return 1;
+    if (with_rt) {
+        pp_reset();
+        if (pa_push_rt(argv0))
+            return 1;
+        pa_parse_new_tu();
+    }
+    return 0;
+}
+
+/* `__attribute__((alias("目标")))` / `__asm__("目标")` 的收尾：所有 TU 都
+ * 解析完了、目标的偏移定下来了，把别名接到同一个 off/va 上。
+ * 目标没定义就按链接期的口径报（上游那条用例的注释也写着"不在同一个单元里
+ * 定义就不该编过"）。 */
+static void alias_apply(void)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NALIAS; i++) {
+        u32 from = x64_sym(&X64, ALIAS_FROM[i]);
+        u32 to = x64_sym(&X64, emit_name(ALIAS_TO[i]));
+
+        if (!X64.sym[to].defined) {
+            fprintf(stderr, "c6c: 未定义的符号 '%s'\n", ALIAS_TO[i]);
+            PA_LINK_UNDEF = 1;
+            continue;
+        }
+        x64_alias_idx(&X64, from, to);
+        pa_weak_module_alias(from);
+    }
+    /* 方法式函数的前向声明：短名那条接到真名上。只声明没定义的不算错
+     * （真名本来就没定义，短名也没人引用），静悄悄跳过。 */
+    for (i = 0; i < NMETH_ALIAS; i++) {
+        u32 from = METH_ALIAS_FROM[i];
+        u32 to = METH_ALIAS_TO[i];
+
+        if (X64.sym[to].defined && !X64.sym[from].defined) {
+            x64_alias_idx(&X64, from, to);
+            pa_weak_module_alias(from);
+        }
+    }
+}
+
+static int pa_finish(const char *out);
+
+/* header.c6 排在 parse.c6 之后 include：`-emit-header` 的入口在这里前置声明。
+ * 头文本必须在 scope_leave() **之前**生成（符号表里还有文件作用域的声明），
+ * 但文件要等所有检查都过了、确定会写 .o 时才落盘。 */
+extern const char *C6_HEADER_EMIT_PATH;
+extern u32 C6_HEADER_FILE_ID;
+static int header_build(u32 file_id, char **out, size_t *outn);
+static int header_write_file(const char *path, const char *buf, size_t n);
+
+static int pa_compile_ex(const char *out, const char *argv0, int with_rt)
+{
+    int rc = 0;
+    u32 code_len = 0;       /* 报"字节数"用的是纯代码长度（不含回填期补的跳板） */
+    int setup_rc = 0;
+
+    setup_rc = pa_setup(out);
+    if (setup_rc)
+        return setup_rc;
+    if (with_rt && pa_push_rt(argv0))
+        return 1;
+    pa_parse_tu();
+    return pa_finish(out);
+}
+
+/* 收尾：所有 TU 都解析完了才走到这里 —— TLS 回填、引用环检查、合成测试入口、
+ * 缺 main 的检查，最后出码（native / C99 / LLVM IR 三选一）。 */
+static int pa_finish(const char *out)
+{
+    int rc = 0;
+    u32 code_len = 0;       /* 报"字节数"用的是纯代码长度（不含回填期补的跳板） */
+    char *hdr_text = NULL;
+    size_t hdr_len = 0;
+    int hdr_rc = 0;
+
+    alias_apply();              /* 别名属性：目标偏移现在定下来了 */
+    tls_finish();
+    gc_cycle_check();
+    synth_test_main();          /* 全局作用域还在，才能找到 printf */
+    /* `-emit-header` 的收集/打印必须在 scope_leave() 之前（文件作用域符号
+     * 还在），但要在 alias_apply() **之后**：方法的短名别名这时才被标成
+     * defined，头里才能挑到纯 C 侧用的那个名字。生成失败（模块声明缺失、
+     * 匿名聚合无 typedef……）时 header_build 已经打过诊断，后面的错误检查
+     * 会统一拦下、不写产物。 */
+    if (C6_HEADER_EMIT_PATH && !PA_ERRS && !DG.errors)
+        hdr_rc = header_build(C6_HEADER_FILE_ID, &hdr_text, &hdr_len);
+    scope_leave();
+    if (PA_ERRS || DG.errors) {
+        char msg[128] = {0};
+
+        snprintf(msg, sizeof(msg), "c6c: %u 个错误，不写输出", PA_ERRS + (u32)DG.errors);
+        diag_emit(msg);
+        return 1;
+    }
+    if (hdr_rc != 0)
+        return 1;
+    /* 号段表不合法（C126/C128）：诊断已经打过，这里只负责别写出产物。 */
+    if (MOD_ERRBASE_BAD)
+        return 1;
+    /* C127：两个模块撞进同一个号段就报错、不写输出（链接与执行都别想接着走）。
+     * 必须在出码**之前**，否则产物会留在盘上。没有表时这里顺手补一份空表。 */
+    if (mod_err_finish())
+        return 1;
+    if (PA_LINK_UNDEF && !PA_RELOC) {
+        /* `extern __thread` 到最后没人定义：tls_finish 已经按链接期的口径
+         * 报过名字了，这里只负责别写出一个读 0 的产物。
+         * -c 例外：可重定位文件里"未定义"是正常状态，由链接器去别处找。 */
+        diag_emit("c6c: 有未定义的外部符号，不写输出");
+        return 1;
+    }
+    if (!PA_MAIN && !PA_SYNTAX_ONLY && !PA_RELOC && !llvm_mode()) {
+        diag_emit("c6c: 没有 main（可执行文件需要入口）");
+        return 1;
+    }
+    if (PA_SYNTAX_ONLY)
+        return 0;               /* -fsyntax-only：前端跑完就算过 */
+    if (c99_mode()) {
+        FILE *cf = C99_OUT;
+        char mn[256] = {0};
+        u32 i = 0;
+
+        if (!cf) {
+            fprintf(stderr, "c6c: 写不了 %s\n", out);
+            return 1;
+        }
+        c99_prologue(DATA_IMG.n);
+        /* 先补所有函数的前向声明（函数体是流式发的，调用点可能在前） */
+        for (i = 0; i < C99_NFN; i++) {
+            u32 k2 = 0;
+
+            fprintf(cf, "uint64_t %s(", C99_FNNAME[i]);
+            if (c99_wasm_mode() && !c99_real_variadic(C99_FNNAME[i])) {
+                /* wasm call_indirect 要求签名严格一致：非真变参函数一律
+                 * 声明成 8 定参（和 c99.c6 里的调用点 cast 对齐）。 */
+                for (k2 = 0; k2 < C99_WASM_NARGS; k2++)
+                    fprintf(cf, "%suint64_t", k2 ? ", " : "");
+                fprintf(cf, ");\n");
+                continue;
+            }
+            for (k2 = 0; k2 < C99_FNNP[i]; k2++)
+                fprintf(cf, "%suint64_t", k2 ? ", " : "");
+            if (C99_FNNP[i] == 0)
+                fprintf(cf, "uint64_t");
+            fprintf(cf, ", ...);\n");
+        }
+        fprintf(cf, "\n");
+        {
+            char buf[65536] = {0};
+            FILE *in = NULL;
+            size_t got = 0;
+
+            fclose(C99_FNOUT);
+            C99_FNOUT = NULL;
+            in = fopen(C99_TMP, "r");
+            if (in) {
+                while ((got = fread(buf, 1, sizeof(buf), in)) > 0)
+                    fwrite(buf, 1, got, cf);
+                fclose(in);
+            }
+            remove(C99_TMP);
+        }
+        c99_emit_data();
+        /* 入口包装：只有本 TU 里有 main 才发。`-c`（PA_RELOC）不要求
+         * main，前面的"缺 main"检查也因此跳过；这里若无条件解引用
+         * PA_MAIN，没有 main 的源文件（例如 TLS 模块的 .c6）就会段错误。
+         * 没有 main 时写完数据段就正常收尾，产出的 .c 可以直接 `cc -c`。
+         * 注意：synth_test_main() 并不看 PA_RELOC——既没有 main 又有 test
+         * 块时它会合成一个 "main" 并回填 PA_MAIN，所以 `-c` 下带 test 块
+         * 的 TU 会走"有 main"分支，维持改动前的行为。 */
+        if (PA_MAIN) {
+            c99_sym((u32)PA_MAIN->val, mn, sizeof(mn));
+            fprintf(cf, "int main(int argc, char **argv)\n{\n  uint64_t r = 0;\n  c6c_init_data();\n");
+            for (i = 0; i < NCTOR; i++) {
+                char cn[256] = {0};
+
+                c99_sym(CTORS[i], cn, sizeof(cn));
+                fprintf(cf, "  ((uint64_t(*)(void))%s)();\n", cn);
+            }
+            fprintf(cf, "  {\n    r = ((uint64_t(*)(uint64_t, uint64_t))%s)"
+                        "((uint64_t)argc, (uint64_t)(uintptr_t)argv);\n", mn);
+            for (i = 0; i < NDTOR; i++) {
+                char dn[256] = {0};
+
+                c99_sym(DTORS[i], dn, sizeof(dn));
+                fprintf(cf, "    (void)r;\n  }\n  ((uint64_t(*)(void))%s)();\n", dn);
+            }
+            if (NDTOR == 0)
+                fprintf(cf, "    (void)r;\n  }\n");
+            fprintf(cf, "  return (int)r;\n}\n");
+        }
+        fclose(cf);
+        printf("c6c: %s（C99 后端，%u 个符号）\n", out, X64.nsym);
+        return 0;
+    }
+    if (llvm_mode())
+        return llvm_finish(out);
+    if (aso_on()) {                 /* -S：写汇编文本，不写 ELF */
+        if (aout_on()) {
+            aout_write(out);
+            return aout_had_error() ? 1 : 0;
+        }
+        aso_write(out);
+        return aso_had_error() ? 1 : 0;
+    }
+    {
+        /* 布局：[ELF 头 120][数据段][代码]。
+         * 代码发在 CODE_IMG 里，**就地**回填、就地写出——不再把它和数据段
+         * memcpy 进一份新的连续镜像：那份镜像自编译时 10.6 MB，纯属中间产物，
+         * 峰值 RSS 里有一整个它（外加 1.5 倍增长时的 5 MB 余量）。
+         * 补丁偏移仍留在 CODE_IMG 坐标里，相对位移的基准交给 X64.im_base。 */
+        u32 code_off = 0;
+        u32 entry_off = 0;
+        u32 main_sym = 0;
+        u32 i = 0;
+
+        /* -c：出 ET_REL。没有入口、不拍绝对地址——_start 也不该有（一个 .o
+         * 里塞个 _start，多 TU 一链就重定义）。这里只把编译器自带跳板补进
+         * 代码段，剩下的交给 obj.c6 落重定位。 */
+        if (PA_RELOC) {
+            X64_OBJ = 1;
+            X64.im_base = 0;
+            /* 两遍发射：IR 已全缓存，现在按可达集写出 live 函数（死函数
+             * 不生成字节），再补跳板、出 .o。非该模式时 NDEF=0，直接返回。 */
+            pa_emit_deferred();
+            /* 两遍发射才产生的别名（如系统调用 __x64_sys_* 的方法别名
+             * pt_regs___x64_sys_*、static_call trampoline）目标函数此时才
+             * defined，pa_finish 开头那次 alias_apply 跑得早、跳过了它们。
+             * x64_alias_idx 是幂等赋值，再跑一次把短名接上。 */
+            if (pa_defer_enabled())
+                alias_apply();
+            /* 别名符号（__x64_sys_* 等）在源码里是全局的，但 x64_alias_idx
+             * 把目标的 is_static 拷过来——目标 do_sys_* 是 static（方法别名
+             * 本地化），于是全局别名也成了 STB_LOCAL，跨 TU 看不到。
+             * 与两遍发射无关：DCE=1 的单遍发射同样会踩这个坑。 */
+            for (i = 0; i < NALIAS; i++) {
+                u32 as = x64_sym(&X64, ALIAS_FROM[i]);
+
+                if (as < X64.nsym && X64.sym[as].defined)
+                    X64.sym[as].is_static = 0;
+            }
+            x64_resolve(&X64);
+            code_len = CODE_IMG.n;
+            /* 同一个路径：先写头再写 .o 会把头悄悄覆盖成 ELF，直接报。 */
+            if (C6_HEADER_EMIT_PATH && out
+                && strcmp(out, C6_HEADER_EMIT_PATH) == 0) {
+                diag_error_plain("-emit-header 和 -o 指向同一个文件 '%s'："
+                                 "头文件和目标文件不能共用一个路径", out);
+                free(hdr_text);
+                return 1;
+            }
+            /* 头文件和 .o 是一对：先落头、失败就不写 .o。 */
+            if (C6_HEADER_EMIT_PATH
+                && header_write_file(C6_HEADER_EMIT_PATH,
+                                     hdr_text ? hdr_text : "", hdr_len) != 0) {
+                free(hdr_text);
+                return 1;
+            }
+            free(hdr_text);
+            obj_write(out);
+            return rc;
+        }
+
+        main_sym = (u32)PA_MAIN->val;
+        entry_off = CODE_IMG.n;
+        x64_emit_start(&X64, main_sym, CTORS, NCTOR, DTORS, NDTOR);
+
+        /* 顺序要卡准：先算出代码段偏移 → 平移符号 VA → 回填数据段里的
+         * 地址常量 → 最后才回填代码（否则补丁白打）。 */
+        code_off = ELF_HDR + DATA_IMG.n;
+        x64_finish_label_addrs(&X64, (u64)ELF_BASE_VA + (u64)code_off);
+        for (i = 0; i < NCLBL; i++) {
+            u64 va = (u64)ELF_BASE_VA + (u64)code_off
+                     + (u64)x64_lbl_off(&X64, CLBL_FN[i], CLBL_LBL[i]);
+            u32 k = 0;
+
+            for (k = 0; k < 8; k++)
+                DATA_IMG.p[CLBL_OFF[i] + k] = (u8)(va >> (8 * k));
+        }
+        for (i = 0; i < X64.nsym; i++) {
+            if (X64.sym[i].defined && !X64.sym[i].is_data)
+                X64.sym[i].off += code_off;
+            if (X64.sym[i].defined)
+                X64.sym[i].va = ELF_BASE_VA + X64.sym[i].off;   /* VA 跟着偏移走 */
+        }
+        /* asmblob 跳板是回填阶段才追加到代码尾的（自编译时 144 字节）。
+         * 先留死 64 KB 余量，免得 1.5 倍增长为这 144 字节多清 1.4 MB 的页。 */
+        img_slack(&CODE_IMG, 64u * 1024u);
+        code_len = CODE_IMG.n;      /* 报告的是"源码编出来的代码"，不含跳板 */
+        X64.im_base = code_off;
+        /* 顺序（BSS 引入后必须这么卡）：
+         *   1. 先补跳板 —— 代码段最终长度到这一刻才定；
+         *   2. BSS 符号落在代码段之后，现在才能拍 off/va；
+         *   3. 数据段里的绝对地址回填（可能指向 BSS，必须在 2 之后）；
+         *   4. 回填代码里的 rel32。
+         * 以前 data_fixups_apply 在 x64_resolve 之前就够——那时 BSS 符号
+         * 的地址不依赖代码长度。 */
+        x64_resolve_blobs(&X64);
+        x64_bss_layout(&X64, ELF_HDR + DATA_IMG.n + CODE_IMG.n);
+        data_fixups_apply();
+        x64_resolve(&X64);
+        x64_report_undef();
+        if (X64_OPSTATS_ON > 0)
+            x64_opstats_print();
+        {
+            /* 头单独放栈上：120 字节 vs 10 MB，这就是整个改动的意思 */
+            u8 hdr[ELF_HDR] = {0};
+
+            elf_write_parts(out, hdr, &DATA_IMG, &CODE_IMG, entry_off + code_off,
+                            X64.bss_mem);
+        }
+    }
+    if (!PA_QUIET_OUT)
+        printf("c6c: %s（%u 字节，%u 个符号）\n", out, code_len, X64.nsym);
+    return rc;
+}
+
+static int pa_compile(const char *out)
+{
+    return pa_compile_ex(out, NULL, 0);
+}

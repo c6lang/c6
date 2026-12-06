@@ -1,0 +1,2292 @@
+/* parse_types.c6 —— 由 parse.c6（28,889 行）拆出的第 8 段，原文件行 14110–16398。
+ * 内容：parse_typename / f-string / sizeof / unary / 整型提升与转换 / 二元·比较。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+static u32 parse_typename(void)
+{
+    Declarator d = {0};
+    u32 base = parse_typespec();
+
+    /* `__seg_gs` / `__seg_fs` 是 x86 的地址空间限定符（gcc 内置关键字，
+     * 不是宏——内核只在 sparse 下才把它们定义成 address_space 属性）。
+     * 内核 percpu_types.h 拼出 `typeof(var) __seg_gs *` 这种形态，而
+     * `typeof(...)` 一旦返回就离开了说明符循环，这之后跟的限定符没有地方
+     * 吃。c6c 没有分段模型，看见就当"普通指针"跳过。
+     *
+     * 放在这里（而不是 parse_typespec 的循环里）是因为它可能出现在
+     * 类型名的**任意**位置：`(typeof(g)__seg_gs *)`、`(int __seg_gs *)`、
+     * `__seg_gs int` 都得过。 */
+    while (pa_cur()->kind == TK_IDENT
+           && (TOK_EQ(pa_cur(), "__seg_gs") || TOK_EQ(pa_cur(), "__seg_fs")))
+        pa_advance();
+    return parse_declarator(base, &d);
+}
+
+static void defer_run(int from_scope, int on_error);
+
+/* f-string 洞里是个表达式时：把洞的文本重新词法一遍，压进 token 源栈再
+ * 当表达式求值。以前只认 `{标识符}`，`{(int)c}`、`{'A'}`、`{a.b}` 全被当成
+ * 空串悄悄跳过。 */
+static int fstr_hole_expr(const char *raw, u32 hfile, u32 hs, u32 hlen,
+                          u32 *outv, u32 *outty)
+{
+    SrcFile sf = {0};
+    Lex L = {0};
+    Tok *toks = NULL;
+    char *buf = NULL;
+    u32 n = 0;
+    u32 k = 0;
+    u32 q = 0;
+    u32 save_n = 0;
+    static u32 sf_line0 = 0;
+
+    if (hlen == 0 || hlen > 200)
+        return 0;
+    buf = arena_alloc(&A_main, (size_t)hlen + 1);
+    /* 洞里的 `\"` 属于外层字符串字面量的转义，重新词法时要把反斜杠去掉
+     * （`f"{a ? \"x\" : \"y\"}"`）；其它转义原样留着，嵌套字面量自己会解。 */
+    for (q = 0; q < hlen; q++) {
+        char hc = raw[hs + q];
+
+        /* 只解**一层**：`\\` → `\`、`\"` → `"`。嵌套字面量自己再解下一层。 */
+        if (hc == '\\' && q + 1 < hlen
+            && (raw[hs + q + 1] == '\\' || raw[hs + q + 1] == '"'
+                || raw[hs + q + 1] == '\'')) {
+            buf[k++] = raw[hs + q + 1];
+            q++;
+            continue;
+        }
+        buf[k++] = hc;
+    }
+    buf[k] = 0;
+    sf.path = "-";
+    sf.data = buf;
+    sf.size = k;
+    sf.id = hfile;
+    sf.lines = &sf_line0;
+    sf.nlines = 1;
+    lex_init(&L, &sf);
+    toks = arena_alloc(&A_main, 64 * sizeof(Tok));
+    while (L.pos < k && n < 63) {
+        Tok t = {0};
+        int kk = lex_next(&L, &t);
+
+        if (kk == TK_EOF || L.pos > k)
+            break;
+        if (kk == TK_NL)
+            continue;
+        t.syn = buf + t.off;
+        t.flags |= TF_SYN;
+        toks[n++] = t;
+    }
+    if (n == 0)
+        return 0;
+    /* 已经被预读进窗口的 token 先抄走再压回去，否则洞里那段会把它们冲掉 */
+    save_n = (u32)PA_HAVE;
+    if (save_n > 0) {
+        Tok *sv = arena_alloc(&A_main, (size_t)save_n * sizeof(Tok));
+        u32 q2 = 0;
+
+        for (q2 = 0; q2 < save_n; q2++)
+            sv[q2] = *pa_peek((int)q2);
+        pa_win_clear();
+        pa_src_push(sv, save_n);
+    }
+    pa_src_push(toks, n);
+    *outv = value_of(gen_assign());
+    *outty = cur_op_ty();
+    return 1;
+}
+
+/* 合成一个字符串字面量 token 并求它的地址（f-string 里 `_Bool` 要输出
+ * "true"/"false"，那两个常量得进数据段）。 */
+static u32 fstr_str_addr(const char *lit)
+{
+    Tok *t = arena_alloc(&A_main, sizeof(Tok));
+    u32 save_n = (u32)PA_HAVE;
+
+    memset(t, 0, sizeof(Tok));
+    t->kind = TK_STR;
+    t->len = (u32)strlen(lit);
+    t->flags = TF_SYN;
+    t->syn = lit;
+    if (save_n > 0) {
+        Tok *sv = arena_alloc(&A_main, (size_t)save_n * sizeof(Tok));
+        u32 q = 0;
+
+        for (q = 0; q < save_n; q++)
+            sv[q] = *pa_peek((int)q);
+        pa_win_clear();
+        pa_src_push(sv, save_n);
+    }
+    pa_src_push(t, 1);
+    return gen_string();
+}
+
+/* `_Bool` 要输出 true / false：按值挑一个常量字符串的地址 */
+static u32 fstr_bool_str(u32 hv)
+{
+    u32 z = irfn_vreg(&FN);
+    u32 cc = irfn_vreg(&FN);
+    u32 rt = irfn_vreg(&FN);
+    u32 l1 = irfn_label(&FN);
+    u32 l2 = irfn_label(&FN);
+    u32 l3 = irfn_label(&FN);
+
+    irfn_push(&FN, IR_CONST, IRT_U64, z, 0, 0, 0, 0);
+    irfn_push(&FN, IR_CMP, IRT_I64, cc, hv, z, 0, 0);
+    FN.ops[FN.n - 1].flags = (u8)IRCC_NE;
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, cc, l1, l2, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, l1, 0, 0, 0);
+    irfn_push(&FN, IR_MOV, IRT_PTR, rt, fstr_str_addr("\"true\""), 0, 0, 0);
+    irfn_push(&FN, IR_JMP, IRT_VOID, 0, l3, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, l2, 0, 0, 0);
+    irfn_push(&FN, IR_MOV, IRT_PTR, rt, fstr_str_addr("\"false\""), 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, l3, 0, 0, 0);
+    return rt;
+}
+
+/* 按值的类型挑 printf 的转换说明；返回真正要传的那个实参 */
+/* 切片/聚合的两个机器字：从地址取一个字段 */
+static u32 fstr_load(u32 sadd, u32 ty, u32 off)
+{
+    u32 a = irfn_vreg(&FN);
+    u32 v = irfn_vreg(&FN);
+
+    irfn_push(&FN, IR_LEA, IRT_PTR, a, sadd, 0, 0, off);
+    irfn_push(&FN, IR_LOAD, ir_ty_of(ty), v, a, 0, 0, 0);
+    return v;
+}
+
+static u32 FSTR_SLOT[8];     /* 按嵌套深度复用的 f-string 临时缓冲 */
+static int FSTR_DEPTH;
+
+static u32 fstr_skip_space(u32 sadd)
+{
+    u32 a = irfn_vreg(&FN);
+    u32 p = irfn_vreg(&FN);
+    u32 i = irfn_vreg(&FN);
+    u32 c = irfn_vreg(&FN);
+    u32 one = irfn_vreg(&FN);
+    u32 cc = irfn_vreg(&FN);
+    u32 l1 = irfn_label(&FN);
+    u32 l2 = irfn_label(&FN);
+
+    irfn_push(&FN, IR_MOV, IRT_PTR, p, sadd, 0, 0, 0);
+    irfn_push(&FN, IR_CONST, IRT_U64, i, 0, 0, 0, 0);
+    irfn_push(&FN, IR_CONST, IRT_U64, one, 0, 0, 0, 1);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, l1, 0, 0, 0);
+    irfn_push(&FN, IR_LOAD, IRT_U8, c, p, 0, 0, 0);
+    irfn_push(&FN, IR_CMP, IRT_I64, cc, c, one, 0, 0);
+    FN.ops[FN.n - 1].flags = (u8)IRCC_LT;
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, cc, l2, l1, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, l2, 0, 0, 0);
+    irfn_push(&FN, IR_MOV, IRT_PTR, a, p, 0, 0, 0);
+    return a;
+}
+
+/* f-string 洞的格式：`{expr}` / `{expr;spec}`。`spec` 是
+ * `#[+- 0]宽度[.精度]转换`，转换可以是 d u x X o b c s f e E g。
+ * 返回要传的实参；切片/`%.*s` 会先往 av[] 里追加一个长度。 */
+static u32 fstr_fmt_arg(char *fmt, u32 *fl, u32 ty, u32 hv,
+                        const char *sp, u32 sl, u32 *av, u32 *na)
+{
+    char flg[8] = {0};
+    u32 nf = 0;
+    char wid[8] = {0};
+    u32 nw = 0;
+    char pre[8] = {0};
+    u32 np2 = 0;
+    int has_pre = 0;
+    char conv = 0;
+    u32 i = 0;
+    u32 arg = hv;
+    int uns = 0;
+    int kind = 0;               /* 0=int 1=str 2=float 3=char 4=bin 5=ptr */
+    char lm[8] = {0};
+    u32 nl = 0;
+    char tail = 0;
+    int pre_0x = 0;
+    int prec_star = 0;
+
+    for (i = 0; i < sl; i++) {
+        char c = sp[i];
+
+        if (c == '#' || c == '+' || c == '-' || c == ' ') {
+            if (nf < 8)
+                flg[nf++] = c;
+        } else if (c == '0' && nw == 0) {
+            if (nf < 8)
+                flg[nf++] = c;
+        } else if (c >= '0' && c <= '9') {
+            if (nw < 8)
+                wid[nw++] = c;
+        } else if (c == '.') {
+            has_pre = 1;
+            i++;
+            while (i < sl && sp[i] >= '0' && sp[i] <= '9' && np2 < 8)
+                pre[np2++] = sp[i++];
+            i--;
+        } else {
+            conv = c;
+            break;
+        }
+    }
+    if (ty == ty_bool()) {
+        kind = 1;
+    } else if (ty_is_slice(ty)) {
+        kind = 1;
+    } else if (ty_is_ptr(ty) || ty_is_array(ty)) {
+        u32 tg = ty_is_array(ty) ? ty_target(ty) : ty_target(ty);
+
+        if (tg == ty_char() || tg == ty_schar() || tg == ty_uchar())
+            kind = 1;
+        else
+            kind = 5;
+    } else if (ty_is_float(ty)) {
+        kind = 2;
+    } else if (ty == ty_char() || ty == ty_schar() || ty == ty_uchar()) {
+        kind = 3;
+    } else {
+        kind = 0;
+        uns = !ty_is_signed(ty);
+    }
+    /* 格式说明先自己查一遍：未知转换、类型对不上、宽度/精度越界，都在
+     * 编译期报出来，别拖到 printf 里变成乱码。`kind` 到这里还是"值本身的
+     * 自然类别"，下面才被 conv 改掉。 */
+    {
+        int nat = kind;
+        int is_text = (kind == 1 && ty != ty_bool());
+        int intconv = 0;
+        int fltconv = 0;
+        u32 wv = 0;
+        u32 pv = 0;
+        u32 z = 0;
+
+        for (z = 0; z < nw; z++)
+            wv = wv * 10 + (u32)(wid[z] - '0');
+        for (z = 0; z < np2; z++)
+            pv = pv * 10 + (u32)(pre[z] - '0');
+        if (wv > 1024)
+            pa_error("f-string: 格式宽度 %u 太大", wv);
+        if (pv > 1024)
+            pa_error("f-string: 格式精度 %u 太大", pv);
+        if (conv) {
+            intconv = (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x'
+                       || conv == 'X' || conv == 'o' || conv == 'b'
+                       || conv == 'c');
+            fltconv = (conv == 'f' || conv == 'F' || conv == 'e'
+                       || conv == 'E' || conv == 'g' || conv == 'G');
+            if (!intconv && !fltconv && conv != 's')
+                pa_error("f-string: 未知的格式转换 '%c'", conv);
+            else if (nat == 2 && !fltconv)
+                pa_error("f-string: 浮点值不能用 '%c' 格式", conv);
+            else if (nat == 0 && fltconv)
+                pa_error("f-string: 整数值不能用 '%c' 格式", conv);
+            else if (is_text && intconv)
+                pa_error("f-string: 文本不能用 '%c' 格式", conv);
+        }
+    }
+    if (conv) {
+        if (conv == 'd' || conv == 'i') {
+            kind = 0;
+            uns = 0;
+        } else if (conv == 'u') {
+            kind = 0;
+            uns = 1;
+        } else if (conv == 'x' || conv == 'X' || conv == 'o') {
+            kind = 0;
+            uns = 1;
+        } else if (conv == 'b') {
+            kind = 4;
+            uns = 1;
+        } else if (conv == 'c') {
+            kind = 3;
+        } else if (conv == 's') {
+            kind = 1;
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E'
+                   || conv == 'g' || conv == 'G') {
+            kind = 2;
+        }
+    }
+    if (kind == 4) {
+        /* 二进制：printf 没有这个转换，交给运行时写进一个临时缓冲 */
+        u32 buf = frame_slots_for(80);
+        u32 ba = irfn_vreg(&FN);
+        u32 alt = irfn_vreg(&FN);
+        u32 r = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, ba, 0, 0, 0, X64_SLOT(buf));
+        irfn_push(&FN, IR_CONST, IRT_U64, alt, 0, 0, 0, 0);
+        for (i = 0; i < nf; i++)
+            if (flg[i] == '#')
+                FN.ops[FN.n - 1].imm = 1;
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, ba, 0, 0, 0);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, arg, 0, 0, 1);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, alt, 0, 0, 2);
+        irfn_push(&FN, IR_CALL, IRT_PTR, r, 0, 0, 0,
+                  x64_sym(&X64, "__c6_fmt_bin"));
+        FN.ops[FN.n - 1].narg = 3;
+        kind = 1;
+        arg = r;
+        /* `#` 由运行时负责，printf 这边不许再看到 */
+        {
+            u32 q = 0;
+            u32 k2 = 0;
+
+            for (q = 0; q < nf; q++)
+                if (flg[q] != '#')
+                    flg[k2++] = flg[q];
+            nf = k2;
+        }
+    }
+    if (kind == 2 && ty_size(ty) > 0 && ty_size(ty) < 8)
+        arg = gen_convert(arg, ty, ty_double());   /* float → double 的提升 */
+    if (kind == 1 && ty == ty_bool())
+        arg = fstr_bool_str(hv);
+    if (kind == 0) {
+        if (!uns && ty_size(ty) > 0 && ty_size(ty) < 8 && ty_is_signed(ty)) {
+            u32 d = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_SEXT, IRT_I64, d, arg, 0, 0, 0);
+            arg = d;
+        }
+        lm[nl++] = 'l';
+        lm[nl++] = 'l';
+        if (!conv)
+            tail = uns ? 'u' : 'd';
+        else if (conv == 'o')
+            tail = 'o';
+        else if (conv == 'X')
+            tail = 'X';
+        else if (conv == 'x')
+            tail = 'x';
+        else if (conv == 'u')
+            tail = 'u';
+        else
+            tail = 'd';
+    } else if (kind == 1) {
+        tail = 's';
+        if (ty_is_slice(ty)) {
+            u32 ptr = fstr_load(hv, ty_ptr(ty_char()), 0);
+            u32 len = fstr_load(hv, ty_long(), 8);
+
+            if (has_pre) {
+                arg = ptr;
+            } else {
+                arg = ptr;
+                prec_star = 1;
+            }
+            if (prec_star && *na < 8)
+                av[(*na)++] = len;
+        }
+    } else if (kind == 2) {
+        tail = conv ? conv : 'g';
+    } else if (kind == 3) {
+        tail = 'c';
+    } else if (kind == 5) {
+        if (!conv) {
+            pre_0x = 1;
+            lm[nl++] = 'l';
+            tail = 'x';
+        } else if (conv == 's') {
+            tail = 's';
+        } else if (conv == 'c') {
+            tail = 'c';
+        } else {
+            lm[nl++] = 'l';
+            lm[nl++] = 'l';
+            tail = (conv == 'X') ? 'X' : (conv == 'o') ? 'o'
+                   : (conv == 'u') ? 'u' : (conv == 'd') ? 'd' : 'x';
+        }
+    }
+    if (pre_0x) {
+        fmt[(*fl)++] = '0';
+        fmt[(*fl)++] = 'x';
+    }
+    fmt[(*fl)++] = '%';
+    for (i = 0; i < nf; i++)
+        fmt[(*fl)++] = flg[i];
+    for (i = 0; i < nw; i++)
+        fmt[(*fl)++] = wid[i];
+    if (prec_star) {
+        fmt[(*fl)++] = '.';
+        fmt[(*fl)++] = '*';
+    } else if (has_pre) {
+        fmt[(*fl)++] = '.';
+        for (i = 0; i < np2; i++)
+            fmt[(*fl)++] = pre[i];
+    }
+    for (i = 0; i < nl; i++)
+        fmt[(*fl)++] = lm[i];
+    fmt[(*fl)++] = tail;
+    return arg;
+}
+
+static u32 gen_bin2(u32 a, u32 aty, u8 op, u32 b, u32 bty);
+
+/* `sizeof` 的操作数是不是一个 VLA 对象：`名字` 或 `(名字)`。
+ * 返回 1 = 带括号、2 = 不带括号（调用方据此吃 token），0 = 不是。
+ * 长度和元素大小从符号上取（声明时算好的）。 */
+/* `return <聚合>` 的两步：先把对象拷进调用者给的槽（**要在跑 cleanup 之前**，
+ * C 的语义是"先把返回值定下来再清场"），再发那条 IR_RET。 */
+static u32 ret_agg_copy(u32 v)
+{
+    u32 ty = CUR_RET_TY;
+
+
+    if (CUR_SRET_ON && (ty_is_agg(ty) || ty_is_wide(ty)) && ty_size(ty)) {
+        irfn_push(&FN, IR_COPY, IRT_U8, CUR_SRET, v, 0, 0, ty_size(ty));
+        return CUR_SRET;
+    }
+    return v;
+}
+
+/* `return <标量>` 那条 IR_RET 的类型（返回出口合并要按类型分组）。
+ * sret 的聚合按指针返回；`return;` 走的是 IRT_VOID，不能拿 ir_ty_of(void)——
+ * 它对 void 落到 default，给的是 IRT_U64。 */
+static u8 ret_ir_ty(void)
+{
+    u32 ty = CUR_RET_TY;
+
+    if (CUR_SRET_ON && (ty_is_agg(ty) || ty_is_wide(ty)) && ty_size(ty))
+        return IRT_PTR;
+    return ir_ty_of(ty);
+}
+
+/* `sizeof` 的操作数 VLA 对象：返回 1 = 带括号、2 = 不带括号、0 = 不是。
+ * `esz_out` 对一维 VLA 是**编译期**的元素大小，对多维 VLA 是运行期的行
+ * stride（一个 vreg）——`esz_run` 说明是哪种，调用方别再把 vreg 号当立即数。 */
+static int pa_vla_sizeof(u32 *cnt_out, u32 *esz_out, int *esz_run)
+{
+    Tok *t = pa_cur();
+    Sym *sy = NULL;
+    int paren = 0;
+
+    if (t->kind == TK_PUNCT && TOK_EQ(t, "(")) {
+        Tok *n1 = pa_peek(1);
+        Tok *n2 = pa_peek(2);
+
+        if (!(n1 && n1->kind == TK_IDENT && n2 && n2->kind == TK_PUNCT
+              && TOK_EQ(n2, ")")))
+            return 0;
+        t = n1;
+        paren = 1;
+    } else if (t->kind != TK_IDENT) {
+        return 0;
+    }
+    sy = sym_find(tok_data(t), t->len);
+    if (!sy || !sy->vla_cnt)
+        return 0;
+    *cnt_out = sy->vla_cnt;
+    *esz_out = sy->vla_esz ? sy->vla_esz : 1;
+    *esz_run = sy->vla_nd > 1 ? 1 : 0;
+    /* 1 = 源码写成 `sizeof(v)`；2 = 写成 `sizeof v`（不带括号） */
+    return paren ? 1 : 2;
+}
+
+
+static u32 gen_unary(void)
+{
+    /* GNU 的 `__real__ z` / `__imag__ z`：取复数的实部/虚部。C99 里没有直接
+     * 取分量的语法（那是 <complex.h> 的 creal/cimag，属于库），但这两个是
+     * gcc 扩展，几乎所有复数代码都在用，实现起来就是一次分量 load。
+     * 两个关键字都以 `__` 开头：先按首字节筛一下，每个一元表达式省两次
+     * 真调用（gen_unary 是自举时调用次数排第二的函数）。 */
+    if (pa_cur()->kind == TK_IDENT && pa_cur()->len > 1
+        && tok_data(pa_cur())[0] == '_'
+        && (PA_IS_IDENT("__real__") || PA_IS_IDENT("__imag__"))) {
+        int imag = PA_IS_IDENT("__imag__");
+        u32 cv = 0;
+        u32 cty = 0;
+        u32 ct = 0;
+
+        pa_advance();
+        cv = value_of(gen_unary());
+        cty = GEN_TY;
+        if (!ty_is_cplx(cty)) {
+            /* 操作数不是复数：`__real__ 3.0` 就是 3.0，`__imag__ 3.0` 是 0 */
+            if (!imag) {
+                GEN_TY = cty;
+                return cv;
+            }
+            GEN_TY = cty;
+            return cplx_zero(cty);
+        }
+        ct = cplx_comp(cty);
+        GEN_TY = ct;
+        /* 分量本身是个左值（`__imag__ z = 4.0;` 要能赋值）：给地址而不是值，
+         * 读的时候由 value_of 走一次 load。 */
+        {
+            u32 caddr = gen_addr_off(cv, imag ? ty_size(ct) : 0);
+
+            mark_lval(caddr, ct);
+            return caddr;
+        }
+    }
+    /* 表达式位置上的 c6 角色宏：`imax(a + 1, b * 2)`。展开成 `( 体 )` 之后
+     * 直接重进 gen_unary 解析它。 */
+    if (NCM > 0 && CM_EXPR_DEPTH < 64 && cm_at_call(CM_ROLE_EXPR)) {
+        CM_EXPR_DEPTH++;
+        (void)cm_expand(CM_ROLE_EXPR);
+        {
+            u32 r = gen_unary();
+
+            CM_EXPR_DEPTH--;
+            return r;
+        }
+    }
+    /* c6 的 f-string：`f"text {x} text"` / `@f"…"`（托管版本）。c6c 的 `@char`
+     * 就是 `char *`，所以两者一样：把字面量拼成 printf 格式串、把 `{名字}`
+     * 换成实参，调一次 snprintf 进栈上缓冲。**只支持 `{标识符}` 形式的洞**
+     * （表达式要能重入词法器，那是另一件事），够 tests/ 里的用法了。 */
+    /* `f"…"` 只可能是单字符标识符 `f`：先就地量一下，省掉一次调用 */
+    if ((pa_cur()->kind == TK_IDENT && pa_cur()->len == 1
+         && tok_data(pa_cur())[0] == 'f'
+         && pa_peek(1) && pa_peek(1)->kind == TK_STR)
+        || (pa_is_ch('@') && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+            && TOK_EQ(pa_peek(1), "f") && pa_peek(2) && pa_peek(2)->kind == TK_STR)) {
+        char fmt[512] = {0};
+        u32 fl = 0;
+        u32 av[8] = {0};
+        u32 na = 0;
+        Tok *stk = NULL;
+        const char *raw = NULL;
+        u32 rl = 0;
+        u32 i2 = 0;
+        u32 slot = 0;
+        u32 aptr = 0;
+        u32 cfmt = 0;
+        u32 ccap = 0;
+        u32 dst = 0;
+        u32 foff = 0;
+        u32 fsym = 0;
+        u32 stk_off = 0;
+        u32 stk_file = 0;
+        u32 fdt = 0;
+        int fdm = 0;
+
+        fdt = FSTR_DEPTH;
+        if (FSTR_DEPTH < 8)
+            FSTR_DEPTH++;
+        {
+            /* `@char p = f"…"`（借来的文本给自己发引用）和
+             * `const char *p = @f"…"`（把新引用交给普通指针）都得报。 */
+            u8 dm = PA_DECL_INIT_MGD;
+
+            if (dm == 2 && !(pa_is_ch('@') ? 1 : 0))
+                pa_error("f-string: 普通文本是借来的，不能存进托管引用（写 @f\"…\"）");
+            else if (dm == 1 && pa_is_ch('@'))
+                pa_error("f-string: 新建的引用不能存进普通指针（目标要写成 @char）");
+        }
+        if (pa_is_ch('@')) {
+            pa_advance();
+            fdm = 1;             /* `@f".."` 是托管文本，不能跟普通的共用缓冲 */
+        }
+        pa_advance();                    /* f */
+        stk = pa_cur();
+        raw = tok_data(stk);
+        rl = stk->len;
+        stk_off = stk->off;
+        stk_file = stk->file;
+        pa_advance();
+        /* 去掉首尾引号 */
+        if (rl >= 2) {
+            raw++;
+            rl -= 2;
+        }
+        while (i2 < rl && fl < sizeof(fmt) - 8) {
+            if (raw[i2] == '{') {
+                u32 hs = 0;
+                u32 hlen = 0;
+                u32 depth = 0;
+                const char *spec = NULL;
+                u32 sl = 0;
+
+                if (i2 + 1 < rl && raw[i2 + 1] == '{') {
+                    fmt[fl++] = '{';     /* `{{` 不是洞 */
+                    i2 += 2;
+                    continue;
+                }
+                hs = ++i2;
+                /* 洞的结束位置：配平嵌套的 `{}`，并跳过洞里的字符串字面量。
+                 * 嵌套字面量的引号每深一层就多一层反斜杠（外层写 `\"`，
+                 * 再深一层写 `\\\"`），所以定界符是"2^层数 - 1 个反斜杠 +
+                 * 引号"。 */
+                {
+                    int lvl = 1;
+                    int instr = 0;
+
+                    while (i2 < rl) {
+                        char ch = raw[i2];
+
+                        if (ch == '\\') {
+                            u32 k2 = 0;
+                            u32 q2 = i2;
+                            u32 need = 0;
+
+                            while (q2 < rl && raw[q2] == '\\') {
+                                k2++;
+                                q2++;
+                            }
+                            if (q2 < rl && (raw[q2] == '"' || raw[q2] == '\'')) {
+                                need = instr ? ((1u << (lvl - 1)) - 1)
+                                             : ((1u << lvl) - 1);
+                                if (k2 == need) {
+                                    instr = !instr;
+                                    if (instr)
+                                        lvl++;
+                                    else
+                                        lvl--;
+                                    i2 = q2 + 1;
+                                    continue;
+                                }
+                                i2 = q2 + 1;   /* 转义掉的引号，跳过 */
+                                continue;
+                            }
+                            i2 = q2;
+                            continue;
+                        }
+                        if (ch == '"' || ch == '\'') {
+                            char qc = ch;
+
+                            i2++;
+                            while (i2 < rl && raw[i2] != qc) {
+                                if (raw[i2] == '\\' && i2 + 1 < rl)
+                                    i2++;
+                                i2++;
+                            }
+                            if (i2 < rl)
+                                i2++;
+                            continue;
+                        }
+                        if (!instr) {
+                            if (ch == '{') {
+                                depth++;
+                                i2++;
+                                continue;
+                            }
+                            if (ch == '}') {
+                                if (depth == 0)
+                                    break;
+                                depth--;
+                                i2++;
+                                continue;
+                            }
+                        }
+                        i2++;
+                    }
+                }
+                hlen = i2 - hs;
+                /* 洞必须真的包着东西，也必须真的闭合 */
+                if (hlen == 0)
+                    pa_error("f-string: '{}' 里要一个表达式");
+                else if (i2 >= rl)
+                    pa_error("f-string: 洞没闭合，缺 '}'");
+                else {
+                    u32 tq = 0;
+
+                    /* 插值里不许出现 `try`：错误路径会从函数直接返回，
+                     * 构造到一半的缓冲就留在栈上了。 */
+                    while (tq + 3 <= hlen) {
+                        if ((tq == 0 || !is_ident_cont((u8)raw[hs + tq - 1]))
+                            && raw[hs + tq] == 't' && raw[hs + tq + 1] == 'r'
+                            && raw[hs + tq + 2] == 'y'
+                            && (tq + 3 >= hlen
+                                || !is_ident_cont((u8)raw[hs + tq + 3]))) {
+                            pa_error("f-string: 插值里不能用 'try'");
+                            break;
+                        }
+                        tq++;
+                    }
+                }
+                {
+                    /* `{expr;spec}`：`;` 之后是格式说明；洞里带嵌套字符串
+                     * 字面量的（`f"{f\"...\"}"`）先不做，避免把反斜杠层数
+                     * 搞错。 */
+                    u32 hq = 0;
+                    u32 hd = 0;
+
+                    /* 找 `;` 要跳过嵌套的 `{}` 和字符串字面量：嵌套 f-string
+                     * `f"{f\"{n;x}\"}"` 里那个 `;` 属于内层的格式说明。 */
+                    while (hq < hlen) {
+                        char hc = raw[hs + hq];
+
+                        if (hc == '{') {
+                            hd++;
+                        } else if (hc == '}') {
+                            if (hd == 0)
+                                break;
+                            hd--;
+                        } else if (hc == '"' || hc == '\'') {
+                            char qc = hc;
+
+                            hq++;
+                            while (hq < hlen && raw[hs + hq] != qc) {
+                                if (raw[hs + hq] == '\\')
+                                    hq++;
+                                hq++;
+                            }
+                        } else if (hc == '\\' && hq + 1 < hlen
+                                   && (raw[hs + hq + 1] == '"'
+                                       || raw[hs + hq + 1] == '\'')) {
+                            char qc = raw[hs + hq + 1];
+
+                            hq += 2;
+                            while (hq + 1 < hlen
+                                   && !(raw[hs + hq] == '\\'
+                                        && raw[hs + hq + 1] == qc))
+                                hq++;
+                            hq++;
+                        } else if (hc == ';' && hd == 0) {
+                            spec = raw + hs + hq + 1;
+                            sl = hlen - hq - 1;
+                            hlen = hq;
+                            if (sl == 0)
+                                pa_error("f-string: '{expr;spec}' 里的格式说明是空的");
+                            break;
+                        }
+                        hq++;
+                    }
+
+                }
+                if (hlen > 0) {
+                    Sym *hs2 = NULL;
+                    u32 hv = 0;
+                    u32 hty = 0;
+                    int got = 0;
+                    u32 q = 0;
+                    int plain = 1;
+
+                    for (q = 0; q < hlen; q++) {
+                        int ch = (u8)raw[hs + q];
+
+                        if (q == 0 ? !is_ident_start(ch) : !is_ident_cont(ch)) {
+                            plain = 0;
+                            break;
+                        }
+                    }
+                    if (plain)
+                        hs2 = sym_find(raw + hs, hlen);
+                    if (hs2 && hs2->is_func) {
+                        /* 函数不是值，函数指针才是（按地址输出） */
+                        pa_error("f-string: 函数 '%.*s' 不是值，函数指针才是",
+                                 (int)hlen, raw + hs);
+                        hs2 = NULL;
+                    }
+                    if (hs2
+                        && (hs2->kind == SC_LOCAL || hs2->kind == SC_PARAM
+                            || hs2->kind == SC_GLOBAL)) {
+                        /* 聚合/切片在我们的约定里就是"用地址代表值"，
+                         * 不能走 load_lval（那会把它第一个机器字当成值）。 */
+                        if (ty_is_agg(hs2->type) || ty_is_slice(hs2->type)
+                            || ty_is_array(hs2->type))
+                            hv = ident_addr(hs2);
+                        else
+                            hv = load_lval(ident_addr(hs2), hs2->type);
+                        hty = hs2->type;
+                        got = 1;
+                    } else if (fstr_hole_expr(raw, stk_file, hs, hlen,
+                                              &hv, &hty)) {
+                        got = 1;
+                    }
+                    if (got) {
+                        u32 stg = ty_is_slice(hty) ? ty_slice_elem(hty) : 0;
+
+                        if (hty == ty_void())
+                            pa_error("f-string: void 值不能插值");
+                        else if (stg && !ty_charish(stg) && !ty_is_slice(stg)
+                                 && !ty_is_agg(stg) && !ty_is_ptr(stg))
+                            pa_error("f-string: 只有字符切片能插值（%d 元素不行）",
+                                     (int)stg);
+                        else if (ty_is_agg(hty) && !ty_is_slice(hty))
+                            pa_error("f-string: 结构体/联合体的值不能插值");
+                        /* 别写成 `av[na++] = fstr_fmt_arg(..., &na)`：那个
+                         * `na++` 和函数里对 na 的自增没有先后序，切片要占
+                         * 两格时正好踩到（实参顺序一乱就段错误）。 */
+                        u32 rv = fstr_fmt_arg(fmt, &fl, hty, hv, spec, sl,
+                                              av, &na);
+
+                        if (na < 8) {
+                            av[na] = rv;
+                            na++;
+                        }
+                    }
+                }
+                if (i2 < rl)
+                    i2++;
+                continue;
+            }
+            if (raw[i2] == '{' && i2 + 1 < rl && raw[i2 + 1] == '{') {
+                fmt[fl++] = '{';         /* `{{` 是字面量花括号 */
+                i2 += 2;
+                continue;
+            }
+            if (raw[i2] == '}' && i2 + 1 < rl && raw[i2 + 1] == '}') {
+                fmt[fl++] = '}';         /* `}}` 同上 */
+                i2 += 2;
+                continue;
+            }
+            /* 字面量里的转义要在写数据段之前解掉：`fmt` 是 snprintf 直接读
+             * 的字节，`\n`、`\"`、`\x41` 得变成真正的字符（以前原样抄
+             * 进去，`f"\t{n}"` 输出的是反斜杠 t）。 */
+            if (raw[i2] == '\\' && i2 + 1 < rl) {
+                char e = raw[i2 + 1];
+                int ch = 0;
+
+                i2 += 2;
+                switch (e) {
+                case 'n': ch = '\n'; break;
+                case 't': ch = '\t'; break;
+                case 'r': ch = '\r'; break;
+                case 'a': ch = 7; break;
+                case 'b': ch = 8; break;
+                case 'f': ch = 12; break;
+                case 'v': ch = 11; break;
+                case 'e': ch = 27; break;
+                case 'x': {
+                    u32 h = 0;
+
+                    while (i2 < rl && h < 2
+                           && ((raw[i2] >= '0' && raw[i2] <= '9')
+                               || (raw[i2] >= 'a' && raw[i2] <= 'f')
+                               || (raw[i2] >= 'A' && raw[i2] <= 'F'))) {
+                        int dv = raw[i2] <= '9' ? raw[i2] - '0'
+                                 : (raw[i2] | 32) - 'a' + 10;
+
+                        ch = ch * 16 + dv;
+                        h++;
+                        i2++;
+                    }
+                    break;
+                }
+                default:
+                    if (e >= '0' && e <= '7') {
+                        u32 h = 0;
+
+                        ch = e - '0';
+                        while (i2 < rl && h < 2 && raw[i2] >= '0'
+                               && raw[i2] <= '7') {
+                            ch = ch * 8 + (raw[i2] - '0');
+                            h++;
+                            i2++;
+                        }
+                    } else {
+                        ch = (u8)e;
+                    }
+                    break;
+                }
+                if (ch == '%')
+                    fmt[fl++] = '%';
+                fmt[fl++] = (char)ch;
+                continue;
+            }
+            if (raw[i2] == '%')
+                fmt[fl++] = '%';         /* 字面量里的 % 要转义 */
+            fmt[fl++] = raw[i2];
+            i2++;
+        }
+        fmt[fl] = 0;
+        foff = data_alloc(fl + 1, 1);
+        for (i2 = 0; i2 <= fl; i2++)
+            DATA_IMG.p[foff + i2] = (u8)fmt[i2];
+        /* 格式串要走**可重定位的数据符号**，不能写死 DATA_VA(foff)：
+         * 模块编译每个 .o 有自己的数据段基址，链接后这个绝对地址指向的
+         * 是别的模块的段（实测落进 .text，snprintf 把机器码当格式串读，
+         * state.json 的 detail 里就出现 x86 指令字节）。和 gen_str_from()
+         * 一样发 .LC<n> 数据符号，IR_ADDR 会给它生成 rip 相对重定位。 */
+        {
+            char fnm[32] = {0};
+
+            snprintf(fnm, sizeof(fnm), ".LC%u", NLIT++);
+            fsym = x64_data_sym(&X64, fnm, ELF_HDR + foff);
+        }
+        /* 同一次求值深度上复用同一块临时缓冲（c6 的约定：`f".."` 借用的
+         * 缓冲只保证到"下一次同深度求值"之前，见 tests/fstr.c6）；更深的
+         * 嵌套用自己的那一格，不会盖掉外层的。 */
+        if (fdt < 8 && !fdm) {
+            if (FSTR_SLOT[fdt] == 0)
+                FSTR_SLOT[fdt] = frame_slots_for(1024);
+            slot = FSTR_SLOT[fdt];
+        } else {
+            slot = frame_slots_for(1024);
+        }
+        aptr = irfn_vreg(&FN);
+        irfn_push(&FN, IR_ADDR, IRT_PTR, aptr, 0, 0, 0, X64_SLOT(slot));
+        cfmt = irfn_vreg(&FN);
+        irfn_push(&FN, IR_ADDR, IRT_PTR, cfmt, 0, 0, 0, fsym);
+        FN.ops[FN.n - 1].flags = 2;   /* 数据符号：rip 相对 + 重定位 */
+        ccap = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, ccap, 0, 0, 0, 1024);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, aptr, 0, 0, 0);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, ccap, 0, 0, 1);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, cfmt, 0, 0, 2);
+        {
+            u32 k2 = 0;
+
+            for (k2 = 0; k2 < na; k2++)
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, av[k2], 0, 0, 3 + k2);
+        }
+        dst = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_I64, dst, 0, 0, 0, x64_sym(&X64, "snprintf"));
+        FN.ops[FN.n - 1].narg = (u8)(3 + na);
+        GEN_TY = ty_ptr(ty_char());
+        E_WAS_CALL = 1;            /* `@f"…"` 也是新引用（帧内缓冲，够用就行） */
+        FSTR_DEPTH = (int)fdt;
+        return gen_postfix_ops(aptr);
+    }
+    /* `await expr`：状态机挂起点（设计文档 §2.4）。
+     *   await c6_io(fd, ev) → set_io + suspend(KIND_IO) + return；恢复后取 rev
+     *   await child         → await2 +（没结束则）suspend(KIND_CHILD) + return；
+     *                         恢复后读 child->val
+     * 挂起只是 body 直接 return（不 seal 任务结构）；恢复由 body 末尾的分发链
+     * 按 resume 站点号跳到 SITE，帧一直住在任务块里。软关键字：后面跟
+     * `=`/`;`/`)` 之类时是普通标识符。 */
+    if (PA_IS_IDENT("await") && c6_kw() && pa_peek(1)
+        && !(pa_peek(1)->kind == TK_PUNCT
+             && (TOK_EQ(pa_peek(1), "=") || TOK_EQ(pa_peek(1), ";")
+                 || tok_eq(pa_peek(1), ")") || tok_eq(pa_peek(1), ",")
+                 || TOK_EQ(pa_peek(1), ".") || TOK_EQ(pa_peek(1), "[")))) {
+        u32 av = 0;
+        u32 aty = 0;
+
+        pa_advance();
+        /* await 只能在 async 函数里；defer 体里不行（defer 必须同步跑完）、
+         * sizeof/typeof 这种不求值上下文里也不行。 */
+        if (!CUR_TASK_TY)
+            pa_error("'await' 只能出现在 async 函数里");
+        else if (PA_IN_DEFER)
+            pa_error("'await' 不能出现在 defer 体里");
+        else if (PA_UNEVAL)
+            pa_error("'await' 不能出现在 sizeof/typeof 这种不求值上下文里");
+        /* `await c6_io(fd, ev)`：真正的挂起原语。实参在这里自己解析，
+         * 不走 c6_io 的普通调用（那个函数只是个同步 poll 兜底）。 */
+        if (pa_cur()->kind == TK_IDENT && TOK_EQ(pa_cur(), "c6_io")
+            && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+            && tok_eq(pa_peek(1), "(")) {
+            u32 fd = 0;
+            u32 ev = 0;
+            u32 rv2 = 0;
+            u32 ioty = 0;
+
+            pa_advance();               /* c6_io */
+            pa_expect_ch('(');
+            fd = value_of(gen_assign());
+            if (ty_is_scalar(GEN_TY) && ty_is_int(GEN_TY) && ty_size(GEN_TY) < 8)
+                fd = gen_convert(fd, GEN_TY, ty_long());
+            pa_expect_ch(',');
+            ev = value_of(gen_assign());
+            if (ty_is_scalar(GEN_TY) && ty_is_int(GEN_TY) && ty_size(GEN_TY) < 8)
+                ev = gen_convert(ev, GEN_TY, ty_long());
+            pa_expect_ch(')');
+            ioty = ty_int();
+            {
+                Sym *ios = sym_find("c6_io", 5);
+
+                if (ios && ios->is_func)
+                    ioty = ty_func_ret(ios->type);
+            }
+            if (CUR_TASK_TY) {
+                rv2 = async_io_wait(fd, ev);
+                if (ty_is_int(ioty) && ty_size(ioty) < 8)
+                    rv2 = gen_convert(rv2, ty_long(), ioty);
+            } else {
+                /* 已经报过"await 只能在 async 里"：给个 0 让后面的代码接着编 */
+                rv2 = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CONST, IRT_U64, rv2, 0, 0, 0, 0);
+            }
+            GEN_TY = ty_is_scalar(ioty) ? ioty : ty_int();
+            PEND_LVAL = 0;
+            return gen_postfix_ops(rv2);
+        }
+        av = gen_unary();
+        /* 按值返回聚合体的调用给出的是**地址**，别再取值（元组/struct
+         * 结果被 `await` 时多 load 一次就是一堆垃圾，踩过）。 */
+        if (!ty_is_agg(GEN_TY) && !ty_is_array(GEN_TY))
+            av = value_of(av);
+        aty = GEN_TY;
+        /* 任务结构指针：值在 `t->val` */
+        if (ty_is_ptr(aty)) {
+            u32 mty2 = 0;
+            u32 moff2 = 0;
+
+            if (agg_find_promoted(ty_target(aty), "val", 3, &mty2, &moff2)) {
+                u32 la = 0;
+                u32 lv = 0;
+
+                /* 孩子没结束就在这里挂起；child 指针在帧槽里，跨挂起有效 */
+                if (CUR_TASK_TY)
+                    async_child_wait(task_get(), av);
+                la = irfn_vreg(&FN);
+                irfn_push(&FN, IR_LEA, IRT_PTR, la, av, 0, 0, (u32)moff2);
+                if (ty_is_agg(mty2) || ty_is_array(mty2)) {
+                    /* `t->val` 本身是聚合体：按地址约定，地址就是那个 LEA */
+                    GEN_TY = mty2;
+                    PEND_LVAL = 0;
+                    return gen_postfix_ops(la);
+                }
+                lv = irfn_vreg(&FN);
+                irfn_push(&FN, IR_LOAD, ir_ty_of(mty2), lv, la, 0, 0, 0);
+                GEN_TY = mty2;
+                PEND_LVAL = 0;
+                return gen_postfix_ops(lv);
+            }
+        }
+        pa_error("'await' 的操作数必须是一次 async 调用（或 await c6_io(fd, ev)）");
+        GEN_TY = aty;
+        return gen_postfix_ops(av);
+    }
+    /* c6 的 `try expr`：出错就当场从当前函数返回那个错误码（错误槽保持置位，
+     * 由调用方的 catch 接手），成功则原样给出表达式的值。软关键字——后面跟
+     * `=` / `;` / `)` / `,` / `.` / `[` 的时候它是普通标识符。 */
+    if (c6_kw() && PA_IS_IDENT("try") && pa_peek(1)
+        && !(pa_peek(1)->kind == TK_PUNCT
+             && (TOK_EQ(pa_peek(1), "=") || TOK_EQ(pa_peek(1), ";")
+                 || tok_eq(pa_peek(1), ")") || tok_eq(pa_peek(1), ",")
+                 || TOK_EQ(pa_peek(1), ".") || TOK_EQ(pa_peek(1), "[")))) {
+        u32 tv = 0;
+        u32 tty = 0;
+        u32 tfl = 0;
+        u32 lret = 0;
+        u32 lend = 0;
+
+        pa_advance();
+        if (!CUR_FALLIBLE)
+            pa_error("'try' 要求当前函数返回 'T!error'");
+        if (PA_IN_DEFER)
+            pa_error("'try' 不能出现在 defer 体里");
+        if (PA_IN_DROP)
+            pa_error("'drop' 不能失败：它在对象释放时跑，错误没处去");
+        {
+            int shaped = 1;    /* 1 = 标识符调用，2 = 说不准，0 = 明显不是调用 */
+
+            if (!(pa_cur()->kind == TK_IDENT && pa_peek(1)
+                  && pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "("))) {
+                shaped = 0;
+                if (pa_cur()->kind == TK_IDENT && pa_peek(1)
+                    && pa_peek(1)->kind == TK_PUNCT
+                    && (TOK_EQ(pa_peek(1), "->") || TOK_EQ(pa_peek(1), ".")
+                        || TOK_EQ(pa_peek(1), "[")))
+                    shaped = 2;    /* 方法/下标调用：可失败性查不出来 */
+                else if (pa_cur()->kind == TK_PUNCT
+                         && (tok_eq(pa_cur(), "(") || TOK_EQ(pa_cur(), "*")))
+                    shaped = 2;
+            }
+            if (shaped == 0) {
+                pa_error("'try' 要跟一次返回 'T!error' 的调用");
+            } else if (shaped == 1) {
+                Sym *tfs = sym_find(tok_data(pa_cur()), pa_cur()->len);
+
+                if (tfs && tfs->is_func && !tfs->fallible)
+                    pa_error("'try' 要跟一次返回 'T!error' 的调用");
+            }
+        }
+        tv = value_of(gen_unary());
+        tty = GEN_TY;
+        tfl = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_I32, tfl, 0, 0, 0,
+                  x64_sym(&X64, "__tcc_err_flag_get"));
+        FN.ops[FN.n - 1].narg = 0;
+        lret = irfn_label(&FN);
+        lend = irfn_label(&FN);
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, tfl, lret, lend, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lret, 0, 0, 0);
+        /* 错误路径：errdefer 也要跑 */
+        defer_run_ret(1, tv, ir_ty_of(CUR_RET_TY));
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        GEN_TY = tty;
+        return gen_postfix_ops(tv);
+    }
+    /* GNU 计算 goto 的取标号地址：`&&label`（一元位置）。注意别和逻辑与
+     * 混淆——`&&` 出现在**一元**位置时后面一定跟标识符。 */
+    if (pa_is_punct("&&") && pa_peek(1)->kind == TK_IDENT) {
+        u32 l = goto_label(tok_data(pa_peek(1)), pa_peek(1)->len);
+        u32 d = irfn_vreg(&FN);
+
+        pa_advance();
+        pa_advance();
+        irfn_push(&FN, IR_LABELADDR, IRT_PTR, d, l, 0, 0, 0);
+        GEN_TY = ty_ptr(ty_void());
+        return gen_postfix_ops(d);
+    }
+    /* `spawn f(a, b)`：软关键字——后面是 标识符 + `(` 才算 */
+    if (PA_IS_IDENT("spawn") && c6_kw() && pa_peek(1)->kind == TK_IDENT
+        && pa_peek(2)->kind == TK_PUNCT
+        && (tok_eq(pa_peek(2), "(") || TOK_EQ(pa_peek(2), "@"))) {
+        if (PA_IN_DROP)
+            pa_error("'drop' 不能挂起：它在对象释放时跑");
+        Sym *ss = NULL;
+        u32 sargs[16] = {0};
+        u32 sargty[16] = {0};
+        u8 sargmgd[PA_ARG_MAX] = {0};
+        u32 mgdmask = 0;
+        u32 sn = 0;
+        u32 i2 = 0;
+        u32 env = 0;
+        u32 tgtv = 0;
+        u32 th = 0;
+        u32 thsz = 0;
+        u32 startv = 0;
+        u32 zv = 0;
+        u32 pc = x64_sym(&X64, "pthread_create");
+        u32 thr = x64_sym(&X64, "__c6_thr_start");
+        u32 msym = x64_sym(&X64, "malloc");
+        u32 thunk = 0;
+
+        pa_advance();                        /* spawn */
+        /* `spawn vsum@int(&v)`：函数模板的实例也是普通函数，先实例化再取符号 */
+        if (pa_cur()->kind == TK_IDENT && pa_peek(1)->kind == TK_PUNCT
+            && TOK_EQ(pa_peek(1), "@")) {
+            Tmpl *st = tmpl_find(tok_data(pa_cur()), pa_cur()->len);
+
+            if (st && st->is_func) {
+                u32 targs[TMPL_NPARAM] = {0};
+                u32 tna = 0;
+                char tnm2[320] = {0};
+
+                pa_advance();
+                pa_advance();               /* @ */
+                tna = tmpl_parse_args(st, targs, pa_is_ch('('));
+                (void)tmpl_func_sig(st, targs, tna);
+                tmpl_mangle_name(st, targs, tna, tnm2, sizeof(tnm2));
+                ss = sym_find(tnm2, (u32)strlen(tnm2));
+            }
+        } else {
+            ss = sym_find(tok_data(pa_cur()), pa_cur()->len);
+        }
+        if (!ss || !ss->is_func) {
+            pa_error("spawn 后面要一个函数名");
+            GEN_TY = ty_thread();
+            return 0;
+        }
+        /* `spawn` 起的是普通线程：async 函数有自己的任务结构、可失败函数
+         * 的错误没处送、变参和函数指针参数的约定也搬不过去
+         * （tests/errors/spawn.c6）。 */
+        if (ty_is_task_ptr(ty_func_ret(ss->type))) {
+            pa_error("'spawn' requires a plain function: '%.*s' is 'async'",
+                     (int)ss->len, ss->name);
+        } else if (ss->fallible) {
+            pa_error("'spawn' does not support fallible functions: '%.*s'",
+                     (int)ss->len, ss->name);
+        } else if (ty_func_variadic(ss->type)) {
+            pa_error("'spawn' does not support variadic functions: '%.*s'",
+                     (int)ss->len, ss->name);
+        } else {
+            u32 pi = 0;
+
+            for (pi = 0; pi < ty_func_nparams(ss->type); pi++) {
+                u32 pt = ty_func_param(ss->type, pi);
+
+                if (ty_is_func(pt)
+                    || (ty_is_ptr(pt) && ty_is_func(ty_target(pt)))) {
+                    pa_error("'spawn' does not support this signature: '%.*s'",
+                             (int)ss->len, ss->name);
+                    break;
+                }
+            }
+        }
+        pa_advance();
+        pa_advance();                        /* ( */
+        if (!pa_accept_ch(')')) {
+            for (;;) {
+                if (sn >= PA_ARG_MAX) {
+                    pa_error("spawn 实参太多（上限 16）");
+                    break;
+                }
+                {
+                    /* 托管引用（`shared @T`）要记下来：实参块自己持一份计数 */
+                    u32 av0 = gen_assign();
+                    int amgd = PEND_MGD;
+                    Sym *asym = PEND_MGD_SYM;
+
+                    /* 跨线程传引用必须写 `shared @T`：普通 `@T` 的计数不是原子的
+                     * （tests/errors/gc_borrow.c6 的 test_spawn_plain）。 */
+                    if (asym && asym->is_mgd == 1 && !asym->is_shared && in_c6_tu())
+                        pa_error("passing a reference to 'spawn' requires 'shared'");
+                    if (ty_is_closure(GEN_TY, NULL))
+                        pa_error("a closure cannot cross a thread or a task: V2 "
+                                 "closures are confined to the thread that creates "
+                                 "them");
+                    sargs[sn] = value_of(av0);
+                    if (mgd_tmp_has(sargs[sn]))
+                        amgd = 1;
+                    sargmgd[sn] = (u8)(amgd ? 1 : 0);
+                    sargty[sn] = GEN_TY;
+                    if (amgd)
+                        mgdmask |= 1u << sn;
+                    sn++;
+                }
+                if (!pa_accept_ch(','))
+                    break;
+            }
+            pa_expect_ch(')');
+        }
+        thunk = spawn_thunk((int)sn, mgdmask);
+        /* 聚合实参按值传到线程里：参数块后面留一块副本区，spawn 处就把结构体
+         * 拷过去，线程拿到的是副本（`spawn f(v); v.a = 100;` 不影响它）。
+         * 非聚合的参数本来就是值，直接存 8 字节。 */
+        {
+            u32 aggsz = 0;
+
+            for (i2 = 0; i2 < sn; i2++)
+                if (sargty[i2] && ty_is_agg(sargty[i2]))
+                    aggsz += (ty_size(sargty[i2]) + 7) / 8 * 8;
+            env = clos_alloc(thunk, 16 + 8 * sn + aggsz);
+        }
+        tgtv = irfn_vreg(&FN);
+        irfn_push(&FN, IR_ADDR, IRT_PTR, tgtv, 0, 0, 0, (u32)ss->val);
+        FN.ops[FN.n - 1].flags = 2;
+        irfn_push(&FN, IR_STORE, IRT_U64, gen_addr_off(env, 8), tgtv, 0, 0, 0);
+        {
+            u32 aggoff = 16 + 8 * sn;
+
+            for (i2 = 0; i2 < sn; i2++) {
+                if (sargty[i2] && ty_is_agg(sargty[i2])) {
+                    u32 asz = ty_size(sargty[i2]);
+                    u32 dstv = gen_addr_off(env, aggoff);
+
+                    irfn_push(&FN, IR_COPY, IRT_U64, dstv, sargs[i2], 0, 0, asz);
+                    irfn_push(&FN, IR_STORE, IRT_U64,
+                              gen_addr_off(env, 16 + 8 * i2), dstv, 0, 0, 0);
+                    aggoff += (asz + 7) / 8 * 8;
+                } else {
+                    irfn_push(&FN, IR_STORE, IRT_U64,
+                              gen_addr_off(env, 16 + 8 * i2), sargs[i2], 0, 0, 0);
+                }
+                /* 实参块持有自己那一份（线程退出时由中转函数还回来） */
+                if (sargmgd[i2])
+                    mgd_retain(sargs[i2]);
+            }
+        }
+        thsz = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, thsz, 0, 0, 0, 16);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, thsz, 0, 0, 0);
+        th = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_PTR, th, 0, 0, 0, msym);
+        FN.ops[FN.n - 1].narg = 1;
+        zv = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, zv, 0, 0, 0, 0);
+        startv = irfn_vreg(&FN);
+        irfn_push(&FN, IR_ADDR, IRT_PTR, startv, 0, 0, 0, thr);
+        FN.ops[FN.n - 1].flags = 2;
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, th, 0, 0, 0);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, zv, 0, 0, 1);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, startv, 0, 0, 2);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, env, 0, 0, 3);
+        {
+            u32 d2 = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_CALL, IRT_I64, d2, 0, 0, 0, pc);
+            FN.ops[FN.n - 1].narg = 4;
+        }
+        GEN_TY = ty_thread();
+        return gen_postfix_ops(th);
+    }
+    /* 函数字面量 `int(int n) { return n * 3; }`（不捕获） */
+    /* 一元位置上出现类型名只可能是字面量（强转要以 `(` 开头、sizeof 走前面），
+     * 所以不要求紧跟 `(`——`struct Point(int v){…}` 这种多 token 的返回类型
+     * 也要能认出来。形状还是要扫一遍确认。 */
+    if (pa_at_typename() && !(pa_peek(1)->kind == TK_PUNCT
+                               && TOK_EQ(pa_peek(1), "."))) {
+        int depth = 0;
+        int q = 0;
+        int is_lit = 0;
+
+        for (q = 1; q < PA_LOOK; q++) {
+            Tok *t2 = pa_peek(q);
+
+            if (t2->kind != TK_PUNCT)
+                continue;
+            if (tok_eq(t2, "(")) {
+                depth++;
+            } else if (tok_eq(t2, ")")) {
+                depth--;
+                if (depth == 0) {
+                    Tok *nx = pa_peek(q + 1);
+
+                    is_lit = (nx->kind == TK_PUNCT && TOK_EQ(nx, "{"));
+                    break;
+                }
+            }
+        }
+        if (is_lit) {
+            Sym *fs = NULL;
+
+            fs = fnlit_parse_sym();
+            u32 addr = 0;
+            int fi = FL_LAST;
+
+            if (!fs) {
+                GEN_TY = ty_int();
+                return 0;
+            }
+            /* 捕获的闭包：现开一个环境对象，把外层变量的值拷进去 */
+            if (fi >= 0 && fi < (int)NFL && FL[fi].ncap > 0) {
+                u32 env = clos_alloc((u32)fs->val, FL[fi].envbytes);
+                int k = 0;
+
+                for (k = 0; k < FL[fi].ncap; k++) {
+                    Sym *os = sym_find(FL[fi].cname[k], FL[fi].clen[k]);
+                    u32 sz = 0;
+                    u32 dst = 0;
+
+                    if (!os)
+                        continue;
+                    sz = ty_size(os->type);
+                    if (sz == 0)
+                        sz = 8;
+                    dst = gen_addr_off(env, FL[fi].coff[k]);
+                    if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+                        u32 lv = irfn_vreg(&FN);
+
+                        irfn_push(&FN, IR_LOAD, ir_ty_of(os->type), lv,
+                                  ident_addr(os), 0, 0, 0);
+                        irfn_push(&FN, IR_STORE, ir_ty_of(os->type), dst,
+                                  lv, 0, 0, 0);
+                    } else {
+                        irfn_push(&FN, IR_COPY, IRT_U8, dst,
+                                  ident_addr(os), 0, 0, sz);
+                    }
+                }
+                GEN_TY = ty_closure(FL[fi].fty);
+                return gen_postfix_ops(env);
+            }
+            /* 关键：走 ident_addr（内部会置 flags=2，发射成 rip 相对 + 重定位），
+             * 手工 push 一条 IR_ADDR 会走成"栈槽偏移"那条分支。 */
+            addr = ident_addr(fs);
+            GEN_TY = ty_ptr(fs->type);
+            return gen_postfix_ops(addr);
+        }
+    }
+    /* `new T`：分配一块零初始化的 T（`@T` 的表示就是 `T *`，对象头与引用
+     * 计数还没做，所以现在是"只分配不回收"，见 docs/manual/gc.md）。
+     *
+     * 只在 c6 TU 里认：纯 C 的 `.c` / 外部头里 `new` 是**普通标识符**。
+     * 内核 include/linux/list.h 的参数就叫 `new`（`__list_add(struct
+     * list_head *new, ...)` 里有 `new->next = next`），少了这道门 c6c 会把
+     * `new` 当关键字去解析类型，报出"结构体没有成员 'next'"这种完全跑偏的
+     * 诊断，还会一路污染 list.h 后面所有内容的类型。
+     *
+     * 排除表里必须有 `->` 和 `[`：它们是"这是个变量、后面跟成员访问/下标"
+     * 的铁证。少了 `->`，`new->next = next;` 会被当成 `new` 表达式去解析
+     * 类型——正是内核报的那条错的来源。 */
+    if (in_c6_tu() && PA_IS_IDENT("new") && !(pa_peek(1)->kind == TK_PUNCT
+        && (TOK_EQ(pa_peek(1), "=") || tok_eq(pa_peek(1), "(")
+            || TOK_EQ(pa_peek(1), ";") || TOK_EQ(pa_peek(1), ".")
+            || TOK_EQ(pa_peek(1), "->") || TOK_EQ(pa_peek(1), "[")))) {
+        u32 ty = 0;
+        u32 esz = 0;
+        u32 d = 0;
+        u32 ncnt = 0;
+        int is_arr = 0;
+        Sym *ms = NULL;
+
+        pa_advance();
+        ty = parse_typespec();
+        if (ty_is_closure(ty, NULL))
+            pa_error("a closure cannot be created with 'new': use a function "
+                     "literal or a function pointer");
+        /* `new shared T` 和 `new T` 的区别：前者带原子计数，能进 shared 槽
+         * （tests/errors/gc_borrow.c6 的 test_shared_new_plain）。 */
+        E_NEW_SEEN = 1;
+        E_NEW_SHARED = PA_MGD_SHARED ? 1 : 0;
+        PA_MGD_SHARED = 0;
+        while (pa_accept_ch('*'))
+            ty = ty_ptr(ty);
+        esz = ty_size(ty) ? ty_size(ty) : 8;
+        if (pa_accept_ch('[')) {
+            /* `new T[n]`：元素个数是运行期值，运行时要靠它逐个析构 */
+            ncnt = value_of(gen_expr());
+
+            pa_expect_ch(']');
+            is_arr = 1;
+        }
+        ms = sym_find(is_arr ? "__c6_gc_new_arr" : "__c6_gc_new",
+                      is_arr ? 15 : 11);
+        if (!ms || !ms->is_func) {
+            pa_error("`new` 需要运行时提供 __c6_gc_new");
+            GEN_TY = ty_ptr(ty);
+            return 0;
+        }
+        {
+            u32 nv = irfn_vreg(&FN);
+            u32 ev = irfn_vreg(&FN);
+            u32 dv = irfn_vreg(&FN);
+            u32 dsym = mgd_desc(ty);
+
+            /* 描述符：让运行时知道怎么析构、哪些字段是托管引用 */
+            irfn_push(&FN, IR_ADDR, IRT_PTR, dv, 0, 0, 0, dsym);
+            FN.ops[FN.n - 1].flags = 2;
+            if (is_arr) {
+                irfn_push(&FN, IR_MOV, IRT_U64, nv, ncnt, 0, 0, 0);
+                irfn_push(&FN, IR_CONST, IRT_U64, ev, 0, 0, 0, esz);
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, nv, 0, 0, 0);
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, ev, 0, 0, 1);
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, dv, 0, 0, 2);
+            } else {
+                irfn_push(&FN, IR_CONST, IRT_U64, nv, 0, 0, 0, esz);
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, nv, 0, 0, 0);
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, dv, 0, 0, 1);
+            }
+            d = irfn_vreg(&FN);
+            irfn_push(&FN, IR_CALL, IRT_PTR, d, 0, 0, 0, (u32)ms->val);
+            FN.ops[FN.n - 1].narg = (u32)(is_arr ? 3 : 2);
+        }
+        GEN_TY = ty_ptr(ty);
+        mgd_tmp_add(d);
+        return gen_postfix_ops(d);
+    }
+    /* c6 的 `try f(...)`：在 `T!error` 函数里转发错误。错误 id 就是返回值
+     * （0 = 成功），所以非 0 时直接 `return 那个 id`，成功时值就是 0。
+     * 语句形式 `try reserve(n + 1);` 是丢弃这个值，同一条路径。 */
+    if (c6_kw() && PA_IS_IDENT("try")) {
+        u32 l_bad = irfn_label(&FN);
+        u32 l_ok = irfn_label(&FN);
+        u32 v = 0;
+
+        pa_advance();
+        v = value_of(gen_unary());
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, v, l_bad, l_ok, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, l_bad, 0, 0, 0);
+        irfn_push(&FN, IR_RET, ir_ty_of(CUR_RET_TY), 0, v, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, l_ok, 0, 0, 0);
+        GEN_TY = ty_int();
+        return v;
+    }
+    if (pa_accept_ch('&')) {
+        u32 a = 0;
+        int sav_amp = PA_AMP;
+
+        E_WAS_ADDR = 1;
+        PA_AMP = 1;
+        a = gen_unary();
+        PA_AMP = sav_amp;
+
+        if (!PEND_LVAL && (ty_is_func(GEN_TY)
+                           || (ty_is_ptr(GEN_TY) && ty_is_func(ty_target(GEN_TY))))) {
+            /* &函数名：函数名在值位置上已经是"函数指针"，取地址还是它 */
+            if (ty_is_func(GEN_TY))
+                GEN_TY = ty_ptr(GEN_TY);
+            return a;
+        }
+        /* `&call()`：按值返回聚合体本来就走"返回地址"这条约定，取地址还是它。 */
+        if (!PEND_LVAL && ty_is_agg(GEN_TY))
+            return a;
+        if (!PEND_LVAL) {
+            pa_error("'&' 需要一个左值");
+            GEN_TY = ty_ptr(ty_int());
+            return a;
+        }
+        PEND_LVAL = 0;
+        GEN_TY = ty_ptr(PEND_TY);
+        return PEND_ADDR;
+    }
+    if (pa_accept_ch('*')) {
+        u32 p = 0;
+        u32 ty = 0;
+
+        if (ty_is_closure(GEN_TY, NULL))
+            pa_error("'closure' is opaque: it can only be called, compared with "
+                     "NULL, copied, moved or released");
+        p = value_of(gen_unary());
+        ty = GEN_TY;
+        /* C11 6.5.3.2p3：对**函数指示符**解引用是合法的（结果还是函数指示符，
+         * 不产生左值）——内核 `RCU_INITIALIZER(v)` 的 `typeof(*(v))` 就会
+         * 遇到函数类型（`*cb` 里 cb 是回调名），这里放行即可。 */
+        if (!ty_is_ptr(ty) && !ty_is_array(ty) && TY_AT(ty)->kind != TY_FUNC) {
+            pa_error("'*' 的对象不是指针");
+            ty = ty_ptr(ty_int());
+        }
+        mark_lval(p, ty_target(ty));
+        return p;
+    }
+    if (pa_accept_ch('-')) {
+        u32 a = value_of(gen_unary());
+        u32 cty = GEN_TY;
+
+        if (ty_is_cplx(cty))
+            return cplx_neg(a, cty);
+        {
+        u32 ty = ty_promote(GEN_TY);
+        u32 z = irfn_vreg(&FN);
+        u32 d = irfn_vreg(&FN);
+
+        if (ty_is_float(ty)) {
+            irfn_push(&FN, IR_FNEG, ir_ty_of(ty), d, a, 0, 0, 0);
+            GEN_TY = ty;
+            return d;
+        }
+        irfn_push(&FN, IR_CONST, IRT_U64, z, 0, 0, 0, 0);
+        irfn_push(&FN, IR_SUB, ir_ty_of(ty), d, z, a, 0, 0);
+        /* 一元负号也要按类型宽度回绕：`-(unsigned)0x80000002` 在 32 位里是
+         * 0x7FFFFFFE，用 64 位中间值下去除就会算错（踩过 61_integers）。 */
+        if (ty_is_int(ty) && ty_size(ty) < 8) {
+            u32 t2 = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_TRUNC, ir_ty_of(ty), t2, d, 0, 0, 0);
+            d = t2;
+        }
+        /* 一元负号结果同样进 CV_* 表：`__is_constexpr(-1 + 8)` 里 `-1` 得是
+         * 编译期常量，后面 `+8` 才折得出 0，否则又是 void* 那条岔路。 */
+        {
+            u64 ca = 0, cr = 0;
+
+            if (cv_get(a, &ca) && cv_fold(IR_SUB, 0, ca, ty, &cr))
+                cv_set(d, cv_fit(cr, ty));
+        }
+        GEN_TY = ty;
+        return d;
+        }
+    }
+    if (pa_accept_ch('+')) {
+        u32 v = gen_unary();
+        u32 ty = GEN_TY;
+
+        /* C99 6.5.3.3p2：一元 `+` 的结果是**整型提升**后的操作数。少了这一步，
+         * `sizeof(+c)`（c 是 signed char）给 1 而不是 4，`_Generic` 也会挑错
+         * 分支；`sizeof(-c)`、`c + 0` 两条路本来就有提升，只有这里漏了。 */
+        if ((ty_is_int(ty) || ty_kind(ty) == TY_BOOL) && ty_size(ty) < 4) {
+            /* `_Bool` 也参与整型提升（C99 6.3.1.1p2），`ty_is_int` 不含它，
+             * 所以单独判一下——`sizeof(+b)` 是 4 不是 1。 */
+            v = value_of(v);
+            v = gen_convert(v, ty, ty_int());
+            ty = ty_int();
+        }
+        GEN_TY = ty;
+        return v;
+    }
+    if (pa_accept_ch('!')) {
+        u32 a = value_of(gen_unary());
+        u32 z = irfn_vreg(&FN);
+        u32 d = irfn_vreg(&FN);
+        u64 cva = 0;
+        int ka = cv_get(a, &cva);
+
+        irfn_push(&FN, IR_CONST, IRT_U64, z, 0, 0, 0, 0);
+        irfn_push(&FN, IR_CMP, IRT_U64, d, a, z, 0, IRCC_EQ);
+        irfn_setcc(&FN, IRCC_EQ);
+        /* `!常量` 进 CV_* 表：IS_POWER_OF_2 / __is_constexpr 都用 `!` 把
+         * 常量判断折到空指针常量那条路上。 */
+        if (ka)
+            cv_set(d, cva == 0);
+        GEN_TY = ty_int();
+        return d;
+    }
+    if (pa_accept_ch('~')) {
+        u32 a = value_of(gen_unary());
+        u32 ty = GEN_TY;
+        u32 d = irfn_vreg(&FN);
+
+        /* `~` 按 C 的**整型提升**来：先把操作数提升到 int（位域、char、
+         * short 都是），再在提升后的宽度上取反。结果类型就是提升后的类型。
+         *
+         * 两条都必须照这个来：
+         *   - `~0U` 是 unsigned int 的 0xFFFFFFFF，不是 64 位的 0xFFFF…FF。
+         *     截错的话内核 include/linux/mm_types.h:2038 的
+         *         static_assert((u64)MMF_INIT_LEGACY_MASK <= (u64)UINT_MAX);
+         *     会假失败（右端正是 `(u64)(~0U)`）。
+         *   - 位域 `~s.u3`（无符号 3 位）提升成 int 后是 `~0` = -1，而不是
+         *     按 1 字节截出来的 255。tcc tests2/93_integer_promotion 就是这条。 */
+        if (ty_is_int(ty) && ty_size(ty) < 4) {
+            a = gen_convert(a, ty, ty_int());
+            ty = ty_int();
+        }
+        irfn_push(&FN, IR_NOT, ir_ty_of(ty), d, a, 0, 0, 0);
+        /* x86-64 后端的 not 是 64 位一条指令；比 64 位窄的类型要截回去，
+         * 否则高 32 位全是 1。 */
+        if (ty_size(ty) < 8) {
+            u32 d2 = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_TRUNC, ir_ty_of(ty), d2, d, 0, 0, 0);
+            d = d2;
+        }
+        GEN_TY = ty;
+        return d;
+    }
+    if (pa_is_punct("++") || pa_is_punct("--")) {
+        int inc = pa_is_punct("++");
+        u32 a = 0;
+        u32 addr = 0;
+        u32 ty = 0;
+        u32 old_v = 0;
+        u32 one = 0;
+        u32 nv = 0;
+
+        pa_advance();        /* 先吃掉 ++/--，不然递归会原地打转 */
+        a = gen_unary();
+        if (!PEND_LVAL) {
+            pa_error("前缀 ++/-- 需要一个左值");
+            GEN_TY = ty_int();
+            return a;
+        }
+        {
+            u32 bb = PEND_BITS;
+            u32 bb_off = PEND_BITOFF;
+
+            addr = PEND_ADDR;
+            ty = PEND_TY;
+            PEND_LVAL = 0;
+            old_v = bb ? load_bf(addr, ty, bb, bb_off, ty_is_signed(ty), PEND_BF_ENUM)
+                       : load_lval(addr, ty);
+            one = irfn_vreg(&FN);
+            irfn_push(&FN, IR_CONST, IRT_U64, one, 0, 0, 0,
+                      ty_is_ptr(ty) ? (ty_size(ty_target(ty)) ? ty_size(ty_target(ty)) : 1) : 1);
+            nv = irfn_vreg(&FN);
+            irfn_push(&FN, inc ? IR_ADD : IR_SUB, ir_ty_of(ty), nv, old_v, one,
+                      0, 0);
+            /* `++e` 的值是 e 的值（类型就是 e 的类型），所以窄于 8 字节的整数要
+             * 按宽度截断一次：否则 `u8 b = 255; ++b != 0` 会拿 256 去比（写回
+             * 时 store_lval 已经截过，这里漏的是**表达式值**）。AES-CTR 的
+             * counter 递增就靠 `++ctr[i] != 0` 判进位（std-cipher 红的就是它）。 */
+            if (ty_is_int(ty) && ty_size(ty) > 0 && ty_size(ty) < 8) {
+                u32 nt = irfn_vreg(&FN);
+
+                irfn_push(&FN, IR_TRUNC, ir_ty_of(ty), nt, nv, 0, 0, 0);
+                nv = nt;
+            }
+            if (bb)
+                store_lval_bits(addr, ty, bb, bb_off, nv);
+            else
+                store_lval(addr, ty, nv);
+        }
+        GEN_TY = ty;
+        return nv;
+    }
+    if (PA_IS_IDENT("sizeof") || PA_IS_IDENT("__alignof__")
+        || PA_IS_IDENT("_Alignof") || PA_IS_IDENT("alignof")) {
+        u32 ty = 0;
+        u32 d = 0;
+        int is_align = 0;
+
+        if (PA_ACCEPT_IDENT("sizeof")) {
+            u32 vcnt = 0;
+            u32 vesz = 0;
+            int eszrun = 0;
+            int paren = 0;
+
+            is_align = 0;
+            /* `sizeof vla_obj` / `sizeof(vla_obj)`：C99 6.5.3.4p2 要求变长
+             * 数组的大小是**运行期**算的。长度在声明那里已经算成一个 vreg，
+             * 这里现乘元素大小。 */
+            paren = pa_vla_sizeof(&vcnt, &vesz, &eszrun);
+            if (paren != 0) {
+                u32 kk = 0;
+                u32 vv = 0;
+
+                /* 返回值 1 = 源码里带括号（`sizeof(v)`），2 = 不带（`sizeof v`）。
+                 * 别写成 `paren > 0`：2 也大于 0，会多啃一个 token 再要 `)`，
+                 * `sizeof v` 就直接编不过（踩过）。 */
+                if (paren == 1)
+                    pa_advance();               /* `(` */
+                pa_advance();                   /* 数组名 */
+                if (paren == 1)
+                    pa_expect_ch(')');
+                if (eszrun) {
+                    /* 多维 VLA：一层的字节数本身就是运行期 vreg，直接乘 */
+                    vv = gen_bin2(vcnt, ty_ulong(), IR_MUL, vesz, ty_ulong());
+                    GEN_TY = ty_ulong();
+                    return vv;
+                }
+                kk = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CONST, IRT_U64, kk, 0, 0, 0, vesz);
+                vv = gen_bin2(vcnt, ty_ulong(), IR_MUL, kk, ty_ulong());
+                GEN_TY = ty_ulong();
+                return vv;
+            }
+        } else {
+            (void)PA_ACCEPT_IDENT("__alignof__");
+            (void)PA_ACCEPT_IDENT("_Alignof");
+            (void)PA_ACCEPT_IDENT("alignof");
+            is_align = 1;
+        }
+        if (pa_is_ch('(') && (is_typename_tok(pa_peek(1))
+            || (pa_peek(1)->kind == TK_IDENT && pa_peek(2)->kind == TK_PUNCT
+                && TOK_EQ(pa_peek(2), "@"))
+            /* `sizeof(@Node)` / `sizeof(weak @Node)`：托管类型的写法 */
+            || (pa_peek(1)->kind == TK_PUNCT && TOK_EQ(pa_peek(1), "@"))
+            || (pa_peek(1)->kind == TK_IDENT
+                && (TOK_EQ(pa_peek(1), "weak") || TOK_EQ(pa_peek(1), "shared")
+                    || TOK_EQ(pa_peek(1), "own"))
+                && (pa_peek(2)->kind == TK_IDENT || pa_peek(2)->kind == TK_PUNCT))
+            /* `sizeof((int, int))`：内层括号是类型，而且它的闭括号后面
+             * 紧跟 sizeof 自己的 `)`——否则就是复合字面量 `(t){…}` */
+            || (pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "(")
+                && is_typename_tok(pa_peek(2))
+                && pa_peek(3)->kind == TK_PUNCT
+                && (tok_eq(pa_peek(3), ",") || tok_eq(pa_peek(3), ")"))
+                && sizeof_inner_type_end()))) {
+            pa_advance();
+            ty = parse_typename();
+            if (pa_is_ch(',')) {
+                /* `sizeof((int, int))`：元组类型 */
+                u32 tys[TUPLE_MAXN] = {0};
+                u32 tn = 0;
+
+                tys[tn++] = ty;
+                while (tn < TUPLE_MAXN && pa_accept_ch(','))
+                    tys[tn++] = parse_typename();
+                ty = ty_tuple_chk(tys, tn);
+            }
+            pa_expect_ch(')');
+        } else if (!is_align && sizeof_lit_run()) {
+            /* sizeof("abc") 同 sizeof "abc"：括号里就一个字符串字面量 */
+            pa_advance();
+            (void)str_lit_data();
+            /* 宽字面量（`L"…"`/`U"…"`）的元素是 4 字节的 wchar_t：sizeof 要
+             * 按元素宽度算（`sizeof(L"abc")` 是 16 不是 4）。c6c 里宽字面量
+             * 的退化类型就是 `ty_ptr(ty_int())`（见 str_lit_data 之后那行），
+             * 这里跟着用 int 当元素类型。 */
+            ty = ty_array(WIDE_LIT ? ty_int() : ty_char(), STR_LIT_N + 1);
+            pa_expect_ch(')');
+        } else if (!is_align && pa_cur()->kind == TK_STR) {
+            /* sizeof "abc" 是 4 不是 8：字符串字面量的类型是 char[N]（含结尾 0），
+             * 按表达式求值只会拿到退化后的 char *。tcc 的
+             * `file_offset = sizeof ARMAG - 1` 就靠这个，错了整份 .a 都读歪。 */
+            (void)str_lit_data();
+            ty = ty_array(WIDE_LIT ? ty_int() : ty_char(), STR_LIT_N + 1);
+        } else {
+            u32 save = FN.n;
+            u32 v2 = 0;
+            int un_save = PA_UNEVAL;
+
+            PA_UNEVAL = 1;
+            v2 = gen_unary();
+            PA_UNEVAL = un_save;
+            ty = cur_op_ty();
+            (void)v2;
+            FN.n = save;     /* sizeof 的操作数不求值 */
+            /* 操作数留下的左值态必须清掉，否则外层 `(int)sizeof x` 会把
+             * “x 的地址”当成 sizeof 的结果传上去 */
+            PEND_LVAL = 0;
+        }
+        d = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, d, 0, 0, 0,
+                  is_align ? (u32)ty_align_of(ty) : ty_size(ty));
+        /* sizeof/alignof 是编译期整型常量，要进 CV_* 表。否则 `__is_constexpr`
+         * 里的 `sizeof(struct{...})` 被当运行期值，GENMASK 常量断言挂掉。 */
+        cv_set(d, is_align ? (u64)ty_align_of(ty) : (u64)ty_size(ty));
+        GEN_TY = ty_ulong();
+        return d;
+    }
+    if (pa_is_ch('(')
+        && (is_typename_tok(pa_peek(1)) || TOK_EQ(pa_peek(1), "typeof")
+            || (NIFACE > 0 && pa_peek(1)->kind == TK_IDENT
+                && iface_find(tok_data(pa_peek(1)), pa_peek(1)->len) < IFACE_MAX)
+            || (pa_peek(1)->kind == TK_IDENT && pa_peek(2)->kind == TK_PUNCT
+                && TOK_EQ(pa_peek(2), "@"))
+            || TOK_EQ(pa_peek(1), "__typeof") || TOK_EQ(pa_peek(1), "__typeof__"))) {
+        u32 ty = 0;
+        u32 v = 0;
+
+        pa_advance();
+        SAW_TYPE_QUAL = 0;
+        ty = parse_typename();
+        CAST_QUAL = SAW_TYPE_QUAL;
+        if (pa_is_ch(',')) {
+            /* `(int, int){…}`：元组类型 */
+            u32 tys[TUPLE_MAXN] = {0};
+            u32 tn = 0;
+
+            tys[tn++] = ty;
+            while (tn < TUPLE_MAXN && pa_accept_ch(','))
+                tys[tn++] = parse_typename();
+            ty = ty_tuple_chk(tys, tn);
+        }
+        pa_expect_ch(')');
+        {
+            u32 ifx3 = 0;
+
+            if (NIFACE > 0 && ty_is_iface(ty, &ifx3) && !pa_is_ch('{')) {
+                u32 av3 = gen_unary();
+                u32 aty3 = cur_op_ty();
+
+                av3 = value_of(av3);       /* 聚合左值的"值"就是它的地址 */
+
+                if (ty_is_agg(aty3) && !ty_is_iface(aty3, NULL)) {
+                    u32 sty3 = ty_is_ptr(aty3) ? ty_target(aty3) : aty3;
+                    u32 ts3 = frame_slots_for(16);
+                    u32 ta3 = irfn_vreg(&FN);
+                    u32 vv3 = irfn_vreg(&FN);
+                    u32 sym3 = 0;
+
+                    iface_check_impl(sty3, ifx3);
+                    sym3 = iface_vtbl(ifx3, sty3);
+
+                    irfn_push(&FN, IR_ADDR, IRT_PTR, ta3, 0, 0, 0, X64_SLOT(ts3));
+                    store_conv(gen_addr_off(ta3, 0), ty_ptr(ty_void()), av3,
+                               ty_ptr(ty_void()));
+                    irfn_push(&FN, IR_ADDR, IRT_PTR, vv3, 0, 0, 0, sym3);
+                    FN.ops[FN.n - 1].flags = 2;
+                    store_conv(gen_addr_off(ta3, 8), ty_ptr(ty_void()), vv3,
+                               ty_ptr(ty_void()));
+                    GEN_TY = ty;
+                    PEND_LVAL = 1;
+                    PEND_ADDR = ta3;
+                    PEND_TY = ty;
+                    return gen_postfix_ops(ta3);
+                }
+                /* 接口 → 接口：普通拷贝（胖指针） */
+                GEN_TY = ty;
+                PEND_LVAL = 1;
+                PEND_ADDR = av3;
+                PEND_TY = ty;
+                return gen_postfix_ops(av3);
+            }
+        }
+typedef struct InitSave InitSave;
+
+        if (pa_is_ch('{')) {
+            /* 复合字面量 (T){...}：在栈上开个临时对象，就地初始化，值是它的地址 */
+            u32 slot = 0;
+            u32 addr = irfn_vreg(&FN);
+            InitSave isv = { 0 };
+
+            init_save(&isv);
+
+            if (ty_is_array(ty) && ty_size(ty) == 0) {
+                /* (int[]){...}：元素个数由初始化器决定，先按 1 KB 开，
+                 * 建完从 INIT_COUNT 得知真实长度（和局部 `int a[] = {...}` 同一招） */
+                u32 et = ty_target(ty);
+                u32 esz = ty_size(et) ? ty_size(et) : 1;
+                u32 capn = (1024u / esz) ? (1024u / esz) : 1;
+
+                slot = frame_slots_for(capn * esz);
+                irfn_push(&FN, IR_ADDR, IRT_PTR, addr, 0, 0, 0, X64_SLOT(slot));
+                /* 复合字面量未显式初始化的元素必须是 0（C99 6.5.2.5p7）：
+                 * 先整块清零，再铺初始化器。否则栈上残留垃圾，例如内核
+                 * &(struct kmem_cache_args){ .align = 256 } 的 .ctor 拿到 8。 */
+                gen_zero_obj(addr, capn * esz);
+                gen_init_obj(addr, ty_array(et, capn), 0);
+                /* 复合字面量是左值（`&(int[]){…}` 要能取地址） */
+                PEND_LVAL = 1;
+                PEND_TY = ty_array(et, INIT_CNT_OK ? INIT_COUNT : 1);
+                PEND_ADDR = addr;
+                /* typeof 要复合字面量的数组类型本身，不退化（NO_DECAY） */
+                GEN_TY = NO_DECAY ? PEND_TY : ty_ptr(et);
+                /* 复合字面量是后缀表达式的一部分：`(int[]){7,8}[1]`、
+                 * `(struct P){1,2}.y` 都要接着走后缀链（C99 6.5.2）。 */
+                init_restore(&isv);
+                return gen_postfix_ops(addr);
+            }
+            slot = frame_slots_for(ty_size(ty));
+            irfn_push(&FN, IR_ADDR, IRT_PTR, addr, 0, 0, 0, X64_SLOT(slot));
+            /* 同上：结构体复合字面量先把未提及的成员清零（.ctor 拿到 8 的修复）。 */
+            gen_zero_obj(addr, ty_size(ty));
+            gen_init_obj(addr, ty, 0);
+            PEND_LVAL = 1;
+            PEND_TY = ty;
+            PEND_ADDR = addr;
+            GEN_TY = ty_is_array(ty) ? (NO_DECAY ? ty : ty_ptr(ty_target(ty))) : ty;
+            /* 同上：复合字面量后面可以直接跟 `.成员`/`[下标]` */
+            init_restore(&isv);
+            return gen_postfix_ops(addr);
+        }
+        v = gen_unary();
+        {
+            u32 src = cur_op_ty();
+
+            v = value_of(v);
+            /* 复数（C99 6.3.1.7）：显式 cast 时复数↔实数才合法；实数 → 复数
+             * 是 `(double _Complex)3` 这种写法，复数 → 实数取实部。 */
+            if (ty_is_cplx(ty) || ty_is_cplx(src)) {
+                if (ty_is_cplx(ty)) {
+                    u32 out = 0;
+
+                    if (ty_is_cplx(src)) {
+                        u32 dct = cplx_comp(ty);
+                        u32 sct = cplx_comp(src);
+
+                        out = (ty == src) ? v : cplx_temp(ty);
+                        if (ty != src) {
+                            cplx_store(out, dct, 0,
+                                       gen_convert(cplx_load(v, sct, 0), sct, dct));
+                            cplx_store(out, dct, ty_size(dct),
+                                       gen_convert(cplx_load(v, sct, ty_size(sct)),
+                                                   sct, dct));
+                        }
+                    } else {
+                        out = cplx_from_real(v, src, ty);
+                    }
+                    GEN_TY = ty;
+                    PEND_LVAL = 1;
+                    PEND_ADDR = out;
+                    PEND_TY = ty;
+                    return gen_postfix_ops(out);
+                }
+                /* 复数 → 实数：取实部，再走普通的算术转换 */
+                {
+                    u32 sct = cplx_comp(src);
+
+                    v = cplx_load(v, sct, 0);
+                    src = sct;
+                }
+            }
+            /* 空指针常量再转一道指针：类型名里带限定符就不再是 NPC */
+            if (E_NPC && (!ty_is_ptr(ty) || CAST_QUAL))
+                E_NPC = 0;
+            if (ty_is_ptr(ty) || ty_is_array(ty)) {
+                GEN_TY = ty_is_array(ty) ? ty_ptr(ty_target(ty)) : ty;
+                if (ty_is_float(src))
+                    return gen_convert(v, src, ty_ulong());
+                return v;
+            }
+            GEN_TY = ty;
+            /* 显式 cast：只有这里的"切片转标量"要报（隐式转换那条路上
+             * 还有 `.len` 这类历史遗留，见 todo）。 */
+            PA_CAST_CONV = 1;
+            {
+                u32 rv9 = gen_convert(v, src, ty);
+
+                PA_CAST_CONV = 0;
+                return rv9;
+            }
+        }
+    }
+    return gen_postfix();
+}
+
+/* 整型提升：比 int 小的整型一律提升成 int。槽里的值本来就是按类型规范化过的
+ * 8 字节值（char 已经符号/零扩展），所以这里只改"类型标签"——它决定除法、
+ * 取模、移位、比较走有符号还是无符号那条路。`(short)1 << 4` 因此按 int 算。 */
+static u32 ty_promote(u32 ty)
+{
+    if (ty_is_int(ty) && ty_size(ty) < 4)
+        return ty_int();
+    return ty;
+}
+
+/* 整数 → 整数的转换要把编译期值一起带过去（CV_* 那张表，见 E_NPC 的注释）；
+ * 涉及浮点的转换一律当"不是整型常量"，别去猜位模式。 */
+static u32 gen_convert_impl(u32 v, u32 from, u32 to);
+
+static u32 gen_convert(u32 v, u32 from, u32 to)
+{
+    u64 c0 = 0;
+    u32 r = gen_convert_impl(v, from, to);
+
+    if (ty_is_int(from) && ty_is_int(to) && r != v && cv_get(v, &c0))
+        cv_set(r, cv_fit(c0, to));
+    return r;
+}
+
+/* C 的算术转换：把值 v（类型 from）转成类型 to。只处理标量。
+ * 整数 → 整数 时按目标宽度回绕（和 gen_cast_to 一样），浮点走 SSE。 */
+static u32 gen_convert_impl(u32 v, u32 from, u32 to)
+{
+    int ff = ty_is_float(from);
+
+    /* __int128：值按地址走（见 ty_is_wide）。窄化成 64 位类型时取低 8 字节；
+     * 反向（窄→128）由 store_conv 补高半清零；同宽则原样传给 store_lval。 */
+    if (ty_is_wide(from) && !ty_is_wide(to))
+        return load_lval(v, ty_ulong());
+    if (!ty_is_wide(from) && ty_is_wide(to)) {
+        /* 物化一个 16 字节对象：低 8 字节存值、高 8 字节清零。 */
+        u32 oslot = frame_slots_for(ty_size(to));
+        u32 oaddr = irfn_vreg(&FN);
+        u32 savety = GEN_TY;         /* gen_int_lit 会改 GEN_TY，别让它泄漏 */
+        u32 oz = 0;
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, oaddr, 0, 0, 0, X64_SLOT(oslot));
+        oz = gen_int_lit(0, ty_ullong());
+        store_lval(oaddr, ty_ullong(), v);
+        store_lval(gen_addr_off(oaddr, 8), ty_ullong(), oz);
+        GEN_TY = savety;
+        return oaddr;
+    }
+    if (ty_is_wide(from) && ty_is_wide(to))
+        return v;
+    int ft = ty_is_float(to);
+    u32 d = 0;
+
+    /* bf16：值在 IR 里是 f32，内存里是 16 位。
+     *   bf16 → 别的类型：值本来就是 f32，按 float 源继续转（double/int 都走
+     *   现成通路）。
+     *   别的类型 → bf16：先转 f32 再 RNE 舍入；结果仍是 f32（舍入后的值），
+     *   这样 `(float)(bf16)x` 能看到舍入效果，存回内存时再舍一次是幂等的。 */
+    if (ty_kind(from) == TY_BF16)
+        return ty_kind(to) == TY_BF16 ? v : gen_convert_impl(v, ty_float(), to);
+    if (ty_kind(to) == TY_BF16)
+        return bf16_round_val(ty_kind(from) == TY_FLOAT ? v
+                                                       : gen_convert_impl(v, from, ty_float()));
+
+    /* 显式 cast 里切片转标量没有意义（`(int)s`）：切片是个 16 字节的对象，
+     * 转成整数只会拿到它的地址（tests/errors/slice.c6 的 test_slice_to_int）。 */
+    if (PA_CAST_CONV && ty_is_slice(from) && !ty_is_slice(to) && in_c6_tu())
+        pa_error("cannot convert '%s' to '%s'", ty_disp(from), ty_disp(to));
+
+    /* 闭包不是函数指针：它带着环境对象，转成裸指针之后调用会缺一个隐藏实参
+     * （tests/errors/closure_convert.c6）。 */
+    /* 变参函数指针包不成闭包：跳板没法转发一个长度未知的实参表。 */
+    if (ty_is_closure(to, NULL)
+        && ((ty_is_ptr(from) && ty_is_func(ty_target(from))) || ty_is_func(from))
+        && ty_func_variadic(ty_is_ptr(from) ? ty_target(from) : from) && in_c6_tu())
+        pa_error("a variadic function pointer cannot be wrapped into a closure: a "
+                 "trampoline cannot forward an unknown argument list (make it a "
+                 "capturing literal instead)");
+    if (ty_is_closure(from, NULL) && in_c6_tu()) {
+        if (ty_is_ptr(to) && ty_is_func(ty_target(to)))
+            pa_error("a closure cannot become a plain function pointer: it carries "
+                     "an environment (call it, or keep it as 'closure RET "
+                     "(parameters)')");
+        else if (ty_is_ptr(to) && ty_target(to) == ty_void())
+            pa_error("a closure cannot be converted to 'void *': closures are opaque");
+    }
+
+    /* C99 6.3.1.2：任何标量转 `_Bool` 都是"跟 0 比"，结果是 0 或 1。
+     * 少了这条就按"窄化成 1 字节"处理：`_Bool b = 5;` 存的是 5、
+     * `_Bool c = 300;` 存 44（踩过，gcc 两边都是 1）。浮点源同理
+     * （`_Bool t = 0.5;` 是 1，不是 0）。 */
+    /* 只管纯 C 的 TU（`.c`）。c6 的 `.c6` 世界里 `bool` 的转换和托管引用
+     * （`@T` 的 retain/release）缠在一起，套上"和 0 比"会把生命周期算乱
+     * ——tests/fstr.c6 的 `@f".."` 循环用例当场漏引用、整个程序段错误。
+     * C99 的转换规则是给 C 用的，`.c6` 保持原样。 */
+    if (!in_c6_tu() && ty_kind(to) == TY_BOOL && ty_kind(from) != TY_BOOL
+        && ty_is_scalar(from)) {
+        u32 z = gen_convert(gen_int_lit(0, ty_int()), ty_int(), from);
+        /* 浮点源要按**浮点**比：gen_cmp3 只有在 cty 是浮点类型时才吐浮点
+         * 比较，给 ty_int() 会把 double 的位模式当整数看（`_Bool t = 0.5`
+         * 于是得到 0）。 */
+        u32 ct = ty_is_float(from) ? from : ty_int();
+
+        return gen_cmp3(v, from, z, from, IRCC_NE, ct);
+    }
+    if (ff && ft) {
+        if (ty_size(from) == ty_size(to))
+            return v;
+        d = irfn_vreg(&FN);
+        irfn_push(&FN, IR_FCVT, ir_ty_of(to), d, v, 0, 0, 0);
+        return d;
+    }
+    if (!ff && ft) {
+        d = irfn_vreg(&FN);
+        irfn_push(&FN, IR_I2F, ir_ty_of(to), d, v, 0, 0, 0);
+        /* 64 位无符号源：cvtsi2sd 按有符号读会算出负数，后端要走移位套路 */
+        if (ty_size(from) >= 8 && !ty_is_signed(from))
+            FN.ops[FN.n - 1].flags |= 1;
+        return d;
+    }
+    if (ff && !ft) {
+        d = irfn_vreg(&FN);
+        irfn_push(&FN, IR_F2I, ir_ty_of(from), d, v, 0, 0, 0);
+        if (ty_is_int(to) && ty_size(to) >= 8 && !ty_is_signed(to))
+            FN.ops[FN.n - 1].flags |= 1;
+        if (ty_is_int(to) && ty_size(to) < 8) {
+            u32 t2 = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_TRUNC, ir_ty_of(to), t2, d, 0, 0, 0);
+            d = t2;
+        }
+        return d;
+    }
+    if (ty_is_int(to) && ty_size(to) < 8) {
+        d = irfn_vreg(&FN);
+        irfn_push(&FN, IR_TRUNC, ir_ty_of(to), d, v, 0, 0, 0);
+        return d;
+    }
+    return v;
+}
+
+/* 二元运算：a op b。先各做整型提升，再取宽者（同宽时无符号胜出） */
+static u32 gen_bin2(u32 a, u32 aty, u8 op, u32 b, u32 bty)
+{
+    u32 d = irfn_vreg(&FN);
+    u32 ty = 0;
+
+    /* 二元运算的结果不是空指针常量（`i * 0` 也不是） */
+    E_NPC = 0;
+
+    /* __int128 的算术/移位：IR 只有 64 位，取低 8 字节按 u64 算。
+     * 完整的 128 位乘尚未实现，但至少不会把「地址」当操作数。
+     * 右移 >= 64 位要取高半（lib/math/div64.c 的 `prod >> 64`）。 */
+    if (ty_is_wide(aty)) {
+        u64 sc = 0;
+
+        if ((op == IR_SHR || op == IR_SAR || op == IR_SHL)
+            && cv_get(b, &sc) && sc >= 64) {
+            if (op == IR_SHL) {
+                a = gen_int_lit(0, ty_ulong());
+            } else {
+                a = load_lval(gen_addr_off(a, 8), ty_ulong());
+                b = gen_int_lit((i64)(sc - 64), ty_ulong());
+            }
+            aty = ty_ulong();
+            bty = ty_ulong();
+        } else {
+            a = load_lval(a, ty_ulong());
+            aty = ty_ulong();
+        }
+    }
+    if (ty_is_wide(bty)) {
+        b = load_lval(b, ty_ulong());
+        bty = ty_ulong();
+    }
+
+    if (ty_is_float(aty) || ty_is_float(bty)) {
+        /* 浮点：任一操作数是 double 就按 double；两边先转成公共类型再算 */
+        ty = (ty_size(aty) >= 8 || ty_size(bty) >= 8) ? ty_double() : ty_float();
+        if (op == IR_ADD)
+            op = IR_FADD;
+        else if (op == IR_SUB)
+            op = IR_FSUB;
+        else if (op == IR_MUL)
+            op = IR_FMUL;
+        else if (op == IR_DIV)
+            op = IR_FDIV;
+        a = gen_convert(a, aty, ty);
+        b = gen_convert(b, bty, ty);
+        irfn_push(&FN, op, ir_ty_of(ty), d, a, b, 0, 0);
+        GEN_TY = ty;
+        return d;
+    }
+    aty = ty_promote(aty);
+    bty = ty_promote(bty);
+    ty = ty_size(aty) >= ty_size(bty) ? aty : bty;
+    if (ty_size(aty) == ty_size(bty)) {
+        /* 同宽时无符号吸收有符号（`0 - 0x80000002u` 是 unsigned，不是 int） */
+        if (!ty_is_signed(aty))
+            ty = aty;
+        else if (!ty_is_signed(bty))
+            ty = bty;
+    }
+    /* 整数路径也必须把操作数转换到公共类型 ty：int(-128) / uint(127) 的
+     * 公共类型是 uint，左操作数先转 uint（0xffffff80）再做除法。少了这步，
+     * 后端按 64 位 div 会把符号扩展的 0xffffffffffffff80 当被除数，
+     * 结果错误（实测 int%uint 得 1 而非 15）。浮点路径上面已经转了。 */
+    if (aty != ty)
+        a = gen_convert(a, aty, ty);
+    if (bty != ty)
+        b = gen_convert(b, bty, ty);
+    irfn_push(&FN, op, ir_ty_of(ty), d, a, b, 0, 0);
+    /* 窄于 8 字节的整数运算要按类型宽度回绕（unsigned 取模 2^n 的语义）。
+     * 少了它，`-(UINT_MAX/2+3)/2` 会拿 64 位中间值去除，结果高 32 位是垃圾。 */
+    if (ty_is_int(ty) && ty_size(ty) < 8) {
+        u32 t2 = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_TRUNC, ir_ty_of(ty), t2, d, 0, 0, 0);
+        d = t2;
+    }
+    /* 两边都是编译期整型常量就折一下值，并据此定"是不是空指针常量"。
+     * 只影响 CV_* 那张表和 E_NPC，IR 照常发（后端怎么算都不亏）。 */
+    {
+        u64 ca = 0;
+        u64 cb = 0;
+        u64 cr = 0;
+
+        if (cv_get(a, &ca) && cv_get(b, &cb) && cv_fold(op, ca, cb, ty, &cr)) {
+            cr = cv_fit(cr, ty);
+            cv_set(d, cr);
+            E_NPC = (cr == 0);
+        }
+    }
+    GEN_TY = ty;
+    return d;
+}
+
+/* 按运算类型归一化一个操作数：窄于 8 字节要重扩一次高低位。
+ * 少了这一步，(int)-1 == 0xFFFFFFFFu 会变成 0xFFFFFFFFFFFFFFFF vs
+ * 0x00000000FFFFFFFF —— 两个槽里的值不等，比较结果就错（踩过）。 */
+static u32 gen_cast_to(u32 v, u32 ty)
+{
+    u32 d = 0;
+
+    if (ty_size(ty) >= 8)
+        return v;
+    d = irfn_vreg(&FN);
+    irfn_push(&FN, IR_TRUNC, ir_ty_of(ty), d, v, 0, 0, 0);
+    return d;
+}
+
+/* 比较用"同级无符号吸收有符号"的规则挑公共类型 */
+static u32 cmp_common_ty(u32 aty, u32 bty)
+{
+    if (ty_is_float(aty) || ty_is_float(bty))
+        return (ty_size(aty) >= 8 || ty_size(bty) >= 8) ? ty_double() : ty_float();
+    aty = ty_promote(aty);
+    bty = ty_promote(bty);
+    if (ty_size(aty) > ty_size(bty))
+        return aty;
+    if (ty_size(bty) > ty_size(aty))
+        return bty;
+    return ty_is_signed(aty) ? bty : aty;
+}
+
+static u32 gen_cmp3(u32 a, u32 aty, u32 b, u32 bty, u8 cc, u32 cty)
+{
+    u32 d = 0;
+    u64 cva = 0, cvb = 0;
+    int ka = 0, kb = 0;
+
+    if (ty_is_wide(aty)) {
+        a = load_lval(a, ty_ulong());
+        aty = ty_ulong();
+    }
+    if (ty_is_wide(bty)) {
+        b = load_lval(b, ty_ulong());
+        bty = ty_ulong();
+    }
+    if (ty_is_wide(cty))
+        cty = ty_ulong();
+    ka = cv_get(a, &cva);
+    kb = cv_get(b, &cvb);
+    if (ty_is_float(cty)) {
+        /* 浮点比较：**浮点**操作数要先转成公共宽度，不能只截位。以前这里和
+         * 整数一样走 gen_cast_to（只砍整数高位的），于是
+         * `float f = 46.0f; f != 46.0` 拿 f32 的位模式（0x42380000）当 f64
+         * 去和 46.0 比，恒为真——tests2/144_tls 的 `errors: 1` 就是它。
+         * 整数那边**不动**：c6c 自己有个约定，通用 `task` 句柄的 `t->val`
+         * 是按 long 读出来的裸位模式，和浮点字面量比时正好按位对上；改成
+         * 整数转浮点会把它算成 4.6e18（tests/async.c6 会挂）。 */
+        /* 整数那侧以前走 gen_cast_to（只砍整数高位），是给"通用 task 句柄的
+         * `t->val` 按位和浮点字面量比"留的偏门；副作用是 `double h; h > 1`
+         * 把 h 的**位模式**当整数和 1 比，恒为真——std-geo 的距离、包围盒判断
+         * 全错（`if (h > 1) h = 1` 把 haversine 结果夹成 1，距离恒为 20015 km）。
+         * 按标准语义把整数转成浮点再比。 */
+        a = gen_convert(a, aty, cty);
+        b = gen_convert(b, bty, cty);
+    } else {
+        a = gen_cast_to(a, cty);
+        b = gen_cast_to(b, cty);
+    }
+    d = irfn_vreg(&FN);
+    /* 浮点比较要知道宽度，才能选 ucomiss 还是 ucomisd */
+    if (ty_is_float(cty))
+        irfn_push(&FN, IR_CMP, ir_ty_of(cty), d, a, b, 0, cc);
+    else
+        irfn_push(&FN, IR_CMP, IRT_U64, d, a, b, 0, cc);
+    irfn_setcc(&FN, cc);
+    /* 常量比较也要进 CV_* 表：`__is_constexpr()` 里 `((typeof(u32))(-1)) < 1`
+     * 这类比较是编译期常量，折不出来就整条认成运行期值、三元式落 void*，
+     * 内核 reg_bits.h 的 GENMASK 断言全挂（和 ir.c6 的 IR_CMP 折叠同口径）。 */
+    if (ka && kb && !ty_is_float(cty)) {
+        i64 sa = (i64)cva, sb = (i64)cvb;
+        u64 r = 0;
+
+        switch (cc) {
+        case IRCC_EQ: r = cva == cvb; break;
+        case IRCC_NE: r = cva != cvb; break;
+        case IRCC_LT: r = sa < sb; break;
+        case IRCC_LE: r = sa <= sb; break;
+        case IRCC_GT: r = sa > sb; break;
+        case IRCC_GE: r = sa >= sb; break;
+        case IRCC_ULT: r = cva < cvb; break;
+        case IRCC_ULE: r = cva <= cvb; break;
+        case IRCC_UGT: r = cva > cvb; break;
+        case IRCC_UGE: r = cva >= cvb; break;
+        default: break;
+        }
+        cv_set(d, r);
+        E_NPC = (r == 0);
+    }
+    GEN_TY = ty_int();
+    return d;
+}
+
+static u32 gen_cmp2(u32 a, u32 b, u8 cc)
+{
+    u32 d = irfn_vreg(&FN);
+
+    irfn_push(&FN, IR_CMP, IRT_U64, d, a, b, 0, cc);
+    irfn_setcc(&FN, cc);
+    GEN_TY = ty_int();
+    return d;
+}
+

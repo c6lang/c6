@@ -1,0 +1,2726 @@
+/* parse_tmpl.c6 —— 由 parse.c6（28,889 行）拆出的第 5 段，原文件行 5096–7818。
+ * 内容：方法表 / 模板表 / 前向 goto 清理审计 / 函数模板 / 函数字面量。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+/* ---------- 方法表 ----------
+ * 方法在符号表里就是"首形参是 ptr(接收者)"的普通函数，名字不带接收者，
+ * 于是一个同名的全局变量/别的函数就能把它遮住（std/net/httpd.c6 的 `port`
+ * 就是这样），方法调用糖失效、报"结构体没有成员"。另记一张
+ * (接收者类型, 名字) 的表，按接收者类型查：既不受符号表遮蔽影响，
+ * 模板实例之间也不会互相串味。 */
+#define METH_MAX 8192
+static Sym *METH_SYM[METH_MAX];
+static u32 METH_SELF[METH_MAX];
+static u32 METH_NEXT[METH_MAX];
+static u32 NMETH;
+
+/* (接收者类型 → 方法) 的桶链。原来 meth_find 线性扫整张方法表：tcc.c 这种 TU
+ * 里表长近两千，而每次查找只有两三千次调用、却要扫上千个条目 —— profile 里
+ * 1.8% 全花在这条 `METH_SELF[i] != self_ty` 的比较上。按接收者类型挂链之后
+ * 只走同类型的那几条。**顺序必须保持“先登记的在前”**（TAIL 记链尾、追加到
+ * 链尾），否则同名方法会挑到另一份，语义就和逐项比较不一样了。 */
+#define METH_NB 1024
+static u32 METH_HEAD[METH_NB];    /* 0 = 空，否则是下标 + 1 */
+static u32 METH_TAIL[METH_NB];
+
+static u32 meth_bucket(u32 self_ty)
+{
+    return (self_ty * 2654435761u) >> 22;
+}
+
+static void meth_add(Sym *p, u32 self_ty)
+{
+    u32 i = 0;
+    u32 b = 0;
+
+    if (NMETH >= METH_MAX)
+        return;
+    i = NMETH++;
+    b = meth_bucket(self_ty);
+    METH_SYM[i] = p;
+    METH_SELF[i] = self_ty;
+    METH_NEXT[i] = 0;
+    if (METH_TAIL[b])
+        METH_NEXT[METH_TAIL[b] - 1] = i + 1;
+    else
+        METH_HEAD[b] = i + 1;
+    METH_TAIL[b] = i + 1;
+}
+
+/* 同名函数的**重载选择**：在符号表里找形参个数对得上、首形参类型也对得上
+ * 的那一个。`area(&c)` / `area(&r)`、`plain_area()` / `plain_area(&b)`
+ * 都是同一个名字的多个符号，光 `sym_find` 只会给最后登记的那个
+ * （tests/method.c6）。 */
+static Sym *sym_find_fn(const char *nm, u32 nl, u32 narg, u32 a0ty)
+{
+    u32 h = sym_hash_ns(nm, nl, 0);
+    u32 b = h & (SYM_NBUCKET - 1);
+    Sym *p = SYM_BUCKET[b];
+    Sym *best = NULL;
+
+    for (; p; p = p->next) {
+        if (p->hash != h || p->len != nl || !p->is_func || !p->type)
+            continue;
+        if (memcmp(p->name, nm, nl) != 0)
+            continue;
+        if (!ty_is_func(p->type))
+            continue;
+        if (ty_func_nparams(p->type) != narg)
+            continue;
+        if (narg > 0 && a0ty && ty_func_param(p->type, 0) == a0ty)
+            return p;
+        if (!best)
+            best = p;
+    }
+    return best;
+}
+
+/* 同一个名字、但**形参个数不同**的函数还在不在？方法输出成
+ * `<结构体>_<方法>` 之后，源码名那个弱别名就不能再挂了——挂上去会把
+ * libc 的 `getpid()` 顶掉，或者顶掉同名的普通函数（tests/method.c6 的
+ * 两组断言）。形参个数相同的不算冲突：闭包参数在纯 C 一侧写成
+ * `struct __c6_closure_any *`，那还是同一个函数（tests/abi/closure.c6）。 */
+static int fn_overload_taken(const char *nm, u32 nl, u32 ty)
+{
+    u32 h = sym_hash_ns(nm, nl, 0);
+    u32 b = h & (SYM_NBUCKET - 1);
+    Sym *p = SYM_BUCKET[b];
+    u32 np = ty_func_nparams(ty);
+
+    for (; p; p = p->next)
+        if (p->hash == h && p->len == nl && p->is_func && p->type
+            && memcmp(p->name, nm, nl) == 0 && ty_is_func(p->type)
+            && ty_func_nparams(p->type) != np)
+            return 1;
+    return 0;
+}
+
+static Sym *meth_find(u32 self_ty, const char *nm, u32 nl)
+{
+    u32 j = METH_HEAD[meth_bucket(self_ty)];
+
+    while (j) {
+        u32 i = j - 1;
+        Sym *p = METH_SYM[i];
+
+        if (METH_SELF[i] == self_ty && p && p->len == nl
+            && memcmp(p->name, nm, nl) == 0)
+            return p;
+        j = METH_NEXT[i];
+    }
+    return NULL;
+}
+
+/* 抓花括号体的同时把"这片初始化器铺了多少个元素"数出来（游标模拟，规则和
+ * C11 6.7.8 一致）：设计符把游标跳到 N+1，范围设计符取最后一个数，顺序值接在
+ * 游标后面，嵌套花括号算一个条目，花括号省略接着填。
+ * **在抓的时候就数**，省掉事后再扫一遍（实测省下的时间在噪声里，但少一遍
+ * 就少一遍；`tcc.c` 里那几张大表都走这条路）。 */
+static u32 CAP_BOUND;
+/* 抓下来的 token 一个都不能少：`T x[] = {…}` 的长度**由初始化器的条数决定**，
+ * 少抓一条就编出一个短一截的数组（早先按 1 KB 估过，tcc 里那张 354 条的
+ * 静态指令表被编成 122 条）。所以缓冲区按需翻倍，不设上限——
+ * 内核 arch/x86/kernel/cpu/common.c 的 cpu_vuln_whitelist 一张表就有 13 万个
+ * token，固定 32768 的上限只能报"初始化器太大"。
+ * 起点给 4 K 条：绝大多数初始化器都装得下，而按 32768 条（1 MB）一刀切会
+ * 让每个 `T x[] = {…}` 都吃掉 1 MB 永不回收的 arena。 */
+#define CAP_CHUNK0 4096
+static u32 body_capture(Tok **pout, u32 *pcap)
+{
+    int depth = 0;
+    /* 圆括号深度。深度 1 上的逗号只有**不在括号里**才是数组元素分隔符：
+     * `{ __builtin_offsetof(struct S, i), … }` 每条 offsetof 都带一个逗号，
+     * 当成分隔符就把 2 条的数组数成 4 条（先按 2 倍体积预留、解析完再把
+     * 尾巴收回去，符号 st_size 却停在预留值上 → 后面分配的对象落进这段
+     * 名义范围，`.data` 里出现"数组尾巴里压着别人的字符串/指针"）。
+     * 内核 ptrace/percpu/dmi 的静态表大量用这种初始化器。 */
+    int pdepth = 0;
+    u32 n = 0;
+    u32 cur = 0;
+    u32 bound = 0;
+    int at_item = 1;
+    int in_desig = 0;
+    int desig_seen = 0;
+    u32 desig_last = 0;
+    u32 cap = CAP_CHUNK0;
+    Tok *out = arena_alloc(&A_main, (size_t)cap * sizeof(Tok));
+
+    for (;;) {
+        Tok *t = pa_cur();
+
+        if (t->kind == TK_EOF)
+            break;
+        if (t->kind == TK_PUNCT) {
+            if (TOK_EQ(t, "{")) {
+                if (depth == 1 && at_item) {
+                    at_item = 0;
+                    cur++;
+                    if (cur > bound)
+                        bound = cur;
+                }
+                depth++;
+            } else if (TOK_EQ(t, "}")) {
+                depth--;
+            } else if (TOK_EQ(t, "(")) {
+                pdepth++;
+            } else if (TOK_EQ(t, ")")) {
+                if (pdepth > 0)
+                    pdepth--;
+            } else if (depth == 1) {
+                if (in_desig) {
+                    /* 设计符里的数字是 TK_NUM，不走这条标点分支（见下面非标点
+                     * 那条）；这里只管收尾的 `]`。 */
+                    if (TOK_EQ(t, "]")) {
+                        in_desig = 0;
+                        cur = desig_seen ? desig_last + 1 : cur + 1;
+                        if (cur > bound)
+                            bound = cur;
+                    }
+                } else if (tok_eq(t, ",") && pdepth == 0) {
+                    at_item = 1;
+                } else if (at_item) {
+                    at_item = 0;
+                    if (TOK_EQ(t, "[")) {
+                        in_desig = 1;
+                        desig_seen = 0;
+                        desig_last = 0;
+                    } else if (TOK_EQ(t, ".")) {
+                        /* 成员设计符 `.m = …`：不推进数组游标 */
+                    } else {
+                        cur++;
+                        if (cur > bound)
+                            bound = cur;
+                    }
+                }
+            }
+        } else if (depth == 1 && in_desig) {
+            /* `[N]` / `[a ... b]`：取最后一个数当游标终点 */
+            int ok = t->kind == TK_NUM;
+            u32 v = 0;
+            u32 j = 0;
+
+            if (ok) {
+                for (j = 0; j < t->len; j++) {
+                    char ch = t->syn[j];
+
+                    if (ch < '0' || ch > '9') {
+                        ok = 0;
+                        break;
+                    }
+                    v = v * 10 + (u32)(ch - '0');
+                }
+            }
+            if (ok) {
+                desig_last = v;
+                desig_seen = 1;
+            }
+        } else if (depth == 1 && at_item) {
+            at_item = 0;
+            cur++;
+            if (cur > bound)
+                bound = cur;
+        }
+        if (n == cap) {
+            u32 ncap = cap * 2;
+            Tok *nb = arena_alloc(&A_main, (size_t)ncap * sizeof(Tok));
+
+            memcpy(nb, out, (size_t)cap * sizeof(Tok));
+            out = nb;
+            cap = ncap;
+        }
+        out[n] = *t;
+        n++;
+        pa_advance();
+        if (depth == 0)
+            break;
+    }
+    CAP_BOUND = bound;
+    *pout = out;
+    *pcap = cap;
+    return n;
+}
+
+/* 把一段 token 塞回输入流的前面。**必须先腾空前瞻缓冲**：pa_src_push 只认
+ * token 流，已经 peek 出来的那些不腾空就会和推回去的重复/错位。 */
+static void pa_push_tokens(Tok *t, u32 n)
+{
+    if (PA_HAVE > 0) {
+        Tok *save = arena_alloc(&A_main, (size_t)PA_HAVE * sizeof(Tok));
+        u32 ns = (u32)PA_HAVE;
+        u32 q = 0;
+
+        for (q = 0; q < ns; q++)
+            save[q] = *pa_peek((int)q);
+        pa_win_clear();
+        pa_src_push(save, ns);
+    }
+    pa_src_push(t, n);
+}
+
+static u32 parse_struct_body(u32 complete_id, u32 tag, int is_union)
+{
+    u32 cap = AGG_MEM_CAP0;
+    u32 *mem = arena_alloc(&A_main, (size_t)cap * sizeof(u32));
+    u32 *bits = arena_alloc(&A_main, (size_t)cap * sizeof(u32));
+    const char **names = arena_alloc(&A_main, (size_t)cap * sizeof(char *));
+    u32 *lens = arena_alloc(&A_main, (size_t)cap * sizeof(u32));
+    u32 n = 0;
+    u32 ty = 0;
+    u8 mgd_idx[MGDST_FLD] = {0};
+    u8 mgd_kind[MGDST_FLD] = {0};
+    u8 mgd_cnt[MGDST_FLD] = {0};
+    u32 nmgd_fld = 0;      /* 登记进 MGDST 的条目（含按值嵌套） */
+    u32 nmgd_own = 0;      /* 本结构体自己拥有的托管字段（不含嵌套） */
+    int saw_flex_mgd = 0;
+    u16 def_file = pa_cur()->file;   /* 这个定义写在哪个翻译单元里 */
+    u32 memb_align = 0;              /* 当前成员声明上的 aligned(N)，0 = 没写 */
+
+    /* 体里有方法（出现了嵌套的 `{`）就先抓下来跑一遍"只登记签名"，
+     * 再原样重放一遍正常解析。 */
+    if (!PA_SIG_ONLY && PA_TMPL_BODY) {
+        Tok *tmp = NULL;
+        u32 tmpcap = 0;
+        u32 e = body_capture(&tmp, &tmpcap);
+        int nested = 0;
+
+        if (e > 0 && !pa_is_ch('{')) {
+            int d2 = 0;
+            u32 i2 = 0;
+
+            for (i2 = 0; i2 < e; i2++) {
+                Tok *q = &tmp[i2];
+
+                if (q->kind == TK_PUNCT && TOK_EQ(q, "{")) {
+                    d2++;
+                    if (d2 == 2) {
+                        nested = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (e > 0) {
+            Tok *pb2 = arena_alloc(&A_main, (size_t)e * sizeof(Tok));
+            Tok *pc2 = arena_alloc(&A_main, (size_t)e * sizeof(Tok));
+
+            memcpy(pb2, tmp, (size_t)e * sizeof(Tok));
+            memcpy(pc2, tmp, (size_t)e * sizeof(Tok));
+            if (nested) {
+                PA_SIG_ONLY = 1;
+                pa_push_tokens(pb2, e);
+                (void)parse_struct_body(complete_id, tag, is_union);
+                PA_SIG_ONLY = 0;
+            }
+            pa_push_tokens(pc2, e);
+        }
+    }
+    pa_expect_ch('{');
+    PA_SAW_ENUM = 0;
+    while (!pa_is_ch('}') && pa_cur()->kind != TK_EOF) {
+        u32 base = 0;
+        int any = 0;
+        int memb_is_enum = 0;
+        int memb_method = 0;
+        int base_mgd_ptr = 0;
+        int base_mgd_kind = 0;
+
+        PA_SAW_ENUM = 0;
+        /* 结构体/联合体里的 `_Static_assert(expr, "msg");`（C11 6.7.2.1p2，
+         * 不需要是完整声明）。内核 include/linux/compiler.h 的
+         * __BUILD_BUG_ON_ZERO_MSG 正是这么写的：
+         *     #define __BUILD_BUG_ON_ZERO_MSG(e, msg, ...) \
+         *             ((int)sizeof(struct { _Static_assert(!(e), msg); }))
+         * 少了这一支，它会被当成"没有返回类型的成员函数"，
+         * 报 a member function needs a body —— 而 __must_be_array()
+         * 在头文件里到处都是。 */
+        if (PA_IS_IDENT("_Static_assert") || PA_IS_IDENT("static_assert")) {
+            pa_advance();
+            parse_static_assert_rest();
+            (void)pa_accept_ch(';');
+            continue;
+        }
+        /* 空声明 `;`：C 允许结构体体里出现孤立的空声明，它不占成员、不影响
+         * 布局。内核的 `__SEQ_LOCK(x)` 在非 PREEMPT_RT 下展开为空，于是
+         * `struct seqcount_spinlock { seqcount_t seqcount; ; }` 就带一个多余的
+         * `;`。以前这里会把 `;` 当成无名成员，sizeof 从 4 变 8 —— 于是 c6c
+         * 与 GCC 的布局从 seqcount_spinlock_t 起整体错开 8 字节，
+         * init_task.thread.sp 落到 0xc60 而不是 asm-offsets.h 里的 0xc58。 */
+        if (pa_is_ch(';')) {
+            pa_advance();
+            continue;
+        }
+        base = parse_typespec();
+        memb_is_enum = PA_SAW_ENUM;
+        /* 成员上的 `__attribute__((aligned(N)))` 写在**类型说明符之前**
+         * （`A char a:4;` 里 A 就在 char 前面），parse_typespec 里那个
+         * skip_attributes 已经把它记进 SAW_ALIGN 了——这里赶紧抄走，
+         * 否则下面给"结构体级别"清位的时候就被扔掉（95_bitfields 的
+         * WITH ALIGN 那一半靠它）。 */
+        memb_align = SAW_ALIGN;
+        SAW_ALIGN = 0;
+        /* `@T a, b;`：`@` 是类型说明符的一部分（PA_MGD_PTR），
+         * 而 parse_declarator 会把它吃掉清零——所以每个声明符之前都要补回来，
+         * 否则第二个成员变成按值的 `T b`（托管字段登记成"嵌套"，释放时炸）。 */
+        base_mgd_ptr = PA_MGD_PTR;
+        base_mgd_kind = PA_MGD_KIND;
+
+        for (;;) {
+            Declarator d = {0};
+            u32 mty = 0;
+
+            PA_MGD_PTR = base_mgd_ptr;
+            PA_MGD_KIND = base_mgd_kind;
+            SAW_ALIGN = 0;      /* 结构体级别的 aligned 不能漏到成员上 */
+            mty = parse_declarator(base, &d);
+            /* 写在声明符后面的那种写法：`char a __attribute__((aligned(16)))` */
+            if (SAW_ALIGN > memb_align)
+                memb_align = SAW_ALIGN;
+            SAW_ALIGN = 0;   /* 成员对齐已经抄进 memb_align，清掉免得外溢 */
+
+            /* 结构体里放闭包 = 引用环：闭包可能捕获持有它的那个对象，而闭包
+             * 的捕获表不能写成 weak（tests/errors/closure_cycle.c6）。 */
+            if (ty_is_closure(mty, NULL) && in_c6_tu())
+                pa_error("reference cycle: a closure member captures the object that "
+                         "holds it; break it with 'weak' or 'own'");
+            /* `Ee!error (*fp)(int)` 这种成员：`!error` 是函数指针类型上的
+             * 注解，成员表里并不存可失败位（函数指针调用本来就查不出来）。
+             * 就地清掉，否则标记会漏到外层 `struct S {…};` 的声明上，报
+             * "'!error' requires a function declarator"（tests/errors/try.c6
+             * 里 `int!error x;` 仍然要报，所以只对函数类型放行）。 */
+            /* 例外：带体的 c6 方法（`int!error push(T v) { … }`）上的 `!error`
+             * 是**这条方法自身**的可失败位，必须留给下面的 pa_func_def 去置
+             * ms->fallible。在这里清掉，方法体里的 `try` 就看不到"当前函数可
+             * 失败"，报假的 "'try' 要求当前函数返回 'T!error'"——std/container/
+             * vec.c6 的 push / reserve 就是这么红的。 */
+            if (PA_FALLIBLE
+                && !(ty_is_func(mty) && d.name && pa_is_ch('{'))
+                && (ty_is_func(mty)
+                    || (ty_is_ptr(mty) && ty_is_func(ty_target(mty)))
+                    || ty_is_closure(mty, NULL)))
+                PA_FALLIBLE = 0;
+            /* 结构体里"看着像函数"的成员：
+             *   - 不带体（`T at(int i);`）—— 模板里也不许，方法必须有体；
+             *   - 非模板结构体里带体 —— 普通结构体不能内联定义函数。 */
+            if (ty_is_func(mty) && d.name) {
+                if (!pa_is_ch('{'))
+                    pa_error("a member function needs a body: write '%.*s(...) { ... }' "
+                             "in the template", (int)d.nlen, d.name);
+                /* 带体的成员函数只有**模板**结构体里才有意义：模板体是在实例化
+                 * 时才重放的（`PA_TMPL_BODY`），那时才知道 `T` 是什么、接收者
+                 * 类型是什么。普通结构体没有模板参数，方法写在外面。 */
+                else if (!PA_TMPL_BODY)
+                    pa_error("a function cannot be defined inside a struct: write '%.*s' "
+                             "outside it", (int)d.nlen, d.name);
+            }
+            /* c6 结构体内的方法 */
+            if (ty_is_func(mty) && d.name && pa_is_ch('{')) {
+                u32 np = ty_func_nparams(mty);
+                u32 ps[17] = {0};
+                u32 i2 = 0;
+                u32 self_ty = complete_id ? complete_id : tag;
+                Sym *ms = NULL;
+
+                ps[0] = ty_ptr(self_ty);
+                for (i2 = 0; i2 < np && i2 < 16; i2++)
+                    ps[i2 + 1] = ty_func_param(mty, i2);
+                d.type = ty_func(ty_target(mty), ps, np + 1, 0);
+                /* 全局登记：实例可能在块作用域里惰性展开，方法不能跟着块没掉 */
+                ms = sym_add_gl(d.name, d.nlen, d.type, SC_GLOBAL);
+                ms->is_func = 1;
+                /* 链接名带上接收者类型：方法在 C 层面就是普通函数，同名就撞，
+                 * 而 `port` 这种名字很容易和全局变量/别的函数同名（std/net/httpd.c6）。
+                 * 调用点都走 ms->val，所以换个名字是安全的。 */
+                {
+                    char mn[320] = {0};
+
+                    /* 模板实例里的方法按 `<实例名>_<方法名>` 命名——和普通
+                     * 结构体的 `c6m_<方法>_<类型 id>` 不同：实例名本身就是
+                     * 一个稳定的 C 标识符，测试（tests/generic.c6）能直接
+                     * 写 `int Stack_int_4_cap(struct Stack_int_4 *);` 声明它，
+                     * 两个 TU 之间也靠这个名字合成一份。 */
+                    if (PA_TMPL_BODY && TMPL_INST_NM[0])
+                        snprintf(mn, sizeof(mn), "%s_%s", TMPL_INST_NM, ms->name);
+                    else
+                        snprintf(mn, sizeof(mn), "c6m_%s_%u", ms->name,
+                                 (unsigned)self_ty);
+                    ms->val = (i64)x64_sym(&X64, emit_name(mn));
+                }
+                meth_add(ms, self_ty);
+                if (ms->len == 4 && memcmp(ms->name, "drop", 4) == 0)
+                    drop_reg(self_ty, (u32)ms->val);
+                if (PA_SIG_ONLY) {
+                    /* 第一遍：签名登记完就把方法体跳过去。
+                     * 注意 skip_init_list 是"停在收尾 `}` 前"的，开头的 `{`
+                     * 得先自己吃掉，否则它会一路吃到别的成员的 `}` 上。 */
+                    pa_advance();
+                    skip_init_list();
+                    if (pa_is_ch('}'))
+                        pa_advance();
+                    memb_method = 1;
+                    break;
+                }
+                METHOD_SELF_TY = self_ty;
+                pa_func_def(ms, &d);
+                METHOD_SELF_TY = 0;
+                memb_method = 1;
+                break;
+            }
+            if (n + 1 >= cap) {
+                cap *= 2;
+                mem = agg_grow(mem, n, cap, sizeof(u32));
+                bits = agg_grow(bits, n, cap, sizeof(u32));
+                names = agg_grow(names, n, cap, sizeof(char *));
+                lens = agg_grow(lens, n, cap, sizeof(u32));
+            }
+            if (pa_accept_ch(':')) {
+                u32 w = (u32)const_expr();
+
+                /* 最高位标记"位域"；没有声明符的（`unsigned : 32;`）再加次高位
+                 * 标记"无名"——这种不占初始化器位置、也不抬结构体对齐
+                 * （见 type.c6 的布局）。`unsigned char a:4` 是有名字的，不能标。 */
+                bits[n] = w | 0x80000000u | (d.name ? 0u : 0x2000u);
+                if (memb_is_enum)
+                    bits[n] |= 0x40000000u;  /* 枚举位域：取零扩展 */
+            } else {
+                bits[n] = 0;
+            }
+            /* 成员级 aligned(N)：编码 log2(N)+1 到 bits[] 的 14..29 位，
+             * agg_layout 按这个把字段起点对到 N 字节边界（低 8 位是位域宽度、
+             * 8..13 是单元内位偏移，最高两位是标志，中间空着）。 */
+            if (memb_align > 1) {
+                u32 v = (u32)memb_align;
+                u32 lg = 0;
+
+                while ((v >>= 1) != 0)
+                    lg++;
+                bits[n] |= ((lg + 1) & 0xFFFFu) << 14;
+            }
+            mem[n] = mty;
+            names[n] = d.name;
+            lens[n] = d.nlen;
+            if (d.mgd && ty_is_array(mty) && ty_array_n(mty) == 0)
+                saw_flex_mgd = 1;
+            if (nmgd_fld < MGDST_FLD) {
+                if (d.mgd) {
+                    nmgd_own++;
+                    mgd_idx[nmgd_fld] = (u8)n;
+                    mgd_cnt[nmgd_fld] = 1;
+                    if (d.mgd_kind == 1) {
+                        /* 弱引用字段：不拥有对象（不进偏移表），但升级/赋值
+                         * 时前端要知道它是托管的 */
+                        mgd_kind[nmgd_fld] = 2;
+                    } else if (d.mgd_kind == 2) {
+                        /* `own @T`：所有权转移，不算引用环的边 */
+                        mgd_kind[nmgd_fld] = 4;
+                    } else if (ty_is_array(mty) && ty_is_ptr(ty_target(mty))) {
+                        mgd_kind[nmgd_fld] = 1;
+                        mgd_cnt[nmgd_fld] = (u8)(ty_array_n(mty) > 255 ? 255 : ty_array_n(mty));
+                    } else {
+                        mgd_kind[nmgd_fld] = 0;
+                    }
+                    nmgd_fld++;
+                } else if (!d.mgd && ty_is_agg(mty)) {
+                    /* 按值嵌套的结构体：它的托管字段也要跟着释放 */
+                    mgd_idx[nmgd_fld] = (u8)n;
+                    mgd_kind[nmgd_fld] = 3;
+                    mgd_cnt[nmgd_fld] = 1;
+                    nmgd_fld++;
+                }
+            }
+            n++;
+            any = 1;
+            if (!pa_accept_ch(','))
+                break;
+        }
+        (void)any;
+        if (!memb_method)
+            pa_expect_ch(';');
+        /* 增量注册已看到的成员（方法体只能看到前面声明的成员） */
+        if (n > 0) {
+            u32 t2 = complete_id ? ty_agg_complete(complete_id, mem, bits, n, is_union)
+                                 : ty_agg(mem, bits, n, is_union, tag);
+
+            agg_names_set(t2, names, lens, n);
+        }
+    }
+    pa_expect_ch('}');
+    /* `} __attribute__((aligned(N)))` / `} __packed`：属性写在**花括号后面**
+     * 这一形态要在算布局之前吃掉，TY_ALIGN/TY_PACK 才会被 agg_layout 看见。
+     *
+     * 少了这一条，内核 `struct page` 的尾部
+     *     } __attribute__((__aligned__(2 * sizeof(unsigned long))));
+     * 就被忽略，sizeof 给 56 而 gcc 给 64（对齐 16 要向上取整到 64）。
+     * 于是 mm/slab 的
+     *     static_assert(sizeof(struct slab) <= sizeof(struct page));
+     * 假失败——实测 mm/ 下 9 个文件都卡在这条。
+     *
+     * 属性只作用于这一个结构体：调用方在进体前把 TY_PACK/TY_ALIGN 存档、
+     * 出体后还原（见 NPACK_SAVE），所以这里改它们不会外溢。 */
+    {
+        int save_pk2 = TY_PACK;
+        int save_al2 = TY_ALIGN;
+
+        SAW_PACKED = 0;
+        SAW_ALIGN = 0;
+        skip_attributes();
+        if (SAW_PACKED) {
+            TY_PACK = 1;
+            SAW_PACKED = 0;
+        }
+        if (SAW_ALIGN > 0) {
+            TY_ALIGN = SAW_ALIGN;
+            SAW_ALIGN = 0;
+        }
+        ty = complete_id ? ty_agg_complete(complete_id, mem, bits, n, is_union)
+                         : ty_agg(mem, bits, n, is_union, tag);
+        TY_PACK = save_pk2;
+        TY_ALIGN = save_al2;
+    }
+    if (PA_DBG_AGG < 0)
+        PA_DBG_AGG = getenv("C6C_DBG_AGG") != NULL;
+    if (PA_DBG_AGG)
+        fprintf(stderr, "       [dbg] struct ty=%u members=%u\n",
+                (unsigned)ty, (unsigned)n);
+    agg_names_set(ty, names, lens, n);
+    if (DEF_DEPTH > 0)
+        local_agg_mark(ty);
+    if (nmgd_fld)
+        mgdst_add(ty, mgd_idx, mgd_kind, mgd_cnt, nmgd_fld, (u32)def_file);
+    if (nmgd_own && in_c6_tu()) {
+        char dnm[160] = {0};
+
+        agg_disp_name(ty, dnm, sizeof(dnm));
+        if (saw_flex_mgd)
+            pa_error("'%s' has a flexible array of managed references: "
+                     "allocate it with 'new T[n]' instead", dnm);
+        else if (is_union)
+            pa_error("'%s' is a union with a managed field: which member is alive "
+                     "cannot be known, use a struct", dnm);
+        else if (DEF_DEPTH > 0 && !tmpl_inst_name(ty))
+            pa_error("'%s' holds managed references and is defined in a block: "
+                     "define it at file scope", dnm);
+    }
+    return ty;
+}
+
+static u32 parse_enum_spec(void);
+
+/* `struct Tag` / `union Tag` / `enum {...}` */
+/* c6 里 `struct Bitset { … }` 同时给出类型名 `Bitset`（不用 typedef）。
+ * 只在 .c6 源文件里这么做——C 源码里同名标识符可能有别的含义。 */
+static void c6_auto_typedef(const char *nm, u32 len, u32 ty)
+{
+    Sym *s = NULL;
+    u32 n = 0;
+
+    if (!CUR_FILE || !CUR_FILE->path)
+        return;
+    n = (u32)strlen(CUR_FILE->path);
+    if (!c6_src_ext(CUR_FILE->path, n))
+        return;
+    s = sym_find(nm, len);
+    if (s && s->kind == SC_TYPEDEF)
+        return;
+    if (s)
+        return;                  /* 已经有同名符号，不抢 */
+    sym_add(nm, len, ty, SC_TYPEDEF);
+}
+
+/* `import a.b.c;`：把模块源码当"文本包含"读进来（单 TU 口径）。
+ * 已导入过的按路径去重；找不到就报错（不静默）。 */
+static const char *IMPORTED[256];
+static u32 NIMPORTED;
+
+static void c6_import(const char *path)
+{
+    SrcFile *f = NULL;
+    u32 i = 0;
+    int di = 0;
+
+    for (i = 0; i < NIMPORTED; i++)
+        if (strcmp(IMPORTED[i], path) == 0)
+            return;                      /* 已经导入过 */
+    f = find_include(path, 1, 0, &di);
+    if (!f) {
+        pa_error("找不到模块 '%s'（按 include 路径找 %s）", path, path);
+        return;
+    }
+    if (NIMPORTED < 256)
+        IMPORTED[NIMPORTED++] = arena_strdup(&A_main, path);
+    pp_push_file(f, di);
+}
+
+/* c6 切片 `T[:]`：规范就是 `struct { T *const data; const size_t len; }`。
+ * 这里按元素类型造（并缓存）一个这样的结构体类型，于是 `.data`/`.len`、
+ * 按值传参、sizeof 全都直接复用现有的聚合支持；`s[i]` 在 gen_postfix 里
+ * 改写成 `s.data[i]`（边界检查还没做，见 todo P6-3）。 */
+#define SLICE_CACHE_MAX 256
+static u32 SLICE_ET[SLICE_CACHE_MAX];
+static u32 SLICE_TY[SLICE_CACHE_MAX];
+static u32 NSLICE;
+
+static u32 ty_slice(u32 et)
+{
+    u32 i = 0;
+    u32 mem[2] = {0};
+    u32 ty = 0;
+    const char *names[2] = {"data", "len"};
+    u32 lens[2] = {4, 3};
+
+    for (i = 0; i < NSLICE; i++)
+        if (SLICE_ET[i] == et)
+            return SLICE_TY[i];
+    mem[0] = ty_ptr(et);
+    mem[1] = ty_ulong();
+    ty = ty_agg(mem, NULL, 2, 0, 1u + (u32)(sym_hash_str("slice", 5) & 0x7FFFFFFFu)
+                + NSLICE);
+    agg_names_set(ty, names, lens, 2);
+    if (NSLICE < SLICE_CACHE_MAX) {
+        SLICE_ET[NSLICE] = et;
+        SLICE_TY[NSLICE] = ty;
+        NSLICE++;
+    }
+    return ty;
+}
+
+
+/* 是不是切片类型（ty_slice 造出来的那些） */
+static int ty_is_slice(u32 ty)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NSLICE; i++)
+        if (SLICE_TY[i] == ty)
+            return 1;
+    return 0;
+}
+
+static u32 ty_slice_elem(u32 ty)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NSLICE; i++)
+        if (SLICE_TY[i] == ty)
+            return SLICE_ET[i];
+    return ty_int();
+}
+
+/* c6 `catch e { … }` 里 `e` 的类型：错误载荷 `{ int id; }`（最小版）。
+ * 完整规范里载荷还有模块号段、消息指针等，见 docs/manual/errors.md。 */
+static u32 ERRPAY_TY;
+
+static u32 ty_errpay(void)
+{
+    u32 mem[2] = {0};
+    const char *names[2] = {"id", "msg"};
+    u32 lens[2] = {2, 3};
+
+    if (!ERRPAY_TY) {
+        mem[0] = ty_int();
+        mem[1] = ty_ptr(ty_char());
+        ERRPAY_TY = ty_agg(mem, NULL, 2, 0, 1u + (u32)(sym_hash_str("errpay", 6) & 0x7FFFFFFFu));
+        agg_names_set(ERRPAY_TY, names, lens, 2);
+    }
+    return ERRPAY_TY;
+}
+
+/* ---------- 模板表（泛型）---------- */
+#define TMPL_MAX 64
+
+#define TMPL_NPARAM 4
+#define TMPL_NINST 8
+
+typedef struct Tmpl {
+    const char *name;
+    u32 nlen;
+    const char *param[TMPL_NPARAM];
+    u32 plen[TMPL_NPARAM];
+    int pkind[TMPL_NPARAM];        /* 0 = 类型形参，1 = 值形参（常量） */
+    u32 pvty[TMPL_NPARAM];         /* 值形参声明的类型（范围检查用） */
+    u32 nparam;
+    Tok *toks;
+    u32 n;
+    int is_union;
+    int is_func;
+    int is_typedef;                /* `|T| typedef <spec> <名字>;` */
+    u32 name_i;
+    u32 body_i;
+    u32 ninst;
+    u32 inst_arg[TMPL_NINST][TMPL_NPARAM];
+    u32 inst_res[TMPL_NINST];
+} Tmpl;
+
+static Tmpl TMPL[TMPL_MAX];
+static u32 NTMPL;
+
+static Tmpl *tmpl_find(const char *nm, u32 nl)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NTMPL; i++)
+        if (TMPL[i].nlen == nl && memcmp(TMPL[i].name, nm, nl) == 0)
+            return &TMPL[i];
+    return NULL;
+}
+
+/* 类型 → mangle 片段（`Vect@int` → `Vect_int`）。跨 TU 的约定，所以只用
+ * 类型名本身，不用 id。 */
+static void tmpl_mangle(u32 ty, char *out, u32 cap)
+{
+    const char *nm = NULL;
+
+    if (ty == ty_int()) nm = "int";
+    else if (ty == ty_uint()) nm = "uint";
+    else if (ty == ty_long()) nm = "long";
+    else if (ty == ty_ulong()) nm = "ulong";
+    else if (ty == ty_llong()) nm = "llong";
+    else if (ty == ty_ullong()) nm = "ullong";
+    else if (ty == ty_short()) nm = "short";
+    else if (ty == ty_ushort()) nm = "ushort";
+    else if (ty == ty_char()) nm = "char";
+    else if (ty == ty_schar()) nm = "schar";
+    else if (ty == ty_uchar()) nm = "uchar";
+    else if (ty == ty_float()) nm = "float";
+    else if (ty == ty_bf16()) nm = "bf16";
+    else if (ty == ty_double()) nm = "double";
+    else if (ty == ty_void()) nm = "void";
+    if (nm) {
+        snprintf(out, cap, "%s", nm);
+        return;
+    }
+    if (ty_is_ptr(ty)) {
+        char sub[64] = {0};
+
+        tmpl_mangle(ty_target(ty), sub, sizeof(sub));
+        snprintf(out, cap, "p_%s", sub);
+        return;
+    }
+    snprintf(out, cap, "t%u", (unsigned)ty);
+}
+
+/* ---------- 前向 goto 的清理审计 ----------
+ * 前向 goto 发射清理时还不知道标号在哪个块里，`from` 只能保守地取 2
+ * （见 gen_stmt 的 goto 分支）。标号定义出来以后，用两边块链的公共前缀
+ * 能算出真实的退出层数；那时若发现当初发出去的清理里有比真实退出层更
+ * 浅的，说明这条 goto 会提前执行一个**并没有退出**的作用域的
+ * defer/cleanup（等块真正退出时还会再跑一遍）——这是静默错编译。这里
+ * 记下审计数据，标号定义时直接报明确错误（不回填修改 IR）。
+ *
+ * 记录要能跨模板/函数字面量实例化保存：实例化走自己的 pa_func_def，
+ * 会复用这组全局，快照逻辑在 tmpl_save_state/tmpl_restore_state。 */
+typedef struct FwdGoto {
+    u32 lbl;
+    int depth;             /* goto 处的块深度 */
+    const u32 *chain;      /* goto 处的块链（NULL = 块太深，没抄） */
+    Tok *at;               /* goto 的标号 token：报错指回引用处 */
+    int min_scope;         /* 已发清理里最浅的作用域；0 = 什么都没发 */
+} FwdGoto;
+
+static FwdGoto *FWD_GOTO;
+static int NFWD_GOTO;
+static int CFWD_GOTO;
+
+/* 容量只增不减（跨函数/实例复用；内容由每个 pa_func_def 自己清空） */
+static void fwd_goto_reserve(int n)
+{
+    if (n <= CFWD_GOTO)
+        return;
+    {
+        int nc = CFWD_GOTO ? CFWD_GOTO : 8;
+        FwdGoto *na = NULL;
+
+        while (nc < n)
+            nc *= 2;
+        na = arena_alloc(&A_main, (size_t)nc * sizeof(FwdGoto));
+        if (NFWD_GOTO > 0)
+            memcpy(na, FWD_GOTO, (size_t)NFWD_GOTO * sizeof(FwdGoto));
+        FWD_GOTO = na;
+        CFWD_GOTO = nc;
+    }
+}
+
+typedef struct TmplSaved {
+    IrFn fn;
+    u32 ret;
+    u32 sret;                  /* 聚合返回的结果槽（C99 后端专用，见 CUR_SRET） */
+    int sret_on;               /* 有没有结果槽：不能用 vreg 0 当哨兵 */
+    u32 self_ty;               /* 裸字段（`v` == `self->v`）靠它，模板实例化会改 */
+    int loop;
+    int sw;
+    u32 nglbl;
+    int dd;
+    int ndf;
+    int nfwd;                  /* 外层的 goto 审计记录条数 */
+    FwdGoto *fwd;              /* 记录内容快照（实例化会复用全局缓冲区） */
+} TmplSaved;
+
+static TmplSaved tmpl_sv;
+
+static void tmpl_save_state(TmplSaved *sv);
+static void tmpl_restore_state(TmplSaved *sv);
+
+static u32 tmpl_inst(Tmpl *t, const u32 *args)
+{
+    u32 i = 0;
+    u32 k = 0;
+    u32 ty = 0;
+    u32 tag = 0;
+    u32 cid = 0;
+    char m[256] = {0};
+    char nm[320] = {0};
+    char inst_nm_sv[sizeof(TMPL_INST_NM)] = {0};
+    int tmpl_body_sv = 0;
+    Sym *s = NULL;
+
+    for (i = 0; i < t->ninst; i++) {
+        int same = 1;
+
+        for (k = 0; k < t->nparam; k++)
+            if (t->inst_arg[i][k] != args[k])
+                same = 0;
+        if (same)
+            return t->inst_res[i];
+    }
+    m[0] = 0;
+    for (k = 0; k < t->nparam; k++) {
+        char one[96] = {0};
+
+        if (t->pkind[k])
+            snprintf(one, sizeof(one), "%d", (int)args[k]);
+        else
+            tmpl_mangle(args[k], one, sizeof(one));
+        if (k)
+            strncat(m, "_", sizeof(m) - strlen(m) - 1);
+        strncat(m, one, sizeof(m) - strlen(m) - 1);
+    }
+    snprintf(nm, sizeof(nm), "%.*s_%s", (int)t->nlen, t->name, m);
+    tag = 1u + (u32)(sym_hash_str(nm, (u32)strlen(nm)) & 0x7FFFFFFFu);
+    /* 先登记一个不完整类型占位并立刻进缓存：模板体里可能引用它自己
+     * （`struct Node@T { Node@T *next; }`）。 */
+    {
+        u32 inc = ty_agg(NULL, NULL, 0, t->is_union, tag);
+
+        if (NTINST < TINST_MAX && !tmpl_inst_name(inc)) {
+            u32 q3 = 0;
+
+            TINST_ID[NTINST] = inc;
+            for (q3 = 0; q3 + 1 < 96 && nm[q3]; q3++)
+                TINST_NM[NTINST][q3] = nm[q3];
+            TINST_NM[NTINST][q3] = 0;
+            NTINST++;
+        }
+        /* 实例名撞上已经存在的 tag（`struct Vect_int { … };` + `Vect@int`）：
+         * 两个不同的类型用同一个 C 名字，链接/调试都说不清
+         * （tests/errors/generic.c6 的 test_instance_name_taken）。 */
+        {
+            Sym *ex = sym_find_tag(nm, (u32)strlen(nm));
+
+            /* 第二个 TU 里再写一遍同一个实例是合法的（类型表跨 TU 共享，
+             * 占位类型 id 会不一样）——只有撞上**用户写的**同名结构体才报。 */
+            if (ex && !tmpl_inst_name((u32)ex->val))
+                pa_error("the instance name '%s' is already in use", nm);
+        }
+        s = sym_add_tag(nm, (u32)strlen(nm), inc);
+        s->val = (i64)inc;
+        cid = inc;
+        if (t->ninst < TMPL_NINST) {
+            for (k = 0; k < t->nparam; k++)
+                t->inst_arg[t->ninst][k] = args[k];
+            t->inst_res[t->ninst] = inc;
+            t->ninst++;
+        }
+    }
+    if (t->n == 0) {
+        /* 前置声明的模板（`struct Fwd@T;`）：没有体，实例化出一个不完整类型 */
+        return cid;
+    }
+    scope_enter();
+    for (k = 0; k < t->nparam; k++) {
+        if (t->pkind[k]) {
+            /* 值形参：绑成枚举常量，这样 `T data[N]` 里的 N 能进常量表达式 */
+            Sym *e = sym_add(t->param[k], t->plen[k], ty_int(), SC_ENUMC);
+
+            e->val = (i64)args[k];
+        } else {
+            sym_add(t->param[k], t->plen[k], args[k], SC_TYPEDEF);
+        }
+    }
+    if (PA_HAVE > 0) {
+        Tok *save = arena_alloc(&A_main, (size_t)PA_HAVE * sizeof(Tok));
+        u32 ns = (u32)PA_HAVE;
+        u32 q2 = 0;
+
+        for (q2 = 0; q2 < ns; q2++)
+            save[q2] = *pa_peek((int)q2);
+        pa_win_clear();
+        pa_src_push(save, ns);
+    }
+    pa_src_push(t->toks, t->n);
+    RP_N++;
+    /* typedef 模板：体是 `typedef` 后面的那段（`<spec> <名字>;`），
+     * 重新解析一遍就是实例化结果。 */
+    if (t->is_typedef) {
+        u32 n0 = FN.n;
+        IrOp *bak = arena_alloc(&A_main, (size_t)(n0 ? n0 : 1) * sizeof(IrOp));
+
+        if (n0)
+            memcpy(bak, FN.ops, (size_t)n0 * sizeof(IrOp));
+        tmpl_save_state(&tmpl_sv);
+        /* `PA_TMPL_BODY` 要**存档再恢复**，不能直接清零：实例化是在解析中途
+         * 发生的（模板体里的某个成员/方法体又展开了别的模板），清零会把外层
+         * "正在重放模板体"的状态一并抹掉——外层剩下的成员会被当成普通结构体
+         * 的成员（方法体于是报"不能在结构体里定义函数"，链接名也从
+         * `<实例名>_<方法>` 掉回 `c6m_...`）。 */
+        tmpl_body_sv = PA_TMPL_BODY;
+        PA_TMPL_BODY = 1;
+        ty = parse_typespec();
+        while (pa_accept_ch('*'))
+            ty = ty_ptr(ty);
+        if (ty && pa_cur()->kind == TK_IDENT) {
+            /* 顺手按实例名登记成 typedef，`MyVec@int x;` 这种写法也能直接用 */
+            Sym *td = sym_add(nm, (u32)strlen(nm), ty, SC_TYPEDEF);
+
+            (void)td;
+            pa_advance();
+        }
+        (void)pa_accept_ch(';');
+        PA_TMPL_BODY = tmpl_body_sv;
+        tmpl_restore_state(&tmpl_sv);
+        if (n0)
+            memcpy(FN.ops, bak, (size_t)n0 * sizeof(IrOp));
+        if (RP_N > 0)
+            RP_N--;
+        scope_leave();
+        for (i = 0; i < t->ninst; i++)
+            if (t->inst_res[i] == cid)
+                t->inst_res[i] = ty;
+        return ty;
+    }
+    /* 模板体里可能带**方法**。方法是真函数，`pa_func_def` 会 irfn_reset +
+     * 立刻发射——而实例化往往发生在另一个函数（比如 main）的声明中间，
+     * 所以当前函数的 IR 状态必须整份存档/恢复，否则外层函数的指令被冲掉
+     * （现象是"编译通过、运行时崩"）。存档/恢复的实现在后面（那里能看到
+     * NLOOP 等全局），这里只留调用。 */
+    {
+        /* 光存 `IrFn` 那份快照不够：`FN.ops` 指向的是**共用**的缓冲区，
+         * 方法发射时会把里面的指令整片覆盖掉，恢复快照只把 n 拨回来、
+         * 内容已经是方法体的了。所以连内容一起备份。 */
+        u32 n0 = FN.n;
+        IrOp *bak = arena_alloc(&A_main, (size_t)(n0 ? n0 : 1) * sizeof(IrOp));
+
+        if (n0)
+            memcpy(bak, FN.ops, (size_t)n0 * sizeof(IrOp));
+        tmpl_save_state(&tmpl_sv);
+        tmpl_body_sv = PA_TMPL_BODY;
+        PA_TMPL_BODY = 1;
+        memcpy(inst_nm_sv, TMPL_INST_NM, sizeof(inst_nm_sv));
+        memcpy(TMPL_INST_NM, nm, sizeof(TMPL_INST_NM));
+        TMPL_INST_NM[sizeof(TMPL_INST_NM) - 1] = 0;
+        /* 外层可能正走在"只登记签名"的那一遍里（模板 A 的方法签名里用到
+         * 模板 B 的实例）：B 的体必须在这里一次展开完。外层的第二遍不会
+         * 再重放 B —— `tmpl_inst` 的缓存直接短路返回，于是 B 的方法只剩
+         * 声明、没有定义，链接期报 `<实例名>_<方法>` 未定义（std 的
+         * `Vect@T.iter()` 返回 `Iter@T`，`Iter_int_has` 就是这么丢的）。 */
+        {
+            int sig_sv = PA_SIG_ONLY;
+
+            PA_SIG_ONLY = 0;
+            ty = parse_struct_body(cid, tag, t->is_union);
+            PA_SIG_ONLY = sig_sv;
+        }
+        memcpy(TMPL_INST_NM, inst_nm_sv, sizeof(inst_nm_sv));
+        PA_TMPL_BODY = tmpl_body_sv;
+        tmpl_restore_state(&tmpl_sv);
+        if (n0)
+            memcpy(FN.ops, bak, (size_t)n0 * sizeof(IrOp));
+    }
+    /* 模板体里的**方法**是普通函数，但登记在了"模板参数作用域"里，
+     * scope_leave 之后就查不到了（`d->count()` 找不到 count）。这里把它们
+     * 提到外层重新登记一次。 */
+    {
+        const char *lnm[64] = {0};
+        u32 llen[64] = {0};
+        u32 lty[64] = {0};
+        i64 lval[64] = {0};
+        u32 ln = 0;
+        Sym *p = SCOPE ? SCOPE->head : NULL;
+
+        for (; p && ln < 64; p = p->scope_next) {
+            if (!p->is_func)
+                continue;
+            lnm[ln] = p->name;
+            llen[ln] = p->len;
+            lty[ln] = p->type;
+            lval[ln] = p->val;
+            ln++;
+        }
+        if (RP_N > 0)
+            RP_N--;
+        scope_leave();
+        for (k = 0; k < ln; k++) {
+            Sym *g = sym_add(lnm[k], llen[k], lty[k], SC_GLOBAL);
+
+            g->is_func = 1;
+            g->val = lval[k];
+        }
+    }
+    for (i = 0; i < t->ninst; i++)
+        if (t->inst_res[i] == cid)
+            t->inst_res[i] = ty;
+    return ty;
+}
+
+/* 吃掉一段平衡的花括号，同时（CAP_ON 时）把 token 收进 CAP_TOK；返回
+ * 匹配 `}` 之后的 token 个数，用来裁掉前瞻多拉的那些。 */
+static u32 tmpl_capture_body(void)
+{
+    int depth = 0;
+    u32 i = 0;
+    u32 e = 0;
+
+    CAP_N = 0;
+    for (i = 0; i < (u32)PA_HAVE; i++) {
+        Tok *q = pa_peek((int)i);
+
+        if (CAP_N < CAP_MAX)
+            CAP_TOK[CAP_N++] = *q;
+    }
+    {
+        /* 没出现过 `{` 的时候（`|T| typedef T *Ptr;` 这类），配对的终止符
+         * 不是 `}` 而是 `;`——否则会一路吃到文件尾，连解析器位置也推到 EOF。 */
+        int seen_brace = 0;
+
+        CAP_ON = 1;
+        while (pa_cur()->kind != TK_EOF) {
+            int last = 0;
+
+            if (pa_is_ch('{')) {
+                depth++;
+                seen_brace = 1;
+            } else if (pa_is_ch('}')) {
+                depth--;
+                last = (depth == 0);
+            } else if (!seen_brace && pa_is_ch(';')) {
+                last = 1;
+            }
+            pa_advance();
+            if (last)
+                break;
+        }
+        CAP_ON = 0;
+        if (!seen_brace)
+            return CAP_N;
+    }
+    depth = 0;
+    for (i = 0; i < CAP_N; i++) {
+        Tok *q = &CAP_TOK[i];
+
+        if (q->kind == TK_PUNCT) {
+            if (TOK_EQ(q, "{")) {
+                depth++;
+            } else if (TOK_EQ(q, "}")) {
+                depth--;
+                if (depth == 0) {
+                    e = i + 1;
+                    break;
+                }
+            }
+        }
+    }
+    return e;
+}
+
+/* ---------- 函数模板 ----------
+ * 实例化分两步走，因为调用点在**另一个函数的表达式中间**：
+ *   ① 调用点只重放"签名"（把捕获的 token 从返回类型截到参数表结束，末尾补一个
+ *      合成的 `;`）——这一步只登记符号，不碰当前函数的 IR；
+ *   ② 函数体的重放排进 worklist，等当前这条顶层声明做完（此时 FN 空闲）
+ *      再跑，跑出来的实例直接发射。
+ * 这样就不用在表达式中间存档/恢复整个 IrFn（那样做会把外层函数的 IR 搅乱）。
+ */
+/* 模板实参只允许"类型说明符 + 若干 `*`"：用 parse_typename() 会把紧跟的
+ * `(`（调用的实参表）当成函数声明符吃进去。 */
+static u32 tmpl_arg_ty(int allow_ptr)
+{
+    u32 t = 0;
+    int save = PA_TYPE_ATOM;
+
+    PA_TYPE_ATOM = 1;
+    t = parse_typespec();
+    PA_TYPE_ATOM = save;
+
+    /* 只有带括号的写法 `@(int *)` 才吃 `*`。不带括号时 `*` 属于**外层声明符**：
+     * `Vect@T *self` 里那个星号是指向实例的指针，被当成模板实参就会变成
+     * `Vect@(T*)`——成员指针于是指向指针，下标步长翻倍（踩过）。 */
+    if (allow_ptr) {
+        while (pa_accept_ch('*'))
+            t = ty_ptr(t);
+    }
+    return t;
+}
+
+/* 模板的重复定义：同一个文件里同一个名字定义了两次就是重定义；定义成另一种
+ * 东西（struct / union / 函数）另报一条"as a different kind"。模块文件是文本
+ * 内联的，重复解析的位置完全一样，不算。 */
+#define TMPLDEF_MAX 256
+static const char *TMPLDEF_NM[TMPLDEF_MAX];
+static u32 TMPLDEF_LEN[TMPLDEF_MAX];
+static u16 TMPLDEF_FILE[TMPLDEF_MAX];
+static u32 TMPLDEF_OFF[TMPLDEF_MAX];
+static u8 TMPLDEF_KIND[TMPLDEF_MAX];
+static int NTMPLDEF;
+
+static void tmpl_def_check(const char *nm, u32 len, int kind)
+{
+    int i = 0;
+
+    if (!pa_cur())
+        return;
+    for (i = 0; i < NTMPLDEF; i++)
+        if (TMPLDEF_LEN[i] == len && memcmp(TMPLDEF_NM[i], nm, len) == 0) {
+            if (TMPLDEF_FILE[i] != pa_cur()->file || TMPLDEF_OFF[i] == pa_cur()->off)
+                return;
+            if (TMPLDEF_KIND[i] != (u8)kind)
+                pa_error("redefinition of template '%.*s' as a different kind",
+                         (int)len, nm);
+            else
+                pa_error("redefinition of template '%.*s'", (int)len, nm);
+            return;
+        }
+    if (NTMPLDEF < TMPLDEF_MAX) {
+        TMPLDEF_NM[NTMPLDEF] = nm;
+        TMPLDEF_LEN[NTMPLDEF] = len;
+        TMPLDEF_FILE[NTMPLDEF] = pa_cur()->file;
+        TMPLDEF_OFF[NTMPLDEF] = pa_cur()->off;
+        TMPLDEF_KIND[NTMPLDEF] = (u8)kind;
+        NTMPLDEF++;
+    }
+}
+
+/* 按模板声明的形参种类解析实参表：类型形参吃类型，值形参吃常量表达式。 */
+static u32 tmpl_parse_args(Tmpl *t, u32 *args, int paren)
+{
+    u32 na = 0;
+
+    /* 值形参必须用括号形式实例化：`Arr@4` 里的 4 到底是类型还是值看不出来
+     * （tests/errors/generic.c6 的 test_value_arg_parens）。 */
+    if (!paren && t && t->nparam > 0 && t->pkind[0]
+        && in_c6_tu())
+        pa_error("'%.*s' takes a value argument here: write '%.*s@(...)'",
+                 (int)t->nlen, t->name, (int)t->nlen, t->name);
+    if (paren)
+        pa_expect_ch('(');
+    while (na < TMPL_NPARAM && na < t->nparam && pa_cur()->kind != TK_EOF) {
+        if (paren && pa_is_ch(')'))
+            break;
+        if (t->pkind[na]) {
+            i64 v4 = (i64)const_expr();
+            u32 vty4 = t->pvty[na];
+
+            /* 值实参要能装进形参声明的类型（`short N` 配 40000 就是错的）
+             * ——tests/errors/generic.c6 的 test_value_arg_range。 */
+            if (vty4 && ty_is_int(vty4) && in_c6_tu()) {
+                u32 bits = ty_size(vty4) * 8;
+                i64 lo4 = 0;
+                i64 hi4 = 0;
+
+                if (bits > 0 && bits < 64) {
+                    if (ty_is_signed(vty4)) {
+                        lo4 = -((i64)1 << (bits - 1));
+                        hi4 = ((i64)1 << (bits - 1)) - 1;
+                    } else {
+                        lo4 = 0;
+                        hi4 = ((i64)1 << bits) - 1;
+                    }
+                    if (v4 < lo4 || v4 > hi4)
+                        pa_error("value argument %ld does not fit in '%s'", (long)v4,
+                                 ty_disp(vty4));
+                }
+            }
+            args[na] = (u32)v4;
+        } else {
+            int save_ta = PA_TMPL_ARG;
+
+            PA_TMPL_ARG = 1;
+            args[na] = tmpl_arg_ty(paren);
+            PA_TMPL_ARG = save_ta;
+        }
+        na++;
+        if (!paren)
+            break;
+        if (!pa_accept_ch(','))
+            break;
+    }
+    if (paren)
+        pa_expect_ch(')');
+    /* 实参个数必须和形参个数对上（tests/errors/generic.c6 的 zero_arg 等） */
+    if (t && t->name && na < t->nparam)
+        pa_error("'%.*s' needs %u type argument(s) (got %u)",
+                 (int)t->nlen, t->name, (unsigned)t->nparam, (unsigned)na);
+    return na;
+}
+
+#define FW_MAX 32
+static Tmpl *FW_T[FW_MAX];
+static u32 FW_A[FW_MAX][TMPL_NPARAM];
+static u32 NFW;
+
+static Tok *tmpl_syn_semi(void)
+{
+    Tok *t = arena_alloc(&A_main, sizeof(Tok));
+    Tok z = {0};
+
+    z.kind = TK_PUNCT;
+    z.len = 1;
+    z.hash = sym_hash_str(";", 1);
+    z.flags = TF_SYN;
+    z.syn = arena_strdup(&A_main, ";");
+    *t = z;
+    return t;
+}
+
+/* 用捕获的 token 重放一段：`n` 个 token + 可选的结尾 `;`。
+ * 函数名 token 换成 mangle 后的合成 token（同一段 token 要吐出 f_int、f_char…）。 */
+static void tmpl_poke(Tmpl *t, u32 n, int semi, const char *mname)
+{
+    Tok *toks = arena_alloc(&A_main, (size_t)(n + 1) * sizeof(Tok));
+
+    memcpy(toks, t->toks, (size_t)n * sizeof(Tok));
+    if (mname && t->name_i < n) {
+        u32 nl2 = (u32)strlen(mname);
+
+        toks[t->name_i].flags |= TF_SYN;
+        toks[t->name_i].syn = arena_strndup(&A_main, mname, nl2);
+        toks[t->name_i].len = nl2;
+        toks[t->name_i].hash = sym_hash_str(mname, nl2);
+    }
+    if (semi) {
+        Tok *z = tmpl_syn_semi();
+
+        toks[n] = *z;
+        n++;
+    }
+    if (PA_HAVE > 0) {
+        Tok *save = arena_alloc(&A_main, (size_t)PA_HAVE * sizeof(Tok));
+        u32 ns = (u32)PA_HAVE;
+        u32 q2 = 0;
+
+        for (q2 = 0; q2 < ns; q2++)
+            save[q2] = *pa_peek((int)q2);
+        pa_win_clear();
+        pa_src_push(save, ns);
+    }
+    pa_src_push(toks, n);
+}
+
+static void tmpl_bind_params(Tmpl *t, const u32 *args)
+{
+    u32 k = 0;
+
+    scope_enter();
+    for (k = 0; k < t->nparam; k++) {
+        if (t->pkind[k]) {
+            Sym *e = sym_add(t->param[k], t->plen[k], ty_int(), SC_ENUMC);
+
+            e->val = (i64)args[k];
+        } else {
+            sym_add(t->param[k], t->plen[k], args[k], SC_TYPEDEF);
+        }
+    }
+}
+
+/* 把一个作用域里登记的符号提到全局（模板参数作用域里登记的符号出了作用域
+ * 就看不见了） */
+static void tmpl_lift(const char *nm, u32 nl)
+{
+    Sym *fs = sym_find(nm, nl);
+    u32 fty = fs ? fs->type : 0;
+    i64 fval = fs ? fs->val : 0;
+    int ff = fs ? fs->is_func : 0;
+
+    scope_leave();
+    if (fs && fty && ff) {
+        Sym *g = sym_add(nm, nl, fty, SC_GLOBAL);
+
+        g->is_func = 1;
+        g->val = fval;
+    }
+}
+
+static void tmpl_mangle_name(Tmpl *t, const u32 *args, u32 na, char *nm, u32 cap)
+{
+    char m[256] = {0};
+    u32 k = 0;
+
+    m[0] = 0;
+    for (k = 0; k < na; k++) {
+        char one[96] = {0};
+
+        tmpl_mangle(args[k], one, sizeof(one));
+        if (k)
+            strncat(m, "_", sizeof(m) - strlen(m) - 1);
+        strncat(m, one, sizeof(m) - strlen(m) - 1);
+    }
+    snprintf(nm, cap, "%.*s_%s", (int)t->nlen, t->name, m);
+}
+
+/* ① 只登记签名。返回符号 id（失败返回 0） */
+/* 某个类型是模板的实例？是的话把 (模板下标, 实参) 找回来——方法调用糖在
+ * 找不到 ms 时靠它把 `|T| T vat(Vect@T *self, …)` 这类**函数模板**实例化。 */
+static int tmpl_args_of_ty(u32 ty, u32 *args, u32 *na)
+{
+    u32 i = 0;
+    u32 k = 0;
+
+    for (i = 0; i < NTMPL; i++) {
+        for (k = 0; k < TMPL[i].ninst; k++) {
+            if (TMPL[i].inst_res[k] == ty) {
+                u32 j = 0;
+
+                for (j = 0; j < TMPL[i].nparam && j < TMPL_NPARAM; j++)
+                    args[j] = TMPL[i].inst_arg[k][j];
+                *na = TMPL[i].nparam;
+                return (int)i;
+            }
+        }
+    }
+    return -1;
+}
+
+static u32 tmpl_func_sig(Tmpl *t, const u32 *args, u32 na)
+{
+    char nm[320] = {0};
+    Sym *s = NULL;
+
+    tmpl_mangle_name(t, args, na, nm, sizeof(nm));
+    s = sym_find(nm, (u32)strlen(nm));
+    if (s && s->is_func)
+        return (u32)s->val;
+    tmpl_bind_params(t, args);
+    tmpl_poke(t, t->body_i, 1, nm);
+    {
+        u32 base = parse_typespec();
+
+        gen_decl_from_spec(base);
+    }
+    tmpl_lift(nm, (u32)strlen(nm));
+    s = sym_find(nm, (u32)strlen(nm));
+    return (s && s->is_func) ? (u32)s->val : 0;
+}
+
+/* ② 重放函数体（只在顶层声明之间调用，FN 空闲） */
+static void tmpl_func_body(Tmpl *t, const u32 *args, u32 na)
+{
+    char nm[320] = {0};
+    Tok *toks = NULL;
+
+    tmpl_mangle_name(t, args, na, nm, sizeof(nm));
+    (void)toks;
+    tmpl_bind_params(t, args);
+    tmpl_poke(t, t->n, 0, nm);
+    {
+        u32 base = parse_typespec();
+
+        gen_decl_from_spec(base);
+    }
+    tmpl_lift(nm, (u32)strlen(nm));
+}
+
+/* ---------- 函数字面量 ----------
+ * `int(int n) { … }`：不捕获的匿名函数。签名就地解析（拿类型、登记符号、
+ * 给调用方一个地址），函数体排队到**本函数发射之前**再发——`irfn_reset`
+ * 只把 n 归零、不换缓冲区，所以在中间发会把本函数的指令就地覆盖掉。 */
+#define FN_LIT_MAX 32
+
+#define FL_CAP_MAX 16
+
+typedef struct FnLit {
+    Sym *sym;
+    Declarator d;
+    Tok *toks;
+    u32 n;
+    u32 fty;                 /* 声明里的函数类型（不含隐藏的 env 形参） */
+    int ncap;                /* 捕获了几个外层变量（0 = 不捕获） */
+    const char *cname[FL_CAP_MAX];
+    u32 clen[FL_CAP_MAX];
+    u32 cty[FL_CAP_MAX];
+    u32 coff[FL_CAP_MAX];
+    u32 envbytes;
+} FnLit;
+
+static FnLit FL[FN_LIT_MAX];
+static u32 NFL;
+static int FL_LAST;          /* 最近一次 fnlit_parse_sym 的 FL 下标 */
+
+
+/* 闭包体发射期间的捕获表（pa_func_def 进来时登记成"环境里的变量"） */
+static u32 FLCAP_N;
+static const char *FLCAP_NAME[FL_CAP_MAX];
+static u32 FLCAP_LEN[FL_CAP_MAX];
+static u32 FLCAP_TY[FL_CAP_MAX];
+static u32 FLCAP_OFF[FL_CAP_MAX];
+#define CAP_SLOT_BIT 0x80000000u
+
+static void fnlit_drain(void)
+{
+    while (NFL > 0) {
+        u32 i = --NFL;
+        u32 q = 0;
+
+        if (PA_HAVE > 0) {
+            Tok *save = arena_alloc(&A_main, (size_t)PA_HAVE * sizeof(Tok));
+            u32 ns = (u32)PA_HAVE;
+
+            for (q = 0; q < ns; q++)
+                save[q] = *pa_peek((int)q);
+            pa_win_clear();
+            pa_src_push(save, ns);
+        }
+        pa_src_push(FL[i].toks, FL[i].n);
+        FLCAP_N = (u32)FL[i].ncap;
+        for (q = 0; q < FLCAP_N && q < FL_CAP_MAX; q++) {
+            FLCAP_NAME[q] = FL[i].cname[q];
+            FLCAP_LEN[q] = FL[i].clen[q];
+            FLCAP_TY[q] = FL[i].cty[q];
+            FLCAP_OFF[q] = FL[i].coff[q];
+        }
+        pa_func_def(FL[i].sym, &FL[i].d);
+        FLCAP_N = 0;
+    }
+}
+
+/* 把一个外层变量登记进字面量的捕获表（已经在表里就不重复）。 */
+static void fnlit_add_capture(u32 fi, Tok *t, Sym *cs)
+{
+    u32 k2 = 0;
+
+    for (k2 = 0; k2 < (u32)FL[fi].ncap; k2++)
+        if (FL[fi].clen[k2] == t->len
+            && memcmp(FL[fi].cname[k2], tok_data(t), t->len) == 0)
+            return;
+    if (FL[fi].ncap >= FL_CAP_MAX)
+        return;
+    {
+        u32 csz = ty_size(cs->type);
+        u32 kk = (u32)FL[fi].ncap;
+
+        if (csz == 0)
+            csz = 8;
+        csz = (csz + 7u) & ~7u;
+        FL[fi].cname[kk] = arena_strndup(&A_main, tok_data(t), t->len);
+        FL[fi].clen[kk] = t->len;
+        FL[fi].cty[kk] = cs->type;
+        FL[fi].coff[kk] = 8 + FL[fi].envbytes;
+        FL[fi].envbytes += csz;
+        FL[fi].ncap++;
+    }
+}
+
+/* 解析一个函数字面量：签名就地定，函数体排队。返回登记好的符号。 */
+static u32 parse_param_list(u32 fnret, Declarator *d);
+
+static Sym *fnlit_parse_sym(void)
+{
+    u32 ret = 0;
+    int save_at = PA_TYPE_ATOM;
+    Declarator d = {0};
+    char nm[64] = {0};
+    Sym *fs = NULL;
+    static u32 NFNLIT;
+    u32 ntok = 0;
+
+    PA_TYPE_ATOM = 1;
+    ret = parse_typespec();
+    PA_TYPE_ATOM = save_at;
+    snprintf(nm, sizeof(nm), "__fnlit_%u", (unsigned)NFNLIT++);
+    d.name = arena_strdup(&A_main, nm);
+    d.nlen = (u32)strlen(nm);
+    pa_advance();                            /* '(' */
+    d.type = parse_param_list(ret, &d);
+    fs = sym_add(d.name, d.nlen, d.type, SC_GLOBAL);
+    fs->is_func = 1;
+    fs->val = (i64)x64_sym(&X64, emit_name(d.name));
+    ntok = tmpl_capture_body();
+    if (NFL < FN_LIT_MAX) {
+        u32 fi = NFL;
+        int prev_dot = 0;
+        int k_skip = 0;
+
+        FL[fi].sym = fs;
+        FL[fi].d = d;
+        FL[fi].n = ntok;
+        FL[fi].fty = d.type;
+        FL[fi].ncap = 0;
+        FL[fi].envbytes = 0;
+        FL[fi].toks = arena_alloc(&A_main, (size_t)(ntok ? ntok : 1) * sizeof(Tok));
+        if (ntok)
+            memcpy(FL[fi].toks, CAP_TOK, (size_t)ntok * sizeof(Tok));
+        /* 体里引用的**外层**局部量/形参要拷进环境对象：体是排队到本函数
+         * 发射前才发的，那时外层作用域已经没了，只能在这里先记下来。 */
+        {
+            u32 ti = 0;
+            /* 体**自己**的形参和局部变量不算捕获。以前只按名字查外层符号，
+             * `int p = 5;` 外层 + 体内 `int p = 0;` 就会把 p 抓进环境，字面量
+             * 悄悄变成闭包对象，赋给普通函数指针后一跳就飞。 */
+            const char *skip[64] = {0};
+            u32 skipl[64] = {0};
+            int nskip = 0;
+            u32 pj = 0;
+
+            for (pj = 0; pj < d.nparams && nskip < 64; pj++) {
+                skip[nskip] = d.pname[pj];
+                skipl[nskip] = d.plen[pj];
+                nskip++;
+            }
+            {
+                int decl = 0;
+
+                for (ti = 0; ti < ntok && nskip < 64; ti++) {
+                    Tok *t = &CAP_TOK[ti];
+
+                    if (t->kind == TK_IDENT
+                        && (TOK_EQ(t, "struct") || TOK_EQ(t, "union")
+                            || TOK_EQ(t, "enum"))) {
+                        ti++;
+                        decl = 1;
+                        continue;
+                    }
+                    if (is_typename_tok(t)) {
+                        decl = 1;
+                        continue;
+                    }
+                    if (decl && t->kind == TK_PUNCT && TOK_EQ(t, "*"))
+                        continue;
+                    if (decl && t->kind == TK_IDENT) {
+                        skip[nskip] = tok_data(t);
+                        skipl[nskip] = t->len;
+                        nskip++;
+                        decl = 0;
+                        continue;
+                    }
+                    decl = 0;
+                }
+            }
+            for (ti = 0; ti < ntok; ti++) {
+                Tok *t = &CAP_TOK[ti];
+                int isdot = (t->kind == TK_PUNCT
+                             && (TOK_EQ(t, ".") || TOK_EQ(t, "->")));
+
+                /* `sizeof(a)` / `typeof(a)` 里的名字**不求值**：数组、`own` 引用
+                 * 这些"不能拷进环境"的东西出现在里面是合法的，不能当捕获
+                 * （tests/closure.c6 的"sizeof 捕获：数组只做类型检查"）。 */
+                if (t->kind == TK_IDENT
+                    && (TOK_EQ(t, "sizeof") || TOK_EQ(t, "typeof")
+                        || TOK_EQ(t, "__typeof__") || TOK_EQ(t, "__typeof")
+                        || TOK_EQ(t, "alignof") || TOK_EQ(t, "_Alignof"))) {
+                    if (ti + 1 < ntok && CAP_TOK[ti + 1].kind == TK_PUNCT
+                        && tok_eq(&CAP_TOK[ti + 1], "(")) {
+                        int sd = 0;
+                        u32 sj = ti + 1;
+
+                        for (; sj < ntok; sj++) {
+                            if (CAP_TOK[sj].kind != TK_PUNCT)
+                                continue;
+                            if (tok_eq(&CAP_TOK[sj], "("))
+                                sd++;
+                            else if (tok_eq(&CAP_TOK[sj], ")")) {
+                                sd--;
+                                if (sd == 0)
+                                    break;
+                            }
+                        }
+                        /* 里面的名字**只做类型检查**：不报"不能捕获"，
+                         * 但要静默登记进捕获表——函数体是排队到后面才发的，
+                         * 不登记的话 `sizeof(a)` 里的 a 在体里就成了未声明。 */
+                        {
+                            u32 q4 = ti + 2;
+
+                            for (; q4 < sj; q4++) {
+                                if (CAP_TOK[q4].kind != TK_IDENT)
+                                    continue;
+                                {
+                                    Sym *cs4 = sym_find(tok_data(&CAP_TOK[q4]),
+                                                        CAP_TOK[q4].len);
+
+                                    if (cs4 && (cs4->kind == SC_LOCAL
+                                                || cs4->kind == SC_PARAM))
+                                        fnlit_add_capture(fi, &CAP_TOK[q4], cs4);
+                                }
+                            }
+                        }
+                        ti = sj;              /* 整个 sizeof(…) 跳过 */
+                    } else if (ti + 1 < ntok) {
+                        ti++;
+                    }
+                    prev_dot = 0;
+                    continue;
+                }
+                if (t->kind != TK_IDENT) {
+                    prev_dot = isdot;
+                    continue;
+                }
+                if (prev_dot) {
+                    prev_dot = 0;
+                    continue;
+                }
+                prev_dot = 0;
+                {
+                    int sk = 0;
+
+                    for (k_skip = 0; k_skip < nskip; k_skip++)
+                        if (skipl[k_skip] == t->len
+                            && memcmp(skip[k_skip], tok_data(t), t->len) == 0)
+                            sk = 1;
+                    if (sk)
+                        continue;
+                }
+                {
+                    Sym *cs = sym_find(tok_data(t), t->len);
+                    u32 k = 0;
+                    int dup = 0;
+
+                    if (!cs || (cs->kind != SC_LOCAL && cs->kind != SC_PARAM))
+                        continue;
+                    /* 能被拷进环境对象的只有"普通的值/托管引用"：
+                     *   - `own` 引用会转移所有权，拷一份等于两份主人；
+                     *   - `weak` 得先升级成 `@T`；
+                     *   - 数组要按切片/指针传；
+                     *   - 函数里声明的类型跨不过去
+                     * （tests/errors/closure_capture_type.c6）。 */
+                    if (cs->is_own) {
+                        pa_error("a closure cannot capture '%.*s': an 'own' reference "
+                                 "cannot be copied", (int)t->len, tok_data(t));
+                        continue;
+                    }
+                    if (cs->is_mgd == 2) {
+                        pa_error("a closure cannot capture '%.*s': upgrade the 'weak' "
+                                 "reference to '@T' first", (int)t->len, tok_data(t));
+                        continue;
+                    }
+                    if (ty_is_array(cs->type)) {
+                        pa_error("a closure cannot capture the array '%.*s': pass a "
+                                 "slice 'T[:]' or a pointer instead",
+                                 (int)t->len, tok_data(t));
+                        continue;
+                    }
+                    if (ty_is_agg(cs->type) && is_local_agg(cs->type)) {
+                        pa_error("a closure cannot capture '%.*s': its type is declared "
+                                 "in a block (move the type to file scope)",
+                                 (int)t->len, tok_data(t));
+                        continue;
+                    }
+                    /* 捕获另一个闭包（尤其是正在赋值的那个自己）：对象里存的是
+                     * **旧值**，递归会拿到没初始化/过期的那份
+                     * （tests/errors/closure_opaque.c6 的 test_self）。 */
+                    if (ty_is_closure(cs->type, NULL)) {
+                        pa_error("'%.*s' is captured by the closure being assigned to it: "
+                                 "the closure would see the old value (use a named "
+                                 "function for recursion)", (int)t->len, tok_data(t));
+                        continue;
+                    }
+                    for (k = 0; k < (u32)FL[fi].ncap; k++)
+                        if (FL[fi].clen[k] == t->len
+                            && memcmp(FL[fi].cname[k], tok_data(t), t->len) == 0)
+                            dup = 1;
+                    if (dup || FL[fi].ncap >= FL_CAP_MAX)
+                        continue;
+                    {
+                        u32 csz = ty_size(cs->type);
+                        u32 k2 = (u32)FL[fi].ncap;
+
+                        if (csz == 0)
+                            csz = 8;
+                        csz = (csz + 7u) & ~7u;
+                        FL[fi].cname[k2] = arena_strndup(&A_main, tok_data(t), t->len);
+                        FL[fi].clen[k2] = t->len;
+                        FL[fi].cty[k2] = cs->type;
+                        FL[fi].coff[k2] = 8 + FL[fi].envbytes;
+                        FL[fi].envbytes += csz;
+                        FL[fi].ncap++;
+                    }
+                }
+            }
+        }
+        if (FL[fi].ncap > 0) {
+            /* 捕获的闭包：函数体多一个隐藏首参 void *__env */
+            Declarator nd = d;
+            u32 k = 0;
+
+            nd.nparams = d.nparams + 1;
+            nd.pname[0] = "__env";
+            nd.plen[0] = 5;
+            nd.ptype[0] = ty_ptr(ty_void());
+            for (k = 0; k < d.nparams && k + 1 < 16; k++) {
+                nd.pname[k + 1] = d.pname[k];
+                nd.plen[k + 1] = d.plen[k];
+                nd.ptype[k + 1] = d.ptype[k];
+            }
+            FL[fi].d = nd;
+            fs->type = ty_func(ret, nd.ptype, nd.nparams, 0);
+        }
+        FL_LAST = (int)fi;
+        NFL++;
+        E_CLOSURE_LIT = FL[fi].ncap > 0 ? 1 : 0;
+        E_CLOSURE_NAME = FL[fi].ncap > 0 ? FL[fi].cname[0] : NULL;
+    }
+    return fs;
+}
+
+/* 把 worklist 跑空（顶层每做完一条声明调一次） */
+static void tmpl_drain(void)
+{
+    u32 guard = 0;
+
+    fnlit_drain();
+    while (NFW > 0 && guard++ < 256) {
+        u32 i = --NFW;
+        u32 args[TMPL_NPARAM] = {0};
+        u32 k = 0;
+
+        for (k = 0; k < TMPL_NPARAM; k++)
+            args[k] = FW_A[i][k];
+        tmpl_func_body(FW_T[i], args, FW_T[i]->nparam);
+    }
+}
+
+
+static u32 parse_agg_spec(int is_union)
+{
+    const char *tn = NULL;
+    u32 tlen = 0;
+    u32 tag = 0;
+    u32 ty = 0;
+    Sym *s = NULL;
+
+    {
+        int save_pk = TY_PACK;
+
+        SAW_PACKED = 0;
+        SAW_ALIGN = 0;
+        skip_attributes();     /* `struct __attribute__((packed)) S {…}` */
+        if (SAW_PACKED) {
+            TY_PACK = 1;
+            SAW_PACKED = 0;
+        }
+        ALIGN_SAVE[NPACK_SAVE & 31] = TY_ALIGN;
+        if (SAW_ALIGN > 0) {
+            TY_ALIGN = SAW_ALIGN;
+            SAW_ALIGN = 0;
+        }
+        PACK_SAVE[NPACK_SAVE & 31] = save_pk;
+        NPACK_SAVE++;
+    }
+    if (pa_cur()->kind == TK_IDENT && !pa_is_ch('{')) {
+        /* 标签名走一张独立的表：用 SC_TAG 符号存 */
+        tn = tok_data(pa_cur());
+        tlen = pa_cur()->len;
+        pa_advance();
+    }
+    /* 泛型：`struct Vect@T { … }` 是模板定义，`struct Vect@int` 是实例。
+     * 实例化出来的类型名本身就是类型，前面不能再带 `struct`/`union`
+     * （tests/errors/generic.c6 的 test_drop_struct）。 */
+    if (tn && pa_is_ch('@')) {
+        /* 往后找一个"这个 `@…` 是定义还是实例"的判据：跳过实参/形参表，
+         * 后面跟 `{` 的是模板定义（`struct Vect@T { … }` /
+         * `struct Vect@(T) { … }`），否则就是实例，而实例前面不能带
+         * `struct`（tests/errors/generic.c6 的 test_drop_struct）。 */
+        u32 lq = 1;
+        int ld = 0;
+        Tok *nx2 = NULL;
+
+        if (pa_peek(lq) && pa_peek(lq)->kind == TK_PUNCT && tok_eq(pa_peek(lq), "(")) {
+            for (; lq < PA_LOOK; lq++) {
+                Tok *q2 = pa_peek(lq);
+
+                if (!q2 || q2->kind == TK_EOF)
+                    break;
+                if (q2->kind != TK_PUNCT)
+                    continue;
+                if (tok_eq(q2, "(")) {
+                    ld++;
+                } else if (tok_eq(q2, ")")) {
+                    ld--;
+                    if (ld == 0) {
+                        lq++;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (; lq < PA_LOOK; lq++) {
+                Tok *q2 = pa_peek(lq);
+
+                if (!q2 || q2->kind != TK_IDENT)
+                    break;
+                lq++;
+                if (pa_peek(lq) && pa_peek(lq)->kind == TK_PUNCT && tok_eq(pa_peek(lq), ",")) {
+                    lq++;
+                    continue;
+                }
+                break;
+            }
+        }
+        nx2 = pa_peek(lq);
+        /* `{` = 定义、`;` = 模板的前置声明（`struct Fwd@T;`），两者都不是实例 */
+        if (nx2 && !(nx2->kind == TK_PUNCT
+                     && (TOK_EQ(nx2, "{") || TOK_EQ(nx2, ";"))))
+            pa_error("an instance drops 'struct': write the instance name on its own");
+    }
+    if (tn && pa_is_ch('@')) {
+        const char *pn = NULL;
+        u32 plen = 0;
+        const char *par_n[TMPL_NPARAM] = {0};
+        u32 par_len[TMPL_NPARAM] = {0};
+        int par_kind[TMPL_NPARAM] = {0};
+        u32 par_vty[TMPL_NPARAM] = {0};
+        u32 npar = 0;
+
+        /* 两种形状：`@K` 一个参数，`@(K, V)` 多个。定义还是实例看参数表
+         * 后面是不是 `{`——定义时参数是名字，实例时参数是类型。 */
+        {
+            int paren = 0;
+            int is_def = 0;
+
+            pa_advance();                 /* 吃掉 '@' */
+            if (pa_is_ch('(')) {
+                int depth = 0;
+                int k = 0;
+
+                paren = 1;
+                /* 找匹配的 ')' 后面的那个 token */
+                for (k = 0; k < PA_LOOK; k++) {
+                    Tok *q = pa_peek(k);
+
+                    if (q->kind != TK_PUNCT)
+                        continue;
+                    if (tok_eq(q, "(")) {
+                        depth++;
+                    } else if (tok_eq(q, ")")) {
+                        depth--;
+                        if (depth == 0) {
+                            Tok *nx = pa_peek(k + 1);
+
+                            is_def = (nx->kind == TK_PUNCT && TOK_EQ(nx, "{"));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                Tok *p1 = pa_peek(0);
+                Tok *p2 = pa_peek(1);
+
+                is_def = (p1->kind == TK_IDENT && p2->kind == TK_PUNCT
+                          && TOK_EQ(p2, "{"));
+            }
+            if (!is_def) {
+                u32 args[TMPL_NPARAM] = {0};
+                u32 na = 0;
+                Tmpl *t0 = tmpl_find(tn, tlen);
+                int save_nn = PA_NO_NAME;
+                int was_fwd = 0;
+
+                if (!t0 && !paren) {
+                    /* 前置声明：`struct Fwd@T;`——模板只有声明没有体。形参就是
+                     * 这一串标识符（逗号分隔），登记一个空模板，实例化出来的
+                     * 是不完整类型（只能取指针）。 */
+                    const char *fwd_n[TMPL_NPARAM] = {0};
+                    u32 fwd_l[TMPL_NPARAM] = {0};
+                    u32 nfa = 0;
+                    int okfwd = 1;
+                    u32 qf = 0;
+
+                    for (;;) {
+                        Tok *a1 = pa_peek(qf);
+                        Tok *a2 = NULL;
+
+                        if (!a1 || a1->kind != TK_IDENT) {
+                            okfwd = 0;
+                            break;
+                        }
+                        if (nfa < TMPL_NPARAM) {
+                            fwd_n[nfa] = tok_data(a1);
+                            fwd_l[nfa] = a1->len;
+                            nfa++;
+                        }
+                        qf++;
+                        a2 = pa_peek(qf);
+                        if (a2 && a2->kind == TK_PUNCT && tok_eq(a2, ",")) {
+                            qf++;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (okfwd && nfa > 0 && NTMPL < TMPL_MAX) {
+                        Tmpl *tf = &TMPL[NTMPL];
+                        u32 kf = 0;
+
+                        memset(tf, 0, sizeof *tf);
+                        tf->name = arena_strndup(&A_main, tn, tlen);
+                        tf->nlen = tlen;
+                        tf->nparam = nfa;
+                        tf->is_union = is_union;
+                        for (kf = 0; kf < nfa; kf++) {
+                            tf->param[kf] = fwd_n[kf];
+                            tf->plen[kf] = fwd_l[kf];
+                            tf->pkind[kf] = 0;
+                        }
+                        NTMPL++;
+                        t0 = tf;
+                        was_fwd = 1;
+                    }
+                }
+                if (!t0) {
+                    pa_error("没有叫 '%.*s' 的模板", (int)tlen, tn);
+                    pa_advance();
+                    return ty_agg(NULL, NULL, 0, is_union, 0);
+                }
+                PA_NO_NAME = 1;
+                na = tmpl_parse_args(t0, args, paren);
+                PA_NO_NAME = save_nn;
+                /* 前置声明的形参只是那串标识符：它们不是真正的类型名，
+                 * 类型解析认不出来，会把 token 留在原地（`struct Fwd@T;`
+                 * 的 `T` 于是被外面当成变量名，报一堆莫名其妙的错）。
+                 * 这里按登记下来的形参个数补齐吃掉。 */
+                if (was_fwd) {
+                    while (pa_cur()->kind == TK_IDENT) {
+                        pa_advance();
+                        if (!pa_accept_ch(','))
+                            break;
+                    }
+                }
+                return tmpl_inst(t0, args);
+            }
+            /* 定义：收集参数名 */
+            if (!paren) {
+                if (pa_cur()->kind != TK_IDENT) {
+                    pa_error("模板参数名要一个标识符");
+                    return ty_int();
+                }
+                par_n[0] = tok_data(pa_cur());
+                par_len[0] = pa_cur()->len;
+                npar = 1;
+                pa_advance();
+            } else {
+                pa_expect_ch('(');
+                while (npar < TMPL_NPARAM && !pa_is_ch(')')) {
+                    /* 两种写法：`T`（类型形参）/ `int N`（值形参，按常量绑定） */
+                    if (pa_cur()->kind != TK_IDENT)
+                        break;
+                    if (pa_peek(1)->kind == TK_IDENT) {
+                        u32 vpty2 = parse_typespec();   /* 值形参的类型 */
+
+                        if (npar < TMPL_NPARAM)
+                            par_vty[npar] = vpty2;
+                        if (vpty2 && ty_size(vpty2) > 4)
+                            pa_error("a value parameter must be an integer type no "
+                                     "wider than 'int'");
+                        if (pa_cur()->kind == TK_IDENT) {
+                            par_n[npar] = tok_data(pa_cur());
+                            par_len[npar] = pa_cur()->len;
+                            par_kind[npar] = 1;
+                            npar++;
+                            pa_advance();
+                        }
+                    } else {
+                        par_n[npar] = tok_data(pa_cur());
+                        par_len[npar] = pa_cur()->len;
+                        par_kind[npar] = 0;
+                        npar++;
+                        pa_advance();
+                    }
+                    if (!pa_accept_ch(','))
+                        break;
+                }
+                pa_expect_ch(')');
+            }
+            pn = par_n[0];
+            plen = par_len[0];
+        }
+        if (pa_is_ch('{')) {
+            /* 定义：只捕获 token，不解析（参数名此刻还没有具体类型） */
+            u32 ntok = tmpl_capture_body();
+            Tmpl *t = NULL;
+            u32 ti = 0;
+
+            /* 模板表**跨 TU 保留**（token 串要等下个 TU 开头才能安全释放），
+             * 所以第二个 TU 再写一遍同一个模板时会命中上一个 TU 留下的那格。
+             * 必须**就地覆盖**：否则 `tmpl_find` 返回的是旧的那格，它的
+             * 实例缓存（ninst）里已经有 `Vect_int`，实例化直接短路返回，
+             * 这个 TU 里就没有 `Vect_int_at` 这个方法（tests/tu/generic.c6
+             * 的 `p->at(0)` 就是这么挂的）。 */
+            for (ti = 0; ti < NTMPL; ti++)
+                if (TMPL[ti].nlen == tlen
+                    && memcmp(TMPL[ti].name, tn, (size_t)tlen) == 0
+                    && TMPL[ti].nparam == npar) {
+                    t = &TMPL[ti];
+                    break;
+                }
+            if (!t) {
+                if (NTMPL >= TMPL_MAX) {
+                    pa_error("模板太多（上限 %d）", TMPL_MAX);
+                    return ty_int();
+                }
+                t = &TMPL[NTMPL++];
+            }
+            tmpl_def_check(arena_strndup(&A_main, tn, tlen), tlen, is_union ? 1 : 0);
+            t->name = arena_strndup(&A_main, tn, tlen);
+            t->nlen = tlen;
+            t->nparam = npar;
+            {
+                u32 pk = 0;
+
+                for (pk = 0; pk < npar; pk++) {
+                    t->param[pk] = arena_strndup(&A_main, par_n[pk], par_len[pk]);
+                    t->plen[pk] = par_len[pk];
+                    t->pkind[pk] = par_kind[pk];
+                    t->pvty[pk] = par_vty[pk];
+                }
+            }
+            t->n = ntok;
+            t->toks = arena_alloc(&A_main, (size_t)(ntok ? ntok : 1) * sizeof(Tok));
+            if (ntok)
+                memcpy(t->toks, CAP_TOK, (size_t)ntok * sizeof(Tok));
+            t->is_union = is_union;
+            t->ninst = 0;
+            return ty_int();       /* 定义本身不产生类型；声明处会忽略 */
+        }
+    }
+    if (pa_is_ch('{')) {
+        char nm[256] = {0};
+        u32 k = tlen < 200 ? tlen : 200;
+        u32 cid = 0;
+
+        if (tn) {
+            tag = 1u + (u32)(sym_hash_str(tn, tlen) & 0x7FFFFFFFu);
+            memcpy(nm, tn, k);
+            /* 定义体里可能出现自引用（`struct Sym { struct Sym *next; }`），
+             * 所以先把标签登记成一个**不完整类型**占位，成员解析时就能看到；
+             * 等成员表解析完再就地补全同一个 id。 */
+            s = sym_find_tag(nm, k);
+            /* 同名标签在外层作用域：内层这次定义要新建一层来遮蔽它 */
+            if (s && !sym_in_cur_scope(s))
+                s = NULL;
+            if (!s) {
+                u32 inc = ty_agg(NULL, NULL, 0, is_union, tag);
+
+                s = sym_add_tag(nm, k, inc);
+                s->val = (i64)inc;
+            }
+            if (ty_is_agg((u32)s->val) && ty_member_n((u32)s->val) == 0)
+                cid = (u32)s->val;
+            /* 先把"标签也是类型名"登记上，再解析体：方法体里会写 `F r;`
+             * （`F` 就是正在定义的这个结构体），登记晚了就解析不出来，
+             * 报"未声明的标识符 'F'"。占位类型是就地补全的，先登记不影响。 */
+            c6_auto_typedef(nm, k, (u32)s->val);
+        }
+        ty = parse_struct_body(cid, tag, is_union);
+        if (NPACK_SAVE > 0) {
+            NPACK_SAVE--;
+            TY_PACK = PACK_SAVE[NPACK_SAVE & 31];
+            TY_ALIGN = ALIGN_SAVE[NPACK_SAVE & 31];
+        }
+        /* `struct Vect@int v;`：实例化出来的类型名本身就是类型，前面不能再
+         * 带 `struct`（tests/errors/generic.c6 的 test_drop_struct）。 */
+        if (pa_is_ch('@'))
+            pa_error("an instance drops 'struct': write the instance name on its own");
+        if (tn) {
+            if (s)
+                s->val = (i64)ty;
+            else {
+                s = sym_add_tag(nm, k, ty);
+                s->val = (i64)ty;
+            }
+            c6_auto_typedef(nm, k, ty);
+        }
+        return ty;
+    }
+    if (!tn) {
+        pa_error("struct/union 缺标签名");
+        return ty_int();
+    }
+    {
+        char nm[256] = {0};
+        u32 k = tlen < 200 ? tlen : 200;
+
+        memcpy(nm, tn, k);
+        s = sym_find_tag(nm, k);
+        if (s)
+            return (u32)s->val;
+    }
+    /* 前置声明 `struct S *p;`：给一个不完整类型 */
+    {
+        char nm[256] = {0};
+        u32 k = tlen < 200 ? tlen : 200;
+        u32 hv = 0;
+
+        memcpy(nm, tn, k);
+        hv = sym_hash_str(nm, k);
+        if (PA_IN_PROTO) {
+            /* interface 签名里的 tag：原型作用域，和文件作用域的同名 tag
+             * 是两个类型，所以换一个 intern 键、并且**不登记**到标签表。 */
+            ty = ty_agg(NULL, NULL, 0, is_union,
+                        1u + (u32)((hv ^ PROTO_TAG_KEY) & 0x7FFFFFFFu));
+            sym_tag_disp(nm, k, ty);
+            return ty;
+        }
+        ty = ty_agg(NULL, NULL, 0, is_union, 1u + (u32)(hv & 0x7FFFFFFFu));
+        s = sym_add_tag(nm, k, ty);
+        s->val = (i64)ty;
+    }
+    return ty;
+}
+
+/* 有没有出现过带标签的枚举（`enum Color {…}`）。有的话 `Color.RED` 这种
+ * 限定常量名才可能存在，标识符分派里那条检查才需要跑。 */
+static int HAS_ENUM_TAG;
+
+/* 两个枚举都定义了同名成员时，裸名就有歧义：用的时候必须写限定名
+ * （tests/errors/enum_scope.c6 的 test_ambiguous_bare）。 */
+#define POISON_MAX 256
+static char POISON_NM[POISON_MAX][64];
+static int NPOISON;
+
+static void poison_add(const char *nm, u32 k)
+{
+    int i = 0;
+
+    if (k >= 64)
+        k = 63;
+    for (i = 0; i < NPOISON; i++)
+        if (memcmp(POISON_NM[i], nm, k) == 0 && POISON_NM[i][k] == 0)
+            return;
+    if (NPOISON < POISON_MAX) {
+        memcpy(POISON_NM[NPOISON], nm, k);
+        POISON_NM[NPOISON][k] = 0;
+        NPOISON++;
+    }
+}
+
+static int poison_find(const char *nm, u32 k)
+{
+    int i = 0;
+
+    for (i = 0; i < NPOISON; i++)
+        if (strlen(POISON_NM[i]) == k && memcmp(POISON_NM[i], nm, k) == 0)
+            return 1;
+    return 0;
+}
+
+/* enum：常量塞进符号表（SC_ENUMC），类型按 int（C 的整数提升一致） */
+static u32 parse_enum_spec(void)
+{
+    PA_SAW_ENUM = 1;
+    u32 val = 0;
+    char etag[200] = {0};
+    u32 etaglen = 0;
+    int has_tag = 0;
+    /* 模块里的 `enum Error` 就是它的错误码表：成员值要落进本模块的号段
+     * `(area << 27) | (slot << 12) | code`（docs/modules.md M5）。 */
+    u32 ebase = 0;
+
+    if (pa_cur()->kind == TK_IDENT && !pa_is_ch('{')) {
+        /* 标签名：登记到标签表，这样裸 tag 也能当类型用（`Color c;`）。
+         * 枚举在 c6c 里就是 int，不做范围检查。 */
+        if (!sym_find_tag(tok_data(pa_cur()), pa_cur()->len)) {
+            Sym *te = sym_add_tag(tok_data(pa_cur()), pa_cur()->len, ty_int());
+
+            te->val = (i64)ty_int();
+        }
+        /* c6 里 `enum Color {…}` 同时给出类型名 `Color`（和 struct 一样），
+         * 否则 `Color c = BLUE;` / `(Color)GREEN` 会报"未声明的标识符" */
+        c6_auto_typedef(tok_data(pa_cur()), pa_cur()->len, ty_int());
+        /* 记下标签名：普通形式的 `enum Color { GREEN }` 也要能查限定名
+         * `Color.GREEN`（明文写 `Color.GREEN` 定义的那条路本来就会登记）。 */
+        if (pa_cur()->len < sizeof(etag)) {
+            memcpy(etag, tok_data(pa_cur()), pa_cur()->len);
+            etaglen = pa_cur()->len;
+            has_tag = 1;
+        }
+        pa_advance();
+    }
+    if (has_tag && etaglen == 5 && memcmp(etag, "Error", 5) == 0 && CUR_FILE)
+        ebase = mod_err_base(mod_of_file((u32)CUR_FILE->id));
+    if (!pa_accept_ch('{')) {
+        /* `enum t` 这种**引用**（没有体）：查标签表拿真类型，不要无脑给
+         * ty_int()——packed 枚举在标签表里存的是窄类型，
+         * `sizeof(enum _tlb_table_type)` 得是 1 而不是 4
+         * （内核 arch/x86/include/asm/cpuid/types.h:105 的静态断言）。 */
+        if (has_tag) {
+            Sym *tg = sym_find_tag(etag, etaglen);
+
+            if (tg)
+                return (u32)tg->val;
+        }
+        return ty_int();
+    }
+    while (!pa_is_ch('}') && pa_cur()->kind != TK_EOF) {
+        Tok *t = pa_cur();
+        char nm[256] = {0};
+        u32 k = 0;
+        Sym *s = NULL;
+
+        if (t->kind != TK_IDENT) {
+            pa_error("枚举常量名缺失");
+            break;
+        }
+        k = t->len < 200 ? t->len : 200;
+        memcpy(nm, tok_data(t), k);
+        pa_advance();
+        /* c6 的限定成员名 `Color.RED`：常量同时按 "Color.RED" 登记，
+         * 这样两个枚举可以有同名的成员（C 的裸名会撞车）。 */
+        if (pa_is_ch('.') && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+            && pa_peek(1)->len + k + 1 < sizeof(nm)) {
+            char bare[256] = {0};
+            u32 bk = 0;
+            Tok *bt = pa_peek(1);
+
+            bk = bt->len < 200 ? bt->len : 200;
+            memcpy(bare, tok_data(bt), bk);
+            /* 限定名只能用自己的 tag，匿名枚举根本没有 tag 可写 */
+            if (!has_tag)
+                pa_error("the enumerator of an anonymous enum cannot be qualified");
+            else if (k != etaglen || memcmp(nm, etag, k) != 0)
+                pa_error("enumerator qualifier '%.*s' must be the enum's own tag '%.*s'",
+                         (int)k, nm, (int)etaglen, etag);
+            nm[k] = '.';
+            memcpy(nm + k + 1, bare, bk);
+            k = k + 1 + bk;
+            pa_advance();
+            pa_advance();
+            if (pa_accept_ch('='))
+                val = (u32)(i32)const_expr();
+            s = sym_add(nm, k, ty_int(), SC_ENUMC);
+            s->val = (i64)(i32)(val ? (val | ebase) : 0u);
+            {
+                /* 裸名也登记一份；已经存在就不覆盖，改成"毒化"——两个枚举
+                 * 都有这个成员名，裸用就是歧义。 */
+                Sym *bs = sym_find(bare, bt->len);
+
+                if (!bs) {
+                    bs = sym_add(bare, bt->len, ty_int(), SC_ENUMC);
+                    bs->val = (i64)(i32)(val ? (val | ebase) : 0u);
+                } else if ((u32)bs->val != (val ? (val | ebase) : 0u)) {
+                    /* 同名但值不同：两个枚举真的都有这个成员 */
+                    poison_add(bare, bt->len);
+                }
+            }
+            val++;
+            if (!pa_accept_ch(','))
+                break;
+            continue;
+        }
+        if (pa_accept_ch('='))
+            val = (u32)(i32)const_expr();
+        /* 模块的错误码表：成员值会加在号段的低 12 位上，超出 12 位会撞进
+         * 邻居的号段（docs/modules.md M5 / tests/errors/err_code.c6）。 */
+        if (ebase && ((i32)val < 0 || val > 4095))
+            pa_error("error code of '%s' is not in 0..4095", nm);
+        /* 都不带限定符时，两个枚举里的同名成员仍然是 C 的重定义。模块文件是
+         * 文本内联的（同一个文件被 import 两次就会解析两遍），那种重复登记的
+         * 值完全一样，不算重定义。 */
+        if (etaglen && !ebase) {
+            Sym *ex4 = sym_find(nm, k);
+
+            if (ex4 && ex4->kind == SC_ENUMC
+                && (u32)ex4->val != (val ? (val | ebase) : 0u))
+                pa_error("redeclaration of '%s'", nm);
+        }
+        s = sym_add(nm, k, ty_int(), SC_ENUMC);
+        s->val = (i64)(i32)(val ? (val | ebase) : 0u);
+        if (ebase && pa_cur() && mod_of_file((u32)pa_cur()->file)) {
+            const char *mpA = mod_path(mod_of_file((u32)pa_cur()->file));
+            char qA[320] = {0};
+            u32 wA = 0;
+            u32 jA = 0;
+
+            if (mpA) {
+                for (jA = 0; mpA[jA] && wA + 2 < 300; jA++)
+                    if (mpA[jA] == '.') { qA[wA++] = '_'; qA[wA++] = '_'; }
+                    else if (wA + 1 < 300) qA[wA++] = mpA[jA];
+                qA[wA++] = '_'; qA[wA++] = '_';
+                if (wA + k < 316) {
+                    Sym *sqA = NULL;
+
+                    memcpy(qA + wA, tok_data(t), k);
+                    wA += k;
+                    sqA = sym_add(qA, wA, ty_int(), SC_ENUMC);
+                    /* 和裸名那次**同一个表达式**：`OK = 0` 不能加基址
+                     * （tests/err_ids.c6 的"0 永远是「没有错误」"）。 */
+                    sqA->val = (i64)(i32)(val ? (val | ebase) : 0u);
+                }
+            }
+        }
+        /* 有标签就再登记一份限定名 `Tag.名字`（`enum Color { GREEN }` 之后
+         * 也能写 `Color.GREEN`）；同名已存在就不覆盖。 */
+        if (etaglen && etaglen + k + 2 < sizeof(nm)) {
+            char qn[256] = {0};
+            u32 qk = etaglen;
+
+            memcpy(qn, etag, etaglen);
+            qn[qk++] = '.';
+            memcpy(qn + qk, nm, k);
+            qk += k;
+            if (!sym_find(qn, qk)) {
+                Sym *qs = sym_add(qn, qk, ty_int(), SC_ENUMC);
+
+                qs->val = (i64)(i32)(val ? (val | ebase) : 0u);
+            }
+        }
+        val++;
+        if (!pa_accept_ch(','))
+            break;
+    }
+    pa_expect_ch('}');
+    if (has_tag)
+        HAS_ENUM_TAG = 1;
+    /* `} __packed;` / `} __attribute__((packed));`：GCC 的 packed enum 取
+     * **刚好装得下所有枚举值**的最小宽度（1/2/4 字节）。
+     *
+     * 内核 arch/x86/include/asm/cpuid/types.h 就有
+     *     enum _tlb_table_type { … } __packed;
+     *     static_assert(sizeof(enum _tlb_table_type) == 1);
+     * 不给它以 1 字节，内联在 struct leaf_0x2_table 里的那个 union 会整体
+     * 撑大，那条静态断言当场失败（实测：kernel/sched/core.c 报
+     * cpuid/types.h:84 与 :112 两条 _Static_assert 失败）。
+     *
+     * 这里的属性是**枚举自己**的，parse_typespec 的 skip_attributes 在
+     * 返回之后才跑，所以得在这一层吃掉并记账。 */
+    {
+        int packed = 0;
+
+        if (PA_IS_IDENT("__packed") || PA_IS_IDENT("packed")) {
+            pa_advance();
+            packed = 1;
+        } else if (PA_IS_IDENT("__attribute__") || PA_IS_IDENT("__attribute")) {
+            /* `__attribute__((packed))`：前瞻扫一遍属性体，只找 packed。
+             * 不用 skip_attributes()——它会真吃掉，而这里之后
+             * parse_typespec 还会再跑一遍（属性可能不止 packed）。 */
+            u32 k = 2;      /* 跳过 `__attribute__` `(` */
+
+            while (pa_peek(k)->kind != TK_EOF) {
+                Tok *c = pa_peek(k);
+
+                /* `packed` 和它的别名拼法都要认：内核的 __packed 展开出来
+                 * 是 `__attribute__((__packed__))`（**带尾双下划线**），
+                 * 只匹配 "packed" 会漏（实测：拆开写的
+                 * `__attribute__((packed))` 能过，内核里却过不去）。 */
+                if (c->kind == TK_IDENT
+                    && (TOK_EQ(c, "packed") || TOK_EQ(c, "__packed")
+                        || TOK_EQ(c, "__packed__")))
+                    packed = 1;
+                if (c->kind == TK_PUNCT && TOK_EQ(c, ")")) {
+                    /* 两个 `)` 关掉 ((…))。见到第二个就停。 */
+                    if (pa_peek(k + 1)->kind == TK_PUNCT
+                        && TOK_EQ(pa_peek(k + 1), ")") && k > 2)
+                        k += 2;
+                    else
+                        k++;
+                    break;
+                }
+                k++;
+            }
+            /* 真吃掉，免得 parse_typespec 那里再扫一遍时又不认识 */
+            skip_attributes();
+        }
+        if (packed) {
+            /* 值域 → 最小宽度。maxval 是最后那个 val - 1（val 已经自增过）。 */
+            u32 last = val ? val - 1 : 0;
+            int hi = (int)last;
+            u32 et = ty_int();
+
+            if (hi >= 0 && hi <= 0xFF)
+                et = ty_uchar();
+            else if (hi >= 0 && hi <= 0xFFFF)
+                et = ty_ushort();
+            /* 超过 16 位就保持 int：GCC 也不会为此给 8 字节。
+             *
+             * 标签表里那一条也要跟着改：`sizeof(enum t)` / `enum t x;` 走的是
+             * 标签表里的类型，而不是 parse_enum_spec 的返回值——开头登记时
+             * 还不知道末尾有没有 packed（实测：只改返回值，sizeof 照样是 4）。 */
+            if (has_tag) {
+                Sym *tg = sym_find_tag(etag, etaglen);
+
+                if (tg)
+                    tg->val = (i64)et;
+            }
+            return et;
+        }
+    }
+    return ty_int();
+}
+
+/* typeof(expr) / __typeof__(type)：类型取自表达式（不求值） */
+static u32 parse_typeof(void)
+{
+    u32 ty = 0;
+
+    pa_advance();
+    skip_attributes();
+    pa_expect_ch('(');
+    if (is_typename_tok(pa_cur())) {
+        ty = parse_typename();
+    } else {
+        u32 save = FN.n;
+
+        NO_DECAY = 1;           /* 函数指示符不能退化，typeof 要函数类型本身 */
+        /* typeof 里是**完整表达式**，不是一元表达式：`typeof(1?f:f)`、
+         * `typeof((a,b))` 都是合法写法（tcc tests2 的 33_ternary_op 靠这个）。 */
+        (void)gen_expr();
+        ty = GEN_TY;
+        NO_DECAY = 0;
+        FN.n = save;
+        PEND_LVAL = 0;
+    }
+    pa_expect_ch(')');
+    return ty;
+}
+
+/* 块作用域里才允许 VLA：函数形参表里 `char a[n]` 是指针，不是新分配 */
+static int PA_VLA_OK;
+
+/* `[` 到这里为止是不是 VLA：括号里出现局部变量/形参就是运行期长度。
+ * 常量表达式里不可能有局部变量，所以这个判断不会把常量数组误判成 VLA。
+ * `sizeof(x)` 里出现局部变量是唯一的反例——它会按 VLA 处理，分配同样大小，
+ * 语义仍然对，只是 `sizeof` 会退化成指针宽度。 */
+static int pa_bracket_is_vla_at(int base)
+{
+    int i = 0;
+    /* 调用点已经吃掉了 `[`，所以一开始就在里面（depth = 1） */
+    int depth = 1;
+
+    for (i = 0; i < 64; i++) {
+        Tok *t = pa_peek(base + i);
+
+        if (!t || t->kind == TK_EOF)
+            return 0;
+        if (t->kind == TK_PUNCT) {
+            if (TOK_EQ(t, "[")) {
+                depth++;
+            } else if (TOK_EQ(t, "]")) {
+                depth--;
+                if (depth == 0)
+                    return 0;
+            } else if (TOK_EQ(t, ";") || TOK_EQ(t, "{") || TOK_EQ(t, "}")) {
+                return 0;
+            }
+            continue;
+        }
+        if (t->kind != TK_IDENT || depth != 1)
+            continue;
+        if (TOK_EQ(t, "sizeof") || TOK_EQ(t, "alignof")
+            || TOK_EQ(t, "_Alignof") || TOK_EQ(t, "__alignof__")) {
+            /* 跳过 sizeof(...)：括号里的局部变量是合法的常量表达式 */
+            Tok *n1 = pa_peek(base + i + 1);
+
+            if (n1 && n1->kind == TK_PUNCT && tok_eq(n1, "(")) {
+                int k = i + 1;
+                int d2 = 0;
+
+                for (; k < 200; k++) {
+                    Tok *tk = pa_peek(base + k);
+
+                    if (!tk || tk->kind == TK_EOF)
+                        return 0;
+                    if (tk->kind == TK_PUNCT && tok_eq(tk, "("))
+                        d2++;
+                    else if (tk->kind == TK_PUNCT && tok_eq(tk, ")")) {
+                        d2--;
+                        if (d2 == 0)
+                            break;
+                    }
+                }
+                i = k;
+            }
+            continue;
+        }
+        if (is_typename_tok(t))
+            continue;
+        {
+            Sym *v = sym_find(tok_data(t), t->len);
+
+            /* c6 的枚举限定名 `Color.RED` 也是常量：两段拼起来再查一次 */
+            if (!v) {
+                Tok *n2 = pa_peek(base + i + 1);
+                Tok *n3 = pa_peek(base + i + 2);
+
+                if (n2 && n2->kind == TK_PUNCT && TOK_EQ(n2, ".") && n3
+                    && n3->kind == TK_IDENT && t->len + n3->len + 2 < 256) {
+                    char qn[256] = {0};
+                    u32 qk = t->len;
+
+                    memcpy(qn, tok_data(t), qk);
+                    qn[qk++] = '.';
+                    memcpy(qn + qk, tok_data(n3), n3->len);
+                    qk += n3->len;
+                    v = sym_find(qn, qk);
+                }
+            }
+            /* 只有枚举常量和常量全局量能出现在常量表达式里，其余都是运行期长度 */
+            if (!v || v->is_func || (v->kind != SC_ENUMC && v->kind != SC_GLOBAL))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* 当前 token 已经在括号里面（`[` 被吃掉了）：`[n]` 里的 n 是不是运行期长度。 */
+static int pa_bracket_is_vla(void)
+{
+    return pa_bracket_is_vla_at(0);
+}
+
+static u32 gen_bin2(u32 a, u32 aty, u8 op, u32 b, u32 bty);
+
+/* dims_apply 的附加输入：每一维在**源码里长什么样**（和 dims[]/dimv[]/dimr[]
+ * 平行）。普通的常量维度只用 dims[] 就够了，但多层 VLA **形参**的 stride 要等
+ * 形参有值以后再算，那时得知道"第 i 维写的是哪个名字"，所以声明处把名字也
+ * 留下来（见 decl_apply_suffix 里填它们的那段）。 */
+static u8 PA_DIMK[16];          /* 0 = 常量，1 = 简单标识符，2 = 其它表达式 */
+static const char *PA_DIMN[16]; /* k == 1：标识符 */
+static u32 PA_DIML[16];         /* k == 1：标识符长度 */
+static u32 PA_DIMC[16];         /* k == 0：常量值 */
+
+/* 一串数组维度 → 类型。全是常量就是普通数组；只要有一维是运行期长度，这个
+ * 对象就是 C99 VLA（`int b[n][m]`）。
+ *
+ * 多维 VLA 的难点是**行 stride 是运行期的**：`b[i]` 不能按 sizeof(元素) 缩放，
+ * 要乘 `m * sizeof(int)`。所以在**声明处**把每一维的 stride 现算成 vreg 记到
+ * 声明符上（vla_str[i] = 跳过第 i 维一个元素的字节数），下标那一段再按它缩放
+ * （见 gen_postfix_ops）。类型本身表示成 k 层指针（`int b[n][m]` → `int **`），
+ * 于是 `b[i]` 的结果就是 `int *`，再 `[j]` 回到普通指针下标，不用再记 stride。
+ *
+ * 一维（nd == 1）保持老表示法不动：类型 = 元素指针，长度是运行期 vreg、
+ * 元素大小是编译期常量，IR_ALLOCA 直接按 `cnt * imm` 开。 */
+static u32 dims_apply(u32 t, Declarator *d, u32 *dims, u32 *dimv, u8 *dimr, int nd)
+{
+    int i = 0;
+    int nrun = 0;
+    int npar = 0;
+
+    for (i = 0; i < nd; i++) {
+        if (dimr[i] == 1)
+            nrun++;
+        else if (dimr[i] == 2)
+            npar++;
+    }
+    /* 指向变长数组的指针（`int (*p)[m]`、`int (*p)[n][m]`）：运行期 stride 得
+     * 跟着**这个指针**走，类型里没有地方放它（c6c 的类型是静态 id）。以前这条
+     * 会静默按 `sizeof(元素)` 缩放，`p[i][j]` 读出来是垃圾；与其算错，不如说清。
+     * 多维 VLA 本身请写成 `int a[n][m]` 这种"数组形参"形式（那条现在支持）。 */
+    /* 只有"括号声明符 + 有指针层"才是"指向数组的指针"（`int (*p)[m]`）。
+     * `void *addr[count]` 是**指针数组**：ptr_depth 也是 1，但数组本身是对象、
+     * 元素才是指针，那条路是支持的一维 VLA（tcc tests2/79_vla_continue 就是它）。 */
+    if (d && d->paren && d->ptr_depth > 0 && (nrun > 0 || npar > 0)) {
+        pa_error("暂不支持指向变长数组的指针（`int (*p)[m]`）：运行期 stride 没有"
+                 "地方放；请写成数组形参 `int p[][m]`、或自己按 `p[i * m + j]` 算");
+    }
+    /* 多维 VLA 形参：`int a[n][m]`。形参表里 n/m 还没有值、槽也还没建，这里
+     * **算不出**行 stride，所以一条 IR 都不发——只把形状（每一维是常量还是哪个
+     * 名字）记到声明符上，等 pa_func_def 绑帧时在函数入口现算（见
+     * pa_vla_param_prep）。类型表示成和块作用域多维 VLA 一样的 k 层指针
+     * （`int a[n][m]` → `int **`），于是 `a[i][j]` 直接走 gen_postfix_ops 里
+     * 现成的多维 VLA 下标逻辑，三个后端一行都不用改。
+     * 一维 `int a[n]` 不用 stride，仍然落到下面的普通常量数组那条路。 */
+    if (nrun == 0 && npar > 0 && nd > 1 && d) {
+        int okk = 1;
+
+        if (nd > 8) {
+            /* pvla.k[] 只有 8 格（真要有 9 维再改，现在报清楚） */
+            pa_error("多维 VLA 形参最多 8 维");
+            okk = 0;
+        }
+        /* 只有**内层**维度的长度会进 stride：stride[nd-2] = len[nd-1] * sizeof(T)，
+         * stride[i] = len[i+1] * stride[i+1]。最外层那一维（len[0]）除了 sizeof
+         * 之外没有任何用处，而形参的 sizeof 是"指针大小"，本来就不用它——所以
+         * `int a[n + 1][m]` 这种最外层写表达式的形式放行，内层只收常量/形参名。 */
+        for (i = 1; okk && i < nd; i++) {
+            if (PA_DIMK[i] > 1) {
+                pa_error("多维 VLA 形参：内层维度只支持常量或形参名"
+                         "（`int a[n][m]`、`int a[n][5]`），不支持复合表达式");
+                okk = 0;
+            }
+        }
+        if (okk) {
+            d->pvla.nd = (u8)nd;
+            d->pvla.esz = ty_size(t) ? ty_size(t) : 1;
+            for (i = 0; i < nd && i < 8; i++) {
+                d->pvla.k[i] = PA_DIMK[i] > 1 ? 2 : PA_DIMK[i];
+                d->pvla.c[i] = PA_DIMC[i];
+                d->pvla.nm[i] = PA_DIMN[i];
+                d->pvla.nl[i] = PA_DIML[i];
+            }
+        }
+        for (i = 0; i < nd; i++)
+            t = ty_ptr(t);
+        return t;
+    }
+    if (nrun == 0) {
+        /* 普通常量数组。`[` 空着的维度是 0（不完整类型），照原样留着。 */
+        while (nd > 0)
+            t = ty_array(t, dims[--nd]);
+        return t;
+    }
+    if (nd > 8) {
+        /* vla_str[] 只有 8 格（真要有 9 维 VLA 再改，现在报清楚） */
+        pa_error("多维变长数组最多 8 维");
+        while (nd > 0)
+            t = ty_array(t, 0);
+        return t;
+    }
+    if (!d) {
+        /* 抽象声明符（`sizeof(int[n])`）：没有对象可分配，类型表达不了运行期
+         * 长度，按不完整数组处理——和以前一样，别在这儿发 stride 的 IR。 */
+        while (nd > 0)
+            t = ty_array(t, 0);
+        return t;
+    }
+    if (nd == 1) {
+        /* 一维 VLA：老路一个字都没改 */
+        d->vla = 1;
+        d->vla_cnt = dimv[0];
+        d->vla_esz = ty_size(t) ? ty_size(t) : 1;
+        d->vla_nd = 1;
+        d->vla_multi = 0;
+        return ty_ptr(t);
+    }
+    {
+        u32 esz = ty_size(t) ? ty_size(t) : 1;
+        u32 lenv[16] = {0};
+        u32 acc = 0;
+        u32 total = 0;
+
+        /* 每维长度都做成 vreg（常量也发一条 CONST）：stride 从最内层往外乘，
+         *   stride[nd-1] = sizeof(T)（编译期常量）
+         *   stride[i]    = len[i+1] * stride[i+1]
+         * 最内层那一维不用 stride（下标直接按元素大小缩放）。 */
+        for (i = 0; i < nd; i++) {
+            if (dimr[i] == 1) {
+                lenv[i] = dimv[i];
+            } else {
+                lenv[i] = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CONST, IRT_U64, lenv[i], 0, 0, 0, dims[i]);
+            }
+        }
+        for (i = nd - 2; i >= 0; i--) {
+            u32 kk = acc;
+
+            if (!kk) {
+                kk = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CONST, IRT_U64, kk, 0, 0, 0, esz);
+            }
+            d->vla_str[i] = gen_bin2(lenv[i + 1], ty_ulong(), IR_MUL, kk, ty_ulong());
+            acc = d->vla_str[i];
+        }
+        total = gen_bin2(lenv[0], ty_ulong(), IR_MUL, d->vla_str[0], ty_ulong());
+        d->vla = 1;
+        d->vla_multi = 1;
+        d->vla_nd = (u8)nd;
+        /* sizeof 要的是整块字节数：cnt * esz = len[0] * stride[0]，正好对 */
+        d->vla_cnt = lenv[0];
+        d->vla_esz = d->vla_str[0];
+        d->vla_bytes = total;
+    }
+    for (i = 0; i < nd; i++)
+        t = ty_ptr(t);
+    return t;
+}
+
