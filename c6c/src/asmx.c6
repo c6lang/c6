@@ -542,7 +542,7 @@ static int ax_parse_int(const char **q, int *out)
         return 0;
     }
     /* 一元 `!`（逻辑非）：`32*!LSB_CRC` 这种在 crc32-pclmul 的条件宏里 */
-    if (*p == '!' && (p + 1 >= q || p[1] != '=')) {
+    if (*p == '!' && (p + 1 >= (const char *)q || p[1] != '=')) {
         const char *r = p + 1;
         int inner = 0;
 
@@ -628,7 +628,7 @@ static int ax_parse_int(const char **q, int *out)
             u32 k = 0;
             const char *r = p;
 
-            while (r < q && k + 1 < sizeof(nm)
+            while (r < (const char *)q && k + 1 < sizeof(nm)
                    && ((*r >= 'a' && *r <= 'z') || (*r >= 'A' && *r <= 'Z')
                        || (*r >= '0' && *r <= '9') || *r == '_' || *r == '$'
                        || *r == '.'))

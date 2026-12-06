@@ -1948,7 +1948,11 @@ static void obj_write(const char *path)
             info = OBJ_SEC_PERCPU;
             align = 8;
             ent = 24;
-            if (!sz) ty = 0;    /* 空段发成 NULL，和别处一致 */
+            if (!sz) {
+                ty = 0;         /* 空段发成 NULL，和别处一致 */
+                link = 0;       /* NULL 段的 sh_link / sh_info 必须是 0，否则 readelf 告警 */
+                info = 0;
+            }
         } else if (i == OBJ_SEC_PERCPU) {
             ty = OBJ_SHT_PROGBITS;
             flags = OBJ_SHF_ALLOC | OBJ_SHF_WRITE;

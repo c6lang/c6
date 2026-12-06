@@ -2333,10 +2333,17 @@ static u32 parse_enum_spec(void)
             u32 jA = 0;
 
             if (mpA) {
-                for (jA = 0; mpA[jA] && wA + 2 < 300; jA++)
+                /* 容量判断一律写成"剩余容量 vs sizeof(qA)"，不写 `wA + N < K`：
+                 * wA 是 u32，`wA + N` 可能回绕，gcc 因此证不出下标有界
+                 * （-Wstringop-overflow）。阈值 298/299 等于原来的
+                 * `wA + 2 < 300` / `wA + 1 < 300`。 */
+                for (jA = 0; mpA[jA] && wA < sizeof(qA) - 22; jA++)
                     if (mpA[jA] == '.') { qA[wA++] = '_'; qA[wA++] = '_'; }
-                    else if (wA + 1 < 300) qA[wA++] = mpA[jA];
-                qA[wA++] = '_'; qA[wA++] = '_';
+                    else if (wA < sizeof(qA) - 21) qA[wA++] = mpA[jA];
+                if (wA <= sizeof(qA) - 3) {
+                    qA[wA++] = '_';
+                    qA[wA++] = '_';
+                }
                 if (wA + k < 316) {
                     Sym *sqA = NULL;
 
