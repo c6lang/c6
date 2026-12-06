@@ -1,0 +1,2117 @@
+/* parse_const.c6 —— 由 parse.c6（28,889 行）拆出的第 4 段，原文件行 2982–5095。
+ * 内容：vreg 编译期常量值 / async 状态机 / 字面量解码 / 常量表达式。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+/* ---------- 每个 vreg 的"编译期整型常量值" ----------
+ * 只为一件事：**空指针常量**的判定。C11 6.3.2.3p3 说的是"值为 0 的整型
+ * **常量表达式**"，不是"字面量 0"；`(void *)((long)(x) * 0l)` 里的
+ * `(long)(x) * 0l` 在 x 是常量时值是 0 的 ICE，整个转换就是空指针常量。
+ * 内核 include/linux/compiler.h:347 的 `__is_constexpr()` 整条靠这条规则
+ * 区分"编译期常量"和"运行期值"：
+ *     sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8))
+ * 常量 x 时三元式两半是 int* / 空指针常量 → 结果 int* → 相等 → 1；
+ * 非常量 x 时那半是 void* → 不等 → 0。只认字面量 0 的话它恒为 0，
+ * 于是内核 overflow.h 的 struct_size() 一律走运行期的 size_add() 分支，
+ * 而 DEFINE_FLEX() 把它用在**数组维度**上就直接编不过
+ * （fs/ext4/mballoc.c、fs/notify/fdinfo.c 实测）。
+ *
+ * 表按 vreg 编号索引，每进一个函数换一代（CV_CUR），不用清表。 */
+static u32 *CV_GEN;
+static u64 *CV_VAL;
+static u32 CV_CAP;
+static u32 CV_CUR = 1;
+
+static void cv_next(void) { CV_CUR++; }
+
+/* 收窄到 ty 的位宽并做符号扩展：槽里的值按类型规范化，和 gen_int_lit 一致 */
+static u64 cv_fit(u64 v, u32 ty)
+{
+    u32 sz = ty_size(ty);
+    u32 bits = 0;
+    u64 mask = 0;
+
+    if (sz >= 8 || sz == 0)
+        return v;
+    bits = sz * 8;
+    mask = ((u64)1 << bits) - 1;
+    v &= mask;
+    if (ty_is_signed(ty) && ((v >> (bits - 1)) & 1))
+        v |= ~mask;
+    return v;
+}
+
+static void cv_set(u32 v, u64 val)
+{
+    if (v >= CV_CAP) {
+        u32 ncap = CV_CAP ? CV_CAP : 256;
+        u32 *ng = NULL;
+        u64 *nv = NULL;
+        u32 i = 0;
+
+        while (ncap <= v)
+            ncap *= 2;
+        ng = arena_zalloc(&A_main, (size_t)ncap * sizeof(u32));
+        nv = arena_zalloc(&A_main, (size_t)ncap * sizeof(u64));
+        for (i = 0; i < CV_CAP; i++) {
+            ng[i] = CV_GEN[i];
+            nv[i] = CV_VAL[i];
+        }
+        CV_GEN = ng;
+        CV_VAL = nv;
+        CV_CAP = ncap;
+    }
+    CV_GEN[v] = CV_CUR;
+    CV_VAL[v] = val;
+}
+
+static int cv_get(u32 v, u64 *out)
+{
+    if (v >= CV_CAP || CV_GEN[v] != CV_CUR)
+        return 0;
+    *out = CV_VAL[v];
+    return 1;
+}
+
+/* 折一个整数二元运算。做不出来（除/模零、移位越界、不支持的操作）就返回 0，
+ * 调用方按"这不是常量"处理——保守的方向永远是安全的。 */
+static int cv_fold(u8 op, u64 a, u64 b, u32 ty, u64 *out)
+{
+    int sg = ty_is_signed(ty);
+
+    switch (op) {
+    case IR_ADD: *out = a + b; return 1;
+    case IR_SUB: *out = a - b; return 1;
+    case IR_MUL: *out = a * b; return 1;
+    case IR_AND: *out = a & b; return 1;
+    case IR_OR:  *out = a | b; return 1;
+    case IR_XOR: *out = a ^ b; return 1;
+    case IR_SHL: if (b >= 64) return 0; *out = a << b; return 1;
+    case IR_SHR: if (b >= 64) return 0; *out = a >> b; return 1;
+    case IR_SAR: if (b >= 64) return 0;
+                 *out = sg ? (u64)((i64)a >> b) : (a >> b); return 1;
+    case IR_DIV: if (b == 0) return 0; *out = sg ? (u64)((i64)a / (i64)b) : (a / b);
+                 return 1;
+    case IR_UDIV: if (b == 0) return 0; *out = a / b; return 1;
+    case IR_MOD: if (b == 0) return 0; *out = sg ? (u64)((i64)a % (i64)b) : (a % b);
+                 return 1;
+    case IR_UMOD: if (b == 0) return 0; *out = a % b; return 1;
+    default: return 0;
+    }
+}
+/* 刚解析的类型名里出现过 const/volatile/restrict（c6c 不把限定符放进类型 id） */
+static int SAW_TYPE_QUAL;
+static int CAST_QUAL;       /* 当前这个强转的类型名里带限定符 */
+static int PA_FALLIBLE;
+static int PA_IN_DROP;      /* 正在生成析构函数体（`drop`），不能挂起/失败 */
+static int CUR_ASYNC_DEF;   /* 当前函数定义带 `async`（文件作用域登记 drop 时还要看） */
+static int CUR_FALLIBLE;
+
+/* 合成出来的任务结构类型（`struct f_task`）：句柄上的 wait/done/kind/cancel/start
+ * 是内建成员，直接落到 `__c6_co_*`。类型系统里没有"任务"这个叶子类型，
+ * 所以在合成的时候登记一张表。 */
+#define TASK_TY_MAX 256
+static u32 TASK_TY[TASK_TY_MAX];
+static u32 NTASKTY;
+/* 任务体入口处错误标志的快照槽（0 = 没有） */
+static u32 TASK_ERR_SLOT;
+/* 任务结构指针的槽，以及前缀里已经填了几个托管引用 */
+static u32 TASK_SLOT;
+static u32 TASK_MG_N;
+
+static int ty_is_task(u32 ty)
+{
+    u32 i = 0;
+    u32 t = ty_is_ptr(ty) ? ty_target(ty) : ty;
+
+    for (i = 0; i < NTASKTY; i++)
+        if (TASK_TY[i] == t)
+            return 1;
+    return 0;
+}
+
+/* 任务结构的布局是 `{ long kind; T val; }`：kind 在偏移 0，运行时
+ * `__c6_co_wait()` 靠它回报"成功 / 出错"（c6c 没有调度器，任务同步跑完，
+ * 能表达的就这两种状态）。val 的偏移按名字查，别写死。 */
+static u32 task_off(const char *nm, u32 nl)
+{
+    u32 ft = 0;
+    u32 fo = 0;
+
+    if (!CUR_TASK_TY || !agg_find_promoted(CUR_TASK_TY, nm, nl, &ft, &fo))
+        return 0;
+    return fo;
+}
+
+static u32 task_val_off(void)
+{
+    return task_off("val", 3);
+}
+
+/* 托管形参前缀：任务持有每个托管实参的一份引用（body 入口 +1，销毁时 −1）。
+ * 个数不再有上限：m[] 按实际托管形参个数生成（见 task_struct_build），
+ * 填到第几个由任务结构的 nmgd 字段说明。 */
+
+/* 当前 async 函数的任务结构信息（pa_func_def 里填，体里到处用）：
+ *   CUR_TASK_VAL_IDX = val 在成员里的下标（4 + nmgd），mgdst_add 要用；
+ *   CUR_BODY_SYM     = 隐藏符号 `__c6_body_f` 的符号 id（wrapper 引用）；
+ *   CUR_TASK_VAL_OFF = val 的字节偏移（= align8(32 + 8*N)）。
+ * 任务结构 v2 的布局是运行时的契约（设计文档 §2.1/§3）：
+ *   long kind@0; long state@8; long nmgd@16; void *__co@24;
+ *   void *m0..m{N-1}@32; T val@align8(32+8*N)
+ * 老布局把 m0..m3 放在**前面**且写死 4 个，超过 4 个托管形参就静默丢引用。 */
+static u32 CUR_TASK_VAL_IDX;
+static u32 CUR_TASK_VAL_OFF;
+static u32 CUR_BODY_SYM;
+
+/* 这个 async 函数体里出现过的恢复站点号（按出现顺序）。恢复分发要逐站点
+ * 比 resume 再跳过去，所以站点表是**按需增长**的，没有固定上限。 */
+static u32 *ASYNC_SITE;
+static u32 NASYNC_SITE;
+static u32 ASYNC_SITE_CAP;
+
+/* 任务结构体的合成：定义处（pa_func_def）和跨 TU 的原型处
+ * （pa_async_proto_fix）必须走同一段，否则 val 偏移两边对不上。 */
+static u32 task_struct_build(const char *fnname, u32 fnlen, u32 rty, u32 nmgd)
+{
+    char tnm[300] = {0};
+    char *mnm = NULL;
+    const char *fnm[PA_ARG_MAX + 8] = {0};
+    u32 flen[PA_ARG_MAX + 8] = {0};
+    u32 ftys[PA_ARG_MAX + 8] = {0};
+    u32 n = 0;
+    u32 i = 0;
+    u32 tty = 0;
+    Sym *ts = NULL;
+
+    if (nmgd > PA_ARG_MAX)
+        nmgd = PA_ARG_MAX;
+    memset(fnm, 0, sizeof(fnm));
+    memset(flen, 0, sizeof(flen));
+    memset(ftys, 0, sizeof(ftys));
+    snprintf(tnm, sizeof(tnm), "%.*s_task", (int)fnlen, fnname);
+    fnm[0] = "kind";
+    flen[0] = 4;
+    ftys[0] = ty_long();
+    fnm[1] = "state";
+    flen[1] = 5;
+    ftys[1] = ty_long();
+    fnm[2] = "nmgd";
+    flen[2] = 4;
+    ftys[2] = ty_long();
+    fnm[3] = "__co";
+    flen[3] = 4;
+    ftys[3] = ty_ptr(ty_void());
+    n = 4;
+    if (nmgd) {
+        /* 成员名要活到类型系统查表的时候，放 arena 里（每项 8 字节："m" +
+         * 最多 5 位十进制 + 结束符）。 */
+        mnm = arena_alloc(&A_main, (size_t)nmgd * 8);
+        for (i = 0; i < nmgd; i++) {
+            snprintf(mnm + i * 8, 8, "m%u", i);
+            fnm[n] = mnm + i * 8;
+            flen[n] = (u32)strlen(mnm + i * 8);
+            ftys[n] = ty_ptr(ty_void());
+            n++;
+        }
+    }
+    fnm[n] = "val";
+    flen[n] = 3;
+    ftys[n] = rty;
+    n++;
+    tty = ty_agg(ftys, 0, n, 0,
+                 1u + (u32)(sym_hash_str(tnm, (u32)strlen(tnm)) & 0x7FFFFFFFu));
+    agg_names_set(tty, fnm, flen, n);
+    ts = sym_add_tag(tnm, (u32)strlen(tnm), tty);
+    if (ts)
+        ts->val = (i64)tty;
+    return tty;
+}
+
+/* 挂起点之后问一句"正被回卷吗"：是就跳到回卷出口。只有 async 体才有。 */
+static u32 task_get(void);
+static void task_seal(u32 tsk);
+static void defer_run(int from_scope, int on_error);
+
+static void async_unwind_gate(void)
+{
+    u32 uv = 0;
+    u32 z = 0;
+    u32 cc = 0;
+    u32 lclean = 0;
+    u32 cont = 0;
+
+    if (!CUR_TASK_TY)
+        return;
+    uv = irfn_vreg(&FN);
+    {
+        u32 av = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, av, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_unwind_flag"));
+        FN.ops[FN.n - 1].flags = 2;
+        irfn_push(&FN, IR_LOAD, IRT_I64, uv, av, 0, 0, 0);
+    }
+    z = irfn_vreg(&FN);
+    cc = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, z, 0, 0, 0, 0);
+    irfn_push(&FN, IR_CMP, IRT_I64, cc, uv, z, 0, 0);
+    FN.ops[FN.n - 1].flags = (u8)IRCC_NE;
+    lclean = irfn_label(&FN);
+    cont = irfn_label(&FN);
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, cc, lclean, cont, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lclean, 0, 0, 0);
+    /* 回卷：就地收尾——把**此刻**还登记着的清理体（defer、errdefer、托管
+     * 局部量）逆序跑掉，任务按失败结，然后直接返回。放在挂起点原地而不是跳到
+     * 函数末尾，是因为块的清理代码就发在块尾，跳过去会把它整个跳过
+     * （errdefer 就丢了）。 */
+    {
+        u32 dt = 0;
+
+        defer_run(1, 1);
+        dt = task_get();
+        task_seal(dt);
+        irfn_push(&FN, IR_RET, IRT_PTR, 0, dt, 0, 0, 0);
+    }
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, cont, 0, 0, 0);
+}
+
+static u32 task_get(void)
+{
+    u32 a = irfn_vreg(&FN);
+    u32 t = irfn_vreg(&FN);
+
+    irfn_push(&FN, IR_ADDR, IRT_PTR, a, 0, 0, 0, X64_SLOT(TASK_SLOT));
+    irfn_push(&FN, IR_LOAD, IRT_PTR, t, a, 0, 0, 0);
+    return t;
+}
+
+/* 收尾：把"这次是不是失败"和"任务结束了"交给运行时。
+ *
+ * 失败判据是"现在的错误标志 != 进入任务体时的标志"——创建任务的人手上可能已经
+ * 带着一个待处理的错误（前一次调用留下的），那不能算到这个任务头上
+ * （tests/task_method.c6 "成功的任务与失败的任务相邻" 就是这条）。
+ * 写 kind/state 是运行时的契约（设计文档 §3 的 __c6_co_finish），编译器不再
+ * 自己算任务结构的固定偏移；记完之后把标志清掉：错误已经搬到任务里了。 */
+static void task_seal(u32 tsk)
+{
+    u32 f = 0;
+    u32 a = 0;
+    u32 e = 0;
+    u32 c = 0;
+
+    if (CUR_FALLIBLE) {
+        f = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_I64, f, 0, 0, 0,
+                  x64_sym(&X64, "__tcc_err_flag_get"));
+        FN.ops[FN.n - 1].narg = 0;
+        if (TASK_ERR_SLOT) {
+            a = irfn_vreg(&FN);
+            e = irfn_vreg(&FN);
+            c = irfn_vreg(&FN);
+            irfn_push(&FN, IR_ADDR, IRT_PTR, a, 0, 0, 0, X64_SLOT(TASK_ERR_SLOT));
+            irfn_push(&FN, IR_LOAD, IRT_I64, e, a, 0, 0, 0);
+            irfn_push(&FN, IR_CMP, IRT_I64, c, f, e, 0, 0);
+            FN.ops[FN.n - 1].flags = (u8)IRCC_NE;
+            f = c;
+        }
+    } else {
+        f = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, f, 0, 0, 0, 0);
+    }
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, tsk, 0, 0, 0);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, f, 0, 0, 1);
+    {
+        u32 z = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_finish"));
+        FN.ops[FN.n - 1].narg = 2;
+    }
+    if (CUR_FALLIBLE && TASK_ERR_SLOT) {
+        u32 z = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+                  x64_sym(&X64, "__tcc_err_clear"));
+        FN.ops[FN.n - 1].narg = 0;
+    }
+}
+
+/* ---------- async 状态机：恢复站点 / 挂起出口（设计文档 §2.3-§2.5） ----------
+ *
+ * 挂起 = body 直接 return（任务结构的 state 不写，运行期看到 C6Co 里 resume
+ * 有效就保持挂起）。恢复 = 序言的 `jne Ldispatch` → `__c6_co_restore` → 逐站点
+ * 比 resume → 跳到那个站点的标签。站点号是**函数内唯一**的标签号，由
+ * async_site_add 按出现顺序登记，body 末尾统一发分发链。 */
+
+#define ASYNC_RSV_SLOTS 4   /* 槽0 task / 槽1 frame / 槽2 resume / 槽3 saved rsp */
+
+static void async_site_reset(void)
+{
+    NASYNC_SITE = 0;
+}
+
+static void async_site_add(u32 lbl)
+{
+    if (NASYNC_SITE >= ASYNC_SITE_CAP) {
+        u32 nc = ASYNC_SITE_CAP ? ASYNC_SITE_CAP * 2 : 64;
+        u32 *np = (u32 *)malloc((size_t)nc * sizeof(u32));
+
+        if (!np)
+            return;
+        if (NASYNC_SITE)
+            memcpy(np, ASYNC_SITE, (size_t)NASYNC_SITE * sizeof(u32));
+        if (ASYNC_SITE)
+            free(ASYNC_SITE);
+        ASYNC_SITE = np;
+        ASYNC_SITE_CAP = nc;
+    }
+    ASYNC_SITE[NASYNC_SITE++] = lbl;
+}
+
+/* 起点闸门：参数绑定、托管实参 retain 都做完了，先把句柄交回创建者。
+ * `co f()` 由运行期按 run=1 直接放行（gate2 返回 0）。
+ *   if (__c6_co_gate2(task, SITE)) return;   // 挂起出口，不 seal
+ * SITE:
+ *   unwind_gate();                            // 恢复后照常检查回卷
+ * 闸门本身是一个恢复站点，所以也要进站点表。 */
+static void async_gate(void)
+{
+    u32 taskv = task_get();
+    u32 site = irfn_label(&FN);
+    u32 g = 0;
+    u32 lsus = 0;
+    u32 lcont = 0;
+    u32 cv = 0;
+
+    async_site_add(site);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    cv = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, cv, 0, 0, 0, site);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, cv, 0, 0, 1);
+    g = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_I64, g, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_gate2"));
+    FN.ops[FN.n - 1].narg = 2;
+    lsus = irfn_label(&FN);
+    lcont = irfn_label(&FN);
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, g, lsus, lcont, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lsus, 0, 0, 0);
+    irfn_push(&FN, IR_RET, IRT_VOID, 0, 0, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, site, 0, 0, 0);
+    async_unwind_gate();
+}
+
+/* 挂起出口：记下恢复站点和挂起种类，然后 return。
+ * kind 是运行期私有值（1 = 等 fd，2 = 等子任务），对外 kind 仍然只有 0/1。 */
+static void async_suspend(u32 taskv, u32 kind, u32 site)
+{
+    u32 c = 0;
+    u32 z = 0;
+
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    c = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, kind);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 1);
+    c = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, site);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 2);
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_suspend"));
+    FN.ops[FN.n - 1].narg = 3;
+    irfn_push(&FN, IR_RET, IRT_VOID, 0, 0, 0, 0, 0);
+}
+
+/* `await c6_io(fd, ev)`：登记 + 挂起一次完成，恢复后取 rev（存在 FN.async_rev，
+ * 由 `__c6_co_restore` 的返回值直接给出）。
+ * 返回 rev（c6 口径：1 可读 / 2 可写 / 3 HUP/ERR）。 */
+static u32 async_io_wait(u32 fd, u32 ev)
+{
+    u32 taskv = task_get();
+    u32 site = 0;
+    u32 z = 0;
+    u32 cv = 0;
+
+    site = irfn_label(&FN);
+    async_site_add(site);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, fd, 0, 0, 1);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, ev, 0, 0, 2);
+    cv = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, cv, 0, 0, 0, site);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, cv, 0, 0, 3);
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_io_wait"));
+    FN.ops[FN.n - 1].narg = 4;
+    irfn_push(&FN, IR_RET, IRT_VOID, 0, 0, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, site, 0, 0, 0);
+    async_unwind_gate();
+    return FN.async_rev;
+}
+
+/* `await child`：孩子没结束就挂起父任务，孩子在调度器下钻时继续跑。
+ * 恢复后（或本来就已完成）照常检查回卷；值由调用处读 `child->val`。 */
+static void async_child_wait(u32 taskv, u32 child)
+{
+    u32 need = 0;
+    u32 lneed = 0;
+    u32 lcont = 0;
+    u32 site = 0;
+
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, child, 0, 0, 0);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 1);
+    need = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_I64, need, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_await2"));
+    FN.ops[FN.n - 1].narg = 2;
+    lneed = irfn_label(&FN);
+    lcont = irfn_label(&FN);
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, need, lneed, lcont, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lneed, 0, 0, 0);
+    site = irfn_label(&FN);
+    async_site_add(site);
+    async_suspend(taskv, 2, site);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, site, 0, 0, 0);
+    async_unwind_gate();
+}
+
+/* 恢复分发（body 末尾，只由序言的 `jne Ldispatch` 进入）：
+ *   __c6_co_restore(task);
+ *   if (resume == site) goto Lsite;   // 逐站点
+ *   __c6_co_finish(task, ABORT);      // 站点号对不上：任务按失败回卷
+ *   return;
+ * 注意：这段和正常出口之间没有 IR 跳转边，IR 层的可达性分析会把它当死代码
+ * （见 ir.c6 里 is_async_body 的例外）。 */
+static void async_body_dispatch(void)
+{
+    u32 taskv = 0;
+    u32 z = 0;
+    u32 ra = 0;
+    u32 rv = 0;
+    u32 i = 0;
+
+    /* 标签必须在所有"取 task 指针"的 op **之前**发：序言的 jne 直接跳到这里，
+     * 跳过的那些 op 不会执行，槽里的值也就是旧的（踩过：task_get 发在标签
+     * 前，恢复路径把垃圾当 task 传给 __c6_co_restore）。 */
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, FN.async_dispatch, 0, 0, 0);
+    taskv = task_get();
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    if (!FN.async_rev)
+        FN.async_rev = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_I64, FN.async_rev, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_restore"));
+    FN.ops[FN.n - 1].narg = 1;
+    ra = irfn_vreg(&FN);
+    rv = irfn_vreg(&FN);
+    irfn_push(&FN, IR_ADDR, IRT_PTR, ra, 0, 0, 0, X64_SLOT(2));
+    irfn_push(&FN, IR_LOAD, IRT_I64, rv, ra, 0, 0, 0);
+    for (i = 0; i < NASYNC_SITE; i++) {
+        u32 sv = irfn_vreg(&FN);
+        u32 cc = irfn_vreg(&FN);
+        u32 nx = irfn_label(&FN);
+
+        irfn_push(&FN, IR_CONST, IRT_U64, sv, 0, 0, 0, ASYNC_SITE[i]);
+        irfn_push(&FN, IR_CMP, IRT_I64, cc, rv, sv, 0, 0);
+        FN.ops[FN.n - 1].flags = (u8)IRCC_EQ;
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, cc, ASYNC_SITE[i], nx, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, nx, 0, 0, 0);
+    }
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 0);
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, z, 0, 0, 0, 4 /* C6_CO2_K_ABORT */);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, z, 0, 0, 1);
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_VOID, z, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_finish"));
+    FN.ops[FN.n - 1].narg = 2;
+    irfn_push(&FN, IR_RET, IRT_VOID, 0, 0, 0, 0, 0);
+}
+static u32 NSTATIC;
+/* `extern __thread` 的引用表：偏移要等所有 TU 解析完（tls_finish）才知道，
+ * 先记下来，那时把值写进各自的 tls_slot。 */
+#define TLS_REF_MAX 256
+static Sym *TLS_REF[TLS_REF_MAX];
+static u32 NTLS_REF;
+/* 某个 `extern __thread` 到最后都没人定义：报一条"未定义的符号"，不写产物 */
+static int PA_LINK_UNDEF;      /* 有符号到最后没定义：不写产物 */
+/* 刚扫到 `__attribute__((packed))`（由 parse_agg_spec 取走并作用到那个结构体） */
+static int SAW_PACKED;
+/* 结构体嵌套时 TY_PACK 的存档栈（每个 parse_agg_spec 进体前压、出体后弹） */
+static int PACK_SAVE[32];
+static int NPACK_SAVE;
+static int SAW_ALIGN;
+static int ALIGN_SAVE[32];
+/* 文件作用域声明符尾部的 `__aligned(N)`（如内核 __page_aligned_bss）：
+ * skip_attributes 把它记进 SAW_ALIGN，gen_decl_from_spec 在 parse_declarator
+ * 返回后抄到这里，由 gen_one_global 消费。以前全局量的 data_alloc 只用类型的
+ * 自然对齐、忽略这个属性——内核 `static pte_t bm_pte[] __page_aligned_bss`
+ * 被放到页内偏移 0x310，而页表按页基址寻址，PTE 落进错误的页 → 早期 #PF。 */
+static int DECL_ALIGN_REQ;
+/* .o 里 .data 段的 sh_addralign：取所有全局量对齐要求的最大值，obj.c6 用它
+ * 写段头，保证链接器把段放到满足对齐的地址。 */
+static u32 GLOB_MAX_ALIGN = 8;
+
+/* 只看类型时（模板实参 `Vect@int v;` 里的 `int`）不要把后面的标识符
+ * 当成声明符的名字吃掉。 */
+static int PA_NO_NAME;
+/* 解析模板**类型实参**时置上：此时不能把后面的 `[:]` 当成切片后缀
+ * （`V@int[:] s` 里那个 `[:]` 属于外层声明，不是实参）。 */
+static int PA_TYPE_ATOM;
+
+/* __attribute__((constructor)) 收集表：进程入口在 main 之前按序调用 */
+/* c6 的 `test "名字" { … }` 块：编成一个 int(void) 函数，失败返回非 0。
+ * 名字进表里，-test / 合成的测试入口按顺序调用。 */
+static u32 TESTS[512];
+static const char *TEST_NAMES[512];    /* "test:描述"（旧版 FAIL 行用） */
+static const char *TEST_DESCS[512];    /* 只有描述：-test 的 PASS/FAIL/过滤用 */
+static u32 NTESTS;
+
+static u32 CTORS[256];
+static u32 NCTOR;
+static int SAW_CTOR;
+/* `__attribute__((weak))` / `__weak`（内核里 __weak 宏展开成前者）：符号绑定
+ * 走 STB_WEAK，链接器允许被同名的强定义覆盖。内核大量 __weak 默认实现
+ * （fork.c/panic.c/cpu.c），不认它就会和 arch/x86 的真实定义 multiple definition。 */
+static int SAW_WEAK;
+/* __attribute__((destructor))：main 返回之后按**逆序**调用 */
+static u32 DTORS[256];
+static u32 NDTOR;
+static int SAW_DTOR;
+/* 成员/声明里刚见过 enum 说明符：枚举位域要按零扩展（tcc 的约定） */
+static int PA_SAW_ENUM;
+/* -fsyntax-only：完整跑前端，但既不要求 main 也不写输出 */
+static int PA_SYNTAX_ONLY;
+/* -run：输出只是临时 ELF，别把临时文件名报出来（main.c6 里置 1） */
+static int PA_QUIET_OUT;
+/* -test：跑 test 块、不跑用户 main（和 tcc 的 -test 同语义、同输出协议）。
+ * PA_TEST_FILTER 是 -test-filter 给的子串，NULL/空串表示全跑。 */
+static int PA_TEST_MODE;
+static const char *PA_TEST_FILTER;
+
+void pa_set_test_mode(const char *filter)
+{
+    PA_TEST_MODE = 1;
+    PA_TEST_FILTER = filter;
+}
+
+/* 吞掉多余的初始化器元素：跳到 depth 0 处的 ',' 或 '}'（都不吃掉） */
+static void skip_init_list(void)
+{
+    int depth = 0;
+    int n = 0;
+
+    while (pa_cur()->kind != TK_EOF && n < 100000) {
+        Tok *t = pa_cur();
+
+        if (depth == 0 && t->kind == TK_PUNCT && TOK_EQ(t, "}"))
+            return;      /* 跳过剩下所有多余元素，停在收尾的 '}' 前 */
+        if (t->kind == TK_PUNCT) {
+            if (TOK_EQ(t, "{"))
+                depth++;
+            else if (TOK_EQ(t, "}"))
+                depth--;
+        }
+        pa_advance();
+        n++;
+    }
+}
+
+
+/* ---------- 字面量解码 ----------
+ * 数字：支持 0x/0b/0 前缀与 u/l 后缀（strtoull 不认 0b）。
+ * 字符/字符串：完整的转义处理（八进制 1~3 位、\x 十六进制、常见字母转义）。 */
+static u64 int_lit_val(const char *s, u32 len)
+{
+    u64 v = 0;
+    u32 i = 0;
+
+    if (len >= 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
+        for (i = 2; i < len; i++) {
+            if (s[i] == '0' || s[i] == '1')
+                v = v * 2 + (u64)(s[i] - '0');
+            else
+                break;
+        }
+        return v;
+    }
+    return (u64)strtoull(s, NULL, 0);
+}
+
+static int hex_val(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* 解码一个转义序列：*pp 指向反斜杠之后，返回字节值并推进 *pp。 */
+/* 上一次 esc_decode 解出来的是不是**码点**（`\uXXXX` / `\UXXXXXXXX`）。
+ * `\x41` / `\101` 是**字节**转义，值 >= 0x80 也只能写进一个字节——把它们
+ * 当码点再 UTF-8 编码会把 `"\xde"` 变成两个字节（踩过：std/encoding/hexdump
+ * 的用例就是拿它拼二进制数据，结果 0xde 变成了 0xc3 0x9e）。 */
+static int ESC_IS_UCN;
+
+static u32 esc_decode(const char **pp, const char *end)
+{
+    const char *p = *pp;
+    u32 v = 0;
+
+    ESC_IS_UCN = 0;
+    if (p >= end)
+        return 0;
+    switch (*p) {
+    case 'n': *pp = p + 1; return 10;
+    case 't': *pp = p + 1; return 9;
+    case 'r': *pp = p + 1; return 13;
+    case 'a': *pp = p + 1; return 7;
+    case 'b': *pp = p + 1; return 8;
+    case 'f': *pp = p + 1; return 12;
+    case 'v': *pp = p + 1; return 11;
+    case 'e': *pp = p + 1; return 27;
+    case 'u':
+    case 'U': {
+        /* 通用字符名：\uXXXX（4 位）/ \UXXXXXXXX（8 位）→ 码点 */
+        int want = (*p == 'u') ? 4 : 8;
+        int k = 0;
+
+        ESC_IS_UCN = 1;
+
+        p++;
+        for (k = 0; k < want && p < end && hex_val((u8)*p) >= 0; k++) {
+            v = v * 16 + (u32)hex_val((u8)*p);
+            p++;
+        }
+        *pp = p;
+        return v;
+    }
+    case 'x': {
+        int k = 0;
+
+        p++;
+        while (p < end && hex_val((u8)*p) >= 0) {
+            v = v * 16 + (u32)hex_val((u8)*p);
+            p++;
+            k++;
+        }
+        (void)k;
+        *pp = p;
+        return v;
+    }
+    default:
+        break;
+    }
+    if (*p >= '0' && *p <= '7') {
+        int k = 0;
+
+        while (k < 3 && p < end && *p >= '0' && *p <= '7') {
+            v = v * 8 + (u32)(*p - '0');
+            p++;
+            k++;
+        }
+        *pp = p;
+        return v;
+    }
+    *pp = p + 1;
+    return (u32)(u8)*p;
+}
+
+/* 字符串字面量的**解码后字节数**（窄串口径，和 emit_string_literal_run /
+ * sizeof("…") 完全一致）。`__builtin_strlen("a\nb")` 要数 3 字节，不能数
+ * token 里 "\\n" 的 4 个字符——内核 moduleparam.h 的 MODULE_INFO 断言
+ * `sizeof(info)-1 == __builtin_strlen(info)` 遇到带转义的模块描述就假失败
+ * （drivers/ata/ahci.c 等 8 个 TU）。 walks 一遍 esc_decode，窄串非 ASCII
+ * 码点按 UTF-8 重新编码，正好对上发射器。 */
+static u32 str_lit_byte_len(Tok *t)
+{
+    const char *s = tok_data(t);
+    const char *end = s + t->len;
+    const char *base = s;
+    u32 n = 0;
+    int kind = 0;
+
+    while (s < end && *s != '"')
+        s++;                                   /* 跳 L/u/U/u8 前缀 */
+    if (s < end) {
+        u32 pre = (u32)(s - base);
+
+        if (pre > 0 && !(pre == 2 && base[0] == 'u' && base[1] == '8'))
+            kind = (base[0] == 'u') ? 2 : 4;
+        s++;
+    }
+    while (s + 1 < end) {
+        u32 ch = 0;
+        int ucn = 0;
+        int utf8 = 0;
+
+        if (*s == '\\') {
+            const char *p = s + 1;
+
+            ch = esc_decode(&p, end);
+            ucn = ESC_IS_UCN;
+            s = p;
+        } else {
+            ch = (u32)(u8)*s;
+            s++;
+            if (ch >= 0xC0) {                  /* 源码里的 UTF-8 多字节序列 */
+                u32 need = (ch >= 0xF0) ? 3 : (ch >= 0xE0) ? 2 : 1;
+                u32 acc = ch & ((need == 2) ? 0x0F : (need == 1) ? 0x1F : 0x07);
+                u32 k = 0;
+
+                for (k = 0; k < need && s < end; k++) {
+                    acc = (acc << 6) | ((u32)(u8)*s & 0x3F);
+                    s++;
+                }
+                ch = acc;
+                utf8 = 1;
+            }
+        }
+        if (kind == 0 && ch == 0)
+            break;                             /* 内嵌 NUL：strlen 到此为止 */
+        if (kind == 0 && (ucn || utf8) && ch >= 0x80) {
+            if (ch < 0x800)
+                n += 2;
+            else if (ch < 0x10000)
+                n += 3;
+            else
+                n += 4;
+        } else {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/* 字符常量：跳过 L/u/U 前缀，按"多字节累积"处理 'ab' 这种写法 */
+static i64 char_lit_val(Tok *t)
+{
+    const char *s = tok_data(t);
+    const char *end = s + t->len;
+    i64 v = 0;
+    int nch = 0;
+
+    while (s < end && *s != '\'')
+        s++;
+    if (s < end)
+        s++;
+    if (end > s && end[-1] == '\'')
+        end--;
+    while (s < end) {
+        u32 ch = 0;
+
+        if (*s == '\\') {
+            s++;
+            ch = esc_decode(&s, end);
+        } else {
+            ch = (u32)(u8)*s;
+            s++;
+        }
+        v = (v << 8) | (i64)(ch & 0xFF);
+        nch++;
+    }
+    /* C99 6.4.4.4p10：单字符常量的值就是"那个字符按 `char` 解释再转 int"。
+     * c6c 的 char 是 signed，所以 `'\377'` 是 -1（gcc 也是），不是 255。
+     * 多字符常量是实现定义（`'ab'` = 0x6162，和 gcc 一致），不动。 */
+    if (nch == 1 && (v & 0x80))
+        v = (i64)(signed char)(u8)(v & 0xFF);
+    return v;
+}
+
+/* ---------- 编译期常量表达式 ----------
+ * 数组长度、枚举值、位域宽度、case 标签、全局初始化器都要在**解析期**求值。
+ * 这里走一条独立的递归下降，只做整数运算（不产生 IR）。 */
+static i64 const_expr(void);
+static i64 const_cast_to(i64 v, u32 ty);
+/* 上一次 str_lit_data() 写出的字节/码元数、以及元素宽度（1 = char、
+ * 2 = u""、4 = L""）。常量层的 `sizeof("…")` 要用它们：`sizeof("abc")` 是 4，
+ * `sizeof(L"abc")` 是 16。定义在 str_lit_data() 那一节。 */
+static u32 STR_LIT_N;
+static u32 STR_LIT_ESZ = 1;
+static u32 str_lit_data(void);
+static int CONST_LAX;
+/* 常量求值刚返回的值是**符号下标**（全局量/函数名）而不是整数：
+ * 全局初始化器据此决定要不要生成一条重定位。 */
+static u32 CONST_SYM;
+/* 和 CONST_SYM 一起用：`&sym` / `&sym.member` 是"符号 + 偏移"，偏移放这里。
+ * 0 表示不加（裸符号名的情况）。 */
+static i64 CONST_SYM_ADD;
+/* 枚举措名既是类型名又是常量名。`(CT_STATE_MAX - 1)` 这种写法里，括号
+ * **不是**强制转换——把枚举成员当类型名去 parse_typename，就会在 `-` 上
+ * 报"这里要 ')'"。内核 include/linux/log2.h 的 bits_per() 正好这么用。 */
+static Sym *sym_find(const char *nm, u32 nl);
+static void sa_pending_push(const char *orig, u32 olen, const char *mang);
+static void sa_pending_pop(void);
+static int pa_is_enum_const(Tok *t)
+{
+    Sym *s = 0;
+
+    if (!t || t->kind != TK_IDENT)
+        return 0;
+    s = sym_find(tok_data(t), t->len);
+    return s && s->kind == SC_ENUMC;
+}
+static u32 CONST_TY;      /* const_unary 刚求值的常量类型，供 `~`/`-` 用 */
+static u32 lit_type(u64 v, int uns, int lng, int base);
+static void lit_suffix(const char *s, u32 len, int *uns, int *lng, int *base);
+
+/* 全局地址常量里的偏移必须是**整数常量表达式**（C99 6.6p9）。这里的常量求值
+ * 对全局变量的名字是宽容的——直接给它的 `s->val`（数据段偏移/符号下标），
+ * 因为别的地方（`int a[N];` 这类，N 恰好是个全局量）历来这么用。地址常量
+ * 这条路上不能宽容：`&A[i]`（i 是全局变量）会拿符号下标当元素下标，编出一个
+ * 野指针。要严格时把 CONST_NOREF 打开，让 const_primary 见到全局变量就报错。 */
+static int CONST_NOREF;
+
+/* 把常量值按类型 ty 截断再按有符号性补回来。常量求值里本来是 `i64` 一统，
+ * `(T)x` 直接 `return x` —— 于是 `(u64)(~0U)` 算出 0xFFFFFFFFFFFFFFFF，
+ * 而 C 要求先按 `unsigned int` 取反（0xFFFFFFFF）再零扩展成 0xFFFFFFFF。
+ * 内核 include/linux/mm_types.h:2038 的
+ *     static_assert((u64)MMF_INIT_LEGACY_MASK <= (u64)UINT_MAX);
+ * 右端正是 `(u64)(~0U)`，少了这一步断言就假失败。 */
+static i64 const_cast_to(i64 v, u32 ty)
+{
+    u32 sz = 0;
+    int uns = 0;
+
+    if (!ty || ty_is_ptr(ty) || ty_is_float(ty) || ty_is_func(ty))
+        return v;
+    sz = ty_size(ty);
+    if (sz == 0 || sz >= 8)
+        return v;
+    uns = !ty_is_signed(ty);
+    {
+        u64 u = (u64)v;
+        u64 mask = (sz >= 8) ? ~0ULL : ((1ULL << (sz * 8)) - 1ULL);
+
+        u = u & mask;
+        if (!uns && (u & (1ULL << (sz * 8 - 1))))
+            u |= ~mask;          /* 符号扩展 */
+        return (i64)u;
+    }
+}
+static u32 generic_ctl_ty(u32 t)
+{
+    t = ty_unqual(t);
+    if (ty_is_array(t))
+        return ty_ptr(ty_unqual(ty_target(t)));
+    if (ty_is_func(t))
+        return ty_ptr(t);
+    return t;
+}
+
+static i64 const_unary(void)
+{
+    if (pa_accept_ch('-'))
+        return -(i64)const_unary();
+    if (pa_accept_ch('+'))
+        return (i64)const_unary();
+    if (pa_accept_ch('~')) {
+        /* 操作数的类型决定取反做多宽：`~0U` 是 unsigned int 的 0xFFFFFFFF，
+         * 不是 unsigned long 的 0xFFFF…FF。const_unary 收尾时会把类型记进
+         * CONST_TY，这里按它截断。 */
+        i64 v = const_unary();
+        u32 t = CONST_TY;
+
+        CONST_TY = t;
+        return const_cast_to(~v, t);
+    }
+    if (pa_accept_ch('!'))
+        return const_unary() == 0 ? 1 : 0;
+    if (pa_accept_ch('&')) {
+        /* offsetof 的经典写法：`&((T *)0)->m` 的值就是成员偏移。真实代码里
+         * `#define offsetof(t,m) ((size_t)&((t *)0)->m)` 到处都是（tcc 自己
+         * 的 tccdbg.c / tccelf.c 用了三百多处）。外层可能还套着括号。 */
+        u32 ty = 0;
+        u32 off = 0;
+        u32 mty = 0;
+        int extra = 0;
+        Sym *sbase = NULL;
+
+        while (extra < 4 && pa_is_ch('(') && !is_typename_tok(pa_peek(1))) {
+            pa_advance();
+            extra++;
+        }
+        if (pa_is_ch('(') && (is_typename_tok(pa_peek(1))
+            || (pa_peek(1)->kind == TK_IDENT && pa_peek(2)->kind == TK_PUNCT
+                && TOK_EQ(pa_peek(2), "@")))) {
+            pa_advance();
+            ty = parse_typename();
+            if (pa_is_ch(',')) {
+                /* `sizeof((int, int))`：元组类型 */
+                u32 tys[TUPLE_MAXN] = {0};
+                u32 tn = 0;
+
+                tys[tn++] = ty;
+                while (tn < TUPLE_MAXN && pa_accept_ch(','))
+                    tys[tn++] = parse_typename();
+                ty = ty_tuple_chk(tys, tn);
+            }
+            pa_expect_ch(')');
+            if (pa_accept_ch('(')) {
+                if (pa_cur()->kind == TK_NUM)
+                    pa_advance();
+                (void)pa_accept_ch(')');
+            } else if (pa_cur()->kind == TK_NUM) {
+                pa_advance();
+            }
+            /* 先把外层多余的 ')' 吃掉，然后才是成员链 */
+            while (extra > 0) {
+                pa_expect_ch(')');
+                extra--;
+            }
+        } else if (pa_cur()->kind == TK_STR) {
+            /* `&"string"`：`&#option` 宏展开成 `&"PARPORT_SERIAL"`（内核
+             * drivers/tty/serial/8250/8250_pci.c 的 REPORT_CONFIG），字符串
+             * 字面量的地址是常量。`str_lit_data()` 把相邻串拼好写进数据段，
+             * 返回地址；extra 里记着前面剥掉的 `(`（宏的括号），逐个补回。 */
+            u32 str_off = str_lit_data();
+            u64 va = ELF_BASE_VA + ELF_HDR + (u64)str_off;
+
+            while (extra > 0) {
+                pa_expect_ch(')');
+                extra--;
+            }
+            CONST_TY = ty_ptr(ty_char());
+            return (i64)va;
+        } else if (pa_cur()->kind == TK_IDENT
+                   && (sbase = sym_find(tok_data(pa_cur()), pa_cur()->len)) != NULL
+                   && sbase->kind == SC_GLOBAL) {
+            /* `&全局对象` / `&函数名`：早期这里只认 `&((T *)0)->member`，
+             * 直接报"只支持 … 形式的取地址"。可内核里到处都是它的变体：
+             *   .driver_data = (kernel_ulong_t)(&i830_early_ops)
+             *   DECLARE_WORK(n, &fn)          → .func = (&fn)
+             *   unsigned long *p = cpumask_bits(&mask)   → &mask.bits[0]
+             * 这些在全局初始化器里落地的方式和裸符号名一样：写一条重定位
+             * （符号下标 + 偏移），不是整数。 */
+            ty = sbase->type;
+            pa_advance();
+            while (extra > 0 && pa_is_ch(')')) {
+                pa_advance();
+                extra--;
+            }
+        } else {
+            pa_error("常量表达式里只支持 &((T *)0)->member 形式的取地址");
+            return 0;
+        }
+        /* 成员链：`&((T *)0)->m` 和 `&sym.m` 走同一段。
+         * 常量下标 `&sym[i]` 也算在内（`(unsigned long)(&tab[2])` 这种写法
+         * 在内核 X86_MATCH_* 的 `.driver_data = (unsigned long)(&ppin_info[V])`
+         * 里到处都是）：元素大小乘一下就是偏移，和 glob_addr_parse 一致。 */
+        for (;;) {
+            int arrow = 0;
+            char *nm = NULL;
+            u32 nl = 0;
+            u32 mo = 0;
+
+            if (pa_accept_ch('[')) {
+                i64 k = const_expr();
+                u32 base = ty;
+
+                pa_expect_ch(']');
+                if (ty_is_ptr(base))
+                    base = ty_target(base);
+                if (!ty_is_array(base)) {
+                    pa_error("常量表达式里的下标只能用在数组上");
+                    return 0;
+                }
+                off += (u32)(k * (i64)ty_size(ty_target(base)));
+                ty = ty_target(base);
+                continue;
+            }
+            if (pa_accept_punct("->"))
+                arrow = 1;
+            else if (!pa_accept_ch('.'))
+                break;
+            if (arrow)
+                ty = ty_target(ty);
+            if (pa_cur()->kind != TK_IDENT) {
+                pa_error("常量表达式里的取地址只能跟成员名");
+                return 0;
+            }
+            nm = (char *)tok_data(pa_cur());
+            nl = pa_cur()->len;
+            pa_advance();
+            if (!agg_find_promoted(ty, nm, nl, &mty, &mo)) {
+                pa_error("常量表达式里的取地址找不到成员");
+                return 0;
+            }
+            off += mo;
+            ty = mty;
+        }
+        if (sbase) {
+            /* 是个"符号 + 偏移"，交给全局初始化器补重定位。 */
+            CONST_SYM = 1;
+            CONST_SYM_ADD = (i64)off;
+            return sbase->val;
+        }
+        return (i64)off;
+    }
+    /* `_Generic` 也要能出现在常量上下文（`_Static_assert(_Generic(...), "…")`）。
+     * 控制表达式只取类型：发一条赋值再撤销，和表达式那条路是同一招。 */
+    if (PA_IS_IDENT("_Generic") && pa_peek(1)->kind == TK_PUNCT
+        && tok_eq(pa_peek(1), "(")) {
+        u32 cty = 0;
+        i64 hit = 0;
+        i64 dflt = 0;
+        int found = 0;
+        int has_dflt = 0;
+
+        pa_advance();
+        pa_advance();
+        {
+            u32 save0 = FN.n;
+
+            (void)gen_assign();
+            cty = generic_ctl_ty(GEN_TY);
+            FN.n = save0;
+            PEND_LVAL = 0;
+        }
+        while (pa_accept_ch(',')) {
+            if (PA_IS_IDENT("default")) {
+                pa_advance();
+                pa_expect_ch(':');
+                dflt = const_expr();
+                has_dflt = 1;
+                continue;
+            }
+            {
+                u32 at = parse_typename();
+
+                pa_expect_ch(':');
+                if (!found && ty_unqual(at) == ty_unqual(cty)) {
+                    hit = const_expr();
+                    found = 1;
+                } else {
+                    /* 没选中：把这个值整体跳过去，停在 ',' 或 ')' 前 */
+                    int depth = 0;
+
+                    while (pa_cur()->kind != TK_EOF) {
+                        Tok *t = pa_cur();
+
+                        if (depth == 0 && t->kind == TK_PUNCT
+                            && (tok_eq(t, ",") || tok_eq(t, ")")))
+                            break;
+                        if (t->kind == TK_PUNCT) {
+                            if (tok_eq(t, "(") || TOK_EQ(t, "[") || TOK_EQ(t, "{"))
+                                depth++;
+                            else if (tok_eq(t, ")") || TOK_EQ(t, "]") || TOK_EQ(t, "}"))
+                                depth--;
+                        }
+                        pa_advance();
+                    }
+                }
+            }
+        }
+        pa_expect_ch(')');
+        if (found)
+            return hit;
+        if (has_dflt)
+            return dflt;
+        pa_error("_Generic 没有匹配的类型分支");
+        return 0;
+    }
+    if ((PA_IS_IDENT("__builtin_clz") || PA_IS_IDENT("__builtin_clzl")
+         || PA_IS_IDENT("__builtin_clzll") || PA_IS_IDENT("__builtin_ctz")
+         || PA_IS_IDENT("__builtin_ctzl") || PA_IS_IDENT("__builtin_ctzll")
+         || PA_IS_IDENT("__builtin_ffs") || PA_IS_IDENT("__builtin_ffsl")
+         || PA_IS_IDENT("__builtin_ffsll") || PA_IS_IDENT("__builtin_popcount")
+         || PA_IS_IDENT("__builtin_popcountl")
+         || PA_IS_IDENT("__builtin_popcountll"))
+        && pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "(")) {
+        /* 位运算内建的**常量**形态。il重启式的 ilog2() 里
+         * `63 - __builtin_clzll(n)` 整条要在常量上下文求值
+         * （内核 include/linux/log2.h:160，用 ilog2() 定数组大小的地方都走这里）。
+         * 之前的常量层没有它们，直接报"常量表达式里出现未知名字"。 */
+        Tok *bt = pa_cur();
+        u64 x0 = 0;
+        u32 w0 = 64;
+        i64 r0 = 0;
+        /* 内建身份必须在 pa_advance()/const_expr() **之前**定下来：`const_expr()`
+         * 解析实参时会展开宏、往 token 窗口压新 token，pa_cur() 指向的 bt 可能
+         * 已经失效（本文件 gen_path 那条就有同样教训）。内核 GENMASK 的
+         * `__bf_shf`（=__builtin_ctzll）实参是个带 sizeof/typeof 的长宏，正是
+         * 这种情形——bt 失效后 isctz 判错，ctz 走成 clz，断言假失败。 */
+        int isffs = (TOK_EQ(bt, "__builtin_ffs") || TOK_EQ(bt, "__builtin_ffsl")
+                     || TOK_EQ(bt, "__builtin_ffsll"));
+        int isctz = (TOK_EQ(bt, "__builtin_ctz") || TOK_EQ(bt, "__builtin_ctzl")
+                     || TOK_EQ(bt, "__builtin_ctzll"));
+        int ispop = (TOK_EQ(bt, "__builtin_popcount") || TOK_EQ(bt, "__builtin_popcountl")
+                     || TOK_EQ(bt, "__builtin_popcountll"));
+
+        if (TOK_EQ(bt, "__builtin_clz") || TOK_EQ(bt, "__builtin_ctz")
+            || TOK_EQ(bt, "__builtin_clzl") || TOK_EQ(bt, "__builtin_ctzl")
+            || TOK_EQ(bt, "__builtin_ffs") || TOK_EQ(bt, "__builtin_ffsl")
+            || TOK_EQ(bt, "__builtin_popcount"))
+            w0 = 32;
+        else if (TOK_EQ(bt, "__builtin_clzll") || TOK_EQ(bt, "__builtin_ctzll")
+                 || TOK_EQ(bt, "__builtin_ffsll")
+                 || TOK_EQ(bt, "__builtin_popcountl")
+                 || TOK_EQ(bt, "__builtin_popcountll"))
+            w0 = 64;
+
+        pa_advance();
+        pa_advance();
+        /* 实参是**完整表达式**，不是单个一元操作数：内核
+         * `__builtin_clzll(CT_STATE_MAX - 1)`、`__builtin_clzll(n)` 都带运算。 */
+        x0 = (u64)const_expr();
+        pa_expect_ch(')');
+        if (ispop) {
+            u32 i2 = 0;
+
+            for (i2 = 0; i2 < 64; i2++)
+                r0 += (i64)((x0 >> i2) & 1ULL);
+        } else {
+            u32 i2 = 0;
+            u64 xm = (w0 >= 64) ? x0 : (x0 & ((1ULL << w0) - 1ULL));
+
+            if (isffs) {
+                /* ffs: 1 起的位置，0 返回 0 */
+                r0 = 0;
+                for (i2 = 0; i2 < w0; i2++)
+                    if ((xm >> i2) & 1ULL) {
+                        r0 = (i64)i2 + 1;
+                        break;
+                    }
+            } else if (isctz) {
+                r0 = (i64)w0;
+                for (i2 = 0; i2 < w0; i2++)
+                    if ((xm >> i2) & 1ULL) {
+                        r0 = (i64)i2;
+                        break;
+                    }
+            } else {
+                /* clz */
+                r0 = (i64)w0;
+                for (i2 = 0; i2 < w0; i2++)
+                    if ((xm >> (w0 - 1 - i2)) & 1ULL) {
+                        r0 = (i64)i2;
+                        break;
+                    }
+            }
+        }
+        CONST_TY = ty_int();
+        return r0;
+    }
+    if ((PA_IS_IDENT("__builtin_bswap16") || PA_IS_IDENT("__builtin_bswap32")
+         || PA_IS_IDENT("__builtin_bswap64"))
+        && pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "(")) {
+        /* 字节序翻转的**常量**形态。内核 include/uapi/linux/swab.h 的
+         * __swab16()/__swab32()/__swab64() 在 __builtin_constant_p 命中的
+         * 那一支里用它们，于是静态初始化器里全要走常量求值。 */
+        Tok *bt = pa_cur();
+        u64 v = 0;
+        u32 w = TOK_EQ(bt, "__builtin_bswap16") ? 2
+                 : TOK_EQ(bt, "__builtin_bswap32") ? 4 : 8;
+        u32 i2 = 0;
+        u64 r = 0;
+        i64 rr = 0;
+
+        pa_advance();
+        pa_advance();
+        rr = const_expr();
+        pa_expect_ch(')');
+        v = (u64)rr;
+        for (i2 = 0; i2 < w; i2++)
+            r |= ((v >> (i2 * 8)) & 0xFFULL) << ((w - 1 - i2) * 8);
+        CONST_TY = (w == 2) ? ty_ushort() : (w == 4) ? ty_uint() : ty_ulong();
+        return (i64)r;
+    }
+    if (PA_IS_IDENT("__builtin_strlen") && pa_peek(1)->kind == TK_PUNCT
+        && tok_eq(pa_peek(1), "(")) {
+        /* `__builtin_strlen("…")` 的**常量**形态。内核
+         * include/linux/moduleparam.h 的 MODULE_INFO 用它做
+         *     _Static_assert(sizeof(s) - 1 == strlen(s), "…contains embedded NUL byte")
+         * lib/btree.c 的 MODULE_AUTHOR 展开就撞在这条上。 */
+        u64 ln = 0;
+
+        pa_advance();
+        pa_advance();
+        if (pa_cur()->kind == TK_STR) {
+            /* 字面量长度：解转义、相邻串连着算。不能数 token 原始字符——
+             * `"a\nb"` 是 3 字节而不是 token 里的 4 个字符。 */
+            while (pa_cur()->kind == TK_STR) {
+                ln += (u64)str_lit_byte_len(pa_cur());
+                pa_advance();
+            }
+        } else {
+            /* 非常量：整组实参跳过，值给 0 */
+            int d0 = 0;
+
+            while (pa_cur()->kind != TK_EOF) {
+                if (pa_is_ch('(') || pa_is_ch('['))
+                    d0++;
+                else if (pa_is_ch(')') || pa_is_ch(']')) {
+                    if (d0 == 0)
+                        break;
+                    d0--;
+                }
+                pa_advance();
+            }
+        }
+        pa_expect_ch(')');
+        CONST_TY = ty_ulong();
+        return (i64)ln;
+    }
+    if ((PA_IS_IDENT("__func__") || PA_IS_IDENT("__FUNCTION__")
+         || PA_IS_IDENT("__PRETTY_FUNCTION__"))
+        && !(pa_peek(1)->kind == TK_PUNCT && TOK_EQ(pa_peek(1), "("))) {
+        /* `__func__` 在**常量**上下文里的形态。内核 lib/maple_tree.c:67 的
+         *     #define TP_FCT tracepoint_string(__func__)
+         * 把它塞进静态 tracepoint 的字符串字段。这里给出该字符串在数据段里
+         * 的偏移（和字符串字面量的值同一个口径），由调用方按地址常量处理。 */
+        u32 off = 0;
+        u32 ln = FN.name ? (u32)strlen(FN.name) : 0;
+
+        pa_advance();
+        if (ln == 0) {
+            CONST_TY = ty_int();
+            return 0;
+        }
+        off = data_alloc(ln + 1, 1);
+        memcpy(DATA_IMG.p + off, FN.name, ln);
+        DATA_IMG.p[off + ln] = 0;
+        CONST_TY = ty_ptr(ty_char());
+        /* 给的是数据段偏移，和地址常量同一个口径：调用方要按"符号 + 偏移"
+         * 处理就得知道这不是普通整数。这里没有符号表项，直接报成非常量，
+         * 让上层走字符串字面量那条路。 */
+        CONST_SYM = 0;
+        return (i64)off;
+    }
+    if (PA_IS_IDENT("__builtin_constant_p") && pa_peek(1)->kind == TK_PUNCT
+        && tok_eq(pa_peek(1), "(")) {
+        /* `__builtin_constant_p(x)`：编译期能不能把 x 折成常量。
+         *
+         * 做法：把参数当常量表达式求一遍；求不出来（含非常量名字、函数调用
+         * 之类）就当 0，并把 token 位置退回来。内核
+         * include/linux/log2.h:158 的 ilog2() 就靠它分流——常数走
+         * `63 - __builtin_clzll(n)`，否则走运行期的 __ilog2_u64()。 */
+        int depth0 = 0;
+        int ok = 1;
+
+        pa_advance();
+        pa_advance();
+        /* 参数整体扫过去，只看 token 种类。全部是数字/字符字面量、运算符、
+         * 括号、强制转换用的类型名、`sizeof`，以及本身就是常量的枚举成员
+         * ——就报 1；出现普通变量、函数调用、赋值之类就报 0。
+         *
+         * 少判成常量只是让内核走运行期的慢路径（结果一样，ilog2 的
+         * __ilog2_u64 是等价实现）；多判成常量才会出错，所以这里宁可保守。 */
+        while (pa_cur()->kind != TK_EOF) {
+            Tok *tk = pa_cur();
+
+            if (tk->kind == TK_PUNCT) {
+                if (tok_eq(tk, "(") || TOK_EQ(tk, "["))
+                    depth0++;
+                else if (tok_eq(tk, ")") || TOK_EQ(tk, "]")) {
+                    if (depth0 == 0 && tok_eq(tk, ")"))
+                        break;
+                    depth0--;
+                } else if (tok_eq(tk, "=") || tok_eq(tk, ";") || tok_eq(tk, "{")
+                           || tok_eq(tk, "}") || tok_eq(tk, "?")) {
+                    ok = 0;
+                }
+                pa_advance();
+                continue;
+            }
+            if (tk->kind == TK_NUM || tk->kind == TK_CHAR || tk->kind == TK_STR) {
+                pa_advance();
+                continue;
+            }
+            if (tk->kind == TK_IDENT) {
+                Sym *cs = sym_find(tok_data(tk), tk->len);
+
+                /* 类型名（`(unsigned int)x` 里的 cast）、sizeof、枚举常量，
+                 * 以及 typeof/内建，都算常量上下文的一部分。 */
+                if ((cs && cs->kind == SC_TYPEDEF) || (cs && cs->kind == SC_ENUMC)
+                    || is_typename_tok(tk) || TOK_EQ(tk, "sizeof")
+                    || TOK_EQ(tk, "_Alignof") || TOK_EQ(tk, "alignof")
+                    || TOK_EQ(tk, "typeof") || TOK_EQ(tk, "__typeof__")
+                    || TOK_EQ(tk, "__typeof")) {
+                    /* `struct tag` / `union tag` / `enum tag`：tag 名是类型的一部分，
+                     * 不是普通变量。内核 include/linux/overflow.h 的 __DEFINE_FLEX
+                     * 用 `_Static_assert(__builtin_constant_p(sizeof(struct T)), …)`；
+                     * 老扫描器把 `struct` 后的 tag 当普通标识符 → ok=0 → 断言假失败
+                     * （net/mac80211/spectmgmt.c 编不过）。跳过 tag。 */
+                    pa_advance();
+                    if ((TOK_EQ(tk, "struct") || tok_eq(tk, "union")
+                         || tok_eq(tk, "enum"))
+                        && pa_cur()->kind == TK_IDENT)
+                        pa_advance();
+                    continue;
+                }
+                /* 普通变量/函数名：不是常量 */
+                ok = 0;
+                pa_advance();
+                continue;
+            }
+            pa_advance();
+        }
+        if (pa_cur()->kind == TK_PUNCT && tok_eq(pa_cur(), ")"))
+            pa_advance();
+        CONST_TY = ty_int();
+        return ok;
+    }
+    if (PA_IS_IDENT("__builtin_types_compatible_p") && pa_peek(1)->kind == TK_PUNCT
+        && tok_eq(pa_peek(1), "(")) {
+        /* 类型 id 是 hash-consing 的，兼容 == id 相同（限定符也算在 id 里） */
+        u32 a = 0;
+        u32 b = 0;
+
+        pa_advance();
+        pa_advance();
+        a = parse_typename();
+        pa_expect_ch(',');
+        b = parse_typename();
+        pa_expect_ch(')');
+        return a == b ? 1 : 0;
+    }
+    if (PA_IS_IDENT("__builtin_offsetof") && pa_peek(1)->kind == TK_PUNCT
+        && tok_eq(pa_peek(1), "(")) {
+        /* 常量上下文里的 `__builtin_offsetof(T, member[.member…])`。
+         * 内核 include/linux/stddef.h:16 的 offsetof() 就是它，静态初始化器
+         * 里到处都是（`{ .off = offsetof(struct S, f) }`）。表达式层那份在
+         * gen_primary 里（10563），这里要单写一份：常量求值不走表达式生成。 */
+        u32 ty = 0;
+        u32 off = 0;
+
+        pa_advance();
+        pa_advance();
+        ty = parse_typename();
+        pa_expect_ch(',');
+        for (;;) {
+            const char *mn = pa_cur()->kind == TK_IDENT ? tok_data(pa_cur()) : NULL;
+            u32 ml = pa_cur()->kind == TK_IDENT ? pa_cur()->len : 0;
+            u32 mo = 0;
+
+            if (!mn)
+                break;
+            pa_advance();
+            if (!agg_find_promoted(ty, mn, ml, &ty, &mo))
+                break;
+            off += mo;
+            /* 成员后面可能直接跟下标：内核 include/linux/rbtree_latch.h:72 的
+             * `offsetof(struct latch_tree_node, node[idx])` 就是这样——
+             * container_of() 的第三个参数是 "node[idx]" 整串。数组按元素
+             * 类型和大小再推一层。 */
+            while (pa_is_ch('[')) {
+                u32 ix = 0;
+                u32 et = 0;
+
+                pa_advance();
+                ix = (u32)const_expr();
+                pa_expect_ch(']');
+                if (!ty_is_array(ty))
+                    break;
+                et = ty_target(ty);
+                off += ix * ty_size(et);
+                ty = et;
+            }
+            if (!pa_accept_ch('.'))
+                break;
+        }
+        pa_expect_ch(')');
+        return (i64)off;
+    }
+    if (PA_IS_IDENT("__builtin_choose_expr") && pa_peek(1)->kind == TK_PUNCT
+        && tok_eq(pa_peek(1), "(")) {
+        /* `__builtin_choose_expr(const_expr, a, b)`：选中的那个原样返回**值**，
+         * 没选中的那支必须语法合法但不求值（它可以含除法"/0"这种）。
+         * 内核 include/linux/compiler.h:386 用它按类型的符号性选实现。 */
+        i64 c = 0;
+        i64 va = 0;
+        i64 vb = 0;
+
+        pa_advance();
+        pa_advance();
+        c = const_expr();
+        pa_expect_ch(',');
+        if (c) {
+            va = const_expr();
+            pa_expect_ch(',');
+            /* 没选中的那支仍要吃干净，但**不能求值**（它可能含 `/0` 这种）。
+             * 按括号深度扫到本层 `)` 为止。 */
+            {
+                int dep = 0;
+
+                while (pa_cur()->kind != TK_EOF) {
+                    if (pa_is_ch('(') || pa_is_ch('[') || pa_is_ch('{')) {
+                        dep++;
+                    } else if (pa_is_ch(')') || pa_is_ch(']') || pa_is_ch('}')) {
+                        if (dep == 0)
+                            break;
+                        dep--;
+                    }
+                    pa_advance();
+                }
+            }
+        } else {
+            {
+                int dep = 0;
+
+                while (pa_cur()->kind != TK_EOF) {
+                    if (pa_is_ch('(') || pa_is_ch('[') || pa_is_ch('{')) {
+                        dep++;
+                    } else if (pa_is_ch(')') || pa_is_ch(']') || pa_is_ch('}')) {
+                        if (dep == 0)
+                            break;
+                        dep--;
+                    } else if (dep == 0 && pa_is_ch(',')) {
+                        break;
+                    }
+                    pa_advance();
+                }
+            }
+            pa_expect_ch(',');
+            vb = const_expr();
+        }
+        pa_expect_ch(')');
+        return c ? va : vb;
+    }
+    if (PA_IS_IDENT("sizeof") || PA_IS_IDENT("__alignof__")
+        || PA_IS_IDENT("_Alignof") || PA_IS_IDENT("alignof")) {
+        u32 ty = 0;
+        int is_align = 0;
+
+        if (PA_ACCEPT_IDENT("sizeof")) {
+            is_align = 0;
+        } else {
+            (void)PA_ACCEPT_IDENT("__alignof__");
+            (void)PA_ACCEPT_IDENT("_Alignof");
+            (void)PA_ACCEPT_IDENT("alignof");
+            is_align = 1;
+        }
+        if (pa_is_ch('(') && (is_typename_tok(pa_peek(1)) || (pa_peek(1)->kind == TK_IDENT && pa_peek(2)->kind == TK_PUNCT && TOK_EQ(pa_peek(2), "@")))) {
+            pa_advance();
+            ty = parse_typename();
+            pa_expect_ch(')');
+            return (i64)(is_align ? (u32)ty_align_of(ty) : ty_size(ty));
+        }
+        /* `sizeof("…")` / `sizeof L"…"`：字符串字面量的类型是**数组**
+         * （`char[4]` / `wchar_t[4]`），不能像下面那样借 gen_unary() 求值——
+         * 那条路会把它退化成 `char *`，于是 `sizeof("abc")` 给出 8 而不是 4。
+         * 内核 include/linux/moduleparam.h 的 MODULE_INFO 正是拿
+         * `sizeof(__stringify(s)) - 1 == strlen(__stringify(s))` 做断言，
+         * 差 4 就直接假失败（lib/btree.c 的 MODULE_AUTHOR）。 */
+        {
+            u32 look = 0;
+
+            if (pa_is_ch('('))
+                look = 1;
+            if (pa_peek(look)->kind == TK_STR) {
+                u32 esz = 1;
+                u32 cnt = 0;
+
+                if (look)
+                    pa_advance();          /* `sizeof (` 的左括号 */
+                (void)str_lit_data();      /* 顺带把相邻字面量拼好、设好 STR_LIT_N */
+                cnt = STR_LIT_N;
+                esz = STR_LIT_ESZ ? STR_LIT_ESZ : 1;
+                if (look)
+                    pa_expect_ch(')');
+                return (i64)(is_align ? esz : (cnt + 1) * esz);
+            }
+        }
+        {
+            /* `sizeof (表达式)` / `sizeof 表达式`（常量表达式里）：借普通表达式
+             * 解析器拿到类型，把它生成的 IR 扔掉。`sizeof(a)/sizeof(a[0])` 当
+             * 数组长度在真实代码里到处都是（tcc 自己的 tccdbg.c 就是）。 */
+            u32 saveops = FN.n;
+            u32 ty2 = 0;
+
+            (void)gen_unary();
+            ty2 = cur_op_ty();
+            PEND_LVAL = 0;
+            FN.n = saveops;
+            return (i64)(is_align ? (u32)ty_align_of(ty2) : ty_size(ty2));
+        }
+    }
+    if (pa_is_ch('(') && (is_typename_tok(pa_peek(1)) || (pa_peek(1)->kind == TK_IDENT && pa_peek(2)->kind == TK_PUNCT && TOK_EQ(pa_peek(2), "@")))
+        && !pa_is_enum_const(pa_peek(1))) {
+        u32 ty = 0;
+
+        pa_advance();
+        ty = parse_typename();
+        pa_expect_ch(')');
+        {
+            i64 cv = const_cast_to(const_unary(), ty);
+
+            CONST_TY = ty;       /* 比较/取反要看转换后的类型 */
+            return cv;
+        }
+    }
+    if (pa_accept_ch('(')) {
+        i64 v = const_expr();
+
+        pa_expect_ch(')');
+        return v;
+    }
+    if (pa_cur()->kind == TK_NUM) {
+        i64 v = (i64)int_lit_val(tok_data(pa_cur()), pa_cur()->len);
+
+        {
+            int uns0 = 0;
+            int lng0 = 0;
+            int nb0 = 10;
+
+            lit_suffix(tok_data(pa_cur()), pa_cur()->len, &uns0, &lng0, &nb0);
+            CONST_TY = lit_type((u64)v, uns0, lng0, nb0);
+        }
+        pa_advance();
+        return v;
+    }
+    if (pa_cur()->kind == TK_CHAR) {
+        i64 v = char_lit_val(pa_cur());
+
+        pa_advance();
+        return v;
+    }
+    if (pa_cur()->kind == TK_STR) {
+        /* 字符串字面量的值是它的地址，是常量（且非零）。内核
+         * include/linux/netfilter/nf_conntrack_sip.h 的 SIP_HDR 宏里
+         * `.clen = (name) ? sizeof(name)-1 : 0` 拿字符串当三元条件，
+         * 静态初始化器里走常量求值——老实现不认 TK_STR，报"这里要一个
+         * 常量表达式"（nf_conntrack_sip.c 等编不过）。把字符串写进数据段、
+         * 返回其地址即可；相邻字面量由 str_lit_data 一并拼好。 */
+        u32 so = str_lit_data();
+
+        CONST_TY = ty_ptr(ty_char());
+        /* DATA_VA 宏在本文件后面才定义，这里直接用它的展开式。 */
+        return (i64)(ELF_BASE_VA + ELF_HDR + (u64)so);
+    }
+    if (pa_cur()->kind == TK_IDENT) {
+        Sym *s = sym_find(tok_data(pa_cur()), pa_cur()->len);
+
+        /* 宽松模式（三元未选中支）里碰到"名字 + (" 就是函数调用：整组实参
+         * 跳过，值给 0。必须放在下面按符号表判断**之前**——已声明的函数是
+         * SC_GLOBAL，那条分支只吃名字不吃实参，会把 `(n)` 留在原地，
+         * 于是外层的 `?` 解析错位（实测内核 include/linux/log2.h:162 的
+         * `(sizeof(n) <= 4) ? __ilog2_u32(n) : __ilog2_u64(n)`）。 */
+        if (CONST_LAX && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+            && tok_eq(pa_peek(1), "(")) {
+            int d = 0;
+
+            pa_advance();
+            while (pa_cur()->kind != TK_EOF) {
+                Tok *t = pa_cur();
+
+                if (t->kind == TK_PUNCT) {
+                    if (tok_eq(t, "(") || TOK_EQ(t, "["))
+                        d++;
+                    else if (tok_eq(t, ")") || TOK_EQ(t, "]")) {
+                        d--;
+                        if (d == 0) {
+                            pa_advance();
+                            break;
+                        }
+                    }
+                }
+                pa_advance();
+            }
+            return 0;
+        }
+
+        /* 枚举的限定名 `Color.RED` 也是常量表达式的一部分
+         * （`int a[Color.BLUE]`、`(1u << Color.GREEN)`、`case Color.RED:`）。
+         * 必须在裸名判断之前试：`Color` 自己也是类型名（枚举裸名当类型用），
+         * 先看裸名就看走眼了。 */
+        if (pa_peek(1) && pa_peek(1)->kind == TK_PUNCT && TOK_EQ(pa_peek(1), ".")
+            && pa_peek(2) && pa_peek(2)->kind == TK_IDENT
+            && (!s || (s->kind != SC_ENUMC && s->kind != SC_GLOBAL))
+            && pa_cur()->len + pa_peek(2)->len + 2 < 256) {
+            char qn[256] = {0};
+            u32 qk = pa_cur()->len;
+
+            memcpy(qn, tok_data(pa_cur()), qk);
+            qn[qk++] = '.';
+            memcpy(qn + qk, tok_data(pa_peek(2)), pa_peek(2)->len);
+            qk += pa_peek(2)->len;
+            s = sym_find(qn, qk);
+            if (s) {
+                pa_advance();
+                pa_advance();
+                pa_advance();
+                return s->val;
+            }
+        }
+        if (s && (s->kind == SC_ENUMC || s->kind == SC_GLOBAL)) {
+            if (s->kind == SC_GLOBAL && CONST_NOREF)
+                /* 地址常量里的偏移不能引用全局对象：它的值是运行期的 */
+                pa_error("'%.*s' 不是常量：静态初始化器里的偏移要整数常量表达式",
+                         (int)pa_cur()->len, tok_data(pa_cur()));
+            if (s->kind == SC_GLOBAL)
+                CONST_SYM = 1;
+            pa_advance();
+            return s->val;
+        }
+        if (CONST_LAX && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+            && tok_eq(pa_peek(1), "(")) {
+            /* 宽松模式（三元未选中的那一支）：认不出的调用直接跳过整组实参，
+             * 值给 0。位置必须走走对，不然解析会错位。 */
+            int d = 0;
+
+            pa_advance();
+            while (pa_cur()->kind != TK_EOF) {
+                Tok *t = pa_cur();
+
+                if (t->kind == TK_PUNCT) {
+                    if (tok_eq(t, "(") || TOK_EQ(t, "["))
+                        d++;
+                    else if (tok_eq(t, ")") || TOK_EQ(t, "]")) {
+                        d--;
+                        if (d == 0) {
+                            pa_advance();
+                            break;
+                        }
+                    }
+                }
+                pa_advance();
+            }
+            return 0;
+        }
+        if (CONST_LAX) {
+            pa_advance();
+            return 0;
+        }
+        pa_error("常量表达式里出现未知名字 '%.*s'", (int)pa_cur()->len, tok_data(pa_cur()));
+        pa_advance();
+        return 0;
+    }
+    if (CONST_LAX) {
+        if (pa_cur()->kind != TK_EOF)
+            pa_advance();
+        return 0;
+    }
+    pa_error("这里要一个常量表达式");
+    if (pa_cur()->kind != TK_EOF)
+        pa_advance();
+    return 0;
+}
+
+/* 两个操作数经"寻常算术转换"后的公共类型是否无符号。整数除法/取模的
+ * 符号性由公共类型决定，不是单看左操作数：
+ *   `~0ul / 0xff`        -> unsigned long（左宽无符号）
+ *   `0xff / ~0ul`        -> unsigned long（右宽无符号，不能按有符号算）
+ *   `-1 / 0xfffffffful`  -> unsigned long（右侧同宽无符号胜出）
+ * 之前只看左操作数类型，把后两种算错（0xff/~0ul 得 0xffffffffffffff01）。
+ * 逻辑与 const_cmp3() 的 UAC 完全一致，只是抽出"是否无符号"这一步。 */
+static int const_uac_unsigned(u32 aty, u32 bty);
+static i64 const_wrap2(i64 v, u32 ty1, u32 ty2);
+
+/* 两操作数整型提升后的公共宽度（字节） */
+static u32 const_uac_width(u32 aty, u32 bty)
+{
+    u32 a = ty_size(aty), b = ty_size(bty);
+
+    if (a < 4) a = 4;
+    if (b < 4) b = 4;
+    if (a > 8) a = 8;
+    if (b > 8) b = 8;
+    return a > b ? a : b;
+}
+
+static i64 const_mul(void)
+{
+    i64 v = const_unary();
+    u32 lty = CONST_TY;         /* 结果类型取左操作数 */
+
+    for (;;) {
+        if (pa_accept_ch('*')) {
+            v = v * const_unary();
+            v = const_wrap2(v, lty, CONST_TY);
+            CONST_TY = lty;     /* 右侧求值会改写 CONST_TY */
+        } else if (pa_accept_ch('/')) {
+            i64 r = const_unary();
+            u32 rty = CONST_TY;
+
+            /* 除法的符号性取决于两操作数经寻常算术转换后的公共类型
+             * （见 const_uac_unsigned 注释）。v/r 都按 i64 存着。 */
+            if (r && const_uac_unsigned(lty, rty)) {
+                u32 cw = const_uac_width(lty, rty);
+                u64 m = cw >= 8 ? ~(u64)0 : ((1ULL << (cw * 8)) - 1ULL);
+                v = (i64)(((u64)v & m) / ((u64)r & m));
+            } else {
+                v = r ? (v / r) : 0;
+            }
+            v = const_wrap2(v, lty, rty);
+            CONST_TY = lty;
+        } else if (pa_accept_ch('%')) {
+            i64 r = const_unary();
+            u32 rty = CONST_TY;
+
+            if (r && const_uac_unsigned(lty, rty)) {
+                u32 cw = const_uac_width(lty, rty);
+                u64 m = cw >= 8 ? ~(u64)0 : ((1ULL << (cw * 8)) - 1ULL);
+                v = (i64)(((u64)v & m) % ((u64)r & m));
+            } else {
+                v = r ? (v % r) : 0;
+            }
+            v = const_wrap2(v, lty, rty);
+            CONST_TY = lty;
+        } else {
+            return v;
+        }
+    }
+}
+
+/* 把常量结果按类型宽度回绕。const_unary 把窄类型提升成 i64 存着，
+ * 但 C 的算术在公共类型的宽度上进行：int/uint 是 32 位，short/char 提升
+ * 到 int（32 位）。`char(-100) - uint(-100)` 必须在 32 位上算得 0，
+ * 之前的 64 位算法得 0xffffffff00000000。const_cast_to 会按符号性扩展，
+ * 这里只要取模回绕的位模式。 */
+static i64 const_wrap2(i64 v, u32 ty1, u32 ty2)
+{
+    u32 sz = 0;
+    u64 u = 0;
+    u64 mask = 0;
+    int uns = 0;
+
+    if (!ty1 || !ty2 || ty_is_ptr(ty1) || ty_is_float(ty1) || ty_is_func(ty1)
+        || ty_is_ptr(ty2) || ty_is_float(ty2) || ty_is_func(ty2))
+        return v;
+    /* 先整型提升：窄于 int 的类型（char/short）提升为 int（4 字节有符号）。
+     * 否则 char(1000)-uchar(-100) 按 1 字节回绕得 0x4c，而 C 在 int 宽度上
+     * 算得 -180 -> uint 0xffffff4c。之后取两边最大宽度；同宽时无符号胜出。 */
+    {
+        u32 w1 = ty_size(ty1);
+        u32 w2 = ty_size(ty2);
+        int s1 = ty_is_signed(ty1);
+        int s2 = ty_is_signed(ty2);
+
+        if (w1 < 4) { w1 = 4; s1 = 1; }
+        if (w2 < 4) { w2 = 4; s2 = 1; }
+        sz = w1 > w2 ? w1 : w2;
+        uns = (w1 == w2) ? !(s1 && s2) : (w1 > w2 ? !s1 : !s2);
+    }
+    if (sz == 0 || sz >= 8)
+        return v;
+    u = (u64)v;
+    mask = (1ULL << (sz * 8)) - 1ULL;
+    u &= mask;
+    if (!uns && (u & (1ULL << (sz * 8 - 1))))
+        u |= ~mask;
+    return (i64)u;
+}
+
+static i64 const_add(void)
+{
+    i64 v = const_mul();
+    u32 lty = CONST_TY;         /* 结果类型取左操作数（寻常算术转换） */
+
+    for (;;) {
+        if (pa_accept_ch('+')) {
+            v = v + const_mul();
+            v = const_wrap2(v, lty, CONST_TY);
+            CONST_TY = lty;     /* 右侧求值会改写 CONST_TY */
+        } else if (pa_accept_ch('-')) {
+            v = v - const_mul();
+            v = const_wrap2(v, lty, CONST_TY);
+            CONST_TY = lty;
+        } else
+            return v;
+    }
+}
+
+static i64 const_shift(void)
+{
+    i64 v = const_add();
+    u32 lty = CONST_TY;         /* 左操作数类型：移位结果的类型 */
+
+    for (;;) {
+        if (pa_accept_punct("<<")) {
+            i64 sh = const_add();
+            /* C 的常量移位：移位量 >= 类型宽度（或为负）时左移结果是 0。
+             * x86 的 shl 只取计数低 6 位，`(u64)v << 0xffffffff` 会变成 <<63，
+             * 与 gcc 常量折迭（0）不符。全局初始化器里这类超大计数要按 C 语义。 */
+            u64 ush = (u64)sh;
+            u32 bits = ty_size(lty) ? ty_size(lty) * 8u : 64u;
+
+            v = (ush >= bits) ? 0 : (i64)((u64)v << ush);
+            CONST_TY = lty;     /* 右侧求值会改写 CONST_TY，恢复为左值类型 */
+        } else if (pa_accept_punct(">>")) {
+            i64 sh = const_add();
+            /* 右移的符号性同样由左操作数类型决定：`0xfffffffffffffffful >> 8`
+             * 必须逻辑右移得 0x00ffffffffffffff；当 i64 有符号算术右移则恒得
+             * 全 1。全局初始化器的这类移位此前完全没生效。 */
+            {
+                u64 ush = (u64)sh;
+                u32 bits = ty_size(lty) ? ty_size(lty) * 8u : 64u;
+
+                if (ush >= bits)
+                    v = (ty_is_signed(lty) && v < 0) ? -1 : 0;
+                else
+                    v = ty_is_signed(lty) ? (v >> ush) : (i64)((u64)v >> ush);
+            }
+            CONST_TY = lty;
+        } else
+            return v;
+    }
+}
+
+/* 常量层的比较：先按 C 的"寻常算术转换"定公共类型，再比。返回 -1 / 0 / 1。
+ *
+ * 直接拿 i64 比会错：`(0ULL - 1) < 1ULL` 变成 -1 < 1 → 真。内核
+ * include/linux/overflow.h:33 的 is_signed_type() 正是
+ *
+ *     #define is_signed_type(type) (((type)(-1)) < (type)1)
+ *
+ * 判错让 type_max() 只剩一半宽（0x7FFF… 而不是 0xFFFF…），
+ * arch/x86/include/asm/svm.h:308-310 的三条 static_assert 于是全假失败——
+ * 实测 7 个 arch/x86 文件卡在这条（crash.c / head64.c / kvm.c / nmi.c /
+ * probe_roms.c / smpboot.c / tsc.c）。 */
+static int const_uac_unsigned(u32 aty, u32 bty)
+{
+    u32 aw = 0;
+    u32 bw = 0;
+    int as = 0;
+    int bs = 0;
+
+    if (!aty)
+        aty = bty ? bty : ty_int();
+    if (!bty)
+        bty = aty;
+    aw = ty_size(aty);
+    bw = ty_size(bty);
+    as = ty_is_signed(aty);
+    bs = ty_is_signed(bty);
+    if (aw < 4) { aw = 4; as = 1; }   /* 整型提升 */
+    if (bw < 4) { bw = 4; bs = 1; }
+    if (aw > 8) aw = 8;
+    if (bw > 8) bw = 8;
+    if (as && bs) return 0;
+    if (!as && !bs) return 1;
+    if (aw == bw) return 1;           /* 同宽时无符号胜出 */
+    return (aw > bw) ? (as ? 0 : 1) : (bs ? 0 : 1);
+}
+
+static int const_cmp3(i64 a, u32 aty, i64 b, u32 bty)
+{
+    u32 aw = 0;
+    u32 bw = 0;
+    int as = 0;
+    int bs = 0;
+    int uns = 0;
+    u32 w = 0;
+    u64 m = 0;
+    u64 ua = 0;
+    u64 ub = 0;
+
+    if (!aty)
+        aty = bty ? bty : ty_int();
+    if (!bty)
+        bty = aty;
+    aw = ty_size(aty);
+    bw = ty_size(bty);
+    as = ty_is_signed(aty);
+    bs = ty_is_signed(bty);
+    /* 整型提升：窄于 int 的一律提到有符号 int */
+    if (aw < 4) {
+        aw = 4;
+        as = 1;
+    }
+    if (bw < 4) {
+        bw = 4;
+        bs = 1;
+    }
+    if (aw > 8)
+        aw = 8;
+    if (bw > 8)
+        bw = 8;
+    w = aw > bw ? aw : bw;
+    if (as && bs)
+        uns = 0;
+    else if (!as && !bs)
+        uns = 1;
+    else if (aw == bw)
+        uns = 1;                 /* 同宽时无符号胜出 */
+    else
+        /* 一宽一窄：宽的那个有符号就能装下窄的无符号类型的全部值，仍有符号 */
+        uns = (aw > bw) ? (as ? 0 : 1) : (bs ? 0 : 1);
+    m = (w >= 8) ? ~(u64)0 : ((1ULL << (w * 8)) - 1ULL);
+    ua = (u64)a & m;
+    ub = (u64)b & m;
+    if (uns)
+        return ua < ub ? -1 : (ua > ub ? 1 : 0);
+    {
+        i64 sa = (i64)ua;
+        i64 sb = (i64)ub;
+
+        if (w < 8) {
+            u64 sign = 1ULL << (w * 8 - 1);
+
+            if (ua & sign)
+                sa = (i64)(ua | ~m);
+            if (ub & sign)
+                sb = (i64)(ub | ~m);
+        }
+        return sa < sb ? -1 : (sa > sb ? 1 : 0);
+    }
+}
+
+static i64 const_rel(void)
+{
+    i64 v = const_shift();
+    u32 lty = CONST_TY;
+
+    for (;;) {
+        i64 r = 0;
+
+        if (pa_accept_ch('<')) {
+            r = const_shift();
+            v = const_cmp3(v, lty, r, CONST_TY) < 0 ? 1 : 0;
+        } else if (pa_accept_punct("<=")) {
+            r = const_shift();
+            v = const_cmp3(v, lty, r, CONST_TY) <= 0 ? 1 : 0;
+        } else if (pa_accept_ch('>')) {
+            r = const_shift();
+            v = const_cmp3(v, lty, r, CONST_TY) > 0 ? 1 : 0;
+        } else if (pa_accept_punct(">=")) {
+            r = const_shift();
+            v = const_cmp3(v, lty, r, CONST_TY) >= 0 ? 1 : 0;
+        } else {
+            return v;
+        }
+        lty = ty_int();          /* 比较结果是 int */
+    }
+}
+
+static i64 const_eq(void)
+{
+    i64 v = const_rel();
+    u32 lty = CONST_TY;
+
+    for (;;) {
+        i64 r = 0;
+
+        if (pa_accept_punct("==")) {
+            r = const_rel();
+            v = const_cmp3(v, lty, r, CONST_TY) == 0 ? 1 : 0;
+        } else if (pa_accept_punct("!=")) {
+            r = const_rel();
+            v = const_cmp3(v, lty, r, CONST_TY) != 0 ? 1 : 0;
+        } else {
+            return v;
+        }
+        lty = ty_int();
+    }
+}
+
+static i64 const_band(void)
+{
+    i64 v = const_eq();
+
+    while (pa_accept_ch('&'))
+        v = v & const_eq();
+    return v;
+}
+
+static i64 const_bxor(void)
+{
+    i64 v = const_band();
+
+    while (pa_accept_ch('^'))
+        v = v ^ const_band();
+    return v;
+}
+
+static i64 const_bor(void)
+{
+    i64 v = const_bxor();
+
+    while (pa_accept_ch('|'))
+        v = v | const_bxor();
+    return v;
+}
+
+static i64 const_land(void)
+{
+    i64 v = const_bor();
+
+    while (pa_accept_punct("&&")) {
+        i64 r = const_bor();
+
+        v = (v != 0 && r != 0) ? 1 : 0;
+    }
+    return v;
+}
+
+static i64 const_lor(void)
+{
+    i64 v = const_land();
+
+    while (pa_accept_punct("||")) {
+        i64 r = const_land();
+
+        v = (v != 0 || r != 0) ? 1 : 0;
+    }
+    return v;
+}
+
+static i64 const_cond(void)
+{
+    i64 c = const_lor();
+
+    if (pa_accept_ch('?')) {
+        /* 三元的**两支都要过一遍 token**，但只有选中的那支的**值**有用。
+         * 未选中的那支里常有函数调用（内核 include/linux/log2.h 的 ilog2()
+         * 就是这样：`… ? (…) : (sizeof(n) <= 4) ? __ilog2_u32(n) : __ilog2_u64(n)`），
+         * 常量求值器碰不得——所以求值期间把 CONST_LAX 打开：认不出的东西一律
+         * 当 0、只把 token 吃掉，不报错。 */
+        int save_lax = CONST_LAX;
+        i64 a = 0;
+        i64 b = 0;
+
+        CONST_LAX = 1;
+        if (pa_is_ch(':')) {
+            /* GNU 省略中间操作数的三元 `a ?: b`：条件只求值一次，非 0 时
+             * 结果就是它自己。运行期那条路 gen_cond 早就认这个写法，
+             * 常量层这里以前没有，于是 `__aligned__( ( + 0) ? : (1 << 6) )`
+             * 一进常量求值就报"这里要 ':'（当前是 '('）"。内核
+             * include/linux/cache.h 的 __cacheline_group_begin/end 展开出来
+             * 就是这个形状（实测 lib/ 下 6 个文件卡在这条）。 */
+            a = c;
+            pa_advance();
+        } else {
+            a = const_expr();
+            pa_expect_ch(':');
+        }
+        b = const_cond();
+        CONST_LAX = save_lax;
+        return c ? a : b;
+    }
+    return c;
+}
+static i64 const_expr(void)
+{
+    return const_cond();
+}
+
+static u32 parse_declarator(u32 base, Declarator *d);
+
+static void pa_dbg_counts(void)
+{
+    fprintf(stderr, "       [dbg] sym=%u nagg=%u type=%u data=%u static=%u\n",
+            (unsigned)SYM_COUNT, (unsigned)NAGG, (unsigned)TT.n,
+            (unsigned)DATA_IMG.n, (unsigned)NSTATIC);
+}
+
+/* struct/union 定义体：成员类型 + 成员名 + 位宽。
+ * 名字不要跟上面的 AGG_CAP0（聚合成员表容量）撞——那两个是不同的初始容量，
+ * 同名会被预处理器告警，而且改一个的后果会悄悄落到另一个身上。 */
+#define AGG_MEM_CAP0 64
+
+static void *agg_grow(void *old, u32 n, u32 cap, u32 esz)
+{
+    void *np = arena_alloc(&A_main, (size_t)cap * esz);
+
+    if (old && n)
+        memcpy(np, old, (size_t)n * esz);
+    return np;
+}
+
+/* 从当前的 `{` 开始抓一段平衡的花括号，把**消费掉**的 token 抄进 out；
+ * 返回抄了几个。不碰前瞻缓冲（tmpl_capture_body 会把前瞻前缀也算进去，
+ * 拿来做"抓了再放回去"会错位）。 */

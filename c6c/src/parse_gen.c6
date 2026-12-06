@@ -1,0 +1,1654 @@
+/* parse_gen.c6 —— 由 parse.c6（28,889 行）拆出的第 13 段，原文件行 23752–25402。
+ * 内容：gen_stmt（块 / if / while / for / switch / return / try / defer…）。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+static void gen_stmt(void)
+{
+    /* `__label__ name1, name2;`：GNU 的**局部标签声明**，只声明标签的
+     * 作用域，本身不产生代码。内核 include/linux/uaccess.h:668 的
+     * unsafe_get_user()/unsafe_put_user() 宏第一条就是它
+     * （`do { __label__ local_label; … } while (0)`），用来保证 asm goto 的
+     * 目标落在局部作用域里。
+     *
+     * 放在最前面：它不参与"是不是声明"的那套前瞻判定，那些判定只看
+     * 类型名/关键字，`__label__` 一个都不沾。c6c 的标签本来就是函数作用域、
+     * 名字直接可用，所以吃干净就行。 */
+    if (PA_IS_IDENT("__label__")) {
+        pa_advance();
+        while (pa_cur()->kind == TK_IDENT
+               || (pa_cur()->kind == TK_PUNCT && TOK_EQ(pa_cur(), ",")))
+            pa_advance();
+        (void)pa_accept_ch(';');
+        return;
+    }
+    /* -g：语句开头更新当前行，后面每条 IR 记录都会带上它（见 irfn_push）。
+     * 放在这一层是因为它是"语句"的唯一入口：表达式里再怎么跨行，行号也只会
+     * 前进到语句粒度——调试时按语句停就够了，不必精确到子表达式。 */
+    if (ir_lines_on() && pa_cur()) {
+        Tok *t0 = pa_cur();
+
+        FN.cur_line = src_line_of(file_by_id(t0->file), t0->off);
+    }
+    /* 进新语句了：上一个 `return` 的操作数已经编完 */
+    PA_RET_EXPR = 0;
+    PA_LAST_TERM = 0;
+    E_CLOSURE_LIT = 0;
+    /* 上一条语句留下的临时托管引用（`int v = take(new T);` 这种没走
+     * 表达式语句收尾的路径）在这里补一次释放。 */
+    if (NMGD_TMP)
+        mgd_tmp_flush();
+    /* `PEND_MGD` 也是"上一条语句"的状态：上一条读过托管引用，这条
+     * `return -1;` 就会被当成"交出一个引用"而去 retain(-1)（踩过：
+     * gc_async 里 `if (__c6_gc_refcount(n) != 2) return -1;` 直接崩）。 */
+    PEND_MGD = 0;
+    PEND_MGD_SYM = NULL;
+    /* c6 角色宏：语句位置上的 `stmt` / `type` / `expr` 宏。展开是把 token
+     * 压回 SRC 栈重放，所以这里再进一次 gen_stmt 就是"解析展开结果"。 */
+    if (NCM > 0 && CM_STMT_DEPTH < 64 && cm_at_call(-1)) {
+        int role = cm_at_call(-1)->role;
+
+        if (role == CM_ROLE_STMT || role == CM_ROLE_TYPE || role == CM_ROLE_EXPR) {
+            CM_STMT_DEPTH++;
+            (void)cm_expand(role);
+            gen_stmt();
+            CM_STMT_DEPTH--;
+            return;
+        }
+    }
+    /* asm 要在 skip_attributes 之前认：`asm` 也在 SA_KW 里，先跑属性扫描会把
+     * 它当成属性关键字默默吃掉，后面只剩 `goto (...)`，报"goto 后面要标号名"
+     * （tcc tests2 的 127_asm_goto 就是这么挂的）。 */
+    if (try_stmt_asm())
+        return;
+    skip_attributes();
+    if (try_pack_directive())
+        return;
+    /* `defer stmt;` / `errdefer stmt;`：先把语句体解析一遍，把这段 IR 抄走，
+     * 再从流里撤掉；出口处由 defer_run() 插回去。软关键字——后面不是
+     * `= ; ( . , )` 才算。 */
+    {
+        int is_def = (c6_kw() && (PA_IS_IDENT("defer") || PA_IS_IDENT("errdefer")));
+        int bad = 0;
+
+        if (is_def && pa_peek(1)->kind == TK_PUNCT) {
+            Tok *p1 = pa_peek(1);
+
+            if (TOK_EQ(p1, "=") || TOK_EQ(p1, ";") || TOK_EQ(p1, ".")
+                || tok_eq(p1, ",") || tok_eq(p1, ")") || TOK_EQ(p1, "["))
+                bad = 1;
+            if (tok_eq(p1, "(")) {
+                /* `defer (…);` 是调用；`defer (a, b) = f();` 是元组解构 */
+                Tok *p2 = pa_peek(2);
+                Tok *p3 = pa_peek(3);
+
+                if (!(p2->kind == TK_IDENT && p3->kind == TK_PUNCT
+                      && (tok_eq(p3, ",") || tok_eq(p3, ")"))))
+                    bad = 1;
+            }
+        }
+        if (is_def && !bad) {
+        int is_err = PA_IS_IDENT("errdefer");
+        u32 start = 0;
+        u32 nops = 0;
+
+        pa_advance();
+        /* 上游口径：一个函数最多 128 个清理点（tests/errors/defer.c6）。
+         * 数的是**静态**的 defer 站点，不是登记表里当下有多少条——块作用域
+         * 的 defer 每出一个块就被弹掉，光看 NDF 永远超不过 1。 */
+        if (PA_DEFER_SITES++ >= 128) {
+            pa_error("a function cannot have more than 128 cleanup sites");
+            return;
+        }
+        if (NDF >= DEFER_MAX) {
+            pa_error("defer/errdefer 太多（上限 %d）", DEFER_MAX);
+            return;
+        }
+        if (PA_DEFER_DEPTH >= 8) {
+            /* 8 层是允许的，第 9 层报 */
+            pa_error("'defer' bodies nested too deeply");
+            return;
+        }
+        start = FN.n;
+        {
+            int was = PA_IN_DEFER;
+
+            PA_IN_DEFER = 1;
+            PA_DEFER_DEPTH++;
+            mv_push();
+            gen_stmt();
+            mv_restore();       /* defer 体单独分析：里面的 move 不漏到下面 */
+            mv_pop();
+            PA_DEFER_DEPTH--;
+            PA_IN_DEFER = was;
+        }
+        nops = FN.n - start;
+        DF_CNT[NDF] = nops;
+        DF_OPS[NDF] = arena_alloc(&A_main, (size_t)(nops ? nops : 1) * sizeof(IrOp));
+        if (nops)
+            memcpy(DF_OPS[NDF], &FN.ops[start], (size_t)nops * sizeof(IrOp));
+        DF_SCOPE[NDF] = DEF_DEPTH;
+        DF_ERR[NDF] = is_err;
+        NDF++;
+        FN.n = start;               /* 从主流里撤掉 */
+        return;
+        }
+    }
+    if (PA_ACCEPT_IDENT("goto")) {
+        if (PA_IN_DEFER)
+            pa_error("'goto' is not allowed in a defer body");
+        PA_LAST_TERM = 1;
+        if (pa_is_ch('*')) {
+            /* GNU 计算 goto：`goto *expr;` */
+            u32 v = 0;
+
+            pa_advance();
+            v = value_of(gen_expr());
+            pa_expect_ch(';');
+            /* `goto *` 的目标是运行期才定的：编译器不知道它退出哪几层，
+             * 连“保守发射”都做不到。只要当前有块作用域的 defer/cleanup
+             * （或托管量的释放），就明确拒绝，别静默漏跑清理。函数作用域
+             * （第 1 层）不算：`goto *` 不会离开函数，那条清理由 return 管。 */
+            if (live_min_cleanup_scope() != 0)
+                pa_error("'goto *' skips 'defer'/'cleanup' of the enclosing scope; "
+                         "not supported while a block-scoped cleanup is active "
+                         "(move the 'defer' to function scope or use a named 'goto')");
+            gen_vla_restore();
+            irfn_push(&FN, IR_JMPIND, IRT_VOID, 0, v, 0, 0, 0);
+            return;
+        }
+        if (pa_cur()->kind == TK_IDENT) {
+            Tok *gtok = pa_cur();
+            u32 l = goto_label(tok_data(pa_cur()), pa_cur()->len);
+            int gi = 0;
+            int ld = 0;
+            int lgi = -1;
+
+            pa_advance();
+            pa_expect_ch(';');
+            /* 前向 goto 这时还不知道标号在多深（按老规矩全跑一遍）；
+             * 向后 goto 标号已经定义过，深度是准的。 */
+            int fwd = 1;
+
+            for (gi = 0; gi < NGLBL; gi++)
+                if (GLBL_ID[gi] == l && GLBL_DEF[gi]) {
+                    ld = GLBL_DEPTH[gi];
+                    lgi = gi;
+                    fwd = 0;
+                }
+            /* 变长数组的栈空间只在**回边**上回收（向后 goto = 自己搭的循环，
+             * 不回收就一圈一圈往下叠）。前向 goto 不能回收：`goto end;` 后面
+             * 还要用刚才那块 VLA（`end:` 和声明在同一个块里，按 C 的规矩它
+             * 还活着），一回收就会和后面调用者的栈帧重叠——tcc tests1 的
+             * vla_test.c 第二个用例正是这么踩的（memset 把调用者的返回地址
+             * 抹成 0，ret 直接蹦到野地址）。 */
+            if (!fwd)
+                gen_vla_restore();
+            /* 只跑**退出掉的那些**作用域的清理：同一个作用域里 `again:` 之后
+             * 注册的 defer，跳回 `again:` 时还活着，不能重复执行
+             * （tests/defer_scope.c6 的"重复注册只跑一次"）。
+             *
+             * 判"退出了哪几层"不能只看深度：标号可能和 goto 在同一深度、但在
+             * 兄弟块里（跳过去其实退出了当前这些块），也可能比 goto 更深。
+             * 所以拿块链求公共前缀——第 c 层还在一起、第 c+1 层就分叉了，
+             * 那么 c+1 层及更深的全退出了。 */
+            {
+                /* 前向 goto 还不知道标号在多深，但有一点是确定的：**不可能退出
+                 * 函数体**（第 1 层）。所以起点至少是 2 —— 从 1 起会把函数体
+                 * 自己的 cleanup 提前跑一遍（tcc tests2/101_cleanup 的 check()
+                 * 里，`goto out` 把 `str: wololo` 打在了最前面，等函数真的返回时
+                 * 又跑一遍，第二次打出来的是被改过的 "fail"）。 */
+                int from = ld > 0 ? ld + 1 : 2;
+                u32 ff_start = FN.n;
+
+                if (!fwd && lgi >= 0 && GLBL_CHAIN[lgi]) {
+                    int c = 0;
+
+                    while (c < DEF_DEPTH && c < ld && c + 1 < BLK_MAXDEPTH
+                           && BLK_CHAIN[c + 1] == GLBL_CHAIN[lgi][c + 1])
+                        c++;
+                    from = c + 1;
+                }
+                defer_run(from, 0);
+                /* 前向 goto：先按保守 from=2 发射，标号定义时再按真实深度修正。
+                 * 记下清理 IR 的区间，等 `L:` 出现时若标号更深（跳进新作用域、
+                 * 没退出任何层）就把这一段 NOP 掉，避免 cleanup 跑两次。 */
+                if (fwd && NFF < FWD_FIX_MAX) {
+                    int ffd = 0;
+                    int first = CL_N;
+
+                    /* cleanup_run 从栈顶往下发，只发 depth >= from 的那些；
+                     * 记下它到底发了哪几条（按发射顺序，每条 3 条 IR）。 */
+                    while (first > 0 && CL_RECS[first - 1].depth >= from)
+                        first--;
+                    FF_LBL[NFF] = l;
+                    FF_START[NFF] = ff_start;
+                    FF_END[NFF] = FN.n;
+                    FF_DEPTH[NFF] = DEF_DEPTH;
+                    FF_FIRST[NFF] = first;
+                    FF_NCL[NFF] = CL_N - first;
+                    FF_TRUNC[NFF] = (CL_N - first) > 32;
+                    if (FF_NCL[NFF] > 32)
+                        FF_NCL[NFF] = 32;
+                    /* defer_run 先发 cleanup、再发 defer 体。区间里多出来的
+                     * （cleanup 每组 3 条 IR 之后的那些 op）就是 defer 体。
+                     * 本支的 NOP 修正只按 cleanup 深度进行，defer 体没有区间
+                     * 记录、修不到，所以这种 goto 不压下 main 的诊断
+                     * （见标号处的 fwd_goto_check_label 调用条件）。 */
+                    FF_DFN[NFF] = (FN.n > (u32)FF_START[NFF]
+                                          + (u32)FF_NCL[NFF] * 3u)
+                                      ? 1 : 0;
+                    /* cleanup_run 从栈顶往下发：第 ffd 组对应 CL_RECS[CL_N-1-ffd] */
+                    for (ffd = 0; ffd < FF_NCL[NFF]; ffd++)
+                        FF_CDEPTH[NFF][ffd] = (u8)CL_RECS[CL_N - 1 - ffd].depth;
+                    FF_CHAIN[NFF] = arena_alloc(&A_main,
+                                                (size_t)(DEF_DEPTH + 1) * sizeof(u32));
+                    for (ffd = 1; ffd <= DEF_DEPTH && ffd < BLK_MAXDEPTH; ffd++)
+                        FF_CHAIN[NFF][ffd] = BLK_CHAIN[ffd];
+                    NFF++;
+                }
+            }
+            /* 前向 goto 的清理是保守发射的（from=2）：标号定义后要能复核
+             * 它到底退出了哪几层。记下这次 goto 的块链和已发清理里最浅的
+             * 作用域，供 fwd_goto_check_label() 报错。 */
+            if (fwd)
+                fwd_goto_record(l, gtok);
+            irfn_push(&FN, IR_JMP, IRT_VOID, 0, l, 0, 0, 0);
+        } else {
+            pa_error("goto 后面要标号名或 '*' 表达式");
+            while (!pa_is_ch(';') && pa_cur()->kind != TK_EOF)
+                pa_advance();
+            if (pa_is_ch(';'))
+                pa_advance();
+        }
+        return;
+    }
+    if (PA_ACCEPT_IDENT("_Static_assert") || PA_ACCEPT_IDENT("static_assert")) {
+        parse_static_assert_rest();
+        return;
+    }
+    /* `co f(args);`：起一个游离任务（不等它）。c6c 的任务都是同步跑完的，
+     * 所以这里就是"调一次、丢掉返回值"。软关键字：只有后面跟
+     * `标识符 (` 时才算，`co = 1;` / `co(x)` 之类照旧。 */
+    if (PA_IS_IDENT("co") && c6_kw() && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+        && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT && tok_eq(pa_peek(2), "(")) {
+        pa_advance();
+        {
+            u32 cv = 0;
+            u32 dv = irfn_vreg(&FN);
+
+            PA_CO_STMT = 1;
+            cv = value_of(gen_expr());
+            PA_CO_STMT = 0;
+            if (GEN_TY != ty_thread() && !ty_is_task_ptr(GEN_TY))
+                pa_error("'co' 的操作数必须是一次 async 调用");
+            (void)cv;
+            /* `co` 没有句柄：跑完由调度侧（__c6_co_run）自动回收并计失败 */
+            irfn_push(&FN, IR_ARG, IRT_U64, 0, cv, 0, 0, 0);
+            irfn_push(&FN, IR_CALL, IRT_VOID, dv, 0, 0, 0,
+                      x64_sym(&X64, "__c6_co_detach"));
+            FN.ops[FN.n - 1].narg = 1;
+        }
+        pa_expect_ch(';');
+        return;
+    }
+    /* 名字标号：IDENT ':' */
+    if (pa_cur()->kind == TK_IDENT && pa_peek(1)->kind == TK_PUNCT && TOK_EQ(pa_peek(1), ":")
+        && !PA_IS_IDENT("default")) {
+        u32 l = goto_label(tok_data(pa_cur()), pa_cur()->len);
+        int gi = 0;
+        int lgi = -1;
+
+        /* defer 体的 IR 会被整段抄走、在每条出口重新发，里面的标号只活在
+         * 那些副本里（defer_map_label 会重新编号），主 IR 里根本没有它。
+         * 外部的 goto 跳过来会落到一个从未 emit 的 id 上——静默跳飞。
+         * goto 已经禁止写在 defer 体里，标号也一并禁掉。 */
+        if (PA_IN_DEFER)
+            pa_error("a label cannot be defined inside a 'defer' body");
+        pa_advance();
+        pa_advance();
+        for (gi = 0; gi < NGLBL; gi++)
+            if (GLBL_ID[gi] == l) {
+                lgi = gi;
+                GLBL_DEPTH[gi] = DEF_DEPTH;
+                blk_chain_save((u32)gi, DEF_DEPTH);
+                GLBL_DEF[gi] = 1;
+            }
+        /* 前向 goto 的清理发射是保守的（from=2）。现在标号深度已知：按两边
+         * 块链的公共前缀 c 求出真正退出的是 c+1 层及更深，把当初多发的那批
+         * cleanup 属性就地 NOP 掉（每组 3 条 IR）。
+         * scoped_guard 的 `for(CLASS;...;({goto L;})) if(0){L:break;}` 正是此形：
+         * 标号 L 在 if(0) 块里（更深），goto 只是跳过去让 break 退出循环，
+         * cleanup 只应在 break 那一次跑。
+         *
+         * 只修 __attribute__((cleanup))：defer 体由 defer_run 在 cleanup 之后
+         * 发射，本支没有它的区间记录（FF_DFN 只标记"发过"），NOP 不到。
+         * 所以这次 goto 发过 defer、cleanup 超过 32 组被截断、或者 FF 记录与
+         * main 的 FWD_GOTO 记录对不上时，都**不压下**
+         * fwd_goto_check_label() 的诊断——宁可明确报错，也不静默重复执行。 */
+        {
+            int ff = 0;
+            int lgi2 = -1;
+            int nff_l = 0;
+            int nfwd_l = 0;
+            int nfix = 0;
+            int k2 = 0;
+
+            for (gi = 0; gi < NGLBL; gi++)
+                if (GLBL_ID[gi] == l) {
+                    lgi2 = gi;
+                    break;
+                }
+            for (k2 = 0; k2 < NFWD_GOTO; k2++)
+                if (FWD_GOTO[k2].lbl == l)
+                    nfwd_l++;
+            for (ff = 0; ff < NFF; ff++)
+                if (FF_LBL[ff] == l) {
+                    int can_fix = lgi2 >= 0 && GLBL_CHAIN[lgi2] != NULL
+                                  && !FF_TRUNC[ff] && !FF_DFN[ff];
+
+                    if (FF_START[ff] == FF_END[ff]) {
+                        FF_LBL[ff] = 0;         /* 这条 goto 没发清理 */
+                        continue;
+                    }
+                    nff_l++;
+                    if (lgi2 >= 0 && GLBL_CHAIN[lgi2]) {
+                        /* 和向后 goto 一样求块链公共前缀 c：第 c 层还在一起、
+                         * c+1 层分叉了，那么真正退出的是 c+1 层及更深。当初
+                         * 发射时按 from=2 保守地把 2..DEF_DEPTH 全发了；现在
+                         * 只保留深度 >= c+1 的，其余（标号在 goto 所在块的
+                         * 后代里、根本没退出的那些）NOP 掉。 */
+                        int c = 0;
+                        int ld2 = GLBL_DEPTH[lgi2];
+                        int correct_from = 0;
+                        int k = 0;
+
+                        while (c < FF_DEPTH[ff] && c < ld2 && c + 1 < BLK_MAXDEPTH
+                               && FF_CHAIN[ff][c + 1] == GLBL_CHAIN[lgi2][c + 1])
+                            c++;
+                        correct_from = c + 1;
+                        for (k = 0; k < FF_NCL[ff]; k++)
+                            if (FF_CDEPTH[ff][k] < correct_from) {
+                                u32 base = FF_START[ff] + (u32)k * 3;
+                                u32 op = 0;
+
+                                for (op = base; op < base + 3 && op < FF_END[ff]; op++)
+                                    FN.ops[op].op = IR_NOP;
+                            }
+                    }
+                    if (can_fix)
+                        nfix++;
+                    FF_LBL[ff] = 0;             /* 只修一次 */
+                }
+            if (!(nfwd_l > 0 && nff_l == nfwd_l && nfix == nff_l))
+                fwd_goto_check_label(l, lgi);
+        }
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, l, 0, 0, 0);
+        /* 标号后面**必须**接着生成被标号的那条语句。原来这里直接 return，
+         * 于是 `if (c) lab: stmt;` 里的 stmt 会被当成 if 之后的**另一条语句**，
+         * 条件为假时照样执行——tcc 里 `if (t0 == TOK_PPJOIN) bad_twosharp: …`
+         * 就是靠这个把每一条 #define 都判成错的。C 里标号后面一定跟语句，
+         * 只有 `lab: }`（C23）这种才没有。 */
+        if (!pa_is_ch('}'))
+            gen_stmt();
+        return;
+    }
+    if (PA_ACCEPT_IDENT("case")) {
+        i64 lo = 0;
+        i64 hi = 0;
+        int is_range = 0;
+        u32 lbl = 0;
+
+        lo = const_expr();
+        hi = lo;
+        if (pa_accept_punct("...")) {
+            hi = const_expr();
+            is_range = 1;
+        }
+        pa_expect_ch(':');
+        lbl = irfn_label(&FN);
+        if (NSW > 0 && SW[NSW - 1].ncase < SW_MAXCASE) {
+            SwCase *c = &SW[NSW - 1].cs[SW[NSW - 1].ncase++];
+
+            c->lo = lo;
+            c->hi = hi;
+            c->lbl = lbl;
+            c->is_range = (u8)is_range;
+        } else {
+            pa_error("case 只能出现在 switch 里");
+        }
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lbl, 0, 0, 0);
+        /* 和名字标号同一条规矩：`case N:` 后面那条语句是**被标号**的语句，
+         * 必须在这儿一起生成。`switch (x) case 1: return 1;` 这种不带花括号的
+         * switch 以前就把 `return 1;` 漏在了 switch 外面——x 不是 1 也照跑
+         * （c-testsuite single-exec/00051）。 */
+        if (!pa_is_ch('}'))
+            gen_stmt();
+        return;
+    }
+    if (PA_ACCEPT_IDENT("default")) {
+        pa_expect_ch(':');
+        if (NSW > 0) {
+            SW[NSW - 1].has_def = 1;
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, SW[NSW - 1].def_lbl, 0, 0, 0);
+        } else {
+            pa_error("default 只能出现在 switch 里");
+        }
+        if (!pa_is_ch('}'))
+            gen_stmt();
+        return;
+    }
+    if (PA_ACCEPT_IDENT("switch")) {
+        gen_switch();
+        return;
+    }
+    if (pa_is_ch('{')) {
+        gen_block();
+        return;
+    }
+    if (pa_accept_ch(';'))
+        return;
+    if (PA_ACCEPT_IDENT("return")) {
+        if (PA_IN_DEFER)
+            pa_error("'return' is not allowed in a defer body");
+        PA_RET_EXPR = 1;
+        PA_LAST_TERM = 1;
+        u32 v = 0;
+        int on_err = 0;
+
+        /* `return err(...)` 是错误路径：errdefer 也要跑。其余正常路径只跑 defer。 */
+        if (PA_IS_IDENT("err") && pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "("))
+            on_err = 1;
+        if (pa_is_ch(';')) {
+            pa_advance();
+            if (CUR_TASK_TY) {
+                /* `async void f()`：`return;` 也得把任务结构交出去——
+                 * 否则调用方拿到 NULL，`await` 去读 t->val 就崩（踩过）。 */
+                u32 tsk2 = task_get();
+
+                task_seal(tsk2);
+                defer_run_ret(on_err, tsk2, IRT_PTR);
+                DF_EXCEPT = MGD_NO_SLOT;
+                return;
+            }
+            defer_run_ret(on_err, 0, IRT_VOID);
+            return;
+        }
+        /* `return {a, b};`：按返回类型就地初始化一个临时聚合，返回它的地址
+         * （元组/struct 的按值返回本来就走"地址"这条约定）。 */
+        if (pa_is_ch('{') && ty_is_agg(CUR_TASK_TY ? CUR_TASK_VAL : CUR_RET_TY)) {
+            u32 aty = CUR_TASK_TY ? CUR_TASK_VAL : CUR_RET_TY;
+            u32 sz = ty_size(aty);
+            u32 slot = frame_slots_for(sz ? sz : 8);
+            u32 addr = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_ADDR, IRT_PTR, addr, 0, 0, 0, X64_SLOT(slot));
+            gen_init_obj(addr, aty, 0);
+            pa_expect_ch(';');
+            if (CUR_TASK_TY) {
+                /* async：值放进任务结构的 val（偏移 0），返回任务指针 */
+                u32 tsk = task_get();
+                {
+                    u32 voff = task_val_off();
+                    u32 dst2 = tsk;
+
+                    if (voff) {
+                        dst2 = irfn_vreg(&FN);
+                        irfn_push(&FN, IR_LEA, IRT_PTR, dst2, tsk, 0, 0, voff);
+                    }
+                    irfn_push(&FN, IR_COPY, IRT_U8, dst2, addr, 0, 0,
+                              sz ? sz : 8);
+                }
+                task_seal(tsk);
+                defer_run_ret(on_err, tsk, IRT_PTR);
+                DF_EXCEPT = MGD_NO_SLOT;
+            } else {
+                u32 rvv = ret_agg_copy(addr);
+
+                defer_run_ret(on_err, rvv, ret_ir_ty());
+            }
+            return;
+        }
+        v = gen_expr();
+        if (E_WEAK && in_c6_tu())
+            pa_error("a weak reference cannot be returned: upgrade it first "
+                     "('@T q = w;')");
+        {
+            u32 rty = cur_op_ty();
+
+            /* `return p`：引用交给调用者，这个局部量的释放体要跳过。
+             * `return new T` 同理——所有权跟着返回值走。
+             * 借来的（字段、形参）不是自己的，得先加一次计数再交出去。
+             * 判据是**返回值的类型**是（托管）指针，不是 PEND_MGD——后者可能
+             * 是表达式里最后一个实参留下的（`return __c6_gc_refcount(n)` 会
+             * 被当成"交出引用"而去 retain 一个整数，踩过）。 */
+            int ret_mgd = (PEND_MGD && ty_is_ptr(rty)) ? PEND_MGD : 0;
+            int v_took = 0;   /* 返回值本来就是一份新引用（`return new T`） */
+
+            closure_lit_check(CUR_RET_TY);
+
+            if (ret_mgd && CUR_TASK_TY) {
+                /* `async @T f() { … return n; }`：局部那份引用**转移**进任务的
+                 * val 槽（不加计数、也不在出口放掉），销毁任务时由运行时放。
+                 * tests/gc_async.c6 "托管返回值由任务的 val 槽持有"。 */
+                u32 tsk = 0;
+                /* 顺手把任务结构的 `val` 登记成托管字段：`t->val` 这样的读
+                 * 才是"借"，赋值处才会加计数。成员下标随 m[] 的个数变
+                 * （4 + nmgd），不能写死 7。 */
+                {
+                    u8 vi8[1] = {(u8)CUR_TASK_VAL_IDX};
+                    u8 vk8[1] = {0};
+                    u8 vc8[1] = {0};
+
+                    mgdst_add(CUR_TASK_TY, vi8, vk8, vc8, 1, (u32)pa_cur()->file);
+                }
+                u32 voff = 0;
+                u32 dst2 = 0;
+
+                if (PEND_MGD_SYM && PEND_MGD_SYM->kind == SC_LOCAL)
+                    DF_EXCEPT = PEND_MGD_SYM->slot;
+                v = value_of(v);
+                pa_expect_ch(';');
+                tsk = task_get();
+                voff = task_val_off();
+                dst2 = tsk;
+                if (voff) {
+                    dst2 = irfn_vreg(&FN);
+                    irfn_push(&FN, IR_LEA, IRT_PTR, dst2, tsk, 0, 0, voff);
+                }
+                irfn_push(&FN, IR_STORE, IRT_U64, dst2, v, 0, 0, 0);
+                {
+                    u32 ov = irfn_vreg(&FN);
+
+                    irfn_push(&FN, IR_ARG, IRT_U64, 0, tsk, 0, 0, 0);
+                    irfn_push(&FN, IR_CALL, IRT_VOID, ov, 0, 0, 0,
+                              x64_sym(&X64, "__c6_co_ownval"));
+                    FN.ops[FN.n - 1].narg = 1;
+                }
+                task_seal(tsk);
+                defer_run_ret(on_err, tsk, IRT_PTR);
+                DF_EXCEPT = MGD_NO_SLOT;
+                return;
+            }
+            if (ret_mgd && PEND_MGD_SYM && PEND_MGD_SYM->kind == SC_LOCAL) {
+                DF_EXCEPT = PEND_MGD_SYM->slot;
+            } else if (ret_mgd) {
+                u32 rv = 0;
+
+                pa_expect_ch(';');
+                rv = value_of(v);
+                mgd_retain(rv);
+                v = rv;
+                defer_run_ret(on_err, v, ir_ty_of(CUR_RET_TY));
+                DF_EXCEPT = MGD_NO_SLOT;
+                return;
+            }
+            v_took = mgd_tmp_take(v);
+            /* `async (int,int) f() { return await g(); }`：聚合返回值的 v
+             * 已经是**地址**了（await/slice 这些聚合表达式按地址给），
+             * 再 value_of 一下就变成"把地址当值"，任务里的 val 全是垃圾
+             * （tests/tuple_async.c6 的嵌套 await 踩过）。 */
+            if (!(CUR_TASK_TY && ty_is_agg(rty)))
+                v = value_of(v);
+            /* `return <实现对象>` 且返回类型是接口：struct → 接口的隐式
+             * 转换平时只在赋值/初始化那条路上做（store_conv），return 漏了，
+             * 于是函数直接把 4 字节的实现对象地址交出去，调用方按 16 字节
+             * 的 {self, vt} 拷走——vt 读到的是相邻数据，分派就跳野指针。
+             * 这里按赋值同一条路先物化出 {self, vt} 再返回。 */
+            if (TY_HAS_IFACE && NIFACE > 0 && ty_is_iface(CUR_RET_TY, NULL)
+                && ty_is_agg(rty) && !ty_is_iface(rty, NULL)) {
+                u32 rs = ty_size(CUR_RET_TY) ? ty_size(CUR_RET_TY) : 16;
+                u32 ra = irfn_vreg(&FN);
+
+                irfn_push(&FN, IR_ADDR, IRT_PTR, ra, 0, 0, 0,
+                          X64_SLOT(frame_slots_for(rs)));
+                store_conv(ra, CUR_RET_TY, v, rty);
+                v = ra;
+                rty = CUR_RET_TY;
+            }
+            pa_expect_ch(';');
+            /* 按**函数声明的返回类型**转换。少了这步，返回 signed char 的函数
+             * 会把 0x80 原样带回去（调用方按 signed char 解释就是 +128），返回
+             * float 的函数会把 double 的位模式整个带回去（踩过）。 */
+            if (CUR_TASK_TY) {
+                /* async 函数：返回值放进新建的任务结构，返回它的指针 */
+                u32 a1 = irfn_vreg(&FN);
+                u32 a2 = irfn_vreg(&FN);
+                u32 tsk = 0;
+
+                if (!on_err && CUR_TASK_VAL && ty_is_scalar(CUR_TASK_VAL)
+                    && rty != CUR_TASK_VAL)
+                    v = gen_convert(v, rty, CUR_TASK_VAL);
+                tsk = task_get();
+                /* 失败路径（`return err(...)`）**不写 val**：任务结构是 calloc
+                 * 出来的，val 已经是全 0，也就是 +0.0 / 0 / NULL。把 err 的
+                 * 返回码转换后写进去就成了 44.0 这种垃圾（tests/async.c6 的
+                 * "double!error 失败路径写回 +0.0" 踩过）。 */
+                if (!on_err) {
+                    u32 voff = task_val_off();
+                    u32 dst2 = tsk;
+
+                    if (voff) {
+                        dst2 = irfn_vreg(&FN);
+                        irfn_push(&FN, IR_LEA, IRT_PTR, dst2, tsk, 0, 0, voff);
+                    }
+                    if (ty_is_agg(rty))
+                        /* 聚合表达式：v 是它的地址，按字节拷进 val。
+                         * 看的是**表达式**的类型：`return err(9, "…")` 在元组
+                         * 返回的 async 函数里也合法，那时 v 是标量，不能当地址拷。 */
+                        irfn_push(&FN, IR_COPY, IRT_U8, dst2, v, 0, 0,
+                                  ty_size(rty) ? ty_size(rty) : 8);
+                    else
+                        irfn_push(&FN, IR_STORE, IRT_U64, dst2, v, 0, 0, 0);
+                    /* `return new T;`（新引用）也是"交进 val 槽"：记上标记，
+                     * 销毁任务时由运行时放掉，`t->val` 也就按托管字段处理
+                     * （tests/gc_async.c6 的 t4_make_fresh 这条）。 */
+                    if (v_took) {
+                        u32 ov2 = irfn_vreg(&FN);
+                        u8 vi9[1] = {(u8)CUR_TASK_VAL_IDX};
+                        u8 vk9[1] = {0};
+                        u8 vc9[1] = {0};
+
+                        mgdst_add(CUR_TASK_TY, vi9, vk9, vc9, 1, (u32)pa_cur()->file);
+                        irfn_push(&FN, IR_ARG, IRT_U64, 0, tsk, 0, 0, 0);
+                        irfn_push(&FN, IR_CALL, IRT_VOID, ov2, 0, 0, 0,
+                                  x64_sym(&X64, "__c6_co_ownval"));
+                        FN.ops[FN.n - 1].narg = 1;
+                    }
+                }
+                task_seal(tsk);
+                defer_run_ret(on_err, tsk, IRT_PTR);
+                DF_EXCEPT = MGD_NO_SLOT;
+            } else {
+                if (ty_is_scalar(CUR_RET_TY) && rty != CUR_RET_TY)
+                    v = gen_convert(v, rty, CUR_RET_TY);
+                /* `return agg;` 且本函数还有没跑的 cleanup：C 的语义是**先把
+                 * 返回值拷出去、再跑 cleanup**（gcc 就这么排）。不拷的话，
+                 * 那种会改写原对象的 cleanup（`my_cleanup2` 把每个成员改写成
+                 * 0x90…）会把调用者看到的返回值一起改掉——tcc tests2/
+                 * 101_cleanup 的 test_cleanup2/3/4/6 就是这么错的。
+                 * 没有 cleanup 时不拷，热路径上不多一条。 */
+                if (ty_is_agg(CUR_RET_TY) && CL_N > 0 && ty_size(CUR_RET_TY)) {
+                    u32 rsz = ty_size(CUR_RET_TY);
+                    u32 raddr = irfn_vreg(&FN);
+
+                    irfn_push(&FN, IR_ADDR, IRT_PTR, raddr, 0, 0, 0,
+                              X64_SLOT(frame_slots_for(rsz)));
+                    irfn_push(&FN, IR_COPY, IRT_U8, raddr, v, 0, 0, rsz);
+                    v = raddr;
+                }
+                if (!C99_MODE && ty_is_agg(CUR_RET_TY) && ty_size(CUR_RET_TY)
+                    && !ty_is_agg(rty)) {
+                    /* `return err(...)`：本函数按聚合返回，调用方那边仍会照
+                     * native 的约定把返回值当**对象地址**整块搬。这里给一块
+                     * 自己的帧槽当地址，别让调用方拿错误 id 去解引用
+                     * （json 的 catch 路径就是 1 被当指针，段错误）。 */
+                    u32 rsz2 = ty_size(CUR_RET_TY);
+                    u32 rv2 = irfn_vreg(&FN);
+
+                    irfn_push(&FN, IR_ADDR, IRT_PTR, rv2, 0, 0, 0,
+                              X64_SLOT(frame_slots_for(rsz2)));
+                    v = rv2;
+                }
+                if (C99_MODE && CUR_SRET_ON
+                    && (ty_is_agg(CUR_RET_TY) || ty_is_wide(CUR_RET_TY))
+                    && ty_size(CUR_RET_TY) && !ty_is_agg(rty) && !ty_is_wide(rty)) {
+                    /* C99 后端的 `return err(...)`：结果缓冲是**调用方**给的
+                     * （隐藏的 sret 形参），而错误 id 是标量、不是对象地址，
+                     * 绝不能当 memcpy 的源——issue 1 的 `rep movsb` 读空指针
+                     * 就是这里（native 那段修不了 C99）。错误路径下缓冲内容
+                     * 本来就不可用，直接把 sret 指针原样交回去。 */
+                    defer_run_ret(on_err, CUR_SRET, IRT_PTR);
+                    DF_EXCEPT = MGD_NO_SLOT;
+                    return;
+                }
+                v = ret_agg_copy(v);
+                defer_run_ret(on_err, v, ret_ir_ty());
+                DF_EXCEPT = MGD_NO_SLOT;
+            }
+        }
+        return;
+    }
+    if (PA_ACCEPT_IDENT("if")) {
+        u32 lthen = irfn_label(&FN);
+        mv_push();
+        u32 lelse = irfn_label(&FN);
+        u32 lend = irfn_label(&FN);
+        u32 c = 0;
+        int t1 = 0;             /* then 分支能不能落下来 */
+
+        pa_expect_ch('(');
+        c = value_of(gen_expr());
+        pa_expect_ch(')');
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, c, lthen, lelse, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lthen, 0, 0, 0);
+        gen_stmt();
+        t1 = PA_LAST_TERM;
+        mv_save_tmp();          /* then 分支的状态 */
+        mv_restore();           /* else 从"进来时"的状态开始 */
+        if (PA_ACCEPT_IDENT("else")) {
+            irfn_push(&FN, IR_JMP, IRT_VOID, 0, lend, 0, 0, 0);
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lelse, 0, 0, 0);
+            gen_stmt();
+            /* 两条路都终止，if 才终止；只有 then 终止（没有 else）时，
+             * 条件为假就从 else 落下来，整个 if 仍然可以落下。 */
+            PA_LAST_TERM = t1 && PA_LAST_TERM;
+        } else {
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lelse, 0, 0, 0);
+            PA_LAST_TERM = 0;
+        }
+        mv_union_tmp();         /* 汇合：任一条路移走了就算移走 */
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        mv_pop();
+        return;
+    }
+    /* c6 `foreach (T v = it)` / `foreach ((T i, T v) = it)`：数组与切片。
+     * 语法：foreach ( ['('] T1 n1 [, T2 n2] [')'] = expr ) stmt
+     * 展开成"快照 ptr/len + 普通循环"。 */
+    if (c6_kw() && PA_ACCEPT_IDENT("foreach")) {
+        u32 bty[2] = {0};
+        u32 bsl[2] = {0};
+        int bnamed[2] = {0};
+        int bmgd[2] = {0};        /* 绑定是托管引用（每轮收尾要放掉） */
+        int bdisc[2] = {0};       /* 绑定名是 `_`（丢弃） */
+        int nb = 0;
+        int two = 0;
+        u32 ltop = 0;
+        u32 lbody = 0;
+        u32 lcont = 0;
+        u32 lend = 0;
+        u32 pslot = 0;
+        u32 nslot = 0;
+        u32 islot = 0;
+        u32 vbind = 0;
+        u32 itslot = 0;
+        u32 iter_has = 0;
+        u32 iter_next = 0;
+        int is_iter = 0;
+        int shadowed = 0;         /* 类型上有同名字段，字段遮蔽方法 */
+        int iter_ok = 0;
+        int iter_own = 0;         /* 迭代器是"临时托管引用"，出口要放掉 */
+        int iter_ifx = 0;         /* >0：接口值迭代器（IFACE 下标 + 1） */
+        u32 iter_mi_has = 0;
+        u32 iter_mi_next = 0;
+        u32 ety_el = 0;           /* 被遍历序列的**元素**类型（可能和绑定类型不同） */
+        int is_range = 0;         /* `foreach (T i = lo:hi)` 半开整数区间 */
+        u32 rlo = 0;
+        u32 rhi = 0;
+
+        scope_enter();
+        pa_expect_ch('(');
+        two = pa_accept_ch('(');
+        for (;;) {
+            Declarator dn = {0};
+            u32 t1 = 0;
+
+            /* 头里得先有个类型名（tests/errors/foreach_head.c6 的 test_no_type：
+             * `foreach (v = a)` 里的 v 是变量，不是类型）。 */
+            {
+                int head_ty = is_typename_tok(pa_cur());
+
+                if (c6_kw()
+                    && (pa_is_ch('@') || PA_IS_IDENT("shared")
+                        || PA_IS_IDENT("weak") || PA_IS_IDENT("own")))
+                    head_ty = 1;      /* `@T` / `shared @T` 也是类型写法 */
+                if (!head_ty && pa_cur()->kind == TK_IDENT) {
+                    Sym *hs = sym_find(tok_data(pa_cur()), pa_cur()->len);
+
+                    if (hs && hs->kind == SC_TYPEDEF)
+                        head_ty = 1;
+                    if (sym_find_tag(tok_data(pa_cur()), pa_cur()->len))
+                        head_ty = 1;
+                    /* 模板实例 `Vect@int` 也是类型 */
+                    if (pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+                        && TOK_EQ(pa_peek(1), "@"))
+                        head_ty = 1;
+                }
+                if (!head_ty)
+                    pa_error("a type name expected in the head of 'foreach'");
+            }
+            t1 = parse_typespec();
+            (void)parse_declarator(t1, &dn);
+            /* 绑定类型要用**声明符解析出来的完整类型**：`foreach (char *s =
+             * ws)` 的 `t1` 只是 `char`，用 t1 会把指针当字符读（ld1 一个
+             * 指针，再当 %s 传下去，直接段错误）。 */
+            if (dn.type)
+                t1 = dn.type;
+            /* 绑定本身的合法性（tests/errors/foreach_head.c6） */
+            if (t1 == ty_void())
+                pa_error("a 'foreach' binding cannot be 'void'");
+            else if (ty_is_array(t1))
+                pa_error("a 'foreach' binding cannot be an array");
+            if (!dn.name)
+                pa_error("identifier expected");
+            else if (dn.nlen == 1 && dn.name[0] == '_')
+                bdisc[nb] = 1;
+            if (nb == 1 && bdisc[0] && bdisc[1])
+                pa_error("'foreach' discards both binders");
+            if (nb < 2) {
+                bty[nb] = t1;
+                /* 元素是聚合体时绑定是"一个对象"，得占帧里的对象槽；标量绑定
+                 * 才是一个 vreg（否则 `p.a` 会从装着地址的寄存器里取字段）。 */
+                if ((ty_is_agg(t1) && ty_size(t1) > 0) || (dn.mgd && dn.mgd_kind != 1))
+                    bsl[nb] = frame_slots_for(ty_size(t1) ? ty_size(t1) : 8);
+                else
+                    bsl[nb] = irfn_vreg(&FN);
+                bmgd[nb] = (dn.mgd && dn.mgd_kind != 1) ? 1 : 0;
+                if (dn.name && !(dn.nlen == 1 && dn.name[0] == '_')) {
+                    Sym *sb = sym_add(dn.name, dn.nlen, t1, SC_LOCAL);
+
+                    sb->slot = bsl[nb];
+                    bnamed[nb] = 1;
+                }
+                nb++;
+            }
+            if (!pa_accept_ch(','))
+                break;
+        }
+        if (two)
+            pa_expect_ch(')');
+        pa_expect_ch('=');
+        {
+            int had_lval = PEND_LVAL;
+            int iv_lval = 0;
+            u32 iv = 0;
+            u32 ivty = 0;
+            u32 base = 0;
+            int lit_n = 0;           /* 被遍历的是字符串字面量时，它的元素个数 */
+
+            /* `foreach (char c = "abc")`：字面量在表达式里是 `char *`，长度
+             * 只有解析时才知道（含结尾 NUL，所以是 token 长度 - 1 再 +1）。 */
+            if (pa_cur()->kind == TK_STR && pa_cur()->len >= 2)
+                lit_n = (int)pa_cur()->len - 1;
+            iv = gen_assign();
+            ivty = PEND_LVAL ? PEND_TY : GEN_TY;
+            {
+                /* `foreach (int v = make_mcount(2))`：迭代器是个临时的托管
+                 * 引用，循环完得放掉（不然每跑一次漏一个） */
+                int iv_call0 = E_WAS_CALL;
+
+                iter_own = (!PEND_LVAL && iv_call0 && ty_is_ptr(ivty)) ? 1 : 0;
+            }
+            base = iv;
+
+            iv_lval = PEND_LVAL;
+            if (PEND_LVAL) {
+                base = PEND_ADDR;
+                PEND_LVAL = 0;
+            }
+            /* 半开整数区间 `foreach (T i = lo:hi)`。
+             * `had_lval` 是**进 gen_assign 之前**的快照，和 `lo` 是不是左值没
+             * 关系；下界是变量时 `iv` 拿到的是它的地址，当循环下界用就一次都
+             * 不转（`foreach (int i = lo:hi)`）。 */
+            if (two && pa_is_ch(':'))
+                pa_error("a range yields only an index");
+            if (!two && nb >= 1 && pa_is_ch(':')) {
+                u32 rloty = ivty;
+                u32 rhity = 0;
+
+                if (!ty_is_int(bty[0]))
+                    pa_error("the index of a 'foreach' must have an integer type");
+                rlo = iv_lval ? load_lval(base, ivty) : value_of(iv);
+                pa_advance();
+                rhi = value_of(gen_assign());
+                rhity = GEN_TY;
+                if (!ty_is_int(rloty) || !ty_is_int(rhity))
+                    pa_error("range bounds must be integers");
+                is_range = 1;
+                islot = bsl[0];
+                nslot = 0;
+                pa_expect_ch(')');
+                goto range_done;
+            }
+            pslot = irfn_vreg(&FN);
+            nslot = irfn_vreg(&FN);
+            if (ty_is_slice(ivty)) {
+                u32 dv = irfn_vreg(&FN);
+                u32 a8 = irfn_vreg(&FN);
+
+                ety_el = ty_slice_elem(ivty);
+
+                irfn_push(&FN, IR_LOAD, IRT_PTR, dv, base, 0, 0, 0);
+                irfn_push(&FN, IR_MOV, IRT_PTR, pslot, dv, 0, 0, 0);
+                irfn_push(&FN, IR_LEA, IRT_PTR, a8, base, 0, 0, 8);
+                irfn_push(&FN, IR_LOAD, IRT_U64, nslot, a8, 0, 0, 0);
+            } else if (ty_is_array(ivty)) {
+                ety_el = ty_target(ivty);
+                if (ty_array_n(ivty) == 0)
+                    pa_error("cannot iterate over an array of unknown length");
+                irfn_push(&FN, IR_MOV, IRT_PTR, pslot, base, 0, 0, 0);
+                irfn_push(&FN, IR_CONST, IRT_U64, nslot, 0, 0, 0, ty_array_n(ivty));
+            } else if (ty_is_agg(ivty)
+                       || (ty_is_ptr(ivty) && ty_is_agg(ty_target(ivty)))) {
+                /* 迭代器协议：可迭代值的类型提供 `has(T *)` / `next(T *)`。
+                 * 也可以是**指向迭代器的指针**（`foreach (int v = &g)`），
+                 * 这时那个指针本身就是迭代器地址，不用另开槽拷一份。 */
+                /* 按**迭代器指针类型**挑重载：一个文件里往往给好几种类型
+                 * 都写了 has()/next()，光按名字查拿到的是最后登记的那个
+                 * （踩过：`foreach (char *s = ws)` 调到了 struct Pairs 的
+                 * has/next，循环一次都不跑）。 */
+                u32 ipty = ty_is_ptr(ivty) ? ivty : ty_ptr(ivty);
+                u32 sty_it = ty_is_ptr(ivty) ? ty_target(ivty) : ivty;
+                /* 参考实现（tcc 那边的 c6_iter_proto_of）找的是**这个
+                 * 类型的方法表项**（`c6_method_of(tag, has)`）——首形参是
+                 * `T *` 的普通函数也算方法，所以先查方法表；查不到才退回
+                 * 按名字 + 首形参类型挑重载。 */
+                Sym *sh = meth_find(sty_it, "has", 3);
+                Sym *sn = meth_find(sty_it, "next", 4);
+                u32 ifx0 = 0;
+
+                /* 接口值迭代器：`interface IntIter { int has(); int next(); }`
+                 * 按方法表分派，不能去符号表挑一个同名自由函数。 */
+                if (NIFACE > 0 && ty_is_iface(ivty, &ifx0)) {
+                    iter_ifx = (int)ifx0 + 1;
+                    iter_mi_has = iface_slot(ifx0, "has", 3);
+                    iter_mi_next = iface_slot(ifx0, "next", 4);
+                    if (iter_mi_has == 0xFFFFFFFFu || iter_mi_next == 0xFFFFFFFFu)
+                        pa_error("foreach：接口里没有 has()/next()，不能当迭代器");
+                    ety_el = IFACE_RET[ifx0][iter_mi_next];
+                    /* 接口值的 next 返回类型同样要有具体元素类型：
+                     * `void *` 等于把元素类型擦掉了（foreach_iter 的
+                     * test_interface_voidptr）。 */
+                    if (ety_el == ty_void())
+                        pa_error("iterator method 'next' must return a value (got 'void')");
+                    else if (ty_is_ptr(ety_el) && ty_target(ety_el) == ty_void())
+                        pa_error("iterator method 'next' cannot return 'void *': the "
+                                 "element type would be erased (return 'E' or 'E *' "
+                                 "with a concrete E)");
+                }
+                u32 itaddr = 0;
+
+                if (!iter_ifx) {
+                    /* 结构体上有**真字段**叫 has/next 时，字段遮蔽方法，这个
+                     * 类型就不是迭代器（`p->has()` 是读字段）。这时候**不能**
+                     * 再退回按名字挑自由函数——那会把别的类型的 has/next 认成
+                     * 自己的（tests/errors/foreach_iter.c6 的 test_shadow）。 */
+                    if (ty_is_agg(sty_it)
+                        && (agg_has_member(sty_it, "has", 3)
+                            || agg_has_member(sty_it, "next", 4))) {
+                        sh = NULL;
+                        sn = NULL;
+                        shadowed = 1;
+                    }
+                    if (!shadowed && !sh)
+                        sh = sym_find_fn("has", 3, 1, ipty);
+                    if (!shadowed && !sn)
+                        sn = sym_find_fn("next", 4, 1, ipty);
+                    /* 签名口径和参考实现一致：两个都只收接收者，has 返回整数 */
+                    if (sh && ty_func_nparams(sh->type) != 1)
+                        pa_error("iterator method 'has' must take only the receiver");
+                    if (sh && sh->is_func && !ty_is_int(ty_func_ret(sh->type)))
+                        pa_error("iterator method 'has' must return an integer type (got '%s')",
+                                 ty_disp(ty_func_ret(sh->type)));
+                    if (sn && ty_func_nparams(sn->type) != 1)
+                        pa_error("iterator method 'next' must take only the receiver");
+                    /* next 的返回类型决定元素类型，限制不少 */
+                    if (sn && sn->is_func) {
+                        u32 nret = ty_func_ret(sn->type);
+
+                        if (nret == ty_void())
+                            pa_error("iterator method 'next' must return a value (got 'void')");
+                        else if (ty_is_ptr(nret) && ty_target(nret) == ty_void())
+                            pa_error("iterator method 'next' cannot return 'void *': "
+                                     "the element type would be erased (return 'E' or "
+                                     "'E *' with a concrete E)");
+                        else if (ty_is_array(ty_is_ptr(nret) ? ty_target(nret) : nret))
+                            pa_error("'foreach' cannot copy an element of type '%s'",
+                                     ty_disp(nret));
+                        else if (ty_is_agg(ty_is_ptr(nret) ? ty_target(nret) : nret)
+                                 && ty_size(ty_is_ptr(nret) ? ty_target(nret) : nret) == 0)
+                            pa_error("cannot iterate over incomplete element type '%s'",
+                                     ty_disp(ty_is_ptr(nret) ? ty_target(nret) : nret));
+                        else if (ty_has_mgd(nret))
+                            pa_error("'%s' holds managed references: a foreach binding "
+                                     "is not possible. Allocate it with 'new' and hold "
+                                     "it in '@%s'", ty_disp(nret), ty_disp(nret));
+                    }
+                }
+                if (!iter_ifx && (!sh || !sh->is_func || !sn || !sn->is_func))
+                    pa_error("cannot iterate over '%s' (no 'has'/'next' iterator: use a "
+                             "slice parameter 'T[:]', or '(T[:]){p, n}')", ty_disp(ivty));
+                if (ty_is_ptr(ivty)) {
+                    /* 已经是指针：迭代器地址就是它的**值**。注意别用 base
+                     * ——`foreach (int v = p)` 的 p 是左值，base 是它的地址，
+                     * has() 会去读指针自己的字节（踩过：托管迭代器的测试
+                     * 死循环）。 */
+                    /* 迭代器是左值时 iv 是它的**地址**（左值约定），要取
+                     * 值：和半开区间那里一样用 load_lval。 */
+                    itaddr = iv_lval ? load_lval(base, ivty) : value_of(iv);
+                } else {
+                    itslot = frame_slots_for(ty_size(ivty) ? ty_size(ivty) : 8);
+                    itaddr = irfn_vreg(&FN);
+                    irfn_push(&FN, IR_ADDR, IRT_PTR, itaddr, 0, 0, 0, X64_SLOT(itslot));
+                    irfn_push(&FN, IR_COPY, IRT_U8, itaddr, base, 0, 0,
+                              ty_size(ivty) ? ty_size(ivty) : 8);
+                }
+                iter_has = sh ? (u32)sh->val : 0;
+                if (iter_ifx) {
+                    iter_has = 0;
+                    iter_next = 0;
+                    iter_ok = 1;
+                } else {
+                    iter_next = sn ? (u32)sn->val : 0;
+                    iter_ok = (sh && sh->is_func && sn && sn->is_func) ? 1 : 0;
+                }
+                is_iter = 1;
+                /* 迭代器每步只产出一个值：两个绑定是"键 + 值"的写法，只有
+                 * 区间和数组/切片支持（tests/errors/foreach_head.c6 的
+                 * pair_iterator、foreach_iter.c6 的 two_binders）。 */
+                if (two)
+                    pa_error("an iterator yields only a value: write "
+                             "'foreach (T v = it) { ... }'");
+                islot = itaddr;         /* 迭代器地址，下面按迭代器发循环 */
+                (void)pslot;
+                (void)nslot;
+            } else if (lit_n > 0 && ty_is_ptr(ivty)
+                       && ty_target(ivty) == ty_char()) {
+                /* 字符串字面量：当成 `char[lit_n]` 走数组那条路 */
+                u32 cnt = irfn_vreg(&FN);
+
+                ety_el = ty_char();
+                irfn_push(&FN, IR_MOV, IRT_PTR, pslot, base, 0, 0, 0);
+                irfn_push(&FN, IR_CONST, IRT_U64, cnt, 0, 0, 0, (u32)lit_n);
+                irfn_push(&FN, IR_MOV, IRT_U64, nslot, cnt, 0, 0, 0);
+            } else {
+                pa_error("foreach 只能遍历数组或切片");
+                irfn_push(&FN, IR_MOV, IRT_PTR, pslot, base, 0, 0, 0);
+                irfn_push(&FN, IR_CONST, IRT_U64, nslot, 0, 0, 0, 0);
+            }
+        }
+        pa_expect_ch(')');
+        vbind = two ? (nb >= 2 ? bsl[1] : 0) : bsl[0];
+        if (is_iter) {
+            /* while (has(&it)) { v = next(&it); body } */
+            u32 iaddr = islot;
+
+            ltop = irfn_label(&FN);
+            lbody = irfn_label(&FN);
+            lcont = irfn_label(&FN);
+            lend = irfn_label(&FN);
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltop, 0, 0, 0);
+            {
+                u32 hv = 0;
+
+                if (iter_ifx)
+                    hv = gen_iface_call(iaddr, iter_mi_has, ty_int(), NULL, 0);
+                else {
+                    hv = irfn_vreg(&FN);
+                    irfn_push(&FN, IR_ARG, IRT_U64, 0, iaddr, 0, 0, 0);
+                    irfn_push(&FN, IR_CALL, IRT_I32, hv, 0, 0, 0, iter_has);
+                    FN.ops[FN.n - 1].narg = 1;
+                }
+                irfn_push(&FN, IR_BR, IRT_VOID, 0, hv, lbody, lend, 0);
+            }
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lbody, 0, 0, 0);
+            if (vbind) {
+                u32 elty0 = two ? bty[1] : bty[0];
+                u32 nv = 0;
+
+                if (iter_ifx)
+                    nv = gen_iface_call(iaddr, iter_mi_next, elty0, NULL, 0);
+                else {
+                    nv = irfn_vreg(&FN);
+                    irfn_push(&FN, IR_ARG, IRT_U64, 0, iaddr, 0, 0, 0);
+                    irfn_push(&FN, IR_CALL, ir_ty_of(elty0), nv, 0, 0, 0, iter_next);
+                    FN.ops[FN.n - 1].narg = 1;
+                }
+                if (bmgd[two ? (nb >= 2 ? 1 : 0) : 0] && !bnamed[two ? (nb >= 2 ? 1 : 0) : 0]) {
+                    /* `foreach (@T _ = it)`：next() 交回来的引用没人接手，
+                     * 当场放掉（不然每轮漏一个） */
+                    mgd_release(nv);
+                } else if (ty_is_agg(elty0) && ty_size(elty0) > 0) {
+                    /* 聚合体元素按地址约定交回来：拷进绑定自己的对象槽，
+                     * 不能把地址本身当值（踩过：`foreach (struct Pair p =
+                     * ps)` 里 p.a 读到的是栈地址）。 */
+                    u32 bdst = irfn_vreg(&FN);
+
+                    irfn_push(&FN, IR_ADDR, IRT_PTR, bdst, 0, 0, 0, X64_SLOT(vbind));
+                    irfn_push(&FN, IR_COPY, IRT_U8, bdst, nv, 0, 0,
+                              ty_size(elty0));
+                } else {
+                    irfn_push(&FN, IR_MOV, ir_ty_of(elty0), vbind, nv, 0, 0, 0);
+                }
+            }
+            LOOP_BRK[NLOOP] = lend;
+            LOOP_CNT[NLOOP] = lcont;
+            LOOP_DFB[NLOOP] = DEF_DEPTH;
+            LOOP_DFB[NLOOP] = DEF_DEPTH;
+        NLOOP++;
+            gen_vla_loop_push();
+            mv_loop_enter();
+            if (pa_is_ch('{'))
+                gen_block();
+            else
+                pa_error("foreach 后面要一个 { … } 块");
+            mv_loop_leave();
+            NLOOP--;
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+            /* 托管绑定：每轮收尾把这一轮拿到的引用放掉（`lcont` 之后才放，
+             * 这样 `continue` 也走得到；出口再放一次，兜住 `break`）。 */
+            if (bmgd[0] && bnamed[0])
+                mgd_release_slot(vbind);
+            if (two && bmgd[1] && bnamed[1])
+                mgd_release_slot(vbind);
+            irfn_push(&FN, IR_JMP, IRT_VOID, 0, ltop, 0, 0, 0);
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+            if (iter_own)
+                mgd_release(islot);
+            if (bmgd[0] && bnamed[0])
+                mgd_release_slot(vbind);
+            if (two && bmgd[1] && bnamed[1])
+                mgd_release_slot(vbind);
+            scope_leave();
+            (void)iter_ok;
+            return;
+        }
+    range_done:
+        /* 绑定声明成托管引用（`@T v`）时，元素本身必须是引用：`@int v` 绑到
+         * 一个 int 元素上等于凭空造引用（tests/errors/foreach_head.c6 的
+         * test_ownership）。 */
+        if (!is_range && ety_el) {
+            int bi = 0;
+
+            for (bi = 0; bi < nb; bi++)
+                if (bmgd[bi] && !ty_is_ptr(ety_el))
+                    pa_error("a 'foreach' binding cannot change ownership");
+        }
+        if (is_range) {
+            u32 lb = islot;
+
+            /* vreg 0 是合法槽位（irfn_vreg 从 0 开始发号）。以前这里写
+             * `if (lb)`，于是「foreach 绑定恰好是该函数的第一个 vreg」时整段
+             * 循环体都不被解析，body 里的标识符掉到函数作用域报未声明。
+             * 区间形式必然有一个绑定（双绑定在前面已经报错），直接展开。 */
+            {
+                /* 计数器放**隐藏槽**里，绑定每轮拿一份副本：`foreach (size_t i =
+                 * 0:3) { i = 99; }` 里改绑定不能影响迭代次数。 */
+                u32 rcnt = irfn_vreg(&FN);
+
+                irfn_push(&FN, IR_MOV, ir_ty_of(bty[0]), rcnt, rlo, 0, 0, 0);
+                ltop = irfn_label(&FN);
+                lbody = irfn_label(&FN);
+                lcont = irfn_label(&FN);
+                lend = irfn_label(&FN);
+                irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltop, 0, 0, 0);
+                {
+                    u32 c2 = irfn_vreg(&FN);
+                    u8 cc = ty_is_signed(bty[0]) ? IRCC_LT : IRCC_ULT;
+
+                    irfn_push(&FN, IR_CMP, IRT_U64, c2, rcnt, rhi, 0, cc);
+                    FN.ops[FN.n - 1].flags = cc;
+                    irfn_push(&FN, IR_BR, IRT_VOID, 0, c2, lbody, lend, 0);
+                    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lbody, 0, 0, 0);
+                    irfn_push(&FN, IR_MOV, ir_ty_of(bty[0]), lb, rcnt, 0, 0, 0);
+                }
+                LOOP_BRK[NLOOP] = lend;
+                LOOP_CNT[NLOOP] = lcont;
+                LOOP_DFB[NLOOP] = DEF_DEPTH;
+                NLOOP++;
+                gen_vla_loop_push();
+                mv_loop_enter();
+                if (pa_is_ch('{'))
+                    gen_block();
+                else
+                    pa_error("foreach 后面要一个 { … } 块");
+                mv_loop_leave();
+                NLOOP--;
+                irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+                {
+                    u32 one = irfn_vreg(&FN);
+                    u32 nx = irfn_vreg(&FN);
+
+                    irfn_push(&FN, IR_CONST, IRT_U64, one, 0, 0, 0, 1);
+                    irfn_push(&FN, IR_ADD, IRT_U64, nx, rcnt, one, 0, 0);
+                    irfn_push(&FN, IR_MOV, ir_ty_of(bty[0]), rcnt, nx, 0, 0, 0);
+                }
+                irfn_push(&FN, IR_JMP, IRT_VOID, 0, ltop, 0, 0, 0);
+                irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+            }
+            scope_leave();
+            return;
+        }
+        /* 单绑定形式 `(T v = …)` 里那个绑定是**值**，下标是隐藏临时量；
+         * 两绑定形式 `((T i, T v) = …)` 才是 下标 + 值。 */
+        /* 下标也放隐藏槽：`foreach ((size_t i, int v) = a) { i = 99; }` 里改
+         * 绑定不能影响迭代（绑定每轮拿一份副本）。 */
+        islot = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, islot, 0, 0, 0, 0);
+        ltop = irfn_label(&FN);
+        lbody = irfn_label(&FN);
+        lcont = irfn_label(&FN);
+        lend = irfn_label(&FN);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltop, 0, 0, 0);
+        {
+            u32 c2 = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_CMP, IRT_U64, c2, islot, nslot, 0, IRCC_ULT);
+            irfn_setcc(&FN, IRCC_ULT);
+            irfn_push(&FN, IR_BR, IRT_VOID, 0, c2, lbody, lend, 0);
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lbody, 0, 0, 0);
+            if (two && bsl[0])
+                irfn_push(&FN, IR_MOV, ir_ty_of(bty[0]), bsl[0], islot, 0, 0, 0);
+        }
+        if (vbind) {
+            u32 vt = two ? bty[1] : bty[0];
+            /* 步长按**元素**大小算：`foreach (long v = s)`（s 是 char[]）以前
+             * 按绑定类型的 8 字节步进，读出来全是垃圾。 */
+            u32 et2 = ety_el ? ety_el : vt;
+            u32 esz = ty_size(et2) ? ty_size(et2) : 1;
+            u32 off = irfn_vreg(&FN);
+            u32 m = irfn_vreg(&FN);
+            u32 a = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_CONST, IRT_U64, off, 0, 0, 0, esz);
+            irfn_push(&FN, IR_MUL, IRT_U64, m, islot, off, 0, 0);
+            irfn_push(&FN, IR_LEA, IRT_PTR, a, pslot, m, 0, 0);
+            irfn_push(&FN, IR_LOAD, ir_ty_of(et2), vbind, a, 0, 0, 0);
+            /* 元素类型和绑定类型不同时按赋值规则转换（char -> long 之类） */
+            if (et2 != vt) {
+                u32 cv = gen_convert(vbind, et2, vt);
+
+                irfn_push(&FN, IR_MOV, ir_ty_of(vt), vbind, cv, 0, 0, 0);
+            }
+            /* 托管元素是**借**的（数组还持有它）：绑定加一次计数，每轮收尾
+             * 放掉（不然后面 a[0] = 0 一放，活计数就对不上了）。 */
+            if (bmgd[two ? 1 : 0] && bnamed[two ? 1 : 0])
+                mgd_retain_slot(vbind);
+        }
+        LOOP_BRK[NLOOP] = lend;
+        LOOP_CNT[NLOOP] = lcont;
+        LOOP_DFB[NLOOP] = DEF_DEPTH;
+        NLOOP++;
+        gen_vla_loop_push();
+        mv_loop_enter();
+        if (pa_is_ch('{'))
+            gen_block();
+        else
+            pa_error("foreach 后面要一个 { … } 块");
+        mv_loop_leave();
+        NLOOP--;
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+        if (vbind && bmgd[two ? 1 : 0] && bnamed[two ? 1 : 0])
+            mgd_release_slot(vbind);
+        {
+            u32 one = irfn_vreg(&FN);
+            u32 nx = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_CONST, IRT_U64, one, 0, 0, 0, 1);
+            irfn_push(&FN, IR_ADD, IRT_U64, nx, islot, one, 0, 0);
+            irfn_push(&FN, IR_MOV, IRT_U64, islot, nx, 0, 0, 0);
+        }
+        irfn_push(&FN, IR_JMP, IRT_VOID, 0, ltop, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        if (vbind && bmgd[two ? 1 : 0] && bnamed[two ? 1 : 0])
+            mgd_release_slot(vbind);
+        scope_leave();
+        (void)bnamed;
+        (void)two;
+        PA_LAST_TERM = 0;       /* 循环可能零次执行：执行流能落到下一条 */
+        return;
+    }
+    if (PA_ACCEPT_IDENT("while")) {
+        u32 ltop = irfn_label(&FN);
+        u32 lbodY = irfn_label(&FN);
+        u32 lend = irfn_label(&FN);
+        u32 c = 0;
+
+        /* 标签必须在条件**之前**发出：条件本身会产生算 cmp 的指令，
+         * 标签放在后面会让回边跳过条件求值（死循环）。 */
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltop, 0, 0, 0);
+        pa_expect_ch('(');
+        c = value_of(gen_expr());
+        pa_expect_ch(')');
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, c, lbodY, lend, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lbodY, 0, 0, 0);
+        LOOP_BRK[NLOOP] = lend;
+        LOOP_CNT[NLOOP] = ltop;
+        LOOP_DFB[NLOOP] = DEF_DEPTH;
+        NLOOP++;
+        gen_vla_loop_push();
+        mv_loop_enter();
+        gen_stmt();
+        mv_loop_leave();
+        NLOOP--;
+        irfn_push(&FN, IR_JMP, IRT_VOID, 0, ltop, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        PA_LAST_TERM = 0;
+        return;
+    }
+    if (PA_ACCEPT_IDENT("for")) {
+        u32 ltop = irfn_label(&FN);
+        u32 lcont = irfn_label(&FN);
+        u32 lbody = irfn_label(&FN);
+        u32 lend = irfn_label(&FN);
+        /* 条件不成立时的落点：先跑 init 作用域的清理，再到 lend。break 直接跳
+         * lend（它已经就地跑过清理了），所以两条出口不会重复。 */
+        u32 lclean = irfn_label(&FN);
+
+        pa_expect_ch('(');
+        scope_enter();
+        /* `for (T v = …; …)`：init 里声明的变量属于 for 自己的作用域（循环结束
+         * 就销毁），所以这里单独开一层深度。continue 不清理它，break 和循环正常
+         * 结束要清理它（C 标准：离开作用域就跑 cleanup 函数）。 */
+        DEF_DEPTH++;
+        blk_chain_push();
+        if (!pa_accept_ch(';')) {
+            if (is_typename_tok(pa_cur()))
+                gen_local_decl(1);
+            else {
+                (void)value_of(gen_expr());
+                pa_expect_ch(';');
+            }
+        }
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltop, 0, 0, 0);
+        if (!pa_accept_ch(';')) {
+            u32 c = value_of(gen_expr());
+
+            pa_expect_ch(';');
+            irfn_push(&FN, IR_BR, IRT_VOID, 0, c, lbody, lclean, 0);
+        } else {
+            /* 空条件 `for (init; ; incr)`：没有条件分支，就得有**无条件**跳进
+             * 循环体。少了这一条，控制流从 ltop 直接落到 lcont（先跑 incr）再
+             * 跳回 ltop，循环体永远进不去——编译出来的程序死循环且一行 print
+             * 都不出。tcc 的 `for (popt = tcc_options; ; ++popt)` 正好踩这个。 */
+            irfn_push(&FN, IR_JMP, IRT_VOID, 0, lbody, 0, 0, 0);
+        }
+        /* 源码顺序是 init; cond; incr; body，而 IR 里 body 要在 incr 之后执行，
+         * 所以先跳过 incr 把 body 接在后面（token 只读一遍，不回头）。 */
+        if (pa_accept_ch(')')) {
+            LOOP_BRK[NLOOP] = lend;
+            LOOP_CNT[NLOOP] = lcont;
+            LOOP_DFB[NLOOP] = DEF_DEPTH;
+            LOOP_DFB[NLOOP] = DEF_DEPTH;
+        NLOOP++;
+            gen_vla_loop_push();
+            LOOP_OWN[NLOOP - 1] = 1;      /* for 自己那层 init 作用域 */
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lbody, 0, 0, 0);
+            mv_loop_enter();
+            gen_stmt();
+            mv_loop_leave();
+            NLOOP--;
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+            irfn_push(&FN, IR_JMP, IRT_VOID, 0, ltop, 0, 0, 0);
+            /* 循环正常结束（条件不成立落到 lclean）也要跑 init 作用域的清理。
+             * 放在 lend 之前：break 跳过去时不能重复跑。 */
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lclean, 0, 0, 0);
+            defer_run_pop(DEF_DEPTH);
+            DEF_DEPTH--;
+            if (SCOPE && SCOPE->vla_save)
+                irfn_push(&FN, IR_SETRSP, IRT_VOID, 0, SCOPE->vla_save, 0, 0, 0);
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+            scope_leave();
+            PA_LAST_TERM = 0;
+            return;
+        }
+        irfn_push(&FN, IR_JMP, IRT_VOID, 0, lcont, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+        (void)value_of(gen_expr());
+        pa_expect_ch(')');
+        irfn_push(&FN, IR_JMP, IRT_VOID, 0, ltop, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lbody, 0, 0, 0);
+        LOOP_BRK[NLOOP] = lend;
+        LOOP_CNT[NLOOP] = lcont;
+        LOOP_DFB[NLOOP] = DEF_DEPTH;
+        NLOOP++;
+        gen_vla_loop_push();
+        LOOP_OWN[NLOOP - 1] = 1;          /* for 自己那层 init 作用域 */
+        mv_loop_enter();
+        gen_stmt();
+        mv_loop_leave();
+        NLOOP--;
+        irfn_push(&FN, IR_JMP, IRT_VOID, 0, lcont, 0, 0, 0);
+        /* 循环正常结束：init 作用域的清理（和上面那条分支同理） */
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lclean, 0, 0, 0);
+        defer_run_pop(DEF_DEPTH);
+        DEF_DEPTH--;
+        if (SCOPE && SCOPE->vla_save)
+            irfn_push(&FN, IR_SETRSP, IRT_VOID, 0, SCOPE->vla_save, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        scope_leave();
+        PA_LAST_TERM = 0;
+        return;
+    }
+    if (PA_ACCEPT_IDENT("do")) {
+        u32 ltop = irfn_label(&FN);
+        u32 lcont = irfn_label(&FN);
+        u32 lend = irfn_label(&FN);
+        u32 c = 0;
+
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltop, 0, 0, 0);
+        LOOP_BRK[NLOOP] = lend;
+        LOOP_CNT[NLOOP] = lcont;
+        LOOP_DFB[NLOOP] = DEF_DEPTH;
+        NLOOP++;
+        gen_vla_loop_push();
+        mv_loop_enter();
+        gen_stmt();
+        mv_loop_leave();
+        NLOOP--;
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+        if (!PA_ACCEPT_IDENT("while")) {
+            pa_error("do 后面要 while");
+            return;
+        }
+        pa_expect_ch('(');
+        c = value_of(gen_expr());
+        pa_expect_ch(')');
+        pa_expect_ch(';');
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, c, ltop, lend, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        PA_LAST_TERM = 0;
+        return;
+    }
+    if (PA_ACCEPT_IDENT("break")) {
+        if (PA_IN_DEFER)
+            pa_error("'break' is not allowed in a defer body");
+        pa_expect_ch(';');
+        /* break/continue 是显式跳转：本语句不会落到下一条，catch 的收尾
+         * 检查要把它们当"已收尾"（`catch e { if (…) break; }` 在循环里
+         * 是合法的显式退出，不该再逼着写假 return）。 */
+        PA_LAST_TERM = 1;
+        if (NLOOP > 0) {
+            /* `for` 的 init 声明在自己的那一层作用域里：break 跳出整个循环，
+             * 那层也要清理（LOOP_DFB + 0）。其它循环没有这一层，照旧 +1。 */
+            defer_run(LOOP_DFB[NLOOP - 1] + (LOOP_OWN[NLOOP - 1] ? 0 : 1), 0);
+            gen_vla_restore_loop();
+            irfn_push(&FN, IR_JMP, IRT_VOID, 0, LOOP_BRK[NLOOP - 1], 0, 0, 0);
+        } else {
+            pa_error("break 不在循环里");
+        }
+        return;
+    }
+    if (PA_ACCEPT_IDENT("continue")) {
+        if (PA_IN_DEFER)
+            pa_error("'continue' is not allowed in a defer body");
+        pa_expect_ch(';');
+        PA_LAST_TERM = 1;
+        if (NLOOP > 0) {
+            /* switch 不是 continue 的目标：跳过它，落到外层真正的循环上
+             * （`for (…) { switch (i) { case 0: continue; } }` 里循环体那个块
+             * 的 cleanup 也得跑，tcc tests2/101_cleanup 的 `-- loop 3 --`）。 */
+            int cn = NLOOP - 1;
+
+            while (cn > 0 && LOOP_SW[cn])
+                cn--;
+            defer_run(LOOP_DFB[cn] + 1, 0);
+            gen_vla_restore_loop();
+            irfn_push(&FN, IR_JMP, IRT_VOID, 0, LOOP_CNT[NLOOP - 1], 0, 0, 0);
+        }
+        else
+            pa_error("continue 不在循环里");
+        return;
+    }
+    /* 元组解构语句：`(int q, int r) = f();` / `(q, r) = f();` /
+     * `(arr[0], arr[1]) = f();`。判据只有一条：括号里 depth 1 上有逗号，
+     * 且闭括号后面紧跟 `=`——逗号表达式不能做赋值目标，所以不会误判。
+     * 另外还有"元组类型的局部声明"：闭括号后面跟的是标识符。 */
+    if (pa_is_ch('(')) {
+        int depth = 0;
+        int has_comma = 0;
+        int q = 0;
+        int is_des = 0;
+        int is_decl = 0;
+
+        for (q = 0; q < PA_LOOK; q++) {
+            Tok *t2 = pa_peek(q);
+
+            if (t2->kind != TK_PUNCT)
+                continue;
+            if (tok_eq(t2, "(")) {
+                depth++;
+            } else if (tok_eq(t2, ",") && depth == 1) {
+                has_comma = 1;
+            } else if (tok_eq(t2, ")")) {
+                depth--;
+                if (depth == 0) {
+                    Tok *nx = pa_peek(q + 1);
+
+                    if (has_comma && nx->kind == TK_PUNCT && TOK_EQ(nx, "="))
+                        is_des = 1;
+                    else if (has_comma && nx->kind == TK_IDENT)
+                        is_decl = 1;
+                    break;
+                }
+            }
+        }
+        if (is_des) {
+            gen_destructure();
+            return;
+        }
+        if (is_decl) {
+            gen_local_decl(1);
+            return;
+        }
+    }
+    /* `thread h = spawn f();` / `task t = twice(5);`：软关键字，后面跟标识符
+     * 才是声明 */
+    if ((PA_IS_IDENT("thread") || PA_IS_IDENT("task"))
+        && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+        && pa_peek(2) && (pa_peek(2)->kind == TK_PUNCT)) {
+        gen_local_decl(1);
+        return;
+    }
+    /* 接口类型开头的局部声明：`Shape t = s;`——接口名不是关键字。 */
+    if (NIFACE > 0 && pa_cur()->kind == TK_IDENT
+        && iface_find(tok_data(pa_cur()), pa_cur()->len) < IFACE_MAX) {
+        gen_local_decl(1);
+        return;
+    }
+    /* 模板实例开头的局部声明：`Vect@int v;`——`Vect` 是标识符不是类型关键字，
+     * 但后面跟 `@` 就说明这是类型位置。 */
+    if (pa_cur()->kind == TK_IDENT && pa_peek(1)->kind == TK_PUNCT
+        && TOK_EQ(pa_peek(1), "@")) {
+        Tmpl *tp = tmpl_find(tok_data(pa_cur()), pa_cur()->len);
+
+        if (tp && !tp->is_func) {
+            gen_local_decl(1);
+            return;
+        }
+    }
+    /* 托管引用/所有权修饰符开头的局部声明：`@T p = new T;`、
+     * `shared @T q = …;` */
+    if (c6_kw()
+        && (pa_is_ch('@')
+            || ((PA_IS_IDENT("shared") || PA_IS_IDENT("weak") || PA_IS_IDENT("own"))
+                && (pa_peek(1)->kind == TK_PUNCT && TOK_EQ(pa_peek(1), "@"))))) {
+        gen_local_decl(1);
+        return;
+    }
+    /* 语句位置上的函数字面量：`int(int x) { … }(4);` / `f = int(int x){…};`
+     * ——`类型 ( 参数表 ) {` 这个形状是字面量，不是声明。 */
+    if (is_typename_tok(pa_cur()) && pa_peek(1)->kind == TK_PUNCT
+        && tok_eq(pa_peek(1), "(")) {
+        int ld = 0;
+        int lq = 0;
+        int lit = 0;
+
+        for (lq = 1; lq < PA_LOOK; lq++) {
+            Tok *t2 = pa_peek(lq);
+
+            if (t2->kind != TK_PUNCT)
+                continue;
+            if (tok_eq(t2, "(")) {
+                ld++;
+            } else if (tok_eq(t2, ")")) {
+                ld--;
+                if (ld == 0) {
+                    Tok *nx = pa_peek(lq + 1);
+
+                    lit = (nx->kind == TK_PUNCT && TOK_EQ(nx, "{"));
+                    break;
+                }
+            }
+        }
+        if (lit) {
+            u32 v = gen_expr();
+
+            (void)v;
+            pa_expect_ch(';');
+            return;
+        }
+    }
+    if (pa_at_typename()) {
+        gen_local_decl(1);
+        return;
+    }
+    /* c6 的推断声明：`f = <表达式>;` —— f 还没声明过，就按右值的类型就地声明 */
+    if (pa_cur()->kind == TK_IDENT && pa_peek(1)->kind == TK_PUNCT
+        && TOK_EQ(pa_peek(1), "=")
+        && !sym_find(tok_data(pa_cur()), pa_cur()->len)
+        && !sym_find_tag(tok_data(pa_cur()), pa_cur()->len)
+        /* 方法体里的 `x = …` 是给接收者的成员赋值，不是"推断声明"——
+         * 成员不是符号，`sym_find` 当然找不到它（踩过：方法里写成员
+         * 悄悄声明出一个同名局部变量，赋值全丢）。 */
+        && !(METHOD_SELF_TY
+             && agg_has_member(METHOD_SELF_TY, tok_data(pa_cur()), pa_cur()->len))) {
+        char inm[256] = {0};
+        u32 inl = pa_cur()->len < 200 ? pa_cur()->len : 200;
+        u32 r0 = 0;
+        u32 vty = 0;
+        u32 r = 0;
+        Sym *is = NULL;
+
+        memcpy(inm, tok_data(pa_cur()), inl);
+        pa_advance();
+        pa_advance();
+        r0 = gen_assign();
+        vty = cur_op_ty();
+        r = value_of(r0);
+        is = sym_add(inm, inl, vty, SC_LOCAL);
+        if (ty_is_agg(vty) || ty_is_array(vty)) {
+            u32 sz = ty_size(vty);
+            u32 a = 0;
+
+            if (sz == 0)
+                sz = 8;
+            is->slot = frame_slots_for(sz);
+            a = ident_addr(is);
+            irfn_push(&FN, IR_COPY, IRT_U8, a, r, 0, 0, sz);
+        } else {
+            is->slot = irfn_vreg(&FN);
+            irfn_push(&FN, IR_MOV, ir_ty_of(vty), is->slot, r, 0, 0, 0);
+        }
+        pa_expect_ch(';');
+        return;
+    }
+    E_CALL_FALLIBLE = 0;
+    {
+        u32 v = value_of(gen_expr());
+
+        BLOCK_VAL = v;
+        BLOCK_TY = GEN_TY;
+        BLOCK_HAS = 1;
+    }
+    /* 可失败函数的返回值必须被处理掉：丢掉就等于把错误吞了。
+     * tests/errors/try.c6 的 test_result_unused。 */
+    if (E_CALL_FALLIBLE == 1 && in_c6_tu())
+        pa_error("the result of a 'T!error' function must be used with 'try' or "
+                 "'catch'");
+    E_CALL_FALLIBLE = 0;
+    /* 语句结束：没落到托管量上的 `new T`（`new T;`、`f(new T)` 之类）在这里
+     * 释放。 */
+    mgd_tmp_flush();
+    pa_expect_ch(';');
+    return;
+}
+

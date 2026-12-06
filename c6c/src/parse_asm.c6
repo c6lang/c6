@@ -1,0 +1,1366 @@
+/* parse_asm.c6 —— 由 parse.c6（28,889 行）拆出的第 12 段，原文件行 22389–23751。
+ * 内容：内联汇编文本与操作数 / 顶层 asm / pack 指令 / interface 调用。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+/* ---- 内联汇编（模板在 asmx.c6 里翻，这边只负责取文本和操作数）---------- */
+
+/* asm 模板最多这么长（含转义解码后的字节）。模板都是小片段，超了就是
+ * 我们不打算支持的大块汇编，宁可整体跳过。 */
+#define ASM_TPL_MAX 8192
+/* 操作数（%0/%1…）最多几个：寄存器只留 r10/r11/r8/r9/rsi/rdi 六个中转，
+ * 再多就得考虑压栈，不值得 */
+#define ASM_OPMAX 6
+
+static const char *const ASM_REG64[ASM_OPMAX] = {
+    "%r10", "%r11", "%r8", "%r9", "%rsi", "%rdi"
+};
+static const char *const ASM_REG32[ASM_OPMAX] = {
+    "%r10d", "%r11d", "%r8d", "%r9d", "%esi", "%edi"
+};
+static const int ASM_REGNUM[ASM_OPMAX] = { 10, 11, 8, 9, 6, 7 };
+/* 每个操作数**实际**拿到的物理寄存器号。数字匹配约束 `"0"`/`"1"` 必须绑到
+ * "操作数 N 真正用的那个寄存器"，不能拿通用池 ASM_RNUM[N] 去猜——操作数 0
+ * 常常是固定寄存器约束（`=d`/`=a`），走的是另一条分支。 */
+static int ASM_OPREG[ASM_OPMAX];
+static const char *const ASM_REG16[ASM_OPMAX] = {
+    "%r10w", "%r11w", "%r8w", "%r9w", "%si", "%di"
+};
+static const char *const ASM_REG8[ASM_OPMAX] = {
+    "%r10b", "%r11b", "%r8b", "%r9b", "%sil", "%dil"
+};
+/* 模板含显式 `call` 时（call_on_stack：`call irq_enter_rcu` 之后还要读
+ * %[arg1]/%[arg2]），ax_binds_in 在操作段开头把绑定值装进 caller-saved 的
+ * r10/r11/r8/r9/rsi/rdi，call 会全部冲掉——call_irq_handler 的 vector 因此在
+ * call 之后变成 &init_task，整个中断分派失效。改用 callee-saved 寄存器
+ * （c6c 序言已 push rbx/r12-r15，跨 call 存活）。立即数槽（下标 2）保持 rax：
+ * 它只作文本替换，寄存器域本就是 ASM_FIXNUM[0]。 */
+static const char *const ASM_REG64_CALL[ASM_OPMAX] = {
+    "%rbx", "%r12", "%rax", "%r13", "%r14", "%r15"
+};
+static const char *const ASM_REG32_CALL[ASM_OPMAX] = {
+    "%ebx", "%r12d", "%eax", "%r13d", "%r14d", "%r15d"
+};
+static const char *const ASM_REG16_CALL[ASM_OPMAX] = {
+    "%bx", "%r12w", "%ax", "%r13w", "%r14w", "%r15w"
+};
+static const char *const ASM_REG8_CALL[ASM_OPMAX] = {
+    "%bl", "%r12b", "%al", "%r13b", "%r14b", "%r15b"
+};
+static const int ASM_REGNUM_CALL[ASM_OPMAX] = { 3, 12, 0, 13, 14, 15 };
+
+static const char *const *ASM_R64 = ASM_REG64;
+static const char *const *ASM_R32 = ASM_REG32;
+static const char *const *ASM_R16 = ASM_REG16;
+static const char *const *ASM_R8  = ASM_REG8;
+static const int *ASM_RNUM = ASM_REGNUM;
+
+/* 每个操作数各宽度的替换文本：内核 outb/inb 模板用 %b0/%w1 显式指定宽度，
+ * 而 otext[] 只存了一种宽度，需要按修饰符取对应的名字。
+ * 下标 0..3 = 8/16/32/64 位。 */
+static const char *ASM_OTEXT_W[ASM_OPMAX][4];
+
+/* GCC 命名操作数 `[name] "约束"(expr)`：记下每个索引的名字，供 asm_subst
+ * 把模板里的 `%[name]` 换成对应 otext（内核 __raw_try_cmpxchg 等全用命名
+ * 操作数）。每次 try_stmt_asm 开头清零。 */
+static const char *ASM_OPNAME[ASM_OPMAX];
+static u8 ASM_OPIMM[ASM_OPMAX];   /* "i"/"n" 立即数：%N/%[name] 渲染时要带 $ */
+
+/* 固定寄存器约束 a/b/c/d/S/D（内核里到处是 "=a"(x) / "c"(m) / "d"(hi)）。
+ * 索引顺序就是约束字母顺序 a,b,c,d,S,D；号是 x86-64 编码号，ax_binds_in/out
+ * 拿它直接用 x_ld64/x_st64 在帧槽和物理寄存器之间搬值。 */
+static const char *const ASM_FIX64[] = {
+    "%rax", "%rbx", "%rcx", "%rdx", "%rsi", "%rdi"
+};
+static const char *const ASM_FIX32[] = {
+    "%eax", "%ebx", "%ecx", "%edx", "%esi", "%edi"
+};
+static const char *const ASM_FIX8[] = {
+    "%al", "%bl", "%cl", "%dl", "%sil", "%dil"
+};
+static const char *const ASM_FIX16[] = {
+    "%ax", "%bx", "%cx", "%dx", "%si", "%di"
+};
+static const int ASM_FIXNUM[] = { 0, 3, 1, 2, 6, 7 };
+
+/* 把一串相邻的字符串字面量拼成一段**解码后**的文本（asm 模板）。
+ * 必须解码：`"cmp $0, %1\n\t"` 里的 \n 是换行，不解码整段就成了一个操作数
+ * 里带反斜杠的行，翻不出来。 */
+static const char *asm_concat_str(u32 *outlen)
+{
+    char *buf = arena_alloc(&A_main, ASM_TPL_MAX);
+    u32 n = 0;
+
+    *outlen = 0;
+    while (pa_cur()->kind == TK_STR) {
+        Tok *t = pa_cur();
+        const char *s = tok_data(t);
+        u32 i = 0;
+
+        while (i < t->len && s[i] != '"')
+            i++;                        /* 跳过 L/u/U/u8 前缀 */
+        i++;
+        while (i + 1 < t->len) {        /* 末尾那个是收尾的引号 */
+            u32 ch = 0;
+
+            if (s[i] == '\\') {
+                const char *p = s + i + 1;
+
+                ch = esc_decode(&p, s + t->len);
+                i = (u32)(p - s);
+            } else {
+                ch = (u32)(u8)s[i];
+                i++;
+            }
+            if (n + 8 >= ASM_TPL_MAX)
+                return NULL;
+            /* 汇编模板只可能是 ASCII；非 ASCII 截成低字节（翻不动会整体跳过） */
+            buf[n++] = (char)(ch & 0xFF);
+        }
+        pa_advance();
+    }
+    buf[n] = 0;
+    *outlen = n;
+    return buf;
+}
+
+/* 把 `%0/%1…` 换成对应的寄存器名或地址表达式，`%%` 换成一个 `%`。
+ * `%l[name]` 原样留着——asmx.c6 认得出它是 asm goto 的标号。 */
+/* 把 "0x<hex>" 形式的立即数改写成十进制（GCC 的 %c 语义）。
+ * 内核 arch/x86/include/asm/uaccess.h 的 do_put_user_call 模板是
+ *   asm volatile("call __" #fn "_%c[size]" : "=c"(__ret_pu) ...)
+ * %c 会去掉 $ 并把常量按十进制写出来，于是得到 `call __put_user_4`。
+ * 以前 c6c 把 otext 原样（"0x4"）贴进去，拼成 `__put_user_0x4` ——
+ * 这个符号在内核里不存在，而且被发成弱未定义（w *UND*），
+ * GNU ld 直接把它解析成 0，运行时就是 `call 0` → RIP=0。
+ * 返回写进 buf 的字节数；不是十六进制就返回 0，让调用方走原路径
+ * （`%c[__func]` 这类符号立即数必须原样输出）。 */
+static u32 asm_imm_dec(const char *s, char *buf, u32 cap)
+{
+    u64 v = 0;
+    u32 nd = 0;
+    u32 hd = 0;
+    u32 n = 0;
+    char tmp[24] = {0};
+
+    if (!s || s[0] != '0' || (s[1] != 'x' && s[1] != 'X'))
+        return 0;
+    s += 2;
+    while (s[hd]) {
+        char c = s[hd];
+        u32 dg = 0;
+
+        if (c >= '0' && c <= '9')
+            dg = (u32)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            dg = (u32)(c - 'a') + 10;
+        else if (c >= 'A' && c <= 'F')
+            dg = (u32)(c - 'A') + 10;
+        else
+            return 0;
+        if (hd >= 16)
+            return 0;               /* 太大：保留原文本 */
+        v = (v << 4) | (u64)dg;
+        hd++;
+    }
+    if (hd == 0)
+        return 0;
+    if (v == 0) {
+        if (cap < 1)
+            return 0;
+        buf[0] = '0';
+        return 1;
+    }
+    while (v) {
+        tmp[nd++] = (char)('0' + (int)(v % 10));
+        v /= 10;
+    }
+    if (nd > cap)
+        return 0;
+    while (nd)
+        buf[n++] = tmp[--nd];
+    return n;
+}
+
+static const char *asm_subst(const char *tpl, u32 tlen, char **otext, u32 nop,
+                            u32 *outlen)
+{
+    char *buf = arena_alloc(&A_main, ASM_TPL_MAX);
+    u32 n = 0;
+    u32 i = 0;
+
+    *outlen = 0;
+    while (i < tlen) {
+        char c = tpl[i];
+
+        if (c == '%' && i + 1 < tlen) {
+            char d = tpl[i + 1];
+
+            if (d == '%') {
+                buf[n++] = '%';
+                i += 2;
+                continue;
+            }
+            /* 宽度修饰符：%b0/%w0/%k0/%q0。内核 BUILDIO 的
+             * `outb %b0, %w1` / `inb %w1, %b0` 靠它选 8/16 位寄存器名。 */
+            if ((d == 'b' || d == 'w' || d == 'k' || d == 'q') &&
+                i + 2 < tlen && tpl[i + 2] >= '0' && tpl[i + 2] <= '9') {
+                u32 k = (u32)(tpl[i + 2] - '0');
+                int wi = (d == 'b') ? 0 : (d == 'w') ? 1 : (d == 'k') ? 2 : 3;
+
+                if (k < nop && ASM_OTEXT_W[k][wi]) {
+                    const char *s = ASM_OTEXT_W[k][wi];
+
+                    while (*s) {
+                        if (n + 8 >= ASM_TPL_MAX)
+                            return NULL;
+                        buf[n++] = *s++;
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+            if (d >= '0' && d <= '9') {
+                u32 k = (u32)(d - '0');
+
+                if (k < nop && otext[k]) {
+                    const char *s = otext[k];
+
+                    if (k < ASM_OPMAX && ASM_OPIMM[k])
+                        buf[n++] = '$';
+                    while (*s) {
+                        if (n + 8 >= ASM_TPL_MAX)
+                            return NULL;
+                        buf[n++] = *s++;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            /* `%c[name]` / `%cN`：GCC 的 'c' 修饰符表示"不带 $ 的常量"。
+             * call_on_stack 的 `call %c[__func]` 靠它把函数名喂给迷你汇编器，
+             * 否则 [__func] "i"(func) 整段 asm 被丢 → IRQ 分派消失 → jiffies 冻结。 */
+            if (d == 'c') {
+                u32 p = i + 2;
+
+                if (p < tlen && tpl[p] == '[') {
+                    u32 e = p + 1;
+                    u32 k = 0;
+
+                    while (e < tlen && tpl[e] != ']')
+                        e++;
+                    if (e < tlen) {
+                        for (k = 0; k < nop && k < ASM_OPMAX; k++)
+                            if (ASM_OPNAME[k]
+                                && strlen(ASM_OPNAME[k]) == e - (p + 1)
+                                && memcmp(ASM_OPNAME[k], tpl + p + 1,
+                                          e - (p + 1)) == 0)
+                                break;
+                        if (k < nop && k < ASM_OPMAX && otext[k]) {
+                            const char *s = otext[k];
+
+                            /* %c 对立即数输出十进制裸值 */
+                            if (ASM_OPIMM[k]) {
+                                char dc[24] = {0};
+                                u32 dn = asm_imm_dec(s, dc, 24);
+                                u32 q = 0;
+
+                                if (dn) {
+                                    while (q < dn) {
+                                        if (n + 8 >= ASM_TPL_MAX)
+                                            return NULL;
+                                        buf[n++] = dc[q++];
+                                    }
+                                    i = e + 1;
+                                    continue;
+                                }
+                            }
+                            while (*s) {
+                                if (n + 8 >= ASM_TPL_MAX)
+                                    return NULL;
+                                buf[n++] = *s++;
+                            }
+                            i = e + 1;
+                            continue;
+                        }
+                    }
+                } else if (p < tlen && tpl[p] >= '0' && tpl[p] <= '9') {
+                    u32 k = (u32)(tpl[p] - '0');
+
+                    if (k < nop && otext[k]) {
+                        const char *s = otext[k];
+
+                        /* %cN 对立即数同样输出十进制裸值 */
+                        if (ASM_OPIMM[k]) {
+                            char dc[24] = {0};
+                            u32 dn = asm_imm_dec(s, dc, 24);
+                            u32 q = 0;
+
+                            if (dn) {
+                                while (q < dn) {
+                                    if (n + 8 >= ASM_TPL_MAX)
+                                        return NULL;
+                                    buf[n++] = dc[q++];
+                                }
+                                i = p + 1;
+                                continue;
+                            }
+                        }
+                        while (*s) {
+                            if (n + 8 >= ASM_TPL_MAX)
+                                return NULL;
+                            buf[n++] = *s++;
+                        }
+                        i = p + 1;
+                        continue;
+                    }
+                }
+            }
+            /* `%[name]`：命名操作数。查 ASM_OPNAME 找到索引，换成对应 otext。
+             * 内核的 try_cmpxchg/barrier 等模板全用这种写法。 */
+            if (d == '[') {
+                u32 e = i + 2;
+                u32 k = 0;
+
+                while (e < tlen && tpl[e] != ']')
+                    e++;
+                if (e < tlen) {
+                    for (k = 0; k < nop && k < ASM_OPMAX; k++)
+                        if (ASM_OPNAME[k]
+                            && strlen(ASM_OPNAME[k]) == e - (i + 2)
+                            && memcmp(ASM_OPNAME[k], tpl + i + 2, e - (i + 2)) == 0)
+                            break;
+                    if (k < nop && k < ASM_OPMAX && otext[k]) {
+                        const char *s = otext[k];
+
+                        if (ASM_OPIMM[k])
+                            buf[n++] = '$';
+                        while (*s) {
+                            if (n + 8 >= ASM_TPL_MAX)
+                                return NULL;
+                            buf[n++] = *s++;
+                        }
+                        i = e + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (n + 8 >= ASM_TPL_MAX)
+            return NULL;
+        buf[n++] = c;
+        i++;
+    }
+    buf[n] = 0;
+    *outlen = n;
+    return buf;
+}
+
+/* `(%r10)` 这种地址表达式（内存操作数的替换文本）*/
+static const char *asm_mem_text(u32 k)
+{
+    char buf[32] = {0};
+
+    snprintf(buf, sizeof(buf), "(%s)", ASM_R64[k]);
+    return arena_strdup(&A_main, buf);
+}
+
+/* 操作数解析中途失败时，已经吃进肚子里、还没配上对的 '(' 的个数。
+ * asm_skip_group 要靠它把括号数算平（`"S"(sym)` 失败时我们已经吃掉了
+ * 操作数自己的 '('，此时剩下的配对 ')' 数是 2 而不是 1）。 */
+static u32 ASM_UNBAL;
+
+/* 仅当 asm 模板里出现 %cr（读控制寄存器，如 native_read_cr2 的
+ * "mov %%cr2,%0"）时才放开 `=r` 输出。其它 asm 保持老行为——
+ * 全局放开会让带输入段/`"0"` 匹配约束的 asm 在解析中途失败、
+ * 污染 token 流，导致大量内核 TU 编译失败。 */
+static int ASM_HAS_CR;
+
+/* asm 模板为空串（`""`）：内核 RELOC_HIDE() 的 `__asm__("" : "=r"(p) : "0"(x))`
+ * 只借约束把 x 的值送进 p，没有任何指令。放行 '=r' 输出 + 数字匹配约束。 */
+static int ASM_EMPTY_TPL;
+
+/* ALTERNATIVE("call __sw_hweightXX","popcntq %[val],%[cnt]",...) 模板：
+ * 其输出是纯 '=r'，但需要放行以便 hweight 真正算出位数（否则恒 0 →
+ * bitmap_weight 返回 0 → topology 除零）。只对该模板放行，避免全局放开
+ * '=r' 造成 uaccess 等 TU 编译失败。 */
+static int ASM_POPCNT_TPL;
+static int ASM_TZCNT_TPL;
+/* fls()/fls64()/__fls() 的 `bsrl %1,%0` / `bsrq %1,%q0` 也是纯 '=r'
+ * 输出 + 'rm' 输入。mini-assembler 已支持 bsr（asmx.c6:1057），但通用
+ * '=r' 拒绝会丢掉整条 asm，使 fls() 恒返回 1 → kmalloc_slab() 把
+ * 0x140 的分配塞进 0x60 的 cache → 覆写相邻对象的 freelist → #GP。
+ * 只对该模板放行。 */
+static int ASM_BSR_TPL;
+/* native_save_fl() 的 `pushf ; pop %0` 也是纯 '=r' 输出。mini-assembler 已
+ * 支持无后缀 pushf（asmx.c6），但通用 '=r' 拒绝会丢掉整条 asm，使
+ * flags 恒为 0 → local_irq_save/restore 失效 → 全程关中断 → timer 不触发、
+ * jiffies 冻结、内核卡在 calibrate_delay。只对该模板放行。 */
+static int ASM_PUSHF_TPL;
+static int ASM_CALL_TPL;
+/* native_cpuid() 的 `cpuid` 用 `"0"(*eax)/"2"(*ecx)` 数字匹配约束作输入。
+ * 通用拒绝会把整段 asm 丢掉 → EAX/EBX/ECX/EDX 全拿不到 CPUID 结果 →
+ * boot_cpu_data 的能力位全空 → fpu__init_system_early_generic 报 "no FPU
+ * found" 后 hlt 死循环。四个 '=a'/... 固定寄存器输出已在 cpuid 前把帧槽
+ * 值装进 RAX/RCX（即输入的 leaf/subleaf），匹配输入只是重复装一遍，放行即可。 */
+static int ASM_CPUID_TPL;
+/* __xchg_op 的 `xchgq %0, %1` 用 `"=r"(__ret), "+m"(*ptr), "0"(__new)`：
+ * 数字匹配约束 + 纯 '=r' 输出。通用拒绝会丢整段 asm → 原子交换变空操作
+ * （输出=输入、内存不变）→ spinlock/atomic_xchg 全失效。只对该模板放行。 */
+static int ASM_XCHG_TPL;
+/* x86 build_mmio_read/write 的 `movl %1,%0` / `movl %0,%1`：纯 '=r'
+ * 输出 + 'm' 内存输入。通用拒绝会丢整段 asm → readl() 恒返回 0
+ * （IOAPIC 版本读回 0 → version 0/GSI 0-0 → IRQ0 挂错 chip → check_timer
+ * 空指针 Oops）。只对 mov 内存 IO 模板放行。 */
+static int ASM_MMIO_TPL;
+static int ASM_FRAME_TPL;
+static int ASM_BSWAP_TPL;
+static int ASM_THISIP_TPL;
+static int ASM_ALT_IO_TPL;
+
+/* asm 输出是指针解引用（`=a"(*p)`，如 native_cpuid 的 "=a"(*eax)）时，
+ * asmx 的写回只能落到 value_of 的临时槽，不会透过指针写回调用方变量。
+ * 记下 (地址, 临时槽, 类型)，待 IR_COMMENT 之后补一条 IR_STORE 真正写回。 */
+static u32 ASM_WB_ADDR[ASM_OPMAX];
+static u32 ASM_WB_VAL[ASM_OPMAX];
+static u32 ASM_WB_TY[ASM_OPMAX];
+static u32 ASM_WB_N;
+
+/* 给输出操作数（"=a"/"+a"/"=@cc"）找左值的**真实帧槽偏移**。
+ * 传入的是 gen_expr() 留下的 PEND_ADDR（一个 IR_ADDR 的 dst value）。
+ * 若该 value 来自帧内 IR_ADDR（flags 没有 bit1/bit2），其 imm 就是
+ * [rbp+imm] 的字节偏移——这才是变量本身存放的位置。
+ * 找到返回 1 并写 *slot，否则返回 0（调用方退回 value_of 临时槽）。
+ *
+ * 为什么需要：value_of() 会发一条 IR_LOAD，把变量值读进新临时槽；
+ * asmx 的输出写回若落到这个临时槽，后续语句重新 gen_expr 该变量时
+ * 又发一条 LOAD 从变量原槽读，拿到的还是旧值。try_cmpxchg 的 __old
+ * 就是这么在失败后得不到更新、导致 desc_reserve 无限自旋的。 */
+static int asm_addr_slot(u32 addr_value, u32 *slot)
+{
+    u32 i = 0;
+
+    if (!addr_value)
+        return 0;
+    for (i = FN.n; i > 0; i--) {
+        IrOp *o = &FN.ops[i - 1];
+
+        if (o->op == IR_ADDR && o->dst == addr_value
+            && !(o->flags & 1) && !(o->flags & 2)) {
+            *slot = o->imm;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 一个操作数：`"约束"(表达式)`。成功返回 1，并且把绑定/替换文本填好。
+ * 只支持内存操作数（`m`）和只读寄存器操作数（`r`）：
+ *   - `m`：把表达式的**地址**装进中转寄存器，模板里的 %N 换成 `(%r10)`；
+ *   - `r`：把值装进中转寄存器，%N 换成 `%r10`（32 位类型换 `%r10d`，
+ *     这样 `cmp $0, %1` 比的是低 32 位的符号，跟 int 语义一致）；
+ *   - 输出寄存器（`=r`/`+r`）要写回左值，得再做一次"寄存器→内存"的间接
+ *     存储，后端没有这条 IR，先当不支持（整条 asm 跳过，保持老行为）。 */
+static const char *ASM_TPL_CUR;
+static u32 ASM_TPL_CURLEN;
+
+/* `C6C_ASM_WARN=1` 时把每条被丢弃的 asm 连同原因打到 stderr。内核全量编译
+ * 时 rebuild 脚本会把每个 TU 的 stderr 收进 .err 文件，由此可以看出到底哪
+ * 些模板在静默丢弃（纯 "=r" 输出的拒绝规则是历史遗留，见下面 asm_one_operand
+ * 里那两条 return 0）。 */
+static void asm_drop_warn(const char *why)
+{
+    Tok *t = NULL;
+    char line[200] = {0};
+    u32 i = 0;
+    u32 n = 0;
+
+    if (!getenv("C6C_ASM_WARN"))
+        return;
+    /* 带上源位置：模板可能藏在几十层宏展开后面，只报模板文本根本找不到人。
+     * 用 pa_cur()（丢弃点当前的 token）+ file_by_id()，和 pa_error 一个口径。 */
+    t = pa_cur();
+    if (ASM_TPL_CUR && ASM_TPL_CURLEN) {
+        for (i = 0; i < ASM_TPL_CURLEN && n + 1 < sizeof(line); i++) {
+            char c = ASM_TPL_CUR[i];
+
+            line[n++] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+        }
+    }
+    line[n] = 0;
+    /* diag_warn 走的是诊断流（stdout），批量编译时会被构建脚本吞掉；
+     * 这里再打一份到 stderr，全量扫描才能统计（/tmp/*.err 收的是 stderr）。 */
+    diag_warn(file_by_id(t->file), t->off, "asm 丢弃(%s)：%s", why, line);
+    fprintf(stderr, "[ASM-DROP %s] %s\n", why, line);
+}
+
+static int asm_one_operand(AxBind *binds, u32 *nbinds, char **otext)
+{
+    u32 k = 0;
+    int mem = 0;
+    int iso = 0;
+    int isreg = 0;
+    int isimm = 0;                  /* 'i'/'n' 立即数操作数：call %c[__func] 需要它 */
+    int isread = 1;
+    int rw = 0;                     /* '+'/'&' 读写输出（区别于 '=' 纯输出） */
+    int fix = -1;
+    int iscc = 0;                   /* `=@ccz` 条件码输出 */
+    int ccval = 0;                  /* 0=setz(ZF), 1=setnz(!ZF) */
+    int match = -1;                 /* `"0"` 数字匹配约束：绑到输出操作数 0 的寄存器 */
+    const char *cs = NULL;
+    u32 cl = 0;
+
+    /* `[name]` 命名操作数前缀（内核 inline asm 普遍使用） */
+    if (pa_is_ch('[')) {
+        pa_advance();
+        if (pa_cur()->kind != TK_IDENT)
+            return 0;
+        if (*nbinds < ASM_OPMAX)
+            ASM_OPNAME[*nbinds] = arena_strndup(&A_main, tok_data(pa_cur()), pa_cur()->len);
+        pa_advance();
+        if (!pa_accept_ch(']'))
+            return 0;
+    }
+    if (pa_cur()->kind != TK_STR)
+        return 0;
+    cs = tok_data(pa_cur());
+    cl = pa_cur()->len;
+    /* 相邻字符串字面量约束：内核 `[cnt] "=" REG_OUT(res)` 展开成 `"=" "a"`，
+     * GCC 拼成 "=a"；这里若只取首个 token 会得到 "="（丢掉固定寄存器 a），
+     * 于是 popcnt 输出操作数被当作非法 → 整条 asm 丢弃 → hweight 恒 0。 */
+    if (pa_peek(1) && pa_peek(1)->kind == TK_STR) {
+        char *cat = arena_alloc(&A_main, 128);
+        u32 cn = 0;
+        /* pa_cur() 是首个字符串；逐个 token 取引号之间的内容 */
+        while (1) {
+            const char *tk = tok_data(pa_cur());
+            u32 tl = pa_cur()->len;
+            u32 j = 0;
+            for (j = 1; j + 1 < tl; j++) {
+                if (cn + 2 >= 128) break;
+                cat[cn++] = tk[j];
+            }
+            if (pa_peek(1) && pa_peek(1)->kind == TK_STR)
+                pa_advance();
+            else
+                break;
+        }
+        cat[cn++] = '"';
+        cat[cn] = 0;
+        cs = cat;
+        cl = cn;
+    }
+    /* `@cc` 条件码输出约束：`=@ccz` / `=@ccne` / `=@cce` …。这种操作数
+     * 不对应模板里的寄存器/内存占位符，而是 asm 之后按标志位 setcc 写回
+     * 变量（__raw_try_cmpxchg 的 success 就是 `=@ccz`）。 */
+    for (k = 0; k + 3 < cl; k++) {
+        if (cs[k] == '@' && cs[k + 1] == 'c' && cs[k + 2] == 'c') {
+            char c0 = cs[k + 3];    /* tok_data 带引号：`"=@ccz"` → c0 是 'z' */
+
+            if (c0 == 'z' || c0 == 'e')
+                ccval = 0;          /* setz/sete：ZF=1 成功 */
+            else if (c0 == 'n' && (cs[k + 4] == 'z' || cs[k + 4] == 'e'))
+                ccval = 1;          /* setnz/setne：ZF=0 */
+            else if (c0 == 'c')     /* setc：CF=1（variable_test_bit 的 `=@ccc`） */
+                ccval = 2;
+            else
+                return 0;           /* 其它 cc 暂不支持，整段跳过 */
+            iscc = 1;
+            iso = 1;
+            break;
+        }
+    }
+    for (k = 0; k < cl && !iscc; k++) {
+        if (cs[k] == '=')
+            iso = 1;
+        else if (cs[k] == '+' || cs[k] == '&') {
+            iso = 1;
+            isread = 1;
+            rw = 1;
+        } else if (cs[k] == 'm')
+            mem = 1;
+        else if (cs[k] == 'r')
+            isreg = 1;
+        else if (cs[k] == 'q')
+            /* 字节寄存器类约束 `"q"`：x86 的 1 字节原子操作（
+             * `xchgb %b0,%1`、`cmpxchgb %[new],%[ptr]`、`xaddb`）全用它。
+             * 以前不认识 → 操作数绑不上 → 整条 asm 被丢 → 字节原子操作
+             * 静默变成空操作。绑定走通用寄存器路径，模板里的 `%b0` 由
+             * ASM_OTEXT_W[k][0]（%r10b 等）替换。 */
+            isreg = 1;
+        else if (cs[k] == 'a') fix = 0;   /* a/b/c/d/S/D：固定寄存器约束 */
+        else if (cs[k] == 'b') fix = 1;
+        else if (cs[k] == 'c') fix = 2;
+        else if (cs[k] == 'd') fix = 3;
+        else if (cs[k] == 'S') fix = 4;
+        else if (cs[k] == 'D') fix = 5;
+        else if (cs[k] == 'i' || cs[k] == 'n') {
+            isimm = 1;              /* 立即数：值送进临时槽，模板用 %c[N]/%N 取文本 */
+        } else if (cs[k] == 'g')
+            return 0;               /* 通用约束：仍不支持 */
+        else if (cs[k] >= '0' && cs[k] <= '9') {
+            /* 数字匹配约束 `"0"`：输入装进"输出操作数 N 实际用的那个物理
+             * 寄存器"。以前只在几个特殊模板下放行，于是 __const_udelay 的
+             * `"=d"(xloops), "=&a"(d0) : "1"(xloops), "0"(hz4)` 整段被丢，
+             * 延时算错（xloops 停在 *=4 的值上）。绑定用 ASM_OPREG[] 记录的
+             * 真实寄存器，固定寄存器约束（`=d`/`=a`）也能对上。 */
+            match = cs[k] - '0';
+            isreg = 1;
+        }
+    }
+    /* 纯 '=r' 输出以前一律拒绝（历史包袱：当年通用路径还没把结果写回真实帧槽，
+     * 放开后 uaccess 那批模板被误解析，414 个文件编不过）。现在：
+     *   - isreg 分支会把输出写回真实帧槽（asm_addr_slot）；
+     *   - 模板里的 %N 按操作数真实宽度选寄存器名；
+     *   - 前端回归有 107 个 gcc oracle 用例、内核有 609 TU 全量编译兜底。
+     * 所以把这两条拒绝规则删掉，让 asm 走通用路径：翻不动就由 asmx 丢掉
+     * （并报 asm 丢弃告警），而不是在操作数解析阶段整条吞掉。 */
+    pa_advance();
+    if (!pa_is_ch('('))
+        return 0;
+    pa_advance();
+    ASM_UNBAL++;
+    if (iscc) {
+        /* cc 输出：把目标左值的帧槽记进绑定，otext 留空（模板不引用它）。
+         * store 编码到 reg 字段（asmx 里 ax_binds_out 解释）：
+         *   reg = 100 + ccval 表示 cc 输出。 */
+        u32 a = 0;
+        u32 slot = 0;
+
+        (void)gen_expr();
+        if (!PEND_LVAL)
+            return 0;
+        a = PEND_ADDR;
+        PEND_LVAL = 0;
+        if (*nbinds >= ASM_OPMAX)
+            return 0;
+        /* setcc 结果写回变量本身：优先用真实帧槽，退回地址值槽。 */
+        binds[*nbinds].disp = asm_addr_slot(a, &slot) ? slot : X64_SLOT(a);
+        binds[*nbinds].reg = 100 + ccval;
+        ASM_OPREG[*nbinds] = binds[*nbinds].reg;
+        binds[*nbinds].store = 1;
+        otext[*nbinds] = (char *)"";
+        (*nbinds)++;
+        if (!pa_accept_ch(')'))
+            return 0;
+        ASM_UNBAL--;
+        return 1;
+    }
+    /* native_save_fl() 的 `pushf ; pop %0` 用 `=rm` 约束，mem=1；但 asmx 的
+     * pop 只支持寄存器操作数，内存路径会生成 `pop (%rN)` → 整段 asm 作废。
+     * 强制这类模板走 isreg 分支，生成 `pop %rN`，由 store 写回 flags 槽。 */
+    if (ASM_PUSHF_TPL)
+        mem = 0;
+    if (mem) {
+        u32 a = 0;
+
+        /* 内存操作数要的是**地址**：gen_expr 走完如果是左值，PEND_ADDR 就是
+         * 它的地址（和一元 `&` 用同一套）。 */
+        (void)gen_expr();
+        if (!PEND_LVAL)
+            return 0;
+        a = PEND_ADDR;
+        PEND_LVAL = 0;
+        if (*nbinds >= ASM_OPMAX)
+            return 0;
+        binds[*nbinds].disp = X64_SLOT(a);
+        binds[*nbinds].reg = ASM_RNUM[*nbinds];
+        ASM_OPREG[*nbinds] = binds[*nbinds].reg;
+        binds[*nbinds].store = 0;
+        otext[*nbinds] = (char *)asm_mem_text(*nbinds);
+        (*nbinds)++;
+    } else if (isreg) {
+        u32 v = 0;
+        u32 addr_val = 0;
+        u32 slot = 0;
+
+        v = gen_expr();
+        if (iso && PEND_LVAL)
+            addr_val = PEND_ADDR;
+        v = value_of(v);
+        if (*nbinds >= ASM_OPMAX)
+            return 0;
+        /* =r 输出写回变量真实帧槽：native_read_cr2 的 `=r`(val) 靠它
+         * 把 CR2 值留给后面的 return，否则写进临时槽仍读到旧值 0。 */
+        binds[*nbinds].disp = (iso && asm_addr_slot(addr_val, &slot))
+                                  ? slot : X64_SLOT(v);
+        /* 数字匹配约束 `"0"`：输入装进输出操作数 0 的同一个物理寄存器，
+         * 这样 ax_binds_out 把该寄存器写回输出槽就等于 `out = in`。
+         * 绑定按出现顺序装入（输出先、匹配输入后），最终寄存器里是输入值。 */
+        if (match >= 0 && match < (int)*nbinds)
+            binds[*nbinds].reg = ASM_OPREG[match];
+        else
+            binds[*nbinds].reg = ASM_RNUM[*nbinds];
+        ASM_OPREG[*nbinds] = binds[*nbinds].reg;
+        binds[*nbinds].store = iso;
+        /* 模板里不带宽度修饰符的 `%N` 必须按操作数的**真实宽度**取寄存器名。
+         * 以前 <=4 一律给 32 位名，于是 `movb %0,%1`
+         * （arch/x86/include/asm/io.h 的 build_mmio_write(writeb,…,"q")）
+         * 被替换成 %r10d 之类的 32 位名：字节指令动到错的寄存器，
+         * 写 MMIO 的 1 字节操作静默写错/不写。 */
+        {
+            u32 tsz = ty_size(GEN_TY);
+
+            if (tsz <= 1)
+                otext[*nbinds] = (char *)ASM_R8[*nbinds];
+            else if (tsz == 2)
+                otext[*nbinds] = (char *)ASM_R16[*nbinds];
+            else if (tsz <= 4)
+                otext[*nbinds] = (char *)ASM_R32[*nbinds];
+            else
+                otext[*nbinds] = (char *)ASM_R64[*nbinds];
+        }
+        ASM_OTEXT_W[*nbinds][0] = ASM_R8[*nbinds];
+        ASM_OTEXT_W[*nbinds][1] = ASM_R16[*nbinds];
+        ASM_OTEXT_W[*nbinds][2] = ASM_R32[*nbinds];
+        ASM_OTEXT_W[*nbinds][3] = ASM_R64[*nbinds];
+        (*nbinds)++;
+    } else if (fix >= 0) {
+        u32 v = 0;
+        u32 sz = 0;
+        u32 addr_val = 0;
+        u32 slot = 0;
+        int have_addr = 0;
+
+        v = gen_expr();
+        if (iso && PEND_LVAL) {
+            addr_val = PEND_ADDR;
+            have_addr = 1;
+        }
+        v = value_of(v);
+        sz = ty_size(GEN_TY);
+        if (*nbinds >= ASM_OPMAX)
+            return 0;
+        /* 输出约束（"=a"/"+a"）：asm 结果写回变量真实帧槽，使后续语句
+         * 重新求值该变量时能读到更新值（try_cmpxchg 的 __old 就是靠这个）。
+         * 纯输入操作数仍用 value_of 的临时槽。 */
+        binds[*nbinds].disp = (have_addr && asm_addr_slot(addr_val, &slot))
+                                  ? slot : X64_SLOT(v);
+        /* 指针解引用输出（native_cpuid 的 `"=a"(*eax)`）：asm_addr_slot
+         * 找不到帧槽，写回只到临时槽，CPUID 结果丢掉。补 IR_STORE 透指针。
+         * 仅限 cpuid 模板，避免影响其它 `=a"(*p)` 的既有行为。 */
+        if (ASM_CPUID_TPL && iso && have_addr
+            && !asm_addr_slot(addr_val, &slot)
+            && ASM_WB_N < ASM_OPMAX) {
+            ASM_WB_ADDR[ASM_WB_N] = addr_val;
+            ASM_WB_VAL[ASM_WB_N] = v;
+            ASM_WB_TY[ASM_WB_N] = GEN_TY;
+            ASM_WB_N++;
+        }
+        binds[*nbinds].reg = ASM_FIXNUM[fix];
+        ASM_OPREG[*nbinds] = binds[*nbinds].reg;
+        binds[*nbinds].store = iso;
+        otext[*nbinds] = (char *)(sz <= 1 ? ASM_FIX8[fix]
+                                  : sz <= 4 ? ASM_FIX32[fix] : ASM_FIX64[fix]);
+        ASM_OTEXT_W[*nbinds][0] = ASM_FIX8[fix];
+        ASM_OTEXT_W[*nbinds][1] = ASM_FIX16[fix];
+        ASM_OTEXT_W[*nbinds][2] = ASM_FIX32[fix];
+        ASM_OTEXT_W[*nbinds][3] = ASM_FIX64[fix];
+        (*nbinds)++;
+    } else if (isimm) {
+        /* 立即数操作数（`call %c[__func]` 的 [__func] "i"(func)）：
+         * 取表达式文本（函数名/常数）作为替换文本，让 %c[N] 把函数名
+         * 直接写进模板；绑定寄存器用 fix a，避免 asmx 报到未定义寄存器。 */
+        u32 v = 0;
+        u32 tl = 0;
+        const char *tok = NULL;
+
+        tok = (pa_cur()->kind == TK_IDENT) ? tok_data(pa_cur()) : NULL;
+        tl = tok ? pa_cur()->len : 0;
+        v = gen_expr();
+        v = value_of(v);
+        if (*nbinds >= ASM_OPMAX)
+            return 0;
+        binds[*nbinds].disp = X64_SLOT(v);
+        binds[*nbinds].reg = ASM_FIXNUM[0];
+        binds[*nbinds].store = 0;
+        ASM_OPIMM[*nbinds] = 1;
+        {
+            u64 cv = 0;
+
+            if (cv_get(v, &cv)) {
+                /* 数值立即数：GCC 渲染 `%N`/`%[name]` 成 `$<值>`（模板自己不写 $），
+                 * 只有 `%cN` 才是裸值。这里以前一律塞 "0"，于是内核
+                 * task_size_max() 的 `movq %[small],%0` 退化成 movq $0
+                 * → STACK_TOP_MAX=0 → execve 的栈 VMA 从 0 建起 → -ENOMEM。 */
+                const char *hx = "0123456789abcdef";
+                char *ib = arena_alloc(&A_main, 24);
+                /* `{0}` 是给 c6c 自己编译自己时看的：`if (cv==0) tmp[nd++]=...`
+                 * 加 `while (cv)` 两条互补分支，c6c 的定值分析证不出 tmp 一定
+                 * 被写过，自举时报 "variable 'tmp' must be initialized"。 */
+                char tmp[16] = {0};
+                u32 nd = 0;
+                u32 q = 0;
+
+                if (cv == 0)
+                    tmp[nd++] = '0';
+                while (cv) {
+                    tmp[nd++] = hx[cv & 15];
+                    cv >>= 4;
+                }
+                ib[q++] = '0';
+                ib[q++] = 'x';
+                while (nd)
+                    ib[q++] = tmp[--nd];
+                ib[q] = 0;
+                otext[*nbinds] = ib;
+            } else if (tok && tl && tl < 128) {
+                char *ib = arena_alloc(&A_main, tl + 1);
+
+                memcpy(ib, tok, tl);
+                ib[tl] = 0;
+                otext[*nbinds] = ib;
+            } else {
+                otext[*nbinds] = (char *)"0";
+            }
+        }
+        (*nbinds)++;
+    } else {
+        return 0;
+    }
+    if (!pa_accept_ch(')'))
+        return 0;
+    ASM_UNBAL--;
+    (void)isread;
+    return 1;
+}
+
+/* `"=m"(a), "r"(b)` 这样的一串操作数 */
+static int asm_operand_list(AxBind *binds, u32 *nbinds, char **otext)
+{
+    /* `[name]` 命名操作数前缀也表示一个操作数（不只是 TK_STR） */
+    if (pa_cur()->kind != TK_STR && !pa_is_ch('['))
+        return 1;                   /* 空段 */
+    for (;;) {
+        if (!asm_one_operand(binds, nbinds, otext))
+            return 0;
+        if (!pa_accept_ch(','))
+            break;
+    }
+    return 1;
+}
+
+/* clobber 段（`"memory"`、`"cc"`、`"rax"`…）：后端把所有值都放帧槽，寄存器
+ * 全是临时，没有需要保护的活值，整段跳过即可。 */
+static void asm_skip_clobbers(void)
+{
+    while (pa_cur()->kind == TK_STR) {
+        pa_advance();
+        if (!pa_accept_ch(','))
+            break;
+    }
+}
+
+/* asm goto 的标号列表：`smaller, larger` */
+static void asm_label_list(AxGoto *gt, u32 *ngt)
+{
+    while (pa_cur()->kind == TK_IDENT) {
+        u32 l = goto_label(tok_data(pa_cur()), pa_cur()->len);
+
+        if (*ngt < AX_MAXGOTO) {
+            gt[*ngt].name = arena_strndup(&A_main, tok_data(pa_cur()), pa_cur()->len);
+            gt[*ngt].id = l;
+            (*ngt)++;
+        }
+        pa_advance();
+        if (!pa_accept_ch(','))
+            break;
+    }
+}
+
+/* asm 段分隔符：词法器把 `::` 合成**一个** TK_PUNCT，而标准 C 里它是紧挨的
+ * 两个冒号（中间那段操作数表为空）。返回 0=没有分隔符，1=吃了一个 ':'，
+ * 2=吃了 `::`（等价两个冒号，调用方要跳过一个空段）。 */
+static int pa_asm_sep(void)
+{
+    Tok *t = pa_cur();
+
+    if (pa_accept_ch(':'))
+        return 1;
+    if (t && t->kind == TK_PUNCT && t->len == 2
+        && tok_data(t)[0] == ':' && tok_data(t)[1] == ':') {
+        pa_advance();
+        return 2;
+    }
+    return 0;
+}
+
+/* 翻不动时把整组 `asm(...)` 的 token 吞干净：从外层 '(' 之后一直跳到配对的
+ * ')'。不能指望 skip_paren_group —— 失败点可能停在操作数**中间**（`"S"(sym)`
+ * 里的 sym、`"=r"(x)` 里的 x），那时候当前位置不是 '('，skip_paren_group 吞
+ * 不到配对的 ')'，剩下的 `)` 就变成"这里要 ';'"。138/140 那批 arm64 用例
+ * 本来靠"静默丢弃"过的，一露这个错就编不过了。 */
+static void asm_skip_group(void)
+{
+    u32 depth = 1 + ASM_UNBAL;
+
+    ASM_UNBAL = 0;
+
+    while (pa_cur()->kind != TK_EOF) {
+        if (pa_is_ch('(')) {
+            depth++;
+        } else if (pa_is_ch(')')) {
+            depth--;
+            if (!depth) {
+                pa_advance();
+                return;
+            }
+        }
+        pa_advance();
+    }
+}
+
+/* asm [volatile] [goto] ( 模板 : 输出 : 输入 : clobber : 标号 ) ;
+ * 翻得动就发一条 IR_COMMENT 标记（出码时把预算好的机器码插进去），
+ * 翻不动就只把 token 吃掉——和以前的"静默丢弃"完全一样，不会把原本能
+ * 编过的用例变成编不过。 */
+static int try_stmt_asm(void)
+{
+    const char *tpl = NULL;
+    const char *txt = NULL;
+    u32 tlen = 0;
+    u32 xlen = 0;
+    u32 idx = 0;
+    int ok = 1;
+    int isn = 0;
+
+    /* 只有真 asm 语句才读暂存区：把"是不是 asm"的判断提到所有清零之前，
+     * 普通语句早期返回，不再为每条都付这几轮 memset。 */
+    if (!(PA_IS_IDENT("asm") || PA_IS_IDENT("__asm") || PA_IS_IDENT("__asm__")
+          || PA_IS_IDENT("asm_inline")))
+        return 0;
+    AxBind binds[ASM_OPMAX] = {0};
+    u32 nbinds = 0;
+    AxGoto gts[AX_MAXGOTO] = {0};
+    u32 ngts = 0;
+    char *otext[ASM_OPMAX] = {0};
+
+    memset(ASM_OPNAME, 0, sizeof(ASM_OPNAME));
+    memset(ASM_OPIMM, 0, sizeof(ASM_OPIMM));
+    memset(ASM_OTEXT_W, 0, sizeof(ASM_OTEXT_W));
+    ASM_WB_N = 0;
+    pa_advance();
+    while (PA_IS_IDENT("volatile") || PA_IS_IDENT("__volatile__")
+           || PA_IS_IDENT("__volatile") || PA_IS_IDENT("inline")
+           || PA_IS_IDENT("__inline") || PA_IS_IDENT("__inline__")
+           || PA_IS_IDENT("__attribute__") || PA_IS_IDENT("__attribute")
+           || PA_IS_IDENT("goto")) {
+        /* 内核里 asm_inline 展开为 `asm inline __attribute__((...)) volatile`，
+         * 属性夹在 asm 和 volatile 之间；不跳过会把整条 asm 吞到分号丢弃。 */
+        if (PA_IS_IDENT("__attribute__") || PA_IS_IDENT("__attribute")) {
+            skip_attributes();
+            continue;
+        }
+        if (PA_IS_IDENT("goto"))
+            isn = 1;
+        pa_advance();
+    }
+    if (!pa_is_ch('(')) {
+        while (!pa_is_ch(';') && pa_cur()->kind != TK_EOF)
+            pa_advance();
+        if (pa_is_ch(';'))
+            pa_advance();
+        return 1;
+    }
+    pa_advance();
+    if (pa_cur()->kind == TK_STR) {
+        tpl = asm_concat_str(&tlen);
+        if (!tpl)
+            ok = 0;
+    } else {
+        ok = 0;
+    }
+    ASM_HAS_CR = 0;
+    /* 内核 `rip_rel_ptr()` 的 `asm("leaq %c1(%%rip), %0" : "=r"(p) : "i"(p))`。
+     * GCC 靠 always_inline 把 "i"(p) 变成符号，leaq 按 RIP 相对算出运行地址。
+     * c6c 不内联，"i"(p) 渲染错 → leaq 返回下一条指令地址。调用点的 `&sym`
+     * 本来就由 IR_ADDR 发了 RIP 相对重定位、运行时得到的就是正确运行地址
+     * （物理阶段=物理地址，虚拟阶段=链接地址），与 GCC 的 leaq 语义一致；
+     * 因此把这条 asm 降级为空操作、保留 p 的原值即可。只匹配这个精确模板。 */
+    if (PA_KERNEL_MODE && tpl && (strcmp(tpl, "leaq %c1(%%rip), %0") == 0
+                                   || strcmp(tpl, "leaq %c1(%rip), %0") == 0)) {
+        tpl = "";
+        tlen = 0;
+    }
+    ASM_EMPTY_TPL = (tpl && tlen == 0); /* RELOC_HIDE 的 `__asm__("")` */
+    ASM_POPCNT_TPL = (tpl && strstr(tpl, ".altinstr_replacement")
+                      && strstr(tpl, "popcnt"));
+    /* __ffs/ffz 的 `tzcnt %1,%0`（arch/x86/include/asm/bitops.h:variable__ffs）
+     * 是纯 '=r' 输出 + 'rm' 输入；mini-assembler 已支持 tzcnt（asmx.c6:1077），
+     * 但通用 '=r' 拒绝规则会把整条 asm 丢掉，使 __ffs(word) 恒等于 word
+     * → find_next_bit/find_next_zero_bit 结果错 → mm_core_init 里 pcpu 分配死循环。
+     * 仅限模板确实含 tzcnt/bsf 时放行，不放松全局 '=r'。 */
+    ASM_TZCNT_TPL = (tpl && (strstr(tpl, "tzcnt") || strstr(tpl, "bsf")));
+    /* variable_ffs() 用 `bsfl` + 数字匹配 `"0"(-1)`；mini-assembler 的 bsf
+     * 分支（asmx.c6:1082）已支持，这里必须一起放行，否则 ffs() 恒为 1
+     * → for_each_active_base 的 idx 永不递增 → __hrtimer_run_queues 死循环。 */
+    ASM_BSR_TPL = (tpl && (strstr(tpl, "bsrl") || strstr(tpl, "bsrq")
+                           || strstr(tpl, "bsfl") || strstr(tpl, "bsf")));
+    /* native_save_fl() 的 `pushf ; pop %0`：纯 '=r' 输出，必须放行，
+     * 否则整段 asm 丢弃 → flags 恒 0 → 全程关中断。 */
+    ASM_PUSHF_TPL = (tpl && strstr(tpl, "pushf"));
+    /* 显式 call 的模板：绑定寄存器改用 callee-saved，避免 call 冲掉参数。 */
+    ASM_CALL_TPL = (tpl && strstr(tpl, "call"));
+    ASM_CPUID_TPL = (tpl && strstr(tpl, "cpuid"));
+    /* xadd 也用 `"=r"(__ret), "+m"(*ptr) : "0"(__new)` 数字匹配约束
+     * （内核 arch_atomic64_fetch_add 等）；与 xchg 同样必须放行，否则
+     * 整段 asm 丢弃 → 原子加变空操作 → 引用计数/锁全失效。 */
+    ASM_XCHG_TPL = (tpl && (strstr(tpl, "xchg") || strstr(tpl, "xadd")));
+    /* MMIO mov：模板形如 `movl %1,%0` / `movl %0,%1`，带 "m" 内存约束。
+     * 只在同时含 %0/%1 占位符和 mov 助记符且模板短时放行，避免误放行 uaccess。 */
+    /* alternative_io()（arch/x86/include/asm/alternative.h）：模板展开成
+     * "661: movq %[small],%0 662: ... .altinstructions ..."，输出只有纯 "=r"、
+     * 输入全是 "i"。内核 task_size_max() 就是它，不放行则 ret 恒 0
+     * → STACK_TOP_MAX=0 → execve 的栈 VMA 从 0 建起 → setup_arg_pages -ENOMEM。
+     * 只认这个形状；不放松全局 '=r'（uaccess 等模板会被误解析）。 */
+    ASM_ALT_IO_TPL = (tpl && strstr(tpl, ".altinstructions")
+                      && strstr(tpl, "movq %[") && !strstr(tpl, "call"));
+    ASM_MMIO_TPL = (tpl && (strstr(tpl, "movb") || strstr(tpl, "movw")
+                            || strstr(tpl, "movl")) && strstr(tpl, "%1"));
+    /* c6c 把 __builtin_return_address(0) / __builtin_frame_address(0) 展开成
+     * `movq 8(%%rbp), %0` / `movq %%rbp, %0`（main.c6 的 BUILTIN_DEFS）：形状是
+     * 纯 "=r" 输出 + 无输入，被上面那条"纯 '=r' 一律拒绝"的规则挡在门外，
+     * 于是内核 _RET_IP_ 永远是 0，lockdep/tracing/调试打印全拿不到调用点。
+     * 只对模板里出现 %%rbp 的形状放行，通用 '=r' 仍维持原样。 */
+    ASM_FRAME_TPL = (tpl && strstr(tpl, "%%rbp"));
+    /* arch/x86/include/uapi/asm/swab.h 的 `asm("bswapl %0" : "=r"(val) : "0"(val))`：
+     * 纯 "=r" 输出（用数字匹配约束把输入放进同一寄存器），被上面的拒绝规则挡掉
+     * → __swab32 原样返回输入 → 所有大端转换都静默错掉。只放行含 bswap 的模板。 */
+    ASM_BSWAP_TPL = (tpl && strstr(tpl, "bswap"));
+    /* arch/x86/include/asm/linkage.h 的 _THIS_IP_：
+     *   `asm ("lea 0(%%rip), %0" : "=r" (__here))`
+     * 纯 "=r" 输出，同样被拒；lockdep/WARN/__might_resched 用它取调用点。 */
+    ASM_THISIP_TPL = (tpl && strstr(tpl, "lea 0(%%rip)"));
+    /* arch/x86/include/asm/string_64.h 的 `asm ("movntiq %1, %0" : "=m"(...))`：
+     * 迷你汇编器没有 movnti，整条丢 → copy_user_nocache 变成"什么都不拷"。
+     * 语义上 movnti 只是非临时存储（只影响 cache），降级成普通 mov 即可。 */
+    if (tpl && strstr(tpl, "movnti")) {
+        const char *p0 = strstr(tpl, "movnti");
+        const char *q0 = p0 + 6;
+        char suf = 'q';
+        char *nb = NULL;
+        u32 n2 = 0;
+        u32 k2 = 0;
+
+        if (*q0 == 'q' || *q0 == 'l' || *q0 == 'w' || *q0 == 'b') {
+            suf = *q0;
+            q0++;
+        }
+        nb = arena_alloc(&A_main, tlen + 8);
+        for (k2 = 0; k2 < (u32)(p0 - tpl); k2++)
+            nb[n2++] = tpl[k2];
+        nb[n2++] = 'm';
+        nb[n2++] = 'o';
+        nb[n2++] = 'v';
+        nb[n2++] = suf;
+        while (*q0)
+            nb[n2++] = *q0++;
+        nb[n2] = 0;
+        tpl = nb;
+        tlen = n2;
+    }
+
+    if (ASM_CALL_TPL) {
+        ASM_R64 = ASM_REG64_CALL; ASM_R32 = ASM_REG32_CALL;
+        ASM_R16 = ASM_REG16_CALL; ASM_R8  = ASM_REG8_CALL;
+        ASM_RNUM = ASM_REGNUM_CALL;
+    } else {
+        ASM_R64 = ASM_REG64; ASM_R32 = ASM_REG32;
+        ASM_R16 = ASM_REG16; ASM_R8  = ASM_REG8;
+        ASM_RNUM = ASM_REGNUM;
+    }
+    if (tpl) {
+        u32 ci = 0;
+
+        for (ci = 0; ci + 3 < tlen; ci++)
+            if ((tpl[ci] == '%' && tpl[ci + 1] == '%' && tpl[ci + 2] == 'c' &&
+                 tpl[ci + 3] == 'r') ||
+                (tpl[ci] == '%' && tpl[ci + 1] == 'c' && tpl[ci + 2] == 'r')) {
+                ASM_HAS_CR = 1;
+                break;
+            }
+    }
+    /* `static_cpu_has()` 的 asm goto 用 ALTERNATIVE_TERNARY + .altinstr_aux
+     * 做运行期特性检测，里面有 `.long 771b - .` 数字标签引用、命名操作数
+     * `%c[feature]` 等，迷你汇编器/操作数解析器都翻不动。以前整条 asm 被丢掉，
+     * 控制顺着落到汇编后的第一个 C 标号（t_yes = 特性存在）——所有 CPU 特性
+     * 都被当成支持，QEMU 上执行 SERIALIZE 直接 #UD。这里在操作段解析之前就
+     * 识别这个模板，跳到 t_no（特性不存在），内核走 fallback 路径。 */
+    if (isn && tpl && strstr(tpl, ".altinstr_aux")) {
+        asm_skip_group();
+        if (pa_is_ch(';'))
+            pa_advance();
+        irfn_push(&FN, IR_JMP, IRT_VOID, 0, goto_label("t_no", 4), 0, 0, 0);
+        return 1;
+    }
+    /* 输出段 / 输入段 / clobber 段 / 标号段（后面几段都可以没有）。
+     * `::` 被词法器合成单 token，pa_asm_sep() 把它当两个冒号处理。 */
+    {
+        int seg = 0;
+        int rc = ok ? pa_asm_sep() : 0;
+
+        while (rc > 0) {
+            if (rc == 2)
+                seg++;                 /* 双冒号中间那段为空 */
+            if (seg == 0 || seg == 1)
+                ok = asm_operand_list(binds, &nbinds, otext);
+            else if (seg == 2)
+                asm_skip_clobbers();
+            else if (isn)
+                asm_label_list(gts, &ngts);
+            if (!ok)
+                break;
+            seg++;
+            rc = pa_asm_sep();
+        }
+    }
+    ASM_TPL_CUR = tpl;
+    ASM_TPL_CURLEN = tlen;
+    if (!ok || !tpl) {
+        asm_drop_warn("parse");
+        asm_skip_group();
+        if (pa_is_ch(';'))
+            pa_advance();
+        return 1;
+    }
+    if (pa_is_ch(')'))
+        pa_advance();
+    else
+        asm_skip_group();
+    if (pa_is_ch(';'))
+        pa_advance();
+    /* ALTERNATIVE("call __sw_hweightXX", "popcntq %[val], %[cnt]", ...) 的模板
+     * 里混着 .pushsection/.long/数字标号等迷你汇编器翻不动的指示符，整段 asm
+     * 以前被丢 → hweight 恒 0 → bitmap_weight 返回 0 → topology 除零。
+     * 目标 QEMU 支持 POPCNT，直接把模板换成 replacement 里的 popcnt 那句。 */
+    if (tpl && tlen && strstr(tpl, ".altinstr_replacement")) {
+        const char *pc = strstr(tpl, "popcnt");
+        /* clear_pages()（include/linux/mm.h）用 ALTERNATIVE_2：
+         *   "call __clear_pages_unrolled" / "shrq $3,%rcx; rep stosq" / "rep stosb"
+         * 模板里同样混着 .pushsection/.long/数字标号。以前只认 popcnt，这一条
+         * 整段被丢 → 页表页分配出来全是随机垃圾 → pud_alloc/pmd_alloc 拿到
+         * 0xd78... 非规范地址 → 启动 #GP 三重故障。取默认分支的
+         * `call __clear_pages_unrolled`（RCX=字节数/8、RDI=目标、RAX=0 由固定
+         * 寄存器约束装好），asmx 已支持带符号重定位的 call。 */
+        if (!pc)
+            pc = strstr(tpl, "call __clear_pages_unrolled");
+        if (pc) {
+            const char *e = pc;
+            u32 n = 0;
+            char *nb = NULL;
+
+            while (*e && *e != '\n' && *e != '\r')
+                e++;
+            n = (u32)(e - pc);
+            nb = arena_alloc(&A_main, n + 2);
+            memcpy(nb, pc, n);
+            nb[n] = 0;
+            tpl = nb;
+            tlen = n;
+        }
+    }
+    /* arch/x86/lib/delay.c 的 delay_loop() 用数字局部标号 `1:`/`2f`/`2b`/`3f`
+     * 配合 `.align`，迷你汇编器的 ax_prelabel() 明确跳过数字标号 → 整段 asm
+     * 翻不动被丢 → __delay() 变空函数 → calibrate_delay_converge 里
+     * `while (ticks == jiffies)` 的二进制逼近测不到跨 tick，永不收敛 → 死循环。
+     * 换成语义等价的命名标号循环（数字标号的 1f→2f 跳转只为对齐填充，可省）。 */
+    if (tpl && strstr(tpl, "dec %0") && strstr(tpl, "jnz 2b")) {
+        static const char dly_tpl[] =
+            "test %0,%0\n"
+            "jz .Lc6c_dly_3\n"
+            ".Lc6c_dly_2:\n"
+            "dec %0\n"
+            "jnz .Lc6c_dly_2\n"
+            ".Lc6c_dly_3:\n"
+            "dec %0\n";
+        tpl = dly_tpl;
+        tlen = sizeof(dly_tpl) - 1;
+    }
+    txt = asm_subst(tpl, tlen, otext, nbinds, &xlen);
+    if (!txt) {
+        asm_drop_warn("subst");
+        return 1;
+    }
+    if (!asmx_piece(txt, xlen, binds, nbinds, gts, ngts, &idx)) {
+        asm_drop_warn("asmx");
+        return 1;
+    }
+    /* 操作数没替换干净的段（文本里还有 `%N`/`%c`/`%l`）不能进 IR：
+     * `-c` 里它们本来就是坏的，`-S` 里还会污染 kbuild 的 `.ascii "->SYM ..."`
+     * （生成的头文件出现 `%0` 与真值两份，宏重定义）。直接不发。 */
+    {
+        u32 k = 0;
+        int bad = 0;
+
+        while (k < xlen) {
+            /* `%c` 只有紧跟操作数号时才是 GCC 的字符修饰符（`%c0`）；
+             * `%cr2`/`%cr3` 是控制寄存器名，替换后就该留在这里。把
+             * `%cr*` 当残留会把 native_read_cr2()/read_cr3() 整段丢掉，
+             * 早期 #PF 处理拿 CR2=0 去补页表，永远补不出来（docs 582）。 */
+            if (txt[k] == '%' && k + 1 < xlen
+                && (txt[k + 1] == '['
+                    || (txt[k + 1] == 'c' && k + 2 < xlen
+                        && txt[k + 2] >= '0' && txt[k + 2] <= '9')
+                    || (txt[k + 1] >= '0' && txt[k + 1] <= '9'))) {
+                bad = 1;
+                break;
+            }
+            k++;
+        }
+        if (bad) {
+            asm_drop_warn("operand");
+            return 1;
+        }
+    }
+    irfn_push(&FN, IR_COMMENT, IRT_VOID, 0, 0, 0, 0, AX_MARK | idx);
+    /* 指针解引用输出的间接写回：汇编之后把临时槽里的结果透过指针存回。 */
+    {
+        u32 wi = 0;
+        for (wi = 0; wi < ASM_WB_N; wi++)
+            irfn_push(&FN, IR_STORE, ir_ty_of(ASM_WB_TY[wi]),
+                      ASM_WB_ADDR[wi], ASM_WB_VAL[wi], 0, 0, 0);
+    }
+    return 1;
+}
+
+/* 文件作用域 asm：`asm(".globl vide\nvide: …")` —— 上游用例就是靠它定义
+ * 符号（85/98/120）。翻译出来立刻放进代码镜像：这时候没有别的函数正在发，
+ * 落点正好就是"这条声明所在的位置"，标签符号也能马上登记，后面 main 里
+ * 调 vide() 时符号已经有定义了。 */
+static int try_toplevel_asm(void)
+{
+    const char *tpl = NULL;
+    u32 tlen = 0;
+    u32 idx = 0;
+
+    if (!(PA_IS_IDENT("asm") || PA_IS_IDENT("__asm") || PA_IS_IDENT("__asm__")
+          || PA_IS_IDENT("asm_inline")))
+        return 0;
+    pa_advance();
+    while (PA_IS_IDENT("volatile") || PA_IS_IDENT("__volatile__")
+           || PA_IS_IDENT("__volatile") || PA_IS_IDENT("inline")
+           || PA_IS_IDENT("__inline") || PA_IS_IDENT("__inline__")
+           || PA_IS_IDENT("__attribute__") || PA_IS_IDENT("__attribute")) {
+        if (PA_IS_IDENT("__attribute__") || PA_IS_IDENT("__attribute")) {
+            skip_attributes();
+            continue;
+        }
+        pa_advance();
+    }
+    if (!pa_is_ch('(')) {
+        while (!pa_is_ch(';') && pa_cur()->kind != TK_EOF)
+            pa_advance();
+        if (pa_is_ch(';'))
+            pa_advance();
+        return 1;
+    }
+    pa_advance();
+    if (pa_cur()->kind == TK_STR)
+        tpl = asm_concat_str(&tlen);
+    /* 文件作用域上不该有操作数；有多余的东西就整组跳掉，别乱吃 token */
+    if (pa_is_ch(')'))
+        pa_advance();
+    else
+        asm_skip_group();
+    if (pa_is_ch(';'))
+        pa_advance();
+    if (tpl && tlen) {
+        /* 带 `.section` 的顶层 asm（内核 initcall 的 PREL32 条目就是这种）：
+         * asmx 不认识段指令，整块会被丢进 .text 甚至整条丢掉，必须交给
+         * 迷你汇编器的段/符号/重定位登记路径。 */
+        u32 isec = 0;
+        int has_sec = 0;
+        int has_str = 0;
+        int has_ic = 0;
+
+        for (isec = 0; isec < tlen; isec++) {
+            if (tpl[isec] != '.')
+                continue;
+            if (isec + 8 <= tlen && memcmp(tpl + isec, ".section", 8) == 0)
+                has_sec = 1;
+            /* `.asciz`/`.ascii`/`.string` 出现在 __EXPORT_SYMBOL 的
+             * `.export_symbol` 块里：那里还有多串拼接等迷你汇编器不支持的
+             * 写法，保持旧行为（交给 asmx 视作无操作），不要因此报错。 */
+            if (isec + 9 <= tlen && memcmp(tpl + isec, ".initcall", 9) == 0)
+                has_ic = 1;
+            if ((isec + 6 <= tlen && memcmp(tpl + isec, ".asciz", 6) == 0)
+                || (isec + 6 <= tlen && memcmp(tpl + isec, ".ascii", 6) == 0)
+                || (isec + 7 <= tlen && memcmp(tpl + isec, ".string", 7) == 0))
+                has_str = 1;
+        }
+        /* 只接管内核 initcall 的 PREL32 块（段名 `.initcallN.init`）：其它
+         * 顶层 asm 块（__EXPORT_SYMBOL 的 `.export_symbol` 等）依旧交给
+         * asmx，保持既有行为，避免回归。 */
+        if (has_sec && has_ic && !has_str) {
+            extern int asms_inline(const char *text, u32 len);
+
+            if (asms_inline(tpl, tlen))
+                diag_error_plain("顶层 asm 的 .section 块汇编失败");
+        } else if (asmx_piece(tpl, tlen, NULL, 0, NULL, 0, &idx))
+            (void)asmx_flush(&X64, idx);
+    }
+    return 1;
+}
+
+/* 预处理注入的 `__c6_pack(N);`：`#pragma pack` 的生效点。
+ * 预处理整趟跑完才轮到语法分析，所以 pack 必须跟着 token 流走。 */
+static int try_pack_directive(void)
+{
+    long v = 0;
+
+    if (!PACK_SEEN || !PA_IS_IDENT("__c6_pack"))
+        return 0;
+    pa_advance();
+    pa_expect_ch('(');
+    if (pa_cur()->kind == TK_NUM) {
+        char nb[24] = {0};
+        u32 k = pa_cur()->len < 20 ? pa_cur()->len : 20;
+
+        memcpy(nb, tok_data(pa_cur()), k);
+        nb[k] = 0;
+        v = strtol(nb, NULL, 0);
+        pa_advance();
+    }
+    pa_expect_ch(')');
+    pa_accept_ch(';');
+    TY_PACK = (int)v;
+    return 1;
+}
+
+/* 接口值（布局 `{self, vt}`，地址 addr）上调用第 mi 个方法：`vt[mi](self, …)`。
+ * args 不含 self，返回结果的 vreg。foreach 的接口迭代器要用。 */
+static u32 gen_iface_call(u32 addr, u32 mi, u32 ret_ty, u32 *args, u32 nargs)
+{
+    u32 selfv = irfn_vreg(&FN);
+    u32 vt8 = gen_addr_off(addr, 8);
+    u32 vtv = irfn_vreg(&FN);
+    u32 fnv = irfn_vreg(&FN);
+    u32 dst = irfn_vreg(&FN);
+    u32 k = 0;
+    u32 sv = sret_slot(ret_ty);
+
+    irfn_push(&FN, IR_LOAD, IRT_PTR, selfv, addr, 0, 0, 0);
+    irfn_push(&FN, IR_LOAD, IRT_PTR, vtv, vt8, 0, 0, 0);
+    irfn_push(&FN, IR_LEA, IRT_PTR, fnv, vtv, 0, 0, mi * 8);
+    irfn_push(&FN, IR_LOAD, IRT_PTR, fnv, fnv, 0, 0, 0);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, selfv, 0, 0, 0);
+    for (k = 0; k < nargs; k++)
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, args[k], 0, 0, k + 1);
+    if (sv)
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, sv, 0, 0, nargs + 1);
+    irfn_push(&FN, IR_CALLI, ir_ty_of(ret_ty), dst, fnv, 0, 0, 0);
+    FN.ops[FN.n - 1].narg = (u8)(nargs + 1 + (sv ? 1 : 0));
+    return dst;
+}
+
+/* 接口里叫 nm 的方法排第几？没有就 0xFFFFFFFF。 */
+static u32 iface_slot(u32 ifx, const char *nm, u32 nl)
+{
+    u32 k = 0;
+
+    if (ifx >= IFACE_MAX)
+        return 0xFFFFFFFFu;
+    for (k = 0; k < IFACE_NM[ifx]; k++)
+        if (IFACE_MLEN[ifx][k] == nl && memcmp(IFACE_MET[ifx][k], nm, nl) == 0)
+            return k;
+    return 0xFFFFFFFFu;
+}
+

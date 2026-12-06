@@ -1,0 +1,1780 @@
+/* parse_stmt.c6 —— 由 parse.c6（28,889 行）拆出的第 10 段，原文件行 17415–19191。
+ * 内容：语句入口 / 聚合初始化器 / 全局初始化器 / 地址常量。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+/* --- 语句 --- */
+
+/* switch：case 值在语体里才出现，分发链却必须放在语体**之前**。
+ * 做法是先把语体照常发出去，解析完再往 IR 里"插入"一段比较链。 */
+#define SW_MAX 8
+/* 内核 arch/x86/entry/syscall_64.c 的 x64_sys_call() 一个 switch 里就有
+ * 470+ 个 case（syscalls_64.h），160 装不下、多出来的报"case 只能出现在
+ * switch 里"（误导性错误）。给到 1024，并把超限诊断改准确。 */
+#define SW_MAXCASE 1024
+typedef struct SwCase {
+    i64 lo;
+    i64 hi;
+    u32 lbl;
+    u8 is_range;
+    u8 is_default;
+} SwCase;
+
+typedef struct SwState {
+    u32 cv;
+    u32 ins_at;
+    u32 ncase;
+    u32 def_lbl;
+    u32 end_lbl;
+    u8 has_def;
+    SwCase cs[SW_MAXCASE];
+} SwState;
+
+static SwState SW[SW_MAX];
+static int NSW;
+#define PA_MAXLOOP 32
+static u32 LOOP_BRK[PA_MAXLOOP];
+/* 进每个循环时"最近的 VLA 保存点"：break/continue 要回到这里，
+ * 不是回到最内层 if 块——循环体里的 b[f()] 才会每轮复用同一块栈。 */
+static u32 LOOP_VLA[PA_MAXLOOP];
+static struct Scope *LOOP_BODY[PA_MAXLOOP];   /* 循环体那个块（下一个进来的块） */
+static u32 LOOP_CNT[PA_MAXLOOP];
+/* 1：这个循环（`for`）自己带一层 init 作用域（深度 LOOP_DFB + 1），break 要
+ * 连它一起清理；continue 只清理循环体。其它循环/switch 都是 0。 */
+static int LOOP_OWN[PA_MAXLOOP];
+/* 1：这一层是 switch（不是循环）。`continue` 在 switch 里要落到**外层循环**
+ * 的头上，清理边界也得用外层循环的，不能拿 switch 自己的深度算。 */
+static int LOOP_SW[PA_MAXLOOP];
+static int NLOOP;
+
+static void gen_stmt(void);
+static void gen_block(void);
+
+/* 聚合（数组/结构体）局部对象占多槽：分配 ceil(size/16) 个连续槽，
+ * 对象基址取**最后一个**槽（X64_SLOT 是负偏移，最后一个槽地址最低，
+ * size ≤ 16k 保证对象整个落在这一段里）。 */
+static u32 frame_slots_for(u32 size)
+{
+    u32 k = (size + 15) / 16;
+    u32 first = 0;
+    u32 i = 0;
+
+    if (k == 0)
+        k = 1;
+    first = irfn_vreg(&FN);
+    for (i = 1; i < k; i++)
+        (void)irfn_vreg(&FN);
+    return first + k - 1;
+}
+
+/* 跳过聚合初始化器：`{ [designator] expr, ... }`，嵌套按括号配平 */
+
+/* ---------- 聚合初始化器（P3-3b）----------
+ * 局部：先把整个对象清零，再按 {…} 里的元素逐个写；
+ * 全局：同样的遍历，但值必须是编译期常量，直接写数据段字节。
+ * 字符串特例：char a[N] = "abc" 直接搬字面量。 */
+
+static u32 gen_addr_off(u32 addr, u32 off)
+{
+    u32 c = 0;
+    u32 d = 0;
+
+    if (off == 0)
+        return addr;
+    c = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, off);
+    d = irfn_vreg(&FN);
+    irfn_push(&FN, IR_ADD, IRT_U64, d, addr, c, 0, 0);
+    return d;
+}
+
+static void gen_zero_obj(u32 addr, u32 sz)
+{
+    u32 z = 0;
+
+    if (sz == 0)
+        return;
+    /* IR_MEMSET：dst = 目标地址，a = 填充字节，imm = 字节数 */
+    z = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, z, 0, 0, 0, 0);
+    irfn_push(&FN, IR_MEMSET, IRT_U8, addr, z, 0, 0, sz);
+}
+
+
+/* ---------- 全局聚合初始化器：纯编译期填字节 ---------- */
+/* 全局初始化器里的位域：0 = 不是位域。全局初始化是编译期写数据段，
+ * 和运行期的左值状态（PEND_*）无关，所以另开一组全局量。 */
+static u32 GLOB_BF_BITS;
+static u32 GLOB_BF_BITOFF;
+
+static void data_fixup_drop_range(u32 lo, u32 hi);
+
+static void glob_store(u32 goff, u32 off, u32 ty, u64 v)
+{
+    u32 sz = ty_size(ty);
+    u32 i = 0;
+
+    if (sz > 8)
+        sz = 8;
+    /* 这个位置后面被直接写了值，前面排队的重定位就作废了。重定位是最后统一
+     * 打的补丁，不取消的话会反过来盖掉这里写的值：
+     * `{[0 ... 3] = &f, [1] = 0}` 里那个 0 就白写了。两张表都要清：DFIX 是
+     * 符号重定位，C99_RLOFF 是数据段内部地址（`[0 ... 3] = "wide"` 再被
+     * `[2] = "narrow"` 覆盖时，就会在槽 2 留下一条多余的 C99 重定位）。LLVM
+     * 后端把每条重定位排成一个 i64 字段，同偏移留两条会让后面的数据整体错位。 */
+    data_fixup_drop_range(goff + off, goff + off + (sz ? sz : 1));
+    c99_reloc_drop_range(goff + off, goff + off + (sz ? sz : 1));
+    for (i = 0; i < sz; i++)
+        DATA_IMG.p[goff + off + i] = (u8)(v >> (8 * i));
+    /* 指向数据段内部的绝对地址：C99 后端要按自己的基址重打一遍 */
+    if (sz == 8 && v >= (u64)DATA_VA(0) && v < (u64)DATA_VA(DATA_IMG.n))
+        c99_reloc_add(goff + off, (u32)(v - (u64)DATA_VA(0)));
+}
+
+/* 全局初始化器里的标量常量：走完整的常量表达式链（`A | B`、`sizeof(T)`、
+ * 三目都算），而不是只认单个字面量——tcc 的 DWARF 表就是 `VT_LONG | VT_INT`。 */
+/* 上一次 parse_const_u64 求出来的值是"符号下标 + 偏移"吗？
+ * 整型字段里装地址常量时（`(kernel_ulong_t)(&sym)`）不能把下标当整数落地。 */
+static int CONST_LAST_SYM;
+static i64 CONST_LAST_ADD;
+static int parse_const_u64(u64 *out)
+{
+    u32 save = PA_ERRS;
+    u32 save_sym = CONST_SYM;
+    i64 v = 0;
+
+    /* 自己重置再还原：以前不重置，前一次 `&符号` 留下的 CONST_SYM 会一直粘着，
+     * 把后面普通的整数初始化器误判成地址常量。 */
+    CONST_SYM = 0;
+    CONST_SYM_ADD = 0;
+    v = const_expr();
+    CONST_LAST_SYM = (int)CONST_SYM;
+    CONST_LAST_ADD = CONST_SYM_ADD;
+    CONST_SYM = save_sym;
+    if (PA_ERRS != save)
+        return 0;
+    *out = (u64)v;
+    return 1;
+}
+
+static void gen_glob_obj(u32 goff, u32 ty, u32 off);
+static void gen_init_obj(u32 addr, u32 ty, u32 off);
+static void init_skip_value(void);
+static void gen_glob_braced_new(u32 goff, u32 ty, u32 off);
+static void gen_local_braced_new(u32 addr, u32 ty, u32 off);
+static int pa_is_compound_lit(void);
+static u32 gen_addr_off(u32 addr, u32 off);
+static void mark_lval(u32 addr, u32 ty);
+static int pa_at_typename(void);
+static u32 pa_take_paren_type(void);
+static int pa_skip_empty_compound(void);
+static void data_fixup_add(u32 data_off, u32 sym);
+static void data_fixup_add_ex(u32 data_off, u32 sym, i64 add);
+static void code_lbl_fixup_add(u32 data_off, u32 fnseq, u32 lbl);
+static void data_fixup_drop_range(u32 lo, u32 hi);
+
+
+/* 编译期把 f32 位模式按 RNE 舍成 bf16 位模式：口径和运行期的
+ * bf16_round_bits 完全一致（NaN 保持 quiet、不进位越过指数）。
+ * 静态初始化器必须在编译期就落成 2 字节，不能把 f32/double 的低半截写进去。 */
+static u32 bf16_bits_of_f32(u32 u)
+{
+    u32 r = (u32)(((u64)u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0)
+        r = (u >> 16) | 0x40u;
+    return r;
+}
+
+
+static void gen_glob_desig_fill(u32 goff, u32 ty, u32 off)
+{
+    for (;;) {
+        if (pa_accept_ch('[')) {
+            u32 i = (u32)const_expr();
+            u32 et = 0;
+
+            pa_expect_ch(']');
+            if (!ty_is_array(ty))
+                return;
+            et = ty_target(ty);
+            if (i >= ty_array_n(ty))
+                return;
+            ty = et;
+            off += i * ty_size(et);
+            continue;
+        }
+        if (pa_accept_ch('.')) {
+            const char *nm = pa_cur()->kind == TK_IDENT ? tok_data(pa_cur()) : NULL;
+            u32 nl = pa_cur()->kind == TK_IDENT ? pa_cur()->len : 0;
+            int idx = 0;
+
+            if (!nm)
+                return;
+            pa_advance();
+            if (!ty_is_agg(ty))
+                return;
+            {
+                u32 mo = 0;
+
+                if (!agg_find_promoted(ty, nm, nl, &ty, &mo)) {
+                    pa_error("结构体没有成员 '%.*s'", (int)nl, nm);
+                    return;
+                }
+                off += mo;
+            }
+            continue;
+        }
+        break;
+    }
+    pa_expect_ch('=');
+    gen_glob_obj(goff, ty, off);
+}
+
+static void gen_glob_braced(u32 goff, u32 ty, u32 off)
+{
+    u32 cur = 0;
+    int first = 1;
+
+    if (ty_is_array(ty)) {
+        u32 et = ty_target(ty);
+        u32 esz = ty_size(et);
+        u32 n = ty_array_n(ty);
+
+        for (;;) {
+            if (pa_is_ch('}') || pa_cur()->kind == TK_EOF)
+                break;
+            if (!first && !pa_accept_ch(','))
+                break;
+            first = 0;
+            if (pa_is_ch('}'))
+                break;
+            if (pa_accept_ch('[')) {
+                u32 lo = (u32)const_expr();
+                u32 hi = lo;
+                u32 k = 0;
+
+                if (pa_accept_punct("..."))
+                    hi = (u32)const_expr();
+                pa_expect_ch(']');
+                if (pa_is_ch('.') || pa_is_ch('[')) {
+                    gen_glob_desig_fill(goff, et, off + lo * esz);
+                } else {
+                    pa_expect_ch('=');
+                    for (k = lo; k <= hi && k < n; k++)
+                        gen_glob_obj(goff, et, off + k * esz);
+                }
+                cur = hi + 1;
+                continue;
+            }
+            if (pa_is_ch('.') && ty_is_agg(ty))
+                break;
+            if (cur >= n) {
+                skip_init_list();
+                break;
+            }
+            gen_glob_obj(goff, et, off + cur * esz);
+            cur++;
+        }
+        if (off == 0)
+            INIT_COUNT = cur;
+        return;
+    }
+    {
+        u32 n = ty_member_n(ty);
+
+        if (n == 0) {
+            if (!pa_is_ch('}'))
+                gen_glob_obj(goff, ty, off);
+            return;
+        }
+        for (;;) {
+            if (pa_is_ch('}') || pa_cur()->kind == TK_EOF)
+                break;
+            if (!first && !pa_accept_ch(','))
+                break;
+            first = 0;
+            if (pa_is_ch('}'))
+                break;
+            if (pa_accept_ch('.')) {
+                const char *nm = pa_cur()->kind == TK_IDENT ? tok_data(pa_cur()) : NULL;
+                u32 nl = pa_cur()->kind == TK_IDENT ? pa_cur()->len : 0;
+                int idx = 0;
+                u32 mty = 0;
+                u32 moff = 0;
+
+                if (!nm) {
+                    pa_error("'.' 后面要成员名");
+                    break;
+                }
+                pa_advance();
+                if (!agg_find_promoted(ty, nm, nl, &mty, &moff)) {
+                    pa_error("结构体没有成员 '%.*s'", (int)nl, nm);
+                    break;
+                }
+                idx = agg_find_member(ty, nm, nl);
+                if (pa_is_ch('.') || pa_is_ch('[')) {
+                    gen_glob_desig_fill(goff, mty, off + moff);
+                } else {
+                    pa_expect_ch('=');
+                    GLOB_BF_BITS = idx >= 0 ? ty_member_bits(ty, (u32)idx) : 0;
+                    GLOB_BF_BITOFF = idx >= 0 ? ty_member_bitoff(ty, (u32)idx) : 0;
+                    gen_glob_obj(goff, mty, off + moff);
+                    GLOB_BF_BITS = 0;
+                    GLOB_BF_BITOFF = 0;
+                }
+                cur = idx >= 0 ? (u32)idx + 1 : 0;
+                continue;
+            }
+            if (cur >= n) {
+                skip_init_list();
+                break;
+            }
+            GLOB_BF_BITS = ty_member_bits(ty, cur);
+            GLOB_BF_BITOFF = ty_member_bitoff(ty, cur);
+            gen_glob_obj(goff, ty_member(ty, cur), off + ty_member_off(ty, cur));
+            GLOB_BF_BITS = 0;
+            GLOB_BF_BITOFF = 0;
+            cur++;
+        }
+    }
+}
+
+/* 初始化器位置上的复合字面量 `(T){ … }` / `((T){ … })`。
+ *
+ * 前瞻窗口里有 8 个 token，够把「任意层括号 + 限定符 + 类型名 + * 序列 + )」
+ * 扫完再看后面是不是 `{`——所以 `(u8)45`（cast）、`((const struct W *)w)->t.t`
+ * 都不会被误判成复合字面量。 */
+static int tykw_is_qual(Tok *t)
+{
+    return t->kind == TK_IDENT
+        && (TOK_EQ(t, "const") || TOK_EQ(t, "volatile") || TOK_EQ(t, "restrict")
+            || TOK_EQ(t, "__const") || TOK_EQ(t, "__volatile__") || TOK_EQ(t, "__restrict")
+            || TOK_EQ(t, "__seg_gs") || TOK_EQ(t, "__seg_fs"));
+}
+
+/* 当前位置是不是一个类型名（关键字 / typedef / **模板实例** `Vect@int`） */
+static int pa_at_typename(void)
+{
+    if (is_typename_tok(pa_cur()))
+        return 1;
+    if (pa_cur()->kind == TK_IDENT && pa_peek(1)->kind == TK_PUNCT
+        && TOK_EQ(pa_peek(1), "@")) {
+        /* `Vect@int v;` 是声明，但**函数模板**的 `vget@int(v, i)` 是调用——
+         * 中间那个 `@` 只是显式实参。 */
+        Tmpl *tq = tmpl_find(tok_data(pa_cur()), pa_cur()->len);
+
+        return !(tq && tq->is_func);
+    }
+    /* `async (int, int) f()` / `async T f()`：async 是说明符，后面跟类型 */
+    if (pa_cur()->kind == TK_IDENT && TOK_EQ(pa_cur(), "async") && pa_peek(1)
+        && (pa_peek(1)->kind == TK_IDENT
+            || (pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "("))))
+        return 1;
+    /* 模块限定的类型名 `tu.module.Point p;`：单 TU 文本导入下前缀只是命名空间
+     * 装饰，看最后一段是不是类型即可。 */
+    if (pa_cur()->kind == TK_IDENT && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+        && TOK_EQ(pa_peek(1), ".")) {
+        u32 kq = 1;
+
+        /* 但 `obj.member = …` 是**表达式**，不是限定的类型名。判据：前缀在
+         * 符号表里已经是变量/函数（不是 typedef），它就不可能同时是模块名。
+         *
+         * 内核里"成员名和它自己的类型同名"极常见——`key.folio = folio;`
+         * （struct folio）、`owner.pid = …`（struct pid）、
+         * `root_task_group.cfs_rq = …`（struct cfs_rq）。少了这一条它们全被
+         * 判成声明，报"这里要 ';'（当前是 '='）"，实测 20 个文件卡在这条。
+         *
+         * 只放行非 typedef 的情况：真正的限定名 `tu.module.Point p;` 里
+         * `tu` 只是个命名空间装饰，不在符号表里，照旧走下面的判定。 */
+        {
+            Sym *pq = sym_find(tok_data(pa_cur()), pa_cur()->len);
+
+            if (pq && pq->kind != SC_TYPEDEF)
+                return 0;
+        }
+
+        while (pa_peek(kq) && pa_peek(kq)->kind == TK_PUNCT && TOK_EQ(pa_peek(kq), ".")
+               && pa_peek(kq + 1) && pa_peek(kq + 1)->kind == TK_IDENT)
+            kq += 2;
+        if (kq > 1) {
+            Tok *lt = pa_peek(kq - 1);
+            Sym *ls = sym_find(tok_data(lt), lt->len);
+
+            if ((ls && ls->kind == SC_TYPEDEF)
+                || sym_find_tag(tok_data(lt), lt->len))
+                return 1;
+        }
+    }
+    /* 托管类型开头的类型位置：`@int` / `weak @Node` / `shared @T` / `own @T`。
+     * 函数字面量的返回类型就可能是 `@int`（`tests/fn_lit.c6`）。 */
+    if (pa_is_ch('@'))
+        return 1;
+    if (c6_kw() && pa_cur()->kind == TK_IDENT
+        && (PA_IS_IDENT("weak") || PA_IS_IDENT("shared") || PA_IS_IDENT("own"))
+        && (pa_peek(1)->kind == TK_IDENT || pa_peek(1)->kind == TK_PUNCT))
+        return 1;
+    return 0;
+}
+
+/* `sizeof(` 的后面是不是"括号里的类型"：从 peek(1) 的 `(` 扫到配对的 `)`，
+ * 要求它的下一个 token 正好是 sizeof 自己的 `)`。 */
+static int sizeof_inner_type_end(void)
+{
+    int depth = 0;
+    int q = 0;
+
+    for (q = 1; q < PA_LOOK; q++) {
+        Tok *t = pa_peek(q);
+
+        if (t->kind != TK_PUNCT)
+            continue;
+        if (tok_eq(t, "(")) {
+            depth++;
+        } else if (tok_eq(t, ")")) {
+            depth--;
+            if (depth == 0) {
+                Tok *nx = pa_peek(q + 1);
+
+                return nx->kind == TK_PUNCT && tok_eq(nx, ")");
+            }
+        }
+    }
+    return 0;
+}
+
+/* 复合字面量的类型里带 `[`（`(int[]){…}`、`(char[SIZE]){…}`）。只看不吃。
+ * 这类字面量的**值是指针**，和 `(struct s){…}`（值就是那个对象）不一样，
+ * 初始化器里要区别对待。
+ *
+ * `[:]` 是切片，不是数组：`(char[:]){p, n}` 的值就是那个 {指针, 长度}
+ * 对象本身（16 字节），不能当指针取地址——以前只看 `[` 就返回 1，于是
+ * `o->s = (Str){ (char[:]){p, n} }` 把切片临时量的**地址**写进了第一
+ * 个 8 字节槽，长度永远是 0（tar 的 `e.data.s.len == 0` 就是这么来的）。 */
+static int pa_compound_lit_array_type(void)
+{
+    int depth = 1;
+    int q = 0;
+
+    if (!pa_is_ch('('))
+        return 0;
+    for (q = 1; q < PA_LOOK; q++) {
+        Tok *t = pa_peek(q);
+
+        if (t->kind != TK_PUNCT)
+            continue;
+        if (tok_eq(t, "(")) {
+            depth++;
+        } else if (tok_eq(t, "[")) {
+            if (depth == 1) {
+                Tok *nx = pa_peek(q + 1);
+
+                /* `[:]` → 切片，接着扫后面的维度；其余（`[]` / `[N]`）是数组 */
+                if (!(nx->kind == TK_PUNCT && TOK_EQ(nx, ":")))
+                    return 1;
+            }
+        } else if (tok_eq(t, ")")) {
+            depth--;
+            if (depth == 0)
+                return 0;
+        }
+    }
+    return 0;
+}
+
+/* `(char[]){"ab"}`：括号里是类型、花括号体只有一个字符串字面量。
+ * 只看不吃（gen_glob_compound_addr 用它决定要不要接这个初始化器）。 */
+static int pa_compound_lit_str_body(void)
+{
+    int depth = 1;
+    int q = 0;
+
+    if (!pa_is_ch('('))
+        return 0;
+    for (q = 1; q < PA_LOOK; q++) {
+        Tok *t = pa_peek(q);
+
+        if (t->kind != TK_PUNCT)
+            continue;
+        if (tok_eq(t, "(")) {
+            depth++;
+        } else if (tok_eq(t, ")")) {
+            depth--;
+            if (depth == 0) {
+                Tok *a = pa_peek(q + 2);
+
+                if (!(pa_peek(q + 1)->kind == TK_PUNCT
+                      && TOK_EQ(pa_peek(q + 1), "{")))
+                    return 0;
+                if (a->kind != TK_STR)
+                    return 0;
+                a = pa_peek(q + 3);
+                if (a->kind == TK_PUNCT && TOK_EQ(a, ","))
+                    a = pa_peek(q + 4);
+                return a->kind == TK_PUNCT && TOK_EQ(a, "}");
+            }
+        }
+    }
+    return 0;
+}
+
+static int pa_is_compound_lit(void)
+{
+    int i = 0;
+    int base = 0;
+
+    if (!pa_is_ch('('))
+        return 0;
+    /* 宏常把整个复合字面量多括一层：内核 intel_display_power_map.c 的
+     * `__LIST_INLINE_ELEMS(t, …)` 展开成 `((t[]){ … })`。先**非破坏性**地
+     * 跳过连续的 `((`，从真正带类型名的那层开始认；`pa_take_paren_type_ex`
+     * 本来就会把这些 `(` 一并吃掉、返回多出来的个数让调用方补回 `)`。 */
+    while (pa_peek(base) && pa_peek(base)->kind == TK_PUNCT
+           && tok_eq(pa_peek(base), "(") && pa_peek(base + 1)
+           && pa_peek(base + 1)->kind == TK_PUNCT
+           && tok_eq(pa_peek(base + 1), "(")) {
+        base++;
+        /* 宏最多多套一层 `((T){…})`。再多就是"更大表达式里的子表达式"
+         * （例如 `(((T){1}).m)`：`{…}` 只是成员访问的基址），这里必须返回 0
+         * 交给表达式那条路，否则调用方按 base 补 `)` 会在 `.` 上报错
+         * （内核 `pgprot_val(PAGE_KERNEL)` 就是这种形状）。 */
+        if (base > 1)
+            return 0;
+    }
+    /* 元组/单类型都能这么认：`(int, int){…}`、`(struct S){…}`、`(int){…}`
+     * ——括号里是类型、闭括号后面紧跟 `{`。 */
+    if (is_typename_tok(pa_peek(base + 1))) {
+        /* depth 从 1 起：下标 base 的那个 `(` 已经站在里面了。以前从 0 起，
+         * 闭括号一到就把 depth 数成 -1，于是 `(struct s){ ((0)) }` 里
+         * 花括号体中的括号对把 depth 拉回 0、提前 return 一个 false——
+         * 复合字面量认不出来，值被当成标量送进 const_expr，在 `{` 上
+         * 报"这里要一个常量表达式"（内核 mm/backing-dev.c 等 10 个文件
+         * 的 RB_ROOT：(struct rb_root){ ((void *)0) , }）。 */
+        int depth = 1;
+        int q = 0;
+        int comma = 0;
+
+        for (q = base + 1; q < PA_LOOK; q++) {
+            Tok *t = pa_peek(q);
+
+            if (t->kind != TK_PUNCT)
+                continue;
+            if (tok_eq(t, "(")) {
+                depth++;
+            } else if (tok_eq(t, ")")) {
+                depth--;
+                if (depth == 0) {
+                    Tok *nx = pa_peek(q + 1);
+
+                    /* 元组类型 `(int, int){…}` 不归这里管：括号里有顶层逗号
+                     * 时交回下面那段（最终返回 0），让表达式那条路去建元组
+                     * 字面量——这里只会 parse 一个类型名，碰到逗号就散架。 */
+                    if (comma)
+                        return 0;
+                    return nx->kind == TK_PUNCT && TOK_EQ(nx, "{");
+                }
+            } else if (tok_eq(t, ",") && depth == 1) {
+                comma = 1;
+            }
+        }
+    }
+    while (i < 3 && pa_peek(i)->kind == TK_PUNCT && tok_eq(pa_peek(i), "("))
+        i++;
+    while (i < 5 && tykw_is_qual(pa_peek(i)))
+        i++;
+    /* `(__typeof(expr)*){0}`：typeof 自己带一层括号，先把它整段跳过去 */
+    if (TOK_EQ(pa_peek(i), "typeof") || TOK_EQ(pa_peek(i), "__typeof")
+        || TOK_EQ(pa_peek(i), "__typeof__")) {
+        int depth = 0;
+
+        i++;
+        while (i < 40 && pa_peek(i)->kind != TK_EOF) {
+            if (pa_peek(i)->kind == TK_PUNCT && tok_eq(pa_peek(i), "("))
+                depth++;
+            else if (pa_peek(i)->kind == TK_PUNCT && tok_eq(pa_peek(i), ")")) {
+                depth--;
+                if (depth == 0) {
+                    i++;
+                    break;
+                }
+            }
+            i++;
+        }
+    } else if (!is_typename_tok(pa_peek(i))) {
+        return 0;
+    } else {
+        if (TOK_EQ(pa_peek(i), "struct") || TOK_EQ(pa_peek(i), "union")
+            || TOK_EQ(pa_peek(i), "enum"))
+            i += 2;
+        else
+            i += 1;
+    }
+    while (i < 12 && pa_peek(i)->kind == TK_PUNCT && TOK_EQ(pa_peek(i), "*"))
+        i++;
+    if (!(pa_peek(i)->kind == TK_PUNCT && tok_eq(pa_peek(i), ")")))
+        return 0;
+    i++;
+    while (i < 14 && pa_peek(i)->kind == TK_PUNCT && tok_eq(pa_peek(i), ")"))
+        i++;
+    return pa_peek(i)->kind == TK_PUNCT && TOK_EQ(pa_peek(i), "{");
+}
+
+/* 吃掉 `(T)` 前缀，停在 `{` 上；返回多出来的左括号个数（收尾要补上 `)`）。
+ * `ty_out` 非空时把 `(T)` 里的类型（含 `*` / `[N]` 这类声明符）一起带出来。 */
+static u32 pa_take_paren_type_ex(u32 *ty_out)
+{
+    u32 extra = 0;
+
+    while (pa_is_ch('(')) {
+        pa_advance();
+        extra++;
+    }
+    while (tykw_is_qual(pa_cur()))
+        pa_advance();
+    {
+        Declarator ad = {0};
+        u32 t = parse_typespec();
+
+        /* 无条件走一遍声明符：`(char[4]){…}`、`(const u8[]){…}` 的 `[4]` / `[]`
+         * 就在这一段里被吃掉。以前只在调用方要类型时才 parse_declarator，
+         * 于是 `(char[4]){ 0 }` 的类型停在 `char`、游标停在 `[`，紧跟的 `{`
+         * 就报"这里要 '{'（当前是 '['）"——内核 include/linux/seq_buf.h:29 的
+         * DECLARE_SEQ_BUF、lib/packing_test.c:28、kernel/crash_core_test.c:133
+         * 都是数组类型的复合字面量。 */
+        t = parse_declarator(t, &ad);
+        if (ty_out)
+            *ty_out = t;
+    }
+    while (pa_accept_ch(')'))
+        ;
+    return extra ? extra - 1 : 0;
+}
+
+static u32 pa_take_paren_type(void)
+{
+    return pa_take_paren_type_ex(NULL);
+}
+
+/* 零字节对象的复合字面量（`empty_s x = (empty_s){}`）：没有字节要写，跳过 */
+static int pa_skip_empty_compound(void)
+{
+    u32 ex = 0;
+
+    if (!pa_is_compound_lit())
+        return 0;
+    ex = pa_take_paren_type();
+    pa_advance();                    /* { */
+    skip_init_list();
+    pa_expect_ch('}');
+    while (ex--)
+        pa_expect_ch(')');
+    return 1;
+}
+
+/* 匿名的静态存储期复合字面量（`&(T){…}`）一处一个名字 */
+static u32 NCL_LIT;
+
+/* `&(T){ … }`：文件作用域里取复合字面量的地址。
+ *
+ * C99 6.5.2.5p5：文件作用域的复合字面量是**静态存储期**对象，所以它的存储
+ * 直接落在数据段里（语义上就是 `static T cl;` 加一次静态初始化），指针指过去
+ * 是一个常量地址。以前这里只认 `&全局` / `&函数`，见到复合字面量就报
+ * "全局地址初始化器只支持 &全局/函数"（c-testsuite single-exec/00149、00150）。
+ *
+ * 进来时游标停在 `&` 后面；返回 1 表示已经把这个初始化器整段吃干净。 */
+static int gen_glob_compound_addr(u32 data_off)
+{
+    u32 cty = 0;
+    u32 ex = 0;
+    u32 clsym = 0;
+    int have_sym = 0;
+    i64 add = 0;
+
+    if (!pa_is_compound_lit())
+        return 0;
+    /* `(char[]){"ab"}`：花括号体只有一个字符串字面量。数组长度得从字面量
+     * 长度推，数顶层逗号只会给 1（短了会写坏后面的数据）。这种形状不接，
+     * 让调用方按"指针 + 花括号"处理——它取的地址就是字面量本身，内容
+     * 与长度完全一致。 */
+    if (pa_compound_lit_str_body())
+        return 0;
+    ex = pa_take_paren_type_ex(&cty);
+    if (ty_is_array(cty)) {
+        /* 数组类型的复合字面量一律先"抓下来再放回去"：`&(int[]){1,2}` 的长度
+         * 得数一遍初始化器才知道（同 gen_one_global 里 `T x[] = {…}` 那条路）。
+         * 显式带界的 `(char[4]){ 0 }` 也走同一条——不走的话匿名对象填出来的
+         * 字节会落到外层指针槽上（实测 `static char *g = (char[4]){1,2,3,4};`
+         * 编出来 g == 0x1）。 */
+        Tok *body = NULL;
+        u32 bodycap = 0;
+        u32 ncap = body_capture(&body, &bodycap);
+        u32 n = ty_array_n(cty);
+
+        if (n == 0)
+            n = CAP_BOUND > 0 ? CAP_BOUND : 1;
+        cty = ty_array(ty_target(cty), n);
+        pa_src_push_back(body, ncap);
+    }
+    if (ty_size(cty) > 0) {
+        u32 soff = data_alloc(ty_size(cty), ty_align_of(cty));
+        char nm[40] = {0};
+        u32 n = (u32)snprintf(nm, sizeof(nm), "__c6_cl_%u", (unsigned)NCL_LIT++);
+        /* 复合字面量是 TU 内部对象：多 TU 下若都叫 __c6_cl_0 会在链接时
+         * 撞成 multiple definition（内核里 include/linux/seq_buf.h 的
+         * DECLARE_SEQ_BUF 等大量头文件宏都会生成它）。按 static 规则给
+         * 发射名加 $TU 后缀并标记为 STB_LOCAL。 */
+        const char *clnm = tu_static_name(nm);
+        u32 sym = x64_data_sym(&X64, arena_strndup(&A_main, clnm, strlen(clnm)), ELF_HDR + soff);
+        X64.sym[sym].is_static = 1;
+
+        /* 复合字面量经常嵌在别的花括号初始化器里（内核 include/linux/seq_buf.h:29
+         * 的 `DECLARE_SEQ_BUF` 就是顶层 `struct seq_buf s = { .buffer =
+         * (char[SIZE]){0}, .size = SIZE }`）。这一趟会重建叶子表 LF_*，而外层
+         * 正在遍历同一张表——所以 gen_glob_braced_new 自己进来先快照、出去还原。 */
+        gen_glob_braced_new(soff, cty, 0);
+        clsym = sym;
+        have_sym = 1;
+    } else {
+        /* 零字节对象（`&(empty_s){}`）：没有字节要写 */
+        pa_advance();                    /* { */
+        skip_init_list();
+        pa_expect_ch('}');
+    }
+    while (ex--)
+        pa_expect_ch(')');
+
+    /* 复合字面量后面常跟下标/成员链：`&((struct T[]){…})[0].m` ——内核
+     * i915_pmu.c 的 `I915_PMU_FORMAT_ATTR` 就是 `&((struct i915_str_attribute[]){
+     * …})[0].attr.attr`。地址是匿名对象基址加常量偏移（C99 6.6p9）。以前这里
+     * 只吃复合字面量本体，留下 `[0].attr.attr`，调用方看到悬空 token 报
+     * "这里要 '}' / 顶层声明缺名字"。偏移与 glob_addr_parse 的成员链同口径。 */
+    if (have_sym) {
+        u32 cur = cty;
+        int saved = CONST_NOREF;
+
+        CONST_NOREF = 1;
+        while (pa_is_ch('[') || pa_is_ch('.')) {
+            if (pa_accept_ch('[')) {
+                i64 idx = const_expr();
+                u32 et = ty_is_array(cur) ? ty_target(cur) : 0;
+
+                pa_expect_ch(']');
+                if (!et)
+                    break;
+                add += idx * (i64)ty_size(et);
+                cur = et;
+            } else if (pa_accept_ch('.')) {
+                Tok *mt = pa_cur();
+                u32 mty = 0, moff = 0;
+
+                if (mt->kind != TK_IDENT || !ty_is_agg(cur)
+                    || !agg_find_promoted(cur, tok_data(mt), mt->len, &mty, &moff))
+                    break;
+                pa_advance();
+                add += (i64)moff;
+                cur = mty;
+            } else {
+                break;
+            }
+        }
+        CONST_NOREF = saved;
+        data_fixup_add_ex(data_off, clsym, add);
+    }
+    return 1;
+}
+
+/* ---------- 全局初始化器里的地址常量（C99 6.6p7 / 6.6p9）----------
+ * 静态初始化的指针只允许两种东西：空指针常量，和**地址常量**——一个全局
+ * 对象或函数的地址加一个整数常量偏移。以前这里只认 `&g` / `&f` / `g` 三种
+ * 裸形式，`A + 2`、`&g.m`、`&g[i]`、`&g.a.b[2].c` 全掉进"全局地址初始化器只
+ * 支持 &全局/函数"那条诊断（标准要求支持，gcc/clang 也都支持）。
+ *
+ * 读出来的东西化成 (符号, 字节加数) 一对，落成一条**带加数**的数据段重定位
+ * （data_fixup_add_ex）：native / C99 / LLVM 三个后端都按这一份记录回填地址，
+ * 所以这段逻辑只写一遍，后端只在"算最终地址"那一行加个加数。
+ *
+ * "看"和"吃"故意分成两步：这个判断挂在"指针类型的全局初始化器"那条通用路上，
+ * 凡是不长成地址常量的（`0`、字符串、复合字面量、`&&label`…）都得原样退回去
+ * 让别的分支处理。glob_addr_start() 只看不吃，返回 0 时游标必须原地不动。 */
+typedef struct GlobAddr {
+    u32 sym;      /* ELF 符号下标 */
+    i64 add;      /* 字节加数：成员偏移 + 常量下标 × 元素大小 */
+    u32 pty;      /* 结果指针指向的类型（指针算术按它缩放） */
+    int has_pty;  /* 0 = 函数指针/普通全局变量：不能再做指针算术 */
+} GlobAddr;
+
+/* 前瞻：当前位置是不是"地址常量"的开头？**不吃 token**。
+ * `amp` = 前面的 `&` 已经被吃掉了。
+ * 返回 0 = 不是（调用点必须按别的东西解释这个初始化器）；
+ *      1 = 名字开头；2 = 整数在左的 `2 + A`。 */
+static int glob_addr_start(int amp)
+{
+    Tok *t = pa_cur();
+    Sym *s = NULL;
+
+    if (!amp && t && t->kind == TK_NUM) {
+        /* `2 + A`：整数在左。标准 6.6p9 的字面是"地址常量 + 整数常量"，
+         * 但加法交换律下 gcc/clang 都收这个顺序，我们照收——以前它会掉进
+         * 常量表达式求值，把数组名当符号下标算，静默编出一个野指针。
+         * 左边只认**单个整数字面量**：`(2*3) + A` 这种要真求值，留给常量
+         * 表达式那条路。 */
+        Tok *op = pa_peek(1);
+        Tok *id = pa_peek(2);
+        Sym *is = NULL;
+
+        if (!(op->kind == TK_PUNCT && tok_eq(op, "+")))
+            return 0;
+        if (id->kind != TK_IDENT)
+            return 0;
+        is = sym_find(tok_data(id), id->len);
+        if (!is || is->kind != SC_GLOBAL || is->is_tls || !ty_is_array(is->type))
+            return 0;
+        return 2;
+    }
+    /* `&(name)` / `&(name).entry` / `&(name[2])`：名字外面套了成组的括号。
+     * 这里只做前瞻（游标不动），真正跳过左括号、关掉右括号的是
+     * glob_addr_parse() 里那个 grp 计数。内核里这几种写法很常见——
+     *     ASSERT_STATIC_STORAGE(name) → static typeof(name) * const … = &(name)
+     *     __WORK_INITIALIZER(n, f)    → { .entry = { &(n).entry, &(n).entry }, … }
+     * 不认就报"全局地址初始化器只支持 &全局/函数"（15 个文件）。 */
+    if (amp && t && t->kind == TK_PUNCT && TOK_EQ(t, "(")) {
+        u32 q = 1;
+
+        /* 括号可以连着套：`&((n).work).entry`（workqueue.h 的
+         * __DELAYED_WORK_INITIALIZER 把 n 换成 `(n).work` 就是这个形状），
+         * 所以把开头这一串 `(` 全数过去，看后面是不是名字。 */
+        while (pa_peek(q) && pa_peek(q)->kind == TK_PUNCT && TOK_EQ(pa_peek(q), "("))
+            q++;
+        if (pa_peek(q) && pa_peek(q)->kind == TK_IDENT)
+            return 1;
+    }
+    if (!(t && t->kind == TK_IDENT))
+        return 0;
+    s = sym_find(tok_data(t), t->len);
+    if (!s || !(s->kind == SC_GLOBAL || s->is_func))
+        /* `&局部变量` / `&this.that`：交给 glob_addr_parse 报准确诊断 */
+        return amp;
+    if (amp)
+        return 1;
+    /* 没有 `&`：只有数组名和函数名会**退化**成地址常量。后面跟着 `[`/`.`/
+     * `->`/`(` 时那是取值或调用（`A[2]` 是元素的值，不是地址），不是地址
+     * 常量。必须在这里就拦住：常量求值对全局变量的名字是宽容的（见
+     * CONST_NOREF 那段注释），放它过去会变成"静默拿 &A 当地址"的错码。 */
+    if (pa_is_ch('[') || pa_is_ch('.') || pa_is_punct("->") || pa_is_ch('('))
+        return 3;
+    if (pa_is_ch('+') || pa_is_ch('-'))
+        /* `A + 2` 是数组退化后的指针算术；`q + 2`（q 是普通全局变量）不是
+         * 常量，函数名加偏移更是无意义——都留给下面报错。 */
+        return s->is_func || ty_is_array(s->type);
+    return 1;
+}
+
+/* 报完错把这个初始化器剩下的 token 吃掉。不清理的话，`&q->x;` 里的 `->x`
+ * 会漏到声明解析器手上，一条真错后面跟着二十条"顶层声明缺名字"的假错。 */
+static void glob_addr_skip_rest(void)
+{
+    int depth = 0;
+
+    for (;;) {
+        Tok *t = pa_cur();
+
+        if (t->kind == TK_EOF)
+            return;
+        if (t->kind == TK_PUNCT) {
+            if (TOK_EQ(t, "(") || TOK_EQ(t, "[") || TOK_EQ(t, "{")) {
+                depth++;
+            } else if (TOK_EQ(t, ")") || TOK_EQ(t, "]") || TOK_EQ(t, "}")) {
+                if (depth == 0)
+                    return;                /* 收尾的括号留给外层 */
+                depth--;
+            } else if (depth == 0 && (TOK_EQ(t, ",") || TOK_EQ(t, ";"))) {
+                return;                    /* 到下一个初始化器/声明结尾了 */
+            }
+        }
+        pa_advance();
+    }
+}
+
+/* 真读一遍：吃掉整段地址常量，记一条带加数的重定位。
+ * 读不动的（非常量下标、`->`、`&局部变量`）就地报准确诊断、丢掉尾巴后返回，
+ * 调用点直接结束这个初始化器——不再往下掉到"常量表达式"那条路上二次报错。 */
+static void glob_addr_parse(u32 data_off, int amp, int num_first, int pclose)
+{
+    Tok *t = pa_cur();
+    Sym *s = NULL;
+    GlobAddr ga = {0, 0, 0, 0};
+    u32 ty = 0;
+    i64 lead = 0;      /* `2 + A` 里左边那个整数 */
+    int grp = 0;       /* 名字外面套了几层成组的括号（`&(name).entry`） */
+
+    /* 偏移必须是整数常量表达式：这一段里 const_primary 见到全局变量就报错 */
+    CONST_NOREF = 1;
+    if (num_first && t && t->kind == TK_NUM) {
+        lead = (i64)int_lit_val(tok_data(t), t->len);
+        pa_advance();                    /* 整数 */
+        pa_advance();                    /* `+`（glob_addr_start 已经验过） */
+        t = pa_cur();
+    }
+    /* 名字外面可以套成组的括号：`&(name)`、`&(name).entry`、`&(name[2])`。
+     * 内核里这两种写法到处都是——
+     *     LIST_HEAD_INIT(name)        → { &(name), &(name) }
+     *     __WORK_INITIALIZER(n, f)    → { .entry = { &(n).entry, &(n).entry }, … }
+     *     ASSERT_STATIC_STORAGE(name) → static typeof(name) * const … = &(name)
+     * 不认括号就报"全局地址初始化器只支持 &全局/函数"（15 个文件）或者
+     * "这里要 '}'（当前是 '.'）"（括号被当成一个完整初始化器吃掉，后面的
+     * `.entry` 没人接）。先记下开了几层，名字消费掉以后再逐个关掉。 */
+    while (pa_is_ch('(')) {
+        pa_advance();
+        grp++;
+    }
+    t = pa_cur();
+    if (!(t && t->kind == TK_IDENT)) {
+        pa_error("全局地址初始化器只支持 &全局/函数");
+        goto bad;
+    }
+    s = sym_find(tok_data(t), t->len);
+    if (!s || !(s->kind == SC_GLOBAL || s->is_func)) {
+        pa_error("'&%.*s' 不是地址常量：只有全局对象、函数的地址（可以带常量"
+                 "下标/成员偏移）能用在静态初始化里",
+                 (int)t->len, tok_data(t));
+        goto bad;
+    }
+    if (s->is_tls) {
+        pa_error("'%.*s' 是 __thread 变量：线程局部量的地址要运行期才算",
+                 (int)t->len, tok_data(t));
+        goto bad;
+    }
+    ga.sym = addr_sym_of(s);
+    ty = s->type;
+    pa_advance();
+    /* 关掉包住名字的成组括号。两处来源：这里自己跳过的左括号（grp），
+     * 以及调用方为了绕开"强转 vs 成组括号"的判别先剥掉的那几层（pclose，
+     * 见 gen_glob_obj / 标量初始化器那两处）。不关掉的话后面的 `.成员`
+     * 链会被 `)` 挡住——`&(n).entry` 就成了"只取到 n"，报
+     * "这里要 '}'（当前是 '.'）"。 */
+    while (grp > 0 && pa_accept_ch(')'))
+        grp--;
+    while (pclose > 0 && pa_accept_ch(')'))
+        pclose--;
+    if (amp) {
+        /* `&obj` 指向对象本身，然后可以逐段走 `.成员` / `[常量]` */
+        ga.pty = ty;
+        ga.has_pty = 1;
+        for (;;) {
+            if (pa_accept_ch('[')) {
+                i64 k = const_expr();
+                i64 esz = 0;
+
+                pa_expect_ch(']');
+                if (!ty_is_array(ga.pty)) {
+                    pa_error("地址常量里的下标只能用在数组上；指针变量的值是运行期"
+                             "的，不是地址常量");
+                    goto bad;
+                }
+                esz = (i64)ty_size(ty_target(ga.pty));
+                ga.add += k * esz;
+                ga.pty = ty_target(ga.pty);
+            } else if (pa_accept_ch('.')) {
+                Tok *mt = pa_cur();
+                u32 mty = 0;
+                u32 moff = 0;
+
+                if (mt->kind != TK_IDENT || !ty_is_agg(ga.pty)
+                    || !agg_find_promoted(ga.pty, tok_data(mt), mt->len, &mty, &moff)) {
+                    pa_error("'%.*s' 不是这个结构体/联合体的成员", (int)mt->len,
+                             tok_data(mt));
+                    goto bad;
+                }
+                if (AGG_FOUND_BITS != 0) {
+                    pa_error("位域没有地址（C99 6.5.3.2p1）");
+                    goto bad;
+                }
+                pa_advance();
+                ga.add += (i64)moff;
+                ga.pty = mty;
+            } else if (pa_is_punct("->")) {
+                pa_error("'->' 要先读出运行期的指针值，不是地址常量；静态初始化里"
+                         "请写成 '&对象.成员'");
+                goto bad;
+            } else if (pa_is_ch(')') && (grp > 0 || pclose > 0)) {
+                /* 成组括号的右半边，且**还没关完**：括号和成员是交错嵌套的。
+                 * 内核 include/linux/workqueue.h:249 的
+                 *     __DELAYED_WORK_INITIALIZER(n, f, t) → .work = __WORK_INITIALIZER((n).work, (f))
+                 * 展开出来就是 `&((n).work).entry`：关一层 `)`、走一格
+                 * `.work`、再关一层 `)`、再走 `.entry`。以前这里是 break，
+                 * 剩下的 `)` 留在流里，后面一路"这里要 ')' / '}'"。 */
+                pa_advance();
+                if (grp > 0)
+                    grp--;
+                else
+                    pclose--;
+            } else {
+                break;
+            }
+        }
+    } else if (pa_is_ch('.') && ty_is_agg(ty)) {
+        /* 基对象是全局量、后面跟着**成员链**、最后一段是数组：数组退化成指向
+         * 首元素的指针，那是合法的地址常量（C99 6.6p9）。内核里到处都是——
+         *     .fdt          = &init_files.fdtab,
+         *     .close_on_exec= init_files.close_on_exec_init,   （自引用）
+         *     .data         = fontdata_8x16.data
+         * 以前这里一律报"取的是运行期的值"，fs/file.c、kernel/utsname_sysctl.c、
+         * lib/fonts/font_8x16.c 都栽在这上面。不是数组就还是运行期的值。 */
+        ga.pty = ty;
+        ga.has_pty = 1;
+        for (;;) {
+            if (pa_accept_ch('.')) {
+                Tok *mt = pa_cur();
+                u32 mty = 0;
+                u32 moff = 0;
+
+                if (mt->kind != TK_IDENT || !ty_is_agg(ga.pty)
+                    || !agg_find_promoted(ga.pty, tok_data(mt), mt->len, &mty, &moff)) {
+                    pa_error("'%.*s' 不是这个结构体/联合体的成员", (int)mt->len,
+                             tok_data(mt));
+                    goto bad;
+                }
+                if (AGG_FOUND_BITS != 0) {
+                    pa_error("位域没有地址（C99 6.5.3.2p1）");
+                    goto bad;
+                }
+                pa_advance();
+                ga.add += (i64)moff;
+                ga.pty = mty;
+            } else {
+                break;
+            }
+        }
+        if (!ty_is_array(ga.pty)) {
+            pa_error("'%.*s' 取的是运行期的值，不是地址常量：静态初始化的指针只能"
+                     "是全局对象/函数的地址加常量偏移（要地址请写 '&…'）",
+                     (int)t->len, tok_data(t));
+            goto bad;
+        }
+        ga.pty = ty_target(ga.pty);
+        ga.has_pty = 1;
+    } else if (pa_is_ch('[') || pa_is_ch('.') || pa_is_punct("->") || pa_is_ch('(')) {
+        /* `int *p = A[2];` / `s.m` / `f()`：取到的是运行期的值 */
+        pa_error("'%.*s' 取的是运行期的值，不是地址常量：静态初始化的指针只能"
+                 "是全局对象/函数的地址加常量偏移（要地址请写 '&…'）",
+                 (int)t->len, tok_data(t));
+        goto bad;
+    } else if (s->is_func) {
+        ga.has_pty = 0;                    /* 函数指针：谈不上缩放 */
+    } else if (ty_is_array(ty)) {
+        ga.pty = ty_target(ty);            /* 数组名退化：指向元素 */
+        ga.has_pty = 1;
+    } else {
+        /* 普通全局变量：历史上就当"这个符号的地址"落地（加数只能是 0，
+         * glob_addr_start 已经保证后面没有 `+`/`-`）。 */
+        ga.has_pty = 0;
+    }
+    /* 指针算术：`A + 2`、`&A[4] - 1`，只认整数常量（标准口径） */
+    if (num_first && ga.has_pty)
+        ga.add += lead * (i64)ty_size(ga.pty);   /* `2 + A` 里前置的那个整数 */
+    while (pa_is_ch('+') || pa_is_ch('-')) {
+        int neg = pa_is_ch('-');
+        i64 k = 0;
+        i64 esz = 0;
+
+        if (!ga.has_pty) {
+            pa_error("全局初始化器里的指针算术只支持数组名/对象地址加减常量");
+            goto bad;
+        }
+        pa_advance();
+        k = const_expr();
+        esz = (i64)ty_size(ga.pty);
+        ga.add += neg ? -(k * esz) : (k * esz);
+    }
+    CONST_NOREF = 0;
+    data_fixup_add_ex(data_off, ga.sym, ga.add);
+    return;
+bad:
+    CONST_NOREF = 0;
+    glob_addr_skip_rest();
+}
+
+/* 当前游标在 `&`（或前面的成组括号）：判断后面是不是 `((T *)0)->member`
+ * 这种 offsetof 形状，而不是 `((T[]){…})` 复合字面量。纯前瞻、不吃 token。
+ * 两者前缀都是 `& ( ( typename`，区别在类型闭括号之后：offsetof 是
+ * `0 ) -> | .`，复合字面量是 `{`；前瞻窗口里谁先出现就判谁。 */
+static int pa_is_offsetof_ahead(int start)
+{
+    int q = 0;
+
+    for (q = start; q < PA_LOOK - 1 && pa_peek(q); q++) {
+        Tok *t = pa_peek(q);
+
+        if (t->kind == TK_PUNCT && TOK_EQ(t, "{"))
+            return 0;                       /* 复合字面量 */
+        if (t->kind == TK_PUNCT && (TOK_EQ(t, "->") || tok_eq(t, ".")))
+            return 1;                       /* 成员链 = offsetof */
+    }
+    return 0;
+}
+
+/* `("n")` / `(("n"))`：括号里只包着一个字符串字面量。返回括号层数（不是这种
+ * 形状就是 0），纯前瞻、只读。
+ * `const char *p = ("n");` 以前 `(` 直接落到常量表达式求值里，报"这里要一个
+ * 常量表达式"——内核 arch/x86/kernel/smp.c、cpu/mce/amd.c、fs/proc/*.c 等
+ * 8 个文件栽在这上面（register_nmi_handler 之类把字符串当宏实参传，展开出来
+ * 就是 `.name = ("smp_stop")`）。 */
+static u32 pa_str_paren_depth(void)
+{
+    u32 k = 0;
+    u32 depth = 0;
+
+    while (pa_peek(k)->kind == TK_PUNCT && TOK_EQ(pa_peek(k), "(")) {
+        k++;
+        depth++;
+    }
+    if (depth == 0 || pa_peek(k)->kind != TK_STR)
+        return 0;
+    /* 相邻字符串字面量在翻译阶段拼成一个：`("system." "sockprotoname")`
+     * （内核 net/socket.c 的 XATTR_NAME_SOCKPROTONAME）。老实现只跳过一个
+     * TK_STR 就去找 `)`，第二个串让它返回 0，值掉进常量表达式报
+     * "这里要一个常量表达式"。把紧挨着的 TK_STR 全跳过去。 */
+    while (pa_peek(k)->kind == TK_STR)
+        k++;
+    {
+        u32 d = depth;
+
+        while (d-- > 0) {
+            if (!(pa_peek(k)->kind == TK_PUNCT && TOK_EQ(pa_peek(k), ")")))
+                return 0;
+            k++;
+        }
+    }
+    return depth;
+}
+
+static void gen_glob_obj(u32 goff, u32 ty, u32 off)
+{
+    if (ty_size(ty) == 0 && pa_skip_empty_compound())
+        return;
+    /* 文件作用域的切片不能拿数组/指针直接初始化：`{ data, len }` 里那个 len
+     * 得是编译期常量，而从数组推不出来（`extern int ext[]` 更是没有长度）——
+     * 写 `int[:] g = a;` 只会静默变成两个 0
+     * （tests/errors/slice.c6 的 test_file_scope_array / test_unknown_length）。 */
+    /* 静态存储期的闭包只能用 NULL 起步：闭包对象是运行期现开的
+     * （tests/errors/closure_convert.c6 的 test_static / test_static_local）。 */
+    if (ty_is_closure(ty, NULL) && !pa_is_ch('{') && in_c6_tu()) {
+        Tok *t0 = pa_cur();
+
+        if (!(t0 && ((t0->kind == TK_NUM && tok_data(t0)[0] == '0')
+                     || (t0->kind == TK_IDENT
+                         && (TOK_EQ(t0, "NULL") || TOK_EQ(t0, "nullptr"))))))
+            pa_error("a closure is not a constant expression: initialize it at run "
+                     "time ('NULL' is fine at file scope)");
+    }
+    if (ty_is_slice(ty) && !pa_is_ch('{') && in_c6_tu()) {
+        pa_error("a slice cannot be initialized from an array in a static "
+                 "initializer; use '{ data, len }'");
+    }
+    /* `void *p = &&label`：计算 goto 的标号地址，布局后回填 */
+    if (ty_is_ptr(ty) && pa_is_punct("&&") && pa_peek(1)->kind == TK_IDENT) {
+        u32 l = goto_label(tok_data(pa_peek(1)), pa_peek(1)->len);
+
+        pa_advance();
+        pa_advance();
+        code_lbl_fixup_add(goff + off, x64_cur_fnseq(&X64), l);
+        return;
+    }
+    /* `int *p = (int[]){1,2,3};`：文件作用域的复合字面量是静态存储期对象，
+     * 指针初始化器要的是它的**地址**，不是把花括号体按目标类型摊进指针槽。
+     * 以前这里不看复合字面量自己的类型，直接 `gen_glob_braced_new(goff, ty)`
+     * 摊平，于是 `static int *p = (int[]){ 1, 2, 3 };` 编出来 p == 1（读 p[0]
+     * 段错误）。内核 include/linux/seq_buf.h:29 的 DECLARE_SEQ_BUF 就是
+     * `.buffer = (char[SIZE]){ 0 }`。 */
+    if (ty_is_ptr(ty) && gen_glob_compound_addr(goff + off))
+        return;
+    if (pa_is_compound_lit()) {
+        u32 ex = pa_take_paren_type();
+
+        gen_glob_braced_new(goff, ty, off);
+        while (ex--)
+            pa_expect_ch(')');
+        return;
+    }
+    /* 标量上的花括号（`(int){5}` / `{ {5} }`）：剥一层再走标量那条路 */
+    if (!ty_is_agg(ty) && !ty_is_array(ty) && pa_is_ch('{')) {
+        pa_advance();
+        gen_glob_obj(goff, ty, off);
+        while (!pa_is_ch('}') && pa_cur()->kind != TK_EOF) {
+            if (!pa_accept_ch(','))
+                break;
+            if (pa_is_ch('}'))
+                break;
+            init_skip_value();
+        }
+        pa_expect_ch('}');
+        return;
+    }
+    /* 复数：`static double _Complex g = 2.0;`（C99 6.7.8p13 允许拿实数初始化
+     * 复数对象）。实部按分量类型落到数据段，虚部是数据段本来就有的 0。
+     * 不能走下面"聚合只填第一个成员"那条通用路：它按标量常量的**整数字面量**
+     * 落盘，`2.0` 会变成 9.88e-324。 */
+    if (ty_is_cplx(ty) && !pa_is_ch('{')) {
+        gen_glob_obj(goff, cplx_comp(ty), off);
+        return;
+    }
+    if (ty_is_agg(ty) || ty_is_array(ty)) {
+        if (pa_is_ch('{')) {
+            gen_glob_braced_new(goff, ty, off);
+            return;
+        }
+        if (ty_is_array(ty) && pa_cur()->kind == TK_STR) {
+            u32 n = (u32)(pa_cur()->len > 1 ? pa_cur()->len - 1 : 1);
+            u32 so = str_lit_data();
+            u32 k = 0;
+            u32 room = ty_size(ty);
+
+            /* 注意这里 `n` 是源 token 的字符数，对宽字面量（`L"…"`）不等于
+             * 字节数，所以**不能**照着 room 清零再拷 n 字节（97_utf8 就是这么
+             * 被弄坏的）。数据段本身是零，保持原来的行为。 */
+            for (k = 0; k < n && k < room; k++)
+                DATA_IMG.p[goff + off + k] = DATA_IMG.p[so + k];
+            return;      /* str_lit_data 已经把 token 吃掉了 */
+        }
+        {
+            u32 et = ty_is_array(ty) ? ty_target(ty) : 0;
+            u32 eo = 0;
+
+            if (!ty_is_array(ty)) {
+                if (ty_member_n(ty) == 0) {
+                    /* 零字节的聚合当初始化目标：有些结构体在某些配置下就是
+                     * 空的（内核 include/linux/userfaultfd_k.h 的
+                     * `struct vm_userfaultfd_ctx {}`），拿它初始化没有字节要
+                     * 写，把初始化器跳过就行（gcc 一直接受
+                     * `struct empty x = {};` 和 `= 另一个 empty 对象`）。 */
+                    init_skip_expr();
+                    return;
+                }
+                et = ty_member(ty, 0);
+                eo = ty_member_off(ty, 0);
+            }
+
+            gen_glob_obj(goff, et, off + eo);
+            return;
+        }
+    }
+    if (ty_is_ptr(ty) && pa_is_ch('(')) {
+        u32 d = pa_str_paren_depth();
+
+        if (d > 0) {
+            u32 so = 0;
+            u32 j = 0;
+
+            for (j = 0; j < d; j++)
+                pa_advance();          /* 左边的分组括号 */
+            so = str_lit_data();
+            glob_store(goff, off, ty, (u64)DATA_VA(so));
+            for (j = 0; j < d; j++)
+                pa_expect_ch(')');
+            return;
+        }
+    }
+    if (ty_is_ptr(ty) && pa_cur()->kind == TK_STR) {
+        u32 so = str_lit_data();
+        u64 va = (u64)DATA_VA(so);
+
+        glob_store(goff, off, ty, va);
+        return;      /* str_lit_data 已经把 token 吃掉了 */
+    }
+    /* 浮点成员：字面量或整型常量都要转成 IEEE-754 的位模式再落地，
+     * `struct { double a; } g = { 1 };` 以前把整数 1 的字节直接写进去，
+     * 读出来是 5e-324 这种鬼值（131_return_struct_in_reg 就是这样）。 */
+    /* 全局聚合里的**地址常量**：`{ sys_one, &g, tab }`。
+     * 以前这条路只认数字/浮点，函数名和全局符号名落进去就是 0——静态函数
+     * 指针表整张都是空的（tcc 的 90_struct-init 正是这么崩的）。
+     * `&g.m` / `&g[i]` / `A + 2` 这类带偏移的形式由 glob_addr_parse 统一处理。 */
+    if (ty_is_ptr(ty)) {
+        int amp = 0;
+        int ak = 0;
+        u32 amp_paren = 0;
+
+
+
+        /* 剥掉外面那层**标量强制转换**再认地址常量：`(void *)(uintptr_t)&sym`
+         * 是内核 EXPORT_SYMBOL 的标准写法（include/linux/compiler.h 的
+         * __ADDRESSABLE），值的含义和裸 `&sym` 完全一样。不剥的话它落到
+         * 下面的常量表达式求值里，撞"常量表达式里只支持 &((T *)0)->member
+         * 形式的取地址"——lib/string.c 每个 EXPORT_SYMBOL 一条，实测 21 条。
+         *
+         * 只剥 `(` 类型名 `)` 这一种形态，且要求后面**不是** `(`：
+         * `(int(*)(void))f` 这种是复合字面量/调用，不归这里管。
+         *
+         * 另外还要剥**纯粹的括号分组**：`((void *)&sysctl_vals[0])` 这种
+         * 多套一层括号的写法。判定用纯前瞻——见 gen_glob_obj 开头的
+         * glob_wrapped_whole()。 */
+        for (;;) {
+            u32 k = 1;
+            u32 skip = 0;
+
+            if (!pa_is_ch('(') || !is_typename_tok(pa_peek(k)))
+                break;
+            k++;
+            /* 吃到类型说明符结束：`void`、`unsigned long`、`void const`、
+             * `struct foo`、`void *` 都得整段过掉。这里只做形状判断，
+             * 类型本身不影响结果（cast 到指针/整数都一样）。 */
+            while (pa_peek(k)->kind == TK_IDENT
+                   && is_typename_tok(pa_peek(k)))
+                k++;
+            if (pa_peek(k - 1)->kind == TK_IDENT
+                && (TOK_EQ(pa_peek(k - 1), "struct")
+                    || TOK_EQ(pa_peek(k - 1), "union")
+                    || TOK_EQ(pa_peek(k - 1), "enum"))
+                && pa_peek(k)->kind == TK_IDENT)
+                k++;
+            while ((pa_peek(k)->kind == TK_IDENT && tykw_is_qual(pa_peek(k)))
+                   || (pa_peek(k)->kind == TK_PUNCT
+                       && TOK_EQ(pa_peek(k), "*")))
+                k++;
+            if (!(pa_peek(k)->kind == TK_PUNCT && TOK_EQ(pa_peek(k), ")")))
+                break;
+            /* 后面紧跟 `(`：可能是**又一层** cast（`(void *)(unsigned long)&x`，
+             * 内核 EXPORT_SYMBOL 正是两层），也可能是调用/复合字面量。看那个
+             * `(` 里面是不是类型名来分辨。`{` 一定是复合字面量，直接放行。 */
+            if (pa_peek(k + 1)->kind == TK_PUNCT
+                && TOK_EQ(pa_peek(k + 1), "{"))
+                break;
+            if (pa_peek(k + 1)->kind == TK_PUNCT
+                && TOK_EQ(pa_peek(k + 1), "(")
+                && !is_typename_tok(pa_peek(k + 2))
+                /* `(unsigned long)(&a[1])`：强转后面跟着**成组括号里的取值
+                 * 表达式**，不是调用/复合字面量（`&` 不可能是类型名）。 */
+                && !(pa_peek(k + 2)->kind == TK_PUNCT && TOK_EQ(pa_peek(k + 2), "&")))
+                break;
+            /* 只按**前瞻算好的个数**跳过，不调 parse_typename()：
+             * 那个函数会把后面的表达式一起吞掉（实测：
+             * `(void *)&target` 里的 `&target` 被吃掉，于是 amp=0，
+             * 初始化器整段消失）。 */
+            skip = k + 1;
+            while (skip-- > 0)
+                pa_advance();
+        }
+        /* `(&name… )`：整条地址常量外面套了成组括号（`void *x = (&a[1]);`）。
+         * 上面那个 `&(name)` 的括号在 `&` **后面**，这里反过来在前。不剥的话
+         * `pa_accept_ch('&')` 看不见 `&`（游标还停在 `(` 上），整条掉进常量
+         * 表达式求值，报"这里要 ')'（当前是 '['"。
+         *
+         * 只认"括号里紧接着 `&` 一个名字"的形状，别的（`(x) + 1`、
+         * `((void *)&x)` 之类）原样放过去。 */
+        for (;;) {
+            u32 k0 = 0;
+
+            while (pa_peek(k0)->kind == TK_PUNCT && TOK_EQ(pa_peek(k0), "("))
+                k0++;
+            if (k0 == 0 || !(pa_peek(k0)->kind == TK_PUNCT && TOK_EQ(pa_peek(k0), "&")))
+                break;
+            /* `&` 后面要么是名字（`(&name)`），要么是复合字面量
+             * `(&(const struct T){…})`（内核 HWMON_CHANNEL_INFO 宏展开后
+             * 正是这种：外层括号里 & 后跟 `(`，老判断只认 TK_IDENT，
+             * 外括号不剥、amp 看不到 &，3 个 hwmon TU 编不过）。两者都剥。 */
+            if (pa_peek(k0 + 1)->kind != TK_IDENT
+                && !(pa_peek(k0 + 1)->kind == TK_PUNCT && TOK_EQ(pa_peek(k0 + 1), "(")))
+                break;
+            pa_advance();          /* 一层 `(` */
+            amp_paren++;
+        }
+        /* `&((T *)0)->m` / `&((T *)0)->a[i]`：经典 offsetof 写法，值就是成员
+         * 偏移（整数常量）。内核 net/core/neighbour.c 的
+         * NEIGH_PARMS_DATA_OFFSET(index) = &((struct neigh_parms *)0)->data[index]
+         * 正是这种。const_unary 的 `&` 分支本来就完整支持这个形状（含常量下标），
+         * 但下面 glob_addr_start 会把第二层 `(` 后的 `struct`（关键字词法上是
+         * TK_IDENT）当成全局符号名，落进 glob_addr_parse 报 "'&struct' 不是地址
+         * 常量"。在 `&` 被吃掉之前就把整条交给常量求值器。 */
+        if (pa_is_ch('&') && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+            && TOK_EQ(pa_peek(1), "(") && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT
+            && TOK_EQ(pa_peek(2), "(") && pa_peek(3) && is_typename_tok(pa_peek(3))
+            && pa_is_offsetof_ahead(3)) {
+            i64 offv = const_expr();
+
+            glob_store(goff, off, ty, (u64)offv);
+            /* 宏可能把整条地址括起来 `( &((T *)0)->m[i] )`：上面那段
+             * `(&name…)`  stripping 已经记在 amp_paren，这里补吃右括号。 */
+            while (amp_paren > 0 && pa_is_ch(')')) {
+                pa_advance();
+                amp_paren--;
+            }
+            amp_paren = 0;
+            return;
+        }
+        amp = pa_accept_ch('&');
+        /* `&(name)`：取的是**自己**。内核 include/linux/list.h:27 的
+         *     #define LIST_HEAD_INIT(name) { &(name), &(name) }
+         * 展开后是 `static struct list_head x = { &(x), &(x) };`——
+         * 完全合法的自引用静态初始化（gcc 一直支持）。多出来的那对括号
+         * 让 glob_addr_start 只看见 `(`，直接落到"只支持 &全局/函数"。
+         *
+         * 这里把 `(` 剥掉，数量记在 amp_paren，值解析完再补右括号。 */
+        {
+            u32 pd = 0;
+
+            for (; amp; ) {
+                u32 k = 1;
+
+                if (!pa_is_ch('(') || pa_peek(k)->kind != TK_IDENT
+                    || is_typename_tok(pa_peek(k)))
+                    break;
+                /* 括号里是 `名字 (.成员 | [常量])*`，且整体只有一层括号。`const`
+                 * 等类型关键字词法上也是 TK_IDENT，不能当成 `&(name)` 的名字——
+                 * 否则 `&(const struct T){…}` 会被错剥成 `&const`（复合字面量）。 */
+                while (pa_peek(k)->kind == TK_IDENT
+                       || (pa_peek(k)->kind == TK_PUNCT
+                           && (TOK_EQ(pa_peek(k), ".") || TOK_EQ(pa_peek(k), "[")))) {
+                    if (pa_peek(k)->kind == TK_IDENT) {
+                        k++;
+                        continue;
+                    }
+                    if (TOK_EQ(pa_peek(k), ".")) {
+                        k++;
+                        if (pa_peek(k)->kind != TK_IDENT)
+                            break;
+                        continue;
+                    }
+                    /* `[`：跳到配对 `]` */
+                    {
+                        int d2 = 0;
+
+                        while (pa_peek(k)->kind != TK_EOF) {
+                            if (TOK_EQ(pa_peek(k), "["))
+                                d2++;
+                            else if (TOK_EQ(pa_peek(k), "]")) {
+                                d2--;
+                                if (d2 == 0) {
+                                    k++;
+                                    break;
+                                }
+                            }
+                            k++;
+                        }
+                    }
+                }
+                if (!(pa_peek(k)->kind == TK_PUNCT && TOK_EQ(pa_peek(k), ")")))
+                    break;
+                pa_advance();
+                amp_paren++;
+                (void)pd;
+            }
+        }
+        if (amp && gen_glob_compound_addr(goff + off)) {
+            /* `(&(T){…})`：外层成组括号在前面剥掉了（amp_paren 记着数），
+             * 复合字面量本体吃完还得把那几个 `)` 补回去，否则下一条声明
+             * 从悬空的 `)` 开始，报"顶层声明缺名字"。普通的 `&(T){…}`
+             * amp_paren=0，这里自然空转。 */
+            while (amp_paren > 0 && pa_is_ch(')')) {
+                pa_advance();
+                amp_paren--;
+            }
+            amp_paren = 0;
+            return;
+        }
+        /* `&(*(T *)0)`：`&*` 抵消，值就是 `(T *)0` = 空指针常量。内核
+         * drivers/tty/sysrq.c 的 `sysrq_showlocks_op (*(const struct sysrq_key_op *)NULL)`
+         * 被 `&sysrq_showlocks_op` 取地址时 gcc 折叠成 NULL；老实现只认
+         * `&全局/函数`，这里报"全局地址初始化器只支持 &全局/函数"、
+         * sysrq.c 编不过。把 `& ( * (T *)0 )` 整段吃掉、存 0 即可。 */
+        if (amp && pa_is_ch('(') && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+            && TOK_EQ(pa_peek(1), "*")) {
+            i64 nullv = 0;
+
+            pa_advance();              /* ( */
+            pa_advance();              /* * */
+            nullv = const_expr();      /* (T *)0 → 0 */
+            pa_expect_ch(')');
+            glob_store(goff, off, ty, (u64)nullv);
+            return;
+        }
+        ak = glob_addr_start(amp);
+        if (ak) {
+            glob_addr_parse(goff + off, amp, ak == 2, (int)amp_paren);
+            while (amp_paren > 0 && pa_is_ch(')')) {
+                pa_advance();
+                amp_paren--;
+            }
+            amp_paren = 0;
+            return;
+        }
+        amp_paren = 0;
+        if (amp)
+            pa_error("全局地址初始化器只支持 &全局/函数");
+        /* 三元 `cond ? f1 : f2` 挑函数指针：整条是个常量表达式
+         * （内核 include/linux/debugfs.h:59 的
+         *  `.write = (__is_signed) ? debugfs_attr_write_signed : debugfs_attr_write`）。
+         * 上面那套地址常量只认单个符号，落到这里就交给通用常量求值。
+         *
+         * 注意判据用 `pa_is_ch('(')` 而**不是** `pa_is_ch('?')`：走到这里时
+         * 游标还在 `(` 上，`?` 在括号后面看不见。 */
+        if (pa_cur()->kind != TK_EOF
+            && (pa_is_ch('(') || pa_is_ch('?') || pa_is_ch('!')
+                || (pa_cur()->kind == TK_NUM)
+                /* `_Generic(…, T: 全局对象名, …)`：常量层选中分支以后值是个
+                 * **符号下标**（CONST_SYM=1），得按地址常量补重定位，不能把
+                 * 下标当整数写进数据段。内核 include/linux/sysfs.h:297 的
+                 * ATTRIBUTE_GROUPS 就是这个形状——`.attrs = _Generic(_name##_attrs,
+                 * struct attribute **: _name##_attrs, …)`，落在全局初始化器里。 */
+                || PA_IS_IDENT("_Generic"))) {
+            u32 save = FN.n;
+            u32 save_sym = CONST_SYM;
+            i64 cv = 0;
+            i64 sym_add = 0;
+            int is_sym = 0;
+
+            CONST_SYM = 0;
+            CONST_SYM_ADD = 0;
+            cv = const_expr();
+            is_sym = (int)CONST_SYM;
+            sym_add = CONST_SYM_ADD;
+            CONST_SYM = save_sym;
+            FN.n = save;
+            PEND_LVAL = 0;
+            if (is_sym) {
+                /* 值是个**符号下标**（三元挑出来的函数名/全局对象），
+                 * 要像地址常量那样补一条重定位，不能把下标当整数写进去——
+                 * 内核 include/linux/debugfs.h:59 的 `.write = cond ? a : b`
+                 * 以前会编成 0x194 这种"下标"。 */
+                glob_store(goff, off, ty, 0);
+                data_fixup_add_ex(goff + off, (u32)cv, sym_add);
+                return;
+            }
+            glob_store(goff, off, ty, (u64)cv);
+            return;
+        }
+    }
+    if (ty_is_float(ty)) {
+        u64 bits = 0;
+        int neg = 0;
+
+        (void)neg;
+        {
+            double dv = 0;
+
+            if (pa_cur()->kind == TK_NUM || pa_is_ch('-') || pa_is_ch('+')
+                || pa_is_ch('(')) {
+                int ok = 1;
+
+                dv = const_fexpr(&ok);
+                if (!ok)
+                    dv = 0;
+            } else {
+                u64 iv = 0;
+
+                if (parse_const_u64(&iv))
+                    dv = (double)(i64)iv;
+            }
+            if (ty_kind(ty) == TY_BF16) {
+                u32 b32 = 0;
+
+                *(float *)&b32 = (float)dv;
+                bits = (u64)bf16_bits_of_f32(b32);
+            } else if (ty_size(ty) == 4) {
+                u32 b32 = 0;
+                float fv = (float)dv;
+
+                *(float *)&b32 = fv;
+                bits = (u64)b32;
+            } else {
+                *(double *)&bits = dv;
+            }
+        }
+        glob_store(goff, off, ty, bits);
+        return;
+    }
+    {
+        u64 v = 0;
+
+        if (parse_const_u64(&v)) {
+            if (CONST_LAST_SYM && !GLOB_BF_BITS) {
+                /* 整型字段里装的是**地址常量**：`.driver_data =
+                 * (kernel_ulong_t)(&i830_early_ops)`、
+                 * `cpumask_bits(&mask)` → `&mask.bits[0]`。往常量求值拿到的是
+                 * 符号下标，直接当整数写进数据段就变成 0xC2 这种"下标"
+                 * （内核 arch/x86/kernel/early-quirks.c 的 intel_early_ids、
+                 * kernel/watchdog.c 的 watchdog_cpumask_bits）。和指针那条路
+                 * 一样补一条重定位。 */
+                glob_store(goff, off, ty, 0);
+                data_fixup_add_ex(goff + off, (u32)v, CONST_LAST_ADD);
+                return;
+            }
+            if (GLOB_BF_BITS) {
+                /* 位域初始化：在数据段上做读-改-写 */
+                u64 unit = 0;
+                u64 fmask = (GLOB_BF_BITS >= 64)
+                            ? ~0ULL : ((1ULL << GLOB_BF_BITS) - 1);
+                u32 sz = ty_size(ty);
+                u32 i = 0;
+
+                if (sz > 8)
+                    sz = 8;
+                for (i = 0; i < sz; i++)
+                    unit |= (u64)DATA_IMG.p[goff + off + i] << (8 * i);
+                unit = (unit & ~(fmask << GLOB_BF_BITOFF))
+                       | ((v & fmask) << GLOB_BF_BITOFF);
+                glob_store(goff, off, ty, unit);
+            } else {
+                glob_store(goff, off, ty, v);
+            }
+        }
+    }
+}
+
+static void gen_init_obj(u32 addr, u32 ty, u32 off);
+
+/* 一组 {…} 里的元素：把每个元素写到它该在的偏移上 */
+
+/* 指示符导航（`.name` / `[idx]`，可以链起来：`[1].x = 3`），
+ * 走完最后一段再吃掉 '=' 填值。 */
+static void gen_desig_fill(u32 addr, u32 ty, u32 off)
+{
+    for (;;) {
+        if (pa_accept_ch('[')) {
+            u32 i = 0;
+            u32 et = 0;
+
+            i = (u32)const_expr();
+            pa_expect_ch(']');
+            if (!ty_is_array(ty)) {
+                pa_error("下标指示符用在了非数组上");
+                return;
+            }
+            et = ty_target(ty);
+            if (i >= ty_array_n(ty))
+                return;                    /* 越界：整段忽略 */
+            ty = et;
+            off += i * ty_size(et);
+            continue;
+        }
+        if (pa_accept_ch('.')) {
+            const char *nm = pa_cur()->kind == TK_IDENT ? tok_data(pa_cur()) : NULL;
+            u32 nl = pa_cur()->kind == TK_IDENT ? pa_cur()->len : 0;
+            int idx = 0;
+
+            if (!nm) {
+                pa_error("'.' 后面要成员名");
+                return;
+            }
+            pa_advance();
+            if (!ty_is_agg(ty)) {
+                pa_error("成员指示符用在了非聚合类型上");
+                return;
+            }
+            {
+                u32 mo = 0;
+
+                if (!agg_find_promoted(ty, nm, nl, &ty, &mo)) {
+                    pa_error("结构体没有成员 '%.*s'", (int)nl, nm);
+                    return;
+                }
+                off += mo;
+            }
+            continue;
+        }
+        break;
+    }
+    pa_expect_ch('=');
+    gen_init_obj(addr, ty, off);
+}
+
+static void gen_init_braced(u32 addr, u32 ty, u32 off)
+{
+    u32 cur = 0;
+    int first = 1;
+
+    if (ty_is_array(ty)) {
+        u32 et = ty_target(ty);
+        u32 esz = ty_size(et);
+        u32 n = ty_array_n(ty);
+
+        for (;;) {
+            if (pa_is_ch('}') || pa_cur()->kind == TK_EOF)
+                break;
+            if (!first && !pa_accept_ch(','))
+                break;
+            first = 0;
+            if (pa_is_ch('}'))
+                break;
+            if (pa_accept_ch('[')) {
+                u32 lo = (u32)const_expr();
+                u32 hi = lo;
+                u32 k = 0;
+
+                if (pa_accept_punct("..."))
+                    hi = (u32)const_expr();
+                pa_expect_ch(']');
+                if (pa_is_ch('.') || pa_is_ch('[')) {
+                    gen_desig_fill(addr, et, off + lo * esz);   /* 链式：只填首元素 */
+                } else {
+                    pa_expect_ch('=');
+                    for (k = lo; k <= hi && k < n; k++)
+                        gen_init_obj(addr, et, off + k * esz);
+                }
+                cur = hi + 1;
+                continue;
+            }
+            if (pa_is_ch('.') && ty_is_agg(ty))
+                break;                       /* 走到下面的聚合分支 */
+            if (cur >= n) {
+                skip_init_list();
+                break;
+            }
+            gen_init_obj(addr, et, off + cur * esz);
+            cur++;
+        }
+        if (off == 0)
+            INIT_COUNT = cur;
+        return;
+    }
+    if (!ty_is_agg(ty)) {
+        /* 标量套了一层花括号：{5} */
+        if (ty_member_n(ty) == 0 && !pa_is_ch('}')) {
+            gen_init_obj(addr, ty, off);
+            return;
+        }
+    }
+    {
+        u32 n = ty_member_n(ty);
+
+        for (;;) {
+            if (pa_is_ch('}') || pa_cur()->kind == TK_EOF)
+                break;
+            if (!first && !pa_accept_ch(','))
+                break;
+            first = 0;
+            if (pa_is_ch('}'))
+                break;
+            if (pa_accept_ch('.')) {
+                const char *nm = pa_cur()->kind == TK_IDENT ? tok_data(pa_cur()) : NULL;
+                u32 nl = pa_cur()->kind == TK_IDENT ? pa_cur()->len : 0;
+                int idx = 0;
+                u32 mty = 0;
+                u32 moff = 0;
+
+                if (!nm) {
+                    pa_error("'.' 后面要成员名");
+                    break;
+                }
+                pa_advance();
+                if (!agg_find_promoted(ty, nm, nl, &mty, &moff)) {
+                    pa_error("结构体没有成员 '%.*s'", (int)nl, nm);
+                    break;
+                }
+                idx = agg_find_member(ty, nm, nl);
+                if (pa_is_ch('.') || pa_is_ch('[')) {
+                    gen_desig_fill(addr, mty, off + moff);
+                } else {
+                    pa_expect_ch('=');
+                    gen_init_obj(addr, mty, off + moff);
+                }
+                cur = idx >= 0 ? (u32)idx + 1 : 0;
+                continue;
+            }
+            if (cur >= n) {
+                skip_init_list();      /* 元素用完：多余的吞掉，别报错 */
+                break;
+            }
+            gen_init_obj(addr, ty_member(ty, cur), off + ty_member_off(ty, cur));
+            cur++;
+        }
+    }
+}
+
+

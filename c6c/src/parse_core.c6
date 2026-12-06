@@ -1,0 +1,305 @@
+/* parse_core.c6 —— 由 parse.c6（28,889 行）拆出的第 1 段，原文件行 1–302。
+ * 内容：文件头 / PA_LOOK / 后端声明 / 两遍发射（kernel DCE=2）/ token 流 / interface。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+/* parse_core.c6（原 parse.c6 的头） —— 声明层 + 表达式/语句 → IR（流式，不建表达式树）。
+ *
+ * 原则（design.md §4）：**边解析边降 IR**。每个 gen_* 返回一个虚拟寄存器号，
+ * 值已经在 IR 里算好了；没有 AST，也就没有节点分配和二次遍历。
+ * 需要“先看再说”的语义（defer/闭包捕获/泛型）留到 P4，用 token 区间重放。
+ *
+ * 值模型：标量在虚拟寄存器里统一按 64 位存，宽度信息留在 IR 的 type 字段，
+ * 后端按它选指令（当前后端只用 64 位，P3-3 补 8/16/32 位读写）。
+ */
+
+#define PA_LOOK 16
+
+/* 后端入口。llvm.c6 必须排在 parse.c6 **之后**（它要读数据段、重定位表和
+ * 构造器表，那些都在后面才定义），所以这里先给声明。 */
+static int llvm_mode(void);
+static int llvm_open(const char *out);
+static int llvm_finish(const char *out);
+static void be_emit_fn(IrFn *f, u32 func_sym);
+/* -S（文本汇编）后端也算“从数据段逐字节取内容”，BSS 不适用，见 pa_bss_ok()。 */
+static int aso_on(void);
+static int pa_bss_ok(void);
+
+/* 优化 pass 的统一入口：一个函数的 IR 已经降完、还没交给任何后端。
+ * -O0 时 ir_optimize() 立即返回，字节行为与优化器引入前完全一致。 */
+static void pa_emit_fn(IrFn *f, u32 func_sym)
+{
+    ir_optimize(f);
+    if (C99_MODE) {
+        /* 让 C99 后端知道数据段 VA 区间：kpool 里指向数据段的常量要翻成
+         * `D + off`（native 后端镜像就映射在 0x400000，不需要翻）。 */
+        c99_set_data_range((u64)ELF_BASE_VA + (u64)ELF_HDR, (u64)DATA_IMG.n);
+        be_emit_fn(f, func_sym);
+    } else if (llvm_mode())
+        be_emit_fn(f, func_sym);
+    else
+        x64_compile(&X64, f, func_sym);
+}
+
+static IrFn FN;
+static int PA_ERRS;
+static Image CODE_IMG;
+
+/* --- 两遍发射（kernel DCE=2）-------------------------------------------
+ * c6c 是单遍编译：边解析边 x64_compile。内核头里上万个 static inline 全量
+ * 发射，99% 是死函数（见 docs/kernel-no-gcc-plan.md）。出 .o 后做物理压缩
+ * 不可行——x64_branch 把函数内 rel32 目标拍死进代码字节、无重定位记录。
+ * 这里改成延迟发射：先把每个函数的 IR 深拷贝缓存，TU 解析完后从全局根
+ * 沿 IR_CALL 引用图算可达集，只发射 live 函数（死函数根本不生成字节）。
+ * env C6C_KERNEL_DCE=2 开，默认关，行为与原来一致。 */
+typedef struct {
+    IrFn ir;            /* 深拷贝（ops/kpool/lines 都是独立缓冲） */
+    u32 sym;            /* 函数符号 id（X64.sym 下标） */
+    u32 alias_sym;      /* 函数别名符号 id，0 = 无 */
+    u8 is_static;       /* local 函数（可安全剔除） */
+    u8 emitted;         /* 可达性标记（发射阶段用） */
+} DefFn;
+
+static DefFn *DEF_FNS;
+static u32 NDEF;
+static u32 DEF_CAP;
+static int PA_DEFER_EMIT;   /* =1 时延迟发射（kernel DCE=2） */
+
+/* C6C_* 调试开关的缓存：getenv 每次都要线性扫 environ（自举剖析里 getenv
+ * 一条就占 3%，其中大半是 strlen），而进程里没有人 setenv，所以第一次
+ * 问到就把结论定下来。第一个 `if (x < 0)` 之后只剩一次全局 load。 */
+static int PA_DEFER_V = -1;
+static int PA_DBG_MGDST = -1;
+static int PA_DBG_AGG = -1;
+static int PA_DBG_SELF = -1;
+static int PA_DBG_DF = -1;
+static int PA_DBG_TASK = -1;
+/* `-S` 的消费者是 kbuild 的 asm-offsets/bounds/devicetable-offsets：那些
+ * `.ascii "->SYM …"` 就写在**没人调用**的 static 函数里，裁剪会把它们一起
+ * 删掉，头文件就缺项。所以 `-S` 一律不裁剪（由 main.c6 在定下模式后置位）。 */
+int PA_NO_DCE = 0;
+/* vdso 的编译单元用 `-DBUILD_VDSO` 标记。它最终被链成**共享库**，
+ * 数据槽里指向"pseudo 桩"的引用若发成 WEAK GLOBAL 会要一条动态重定位
+ * （`dynamic relocations are not supported`）；发成本地符号即可静态解析。 */
+int C6C_BUILD_VDSO = 0;
+
+static int pa_defer_enabled(void)
+{
+    if (PA_DEFER_V < 0) {
+        const char *v = getenv("C6C_KERNEL_DCE");
+
+        PA_DEFER_V = (v && v[0] == '2') ? 1 : 0;
+    }
+    if (PA_NO_DCE)
+        return 0;
+    return PA_DEFER_V;
+}
+
+static void def_fn_add(const IrFn *f, u32 sym, u32 alias_sym)
+{
+    DefFn *d = NULL;
+
+    if (NDEF >= DEF_CAP) {
+        u32 nc = DEF_CAP ? DEF_CAP * 2 : 512;
+        DefFn *nv = (DefFn *)malloc((size_t)nc * sizeof(DefFn));
+
+        if (!nv)
+            return;
+        if (NDEF)
+            memcpy(nv, DEF_FNS, (size_t)NDEF * sizeof(DefFn));
+        free(DEF_FNS);
+        DEF_FNS = nv;
+        DEF_CAP = nc;
+    }
+    d = &DEF_FNS[NDEF++];
+    memset(d, 0, sizeof(*d));
+    d->ir = *f;
+    d->ir.ops = NULL;
+    d->ir.kpool = NULL;
+    d->ir.lines = NULL;
+    d->sym = sym;
+    d->alias_sym = alias_sym;
+    if (sym < X64.nsym)
+        d->is_static = X64.sym[sym].is_static;
+    if (f->n && f->ops) {
+        d->ir.ops = (IrOp *)malloc((size_t)f->n * sizeof(IrOp));
+        if (d->ir.ops) {
+            memcpy(d->ir.ops, f->ops, (size_t)f->n * sizeof(IrOp));
+            d->ir.cap = f->n;
+        }
+    }
+    if (f->nk && f->kpool) {
+        d->ir.kpool = (u64 *)malloc((size_t)f->nk * sizeof(u64));
+        if (d->ir.kpool) {
+            memcpy(d->ir.kpool, f->kpool, (size_t)f->nk * sizeof(u64));
+            d->ir.kcap = f->nk;
+        }
+    }
+}
+
+/* --- token 流（跳过换行；带 4 个 token 的前瞻） --- */
+
+/* 前瞻窗口：PA_BUF[0] 永远是“当前 token”，消费就是整体左移一格。
+ * 只做 memmove ≤4 个 32 字节结构，比“PA_POS 游标 + 边界处理”省心得多
+ * （游标版本在窗口末端会让 pa_peek(1) 误报 EOF）。 */
+static void agg_names_set(u32 ty, const char **names, const u32 *lens, u32 n);
+
+/* ---------- interface ---------- */
+#define IFACE_MAX 32
+#define IFACE_NMET 8
+
+static const char *IFACE_NAME[IFACE_MAX];
+static u32 IFACE_NLEN[IFACE_MAX];
+static const char *IFACE_MET[IFACE_MAX][IFACE_NMET];
+static u32 IFACE_MLEN[IFACE_MAX][IFACE_NMET];
+static u32 IFACE_RET[IFACE_MAX][IFACE_NMET];
+static u8 IFACE_FALL[IFACE_MAX][IFACE_NMET];   /* 方法返回 T!error */
+#define IFACE_NPARAM 6
+static u32 IFACE_PTY[IFACE_MAX][IFACE_NMET][IFACE_NPARAM];   /* 形参类型（不含接收者） */
+static u32 IFACE_NP[IFACE_MAX][IFACE_NMET];
+/* interface 签名里第一次出现的 tag：按 C 的规则那是**原型作用域**的 tag，和
+ * 随后文件作用域里同名的 struct 不是同一个类型
+ * （tests/errors/iface.c6 的 test_proto_scope_tag）。 */
+#define PROTO_TAG_MAX 64
+static u32 PROTO_TAG[PROTO_TAG_MAX];
+static int NPROTO_TAG;
+/* 正在解析 interface 的成员签名：这里第一次出现的 tag 属于**原型作用域**，
+ * 用和普通 tag 不同的 intern 键建类型，并且只记名字（诊断要打印）、不进标签
+ * 名字空间——否则随后文件作用域的 `struct P` 会命中同一个 id，两个类型就分
+ * 不开了（tests/errors/iface.c6 的 test_proto_scope_tag）。 */
+static int PA_IN_PROTO;
+/* 原型作用域 tag 的 intern 键：把普通键的第 30 位翻一下，两者永远不相等 */
+#define PROTO_TAG_KEY 0x40000000u
+
+static void proto_tag_mark(u32 ty)
+{
+    int i = 0;
+
+    for (i = 0; i < NPROTO_TAG; i++)
+        if (PROTO_TAG[i] == ty)
+            return;
+    if (NPROTO_TAG < PROTO_TAG_MAX)
+        PROTO_TAG[NPROTO_TAG++] = ty;
+}
+
+static int proto_tag_has(u32 ty)
+{
+    int i = 0;
+
+    for (i = 0; i < NPROTO_TAG; i++)
+        if (PROTO_TAG[i] == ty)
+            return 1;
+    return 0;
+}
+static u32 IFACE_NM[IFACE_MAX];
+static u32 IFACE_TY[IFACE_MAX];
+static u32 NIFACE;
+
+/* 有没有接口类型：没有的话 store_conv / 语句分派里那几处热路径可以直接跳过 */
+static int TY_HAS_IFACE;
+
+static u32 ty_iface(u32 idx)
+{
+    u32 mem[2] = {0};
+    const char *names[2] = {"self", "vt"};
+    u32 lens[2] = {4, 2};
+    u32 ty = 0;
+
+    TY_HAS_IFACE = 1;
+
+    if (IFACE_TY[idx])
+        return IFACE_TY[idx];
+    mem[0] = ty_ptr(ty_void());
+    mem[1] = ty_ptr(ty_void());
+    ty = ty_agg(mem, NULL, 2, 0,
+                1u + (u32)(sym_hash_str("iface", 5) & 0x7FFFFFFFu) + idx);
+    agg_names_set(ty, names, lens, 2);
+    IFACE_TY[idx] = ty;
+    return ty;
+}
+
+static int ty_is_iface(u32 ty, u32 *idx)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NIFACE; i++)
+        if (IFACE_TY[i] == ty) {
+            if (idx)
+                *idx = i;
+            return 1;
+        }
+    return 0;
+}
+
+static u32 iface_find(const char *nm, u32 nl)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NIFACE; i++)
+        if (IFACE_NLEN[i] == nl && memcmp(IFACE_NAME[i], nm, nl) == 0)
+            return i;
+    return IFACE_MAX;
+}
+
+static void data_fixup_add(u32 data_off, u32 sym);
+static void data_fixup_add_ex(u32 data_off, u32 sym, i64 add);
+
+extern const char *C6_IFACE_EMIT_PATH;
+
+#define VT_MAX 64
+static u32 VT_IF[VT_MAX];
+static u32 VT_ST[VT_MAX];
+static u32 VT_SYM[VT_MAX];
+static u32 NVT;
+
+static Sym *meth_find(u32 self_ty, const char *nm, u32 nl);
+static void iface_check_impl(u32 ty, u32 ifx);
+
+static u32 iface_vtbl(u32 ifidx, u32 sty)
+{
+    u32 k = 0;
+    u32 nm = 0;
+    u32 off = 0;
+
+    for (k = 0; k < NVT; k++)
+        if (VT_IF[k] == ifidx && VT_ST[k] == sty)
+            return VT_SYM[k];
+    nm = IFACE_NM[ifidx];
+    off = data_alloc(nm * 8 ? nm * 8 : 8, 8);
+    if (NVT < VT_MAX) {
+        char vn[80] = {0};
+
+        if (C6_IFACE_MODULE_OBJ && C6_IFACE_EMIT_PATH) {
+            const unsigned char *vp = (const unsigned char *)C6_IFACE_EMIT_PATH;
+            u32 vh = 2166136261u;
+
+            while (*vp)
+                vh = (vh ^ *vp++) * 16777619u;
+            /* ifidx/sty 是进程内发号：fs 的 __vt_0_444 指向 LcReadTool_name，
+             * exec 的同名表指向 LcGitStatusTool_name——语义不同，不能让链接器
+             * weak 去重留一份（方法分派跳错函数 → 段错误）。用 .c6i 输出路径
+             * 的哈希给表加模块标签，仍保留 weak，只是不再跨模块撞名；
+             * 默认单 TU 的名字和绑定一字不改。 */
+            snprintf(vn, sizeof(vn), "m%08x__vt_%u_%u", vh,
+                     (unsigned)ifidx, (unsigned)sty);
+        } else {
+            snprintf(vn, sizeof(vn), "__vt_%u_%u", (unsigned)ifidx, (unsigned)sty);
+        }
+        VT_IF[NVT] = ifidx;
+        VT_ST[NVT] = sty;
+        VT_SYM[NVT] = x64_data_sym(&X64, arena_strdup(&A_main, vn), ELF_HDR + off);
+        if (C6_IFACE_MODULE_OBJ && VT_SYM[NVT] < X64.nsym)
+            X64.sym[VT_SYM[NVT]].is_weak = 1;
+        NVT++;
+    }
+    for (k = 0; k < nm; k++) {
+        /* 先按"接收者就是这个实现类型"找（同名方法可以有好几份：
+         * Circle_area / Rect_area），找不到再退回按裸名字找。 */
+        Sym *f = meth_find(sty, IFACE_MET[ifidx][k], IFACE_MLEN[ifidx][k]);
+
+        if (!f)
+            f = sym_find(IFACE_MET[ifidx][k], IFACE_MLEN[ifidx][k]);
+        if (f && f->is_func)
+            data_fixup_add(off + k * 8, (u32)f->val);
+    }
+    return NVT ? VT_SYM[NVT - 1] : 0;
+}
+

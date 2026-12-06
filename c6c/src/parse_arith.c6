@@ -1,0 +1,1019 @@
+/* parse_arith.c6 —— 由 parse.c6（28,889 行）拆出的第 9 段，原文件行 16399–17414。
+ * 内容：复数值运算 / 乘加移位 / 关系·相等·位 / 短路 / 三元 / 赋值 / gen_expr。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+/* --- 复数的值运算 ---------------------------------------------------------
+ * 聚合的约定是"值 = 地址"，所以每次运算开一块帧槽当临时对象，两个分量分别
+ * 算好再存回去。分量运算是普通的 f32/f64 加减乘除和转换，走 gen_bin2 /
+ * gen_convert —— 三个后端本来就处理这些，不需要任何新 IR。
+ *
+ * 分量布局就是 `__c6_cplx_*` 的 `{__re, __im}`：实部在 0，虚部在 sizeof(分量)。 */
+static u32 cplx_temp(u32 cty)
+{
+    u32 sz = ty_size(cty) ? ty_size(cty) : 16;
+    u32 slot = frame_slots_for(sz);
+    u32 addr = irfn_vreg(&FN);
+
+    irfn_push(&FN, IR_ADDR, IRT_PTR, addr, 0, 0, 0, X64_SLOT(slot));
+    return addr;
+}
+
+static u32 cplx_load(u32 addr, u32 ct, u32 off)
+{
+    return load_lval(gen_addr_off(addr, off), ct);
+}
+
+static void cplx_store(u32 addr, u32 ct, u32 off, u32 v)
+{
+    store_lval(gen_addr_off(addr, off), ct, v);
+}
+
+static u32 cplx_zero(u32 ct)
+{
+    return gen_convert(gen_int_lit(0, ty_int()), ty_int(), ct);
+}
+
+/* 实数 → 复数：`{v, 0}` */
+static u32 cplx_from_real(u32 v, u32 vty, u32 cty)
+{
+    u32 ct = cplx_comp(cty);
+    u32 addr = cplx_temp(cty);
+
+    if (vty != ct)
+        v = gen_convert(v, vty, ct);
+    cplx_store(addr, ct, 0, v);
+    cplx_store(addr, ct, ty_size(ct), cplx_zero(ct));
+    GEN_TY = cty;
+    return addr;
+}
+
+/* `a op b`（op = IR_ADD / IR_SUB / IR_MUL / IR_DIV）。一边是实数就先提升成
+ * 复数（C99 6.3.1.8 的常用算术转换）。返回临时对象的地址。 */
+static u32 cplx_bin(u8 op, u32 a, u32 aty, u32 b, u32 bty)
+{
+    u32 cty = ty_is_cplx(aty) ? aty : bty;
+    u32 ct = cplx_comp(cty);
+    u32 csz = ty_size(ct);
+    u32 out = 0;
+    u32 ar = 0;
+    u32 ai = 0;
+    u32 br = 0;
+    u32 bi = 0;
+
+    if (!ty_is_cplx(aty))
+        a = cplx_from_real(a, aty, cty);
+    if (!ty_is_cplx(bty))
+        b = cplx_from_real(b, bty, cty);
+    ar = cplx_load(a, ct, 0);
+    ai = cplx_load(a, ct, csz);
+    br = cplx_load(b, ct, 0);
+    bi = cplx_load(b, ct, csz);
+    out = cplx_temp(cty);
+    if (op == IR_ADD || op == IR_SUB) {
+        cplx_store(out, ct, 0, gen_bin2(ar, ct, op, br, ct));
+        cplx_store(out, ct, csz, gen_bin2(ai, ct, op, bi, ct));
+    } else if (op == IR_MUL) {
+        /* (ar+ai i)(br+bi i) = (ar*br - ai*bi) + (ar*bi + ai*br) i */
+        u32 t1 = gen_bin2(ar, ct, IR_MUL, br, ct);
+        u32 t2 = gen_bin2(ai, ct, IR_MUL, bi, ct);
+        u32 t3 = gen_bin2(ar, ct, IR_MUL, bi, ct);
+        u32 t4 = gen_bin2(ai, ct, IR_MUL, br, ct);
+
+        cplx_store(out, ct, 0, gen_bin2(t1, ct, IR_SUB, t2, ct));
+        cplx_store(out, ct, csz, gen_bin2(t3, ct, IR_ADD, t4, ct));
+    } else {
+        /* 除法按 C99 6.5.5p5 的公式：分母 br²+bi² */
+        u32 den = 0;
+        u32 nr = 0;
+        u32 ni = 0;
+
+        den = gen_bin2(gen_bin2(br, ct, IR_MUL, br, ct), ct, IR_ADD,
+                       gen_bin2(bi, ct, IR_MUL, bi, ct), ct);
+        nr = gen_bin2(gen_bin2(ar, ct, IR_MUL, br, ct), ct, IR_ADD,
+                      gen_bin2(ai, ct, IR_MUL, bi, ct), ct);
+        ni = gen_bin2(gen_bin2(ai, ct, IR_MUL, br, ct), ct, IR_SUB,
+                      gen_bin2(ar, ct, IR_MUL, bi, ct), ct);
+        cplx_store(out, ct, 0, gen_bin2(nr, ct, IR_DIV, den, ct));
+        cplx_store(out, ct, csz, gen_bin2(ni, ct, IR_DIV, den, ct));
+    }
+    GEN_TY = cty;
+    return out;
+}
+
+/* 复数比较（只允许 == / !=）：两个分量都比，再与起来。 */
+static u32 cplx_cmp(u8 cc, u32 a, u32 aty, u32 b, u32 bty)
+{
+    u32 cty = ty_is_cplx(aty) ? aty : bty;
+    u32 ct = cplx_comp(cty);
+    u32 csz = ty_size(ct);
+    u32 r1 = 0;
+    u32 r2 = 0;
+
+    if (!ty_is_cplx(aty))
+        a = cplx_from_real(a, aty, cty);
+    if (!ty_is_cplx(bty))
+        b = cplx_from_real(b, bty, cty);
+    r1 = gen_cmp3(cplx_load(a, ct, 0), ct, cplx_load(b, ct, 0), ct, cc, ct);
+    r2 = gen_cmp3(cplx_load(a, ct, csz), ct, cplx_load(b, ct, csz), ct, cc, ct);
+    GEN_TY = ty_int();
+    /* `==` 要两个分量都相等（与）；`!=` 只要有一个不等（或）。
+     * 两边都用"与"的话 `w != z` 只在两个分量的不等同时成立时才真（踩过）。 */
+    return gen_bin2(r1, ty_int(), cc == IRCC_NE ? IR_OR : IR_AND, r2, ty_int());
+}
+
+/* 一元负号：两个分量都取反 */
+static u32 cplx_neg(u32 a, u32 cty)
+{
+    u32 ct = cplx_comp(cty);
+    u32 csz = ty_size(ct);
+    u32 out = cplx_temp(cty);
+
+    {
+        u32 d = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_FNEG, ir_ty_of(ct), d, cplx_load(a, ct, 0), 0, 0, 0);
+        cplx_store(out, ct, 0, d);
+        d = irfn_vreg(&FN);
+        irfn_push(&FN, IR_FNEG, ir_ty_of(ct), d, cplx_load(a, ct, csz), 0, 0, 0);
+        cplx_store(out, ct, csz, d);
+    }
+    GEN_TY = cty;
+    return out;
+}
+
+static u32 gen_mul(void)
+{
+    u32 a = gen_unary();
+    u32 aty = cur_op_ty();
+
+    for (;;) {
+        if (pa_accept_ch('*')) {
+            u32 av = value_of(a);
+            u32 b = value_of(gen_unary());
+            u32 bty = GEN_TY;
+
+            if (ty_is_cplx(aty) || ty_is_cplx(bty))
+                a = cplx_bin(IR_MUL, av, aty, b, bty);
+            else
+                a = gen_bin2(av, aty, IR_MUL, b, bty);
+            aty = GEN_TY;
+        } else if (pa_accept_ch('/')) {
+            u32 av = value_of(a);
+            u32 aty2 = ty_promote(aty);
+            u32 b = value_of(gen_unary());
+            u32 bty = GEN_TY;
+            u32 bty2 = ty_promote(GEN_TY);
+            /* 走 idiv 还是 div，要看**转换之后**的公共类型有没有符号：
+             * C99 6.3.1.8 规定"unsigned int 能装进 long 就转成 long"，
+             * 所以 `long / unsigned int` 是有符号除法。以前按"任一操作数无
+             * 符号就无符号"判，`long l = -2; unsigned u = 2; l / u` 算成
+             * 9223372036854775807（`%` 同理）。 */
+            u32 cty2 = cmp_common_ty(aty2, bty2);
+            u8 op = (ty_is_float(cty2) || ty_is_signed(cty2)) ? IR_DIV : IR_UDIV;
+
+            if (ty_is_cplx(aty2) || ty_is_cplx(bty2))
+                a = cplx_bin(IR_DIV, av, aty2, b, bty2);
+            else
+                a = gen_bin2(av, aty2, op, b, bty2);
+            aty = GEN_TY;
+        } else if (pa_accept_ch('%')) {
+            u32 av = value_of(a);
+            u32 aty2 = ty_promote(aty);
+            u32 b = value_of(gen_unary());
+            u32 bty2 = ty_promote(GEN_TY);
+            u32 cty2 = cmp_common_ty(aty2, bty2);
+            /* 同上：`%` 的有符号性也看转换后的公共类型 */
+            u8 op = (ty_is_float(cty2) || ty_is_signed(cty2)) ? IR_MOD : IR_UMOD;
+
+            a = gen_bin2(av, aty2, op, b, bty2);
+            aty = GEN_TY;
+        } else {
+            return a;
+        }
+    }
+}
+
+static u32 gen_add(void)
+{
+    u32 a = gen_mul();
+    u32 aty = cur_op_ty();
+
+    for (;;) {
+        int is_sub = 0;
+        u32 av = 0;
+        u32 b = 0;
+        u32 bty = 0;
+
+        if (pa_accept_ch('+')) {
+            is_sub = 0;
+        } else if (pa_accept_ch('-')) {
+            is_sub = 1;
+        } else {
+            return a;
+        }
+        av = value_of(a);
+        b = value_of(gen_mul());
+        bty = GEN_TY;
+        {
+            u32 d = irfn_vreg(&FN);
+            int aptr = ty_is_ptr(aty) || ty_is_array(aty);
+            int bptr = ty_is_ptr(bty) || ty_is_array(bty);
+
+            if (ty_is_cplx(aty) || ty_is_cplx(bty)) {
+                /* 复数加减：分量各自加减（一边是实数就先提升） */
+                a = cplx_bin(is_sub ? IR_SUB : IR_ADD, av, aty, b, bty);
+                aty = GEN_TY;
+            } else if (aptr && !bptr) {
+                /* 指针 + 整数：按元素大小缩放 */
+                u32 elem = ty_target(aty);
+                u32 esz = ty_size(elem);
+                u32 bv = b;
+
+                /* `全局符号 +- 链接期常量`：把常量折进重定位 addend。
+                 * 只在元素大小为 1（char 数组/_text 这类 void 地址）且右值
+                 * 是编译期整数常量时做；缩放>1 的普通指针算术语义不变。
+                 * 内核 head64 的 `_text - __START_KERNEL_map` 就走这里，
+                 * 不再需要内核侧 `#ifdef __C6C__` 的常量兼容。 */
+                if (esz == 1) {
+                    u64 cb = 0;
+                    i64 abase = 0;
+                    u32 sy = sym_addr_sym(av, &abase);
+
+                    if (sy != SYM_ADDR_NONE && cv_get(b, &cb)) {
+                        sym_plus_const(d, sy, is_sub, cb, abase);
+                        aty = ty_ptr(elem);
+                        GEN_TY = aty;
+                        a = d;
+                        /* gen_add 只在循环头的"没有下一个运算符"分支 return a；
+                         * 这里不能直接 break（会掉出函数尾、返回未定义值）。 */
+                        continue;
+                    }
+                }
+                if (esz > 1) {
+                    u32 k = irfn_vreg(&FN);
+                    u32 s = irfn_vreg(&FN);
+
+                    irfn_push(&FN, IR_CONST, IRT_U64, k, 0, 0, 0, esz);
+                    irfn_push(&FN, IR_MUL, IRT_U64, s, b, k, 0, 0);
+                    bv = s;
+                }
+                irfn_push(&FN, is_sub ? IR_SUB : IR_ADD, IRT_PTR, d, av, bv,
+                          0, 0);
+                aty = ty_ptr(elem);
+                GEN_TY = aty;
+                a = d;
+            } else if (aptr && bptr && is_sub) {
+                /* 指针差：字节差 / 元素大小 */
+                u32 esz = ty_size(ty_target(aty));
+
+                irfn_push(&FN, IR_SUB, IRT_U64, d, av, b, 0, 0);
+                if (esz > 1) {
+                    u32 k = irfn_vreg(&FN);
+
+                    irfn_push(&FN, IR_CONST, IRT_U64, k, 0, 0, 0, esz);
+                    irfn_push(&FN, IR_DIV, IRT_I64, d, d, k, 0, 0);
+                }
+                aty = ty_long();
+                GEN_TY = aty;
+                a = d;
+            } else {
+                a = gen_bin2(av, aty, is_sub ? IR_SUB : IR_ADD, b, bty);
+                aty = GEN_TY;
+            }
+        }
+    }
+}
+
+/* 移位的特例：**结果类型只由左操作数的提升决定**，移位次数不参与"取宽"
+ * （C99 6.5.7#3）。以前走 gen_bin2 的公共类型规则，`(short)1 << (unsigned)1`
+ * 会被判成 unsigned，`(short)1 << (long)1` 会变成 long（踩过 55_lshift_type）。 */
+static u32 gen_shift_one(u32 a, u32 aty, u8 op, u32 b)
+{
+    u32 d = irfn_vreg(&FN);
+
+    irfn_push(&FN, op, ir_ty_of(aty), d, a, b, 0, 0);
+    if (ty_is_int(aty) && ty_size(aty) < 8) {
+        u32 t2 = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_TRUNC, ir_ty_of(aty), t2, d, 0, 0, 0);
+        d = t2;
+    }
+    /* 移位结果也要进 CV_* 编译期常量表。否则 `1u << 7` 这类常量被当成
+     * 运行期值：`__is_constexpr()` 里 `(long)(x) * 0l` 折不出 0，空指针常量
+     * 判不出来，三元式类型落到 void*，内核 reg_bits.h 的 GENMASK 常量断言
+     * 一律失败（i915 display 十几个 TU 编不过）。和 gen_bin2 同口径。 */
+    {
+        u64 ca = 0, cb = 0, cr = 0;
+
+        if (cv_get(a, &ca) && cv_get(b, &cb) && cv_fold(op, ca, cb, aty, &cr))
+            cv_set(d, cv_fit(cr, aty));
+    }
+    GEN_TY = aty;
+    return d;
+}
+
+static u32 gen_shift(void)
+{
+    u32 a = gen_add();
+    u32 aty = cur_op_ty();
+
+    for (;;) {
+        /* __int128 的移位：值按地址走（见 ty_is_wide），IR 只有 64 位，近似：
+         *   x >> (0..63)  → 低半右移；
+         *   x >> (64+k)   → 高半右移 k 位（lib/math/div64.c 的 `prod >> 64`）；
+         *   x << (0..63)  → 低半左移；
+         *   x << (64+k)   → 0（低半本来就要进高半，近似）。
+         * 结果类型降到 u64——再往 u128 赋值时按零扩展物化。 */
+        if (pa_accept_punct("<<")) {
+            u32 aty2 = ty_promote(aty);
+            u32 av = value_of(a);
+            u32 b = value_of(gen_add());
+
+            if (ty_is_wide(aty2)) {
+                u64 sc = 0;
+
+                if (cv_get(b, &sc) && sc >= 64)
+                    av = gen_int_lit(0, ty_ulong());
+                else
+                    av = load_lval(av, ty_ulong());
+                aty2 = ty_ulong();
+            }
+            a = gen_shift_one(av, aty2, IR_SHL, b);
+            aty = GEN_TY;
+        } else if (pa_accept_punct(">>")) {
+            /* 无符号用逻辑右移，有符号用算术右移；左操作数先做整型提升 */
+            u32 aty2 = ty_promote(aty);
+            u8 op = ty_is_signed(aty2) ? IR_SAR : IR_SHR;
+            u32 av = value_of(a);
+            u32 b = value_of(gen_add());
+
+            if (ty_is_wide(aty2)) {
+                u64 sc = 0;
+
+                if (cv_get(b, &sc) && sc >= 64) {
+                    av = load_lval(gen_addr_off(av, 8), ty_ulong());
+                    b = gen_int_lit((i64)(sc - 64), ty_ulong());
+                } else {
+                    av = load_lval(av, ty_ulong());
+                }
+                aty2 = ty_ulong();
+                op = ty_is_signed(aty2) ? IR_SAR : IR_SHR;
+            }
+            a = gen_shift_one(av, aty2, op, b);
+            aty = GEN_TY;
+        } else {
+            return a;
+        }
+    }
+}
+
+static u32 gen_rel(void)
+{
+    u32 a = gen_shift();
+    u32 aty = cur_op_ty();
+
+    for (;;) {
+        u8 cc = 0;
+        u8 ucc = 0;
+
+        if (pa_accept_punct("<=")) {
+            cc = IRCC_LE;
+            ucc = IRCC_ULE;
+        } else if (pa_accept_punct(">=")) {
+            cc = IRCC_GE;
+            ucc = IRCC_UGE;
+        } else if (pa_accept_ch('<')) {
+            cc = IRCC_LT;
+            ucc = IRCC_ULT;
+        } else if (pa_accept_ch('>')) {
+            cc = IRCC_GT;
+            ucc = IRCC_UGT;
+        } else {
+            return a;
+        }
+        {
+            u32 av = value_of(a);
+            u32 b = value_of(gen_shift());
+            u32 cty = cmp_common_ty(aty, GEN_TY);
+
+            /* 无符号操作数必须用无符号条件码。用有符号的 jle/jl 会把
+             * 0xcbf2... 当负数（u64 <= 0xFFFFFFFF 恒真，踩过这个坑）。 */
+            if (!ty_is_float(cty) && !ty_is_signed(cty))
+                cc = ucc;
+            a = gen_cmp3(av, aty, b, GEN_TY, cc, cty);
+            aty = GEN_TY;
+        }
+    }
+}
+
+static u32 gen_eq(void)
+{
+    u32 a = gen_rel();
+    u32 aty = cur_op_ty();
+
+    for (;;) {
+        u8 cc = 0;
+
+        if (pa_accept_punct("=="))
+            cc = IRCC_EQ;
+        else if (pa_accept_punct("!="))
+            cc = IRCC_NE;
+        else
+            return a;
+        {
+            u32 aty2 = aty;
+            u32 av = value_of(a);
+            u32 b = value_of(gen_rel());
+            u32 bty2 = GEN_TY;
+
+            if (ty_is_cplx(aty2) || ty_is_cplx(bty2)) {
+                /* C99 6.5.9p2：复数只有 == 和 !=，两个分量都得相等 */
+                a = cplx_cmp(cc, av, aty2, b, bty2);
+            } else {
+                u32 cty = cmp_common_ty(aty2, bty2);
+
+                a = gen_cmp3(av, aty2, b, bty2, cc, cty);
+            }
+            aty = GEN_TY;
+        }
+    }
+}
+
+static u32 gen_bitand(void)
+{
+    u32 a = gen_eq();
+    u32 aty = cur_op_ty();
+
+    while (pa_accept_ch('&')) {
+        u32 av = value_of(a);
+        u32 b = value_of(gen_eq());
+
+        a = gen_bin2(av, aty, IR_AND, b, GEN_TY);
+        aty = GEN_TY;
+    }
+    return a;
+}
+
+static u32 gen_bitxor(void)
+{
+    u32 a = gen_bitand();
+    u32 aty = cur_op_ty();
+
+    while (pa_accept_ch('^')) {
+        u32 av = value_of(a);
+        u32 b = value_of(gen_bitand());
+
+        a = gen_bin2(av, aty, IR_XOR, b, GEN_TY);
+        aty = GEN_TY;
+    }
+    return a;
+}
+
+static u32 gen_bitor(void)
+{
+    u32 a = gen_bitxor();
+    u32 aty = cur_op_ty();
+
+    while (pa_accept_ch('|')) {
+        u32 av = value_of(a);
+        u32 b = value_of(gen_bitxor());
+
+        a = gen_bin2(av, aty, IR_OR, b, GEN_TY);
+        aty = GEN_TY;
+    }
+    return a;
+}
+
+/* && / || 必须短路：用分支产生 0/1，不能改成位运算（右侧副作用会被多算一遍） */
+static u32 gen_land(void)
+{
+    u32 a = gen_bitor();
+
+    while (pa_accept_punct("&&")) {
+        u32 ltest = irfn_label(&FN);
+        u32 lfalse = irfn_label(&FN);
+        u32 ltrue = irfn_label(&FN);
+        u32 ldone = irfn_label(&FN);
+        u32 d = irfn_vreg(&FN);
+        u32 av = value_of(a);
+        u32 b = 0;
+
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, av, ltest, lfalse, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltest, 0, 0, 0);
+        b = value_of(gen_bitor());
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, b, ltrue, lfalse, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltrue, 0, 0, 0);
+        irfn_push(&FN, IR_CONST, IRT_U64, d, 0, 0, 0, 1);
+        irfn_push(&FN, IR_JMP, IRT_VOID, 0, ldone, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lfalse, 0, 0, 0);
+        irfn_push(&FN, IR_CONST, IRT_U64, d, 0, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ldone, 0, 0, 0);
+        a = d;
+        GEN_TY = ty_int();
+    }
+    return a;
+}
+
+static u32 gen_lor(void)
+{
+    u32 a = gen_land();
+
+    while (pa_accept_punct("||")) {
+        u32 ltest = irfn_label(&FN);
+        u32 lfalse = irfn_label(&FN);
+        u32 ltrue = irfn_label(&FN);
+        u32 ldone = irfn_label(&FN);
+        u32 d = irfn_vreg(&FN);
+        u32 av = value_of(a);
+        u32 b = 0;
+
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, av, ltrue, ltest, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltest, 0, 0, 0);
+        b = value_of(gen_land());
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, b, ltrue, lfalse, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltrue, 0, 0, 0);
+        irfn_push(&FN, IR_CONST, IRT_U64, d, 0, 0, 0, 1);
+        irfn_push(&FN, IR_JMP, IRT_VOID, 0, ldone, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lfalse, 0, 0, 0);
+        irfn_push(&FN, IR_CONST, IRT_U64, d, 0, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ldone, 0, 0, 0);
+        a = d;
+        GEN_TY = ty_int();
+    }
+    return a;
+}
+
+/* 三元表达式的**结果类型**（C11 6.5.15 的简化版）：两支同类型、指针/指针、
+ * 指针/空指针常量、浮点、整数提升各来一条。c6c 以前直接用"then 支"的类型，
+ * 于是 `fp ? 0L : (void)0` 的类型被算成 long，`_Generic(…, void*: …)` 匹配不上
+ * （tcc tests2 的 33_ternary_op / 94_generic）。 */
+static u32 ty_ternary(u32 a, u32 b, int anpc, int bnpc)
+{
+    if (a == b)
+        return a;
+    /* tcc 口径诊断：一支是指针、另一支是普通整数（且不是空指针常量）时
+     * 告警但照常合并类型（tests2/33_ternary_op.expect 第一行逐字要它）。
+     * void 表达式（`fp?0L:(void)0`）不算；c6 TU 自有诊断口径，不打这条。 */
+    if (!in_c6_tu()) {
+        /* 函数设计ator（`f`）在 ?: 里算指针侧，和 `&f` 一样。 */
+        int ap = ty_is_ptr(a) || ty_is_func(a);
+        int bp = ty_is_ptr(b) || ty_is_func(b);
+
+        if (ap && !bp && b != ty_void() && !bnpc)
+            pa_warn_tcc("pointer/integer mismatch in conditional expression");
+        else if (bp && !ap && a != ty_void() && !anpc)
+            pa_warn_tcc("pointer/integer mismatch in conditional expression");
+    }
+    if (ty_is_ptr(a) && ty_is_ptr(b)) {
+        u32 ta = ty_target(a);
+        u32 tb = ty_target(b);
+        int va = (ta == ty_void());
+        int vb = (tb == ty_void());
+        u8 q = (u8)(TY_AT(ta)->qual | TY_AT(tb)->qual);
+
+        /* 一边是 `void*`：那半是**空指针常量**时结果取另一边，否则按 C11
+         * 6.5.15p6 取 `void*`——限定符要**并起来**（`(int volatile*)0` 和
+         * `(void const*)1` 合出来是 `void const volatile*`）。 */
+        if (va != vb) {
+            if (va && anpc)
+                return b;
+            if (vb && bnpc)
+                return a;
+            return ty_ptr(ty_qual(ty_void(), q));
+        }
+        /* 指向**数组**的指针：一边不完整（`int (*)[]`）另一边完整时，结果取
+         * 补全的那一边（C11 6.2.7 的组合类型规则，tcc tests2 的 94_generic
+         * 有两条专门查这个）。 */
+        if (ty_is_array(ta) && ty_is_array(tb) && ty_target(ta) == ty_target(tb)) {
+            u32 na = ty_array_n(ta);
+            u32 nb = ty_array_n(tb);
+
+            if (na == 0 && nb != 0)
+                return b;
+            if (nb == 0 && na != 0)
+                return a;
+        }
+        /* 两边都指向同一族对象类型：限定符取并集 */
+        if (q) {
+            u32 base = (va && vb) ? ty_void()
+                                  : (ty_size(ta) >= ty_size(tb) ? ta : tb);
+            u32 u = ty_unqual(base);
+
+            return ty_ptr(ty_qual(u, (u8)(q | TY_AT(u)->qual)));
+        }
+        return a;
+    }
+    if (ty_is_ptr(a))
+        return a;
+    if (ty_is_ptr(b))
+        return b;
+    /* 一支是 void 表达式（`(void)0`）时结果就是 void（C11 6.5.15 最后一条） */
+    if (a == ty_void() || b == ty_void())
+        return ty_void();
+    if (ty_is_float(a) || ty_is_float(b)) {
+        if (ty_is_float(a) && ty_is_float(b))
+            return ty_size(a) >= ty_size(b) ? a : b;
+        return ty_is_float(a) ? a : b;
+    }
+    if (ty_size(a) != ty_size(b))
+        return ty_size(a) > ty_size(b) ? a : b;
+    if (!ty_is_signed(a))
+        return a;
+    return b;
+}
+
+/* 切片的 len 在切片对象 +8 处（`IR_LOAD` 的发射器不看 imm，所以先 LEA 再 LOAD）。 */
+static u32 slice_len_load(u32 sadd)
+{
+    u32 la = irfn_vreg(&FN);
+    u32 lv = irfn_vreg(&FN);
+
+    irfn_push(&FN, IR_LEA, IRT_PTR, la, sadd, 0, 0, 8);
+    irfn_push(&FN, IR_LOAD, IRT_U64, lv, la, 0, 0, 0);
+    return lv;
+}
+
+static u32 gen_cond(void)
+{
+    u32 c = 0;
+
+    E_CALL_FALLIBLE = 0;
+    c = gen_lor();
+
+    /* c6 的错误处理后缀：`expr catch [e] { … }`。expr 给的是错误 id（0 = 成功）；
+     * 非 0 时把 id 绑到 `e.id` 再跑块。块的语义是"就地处理"，整体值仍是 id。 */
+    if (PA_IN_DROP && PA_IS_IDENT("catch") && pa_peek(1))
+        pa_error("'drop' 不能失败：它在对象释放时跑，错误没处去");
+    if (PA_IN_DEFER && PA_IS_IDENT("catch") && pa_peek(1))
+        pa_error("'catch' 不能出现在 defer 体里");
+    if (PA_IS_IDENT("catch") && c6_kw() && pa_peek(1) && E_CALL_FALLIBLE == 2)
+        pa_error("'catch' requires a call to a function returning 'T!error'");
+    while (PA_IS_IDENT("catch") && c6_kw() && pa_peek(1)
+           && (pa_peek(1)->kind == TK_IDENT || TOK_EQ(pa_peek(1), "{")
+               || tok_eq(pa_peek(1), "("))
+           && (pa_peek(1)->kind != TK_IDENT || pa_peek(2))
+           && (pa_peek(1)->kind != TK_IDENT || TOK_EQ(pa_peek(2), "{"))) {
+        u32 v0 = value_of(c);
+        u32 vty = GEN_TY;              /* catch 不影响表达式的类型（可能是 double） */
+        u32 lbody = irfn_label(&FN);
+        u32 lend = irfn_label(&FN);
+
+        pa_advance();                          /* catch */
+        /* 判据是运行时的**错误标志**，不是表达式的值：`half(8)` 这种正常返回
+         * 一个非 0 值的调用以前会被当成"出错"，catch 体就跑起来了。 */
+        {
+            u32 fl = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_CALL, IRT_I32, fl, 0, 0, 0,
+                      x64_sym(&X64, "__tcc_err_flag_get"));
+            FN.ops[FN.n - 1].narg = 0;
+            irfn_push(&FN, IR_BR, IRT_VOID, 0, fl, lbody, lend, 0);
+        }
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lbody, 0, 0, 0);
+        scope_enter();
+        if (pa_is_ch('(')) {
+            /* `catch (e) { … }`：括号包着的绑定 */
+            pa_advance();
+            if (pa_cur()->kind == TK_IDENT) {
+                Sym *e = sym_add(tok_data(pa_cur()), pa_cur()->len, ty_errpay(), SC_LOCAL);
+                u32 slot = frame_slots_for(16);
+                u32 addr = irfn_vreg(&FN);
+                Sym *gm = sym_find("c6c_err_msg", 11);
+
+                u32 idv = irfn_vreg(&FN);
+
+                pa_advance();
+                e->slot = slot;
+                irfn_push(&FN, IR_CALL, IRT_I32, idv, 0, 0, 0,
+                          x64_sym(&X64, "__tcc_err_id_get"));
+                FN.ops[FN.n - 1].narg = 0;
+                irfn_push(&FN, IR_ADDR, IRT_PTR, addr, 0, 0, 0, X64_SLOT(slot));
+                irfn_push(&FN, IR_STORE, IRT_I32, addr, idv, 0, 0, 0);
+                if (gm) {
+                    u32 mv = irfn_vreg(&FN);
+                    u32 a8 = gen_addr_off(addr, 8);
+
+                    irfn_push(&FN, IR_LOAD, IRT_PTR, mv, ident_addr(gm), 0, 0, 0);
+                    store_conv(a8, ty_ptr(ty_char()), mv, ty_ptr(ty_char()));
+                }
+            }
+            pa_expect_ch(')');
+        }
+        if (pa_cur()->kind == TK_IDENT) {
+            Sym *e = sym_add(tok_data(pa_cur()), pa_cur()->len, ty_errpay(), SC_LOCAL);
+            u32 slot = frame_slots_for(16);
+            u32 addr = irfn_vreg(&FN);
+            u32 idv = irfn_vreg(&FN);
+
+            pa_advance();
+            e->slot = slot;
+            irfn_push(&FN, IR_CALL, IRT_I32, idv, 0, 0, 0,
+                      x64_sym(&X64, "__tcc_err_id_get"));
+            FN.ops[FN.n - 1].narg = 0;
+            irfn_push(&FN, IR_ADDR, IRT_PTR, addr, 0, 0, 0, X64_SLOT(slot));
+            irfn_push(&FN, IR_STORE, IRT_I32, addr, idv, 0, 0, 0);
+            {
+                /* 消息从运行时的错误槽取（`c6c_err_msg` 是运行时 TU 里的
+                 * static，主 TU 的符号表里根本没有，以前这里永远取不到）。 */
+                u32 mv = irfn_vreg(&FN);
+                u32 a8 = gen_addr_off(addr, 8);
+
+                irfn_push(&FN, IR_CALL, IRT_PTR, mv, 0, 0, 0,
+                          x64_sym(&X64, "__tcc_err_msg_get"));
+                FN.ops[FN.n - 1].narg = 0;
+                store_conv(a8, ty_ptr(ty_char()), mv, ty_ptr(ty_char()));
+            }
+        }
+        {
+            /* 错误值已经抄进 e.id / e.msg 了，标志要**在跑块之前**清掉：
+             * 块里可能 `return`，那之后就不会再回来清了（tests/err.c6 的
+             * "调用方处理错误后可以继续"就是被这个挂住的）。 */
+            u32 cl = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_CALL, IRT_VOID, cl, 0, 0, 0,
+                      x64_sym(&X64, "__tcc_err_clear"));
+            FN.ops[FN.n - 1].narg = 0;
+        }
+        if (pa_is_ch('{'))
+            gen_block();
+        else
+            pa_error("catch 后面要一个 { … } 块");
+        /* catch 体的语义是"就地处理掉错误"：非 void 函数必须以 return /
+         * err() / goto 收尾，否则错误被吞掉、把错误 id 当成正常值接着往下跑
+         * （tests/errors/try.c6）。void 函数没有值要交出去，"记日志后继续"
+         * 是合法写法——处理块自然走到函数末尾即可，不用写 `return 0;` 那种
+         * 假返回（void 里也写不出来）。块级的终止由 gen_block 算：任意一条
+         * 语句终止、或 if 的两条路都终止，才算不落下。 */
+        if (!PA_LAST_TERM && CUR_RET_TY != ty_void())
+            pa_error("'catch' body must end with 'return', 'err()' or 'goto'");
+        scope_leave();
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        GEN_TY = vty;
+        c = v0;
+        E_CALL_FALLIBLE = 4;    /* 这一次已经被处理掉了 */
+    }
+
+    if (pa_accept_ch('?')) {
+        u32 lelse = irfn_label(&FN);
+        u32 lthen = irfn_label(&FN);
+        u32 lend = irfn_label(&FN);
+        u32 d = irfn_vreg(&FN);
+        u32 cty = cur_op_ty();
+        u32 cv = value_of(c);
+
+        /* 三元的操作数**不是** typeof 的直接操作数了：里的数组/函数指示符
+         * 照常退化。`typeof(1?f:f)` 拿到的必须是 `void (*)(void)`——
+         * tcc tests2/33_ternary_op.c:20 就靠这一点（外面再套一层 `*` 得到
+         * `void (**)(void)`）。NO_DECAY 是 parse_typeof 为**整个**表达式
+         * 设的，进到三元里就得关掉。 */
+        NO_DECAY = 0;
+        u32 t = 0;
+        u32 e = 0;
+        u32 ty = 0;
+        int tnpc = 0;      /* 两支各自是不是空指针常量（决定 void* 那半让不让位） */
+        int enpc = 0;
+
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, cv, lthen, lelse, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lthen, 0, 0, 0);
+        if (pa_is_ch(':')) {
+            /* GNU `a ?: b`：中间项省略，值就是条件表达式的值（只求值一次） */
+            t = cv;
+            ty = cty;
+            pa_advance();
+        } else {
+            t = value_of(gen_expr());
+            ty = GEN_TY;
+            tnpc = E_NPC;
+            pa_expect_ch(':');
+        }
+        irfn_push(&FN, IR_MOV, ir_ty_of(ty), d, t, 0, 0, 0);
+        irfn_push(&FN, IR_JMP, IRT_VOID, 0, lend, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lelse, 0, 0, 0);
+        e = value_of(gen_cond());
+        enpc = E_NPC;
+        irfn_push(&FN, IR_MOV, ir_ty_of(ty), d, e, 0, 0, 0);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
+        /* 结果类型按两支合并（IR 里 d 是 8 字节槽，写进去的位不变） */
+        ty = ty_ternary(ty, GEN_TY, tnpc, enpc);
+        GEN_TY = ty;
+        return d;
+    }
+    return c;
+}
+static u32 gen_assign(void)
+{
+    u32 v = 0;
+
+    E_WAS_CALL = 0;
+    E_WAS_ADDR = 0;
+    E_WEAK = 0;
+    v = gen_cond();
+
+    if (PEND_LVAL && pa_cur()->kind == TK_PUNCT) {
+        Tok *t = pa_cur();
+        int op = -1;
+        u32 addr = PEND_ADDR;
+        u32 ty = PEND_TY;
+        u32 lv_bits = PEND_BITS;
+        u32 lv_bo = PEND_BITOFF;
+
+        if (TOK_EQ(t, "="))
+            op = 0;
+        else if (TOK_EQ(t, "+="))
+            op = IR_ADD;
+        else if (TOK_EQ(t, "-="))
+            op = IR_SUB;
+        else if (TOK_EQ(t, "*="))
+            op = IR_MUL;
+        else if (TOK_EQ(t, "/="))
+            op = IR_DIV;
+        else if (TOK_EQ(t, "%="))
+            op = IR_MOD;
+        else if (TOK_EQ(t, "&="))
+            op = IR_AND;
+        else if (TOK_EQ(t, "|="))
+            op = IR_OR;
+        else if (TOK_EQ(t, "^="))
+            op = IR_XOR;
+        else if (TOK_EQ(t, "<<="))
+            op = IR_SHL;
+        else if (TOK_EQ(t, ">>="))
+            op = IR_SAR;
+        if (op >= 0) {
+            u32 r = 0;
+            int lmgd = PEND_MGD;
+            int rmgd = 0;
+            Sym *lsym = PEND_MGD_SYM;   /* 左值那个槽（清"已移走"标记要用） */
+            char opbuf[8] = {0};
+
+            /* 给只读对象赋值（`int *const p; p = 0;`）：tcc 给一条 warning 后
+             * 照常编下去，tests2/149_parameter_qualifier_errors.c 的 .expect
+             * 就是那一行。C 里这是约束违背，但上游要的是"警告 + 继续"。 */
+            if (PEND_SYM && PEND_SYM->is_const)
+                pa_warn_tcc("assignment of read-only location");
+
+            if (t->len < sizeof(opbuf)) {
+                memcpy(opbuf, tok_data(t), t->len);
+                opbuf[t->len] = 0;
+            }
+            if (op != 0 && lmgd)
+                pa_error("'%s' is not supported for a managed reference", opbuf);
+            pa_advance();
+            PEND_LVAL = 0;
+            PEND_MGD = 0;
+            r = gen_assign();
+            rmgd = (PEND_LVAL && PEND_MGD);
+            /* 按值赋值：两边是同一个"带托管字段的结构体"就是整块拷贝，
+             * 拷贝出来的引用不加计数——禁止。（`root->left = move(l)` 这种
+             * 左值是托管字段、右值是 `@T` 的，类型不同，不算。） */
+            /* 两个不同的聚合体类型之间不能赋值（`Vect@int a = b;` 里 b 是
+             * `Vect@char`）——尺寸/布局都不一样
+             * （tests/errors/generic.c6 的 test_two_instances）。 */
+            if (op == 0 && !lmgd && ty_is_agg(ty) && ty_is_agg(GEN_TY) && ty != GEN_TY
+                && !ty_is_iface(ty, NULL) && !ty_is_iface(GEN_TY, NULL)
+                && in_c6_tu())
+                pa_error("cannot convert '%s' to '%s'", ty_disp(GEN_TY), ty_disp(ty));
+            if (op == 0 && !lmgd && GEN_TY == ty && ty_has_mgd(ty)) {
+                char dnm[160] = {0};
+
+                agg_disp_name(ty, dnm, sizeof(dnm));
+                pa_error("'%s' holds managed references: an assignment is not possible. "
+                         "Allocate it with 'new' and hold it in '@%s'", dnm, dnm);
+            }
+            r = value_of(r);
+            /* `>>=` 在无符号左值上要逻辑右移。这里图省事一律记成 IR_SAR，
+             * 于是 `u64 v = ~0ull; v >>= 7;` 移完还是全 1（std 的
+             * `uvarint_encoded_len` 因此死循环，std-next 整个卡住）。 */
+            if (op == IR_SAR && !ty_is_signed(ty))
+                op = IR_SHR;
+            /* `/=`、`%=` 的 idiv/div 选择跟二元 `/`、`%` 同一个口径：看
+             * **转换后的公共类型**有没有符号（C99 6.3.1.8；gen_mul 就是这么
+             * 判的）。以前这里把 `/=` 一律记成有符号 IR_DIV，`u64 x = ~0ull;
+             * x /= 10;` 于是走 idiv，0xFFFFFFFFFFFFFFFF 被当成 -1，结果是 0
+             * 而不是 1844674407370955161。`%=` 同理。 */
+            if (op == IR_DIV || op == IR_MOD) {
+                u32 cty3 = cmp_common_ty(ty_promote(ty), ty_promote(GEN_TY));
+
+                /* 复数有自己的复合赋值通路（下面 ty_is_cplx 那一支，走
+                 * cplx_bin）；换成了 IR_UDIV 会被它当成不支持的运算。
+                 * 浮点也不用换。 */
+                if (!ty_is_cplx(ty) && !ty_is_cplx(GEN_TY)
+                    && !ty_is_cplx(cty3) && !ty_is_float(cty3)
+                    && !ty_is_signed(cty3))
+                    op = (op == IR_DIV) ? IR_UDIV : IR_UMOD;
+            }
+            if (op == 0) {
+                /* 托管引用赋值：先给新值加计数，再存，最后放掉旧值。
+                 * 这个顺序让 `p = p` 净变化为 0（先 +1 后 -1）。 */
+                if (lmgd == 3) {
+                    /* 弱槽赋值：只登记，不加计数也不释放旧值 */
+                    store_conv(addr, ty, r, GEN_TY);
+                    mgd_weak(addr, r);
+                } else if (lmgd) {
+                    u32 old = load_lval(addr, ty);
+
+                    /* 重新赋值 = 槽里又有了新引用。分支体里的赋值不能保证
+                     * 执行到，所以只有直落语句才清标记（tests/errors/gc_move.c6
+                     * 的 branch/loop/switch_case 三条）。 */
+                    if (lmgd == 1 && lsym && lsym->kind == SC_LOCAL)
+                        mv_clear(lsym->slot);
+                    /* 托管形参是**借**来的：它不拥有对象，改写它等于让调用方
+                     * 的那份引用无处安放（tests/errors/gc_borrow.c6）。 */
+                    if (lmgd == 1 && lsym && lsym->kind == SC_PARAM && in_c6_tu())
+                        pa_error("'%s@%s' is a borrow: it owns nothing, so it cannot "
+                                 "be reassigned", lsym->is_shared ? "shared " : "",
+                                 ty_disp(lsym->type));
+
+                    if (rmgd) {
+                        if (!mgd_tmp_take(r))
+                            mgd_retain(r);
+                    } else {
+                        (void)mgd_tmp_take(r);
+                    }
+                    store_conv(addr, ty, r, GEN_TY);
+                    mgd_release(old);
+                } else if (lv_bits)
+                    store_lval_bits(addr, ty, lv_bits, lv_bo, r);
+                else
+                    store_conv(addr, ty, r, GEN_TY);
+            } else {
+                u32 old_v = lv_bits ? load_bf(addr, ty, lv_bits, lv_bo,
+                                              ty_is_signed(ty), 0)
+                                    : load_lval(addr, ty);
+                u32 d = 0;
+
+                /* 指针的 `p += n` / `p -= n`：n 要按元素大小缩放（和 p++ 一样） */
+                if (ty_is_ptr(ty) && (op == IR_ADD || op == IR_SUB)) {
+                    u32 esz = ty_size(ty_target(ty));
+                    u32 k = 0;
+                    u32 m = 0;
+
+                    if (esz > 1) {
+                        k = irfn_vreg(&FN);
+                        irfn_push(&FN, IR_CONST, IRT_U64, k, 0, 0, 0, esz);
+                        m = irfn_vreg(&FN);
+                        irfn_push(&FN, IR_MUL, IRT_U64, m, r, k, 0, 0);
+                        r = m;
+                    }
+                }
+                /* 复数复合赋值（`z *= w`）：等价于 `z = z * w`，走 cplx_bin。
+                 * gen_bin2 只会按标量算，拿聚合类型下去就是垃圾。
+                 * 左操作数是**地址**（聚合的"值"就是它的地址）。 */
+                if (ty_is_cplx(ty) || ty_is_cplx(GEN_TY)) {
+                    u32 res = 0;
+
+                    if (op != IR_ADD && op != IR_SUB && op != IR_MUL && op != IR_DIV) {
+                        pa_error("'%s' is not allowed on complex values", opbuf);
+                        return r;
+                    }
+                    res = cplx_bin((u8)op, addr, ty, r, GEN_TY);
+                    store_conv(addr, ty, res, GEN_TY);
+                    GEN_TY = ty;
+                    return res;
+                }
+                /* __int128 的复合赋值（`x += n`）：只改低 8 字节，高半原样
+                 * 保留。不能走 gen_bin2 + store_conv——那会把结果重新物化成
+                 * {低, 0}，高半被清零（`v.freelist_counters += 1` 踩到过）。
+                 * 跨半的进位/借位没有实现，内核里没有这种用法。 */
+                if (ty_is_wide(ty) && !lv_bits) {
+                    u32 lo = load_lval(addr, ty_ulong());
+                    u32 res = gen_bin2(lo, ty_ulong(), (u8)op, r,
+                                       ty_is_wide(GEN_TY) ? ty_ulong() : GEN_TY);
+
+                    store_lval(addr, ty_ulong(), res);
+                    GEN_TY = ty;
+                    return res;
+                }
+                d = gen_bin2(old_v, ty, (u8)op, r, GEN_TY);
+
+                if (lv_bits)
+                    store_lval_bits(addr, ty, lv_bits, lv_bo, d);
+                else
+                    store_conv(addr, ty, d, GEN_TY);
+                r = d;
+            }
+            GEN_TY = ty;
+            return r;
+        }
+    }
+    /* 左值性要**留给上层**：`(*p)++`、`*p = x`、`&*p` 都靠它。
+     * 以前在这里无条件 value_of()，把括号里的左值性吃掉了（踩过一次）。 */
+    if (PEND_LVAL)
+        return v;
+    return value_of(v);
+}
+
+static u32 gen_expr(void)
+{
+    u32 v = gen_assign();
+
+    /* 逗号运算符：值取最右操作数（左边只求值） */
+    while (pa_accept_ch(',')) {
+        v = value_of(gen_assign());
+        if (PEND_LVAL) {
+            /* 保留左值性：最右操作数是左值时整体也是左值 */
+            mark_lval(PEND_ADDR, PEND_TY);
+        }
+    }
+    return v;
+}
+

@@ -1,0 +1,1117 @@
+/* parse_gc.c6 —— 由 parse.c6（28,889 行）拆出的第 2 段，原文件行 303–1416。
+ * 内容：@T GC 描述符 / 模板 token 重放 / 最热的 token 谓词。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+/* ---------- `@T` 的 GC 描述符 ----------
+ * 结构体类型里哪些字段是托管引用只有前端知道（类型系统里 `@U` 和 `U *`
+ * 是同一个类型 id），所以在这里单独记一张"结构体 → 托管字段下标"表，
+ * 需要时再换成偏移。 */
+#define MGDST_MAX 256
+#define MGDST_FLD 64
+static u32 MGDST_TY[MGDST_MAX];
+static u8 MGDST_IDX[MGDST_MAX][MGDST_FLD];
+static u8 MGDST_KIND[MGDST_MAX][MGDST_FLD];   /* 0=一个引用 1=引用数组 2=嵌套聚合 */
+static u8 MGDST_CNT[MGDST_MAX][MGDST_FLD];
+static u32 MGDST_N[MGDST_MAX];
+static u16 MGDST_FILE[MGDST_MAX];             /* 定义落在哪个源文件（跨 TU 环诊断用） */
+static u32 NMGDST;
+
+static void mgdst_add(u32 ty, const u8 *idx, const u8 *kind, const u8 *cnt, u32 n,
+                      u32 file)
+{
+    u32 k = 0;
+    u32 j = 0;
+
+    if (!n)
+        return;
+    for (k = 0; k < NMGDST; k++)
+        if (MGDST_TY[k] == ty)
+            break;
+    if (k == NMGDST) {
+        if (NMGDST >= MGDST_MAX)
+            return;
+        MGDST_TY[k] = ty;
+        MGDST_N[k] = 0;
+        NMGDST++;
+    }
+    /* 一个 TU 里两个结构体的类型 id 互不相同，但同一次编译里的第二个
+     * 翻译单元（tests/tu/*.c6）有自己的 id 空间之外的文件归属 —— 记下
+     * 定义所在文件，环检查才分得清「单元内成环」和「跨翻译单元成环」。 */
+    MGDST_FILE[k] = (u16)(file > 0xFFFFu ? 0xFFFFu : file);
+    if (PA_DBG_MGDST < 0)
+        PA_DBG_MGDST = getenv("C6C_DBG_MGDST") != NULL;
+    if (PA_DBG_MGDST)
+        fprintf(stderr, "[mgdst] ty=%u n=%u\n", (unsigned)ty, (unsigned)n);
+    MGDST_N[k] = 0;                 /* 同一个类型会增量登记，最后一次为准 */
+    for (j = 0; j < n && MGDST_N[k] < MGDST_FLD; j++) {
+        if (PA_DBG_MGDST < 0)
+            PA_DBG_MGDST = getenv("C6C_DBG_MGDST") != NULL;
+        if (PA_DBG_MGDST)
+            fprintf(stderr, "  [mgdst] idx=%u kind=%u cnt=%u\n",
+                    (unsigned)idx[j], (unsigned)kind[j], (unsigned)cnt[j]);
+        MGDST_IDX[k][MGDST_N[k]] = idx[j];
+        MGDST_KIND[k][MGDST_N[k]] = kind[j];
+        MGDST_CNT[k][MGDST_N[k]] = cnt[j];
+        MGDST_N[k]++;
+    }
+}
+
+static int agg_find_promoted(u32 ty, const char *nm, u32 nl, u32 *sty, u32 *soff);
+
+/* ty（含按值嵌套）里有没有叫 nm 的成员？只要个是与否。 */
+static int agg_has_member(u32 ty, const char *nm, u32 nl)
+{
+    u32 st = 0;
+    u32 so = 0;
+
+    return agg_find_promoted(ty, nm, nl, &st, &so);
+}
+
+static u32 mgdst_find(u32 ty)
+{
+    u32 k = 0;
+
+    for (k = 0; k < NMGDST; k++)
+        if (MGDST_TY[k] == ty)
+            return k;
+    return 0xFFFFFFFFu;
+}
+
+/* 类型的定义落在哪个源文件；没登记过（或没有托管字段）返回 0xFFFF。 */
+static u32 mgd_file(u32 ty)
+{
+    u32 k = mgdst_find(ty);
+
+    return k == 0xFFFFFFFFu ? 0xFFFFu : (u32)MGDST_FILE[k];
+}
+
+/* 成员 idx 的种类：0=不是托管字段 1=托管引用 2=托管引用数组 3=弱引用 */
+static int mgdst_kind(u32 ty, u32 idx)
+{
+    u32 k = mgdst_find(ty);
+    u32 j = 0;
+
+    if (k == 0xFFFFFFFFu || idx == 0xFFFFFFFFu)
+        return 0;
+    for (j = 0; j < MGDST_N[k]; j++)
+        if ((u32)MGDST_IDX[k][j] == idx) {
+            /* 内部编码：0=引用 1=引用数组 2=弱引用 3=按值嵌套
+             * 对外：1=托管引用 2=引用数组 3=弱引用（嵌套本身不是指针） */
+            if (MGDST_KIND[k][j] == 3)
+                return 0;
+            if (MGDST_KIND[k][j] == 4)
+                return 1;       /* own 也是托管引用（只是不参与引用环） */
+            return (int)MGDST_KIND[k][j] + 1;
+        }
+    return 0;
+}
+
+/* 这个类型"按值"带着托管引用吗？（结构体、按值嵌套的子结构体、
+ * 托管字段数组都算）——这种类型不能按值声明/传参/赋值：拷贝一份引用
+ * 却不加计数，两头都会以为自己拥有它。 */
+static int ty_has_mgd(u32 ty)
+{
+    u32 n = 0;
+    u32 i = 0;
+
+    if (!ty || ty_is_ptr(ty) || !ty_is_agg(ty))
+        return 0;
+    n = TY_AT(ty)->a;                 /* 成员个数 */
+    for (i = 0; i < n; i++) {
+        int k = mgdst_kind(ty, i);
+
+        if (k == 1 || k == 2)         /* 托管引用 / 托管引用数组 */
+            return 1;
+        if (k == 3)                   /* 弱引用：不拥有对象，拷贝没事 */
+            continue;
+        if (TY_AT(ty)->kids && ty_has_mgd(TY_AT(ty)->kids[i]))
+            return 1;                 /* 按值嵌套的子结构体 */
+    }
+    return 0;
+}
+
+/* 诊断里用的类型名：`struct Foo` / `union Foo` */
+static void agg_disp_name(u32 ty, char *buf, size_t cap);
+static void pa_error(const char *fmt, ...);
+static int in_c6_tu(void);
+static int E_CLOSURE_LIT;
+static const char *E_CLOSURE_NAME;
+
+/* 捕获式字面量的值是个**闭包对象**（带环境）：转成普通函数指针就把环境丢了，
+ * 调用时参数对不上、一跳就飞（tests/errors/closure_capture.c6）。 */
+static void closure_lit_check(u32 to_ty)
+{
+    if (!E_CLOSURE_LIT || !in_c6_tu())
+        return;
+    if (ty_is_ptr(to_ty) && ty_is_func(ty_target(to_ty)))
+        pa_error("this literal captures '%s', so its value is a closure, not a "
+                 "function pointer: use 'closure RET (parameters)' as the type, or "
+                 "pass the value in as a parameter",
+                 E_CLOSURE_NAME ? E_CLOSURE_NAME : "?");
+}
+
+
+
+/* 诊断里用的类型名：聚合体走 agg_disp_name，标量/指针给个短名。
+ * 轮流用 4 块缓冲，同一条 pa_error 里出现两次也不会串。 */
+static const char *ty_disp(u32 ty)
+{
+    static char b[4][96];
+    static int k;
+
+    k = (k + 1) & 3;
+    b[k][0] = 0;
+    if (ty_is_agg(ty)) {
+        agg_disp_name(ty, b[k], sizeof(b[k]));
+        return b[k];
+    }
+    if (ty == ty_void())
+        snprintf(b[k], sizeof(b[k]), "void");
+    else if (ty_is_ptr(ty)) {
+        if (ty_target(ty) == ty_void())
+            snprintf(b[k], sizeof(b[k]), "void *");
+        else if (ty_is_agg(ty_target(ty))) {
+            char t2[64] = {0};
+
+            agg_disp_name(ty_target(ty), t2, sizeof(t2));
+            snprintf(b[k], sizeof(b[k]), "%s *", t2);
+        } else
+            snprintf(b[k], sizeof(b[k]), "pointer");
+    } else if (ty_is_array(ty))
+        snprintf(b[k], sizeof(b[k]), "array of %s", ty_disp(ty_target(ty)));
+    else if (ty_is_int(ty))
+        snprintf(b[k], sizeof(b[k]), "int");
+    else
+        snprintf(b[k], sizeof(b[k]), "value");
+    return b[k];
+}
+
+static void pa_error(const char *fmt, ...);
+static u32 ty_tuple(const u32 *tys, u32 n);
+static u32 ty_slice(u32 et);
+
+/* 在函数体里声明的 struct/union：这种类型只在那个函数里可见，不能出现在
+ * 元组/切片这类"要按值搬来搬去"的地方。 */
+#define LOCAL_AGG_MAX 512
+static u32 LOCAL_AGG[LOCAL_AGG_MAX];
+static int NLOCAL_AGG;
+
+static void local_agg_mark(u32 ty)
+{
+    int i = 0;
+
+    for (i = 0; i < NLOCAL_AGG; i++)
+        if (LOCAL_AGG[i] == ty)
+            return;
+    if (NLOCAL_AGG < LOCAL_AGG_MAX)
+        LOCAL_AGG[NLOCAL_AGG++] = ty;
+}
+
+static int is_local_agg(u32 ty)
+{
+    int i = 0;
+
+    for (i = 0; i < NLOCAL_AGG; i++)
+        if (LOCAL_AGG[i] == ty)
+            return 1;
+    return 0;
+}
+
+/* 元组元素的合法性（tests/errors/tuple.c6）：元组按值搬，元素不能是 void、
+ * 函数、数组，也不能是不完整类型或者函数里声明的结构体。 */
+static u32 ty_tuple_chk(const u32 *tys, u32 tn)
+{
+    u32 i = 0;
+
+    for (i = 0; i < tn; i++) {
+        u32 t = tys[i];
+
+        if (t == ty_void()) {
+            pa_error("'tuple' element cannot be 'void'");
+            continue;
+        }
+        if (ty_is_func(t)) {
+            pa_error("'tuple' element cannot be a function type");
+            continue;
+        }
+        if (ty_is_array(t)) {
+            pa_error("'tuple' element cannot be an array type");
+            continue;
+        }
+        if (ty_is_agg(t) && ty_size(t) == 0) {
+            pa_error("'tuple' requires a complete element type, not '%s'", ty_disp(t));
+            continue;
+        }
+        if (ty_is_agg(t) && is_local_agg(t))
+            pa_error("the element type of a 'tuple' must be declared at file scope, "
+                     "but '%s' is local", ty_disp(t));
+    }
+    return ty_tuple(tys, tn);
+}
+
+/* 切片元素的合法性：和元组一样按值搬，元素必须完整、不能是函数里声明的
+ * 结构体，也不能是 `error`（tests/errors/slice.c6）。 */
+static u32 ty_slice_chk(u32 et)
+{
+    if (ty_is_agg(et) && ty_size(et) == 0)
+        pa_error("'[:]' requires a complete element type, not '%s'", ty_disp(et));
+    else if (ty_is_agg(et) && is_local_agg(et))
+        pa_error("the element type of '[:]' must be declared at file scope, but "
+                 "'%s' is local", ty_disp(et));
+    else if (ty_is_func(et))
+        pa_error("'[:]' element cannot be a function type");
+    return ty_slice(et);
+}
+
+static void agg_disp_name(u32 ty, char *buf, size_t cap)
+{
+    const char *tn = sym_tag_name(ty);
+
+    snprintf(buf, cap, "%s %s", ty_is_union(ty) ? "union" : "struct",
+             tn ? tn : "<anonymous>");
+}
+
+static void data_u64(u32 off, u64 v)
+{
+    int i = 0;
+
+    for (i = 0; i < 8; i++)
+        DATA_IMG.p[off + i] = (u8)((v >> (i * 8)) & 0xFF);
+}
+
+/* `<结构体>_drop` 登记：`void drop(struct T *self)` 和结构体体里的
+ * `void drop()` 方法都算 T 的析构，运行时释放到零时调它。 */
+#define MGD_DROP_MAX 128
+static u32 DROP_TY[MGD_DROP_MAX];
+static u32 DROP_SYM[MGD_DROP_MAX];
+static u32 NDROP;
+
+static void drop_reg(u32 ty, u32 sym)
+{
+    u32 k = 0;
+
+    for (k = 0; k < NDROP; k++)
+        if (DROP_TY[k] == ty) {
+            DROP_SYM[k] = sym;
+            return;
+        }
+    if (NDROP < MGD_DROP_MAX) {
+        DROP_TY[NDROP] = ty;
+        DROP_SYM[NDROP] = sym;
+        NDROP++;
+    }
+}
+
+/* 这个符号是不是登记过的析构函数（`T_drop`）？析构函数不能显式调用：
+ * 它由引用计数在最后一个引用放掉时调。 */
+static int drop_is_sym(u32 sym)
+{
+    u32 k = 0;
+
+    if (!sym)
+        return 0;
+    for (k = 0; k < NDROP; k++)
+        if (DROP_SYM[k] == sym)
+            return 1;
+    return 0;
+}
+
+static u32 drop_of(u32 ty)
+{
+    u32 k = 0;
+
+    for (k = 0; k < NDROP; k++)
+        if (DROP_TY[k] == ty)
+            return DROP_SYM[k];
+    return 0;
+}
+
+#define DESC_MAX 256
+static u32 DESC_TY[DESC_MAX];
+static u32 DESC_SYM[DESC_MAX];
+static u32 NDESC;
+
+/* 把 ty 的托管字段展开成偏移表（递归进按值嵌套的结构体，数组按元素展开）。
+ * 返回写进 out 的条数。 */
+static u32 mgd_offsets(u32 ty, u32 base, u32 *out, u32 cap, u32 n)
+{
+    u32 mi = mgdst_find(ty);
+    u32 k = 0;
+
+    if (mi == 0xFFFFFFFFu)
+        return n;
+    for (k = 0; k < MGDST_N[mi] && n < cap; k++) {
+        u32 mo = ty_member_off(ty, MGDST_IDX[mi][k]);
+        u32 kind = MGDST_KIND[mi][k];
+        u32 cnt = MGDST_CNT[mi][k];
+        u32 i = 0;
+
+        if (kind == 0 || kind == 4) {
+            /* 4 = `own @T`：不参与引用环分析，但销毁时照样要放 */
+            out[n++] = base + mo;
+        } else if (kind == 1) {
+            /* 引用数组：元素是 8 字节指针，逐个登记 */
+            for (i = 0; i < cnt && n < cap; i++)
+                out[n++] = base + mo + i * 8;
+        } else if (kind == 3) {
+            n = mgd_offsets(ty_member(ty, MGDST_IDX[mi][k]), base + mo, out, cap, n);
+        }
+    }
+    return n;
+}
+
+/* 给结构体类型 ty 发一份 `{ drop, foff, nfoff }` 描述符，返回数据符号。 */
+/* ty 里偏移 off 上的成员是托管引用吗？（方法体里裸写成员名时要用：
+ * 那里是手搓地址，不会经过普通成员访问的 PEND_MGD 判定） */
+static int mgd_at_off(u32 ty, u32 off)
+{
+    u32 foffs[64] = {0};
+    u32 n = 0;
+    u32 i = 0;
+
+    n = mgd_offsets(ty, 0, foffs, 64, 0);
+    for (i = 0; i < n; i++)
+        if (foffs[i] == off)
+            return 1;
+    return 0;
+}
+
+static u32 mgd_desc(u32 ty)
+{
+    u32 k = 0;
+    u32 off = 0;
+    u32 foff = 0;
+    u32 fsym = 0;
+    u32 mi = 0;
+    u32 nf = 0;
+    u32 *foffs = NULL;
+    u32 drop_sym = 0;
+    char nm[192] = {0};
+    const char *tag = sym_tag_name(ty);
+
+    for (k = 0; k < NDESC; k++)
+        if (DESC_TY[k] == ty)
+            return DESC_SYM[k];
+    if (NDESC >= DESC_MAX)
+        return 0;
+    mi = mgdst_find(ty);
+    if (mi != 0xFFFFFFFFu && MGDST_N[mi] > 0) {
+        u32 FOFF_MAX2 = 8 * MGDST_FLD;
+
+        foffs = arena_alloc(&A_main, (size_t)FOFF_MAX2 * sizeof(u32));
+        nf = mgd_offsets(ty, 0, foffs, FOFF_MAX2, 0);
+        if (nf) {
+            foff = data_alloc(nf * 8, 8);
+            for (k = 0; k < nf; k++)
+                data_u64(foff + k * 8, (u64)foffs[k]);
+            snprintf(nm, sizeof(nm), "__c6_fo_%u", (unsigned)ty);
+            fsym = x64_data_sym(&X64, arena_strdup(&A_main, nm), ELF_HDR + foff);
+        }
+    }
+    drop_sym = drop_of(ty);
+    off = data_alloc(24, 8);
+    if (drop_sym)
+        data_fixup_add(off, drop_sym);
+    if (fsym)
+        data_fixup_add(off + 8, fsym);
+    data_u64(off + 16, (u64)nf);
+    snprintf(nm, sizeof(nm), "__c6_desc_%u", (unsigned)ty);
+    k = x64_data_sym(&X64, arena_strdup(&A_main, nm), ELF_HDR + off);
+    DESC_TY[NDESC] = ty;
+    DESC_SYM[NDESC] = k;
+    NDESC++;
+    return k;
+}
+
+/* c6 元组 `(T1, T2, …)`：就是一个布局固定的匿名 struct，成员名按位置叫
+ * "0"/"1"/…。按元素类型列表缓存，同一个元组在任何地方都是同一个类型 id。 */
+#define TUPLE_CACHE_MAX 128
+#define TUPLE_MAXN 8
+static u32 TUPLE_KEY[TUPLE_CACHE_MAX][TUPLE_MAXN];
+static u32 TUPLE_TY[TUPLE_CACHE_MAX];
+static u32 NTUPLE;
+
+static u32 ty_tuple(const u32 *tys, u32 n)
+{
+    u32 i = 0;
+    u32 j = 0;
+    u32 mem[TUPLE_MAXN] = {0};
+    const char *names[TUPLE_MAXN] = {0};
+    u32 lens[TUPLE_MAXN] = {0};
+    u32 ty = 0;
+
+    if (n < 2)
+        return n ? tys[0] : ty_int();
+    for (i = 0; i < NTUPLE; i++) {
+        int same = 1;
+
+        for (j = 0; j < n; j++)
+            if (TUPLE_KEY[i][j] != tys[j])
+                same = 0;
+        if (same)
+            return TUPLE_TY[i];
+    }
+    for (j = 0; j < n; j++) {
+        char *nm = arena_alloc(&A_main, 4);
+
+        mem[j] = tys[j];
+        nm[0] = (char)('0' + (int)j);
+        nm[1] = 0;
+        names[j] = nm;
+        lens[j] = 1;
+    }
+    ty = ty_agg(mem, NULL, n, 0, 1u + (u32)(sym_hash_str("tuple", 5) & 0x7FFFFFFFu) + NTUPLE);
+    agg_names_set(ty, names, lens, n);
+    if (NTUPLE < TUPLE_CACHE_MAX) {
+        for (j = 0; j < n; j++)
+            TUPLE_KEY[NTUPLE][j] = tys[j];
+        TUPLE_TY[NTUPLE] = ty;
+        NTUPLE++;
+    }
+    return ty;
+}
+
+static int ty_is_tuple(u32 ty)
+{
+    u32 i = 0;
+
+    for (i = 0; i < NTUPLE; i++)
+        if (TUPLE_TY[i] == ty)
+            return 1;
+    return 0;
+}
+
+static Tok PA_BUF[PA_LOOK];
+static int PA_HAVE;
+/* 环形游标：消费时只挪 PA_HEAD，不再把整个窗口往前 memmove。
+ * 窗口满的时候（一次深度前瞻之后）每次 advance 要搬 15 个 32 字节的
+ * token，profiler 里 pa_fill 一项就占 16%。 */
+static int PA_HEAD;
+
+/* 窗口里“当前 token”的地址，PA_HAVE == 0 时为 NULL。
+ *
+ * pa_cur() 是**全编译器调用次数最多的函数**（tcc.c 上一次编译 648 万次，
+ * 加上 pa_is_punct 319 万、pa_is_ident 239 万），原来每次都要
+ * `PA_HAVE 判断 + PA_HEAD 取模 + PA_BUF 基址` 三条 load 加几条 lea。
+ * 把地址缓存在这里之后只剩一条 load 一次判断，省下约 4 条指令/次。
+ * 只在 pa_fill 结尾和 pa_advance 结尾写，另外 PA_HAVE 清零的地方统一走
+ * pa_win_clear()。 */
+static Tok *PA_CURP;
+
+C6C_INLINE void pa_win_clear(void)
+{
+    PA_HAVE = 0;
+    PA_CURP = NULL;
+}
+
+/* ---------- 模板（泛型）的 token 重放 ----------
+ * c6 的模板在声明处只**捕获 token 区间**，实例化时把这段 token 重放一遍，
+ * 参数名临时绑成 typedef——不需要"类型替换"那套机械，模板体里写什么就按
+ * 什么解析。捕获和重放都挂在 pa_fill 上，前向窗口的逻辑一行没动。 */
+#define RP_MAX 8
+typedef struct RpFrame {
+    Tok *toks;
+    u32 n;
+    u32 pos;
+} RpFrame;
+
+static RpFrame RP[RP_MAX];
+static int RP_N;
+
+/* token 来源栈：重放模板时，当前**前瞻窗口里还没消费**的 token 必须先存下来、
+ * 排到重放流后面去（否则重放一开始读到的是源文件里紧跟着的那几个）。
+ * 栈空时用预处理器。 */
+#define SRC_MAX 16
+typedef struct TokSrc {
+    Tok *t;
+    u32 n;
+    u32 pos;
+} TokSrc;
+
+static TokSrc SRC[SRC_MAX];
+static int NSRC;
+
+static void pa_src_push(Tok *t, u32 n)
+{
+    if (NSRC >= SRC_MAX || n == 0)
+        return;
+    SRC[NSRC].t = t;
+    SRC[NSRC].n = n;
+    SRC[NSRC].pos = 0;
+    NSRC++;
+}
+
+/* 把 `t` 压回源栈、让解析器重读一遍。**前瞻窗口里已经拉到但还没消费的 token
+ * 必须先垫在下面**（SRC 是栈，后压的在上面），否则重放一开始读到的是那几个
+ * 旧 token，整段就串位了。 */
+static Tok *pa_peek(int k);      /* 下面几百行才定义，这里先用 */
+
+static void pa_src_push_back(Tok *t, u32 n)
+{
+    if (PA_HAVE > 0) {
+        Tok *save = arena_alloc(&A_main, sizeof(Tok) * (size_t)PA_HAVE);
+        u32 ns = (u32)PA_HAVE;
+        u32 q = 0;
+
+        for (q = 0; q < ns; q++)
+            save[q] = *pa_peek((int)q);
+        pa_win_clear();
+        pa_src_push(save, ns);
+    }
+    pa_src_push(t, n);
+}
+
+#define CAP_MAX 32768
+static Tok CAP_TOK[CAP_MAX];
+static u32 CAP_N;
+static int CAP_ON;
+
+static void pa_fill(int want)
+{
+    if (PA_HAVE >= want)
+        return;
+    while (PA_HAVE < want && PA_HAVE < PA_LOOK) {
+        int at = PA_HEAD + PA_HAVE;
+        Tok *t = NULL;
+        int k = 0;
+
+        if (at >= PA_LOOK)
+            at -= PA_LOOK;
+        /* 直接填进窗口格子（out 只是中途落脚点）：先落到局部 Tok、再拷进
+         * PA_BUF 是每个 token 两趟 40 字节的搬运。 */
+        t = &PA_BUF[at];
+        if (NSRC > 0) {
+            TokSrc *sc = &SRC[NSRC - 1];
+
+            if (sc->pos < sc->n) {
+                *t = sc->t[sc->pos++];
+                k = (int)t->kind;
+            } else {
+                NSRC--;
+                continue;
+            }
+        } else {
+            k = pp_next(t);
+            if (k == TK_NL)
+                continue;
+        }
+        /* 捕获要记**所有**进来的 token，不只是预处理器的。函数字面量里再写
+         * 函数字面量时，外层体是从 SRC 栈里重放的，只记预处理器那条路的话
+         * 内层体捕到的是空串（`tests/fn_lit.c6` 的嵌套字面量）。 */
+        if (CAP_ON && CAP_N < CAP_MAX) {
+            /* 拉进来的 token 未必都会被消费（前瞻窗口会多拉几个），
+             * 由捕获结束时的花括号配平来裁掉多余的。 */
+            CAP_TOK[CAP_N++] = *t;
+        }
+        PA_HAVE++;
+        if (k == TK_EOF)
+            break;
+    }
+    PA_CURP = PA_HAVE > 0 ? &PA_BUF[PA_HEAD] : NULL;
+}
+
+static Tok *pa_peek_slow(int k)
+{
+    static Tok eof_tok;
+    static int inited = 0;
+
+    if (!inited) {
+        memset(&eof_tok, 0, sizeof(eof_tok));
+        eof_tok.kind = TK_EOF;
+        inited = 1;
+    }
+    pa_fill(k + 1);
+    if (k >= PA_HAVE)
+        return &eof_tok;
+    {
+        int idx2 = PA_HEAD + k;
+
+        if (idx2 >= PA_LOOK)
+            idx2 -= PA_LOOK;
+        return &PA_BUF[idx2];
+    }
+}
+
+/* 前瞻一格是解析器最频繁的动作之一（profile 里 pa_peek 占 2.6%）。
+ * 窗口里已经有就直接给指针，不再走 pa_fill 的那个函数调用 + 判空。 */
+C6C_INLINE Tok *pa_peek(int k)
+{
+    if (k < PA_HAVE) {
+        int idx = PA_HEAD + k;
+
+        if (idx >= PA_LOOK)
+            idx -= PA_LOOK;
+        return &PA_BUF[idx];
+    }
+    return pa_peek_slow(k);
+}
+
+/* 窗口里有当前 token 就直接给指针（一条 load + 一次判断）。慢路只在窗口
+ * 空掉的时候走：pa_fill(1) 重新拉，再退到 EOF 哨兵。338 个调用点、动态调用
+ * 千万级，做成宏把建帧/拆帧省掉；实参没有副作用，重复求值也安全。 */
+static Tok *pa_cur_slow(void)
+{
+    pa_fill(1);
+    if (PA_CURP)
+        return PA_CURP;
+    return pa_peek(0);
+}
+
+#define pa_cur() (PA_CURP ? PA_CURP : pa_cur_slow())
+
+static void pa_advance(void)
+{
+    if (PA_HAVE <= 0)
+        return;
+    PA_HEAD++;
+    if (PA_HEAD >= PA_LOOK)
+        PA_HEAD = 0;
+    PA_HAVE--;
+    pa_fill(1);
+    PA_CURP = PA_HAVE > 0 ? &PA_BUF[PA_HEAD] : NULL;
+}
+
+/* ---- 最热的三个 token 谓词 ----------------------------------------------
+ * 自举剖析里 pa_is_ch / pa_is_punct / pa_is_ident_n / tok_eq_len 四个合起来
+ * 占 19%：自举时 C6C_INLINE 退化成 `static inline`，c6c 不内联，所以每层都是
+ * 一次真调用（建帧 + 拆帧 + 参数搬运约十条指令），而这三个谓词被调用两千万
+ * 次 —— 光把**嵌套的那一层**调用摊平（pa_is_punct → tok_eq、pa_is_ident_n →
+ * tok_eq_len 全改成函数体里就地比较），就少两千万次调用。
+ *
+ * 不改成宏：调用点有 700 多个，宏展开会把每个调用者都撑大十条指令，实测
+ * 反而慢 4%（I-cache 换不来那点指令数）。所以这里只做"一层实现 + 瘦函数体"。
+ * 动态字符串版本留给 pa_expect_punct 一处。 */
+C6C_INLINE int pa_is_ch(int ch)
+{
+    Tok *t = pa_cur();
+
+    /* `a || b` 在 C 里是**一个值**：自举时它要落一条槽再读回来比较（约九条
+     * 指令）。这里拆成两条 if，短路语义一样，生成的是两条直接跳转。 */
+    if (t->kind != TK_PUNCT)
+        return 0;
+    if (t->len != 1)
+        return 0;
+    return (u8)tok_data(t)[0] == (u8)(ch & 0xFF);
+}
+
+C6C_INLINE int pa_is_punct(const char *s)
+{
+    Tok *t = pa_cur();
+    const char *d = NULL;
+    u32 i = 0;
+
+    if (t->kind != TK_PUNCT)
+        return 0;
+    if (t->len == 0)
+        return 0;
+    d = tok_data(t);
+    if (d[0] != s[0])
+        return 0;
+    if (s[t->len] != 0)
+        return 0;
+    for (i = 1; i < t->len; i++)
+        if (d[i] != s[i])
+            return 0;
+    return 1;
+}
+
+C6C_INLINE int pa_is_ident_n(const char *s, u32 n)
+{
+    Tok *t = pa_cur();
+    const char *d = NULL;
+    u32 i = 0;
+
+    if (t->kind != TK_IDENT)
+        return 0;
+    if (t->len != n)
+        return 0;
+    d = tok_data(t);
+    if (n == 1)
+        return (u8)d[0] == (u8)s[0];
+    for (i = 0; i < n; i++)
+        if ((u8)s[i] != (u8)d[i])
+            return 0;
+    return 1;
+}
+
+C6C_INLINE int pa_accept_ident_n(const char *s, u32 n)
+{
+    if (pa_is_ident_n(s, n)) {
+        pa_advance();
+        return 1;
+    }
+    return 0;
+}
+
+C6C_INLINE int pa_is_ident(const char *s)
+{
+    Tok *t = pa_cur();
+
+    if (t->kind != TK_IDENT)
+        return 0;
+    return tok_eq(t, s);
+}
+
+C6C_INLINE int pa_accept_punct(const char *s)
+{
+    if (pa_is_punct(s)) {
+        pa_advance();
+        return 1;
+    }
+    return 0;
+}
+
+C6C_INLINE int pa_accept_ident(const char *s)
+{
+    if (pa_is_ident(s)) {
+        pa_advance();
+        return 1;
+    }
+    return 0;
+}
+
+#define PA_IS_IDENT(lit) pa_is_ident_n((lit), (u32)(sizeof(lit) - 1))
+#define PA_ACCEPT_IDENT(lit) pa_accept_ident_n((lit), (u32)(sizeof(lit) - 1))
+
+C6C_INLINE int pa_accept_ch(int ch)
+{
+    Tok *t = pa_cur();
+
+    if (t->kind != TK_PUNCT)
+        return 0;
+    if (t->len != 1)
+        return 0;
+    if ((u8)tok_data(t)[0] != (u8)(ch & 0xFF))
+        return 0;
+    pa_advance();
+    return 1;
+}
+
+static void pa_dbg_counts(void);
+static u32 frame_slots_for(u32 size);
+static void gen_init_braced(u32 addr, u32 ty, u32 off);
+static void gen_init_obj(u32 addr, u32 ty, u32 off);
+static u32 INIT_COUNT;      /* 上一次初始化器给了多少个元素（补全 a[] 长度用） */
+static int INIT_CNT_OK;     /* INIT_COUNT 是否被这次初始化器写过（空初始化器也算 0） */
+/* GNU 语句表达式 ({ ... })：值 = 块里最后一条表达式语句的值 */
+static u32 BLOCK_VAL;
+static u32 BLOCK_TY;
+static int BLOCK_HAS;
+static u32 METHOD_SELF_TY;  /* 结构体内方法：接收者类型（0 = 普通函数） */
+/* 方法体入口那一层作用域。模板实例的体是在实例化点展开的，那里能看见
+ * 调用方函数的局部量——裸字段名会被同名局部量遮住（见 sym_in_method_scope）。 */
+static Scope *METHOD_SCOPE_BASE;
+static u32 CUR_RET_TY;      /* 当前函数的返回类型（return 要按它转换） */
+/* 聚合按值返回的"结果槽"（**只给 C99 输出后端**用）：C 的语义是调用者提供
+ * 位置、被调方写进去；C99 后端以前返回的是被调方帧里那个临时对象的地址，
+ * 调用方拿到就已经失效——它生成的 C 在 `gcc -O1` 下读到被复用的栈，
+ * `struct S s = f();` 全是垃圾（native/LLVM 后端各自有自洽的约定，不受影响）。
+ * 约定：这种函数多收一个隐藏形参（排在所有显式形参后面），`return <聚合>`
+ * 把对象拷进去、再把这个指针原样返回。只在 C99 后端开，所以同一个程序里
+ * 每一对调用点/定义都一致；变参函数不参与（位置对不齐）。 */
+static u32 CUR_SRET;
+/* `CUR_SRET` 有没有值**不能**用"是不是 0"判断：虚寄存器 0 是合法的（零形参
+ * 函数的第一个 vreg 就是 0），拿 0 当哨兵会让 `struct A f(void)` 这种最常见的
+ * 写法悄悄退回旧路径。 */
+static int CUR_SRET_ON;
+
+/* 聚合按值返回走"调用者给槽"那套约定吗？ */
+static int agg_ret_abi(u32 fty, u32 rty)
+{
+    if (!C99_MODE)
+        return 0;               /* native / LLVM 后端保持各自的既有约定 */
+    if (!rty || (!ty_is_agg(rty) && !ty_is_wide(rty)) || ty_size(rty) == 0)
+        return 0;
+    /* 变参函数不参与：隐藏实参排在"实际传了几个实参"后面，被调方那边没有
+     * 确定位置。**零形参是例外**：c6c 把 `(void)`/`()` 这种无形参表当成
+     * "可以多传实参"（`f(void)` 写成 `f(1,2)` 也能编），但零形参时隐藏实参
+     * 正好落在第 0 个，两边一致——不认这条，`struct A ma(void)` 这种最常见的
+     * 写法就退回"返回被调方帧地址"，C99 后端在 `-O1` 下读出来是垃圾。 */
+    if (fty && ty_func_variadic(fty) && ty_func_nparams(fty) > 0)
+        return 0;
+    if (fty && ty_is_closure(fty, NULL))
+        return 0;               /* 闭包走 thunk，隐藏实参位置对不齐 */
+    return 1;
+}
+static u32 ty_promote(u32 ty);
+/* `sizeof("a" "b" …)`：括号里是一串（至少一个）相邻字符串字面量、后面紧跟
+ * `)`。以前只认"恰好一个"字面量，拼接的（`sizeof("39°" "54'15\"N")`）掉进
+ * 表达式分支，拿到的是退化后的 `char *`，sizeof 变成 8——stdgeo 的
+ * `S(...)` 这类拼接字面量长度全错（DMS 的秒位被截掉，to_deg 少算 15 角秒）。 */
+static int sizeof_lit_run(void)
+{
+    int k = 1;
+
+    if (!pa_is_ch('(') || !pa_peek(1) || pa_peek(1)->kind != TK_STR)
+        return 0;
+    while (k < 64 && pa_peek(k) && pa_peek(k)->kind == TK_STR)
+        k++;
+    return pa_peek(k) && pa_peek(k)->kind == TK_PUNCT && tok_eq(pa_peek(k), ")");
+}
+
+static u32 gen_unary(void);
+static int parse_const_u64(u64 *out);
+static u32 cur_op_ty(void);
+static u32 gen_convert(u32 v, u32 from, u32 to);
+static void gen_block(void);
+/* C99 复数（_Complex）：类型层在 parse_typespec 前面，值运算在 gen_mul 前面 */
+static int ty_is_cplx(u32 ty);
+static u32 cplx_comp(u32 cty);
+static u32 cplx_temp(u32 cty);
+static u32 cplx_load(u32 addr, u32 ct, u32 off);
+static void cplx_store(u32 addr, u32 ct, u32 off, u32 v);
+static u32 cplx_from_real(u32 v, u32 vty, u32 cty);
+static u32 cplx_zero(u32 ct);
+static u32 cplx_bin(u8 op, u32 a, u32 aty, u32 b, u32 bty);
+static u32 cplx_cmp(u8 cc, u32 a, u32 aty, u32 b, u32 bty);
+static u32 cplx_neg(u32 a, u32 cty);
+static u32 gen_int_lit(u64 c, u32 ty);
+static u32 gen_cmp3(u32 a, u32 aty, u32 b, u32 bty, u8 cc, u32 cty);
+
+typedef struct InitSave {
+    u32 n;
+    int trunc;
+    u32 cur;
+    u32 max;
+    u32 lvd;
+    u32 count;
+    int cntok;
+    u32 *off;
+    u32 *ty;
+    u32 *bits;
+    u32 *boff;
+    u32 *lvty;
+    u32 *lvoff;
+} InitSave;
+
+/* 复合字面量（`(Str){ … }`）可能出现在**另一个初始化器里**：
+ * `Str a[3] = { (Str){ … }, (Str){ … }, … }`。它内部的 gen_init_obj 会把全局
+ * 的叶子表（LF_）、游标（INIT_CUR / INIT_MAX）和层栈（LV_）整个重建，外面那个
+ * 初始化器接着走时游标已经指向别处——表现就是"只有第一个元素被写进去，剩下两个
+ * 被 skip_init_list 当成多余的值吞掉"（std-search2 的倒排统计因此对不上）。
+ * 进出各存/取一次，外面那个初始化器完全不受影响。 */
+static void init_save(InitSave *st);
+static void init_restore(InitSave *st);
+
+/* 上限可调：环境变量 C6C_MAX_ERRORS（默认 20），调大是为了能一次看清
+ * 大文件（比如 tcc.h）里所有独立的错误点。 */
+static int pa_err_cap = -1;
+
+/* 当前 token 所在的源文件是不是按 c6 解析（`.c6`/`.c6i` 根文件，或者从它们
+ * include 进来的头文件）？c6 的语法与诊断只对这些文件生效：纯 C 的 TU
+ * （`tests/abi/*_plain.c`、tcc 的源码）和它 include 的外部头照 C 的规矩来
+ * ——那边"未初始化"是合法的。 */
+static int DEF_DEPTH;      /* 前向声明：块嵌套深度（定义在后面，见 gen_block） */
+
+
+/* 自动挂上的自带运行时（lib/rt.c6）的源文件 id，0 = 还没挂。
+ *
+ * 它**不参与** c6 身份判定：运行时是 c6c 自己无条件塞进来的，跟用户这一单
+ * 编的是不是 c6 无关。运行时本身按后缀是 c6（in_c6_tu() 用这个 id 把它摘
+ * 出去），但它 include 进来的头文件继承的是压栈时当前文件的身份——纯 C 的
+ * TU 不会因为 rt.c6 被预处理到，就把外部头里的 `int bytes;` 也按 c6 的
+ * "必须初始化"查（实测：只 include <linux/list.h> 会多出 3 条这类假诊断）。 */
+/* 0 是第一个被 src_new 分配的文件 id（用户源文件通常就是它），不能拿 0 当
+ * "还没挂运行时"的哨兵：-c（ET_REL）不挂 rt.c6，C6_RT_FILE 就一直是 0，
+ * in_c6_tu() 会把用户 .c6 的每个 token 都当成运行时的、一律关掉软关键字
+ * （实测：break gen_decl_from_spec 时 PA_CURP->file == 0 且 C6_RT_FILE == 0，
+ * `test "trivial" {...}` 被当成 C 声明报"顶层声明缺名字"）。 */
+static u32 C6_RT_FILE = 0xFFFFFFFFu;
+
+/* iface.c6（在 parse.c6 之后 include）：-c --emit-iface 编的是模块目标文件，
+ * 它的 test 块不合成 main，留给真正的应用入口。 */
+extern int C6_IFACE_MODULE_OBJ;
+
+/* in_c6_tu() 的按文件缓存：文件 id → 后缀类别（1 = `.c6`，2 = `.h`，3 = 别的）。
+ * 这个判断每个 token 都要被问一次（`c6_kw()` 撒在声明、表达式、语句解析的每个
+ * 岔路口），原来每问一次就 strlen(路径) + memcmp 走一遍路径字符串——c6c 自己
+ * 1.2 MB 源码上有几百万次，profiler 里占 2.7%。后缀不会变，按文件 id 记一次就
+ * 够；`.h` 的答案还要看它是从哪个文件压进来的（SrcFile.c6_ctx），那一位在
+ * pp_push_file_ex() 里定，这里不用重算。 */
+#define C6K_MAX 8192
+static u8 C6K_CLASS[C6K_MAX];
+
+/* c6c **自带**的 include 目录（stddef.h / string.h … 所在的那几个），由
+ * main.c6 的 setup_incdirs() 填。声明的落点必须在 parse.c6——它比 main.c6
+ * 先被 #include 进来（见 src/c6c.c6 的顺序）。 */
+#define C6_SELF_INCDIRS_MAX 5
+static const char *C6_SELF_INCDIR[C6_SELF_INCDIRS_MAX];
+static int N_C6_SELF_INCDIR;
+
+/* c6c **自带的** include/ 里的头（stddef.h / string.h / stdio.h …）：那是 c6
+ * 自己的头，按 c6 的规矩解析，不是外部 C 头。
+ *
+ * 为什么要单列一条：这些头里的声明（`typedef unsigned long size_t;`、
+ * `void *memcpy(void *dst, const void *src, size_t n);`）是**规范写法**，但
+ * `in_c6_tu()` 只看后缀——`.h` 在纯 C 的 TU 里被当成"外部头"，于是
+ * 「不带类型说明符」那条判据把它们全认成隐式 int，一个空 TU 上刷 218 条
+ * `type defaults to int` 的**假警告**（实测：`-fsyntax-only` 一个只 include
+ * <stddef.h> 的文件，stderr 218 行）。编译内核这种每行都要 `-Werror` 的活
+ * 直接被这层噪声淹没，真正要看的诊断反而看不见。
+ *
+ * 判据取"路径是否落在 INCDIR[] 里某个 c6 自带目录下"：命令行 -I 给的目录
+ * 不算（那是用户的外部头），而是 setup_incdirs() 按 C6C_SELF_DIR 拼出来的那
+ * 几个——`<self>/include`、`<self>/../include`、`<self>/../lib/c6/include`
+ * （安装布局下 <self> = <prefix>/bin，第三条正是 <prefix>/lib/c6/include），
+ * 外加 `-B` 目录下的 `include/`。它们由 main.c6 在填 INCDIR[] 时同步记进
+ * C6_SELF_INCDIR[]，这里只做前缀比较。 */
+static int c6_bundled_header(const char *path, size_t n)
+{
+    int i = 0;
+
+    if (!path || n < 8)
+        return 0;
+    for (i = 0; i < N_C6_SELF_INCDIR; i++) {
+        const char *d = C6_SELF_INCDIR[i];
+        size_t dn = d ? strlen(d) : 0;
+
+        if (dn && n > dn + 1 && path[dn] == '/'
+            && memcmp(path, d, dn) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* `.c6i` 是 -c --emit-iface 生成的声明接口：里面的 Str / 切片 / T!error
+ * 必须和 `.c6` 走同一套软关键字与 struct 自动 typedef。 */
+static int c6_src_ext(const char *path, size_t n)
+{
+    return (n > 3 && memcmp(path + n - 3, ".c6", 3) == 0)
+        || (n > 4 && memcmp(path + n - 4, ".c6i", 4) == 0);
+}
+
+static int in_c6_tu(void)
+{
+    Tok *t = pa_cur();
+    SrcFile *f = NULL;
+    u32 id = 0;
+    u8 k = 0;
+    size_t n = 0;
+
+    if (!t)
+        return 0;
+    id = t->file;
+    if (id < C6K_MAX)
+        k = C6K_CLASS[id];
+    if (!k) {
+        f = file_by_id(id);
+        if (!f || !f->path)
+            return 0;
+        n = strlen(f->path);
+        if (c6_src_ext(f->path, n))
+            k = 1;
+        else if (c6_bundled_header(f->path, n))
+            k = 1;      /* c6c 自带的 include/ 就是 c6 的头，不是外部 C 头 */
+        else if (n > 2 && memcmp(f->path + n - 2, ".h", 2) == 0)
+            k = 2;
+        else
+            k = 3;
+        if (id < C6K_MAX)
+            C6K_CLASS[id] = k;
+    }
+    if (k == 1) {
+        /* 自动挂上的运行时不算数：它是 c6c 自己塞的，不代表用户编的是 c6 */
+        return ((u32)id == C6_RT_FILE) ? 0 : 1;
+    }
+    if (k == 2) {
+        /* 头文件跟着包含链走：从 .c6 里 include 进来的按 c6 的规矩查
+         * （tests/errors/loc.c6 的 test_sizeof_in_header），从纯 C 的
+         * .c/.h 里进来的照 C 的规矩来。身份在 pp_push_file_ex() 压栈时
+         * 按"从哪里来"算好，不存在跨 TU 的全局开关。 */
+        if (!f)
+            f = file_by_id(id);
+        return (f && f->c6_ctx) ? 1 : 0;
+    }
+    return 0;
+}
+
+/* c6 的软关键字（`shared` / `weak` / `own` / `closure` / `try` / `@` …）只在
+ * .c6 里才有特殊含义。`.c` 是**纯 C99**（README 明说没有 -std=c6），这些词
+ * 在那里必须是普通标识符：`int shared = 1;`、`struct S { int own; };`、
+ * `s.weak++`、`s.try` 全都要编得过。所有认这几个词的地方都先过这一道。 */
+/* 27 个调用点，每个 token 都要问一遍：一层薄函数也是十條指令的建帧/拆帧，
+ * 直接用宏接到 in_c6_tu 上。 */
+#define c6_kw() in_c6_tu()
+
+static Tok *PA_ERR_AT;
+static void pa_error(const char *fmt, ...)
+{
+    va_list ap = {0};
+    Tok *t = PA_ERR_AT ? PA_ERR_AT : pa_cur();
+
+    PA_ERRS++;
+    if (pa_err_cap < 0) {
+        const char *e = getenv("C6C_MAX_ERRORS");
+
+        pa_err_cap = e ? atoi(e) : 20;
+        if (pa_err_cap <= 0)
+            pa_err_cap = 20;
+    }
+    if (PA_ERRS > (u32)pa_err_cap) {
+        diag_emit("c6c: 错误太多，停止");
+        exit(1);
+    }
+    if (getenv("C6C_DBG_COUNTS"))
+        pa_dbg_counts();
+    {
+        /* 文件 id 0 是**合法**的首个文件——不能拿 0 当"没有位置" */
+        SrcFile *sf = file_by_id(t->file);
+        char msg[1024] = {0};
+        int n = 0;
+
+        if (!sf && FILES.head)
+            sf = FILES.head;
+        n = snprintf(msg, sizeof(msg), "c6c: %s:%u: ", sf ? src_path_of(sf) : "<internal>",
+                     sf ? src_line_of(sf, t->off) : 0);
+        if (n < 0)
+            n = 0;
+        if (n > (int)sizeof(msg) - 2)
+            n = (int)sizeof(msg) - 2;
+        va_start(ap, fmt);
+        vsnprintf(msg + n, sizeof(msg) - (size_t)n, fmt, ap);
+        va_end(ap);
+        msg[sizeof(msg) - 1] = 0;
+        /* 走 diag_emit：一行 path:line: 打到 stderr（字节与以前一样）。 */
+        diag_emit(msg);
+    }
+}
+
+static void pa_expect_ch(int ch)
+{
+    if (!pa_accept_ch(ch))
+        pa_error("这里要 '%c'（当前是 '%.*s'）", ch, (int)pa_cur()->len, tok_data(pa_cur()));
+}
+
+static void pa_expect_punct(const char *s)
+{
+    if (!pa_accept_punct(s))
+        pa_error("这里要 '%s'（当前是 '%.*s'）", s, (int)pa_cur()->len, tok_data(pa_cur()));
+}
+
+/* tcc 口径的 warning：`path:line: warning: …`（**没有列号**）。
+ * tcc 的 tests2 里有一批 .expect 的第一段就是它自己的告警原文
+ * （tests2/149_parameter_qualifier_errors.expect 只有一行这个），格式对不上
+ * 就整条用例判"输出不符"。列号那版走 diag_warn()，这个是给上游兼容用的。 */
+static void pa_warn_tcc(const char *fmt, ...)
+{
+    va_list ap = {0};
+    Tok *t = pa_cur();
+    SrcFile *sf = file_by_id(t->file);
+    char msg[1024] = {0};
+    int n = 0;
+
+    if (!sf && FILES.head)
+        sf = FILES.head;
+    n = snprintf(msg, sizeof(msg), "%s:%u: warning: ",
+                 sf ? src_path_of(sf) : "<internal>",
+                 sf ? src_line_of(sf, t->off) : 0);
+    if (n < 0)
+        n = 0;
+    if (n > (int)sizeof(msg) - 2)
+        n = (int)sizeof(msg) - 2;
+    va_start(ap, fmt);
+    vsnprintf(msg + n, sizeof(msg) - (size_t)n, fmt, ap);
+    va_end(ap);
+    msg[sizeof(msg) - 1] = 0;
+    diag_emit(msg);
+}
+

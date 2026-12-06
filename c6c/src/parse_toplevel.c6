@@ -1,0 +1,799 @@
+/* parse_toplevel.c6 —— 由 parse.c6（28,889 行）拆出的第 14 段，原文件行 25403–26198。
+ * 内容：顶层函数定义 / 原型 / typedef / 多层 VLA 形参 stride。
+ * 拆分只做行区间搬移：行序不变，src/parse.c6 是 #include 顺序表。 */
+/* --- 顶层：函数定义 / 原型 / typedef --- */
+
+static Sym *PA_MAIN;
+
+/* 同一个文件里同一个函数定义了两次 → 重定义。模块文件是文本内联的（同一个
+ * 文件被 import 两次就解析两遍），那种情况位置完全相同，不算重定义。 */
+#define FNDEF_MAX 512
+static const char *FNDEF_NM[FNDEF_MAX];
+static u32 FNDEF_LEN[FNDEF_MAX];
+static u16 FNDEF_FILE[FNDEF_MAX];
+static u32 FNDEF_OFF[FNDEF_MAX];
+static u32 FNDEF_TY[FNDEF_MAX];      /* 同名的不同签名是重载（c6 的方法） */
+static int NFNDEF;
+
+static void fndef_check(Sym *fn)
+{
+    int i = 0;
+
+    if (!fn || !fn->is_func || !pa_cur())
+        return;
+    for (i = 0; i < NFNDEF; i++)
+        if (FNDEF_LEN[i] == fn->len && FNDEF_TY[i] == fn->type
+            && memcmp(FNDEF_NM[i], fn->name, fn->len) == 0) {
+            if (FNDEF_FILE[i] == pa_cur()->file && FNDEF_OFF[i] != pa_cur()->off)
+                pa_error("redefinition of '%.*s'", (int)fn->len, fn->name);
+            return;
+        }
+    if (NFNDEF < FNDEF_MAX) {
+        FNDEF_NM[NFNDEF] = fn->name;
+        FNDEF_LEN[NFNDEF] = fn->len;
+        FNDEF_FILE[NFNDEF] = pa_cur()->file;
+        FNDEF_OFF[NFNDEF] = pa_cur()->off;
+        FNDEF_TY[NFNDEF] = fn->type;
+        NFNDEF++;
+    }
+}
+
+/* --- 多层 VLA 形参的行 stride ---------------------------------------------
+ *
+ * `void f(int n, int m, int a[n][m])`：形参 a 在 C 里退化成 `int (*)[m]`，
+ * c6c 内部表示成 k 层指针 + 每一维的运行期行 stride（和块作用域的
+ * `int b[n][m]` 一模一样，见 dims_apply）。声明处算不出来，是因为那时形参
+ * n/m 还没有槽；现在绑完帧了，照同一个公式在函数入口补上：
+ *     stride[nd-2] = len[nd-1] * sizeof(T)
+ *     stride[i]    = len[i+1] * stride[i+1]
+ * len[k] 要么是常量（`int a[n][5]`），要么是某个形参名 —— 从它的槽里 load。
+ * 算完挂到 Sym 上，`a[i][j]` 就走 gen_postfix_ops 里现成的多维 VLA 下标
+ * 逻辑，native / C99 / LLVM 三个后端一行都不用改。
+ *
+ * 注意这里**不**设 Sym.vla_cnt：形参的 `sizeof a` 是"指针大小"（8），不是
+ * 整块数组的字节数；pa_vla_sizeof 看到 vla_cnt == 0 就走普通 sizeof。 */
+
+/* 第 k 维长度 → vreg（常量发 CONST，名字就从槽里 load） */
+static u32 pa_pvla_len(PVla *pv, int k)
+{
+    Sym *s = NULL;
+    u32 v = 0;
+
+    if (pv->k[k] == 0) {
+        v = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, v, 0, 0, 0, pv->c[k]);
+        return v;
+    }
+    s = sym_find(pv->nm[k], pv->nl[k]);
+    /* 解析形参表时 pa_bracket_is_vla() 已经确认过它是个运行期名字（不是枚举
+     * 常量）；走到这里还查不到对象，只可能是名字指向了函数之类。与其按 0
+     * 静默算错、让下标跑到别的行上去，不如报清楚。 */
+    if (!s || (s->kind != SC_PARAM && s->kind != SC_LOCAL && s->kind != SC_GLOBAL)) {
+        pa_error("多层 VLA 形参的内维只支持常量或形参名：'%.*s' 不是可用的对象",
+                 (int)pv->nl[k], pv->nm[k]);
+        v = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, v, 0, 0, 0, 1);
+        return v;
+    }
+    return load_lval(ident_addr(s), s->type);
+}
+
+static void pa_vla_param_prep(Sym *p, PVla *pv)
+{
+    u32 str[8] = {0};
+    u32 esz = 0;
+    u32 acc = 0;
+    int nd = 0;
+    int i = 0;
+
+    if (!pv || pv->nd < 2)
+        return;
+    nd = pv->nd > 8 ? 8 : (int)pv->nd;
+    esz = pv->esz ? pv->esz : 1;
+    for (i = nd - 2; i >= 0; i--) {
+        u32 kk = acc;
+
+        if (!kk) {
+            kk = irfn_vreg(&FN);
+            irfn_push(&FN, IR_CONST, IRT_U64, kk, 0, 0, 0, esz);
+        }
+        acc = gen_bin2(pa_pvla_len(pv, i + 1), ty_ulong(), IR_MUL, kk, ty_ulong());
+        str[i] = acc;
+    }
+    p->vla_nd = (u8)nd;
+    for (i = 0; i + 1 < nd && i < 8; i++)
+        p->vla_str[i] = str[i];
+}
+
+/* wrapper（对外符号就是 f）：原签名 + 末尾隐藏 `long run`，返回任务指针。
+ *
+ *   env = malloc(8*n);  env[i] = p_i;          // 实参块，8 字节/项
+ *   h = __c6_co_new2(__c6_body_f, tsize, fsz, env, run, val_off);
+ *   return __c6_co_launch2(h);                 // 同步跑 body 到 gate/挂起点
+ *
+ * 托管实参的 retain 在 body 入口（state 0）做：launch 是同步跑进 body 的，
+ * 所以调用方放手之前引用已经加上了（设计文档 §2.2）。
+ * tsize/fsz/val_off 要等 body 编译完才知道，所以 wrapper 在 body 之后发。 */
+static void async_emit_wrapper(Sym *fn, Declarator *d, u32 body_sym, u32 tsize,
+                               u32 fsz, u32 voff)
+{
+    u32 n = 0;
+    u32 i = 0;
+    u32 env = 0;
+    u32 runv = 0;
+    u32 h = 0;
+    u32 t = 0;
+    u32 c = 0;
+
+    n = d->nparams;
+    if (n > PA_ARG_MAX)
+        n = PA_ARG_MAX;
+    irfn_reset(&FN, X64.sym[(u32)fn->val].name);
+    cv_next();
+    FN.is_variadic = 0;
+    /* 形参槽：ABI 寄存器由普通函数序言落好；末尾多一个 run */
+    for (i = 0; i < n; i++)
+        FN.params[FN.nparams++] = irfn_vreg(&FN);
+    runv = irfn_vreg(&FN);
+    FN.params[FN.nparams++] = runv;
+    /* env 块：n 个 8 字节项。n == 0 时是空指针（body 不会去取）。 */
+    env = irfn_vreg(&FN);
+    if (n) {
+        u32 msz = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_CONST, IRT_U64, msz, 0, 0, 0, 8u * n);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, msz, 0, 0, 0);
+        irfn_push(&FN, IR_CALL, IRT_PTR, env, 0, 0, 0, x64_sym(&X64, "malloc"));
+        FN.ops[FN.n - 1].narg = 1;
+    } else {
+        irfn_push(&FN, IR_CONST, IRT_U64, env, 0, 0, 0, 0);
+    }
+    for (i = 0; i < n; i++) {
+        u32 sa = irfn_vreg(&FN);
+        u32 sv = irfn_vreg(&FN);
+
+        /* 形参在 ABI 里已经是 8 字节一格（窄类型由调用方提升/规范位宽），
+         * 原样 8 字节搬进 env 就是 body 要的值。 */
+        irfn_push(&FN, IR_ADDR, IRT_PTR, sa, 0, 0, 0, X64_SLOT(FN.params[i]));
+        irfn_push(&FN, IR_LOAD, IRT_PTR, sv, sa, 0, 0, 0);
+        irfn_push(&FN, IR_STORE, IRT_U64, gen_addr_off(env, 8u * i), sv, 0, 0, 0);
+    }
+    {
+        u32 ra = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, ra, 0, 0, 0, X64_SLOT(runv));
+        irfn_push(&FN, IR_LOAD, IRT_PTR, runv, ra, 0, 0, 0);
+    }
+    {
+        u32 fv = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, fv, 0, 0, 0, body_sym);
+        FN.ops[FN.n - 1].flags = 2;   /* 代码符号：rip 相对 + 重定位 */
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, fv, 0, 0, 0);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, tsize);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 1);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, fsz);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 2);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, env, 0, 0, 3);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, runv, 0, 0, 4);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, voff);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 5);
+        h = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_PTR, h, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_new2"));
+        FN.ops[FN.n - 1].narg = 6;
+    }
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, h, 0, 0, 0);
+    t = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_PTR, t, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_launch2"));
+    FN.ops[FN.n - 1].narg = 1;
+    irfn_push(&FN, IR_RET, IRT_PTR, 0, t, 0, 0, 0);
+    ir_optimize(&FN);
+    x64_compile(&X64, &FN, (u32)fn->val);
+}
+
+static void pa_func_def(Sym *fn, Declarator *d)
+{
+    u32 i = 0;
+    /* async 定义的任务结构信息（后面对 wrapper/body 分工时还要用；
+     * 嵌套函数字面量的发射会把 CUR_TASK_TY 之类清掉，所以先存本地） */
+    u32 task_ty = 0;
+    u32 task_tsize = 0;
+    u32 task_voff = 0;
+    u32 task_body = 0;
+
+    fndef_check(fn);
+    irfn_reset(&FN, fn->name);
+    cv_next();      /* 换一代：CV_* 那张表按 vreg 编号索引 */
+    memset(FSTR_SLOT, 0, sizeof(FSTR_SLOT));
+    FSTR_DEPTH = 0;
+    NDF = 0;
+    NFWD_GOTO = 0;      /* 前向 goto 审计记录是每函数一份 */
+    DEF_DEPTH = 0;
+    NRET_EPI = 0;
+    NRET_EPI_REC = 0;
+    NRET_EPI_CL = 0;
+    PA_DEFER_DEPTH = 0;
+    PA_DEFER_SITES = 0;
+    PA_IN_COND = 0;
+    MV_N = 0;
+    MV_SP = 0;
+    PA_IN_DEFER = 0;
+    CUR_ASYNC_DEF = PA_ASYNC;
+    /* 析构函数：源码名就叫 `drop`，第一个参数是某个 tag 的指针。这种函数在
+     * 对象释放时跑，不能挂起、不能失败、不能有返回值。 */
+    /* 析构函数正好一个参数（接收者）；同名的普通方法（`std/text/str.c6`
+     * 里那个 `Str drop(Str *self, int k)`）不是析构函数。 */
+    if (fn->len == 4 && memcmp(fn->name, "main", 4) == 0 && CUR_FILE
+        && mod_of_file((u32)CUR_FILE->id))
+        pa_error("'main' cannot be declared in a module");
+    PA_IN_DROP = (d->nlen == 4 && memcmp(d->name, "drop", 4) == 0
+                  && d->nparams == 1 && ty_is_ptr(d->ptype[0]));
+    fn->fallible = (u8)(fn->fallible || PA_FALLIBLE);
+    CUR_FALLIBLE = fn->fallible;
+    /* 可失败函数的返回值必须能装下"错误载荷"：不完整类型连大小都不知道，
+     * 错误没地方放（tests/errors/try.c6 的 test_incomplete_return）。 */
+    if (fn->fallible && fn->is_func) {
+        u32 rty0 = ty_func_ret(fn->type);
+
+        if (ty_is_agg(rty0) && ty_size(rty0) == 0)
+            pa_error("cannot propagate an error from a function with an "
+                     "incomplete return type");
+    }
+    PA_FALLIBLE = 0;
+    {
+        int was_inline = PA_INLINE_SEEN;
+
+        PA_INLINE_SEEN = 0;
+        if (PA_ASYNC) {
+            if (fn->len == 4 && memcmp(fn->name, "main", 4) == 0)
+                pa_error("'main' 不能是 async");
+            if (METHOD_SELF_TY)
+                pa_error("'async' 函数不能是方法");
+            /* 首形参是"结构体指针"时，这个函数按显式接收者登记成方法
+             * （`int port(Tcp *self)` 那种写法），方法调用会被改写成普通
+             * 调用 —— 而 async 函数的体必须留在任务里，两者不能混
+             * （tests/errors/async.c6 的 test_async_method）。 */
+            if (ty_func_nparams(fn->type) > 0) {
+                u32 p0 = ty_func_param(fn->type, 0);
+
+                if (ty_is_ptr(p0) && ty_is_agg(ty_target(p0)) && !ty_is_task_ptr(p0))
+                    pa_error("'async' functions cannot be methods");
+            }
+            /* 托管形参会在任务前缀里跨线程共享，必须写 `shared @T`
+             * （tests/errors/gc_borrow.c6 的 test_async_plain）。 */
+            {
+                u32 pi4 = 0;
+
+                for (pi4 = 0; pi4 < d->nparams && pi4 < 16; pi4++) {
+                    if (d->pmgd[pi4] == 1 && !d->pshared[pi4] && in_c6_tu())
+                        pa_error("passing a reference to 'async' requires 'shared'");
+                    if (d->ptype[pi4] && ty_is_closure(d->ptype[pi4], NULL))
+                        pa_error("a closure cannot cross a thread or a task: V2 "
+                                 "closures are confined to the thread that creates "
+                                 "them");
+                }
+            }
+            if (was_inline)
+                pa_error("'async' 不能和 'inline' 一起用");
+            /* body 的帧布局是编译期算好的，变参要 `reg_save_area` 那种
+             * scratch 语义，首版不做（设计文档 §2.3）。 */
+            if (ty_func_variadic(fn->type))
+                pa_error("'async' 不支持变参（首版）");
+            /* 任务帧住在任务块里，C99/LLVM 后端只会发普通函数（帧在 OS 栈），
+             * 两者不能混。首版显式报错，别静默生成错的代码。 */
+            if (C99_MODE || llvm_mode() || aso_on())
+                pa_error("async 帧在任务里，该后端未实现；请用 native x64");
+        }
+    }
+    CUR_RET_TY = ty_target(fn->type);
+    CUR_TASK_TY = 0;
+    CUR_TASK_VAL = 0;
+    CUR_UNWIND_LBL = 0;
+    if (PA_ASYNC) {
+        /* `async T f(…)` → wrapper + body（设计文档 §2.2）。函数类型改成
+         * "返回任务结构指针"，调用方拿到的是任务句柄；真正的函数体编译成
+         * 隐藏符号 `__c6_body_f(long (*)(void *task, void *frame, long resume))`，
+         * 局部量住在任务块的 frame 区里（见 x64.c6 的 async 序言/尾声）。 */
+        u32 tty = 0;
+        u32 rty0 = CUR_RET_TY;
+        u32 ps[TY_PARAM_MAX] = {0};
+        u32 np = 0;
+        u32 pi = 0;
+        u32 nmgd = 0;
+
+        for (i = 0; i < d->nparams && i < PA_ARG_MAX; i++)
+            if (d->pmgd[i])
+                nmgd++;
+        tty = task_struct_build(fn->name, fn->len, rty0, nmgd);
+        np = ty_func_nparams(fn->type);
+        if (np > TY_PARAM_MAX)
+            np = TY_PARAM_MAX;
+        for (pi = 0; pi < np; pi++) {
+            ps[pi] = ty_func_param(fn->type, pi);
+            if (ty_is_func(ps[pi])
+                || (ty_is_ptr(ps[pi]) && ty_is_func(ty_target(ps[pi]))))
+                pa_error("'async' 不支持函数指针参数（任务结构写不回去）");
+        }
+        fn->type = ty_func(ty_ptr(tty), ps, np, ty_func_variadic(fn->type));
+        CUR_RET_TY = ty_ptr(tty);
+        if (NTASKTY < TASK_TY_MAX)
+            TASK_TY[NTASKTY++] = tty;
+        if (PA_DBG_TASK < 0)
+            PA_DBG_TASK = getenv("C6C_DBG_TASK") != NULL;
+        if (PA_DBG_TASK)
+            fprintf(stderr, "[reg] tty=%u n=%d\n", tty, (int)NTASKTY);
+        CUR_TASK_TY = tty;
+        CUR_TASK_VAL = rty0;
+        CUR_TASK_VAL_IDX = (u32)agg_find_member(tty, "val", 3);
+        CUR_TASK_VAL_OFF = task_off("val", 3);
+        /* body 的四个保留槽（0..3）先占位：序言里由 x64 直接写，
+         * 用户局部量从槽 4 开始。 */
+        for (i = 0; i < ASYNC_RSV_SLOTS; i++)
+            (void)irfn_vreg(&FN);
+        /* `__c6_co_restore` 的返回值固定落这个 vreg：所有 `await c6_io`
+         * 恢复点都读它，必须在解析 body 之前就把槽占好（分发在 body 之后
+         * 才补，晚了的话恢复点拿到的是空槽号）。 */
+        FN.async_rev = irfn_vreg(&FN);
+        TASK_SLOT = 0;          /* 槽0 就是 task 指针（序言写进去的） */
+        TASK_MG_N = 0;
+        async_site_reset();
+        FN.is_async_body = 1;
+        FN.async_dispatch = irfn_label(&FN);
+        /* 隐藏的 body 符号：只能本 TU 引用（static），避免和别的 TU 撞名。 */
+        {
+            char bnm[320] = {0};
+
+            snprintf(bnm, sizeof(bnm), "%s$body", X64.sym[(u32)fn->val].name);
+            CUR_BODY_SYM = x64_sym(&X64, bnm);
+            X64.sym[CUR_BODY_SYM].is_static = 1;
+        }
+        if (CUR_FALLIBLE) {
+            u32 e1 = irfn_vreg(&FN);
+            u32 e3 = irfn_vreg(&FN);
+
+            TASK_ERR_SLOT = frame_slots_for(8);
+            irfn_push(&FN, IR_CALL, IRT_I64, e1, 0, 0, 0,
+                      x64_sym(&X64, "__tcc_err_flag_get"));
+            FN.ops[FN.n - 1].narg = 0;
+            irfn_push(&FN, IR_ADDR, IRT_PTR, e3, 0, 0, 0,
+                      X64_SLOT(TASK_ERR_SLOT));
+            irfn_push(&FN, IR_STORE, IRT_U64, e3, e1, 0, 0, 0);
+        } else {
+            TASK_ERR_SLOT = 0;
+        }
+        task_ty = tty;
+        task_tsize = ty_size(tty) ? ty_size(tty) : 8;
+        task_voff = CUR_TASK_VAL_OFF;
+        task_body = CUR_BODY_SYM;
+        PA_ASYNC = 0;
+    }
+    /* 函数字面量的 `...` 只在声明符里记着（它的符号类型是先造出来的），
+     * 两处都看，别让闭包体把自己当成定参函数——那样 rdi..r9 不进 va 区，
+     * 体里的 va_arg 全读到 0。 */
+    FN.is_variadic = (int)(ty_func_variadic(fn->type) || d->variadic);
+    NLOOP = 0;
+    NSW = 0;
+    NGLBL = 0;
+    NFF = 0;
+    scope_enter();
+    /* 方法体（`METHOD_SELF_TY` 非 0）靠这个判断"裸名字是不是自己的" */
+    METHOD_SCOPE_BASE = SCOPE;
+    /* 闭包体：捕获变量登记成"在环境对象里"的形参（slot 带标记位） */
+    for (i = 0; i < FLCAP_N && i < FL_CAP_MAX; i++) {
+        Sym *cp = sym_add(FLCAP_NAME[i], FLCAP_LEN[i], FLCAP_TY[i], SC_PARAM);
+
+        cp->slot = CAP_SLOT_BIT | i;
+    }
+    if (METHOD_SELF_TY) {
+        u32 s0 = irfn_vreg(&FN);
+        Sym *ps = sym_add("self", 4, ty_ptr(METHOD_SELF_TY), SC_PARAM);
+
+        FN.params[FN.nparams++] = s0;
+        ps->slot = s0;
+    }
+    for (i = 0; i < d->nparams; i++) {
+        u32 slot = 0;
+        Sym *p = NULL;
+
+        if (CUR_TASK_TY) {
+            /* async 任务体：形参不在 ABI 寄存器里，创建者已经按原顺序写进
+             * env 块（8 字节/项），launch 同步跑进 body 的 state 0，这里把
+             * 它们取出来放进任务帧的槽（槽是它们跨挂起的家）。
+             * task->__co 反查在运行期是 O(1)，所以走 __c6_co_arg2。 */
+            u32 tk = task_get();
+            u32 ea = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_ARG, IRT_U64, 0, tk, 0, 0, 0);
+            irfn_push(&FN, IR_CALL, IRT_PTR, ea, 0, 0, 0,
+                      x64_sym(&X64, "__c6_co_arg2"));
+            FN.ops[FN.n - 1].narg = 1;
+            slot = irfn_vreg(&FN);
+            irfn_push(&FN, IR_LOAD, IRT_U64, slot, gen_addr_off(ea, 8u * i),
+                      0, 0, 0);
+        } else {
+            slot = irfn_vreg(&FN);
+            FN.params[FN.nparams++] = slot;
+        }
+        /* 形参声明成数组（典型：va_list ap）时，C 语义是"退化成指针"，
+         * 槽里存的是指针本身——不退化的话 ap 会变成"槽的地址"（踩过一次）。 */
+        {
+            u32 pty = d->ptype[i];
+
+            if (!pty)
+                pty = ty_int();          /* K&R 参数默认 int */
+            if (d->knr_conv && d->pknr[i]) {
+                /* 旧式定义：实参是按**默认提升**传进来的（float→double、
+                 * char/short→int），入口处要按赋值转换回来 */
+                u32 from = 0;
+
+                if (ty_is_float(pty) && ty_size(pty) < 8)
+                    from = ty_double();
+                else if (ty_is_int(pty) && ty_size(pty) < 4)
+                    from = ty_int();
+                if (from) {
+                    u32 cv = gen_convert(slot, from, pty);
+
+                    irfn_push(&FN, IR_MOV, ir_ty_of(pty), slot, cv, 0, 0, 0);
+                }
+            }
+            if (ty_is_array(pty))
+                pty = ty_ptr(ty_target(pty));
+            if (d->pname[i])
+                p = sym_add(d->pname[i], d->plen[i], pty, SC_PARAM);
+            else
+                p = sym_add("", 0, pty, SC_PARAM);
+            if (d->pmgd[i])
+                p->is_mgd = (u8)(d->pmgd[i] == 2 ? 2 : 1);
+            if (d->pshared[i] && d->pmgd[i])
+                p->is_shared = 1;
+            /* `int *const p`：形参对象本身只读，赋值要报"只读位置" */
+            if (d->pconst[i])
+                p->is_const = 1;
+                /* 托管形参是借来的：返回时才加计数；weak 形参要先升级 */
+            if (ty_kind(pty) == TY_BF16) {
+                /* bf16 形参：对象必须真的落在内存里（2 字节）。槽里是 f32 值，
+                 * 直接按 bf16 去读会读到低半截（1.5f 的低 16 位是 0）。 */
+                u32 obj = frame_slots_for(2);
+                u32 addr = irfn_vreg(&FN);
+
+                irfn_push(&FN, IR_ADDR, IRT_PTR, addr, 0, 0, 0, X64_SLOT(obj));
+                store_lval(addr, ty_bf16(), slot);
+                slot = obj;
+            }
+            if ((ty_is_agg(pty) || ty_is_wide(pty)) && ty_size(pty) > 0) {
+                /* 聚合形参：收到的其实是个地址。给它一个真正的局部对象槽，
+                 * 函数入口处把对象整块拷进来（和调用方的约定配套，见 gen_call）。 */
+                u32 osz = ty_size(pty);
+                u32 obj = frame_slots_for(osz);
+                u32 addr = irfn_vreg(&FN);
+
+                irfn_push(&FN, IR_ADDR, IRT_PTR, addr, 0, 0, 0, X64_SLOT(obj));
+                irfn_push(&FN, IR_COPY, IRT_U8, addr, slot, 0, 0, osz);
+                slot = obj;
+            }
+        }
+        p->slot = slot;
+        /* 多层 VLA 形参（`int a[n][m]`）：槽都建好了，按声明处记下的形状
+         * 现算行 stride（见 pa_vla_param_prep）。前面那些形参的符号已经进
+         * 表了，所以这里 sym_find 能拿到 n/m 的槽。 */
+        {
+            PVla *pv = d->pvla_head;
+
+            while (pv && pv->idx != (u8)i)
+                pv = pv->next;
+            if (pv)
+                pa_vla_param_prep(p, pv);
+        }
+        /* 托管形参：任务自己持有一份引用（形参本身照旧是借来的）。
+         * 这样创建者随后放手，任务也不会立刻断掉（tests/gc_async.c6）。
+         * m[] 从任务结构偏移 32 起连续排（运行时契约 C6_CO2_MGD_BASE），
+         * 个数没有上限。 */
+        if (CUR_TASK_TY && p->is_mgd) {
+            u32 pa = irfn_vreg(&FN);
+            u32 pv = irfn_vreg(&FN);
+            u32 tk = task_get();
+            u32 ma = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_ADDR, IRT_PTR, pa, 0, 0, 0, X64_SLOT(slot));
+            irfn_push(&FN, IR_LOAD, IRT_PTR, pv, pa, 0, 0, 0);
+            mgd_retain(pv);
+            irfn_push(&FN, IR_LEA, IRT_PTR, ma, tk, 0, 0,
+                      32u + 8u * TASK_MG_N);
+            irfn_push(&FN, IR_STORE, IRT_U64, ma, pv, 0, 0, 0);
+            TASK_MG_N++;
+        }
+    }
+    /* 聚合按值返回（只有 C99 后端）：多接一个隐藏指针形参，`return <聚合>`
+     * 往里写、再把它原样返回。见 CUR_SRET。 */
+    CUR_SRET = 0;
+    CUR_SRET_ON = 0;
+    /* async 任务体不走聚合 sret 那条路：返回值写进任务的 val 槽，
+     * 多接一个隐藏指针形参只会把 body 的 ABI 弄乱。 */
+    if (!CUR_TASK_TY && agg_ret_abi(fn->type, CUR_RET_TY)) {
+        if (FN.nparams >= 16) {
+            pa_error("形参太多：聚合按值返回还要多接一个隐藏形参（上限 16 个）");
+        } else {
+            u32 rs = irfn_vreg(&FN);
+            u32 ra = irfn_vreg(&FN);
+            u32 rv = irfn_vreg(&FN);
+
+            FN.params[FN.nparams++] = rs;
+            /* C99 后端把形参按值存进各自的帧槽（`c6_st8(rbp + …, pN)`），
+             * 函数体里读形参走"取槽地址再 load"。隐藏的 sret 形参是**指针
+             * 值**，必须从槽里 load 出来再用：直接拿 rs 当地址会让 C99 生成
+             * 的 C 去 memcpy 到从未赋值的 R(rs)——j 就是 issue 1 的
+             * `rep movsb` 读空指针 / 段错误。 */
+            irfn_push(&FN, IR_ADDR, IRT_PTR, ra, 0, 0, 0, X64_SLOT(rs));
+            irfn_push(&FN, IR_LOAD, IRT_PTR, rv, ra, 0, 0, 0);
+            CUR_SRET = rv;
+            CUR_SRET_ON = 1;
+        }
+    }
+    if (CUR_TASK_TY && TASK_MG_N) {
+        u32 nv = irfn_vreg(&FN);
+        u32 na = irfn_vreg(&FN);
+        u32 tk = task_get();
+
+        irfn_push(&FN, IR_CONST, IRT_U64, nv, 0, 0, 0, TASK_MG_N);
+        irfn_push(&FN, IR_LEA, IRT_PTR, na, tk, 0, 0, task_off("nmgd", 4));
+        irfn_push(&FN, IR_STORE, IRT_U64, na, nv, 0, 0, 0);
+    }
+    if (CUR_TASK_TY) {
+        /* 起点闸门：任务结构和托管实参前缀都备好了，先把句柄交回创建者 */
+        async_gate();
+    }
+    gen_block();
+    /* 函数体里最后一条是 return 是常事：这个状态属于"函数体"，不能漏给
+     * 外层（嵌套的函数字面量定义、函数体内的 catch 收尾检查）。 */
+    PA_LAST_TERM = 0;
+    /* 引用过但整个函数里没有定义的标号：后端会把没 emit 的标签 id 当成
+     * “还没回填”，跳 0 或上一代同 id 的偏移——静默跳飞，这里报出来
+     * （GCC 同款约束；goto / &&label / asm goto 的标号都算）。 */
+    fwd_goto_undef_check();
+    /* 函数末尾没有 return 也要有出口（C 里 main 隐式 return 0，其它是 UB） */
+    if (CUR_TASK_TY) {
+        /* `async void f() { … }` 掉到末尾：也得交出一个任务结构，不然调用方
+         * 拿到 NULL（`await fire()` 直接崩）。 */
+        u32 dt = task_get();
+
+        task_seal(dt);
+        irfn_push(&FN, IR_RET, IRT_PTR, 0, dt, 0, 0, 0);
+    } else {
+        u32 zero = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_CONST, IRT_I64, zero, 0, 0, 0, 0);
+        irfn_push(&FN, IR_RET, IRT_I64, 0, zero, 0, 0, 0);
+    }
+    scope_leave();
+    if (C99_MODE || llvm_mode()) {
+        pa_emit_fn(&FN, (u32)fn->val);
+        return;
+    }
+    if (NFL > 0) {
+        TmplSaved sv = {0};
+        u32 n0 = FN.n;
+        IrOp *bak = arena_alloc(&A_main, (size_t)(n0 ? n0 : 1) * sizeof(IrOp));
+
+        if (n0)
+            memcpy(bak, FN.ops, (size_t)n0 * sizeof(IrOp));
+        tmpl_save_state(&sv);
+        fnlit_drain();
+        tmpl_restore_state(&sv);
+        if (n0)
+            memcpy(FN.ops, bak, (size_t)n0 * sizeof(IrOp));
+    }
+    /* fnlit_drain 已经把 FN.ops 恢复成当前函数本体，这里才是 native 的
+     * "函数 IR 完稿"时刻；C99/LLVM 路在上面 pa_emit_fn 里做同一件事。 */
+    if (task_ty) {
+        /* async：先给 body 补上恢复分发，再出码；wrapper 要等 body 的
+         * tsize/fsz/val_off 都定了才能发（设计文档 §2.2）。 */
+        u32 fsz = 0;
+
+        async_body_dispatch();
+        ir_optimize(&FN);
+        fsz = 16u * (FN.nvreg + 8u + 2u);
+        x64_compile(&X64, &FN, task_body);
+        async_emit_wrapper(fn, d, task_body, task_tsize, fsz, task_voff);
+        if (fn->alias) {
+            u32 to = x64_sym(&X64, emit_name(fn->alias));
+
+            if (!X64.sym[to].defined) {
+                x64_alias_idx(&X64, to, (u32)fn->val);
+                pa_weak_module_alias(to);
+            }
+            fn->alias = NULL;
+        }
+        return;
+    }
+    ir_optimize(&FN);
+    if (pa_defer_enabled()) {
+        /* 两遍发射：缓存 IR，等 TU 解析完、可达集算出来再决定是否发射。 */
+        u32 asym = 0;
+
+        if (fn->alias)
+            asym = x64_sym(&X64, emit_name(fn->alias));
+        def_fn_add(&FN, (u32)fn->val, asym);
+        fn->alias = NULL;
+        return;
+    }
+    x64_compile(&X64, &FN, (u32)fn->val);
+    if (fn->alias) {
+        /* 别名就是另一个名字指向同一份代码（PA 用的镜像里没有符号表，
+         * 所以这只是"名字 → 偏移"表里再加一条）。 */
+        u32 to = x64_sym(&X64, emit_name(fn->alias));
+
+        if (!X64.sym[to].defined) {
+            x64_alias_idx(&X64, to, (u32)fn->val);
+            pa_weak_module_alias(to);
+        }
+        fn->alias = NULL;
+    }
+}
+
+
+/* -test 的过滤：描述里含这个子串的块才跑（tcc 的 tcc_run_tests 用 strstr，
+ * 语义一样；没有 -test-filter 时全跑）。 */
+static int test_wanted(u32 i)
+{
+    if (!PA_TEST_FILTER || !PA_TEST_FILTER[0])
+        return 1;
+    if (!TEST_DESCS[i])
+        return 0;
+    return strstr(TEST_DESCS[i], PA_TEST_FILTER) != NULL;
+}
+
+/* 合成测试入口：
+ *
+ *   - 普通编译（源文件只有 `test "…" { }` 块、没有 main，tests/ 下大多数就是
+ *     这种）：把每个 c6test_N() 跑一遍，**失败数当返回值**。这样
+ *     `c6c x.c6 -o x && ./x` 就能直接跑那些 test 块，不用等外部驱动。
+ *   - -test：用户的 main 不算数（入口换成这里合成的），按 tcc 的输出协议报告
+ *     —— 每块 PASS/FAIL 行 + 收尾统计都由运行期助手 __c6c_test_run /
+ *     __c6c_test_summary 打，失败数当退出码。一个块都没有（或被过滤空了）时
+ *     静默返回 0，和 tcc 一致。
+ *
+ * 入口符号在 -test 下叫 c6c_test_main：用户的 main 还在符号表里（名字不能
+ * 撞车），但 _start 调的是这个 —— tcc 的 C99 后端也是改名后换自己的入口。 */
+static void synth_test_main(void)
+{
+    u32 i = 0;
+    u32 acc = 0;
+    u32 nrun = 0;
+    u32 zero = 0;
+    u32 one = 0;
+    int nsel = 0;
+    Sym *s = NULL;
+    Sym *hf = NULL;
+    Sym *hs = NULL;
+
+    if (PA_SYNTAX_ONLY || PA_ERRS || DG.errors)
+        return;
+    if (C6_IFACE_MODULE_OBJ && !PA_TEST_MODE)
+        return;     /* 模块 .o 里没有入口：应用 TU 自己提供 main */
+    /* 普通编译里用户 main 优先；-test 下它不参与 */
+    if (!PA_TEST_MODE && (PA_MAIN || NTESTS == 0))
+        return;
+    for (i = 0; i < NTESTS; i++)
+        if (test_wanted(i))
+            nsel++;
+    if (PA_TEST_MODE) {
+        hf = sym_find("__c6c_test_run", 14);
+        hs = sym_find("__c6c_test_summary", 18);
+    }
+    irfn_reset(&FN, PA_TEST_MODE ? "c6c_test_main" : "main");
+    cv_next();      /* 换一代：CV_* 那张表按 vreg 编号索引 */
+    memset(FSTR_SLOT, 0, sizeof(FSTR_SLOT));
+    FSTR_DEPTH = 0;
+    NRET_EPI = 0;
+    NRET_EPI_REC = 0;
+    NRET_EPI_CL = 0;
+    CUR_RET_TY = ty_int();
+    FN.is_variadic = 0;
+    zero = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_I64, zero, 0, 0, 0, 0);
+    one = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_I64, one, 0, 0, 0, 1);
+    acc = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_I64, acc, 0, 0, 0, 0);
+    nrun = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_I64, nrun, 0, 0, 0, 0);
+    if (PA_TEST_MODE && hf && hs) {
+        for (i = 0; i < NTESTS; i++) {
+            u32 fa = 0;
+            u32 dv = 0;
+            u32 r = 0;
+            const char *desc = TEST_DESCS[i];
+
+            if (!test_wanted(i))
+                continue;
+            if (!desc)
+                desc = "?";
+            if (getenv("C6C_DBG_TESTS"))
+                fprintf(stderr, "[test] %s\n", desc);
+            /* acc += __c6c_test_run(&c6test_i, "描述"); nrun++; */
+            fa = irfn_vreg(&FN);
+            /* 函数地址：flags=2 才是"符号地址 + rip 相对重定位"（flags=0 是
+             * [rbp+imm] 的栈槽，拿它当函数指针会跳到栈上） */
+            irfn_push(&FN, IR_ADDR, IRT_PTR, fa, 0, 0, 0, TESTS[i]);
+            FN.ops[FN.n - 1].flags = 2;
+            irfn_push(&FN, IR_ARG, IRT_U64, 0, fa, 0, 0, 0);
+            dv = gen_str_from(desc, (u32)strlen(desc));
+            irfn_push(&FN, IR_ARG, IRT_U64, 0, dv, 0, 0, 1);
+            r = irfn_vreg(&FN);
+            irfn_push(&FN, IR_CALL, IRT_I64, r, 0, 0, 0, (u32)hf->val);
+            FN.ops[FN.n - 1].narg = 2;
+            irfn_push(&FN, IR_ADD, IRT_I64, acc, acc, r, 0, 0);
+            irfn_push(&FN, IR_ADD, IRT_I64, nrun, nrun, one, 0, 0);
+        }
+        /* 一个块都没跑到：静默（tcc 的 -test 也是这样，不打印 0 test(s)） */
+        if (nsel > 0) {
+            u32 sv = irfn_vreg(&FN);
+
+            irfn_push(&FN, IR_ARG, IRT_U64, 0, nrun, 0, 0, 0);
+            irfn_push(&FN, IR_ARG, IRT_U64, 0, acc, 0, 0, 1);
+            irfn_push(&FN, IR_CALL, IRT_I64, sv, 0, 0, 0, (u32)hs->val);
+            FN.ops[FN.n - 1].narg = 2;
+        }
+    } else {
+        for (i = 0; i < NTESTS; i++) {
+            u32 r = irfn_vreg(&FN);
+            u32 pf = 0;
+            u32 msg = 0;
+            u32 arg = 0;
+            char line[160] = {0};
+            u32 ln = 0;
+            Sym *ps = sym_find("printf", 6);
+
+            irfn_push(&FN, IR_CALL, IRT_I64, r, 0, 0, 0, TESTS[i]);
+            /* 失败计数按"非 0 记 1"，不把返回值加起来（err() 的返回值大小没意义） */
+            {
+                u32 cc0 = irfn_vreg(&FN);
+
+                /* 条件码放在 flags 域（irfn_push 的最后一个参数是 imm，不是 cc） */
+                irfn_push(&FN, IR_CMP, IRT_I64, cc0, r, zero, 0, 0);
+                FN.ops[FN.n - 1].flags = (u8)IRCC_NE;
+                irfn_push(&FN, IR_ADD, IRT_I64, acc, acc, cc0, 0, 0);
+            }
+            if (!ps)
+                continue;
+            /* 哪条挂了要看得见：if (r) printf("FAIL %s\n", "test:…") */
+            {
+                u32 cc = irfn_vreg(&FN);
+                u32 lp = irfn_label(&FN);
+                u32 le = irfn_label(&FN);
+
+                irfn_push(&FN, IR_CMP, IRT_I64, cc, r, zero, 0, 0);
+                FN.ops[FN.n - 1].flags = (u8)IRCC_NE;
+                irfn_push(&FN, IR_BR, IRT_VOID, 0, cc, lp, le, 0);
+                irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lp, 0, 0, 0);
+                ln = (u32)snprintf(line, sizeof(line), "FAIL %s\n",
+                                   TEST_NAMES[i] ? TEST_NAMES[i] : "?");
+                if (getenv("C6C_DBG_TESTS"))
+                    fprintf(stderr, "[test] %s\n", TEST_NAMES[i] ? TEST_NAMES[i] : "?");
+                msg = gen_str_from(line, ln);
+                arg = irfn_vreg(&FN);
+                irfn_push(&FN, IR_ARG, IRT_VOID, 0, msg, 0, 0, 0);
+                pf = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CALL, IRT_I64, pf, 0, 0, 0, (u32)ps->val);
+                irfn_push(&FN, IR_LABEL, IRT_VOID, 0, le, 0, 0, 0);
+            }
+        }
+    }
+    irfn_push(&FN, IR_RET, IRT_I64, 0, acc, 0, 0, 0);
+    s = sym_add(PA_TEST_MODE ? "c6c_test_main" : "main",
+                PA_TEST_MODE ? 13 : 4, ty_func(ty_int(), NULL, 0, 0), SC_GLOBAL);
+    s->is_func = 1;
+    s->val = (i64)x64_sym(&X64, PA_TEST_MODE ? "c6c_test_main" : "main");
+    PA_MAIN = s;
+    if (C99_MODE || llvm_mode()) {
+        be_emit_fn(&FN, (u32)s->val);
+        return;
+    }
+    x64_compile(&X64, &FN, (u32)s->val);
+}
+
