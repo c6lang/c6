@@ -48,6 +48,8 @@ int!error save(const char *path, const char *data, int n)
 记住三条：登记顺序的**倒序**执行（`defer` 与 `errdefer` 混在一起排队）；`defer` 覆盖所有出口
 （`return` / `break` / `continue` / `goto` / `err`）；`errdefer` 只在本次调用真的 `err` 过时跑，
 正常返回跳过。清理状态放在**函数帧**里而不是 TLS，所以 `c6c -run` 和裸机上一样能用。
+不想为「失败才做」的那一小段单独写 `errdefer` 时，在 `defer` 体里用 `iserr()` 判出口、
+用 `err()` 读正在传播的错误（`err().id` / `err().msg`）就行——判据和 `errdefer` 完全一样。
 细节见[错误处理](docs/manual/errors.md)，可运行示例 `./c6c/build/c6c -run examples/err_demo.c6`。
 
 ## 这是什么
@@ -65,6 +67,7 @@ LLVM IR 三种后端，在尽量保持普通 C 语义的前提下加入一组系
 | `defer` / `errdefer` | 作用域/函数退出时逆序清理；`errdefer` 只在错误路径执行（状态在函数帧里，不需要 TLS） | [错误处理](docs/manual/errors.md) |
 | `T!error` + `try` / `catch` | 声明可能失败的函数；`try` 原样传播，`catch e { ... }` 就地处理并清空错误槽 | [错误处理](docs/manual/errors.md) |
 | `return err(id, "msg")` | 设置错误槽、就地展开清理并直接返回（只能写在 `T!error` 函数里） | [错误处理](docs/manual/errors.md) |
+| `iserr()` / `err()` | `defer` 体里判断这次出口是不是错误路径、读正在传播的 `id` / `msg`（不想为回滚单独写 `errdefer` 时用） | [错误处理](docs/manual/errors.md) |
 | 错误码号段 | 每个模块一个号段（`(area<<27)\|(slot<<12)\|code`），`errbase.def` 钉号，撞号是硬错误 | [错误码](docs/manual/errors.md#错误码是模块自己的号段) |
 | `module` / `import` | 一个文件一个模块，模块名就是它的路径；`mod.member` 限定访问，符号带 `mod__` 前缀 | [模块](docs/manual/modules.md) |
 | 结构体方法 | `ret f(struct T *self, ...)` 即 `T` 的方法，`p->f()` / `v.f()` 都是调用（符号是 `T_f`） | [方法与 interface](docs/manual/methods.md) |

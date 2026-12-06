@@ -20,12 +20,12 @@
 | C8 | `!error` 必须修饰函数（或函数指针）声明符 | `'!error' requires a function declarator` |
 | C9 | `!error` 的返回类型必须是 C 允许按值返回的类型（数组不行）：整数类标量失败时返回 `-1`，聚合与 `float`/`double`/`long double` 失败时清零 | `'!error' does not support a 'int [3]' return type` |
 | C10 | `expr` 中不能直接写裸 `catch` | 同 C7 |
-| C11 | `try` / `catch` / `err` 不得出现在 `defer` / `errdefer` 体内 | `'try' is not allowed in a defer body` 等 |
+| C11 | `try` / `catch` / `return err(id, msg)` 不得出现在 `defer` / `errdefer` 体内（清理体里读错误状态用 `iserr()` / `err()`） | `'try' is not allowed in a defer body` 等 |
 | C12 | 返回类型大小未知（不完整类型）的函数不能传播错误 | `cannot propagate an error from a function with an incomplete return type` |
 | C13 | 模块文件里的文件作用域符号被改写为 `NAME__sym`，`main` 除外；点号名逐段拼成 `a__b__` | — |
 | C14 | `mod.member` 只在 `mod` 已 `import`（或就是当前模块）时成立 | `'mod' is neither an enum nor an imported module (use 'import mod;')` |
 | C15 | `T!error` 调用的结果必须被 `try` 或 `catch` 消费（`sizeof` / `typeof` 的操作数不产生调用，不受此限） | `the result of a 'T!error' function must be used with 'try' or 'catch'` |
-| C16 | `err` 必须带 `id` 与 `msg` 两个实参（没有重抛形式） | `'err' requires an error id and a message` |
+| C16 | 无参的 `err()` 与 `iserr()` 只在 `defer` / `errdefer` 体里有意义（那里才有「正在服务的清理请求」）；`err(id, msg)` 必须带 `id` 与 `msg` 两个实参（没有重抛形式） | `'iserr()' can only be used in a 'defer' body`；`'err()' can only be used in a 'defer' body`；`'err' requires an error id and a message` |
 | C17 | `err` 只能出现在返回 `T!error` 的函数里 | `'err' requires the enclosing function to return 'T!error'` |
 | C18 | `error` 只能作为返回值，不能作为形参（含 `error*` / `error[]`，K&R 形参声明也算） | `'error' can only be a return type, not a parameter` |
 | C19 | 每个变量定义都必须带初始化器（`extern` 声明、形参、成员、`typedef`、`static` 变量除外；VLA 豁免） | `variable 'x' must be initialized` |
