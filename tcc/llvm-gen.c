@@ -2309,10 +2309,6 @@ static void l_fn_reset(void)
 
 ST_FUNC void gfunc_prolog(Sym *func_sym)
 {
-    /* the emitter looks symbols up in the state's tables from here on */
-    l_s1 = tcc_state;
-    l_fn_push();
-
     CType *ftype = &func_sym->type;
     CType *ret = &ftype->ref->type;
     Sym *s;
@@ -2322,6 +2318,10 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     int ret_struct, small_sret = 0, hidden_sret;
     CType srt;
     int srt_align = 0, srt_regsize = 0;
+
+    /* the emitter looks symbols up in the state's tables from here on */
+    l_s1 = tcc_state;
+    l_fn_push();
 
     /* The name the module must use is the one the symbol table carries: a
        reference resolves its placeholder through that same name, and a stale

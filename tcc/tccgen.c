@@ -5421,11 +5421,11 @@ static void gen_cast_s(int t)
 /* cast 'vtop' to 'type'. Casting to bitfields is forbidden. */
 static void gen_cast(CType *type)
 {
+    int sbt = 0, dbt = 0, sf = 0, df = 0, c = 0;
+    int dbt_bt = 0, sbt_bt = 0, ds = 0, ss = 0, bits = 0, trunc = 0;
 #ifdef C6_EXT
     c6_fallible_use();          /* a cast would drop the error */
 #endif
-    int sbt = 0, dbt = 0, sf = 0, df = 0, c = 0;
-    int dbt_bt = 0, sbt_bt = 0, ds = 0, ss = 0, bits = 0, trunc = 0;
 
     /* special delayed cast for char/short */
     if (vtop->r & VT_MUSTCAST)
@@ -8565,12 +8565,6 @@ do_decl:
 		    continue;
 		}
                 while (1) {
-		    if (flexible)
-		        tcc_error("flexible array member '%s' not at the end of struct",
-                              get_tok_str(v, NULL));
-                    bit_size = -1;
-                    v = 0;
-                    type1 = btype;
 #ifdef C6_EXT
                     /* Parsing a member signature pushes its parameters as
                        ordinary symbols. While a template body is being
@@ -8581,6 +8575,14 @@ do_decl:
                     Sym *c6_meth_lstk = local_stack;
                     int c6_meth_scope = local_scope, c6_sig_scope = 0;
                     int c6_saved_fallible = c6_decl_fallible;
+#endif
+		    if (flexible)
+		        tcc_error("flexible array member '%s' not at the end of struct",
+                              get_tok_str(v, NULL));
+                    bit_size = -1;
+                    v = 0;
+                    type1 = btype;
+#ifdef C6_EXT
                     c6_decl_fallible = 0;
                     if (c6_gen_inst_cur) {
                         local_scope = c6_meth_scope + 1;
@@ -10342,13 +10344,13 @@ static void c6_lit_emit_value(C6Lit *lit)
     for (i = 0; i < lit->ncaps; i++) {
         C6Cap *cap = &lit->caps[i];
         Sym *src = NULL;
+        CType et = cap->type;
         if (cap->kind != C6_CAP_VALUE)
             continue;
         src = sym_find(cap->tok);
         if (!src)
             tcc_error("capture analysis missed '%s'",
                       get_tok_str(cap->tok, NULL));
-        CType et = cap->type;
         et.t &= ~(VT_CONSTANT | VT_VOLATILE | VT_RESTRICT);
         vset(&envp, VT_LOCAL | VT_LVAL, env_slot);
         gv(RC_INT);
@@ -12613,7 +12615,9 @@ static int c6_mangle_tok(const char *pkg, int v)
     const char *name = get_tok_str(v, NULL);
     if (strlen(pkg) + strlen(name) + 3 > sizeof(buf))
         tcc_error("package symbol name too long");
-    sprintf(buf, "%s__%s", pkg, name);
+    pstrcpy(buf, sizeof buf, pkg);
+    pstrcat(buf, sizeof buf, "__");
+    pstrcat(buf, sizeof buf, name);
     return tok_alloc_const(buf);
 }
 
@@ -12675,7 +12679,8 @@ static int c6_mod_name(int v)
         return v;
     if (plen + strlen(name) + 1 > sizeof buf)
         tcc_error("module symbol name too long");
-    sprintf(buf, "%s%s", file->c6_module, name);
+    pstrcpy(buf, sizeof buf, file->c6_module);
+    pstrcat(buf, sizeof buf, name);
     return tok_alloc_const(buf);
 }
 
@@ -14464,7 +14469,9 @@ static int c6_method_symbol(int name, CType *type)
     tn = get_tok_str(tag, NULL);
     if (strlen(tn) + strlen(mn) + 2 > sizeof buf)
         return 0;
-    snprintf(buf, sizeof buf, "%s_%s", tn, mn);
+    pstrcpy(buf, sizeof buf, tn);
+    pstrcat(buf, sizeof buf, "_");
+    pstrcat(buf, sizeof buf, mn);
     return tok_alloc_const(buf);
 }
 
@@ -23896,12 +23903,10 @@ static void c6_apply_fallible(CType *type)
     AttributeDef ad = {0}, adbase = {0};
     ElfSym *esym = 0;
 #ifdef C6_EXT
+    int fallible = 0, decl_name = 0, method_tok = 0;
     /* a template applied inside a parameter list loses the signatures of its
        members with that scope: write them here, where a declaration starts */
     c6_gen_sig_flush();
-#endif
-#ifdef C6_EXT
-    int fallible = 0, decl_name = 0, method_tok = 0;
 #endif
 
     while (1) {

@@ -1869,13 +1869,20 @@ ST_FUNC void tccpp_putfile(const char *filename)
 /* never touches caller-supplied tokens.                                   */
 static int c6_local_name(const char *mname, int v, int id)
 {
-    char buf[1024] = {0}, vbuf[256] = {0};
+    char buf[1024] = {0}, vbuf[256] = {0}, num[16] = {0};
 
     pstrcpy(vbuf, sizeof vbuf, get_tok_str(v, NULL)); /* cstr_buf: copy it */
     if (strlen(mname) + strlen(vbuf) + 16 > sizeof buf)
         tcc_error("the local '%s' of macro '%s' needs a name that is too long",
                   vbuf, mname);
-    snprintf(buf, sizeof buf, "%s__%s__h%d", mname, vbuf, id);
+    /* build it piecewise: the length check above is what guarantees the
+       result fits, and pstrcat cuts at sizeof buf just as snprintf did */
+    snprintf(num, sizeof num, "%d", id);
+    pstrcat(buf, sizeof buf, mname);
+    pstrcat(buf, sizeof buf, "__");
+    pstrcat(buf, sizeof buf, vbuf);
+    pstrcat(buf, sizeof buf, "__h");
+    pstrcat(buf, sizeof buf, num);
     return tok_alloc(buf, strlen(buf))->tok;
 }
 
