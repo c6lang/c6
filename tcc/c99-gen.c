@@ -422,6 +422,35 @@ static void c99_resolve(int pl, int pos)
 
 #define C99_TB 1024
 
+/* snprintf() for a composed declarator or expression.  The pieces are
+   C99_TB-sized, so their sum can be longer than the C99_TB destination even
+   when no single piece is: the text is formatted into a buffer large enough
+   for all of the pieces and then copied with snprintf()'s own truncation
+   (the destination keeps the first SIZE-1 bytes), which makes the bound
+   explicit and leaves the output unchanged. */
+static void c99_fmt(char *buf, int size, const char *fmt, ...) PRINTF_LIKE(3, 4);
+
+static void c99_fmt(char *buf, int size, const char *fmt, ...)
+{
+    va_list ap;
+    char text[8 * C99_TB];
+    int n;
+
+    if (size <= 0)
+        return;
+    va_start(ap, fmt);
+    n = vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        n = 0;
+    if (n > (int)sizeof text - 1)
+        n = (int)sizeof text - 1;
+    if (n > size - 1)
+        n = size - 1;
+    memcpy(buf, text, n);
+    buf[n] = 0;
+}
+
 /* Every struct/union type becomes an opaque byte block with exactly the size
    tcc gave it: members are always addressed through tcc's own offsets, so the
    generated C never needs the real fields.  Such a type can be passed to and
@@ -517,7 +546,7 @@ static void c99_funcptr(char *buf, int size, CType *type, const char *name)
         tcc_error("c99 output: function pointer without a signature");
     c99_type(rb, sizeof rb, &fs->type);
     c99_params(ps, sizeof ps, fs);
-    snprintf(buf, size, "%s (*%s)(%s)", rb, name, ps);
+    c99_fmt(buf, size, "%s (*%s)(%s)", rb, name, ps);
 }
 
 static void c99_type(char *buf, int size, CType *type)
@@ -564,7 +593,7 @@ static void c99_type(char *buf, int size, CType *type)
             return;
         }
         c99_type(sub, sizeof sub, pt);
-        snprintf(buf, size, "%s%s *",
+        c99_fmt(buf, size, "%s%s *",
                  (t & VT_CONSTANT) || (pt->t & VT_CONSTANT) ? "const " : "",
                  sub);
         return;
@@ -598,11 +627,11 @@ static void c99_decl(char *buf, int size, CType *type, const char *name)
         char ps[C99_TB];
         c99_type(tb, sizeof tb, ret);
         c99_params(ps, sizeof ps, type->ref);
-        snprintf(buf, size, "%s %s(%s)", tb, name ? name : "", ps);
+        c99_fmt(buf, size, "%s %s(%s)", tb, name ? name : "", ps);
         return;
     }
     c99_type(tb, sizeof tb, type);
-    snprintf(buf, size, "%s%s%s", tb,
+    c99_fmt(buf, size, "%s%s%s", tb,
              (name && *name) ? " " : "", name ? name : "");
 }
 
@@ -732,7 +761,7 @@ static void c99_addr(char *buf, int size, SValue *sv)
                 snprintf(sbuf, sizeof sbuf, "((char *)&%s)", nm);
             }
             if (sv->c.i)
-                snprintf(buf, size, "(%s + %d)", sbuf, (int)sv->c.i);
+                c99_fmt(buf, size, "(%s + %d)", sbuf, (int)sv->c.i);
             else
                 snprintf(buf, size, "%s", sbuf);
         } else {
@@ -754,17 +783,17 @@ static void c99_valexpr(char *buf, int size, SValue *sv)
     if (sv->r & VT_LVAL) {
         c99_addr(a, sizeof a, sv);
         switch (bt) {
-        case VT_BOOL:    snprintf(buf, size, "(*(unsigned char *)%s != 0)", a); break;
-        case VT_BYTE:    snprintf(buf, size, "*(%s char *)%s", uns ? "unsigned" : "signed", a); break;
-        case VT_SHORT:   snprintf(buf, size, "*(%s short *)%s", uns ? "unsigned" : "signed", a); break;
-        case VT_INT:     snprintf(buf, size, "*(%s int *)%s", uns ? "unsigned" : "signed", a); break;
-        case VT_LLONG:   snprintf(buf, size, "*(%s long long *)%s", uns ? "unsigned" : "signed", a); break;
+        case VT_BOOL:    c99_fmt(buf, size, "(*(unsigned char *)%s != 0)", a); break;
+        case VT_BYTE:    c99_fmt(buf, size, "*(%s char *)%s", uns ? "unsigned" : "signed", a); break;
+        case VT_SHORT:   c99_fmt(buf, size, "*(%s short *)%s", uns ? "unsigned" : "signed", a); break;
+        case VT_INT:     c99_fmt(buf, size, "*(%s int *)%s", uns ? "unsigned" : "signed", a); break;
+        case VT_LLONG:   c99_fmt(buf, size, "*(%s long long *)%s", uns ? "unsigned" : "signed", a); break;
         case VT_PTR:
-        case VT_FUNC:    snprintf(buf, size, "*(void **)%s", a); break;
-        case VT_FLOAT:   snprintf(buf, size, "*(float *)%s", a); break;
-        case VT_DOUBLE:  snprintf(buf, size, "*(double *)%s", a); break;
-        case VT_LDOUBLE: snprintf(buf, size, "*(long double *)%s", a); break;
-        default:         snprintf(buf, size, "*(void **)%s", a); break;
+        case VT_FUNC:    c99_fmt(buf, size, "*(void **)%s", a); break;
+        case VT_FLOAT:   c99_fmt(buf, size, "*(float *)%s", a); break;
+        case VT_DOUBLE:  c99_fmt(buf, size, "*(double *)%s", a); break;
+        case VT_LDOUBLE: c99_fmt(buf, size, "*(long double *)%s", a); break;
+        default:         c99_fmt(buf, size, "*(void **)%s", a); break;
         }
         return;
     }
@@ -795,7 +824,7 @@ static void c99_valexpr(char *buf, int size, SValue *sv)
            to zero a local initialiser, or '&local' */
         c99_addr(a, sizeof a, sv);
         if (bt == VT_PTR || bt == VT_FUNC)
-            snprintf(buf, size, "(void *)%s", a);
+            c99_fmt(buf, size, "(void *)%s", a);
         else
             snprintf(buf, size, "%s", a);
         break;
@@ -1654,6 +1683,15 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     int nparams, is_vararg = ftype->ref->f.func_type == FUNC_ELLIPSIS;
     const char *name = get_tok_str(func_sym->v, NULL);
     const char *emit_name;
+    int is_main = name && !strcmp(name, "main");
+    int is_static = c99_is_static_fn(func_sym, name);
+    int ret_struct = (ret->t & VT_BTYPE) == VT_STRUCT;
+    CType sret_rt;
+    int sret_align, sret_regsize;
+    int small_sret = ret_struct
+        && c99_small_sret(ret, &sret_rt, &sret_align, &sret_regsize);
+    int direct_sret = ret_struct && !small_sret && c99_direct_sret(ret);
+    int hidden_sret = ret_struct && !small_sret && !direct_sret;
 
     /* a function may be called (or have its address taken) before its body
        appears, e.g. the __c6_sp_* trampolines the 'spawn' statement emits after
@@ -1667,15 +1705,6 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         if (d)
             d->defined = 1;
     }
-    int is_main = name && !strcmp(name, "main");
-    int is_static = c99_is_static_fn(func_sym, name);
-    int ret_struct = (ret->t & VT_BTYPE) == VT_STRUCT;
-    CType sret_rt;
-    int sret_align, sret_regsize;
-    int small_sret = ret_struct
-        && c99_small_sret(ret, &sret_rt, &sret_align, &sret_regsize);
-    int direct_sret = ret_struct && !small_sret && c99_direct_sret(ret);
-    int hidden_sret = ret_struct && !small_sret && !direct_sret;
 
     if (is_main && !(tcc_state && tcc_state->c6_test_mode))
         c99_have_main = 1;
@@ -1830,7 +1859,7 @@ static void c99_arg(char *buf, int size, SValue *sv, CType *pt)
            these: 'r' lost VT_LVAL. */
         char a[C99_TB];
         c99_addr(a, sizeof a, sv);
-        snprintf(buf, size, "*(__c99_s%d *)%s", c99_struct_id(sv->type.ref), a);
+        c99_fmt(buf, size, "*(__c99_s%d *)%s", c99_struct_id(sv->type.ref), a);
         return;
     }
     c99_valexpr(vbuf, sizeof vbuf, sv);
@@ -1844,9 +1873,9 @@ static void c99_arg(char *buf, int size, SValue *sv, CType *pt)
             && (sv->sym->type.t & VT_BTYPE) == VT_FUNC;
         c99_type(tb2, sizeof tb2, pt);
         if (direct_fn)
-            snprintf(buf, size, "(%s)%s", tb2, vbuf);
+            c99_fmt(buf, size, "(%s)%s", tb2, vbuf);
         else
-            snprintf(buf, size, "(%s)__c99_fp(%s)", tb2, vbuf);
+            c99_fmt(buf, size, "(%s)__c99_fp(%s)", tb2, vbuf);
         return;
     }
     if (!pt || (pt->t & VT_BTYPE) == VT_VOID) {
@@ -1860,7 +1889,7 @@ static void c99_arg(char *buf, int size, SValue *sv, CType *pt)
     } else {
         c99_type(tb, sizeof tb, pt);
     }
-    snprintf(buf, size, "(%s)%s", tb, vbuf);
+    c99_fmt(buf, size, "(%s)%s", tb, vbuf);
 }
 
 /* 'ret (*)(params)' type of an indirect call, with the hidden struct-return
@@ -1893,13 +1922,13 @@ static void c99_call_cast(char *buf, int size, CType *ftype)
         n += snprintf(ps, sizeof ps, "void *");
         if (fs->next) {
             c99_params(rest, sizeof rest, fs);
-            snprintf(ps + n, sizeof ps - n, ", %s", rest);
+            c99_fmt(ps + n, sizeof ps - n, ", %s", rest);
         }
     } else {
         c99_type(rb, sizeof rb, ret);
         c99_params(ps, sizeof ps, fs);
     }
-    snprintf(buf, size, "%s (*)(%s)", rb, ps);
+    c99_fmt(buf, size, "%s (*)(%s)", rb, ps);
 }
 
 ST_FUNC void gfunc_call(int nb_args)
@@ -2722,6 +2751,7 @@ ST_FUNC int c99_output_file(TCCState *s1, const char *filename)
     for (i = 0; i < c99_ngsyms; i++) {
         C99GSym *g = &c99_gsyms[i];
         Section *s;
+        unsigned long k, end;
         if (g->is_static && !g->by_name)
             continue;
         if (g->is_static) {
@@ -2737,7 +2767,6 @@ ST_FUNC int c99_output_file(TCCState *s1, const char *filename)
                 continue;
         }
         s = s1->sections[g->shndx];
-        unsigned long k, end;
         if (s->data_offset < (unsigned long)g->value) {
             fprintf(f, "%sunion { unsigned char b[1]; long double _a; } %s;\n",
                     g->is_static ? "static __c99_unused " : "", g->cname);
