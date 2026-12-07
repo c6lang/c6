@@ -7,7 +7,14 @@
 
 ## 未发布
 
-（暂无）
+### wasm 产物与 clang 的基准对照
+
+新增 `c6c/tests/wasm/bench-vs-clang.sh`：4 个纯计算 fixture（递归 / 静态数组筛 /
+`double` 点积 / 逐字节哈希），**同一份 `.c`** 同时喂 c6c 与 clang，四个产物校验和必须
+一致才认为可比。结论：c6c 默认产物 ≈377 KB / 500 函数（其中 376,429 B 是整份运行库），
+`-nostdlib` 后 656–3132 B（clang -O2 的 1.5–3.6 倍，gzip 2.3–3.6 倍）；运行时间慢
+4.1–8.2 倍；实例化 0.24 ms vs 0.05 ms。读法与 P4 优先级见
+`docs/design/c6-wasm-direct-backend.md` §8。
 
 ## 0.7.0 — 2026-12-07
 
