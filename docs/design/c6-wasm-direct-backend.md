@@ -170,7 +170,7 @@ predefines 里按 target 自动加），因此运行库可以**同一份源码**
 |---|---|---|
 | **P0** | 编码器骨架 + `--target=wasm32` + 最小 IR 子集（const/算术/cmp/br/jmp/label/ret/call/load/store/addr）+ `_start` + memory/table 导出 + node 宿主与 `wasmcheck.sh` 第 1 例 | `node c6c/tests/wasm/run-c6wasm.mjs t.wasm` 打印 `main()=25`，`WebAssembly.validate` 通过，导入表恰为 `["linux.syscall"]` |
 | **P1** | 55/55 op（除 `labeladdr/jmpind`）+ 数据段/全局 + 递归/多函数/函数指针 + 运行库 wasm 分支 + hello/printf | `tests/wasmcheck.sh` 10 例全绿；`hello.c6` 输出与 native 逐字节一致 |
-| **P2** | 变参（`printf` 家族）、`-test` 报告、`examples/gc_demo.c6`、`async` | `gc_demo.c6` 在 node 里输出 `全部检查通过` 且 `main()==0`；`std/` 子集（纯计算 333 模块抽样 40 个）与 native 一致 |
+| **P2** | 变参（`printf` 家族）、`-test` 报告、`async` 任务体、GC 对拍 | `tests/gc.c6`（11 块）与 `-test` 的 5 个 async 断言里**非线程部分**在 wasm 上全过；`std/` 的 397 个带 `test "` 的模块对拍基线：FAIL 只剩平台/前端项（见 §7）；线程相关断言（`pthread_create`、procfs 线程数）如实失败并记录，不做假通过 |
 | **P3** | 门禁入册：`wasmcheck` 进 `c6c` CTest label、CI 作业、缺 node 时 `C6_WASM_REQUIRED=1` 硬失败、文档 3 处（README/参考/设计） | `ctest -R '^c6c-wasmcheck$'` 绿；`C6_WASM_REQUIRED=1` 且无 node 时**红** |
 | **P4** | 体积/性能：按 `nparams` 分型减少 12 个零参、`--wasm-initial-memory`、数据段去重 | 产物体积与 P3 比下降，`wasmcheck` 保持绿 |
 
@@ -214,9 +214,10 @@ worker 不跑 git，由监控者统一提交。
 | 函数指针/闭包 | ✅ | 表下标 + `call_indirect`（`__indirect_function_table` 4096 槽） |
 | 运行库 | ✅ | `lib/rt.c6` 的 `#ifdef __C6_WASM__` 分支 + `lib/rt_wasm.c6`；7 个汇编跳板有纯 c6 替身，单元测试 31/31 |
 | native 回归 | ✅ | `ctest -L c6c` **98/98 通过**（含 `c6c-check-all`、117 项前端回归、自举链） |
-| async 任务体 | ⏳ P2 | 当前**明确报错**（"不支持 async 任务体"），`gc_demo`/`async_demo` 还不能编 |
-| `-test` | ⏳ P2 | 当前 `--target=wasm32 -test` 被明确拒绝 |
-| 门禁/CI | ⏳ P3 | `wasmcheck.sh` + CTest + CI 作业在写 |
+| async 任务体 | ✅ P2（`0ce63ae`） | 发"公开包装 + 隐藏 `f$body(task,frame,resume)`"，恢复走 `br_table` 分发；`tests/gc.c6` 11 块与 `tests/async_state.c6` 的非线程断言一致 |
+| `-test` | ✅ P2（`31f1eea`） | `--target=wasm32 -test` 落盘 + node 跑，报告与 native 逐字节一致（`tests/weak.c6` 6 块、`tests/defer_reent.c6` 5 块） |
+| 门禁/CI | ✅ P3（`b705c84`） | `wasmcheck.sh` 15 项（14 用例 + trap 负例）入 `fast`/`check-all-c6c`/CTest；CI 独立并行 job `wasm32`（ctest + 直跑 + "缺 node 必须红"负例） |
+| std 对拍 | ✅ 基线（`921cc1d`） | 397 个带 `test "` 的 std 模块：PASS 338 / FAIL 10 / SKIP 49；FAIL 只两个根因（方法短名/长名别名表缺失 9 个、同名 static 跨模块 1 个，后者 native 也错） |
 
 已知取舍与后续项：
 - 产物把整份 `lib/rt.c6` 链进去了：488 个函数 / ≈368 KB（未优化）。P4 再做按需裁剪与
