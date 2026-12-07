@@ -128,8 +128,11 @@ typedef struct Opts {
     int target_wasm;
     /* `--wasm-no-dce`：关掉 wasm32 后端的函数可达性裁剪（默认开）。
      * 只用于 A/B 归因——关掉时产物与"没有 DCE 的版本"逐字节相同，
-     * 体积差才能干净地只归到"删了不可达函数"这一件事上。 */
+     * 体积差才能干净地只归到"删了不可达函数"这一件事上。
+     * `--wasm-no-data-dce` 只关掉数据那一半（函数照裁），用来把两者的
+     * 体积贡献分开归因。 */
     int wasm_no_dce;
+    int wasm_no_data_dce;
     /* `-ffreestanding-kernel`：按"编 Linux 内核"的形态给编译器身份宏。
      *
      * 为什么要单开一个开关，而不是直接在内建宏里加 __GNUC__：c6c 现在不定义
@@ -226,10 +229,12 @@ static void usage(FILE *fp)
         "                       就写 a.c6wasm，模块的 _start 跑全部 test 块，\n"
         "                       报告与退出码（失败数）同 native；跑法：\n"
         "                       node c6c/tests/wasm/run-c6wasm.mjs <模块>\n"
-        "  --wasm-no-dce        关掉 wasm32 后端的函数可达性裁剪（默认开：\n"
-        "                       只发从 _start/导出/数据里的函数指针走得到的\n"
-        "                       函数）。A/B 对照用：关掉后产物与未做 DCE 时\n"
-        "                       逐字节相同\n"
+        "  --wasm-no-dce        关掉 wasm32 后端的可达性裁剪（默认开：函数只发\n"
+        "                       从 _start/导出/数据里的函数指针走得到的；数据段\n"
+        "                       只发活函数引用到的符号）。A/B 对照用：关掉后\n"
+        "                       产物与未做 DCE 时逐字节相同\n"
+        "  --wasm-no-data-dce   只关掉数据段裁剪（函数照裁）：把「删死函数」与\n"
+        "                       「删死数据」的体积贡献分开归因\n"
         "  -S                   只出汇编文本（x86-64 / GNU as 语法，交给 as 或 cc 汇编）\n"
         "  --emit-c             C99 后端：-o 写 .c 源文件\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
@@ -241,6 +246,10 @@ static void usage(FILE *fp)
         "  --ub|-fub            转交 stdub 做 UB 检查（不编译）\n"
         "  -O0|-O1|-O2|-O3      IR 分级优化（默认 -O0；-O 等价于 -O1）\n"
         "  -nostdlib            不自动带上 c6c 自带运行时（lib/rt.c6）\n"
+        "  C6_RT_ONDEMAND=0     环境开关，关掉“运行库按需保留”：-o 产物默认\n"
+        "                       只编进被引用到的 rt 函数（构造/析构链、数据段里\n"
+        "                       的函数指针、别名与汇编跳板目标都算被引用），\n"
+        "                       老行为用 =0 一步退回（产物逐字节还原）\n"
         "  -nostdinc            不要系统 include 目录（-nostdinc++ 同义；编内核用）\n"
         "  -Wl,--dynamic        链接出动态可执行文件（DT_NEEDED libc.so.6 + PLT/GOT）\n"
         "  -shared              链接出共享库 .so（ET_DYN：没有入口与 PT_INTERP，\n"
@@ -941,11 +950,18 @@ for (i = 1; i < argc; i++) {
             O.target_wasm = 1;
             wasm_set_mode();
         } else if (strcmp(a, "--wasm-no-dce") == 0) {
-            /* A/B 开关：关掉 wasm32 后端的函数可达性裁剪。默认是开的
-             * （见 wasm.c6 的 wasm_dce）；关掉之后产物必须与没有 DCE 的
-             * 那一版逐字节相同，用 cmp 验。 */
+            /* A/B 开关：关掉 wasm32 后端的可达性裁剪（函数 + 数据一起）。
+             * 默认是开的（见 wasm.c6 的 wasm_dce / wasm_set_ddce）；
+             * 关掉之后产物必须与没有 DCE 的那一版（c432ce4）逐字节相同，
+             * 用 cmp 验。 */
             O.wasm_no_dce = 1;
             wasm_set_dce(0);
+            wasm_set_ddce(0);
+        } else if (strcmp(a, "--wasm-no-data-dce") == 0) {
+            /* 只关数据段裁剪：函数照裁，数据整块原样发。用来把「删死函数」
+             * 与「删死数据」的体积贡献分开归因（产物与 c432ce4 逐字节相同）。 */
+            O.wasm_no_data_dce = 1;
+            wasm_set_ddce(0);
         } else if (strncmp(a, "--target=", 9) == 0) {
             diag_error_plain("不认识的 --target=%s（只支持 x86-64 默认、"
                              "aarch64 与 wasm32）", a + 9);

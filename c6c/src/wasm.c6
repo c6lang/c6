@@ -351,7 +351,14 @@ static u32 WASM_PTCAP;
  * 注意：wasm_open() **不**重置它（它是命令行给的，不是每次编译的状态）。 */
 static int WASM_DCE = 1;
 
+/* 数据符号级裁剪（DCE 第二阶段）的独立开关，默认开。
+ * `--wasm-no-data-dce` 只关掉数据这一半（函数照裁），用于把"函数省了多少"
+ * 与"数据省了多少"分开归因；`--wasm-no-dce` 会把两边一起关掉（语义是
+ * "完全不裁"，产物与 c432ce4 逐字节相同）。 */
+static int WASM_DDCE = 1;
+
 static void wasm_set_dce(int on) { WASM_DCE = on; }
+static void wasm_set_ddce(int on) { WASM_DDCE = on; }
 
 static void wasm_set_mode(void) { WASM_MODE = 1; }
 static int wasm_mode(void) { return WASM_MODE; }
@@ -378,6 +385,80 @@ static void wasm_patch_add(u32 fn, u32 off, u32 kind, u32 val)
     WASM_PT[WASM_NPT].kind = kind;
     WASM_PT[WASM_NPT].val = val;
     WASM_NPT++;
+}
+
+/* ---------- 数据引用边（只给数据 DCE 用，不改一个字节） ----------
+ *
+ * IR_ADDR 取数据/BSS 符号的地址时，值是在**发射函数的时候**就写成 i64.const
+ * 立即数的（wasm_data_va / wasm_bss_va，见 we_op 的 IR_ADDR 分支）——它不走
+ * 回填表，因为地址在整个收尾过程里都不变（DATA_BASE 与 BSS 基址都是定值）。
+ * 数据裁剪要的恰恰是"哪个函数引用了哪个数据符号"这张图，所以在这里另记一份
+ * (函数序号, 符号 id)，与产物字节完全解耦：不裁数据的路径连记都不记，
+ * `--wasm-no-dce` / `--wasm-no-data-dce` 的产物才会逐字节不变。
+ *
+ * 除符号 id 之外还有一种边必须记：**立即数里烤进来的地址**。前端在常量折叠
+ * 阶段就会把字符串字面量、`&全局` 之类算成整数绝对值（parse_const.c6 的
+ * TK_STR / str_lit_data），IR 里那条 op 是 IR_CONST，符号 id 已经不在了。
+ * 这种边只能在发射处按值域认：i64.const 的立即数落在数据镜像预留区里，
+ * 就当成"引用了这个偏移"。误报（某个整数恰好落在这个区间）只是多留几个
+ * 字节，漏报才会算错，所以宁可宽。key 用最高位打标和符号 id 区分。 */
+#define WDR_VA 0x80000000u      /* key = WDR_VA | 镜像内偏移 */
+
+typedef struct WDRef {
+    u32 fn;         /* WASM_FN_BODY 下标（发射时的 img_fn） */
+    u32 key;        /* 数据 / BSS 符号 id，或 WDR_VA | 偏移 */
+} WDRef;
+
+static WDRef *WASM_DR;
+static u32 WASM_NDR;
+static u32 WASM_DRCAP;
+/* 正在发射的函数（wasm_emit_fn2 / wasm_emit_start 开头拍，we_op 里再拍一次）：
+ * 立即数边要能归到函数，函数被 DCE 掉之后它在数据上的引用也就不算根了。 */
+static u32 WASM_CURFN = 0xFFFFFFFFu;
+
+static void wasm_dref_push(u32 fn, u32 key)
+{
+    if (WASM_NDR >= WASM_DRCAP) {
+        u32 ncap = WASM_DRCAP ? WASM_DRCAP * 2u : 256u;
+        WDRef *np = (WDRef *)calloc(ncap, sizeof(WDRef));
+
+        if (!np) {
+            wasm_err("wasm32: 内存不足（数据引用表 %u 项）", ncap);
+            return;
+        }
+        if (WASM_DR) {
+            memcpy(np, WASM_DR, (size_t)WASM_NDR * sizeof(WDRef));
+            free(WASM_DR);
+        }
+        WASM_DR = np;
+        WASM_DRCAP = ncap;
+    }
+    WASM_DR[WASM_NDR].fn = fn;
+    WASM_DR[WASM_NDR].key = key;
+    WASM_NDR++;
+}
+
+static void wasm_dref_add(u32 fn, u32 sym)
+{
+    if (!WASM_DCE || !WASM_DDCE)
+        return;                     /* 不裁数据：这张表没人看，不占内存 */
+    if (sym >= X64.nsym || !X64.sym[sym].is_data)
+        return;
+    wasm_dref_push(fn, sym);
+}
+
+/* 立即数里烤进来的数据地址（见上面 WDR_VA 那段）。v 是已经发出去的值。 */
+static void wasm_dva_add(u32 fn, i64 v)
+{
+    u64 u = (u64)v;
+
+    if (!WASM_DCE || !WASM_DDCE)
+        return;
+    if (fn == 0xFFFFFFFFu || u < (u64)WASM_DATA_BASE)
+        return;
+    if (u - (u64)WASM_DATA_BASE >= (u64)WASM_DATA_RESERVE)
+        return;
+    wasm_dref_push(fn, WDR_VA | (u32)(u - (u64)WASM_DATA_BASE));
 }
 
 /* 符号表扩容：函数随着解析不断出现，符号 id 也在长，所以按需加 */
@@ -515,6 +596,7 @@ static int wasm_open(const char *out)
     WASM_NFN = 0;
     WASM_NPT = 0;
     WASM_NTY = 0;
+    WASM_NDR = 0;
     WASM_SYMO = NULL;
     WASM_SYMCAP = 0;
     for (i = 0; i < WASM_FN_MAX; i++) {
@@ -557,7 +639,15 @@ static void w_ltee(WBuf *b, u32 i) { wb_u8(b, 0x22); wb_leb(b, i); }
 static void w_gget(WBuf *b, u32 i) { wb_u8(b, 0x23); wb_leb(b, i); }
 static void w_gset(WBuf *b, u32 i) { wb_u8(b, 0x24); wb_leb(b, i); }
 static void w_i32c(WBuf *b, i32 v) { wb_u8(b, 0x41); wb_sleb(b, (i64)v); }
-static void w_i64c(WBuf *b, i64 v) { wb_u8(b, 0x42); wb_sleb(b, v); }
+/* i64.const：顺带把"立即数里烤进来的数据地址"记成一条数据引用边。
+ * 记的时候**不改一个字节**（wasm_dva_add 只在裁数据时才真的记），所以
+ * `--wasm-no-dce` / `--wasm-no-data-dce` 的产物逐字节不变。 */
+static void w_i64c(WBuf *b, i64 v)
+{
+    wb_u8(b, 0x42);
+    wb_sleb(b, v);
+    wasm_dva_add(WASM_CURFN, v);
+}
 
 /* 地址（i64 线性偏移）→ i32 之后按宽度读写。align 一律写 0（= 1 字节），
  * 不做对齐假设：IR 说的地址是字节偏移，前端也没有对齐保证。 */
@@ -801,6 +891,9 @@ static int we_op(WEmit *e, u32 img_fn, IrOp *o)
     u32 sz = ir_type_size(o->type);
     int sign = ir_type_signed(o->type);
 
+    /* 立即数边（w_i64c 里的 wasm_dva_add）要知道现在发的是哪个函数：
+     * 只有活函数的引用才算数据的根。 */
+    WASM_CURFN = img_fn;
     switch (o->op) {
     case IR_NOP:
     case IR_COMMENT:
@@ -863,6 +956,9 @@ static int we_op(WEmit *e, u32 img_fn, IrOp *o)
             if (X64.sym[sym].is_data) {
                 u32 off = X64.sym[sym].off;
 
+                /* 记一条"本函数引用了这个数据符号"的边：地址本身不变，
+                 * 但数据裁剪要靠这张图判断谁还活着。 */
+                wasm_dref_add(img_fn, sym);
                 if (X64.sym[sym].is_bss) {
                     /* BSS 紧跟在数据镜像之后；线性内存本来就是全零，
                      * 所以 BSS 不需要 data 段，只占地址空间。 */
@@ -1845,6 +1941,8 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
         free(segof);
         return;
     }
+    /* 本函数发的每个 i64.const 都要能归到它名下（数据引用边的函数归属） */
+    WASM_CURFN = img_fn;
     if (func_sym != 0xFFFFFFFFu) {
         if (wasm_symo_need(func_sym))
             WASM_SYMO[func_sym] = img_fn + 1u;   /* 存"序号+1"：0 表示未发射 */
@@ -2539,6 +2637,474 @@ static int wasm_dce_reserve(u32 **prv, u32 **pisfn, u32 **neword)
     return 1;
 }
 
+/* ---------- 数据符号级可达性裁剪（DCE 第二阶段，只裁数据） ----------
+ *
+ * 为什么不能"删字节 + 平移后面的符号"：本后端能工作，靠的是**地址逐字节
+ * 稳定**——数据镜像的下标 i 恒等于线性地址 DATA_BASE + i，前端解析期就把
+ * 一些绝对地址（字符串字面量的地址，见 parse_const.c6 里 TK_STR 的常量求值）
+ * 直接当整数写进了映像，事后分辨不出哪个 8 字节是地址。一旦平移，这些
+ * 拍死的值全部指错，而且**没有任何重定位记录能把它们找回来**。回填表里的
+ * 数据地址也一样：IR_ADDR 取数据地址是发射函数时就写成 i64.const 的
+ * （地址不变是前提），平移就得给每个这样的立即数补一条回填。
+ *
+ * 所以这里换一条路：**地址一个都不动**，只把"死了的字节"从 data 节里
+ * 拿掉 —— wasm 的 data 节本来就是一个**段的列表**，每段自带偏移。活区
+ * 照原偏移各发一段，死区干脆不发（线性内存是零填的，没人读的地方是 0
+ * 还是垃圾无所谓，只是不能让死字节占文件体积）。
+ *
+ *   data 节 = [段 0: DATA_BASE+off0, bytes…][段 1: DATA_BASE+off1, bytes…]…
+ *
+ * 判错的代价是**不对称**的，这决定了下面所有"判不准就保留"的取舍：
+ *   · 该删而没删 = 少省几个字节，无害（扫描式判定会误报，误报只会多留）；
+ *   · 该留而删了 = 运行期读到 0，静默算错 —— 所以宁可大面积钉住。
+ *
+ * 死活的算法（不动点）：
+ *   · 根：活着（没被函数 DCE 裁掉）的函数用 IR_ADDR 取过地址的数据符号
+ *     （WASM_DR 表；WP_SLOT 落到数据别名的也算）、_start 的 ctor 链；
+ *   · 边 1：数据里的 DFIX（指针表 / 函数指针 / `&g.m` 这类显式重定位），
+ *     所在单元活着 → 目标符号活着；
+ *   · 边 2：活单元字节里任何一个 8 字节字，只要值落在
+ *     [DATA_BASE, DATA_BASE + 数据段长) 就当"指向那个偏移"（解析期拍死的
+ *     字面量地址就长这个样子）。误报只是多留，漏报才出事，所以扫得很宽。
+ *   · 钉住：镜像头部到第一个符号之间的填充、最后一个符号之后的尾巴、
+ *     符号 size 越过下一个符号起点的那一段、以及名字以 `__c6_` 开头的状态
+ *     （co/TLS 交接量），一律不裁。
+ *   · BSS 一律不裁：它不占文件字节，裁它只影响 __heap_base，而 bss_va 同
+ *     样是发射期拍死的立即数，不值得为 0 体积收益去动地址。
+ *
+ * 关掉数据裁剪（--wasm-no-data-dce 或 --wasm-no-dce）时只发一段、覆盖
+ * [0, DATA_IMG.n)，产物与 c432ce4 逐字节相同（cmp 验过）。 */
+
+#define WDU_NONE 0xFFFFFFFFu
+/* 死区短于这个长度就不切：每多切一刀要多付一个段头（flag + i32.const
+ * 偏移 + end + 长度 = 8 字节，偏移 23 位时 i32.const 的 sleb 要 4 字节），
+ * 所以净赚要求死区 >= 9 字节。判据按**连续死区**算，不是逐个单元。 */
+#define WASM_HOLE_MIN 9u
+
+typedef struct WDataUnit {
+    u32 off;        /* 旧镜像偏移（= 符号 off - ELF_HDR） */
+    u32 end;        /* 结束（不含） */
+    u32 sym;        /* 起点处的符号 id；WDU_NONE = 不是符号起点 */
+    u8 live;
+    u8 pin;         /* 1 = 判不准，永不可删 */
+} WDataUnit;
+
+static u32 WASM_DATA_KEPT;
+static u32 WASM_DATA_DROPPED;
+
+static u64 wasm_rd64(const u8 *p)
+{
+    u64 v = 0;
+    int j = 0;
+
+    for (j = 7; j >= 0; j--)
+        v = (v << 8) | (u64)p[j];
+    return v;
+}
+
+/* 能不能当"数据镜像里的一个符号"参与切分。宁严不宽：
+ * 任何坐标不是 DATA_IMG 偏移的东西（跳板 is_asm、`.S` 的绝对量 is_abs、
+ * percpu 段内偏移）都不能拿来当边界，否则会在一个真对象的中间切一刀。 */
+static int wasm_data_sym_ok(u32 i)
+{
+    if (i >= X64.nsym)
+        return 0;
+    if (!X64.sym[i].defined || !X64.sym[i].is_data)
+        return 0;
+    if (X64.sym[i].is_bss)
+        return 0;                   /* BSS 不在镜像里 */
+    if (X64.sym[i].is_asm || X64.sym[i].is_abs || X64.sym[i].is_percpu)
+        return 0;
+    if (X64.sym[i].off < (u32)ELF_HDR)
+        return 0;                   /* 0 = 试探性定义 / 还没 layout */
+    if (X64.sym[i].off - (u32)ELF_HDR >= DATA_IMG.n)
+        return 0;
+    return 1;
+}
+
+static int wasm_du_cmp(const void *a, const void *b)
+{
+    u64 x = *(const u64 *)a;
+    u64 y = *(const u64 *)b;
+
+    return (x < y) ? -1 : ((x > y) ? 1 : 0);
+}
+
+/* 把镜像切成"单元"：每个单元从某个符号起点到下一个符号起点（最后一个是
+ * 镜像尾）。单元是裁剪的最小粒度——只整单元地删，绝不删半个对象。 */
+static WDataUnit *wasm_data_units(u32 *out_nu)
+{
+    u32 n = DATA_IMG.n;
+    u32 i = 0;
+    u32 k = 0;
+    u32 m = 0;
+    u64 *pair = NULL;
+    WDataUnit *u = NULL;
+
+    *out_nu = 0;
+    pair = (u64 *)calloc(X64.nsym ? X64.nsym : 1, sizeof(u64));
+    if (!pair) {
+        wasm_err("wasm32: 内存不足（数据分单元表）");
+        return NULL;
+    }
+    for (i = 0; i < X64.nsym; i++) {
+        if (!wasm_data_sym_ok(i))
+            continue;
+        pair[m++] = ((u64)(X64.sym[i].off - (u32)ELF_HDR) << 32) | (u64)i;
+    }
+    if (m > 1)
+        qsort(pair, m, sizeof(u64), wasm_du_cmp);
+    /* 最坏情况：前导填充 1 个 + 每个符号 1 个 + 尾部 1 个 */
+    u = (WDataUnit *)calloc((size_t)m + 2u, sizeof(WDataUnit));
+    if (!u) {
+        wasm_err("wasm32: 内存不足（数据单元 %u 个）", m);
+        free(pair);
+        return NULL;
+    }
+    if (!m) {
+        /* 镜像里一个符号都没有：整段钉住，等价于不裁 */
+        u[0].off = 0;
+        u[0].end = n;
+        u[0].sym = WDU_NONE;
+        u[0].pin = 1;
+        *out_nu = 1;
+        free(pair);
+        return u;
+    }
+    if ((u32)(pair[0] >> 32) > 0) {
+        u[k].off = 0;
+        u[k].end = (u32)(pair[0] >> 32);
+        u[k].sym = WDU_NONE;
+        u[k].pin = 1;               /* 头部填充：没人能引用，但也没几个字节 */
+        k++;
+    }
+    for (i = 0; i < m; i++) {
+        u32 goff = (u32)(pair[i] >> 32);
+        u32 sym = (u32)(pair[i] & 0xFFFFFFFFu);
+
+        if (k > 0 && u[k - 1].off == goff) {
+            /* 同一个起点（别名 / 方法别名）：共用同一段字节。
+             * 起点符号留着先到的那个，存活判定按"任一别名被引用"算——
+             * 所以每个别名都要能查到这个单元（按偏移查，不看 sym）。 */
+            continue;
+        }
+        u[k].off = goff;
+        u[k].end = n;
+        u[k].sym = sym;
+        k++;
+    }
+    for (i = 0; i + 1u < k; i++)
+        u[i].end = u[i + 1u].off;
+    u[k - 1u].end = n;
+    /* 最后一个单元之后的字节不是它的符号内容（解析期还有无符号的分配：
+     * TLS 交接量、具名段暂存区…），一律钉住。size==0 的（字符串字面量）
+     * 划不出边界，整个单元钉住。 */
+    if (u[k - 1u].sym != WDU_NONE && X64.sym[u[k - 1u].sym].size) {
+        u32 sz = X64.sym[u[k - 1u].sym].size;
+        u32 se = u[k - 1u].off + sz;
+
+        if (se < u[k - 1u].end) {
+            u[k].off = se;
+            u[k].end = u[k - 1u].end;
+            u[k].sym = WDU_NONE;
+            u[k].pin = 1;
+            u[k - 1u].end = se;
+            k++;
+        }
+    } else {
+        u[k - 1u].pin = 1;
+    }
+    /* 逐单元的钉住规则 */
+    for (i = 0; i < k; i++) {
+        const char *nm = NULL;
+        u32 sz = 0;
+        u32 j = 0;
+
+        if (u[i].sym == WDU_NONE)
+            continue;
+        if (u[i].sym < X64.nsym) {
+            nm = X64.sym[u[i].sym].name;
+            sz = X64.sym[u[i].sym].size;
+        }
+        if (nm && strncmp(nm, "__c6_", 5) == 0)
+            u[i].pin = 1;           /* co 运行时 / TLS 交接量：运行期状态 */
+        if (sz && u[i].off + sz > u[i].end) {
+            /* 符号 size 越过了下一个符号起点 = 两个对象在镜像里重叠，
+             * 按单元切会切到别人身上：这一段全钉住。 */
+            u[i].pin = 1;
+            for (j = i + 1u; j < k && u[j].off < u[i].off + sz; j++)
+                u[j].pin = 1;
+        }
+    }
+    *out_nu = k;
+    free(pair);
+    return u;
+}
+
+static u32 wasm_unit_of(const WDataUnit *u, u32 nu, u32 off)
+{
+    u32 lo = 0;
+    u32 hi = 0;
+
+    if (!nu || off < u[0].off)
+        return WDU_NONE;
+    hi = nu;
+    while (hi - lo > 1u) {
+        u32 mid = (lo + hi) / 2u;
+
+        if (u[mid].off <= off)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    if (off < u[lo].end)
+        return lo;
+    return WDU_NONE;
+}
+
+static void wasm_data_mark(WDataUnit *u, u32 nu, u32 *stk, u32 *nstk, u32 idx)
+{
+    if (idx == WDU_NONE || idx >= nu || u[idx].live)
+        return;
+    u[idx].live = 1;
+    stk[(*nstk)++] = idx;           /* 每个单元最多入栈一次，栈深不会超过 nu */
+}
+
+/* 不动点：从"活函数引用的数据符号"出发，沿 DFIX 边和 8 字节字里的地址走。
+ * dfix_unit[i] 是第 i 条 DFIX 所在单元（调用方算好，这里复用当 CSR 的键）。 */
+static int wasm_data_live(WDataUnit *u, u32 nu, u32 n, const u32 *neword,
+                          u32 *dfix_unit)
+{
+    u32 *stk = NULL;
+    u32 *cur = NULL;
+    u32 *off = NULL;
+    u32 *adj = NULL;
+    u32 nstk = 0;
+    u32 i = 0;
+    u32 k = 0;
+
+    stk = (u32 *)calloc(nu ? nu : 1u, sizeof(u32));
+    if (!stk) {
+        wasm_err("wasm32: 内存不足（数据可达栈）");
+        return 0;
+    }
+    /* 根：活着函数的数据引用 */
+    for (k = 0; k < WASM_NDR; k++) {
+        u32 fn = WASM_DR[k].fn;
+        u32 key = WASM_DR[k].key;
+
+        if (fn < WASM_NFN && neword && neword[fn] == 0xFFFFFFFFu)
+            continue;               /* 引用它的函数被裁掉了：这条边不算 */
+        if (key & WDR_VA) {
+            /* 立即数里烤进来的地址：直接按偏移找单元 */
+            wasm_data_mark(u, nu, stk, &nstk,
+                           wasm_unit_of(u, nu, key & ~WDR_VA));
+            continue;
+        }
+        if (key >= X64.nsym || !wasm_data_sym_ok(key))
+            continue;               /* BSS / 不是镜像里的符号：不参与 */
+        wasm_data_mark(u, nu, stk, &nstk,
+                       wasm_unit_of(u, nu, X64.sym[key].off - (u32)ELF_HDR));
+    }
+    /* DFIX 边按"所在单元"桶化 */
+    if (NDFIX) {
+        off = (u32 *)calloc((size_t)nu + 1u, sizeof(u32));
+        cur = (u32 *)calloc(nu ? nu : 1u, sizeof(u32));
+        adj = (u32 *)calloc(NDFIX, sizeof(u32));
+        if (!off || !cur || !adj) {
+            wasm_err("wasm32: 内存不足（数据边表）");
+            free(stk);
+            free(off);
+            free(cur);
+            free(adj);
+            return 0;
+        }
+        for (i = 0; i < NDFIX; i++) {
+            u32 un = wasm_unit_of(u, nu, DFIX_OFF[i]);
+
+            dfix_unit[i] = un;
+            if (un != WDU_NONE && un < nu)
+                off[un + 1u]++;
+        }
+        for (i = 0; i < nu; i++) {
+            off[i + 1u] += off[i];
+            cur[i] = off[i];
+        }
+        for (i = 0; i < NDFIX; i++) {
+            u32 un = dfix_unit[i];
+
+            if (un != WDU_NONE && un < nu && cur[un] < off[un + 1u])
+                adj[cur[un]++] = i;
+        }
+    }
+    while (nstk > 0) {
+        u32 ui = stk[--nstk];
+        u32 p = 0;
+        u32 e = 0;
+
+        /* 边 2：本单元里的 8 字节字。解析期就拍死的字面量地址就是这个形状，
+         * 误报（某个整数恰好落在这个区间）只是多留，无害。 */
+        for (p = u[ui].off; p + 8u <= u[ui].end; p++) {
+            u64 v = wasm_rd64(DATA_IMG.p + p);
+
+            if (v < (u64)WASM_DATA_BASE)
+                continue;
+            if (v >= (u64)WASM_DATA_BASE + (u64)n)
+                continue;
+            wasm_data_mark(u, nu, stk, &nstk,
+                           wasm_unit_of(u, nu, (u32)(v - (u64)WASM_DATA_BASE)));
+        }
+        /* 边 1：本单元里的 DFIX → 目标符号 */
+        if (NDFIX && off) {
+            for (e = off[ui]; e < off[ui + 1u]; e++) {
+                u32 sym = DFIX_SYM[adj[e]];
+
+                if (sym >= X64.nsym || !wasm_data_sym_ok(sym))
+                    continue;
+                wasm_data_mark(u, nu, stk, &nstk,
+                               wasm_unit_of(u, nu, X64.sym[sym].off - (u32)ELF_HDR));
+            }
+        }
+    }
+    free(stk);
+    free(off);
+    free(cur);
+    free(adj);
+    return 1;
+}
+
+/* 把数据段写进 dt：活区照原偏移各发一段，死区不发。地址一个都不动，
+ * 所以回填表 / 立即数 / 数据里的绝对地址全都还是对的。
+ * neword 是函数 DCE 的 old → new 映射：被裁掉的函数的数据引用不算根。
+ * 失败返回 0（已报诊断）；成功时自己把临时表释放干净。 */
+static int wasm_data_emit(WBuf *dt, const u8 *img, const u32 *neword)
+{
+    WDataUnit *u = NULL;
+    u32 *dfix_unit = NULL;
+    u32 *ro = NULL;
+    u32 *rl = NULL;
+    u32 nu = 0;
+    u32 n = DATA_IMG.n;
+    u32 i = 0;
+    u32 nr = 0;
+    u32 cur = 0;
+    u32 kept = 0;
+    int ok = 1;
+
+    if (!n)
+        return 1;
+    if (!WASM_DCE || !WASM_DDCE) {
+        ro = (u32 *)calloc(1, sizeof(u32));
+        rl = (u32 *)calloc(1, sizeof(u32));
+        if (!ro || !rl) {
+            wasm_err("wasm32: 内存不足（数据段分段表）");
+            free(ro);
+            free(rl);
+            return 0;
+        }
+        ro[0] = 0;
+        rl[0] = n;
+        nr = 1;
+        kept = n;
+    } else {
+        u = wasm_data_units(&nu);
+        if (!u)
+            return 0;
+        dfix_unit = (u32 *)calloc(NDFIX ? NDFIX : 1u, sizeof(u32));
+        ro = (u32 *)calloc((size_t)nu + 2u, sizeof(u32));
+        rl = (u32 *)calloc((size_t)nu + 2u, sizeof(u32));
+        if (!dfix_unit || !ro || !rl) {
+            wasm_err("wasm32: 内存不足（数据段分段表）");
+            free(dfix_unit);
+            free(u);
+            free(ro);
+            free(rl);
+            return 0;
+        }
+        ok = wasm_data_live(u, nu, n, neword, dfix_unit);
+        free(dfix_unit);
+        if (!ok) {
+            free(u);
+            free(ro);
+            free(rl);
+            return 0;
+        }
+        if (getenv("C6C_WASM_DATADUMP")) {
+            u32 q = 0;
+
+            for (i = 0; i < nu; i++)
+                fprintf(stderr, "WDU %6u..%-6u %4u %s%s %.24s\n",
+                        u[i].off, u[i].end, u[i].end - u[i].off,
+                        u[i].live ? "L" : "-", u[i].pin ? "P" : "-",
+                        u[i].sym == WDU_NONE || u[i].sym >= X64.nsym
+                        ? "(none)" : X64.sym[u[i].sym].name);
+            for (q = 0; q < WASM_NDR; q++) {
+                u32 key = WASM_DR[q].key;
+
+                fprintf(stderr, "WDR fn=%u %s%u\n", WASM_DR[q].fn,
+                        (key & WDR_VA) ? "off=" : "sym=", key & ~WDR_VA);
+            }
+        }
+        /* 找连续的"该死"区间并按整段决定要不要切。判据是净值：多切一刀要付
+         * 一个段头（flag + i32.const 偏移 + end + 长度）。DATA_BASE 的偏移
+         * 23 位，i32.const 的 sleb 是 4 字节，长度 < 128 时 1 字节，合计
+         * 8 字节；所以死区长度 >= 9 才划算。单个小单元不单独判——它们会被
+         * 归进同一个连续死区里一起算。 */
+        i = 0;
+        while (i < nu) {
+            u32 j = i;
+            u32 dend = 0;
+
+            if (u[i].live || u[i].pin) {
+                i++;
+                continue;
+            }
+            dend = u[i].end;
+            j = i;
+            while (j < nu && !u[j].live && !u[j].pin) {
+                dend = u[j].end;
+                j++;
+            }
+            if (dend > u[i].off && dend - u[i].off >= WASM_HOLE_MIN) {
+                if (u[i].off > cur) {
+                    ro[nr] = cur;
+                    rl[nr] = u[i].off - cur;
+                    kept += rl[nr];
+                    nr++;
+                }
+                cur = dend;
+            }
+            i = j;
+        }
+        if (cur < n) {
+            ro[nr] = cur;
+            rl[nr] = n - cur;
+            kept += rl[nr];
+            nr++;
+        }
+        free(u);
+    }
+    WASM_DATA_KEPT = kept;
+    WASM_DATA_DROPPED = n - kept;
+    wb_leb(dt, nr);
+    for (i = 0; i < nr; i++) {
+        wb_u8(dt, 0x00);                /* active，mem 0 */
+        wb_u8(dt, 0x41);
+        wb_sleb(dt, (i64)(WASM_DATA_BASE + ro[i]));
+        wb_u8(dt, 0x0B);
+        wb_leb(dt, (u64)rl[i]);
+        wb_bytes(dt, img + ro[i], rl[i]);
+        if (WASM_ERR)
+            break;
+    }
+    if (getenv("C6C_WASM_DATASTATS"))
+        fprintf(stderr, "WASM-DATA: image=%u kept=%u dropped=%u segs=%u\n",
+                n, WASM_DATA_KEPT, WASM_DATA_DROPPED, nr);
+    free(ro);
+    free(rl);
+    return WASM_ERR ? 0 : 1;
+}
+
 /* _start: () -> i64 —— 调用户 main（没有 main 就返回 0） */
 static u32 wasm_emit_start(void)
 {
@@ -2552,6 +3118,10 @@ static u32 wasm_emit_start(void)
     }
     wb_init(b, 64);
     wb_leb(b, 0);                       /* 没有 locals */
+    /* 体是最后才 append 的（函数下标 = 当前的 WASM_NFN，回填表也是这么用
+     * 的），所以立即数边提前按这个下标归属，_start 的引用就不会记到上一个
+     * 发过的函数名下。 */
+    WASM_CURFN = WASM_NFN;
     /* 全局构造器（__attribute__((constructor)) / 静态 C++ 风格初始化）：
      * 在 main 之前按登记顺序跑一遍，返回值丢掉（它们都是 void）。 */
     for (k = 0; k < NCTOR; k++) {
@@ -2630,6 +3200,11 @@ static int wasm_finish(const char *out)
         }
         prv[k] = v;
         pisfn[k] = isfn ? 1u : 0u;
+        /* WP_SLOT 落到"数据别名"的那一类（取地址时前端还没跑 alias_apply，
+         * 只能按函数指针口径排）也是函数 → 数据符号的一条边：数据裁剪要
+         * 知道"这个函数用到了那个数据"。 */
+        if (!isfn && p->kind == WP_SLOT)
+            wasm_dref_add(p->fn, p->val);
     }
 
     /* --- 回填第二步：可达性裁剪，算 old → new 映射 --- */
@@ -2902,14 +3477,13 @@ static int wasm_finish(const char *out)
             wasm_dce_release(prv, pisfn, neword);
             return 1;
         }
-        wb_init(&dt, DATA_IMG.n + 32u);
-        wb_leb(&dt, 1);
-        wb_u8(&dt, 0x00);               /* active，mem 0 */
-        wb_u8(&dt, 0x41);
-        wb_sleb(&dt, (i64)WASM_DATA_BASE);
-        wb_u8(&dt, 0x0B);
-        wb_leb(&dt, (u64)DATA_IMG.n);
-        wb_bytes(&dt, img, DATA_IMG.n);
+        wb_init(&dt, DATA_IMG.n + 64u);
+        if (!wasm_data_emit(&dt, img, neword)) {
+            wb_free(&dt);
+            free(img);
+            wasm_dce_release(prv, pisfn, neword);
+            return 1;
+        }
         wasm_sec(&WASM_MOD, 11, &dt);
         wb_free(&dt);
         free(img);
