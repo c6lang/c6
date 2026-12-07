@@ -7,6 +7,34 @@
 
 ## 未发布
 
+（暂无）
+
+## 0.7.0 — 2026-12-07
+
+### c6c 直出 wasm32：多一条不依赖外部工具链的产物
+
+原来 c6c 想产 wasm 只能走 `--target=c99` 再交给 emcc/clang。这一版加了第五个后端
+`src/wasm.c6`：直接把共享 IR 编成 wasm32 二进制，`--target=wasm32` 产出 `.c6wasm`
+（c6os 的程序模块），全链路不需要 clang / LLVM / emcc。
+
+- 产物契约：唯一导入 `linux.syscall(i64×8) -> i64`，导出 `_start: () -> i64` /
+  `memory` / `__indirect_function_table`；内存 256 页起、上限 64 MiB；数据镜像的
+  地址与 native 逐字节一致（省掉数据重定位），BSS 固定在预留区之后，堆从后端导出的
+  `__heap_base` 起。
+- 语言覆盖：整数/浮点/指针/结构体、全局与静态初始化、函数指针与闭包（表下标 +
+  `call_indirect`）、变参（`printf` 家族，va_list 与 SysV 同语义）、`-test` 报告、
+  GC、async 任务体（发成栈式状态机 + `br_table` 恢复）。
+- 运行库：`lib/rt_wasm.c6` 给 7 个汇编跳板做纯 c6 替身、brk/mmap 自管、`open` 平移成
+  `openat`；`lib/rt.c6` 只加 9 处 `__C6_WASM__` 分支，native 产物逐字节不变。
+- 验证与门禁：node 宿主（合成 procfs / 目录 fd / poll / getrandom）+ runner；14 个手写
+  用例与 trap 负例进 `wasmcheck`，并入 `fast`、`check-all-c6c` 与 CTest；std 里 397 个带
+  `test "` 的模块对 native 全量对拍 PASS 351 / FAIL 0 / SKIP 46（白名单只收平台缺口与
+  native 既有问题）；CI 新增独立并行 job `wasm32`（CTest + 直跑 + 「缺 node 必须红」负例
+  + 52 秒的 std 对拍子集）。
+- 已知边界：wasm 下 null 解引用不 trap（线性内存偏移 0 合法可访问，平台永久偏差）；
+  `&&label`、`long double`、线程与 socket 不支持并如实报错；产物目前整份链入运行库
+  （≈370 KB），可达性裁剪留到下一版。
+
 ### 动态库支持闭环：`.so` 的产出端与消费端
 
 之前 `-shared` 只能出「不碰外部数据、也不被别人当输入」的共享库。这一版把
