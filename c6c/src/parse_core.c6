@@ -27,6 +27,9 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym);
 /* -S（文本汇编）后端也算“从数据段逐字节取内容”，BSS 不适用，见 pa_bss_ok()。 */
 static int aso_on(void);
 static int pa_bss_ok(void);
+/* 自带运行库“按需保留”：这个函数定义该不该延后发射（定义在 parse_data.c6，
+ * 那里才看得见 PA_RELOC / PA_SYNTAX_ONLY / PA_RT_OVERRIDE 这些开关）。 */
+static int pa_rt_def_deferred(void);
 
 /* 优化 pass 的统一入口：一个函数的 IR 已经降完、还没交给任何后端。
  * -O0 时 ir_optimize() 立即返回，字节行为与优化器引入前完全一致。 */
@@ -50,19 +53,26 @@ static IrFn FN;
 static int PA_ERRS;
 static Image CODE_IMG;
 
-/* --- 两遍发射（kernel DCE=2）-------------------------------------------
+/* --- 两遍发射（kernel DCE=2 + 运行库按需保留）--------------------------
  * c6c 是单遍编译：边解析边 x64_compile。内核头里上万个 static inline 全量
  * 发射，99% 是死函数（见 docs/kernel-no-gcc-plan.md）。出 .o 后做物理压缩
  * 不可行——x64_branch 把函数内 rel32 目标拍死进代码字节、无重定位记录。
  * 这里改成延迟发射：先把每个函数的 IR 深拷贝缓存，TU 解析完后从全局根
  * 沿 IR_CALL 引用图算可达集，只发射 live 函数（死函数根本不生成字节）。
- * env C6C_KERNEL_DCE=2 开，默认关，行为与原来一致。 */
+ * env C6C_KERNEL_DCE=2 开，默认关，行为与原来一致。
+ *
+ * 第二类用户是“运行库按需保留”（C6_RT_ONDEMAND，默认开，见 parse_data.c6
+ * 的 pa_rt_emit_live）：默认开关**只**把 lib/rt.c6 里的函数压进这张缓存，
+ * 用户 TU 的函数照旧一边解析一边发射——这样用户代码的发射顺序、fnseq、
+ * 数据段布局一个字都不动，只有运行库那一份“该不该带”变了。 */
 typedef struct {
     IrFn ir;            /* 深拷贝（ops/kpool/lines 都是独立缓冲） */
     u32 sym;            /* 函数符号 id（X64.sym 下标） */
     u32 alias_sym;      /* 函数别名符号 id，0 = 无 */
     u8 is_static;       /* local 函数（可安全剔除） */
+    u8 is_rt;           /* 来自自带运行库 lib/rt.c6（按需保留的候选） */
     u8 emitted;         /* 可达性标记（发射阶段用） */
+    u8 done;            /* 已经真的发射过（两遍发射可能被调两次，防重发） */
 } DefFn;
 
 static DefFn *DEF_FNS;
@@ -97,7 +107,13 @@ static int pa_defer_enabled(void)
     }
     if (PA_NO_DCE)
         return 0;
-    return PA_DEFER_V;
+    if (PA_DEFER_V)
+        return 1;
+    /* C6C_KERNEL_DCE 没开时才轮到运行库按需保留：它在语义上是同一套延迟
+     * 发射，只是**只延后 rt.c6 里的函数**（用户 TU 的函数立即发射，发射
+     * 顺序不变）。两者互斥——DCE=2 的根集是“所有非 static 函数”，本来
+     * 就会把运行库整份留下，不需要再叠一层。 */
+    return pa_rt_def_deferred();
 }
 
 static void def_fn_add(const IrFn *f, u32 sym, u32 alias_sym)
@@ -126,6 +142,7 @@ static void def_fn_add(const IrFn *f, u32 sym, u32 alias_sym)
     d->alias_sym = alias_sym;
     if (sym < X64.nsym)
         d->is_static = X64.sym[sym].is_static;
+    d->is_rt = (u8)pa_rt_def_deferred();
     if (f->n && f->ops) {
         d->ir.ops = (IrOp *)malloc((size_t)f->n * sizeof(IrOp));
         if (d->ir.ops) {
