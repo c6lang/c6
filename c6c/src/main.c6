@@ -134,6 +134,11 @@ typedef struct Opts {
      * 整棵头链在第一个文件就断。所以把"我是 GNU 兼容编译器"这件事做成显式
      * 开关：谁要编内核谁打开，默认行为一字不变。 */
     int kernel_mode;
+    /* `-fPIC|-fpic`：位置无关代码生成。native 后端本来就是 rip 相对的，这条
+     * 补的是"外部符号取地址"——未定义的外部数据/函数取地址改走 GOT
+     * （R_X86_64_GOTPCREL，见 x64.c6 的 x64_got_wanted），-shared 里的
+     * 外部数据才需要它。默认 0：产物逐字节不变。 */
+    int fpic;
 } Opts;
 
 #define C6C_MAXWHOLE 65536
@@ -219,7 +224,8 @@ static void usage(FILE *fp)
         "  -shared              链接出共享库 .so（ET_DYN：没有入口与 PT_INTERP，\n"
         "                       定义的全局符号进 .dynsym，数据里的绝对地址交给\n"
         "                       .rela.dyn 的 RELATIVE；输入得是 .o）\n"
-        "  -fPIC|-fpic          位置无关代码（native 后端本来就位置无关，收下不用改）\n"
+        "  -fPIC|-fpic          位置无关代码：外部符号取地址走 GOT 间接寻址\n"
+        "                       （-shared 里的外部数据需要；默认口径不变）\n"
         "  -r                   部分链接：出 ET_REL（-Wl,-r 同义）\n"
         "  --whole-archive      其后的 .a 全部成员进链接（--no-whole-archive 关闭）\n"
         "  -u 符号              保留符号（--undefined 符号 / --undefined=符号 同义）\n"
@@ -1146,8 +1152,12 @@ for (i = 1; i < argc; i++) {
             O.nostdlib = 1;
             continue;
         } else if (strcmp(a, "-fPIC") == 0 || strcmp(a, "-fpic") == 0) {
-            /* 位置无关代码：native 后端一直是位置无关的（见上面 shared 那条
-             * 注释），所以这里收下就够——别让 `-fPIC` 落进未知选项把构建打死。 */
+            /* 位置无关代码：native 后端的全局引用本来就走 rip 相对 + 重定位，
+             * 这里补的是"本 TU 未定义的外部符号取地址"——改发 GOT 间接寻址
+             * （x64.c6 的 x64_got_wanted / x64_got_sym_add，R_X86_64_GOTPCREL）。
+             * 命令行解析全部发生在编译之前，所以直接同步全局开关就生效。 */
+            O.fpic = 1;
+            C6C_FPIC = 1;
             continue;
         } else if (strcmp(a, "-pthread") == 0) {
             /* gcc 的 `-pthread` 是"编译期预定义 _REENTRANT + 链接期 -lpthread"。
@@ -2075,6 +2085,10 @@ int main(int argc, char **argv)
         }
         /* `-S` 也一样：只出汇编文本，没有 main 是正常的。 */
         pa_set_reloc(O.mode == M_OBJ || O.mode == M_ASM);
+        /* -fPIC 的 GOT 只在 .o 里成立（直接在 ELF 里回填 rel32 的那条路不认
+         * R_X86_64_GOTPCREL）。x64.c6 在 include 顺序上还看不到 PA_RELOC
+         * （parse_decl.c6 的 static），所以这里同步一份全局。 */
+        C6C_OBJ_OUT = (O.mode == M_OBJ || O.mode == M_ASM) ? 1 : 0;
         pa_set_bcheck(O.bcheck);
         ir_set_opt(O.olevel);
         if (O.debug) {

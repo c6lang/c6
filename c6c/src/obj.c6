@@ -72,6 +72,10 @@ static int c6c_all_digits_name(const char *n)
 #define OBJ_R_X86_64_64    1u
 #define OBJ_R_X86_64_PC32  2u
 #define OBJ_R_X86_64_PLT32 4u
+/* -fPIC 下"外部符号取地址"的 GOT 间接寻址（x64.c6 的 x64_got_sym_add）：
+ * PC 相对（disp32 是"槽 - P"），所以 addend 也是 -4。符号保持 UND + GLOBAL，
+ * 由链接器在静态产物里填绝对地址、在 -shared 里发 R_X86_64_GLOB_DAT。 */
+#define OBJ_R_X86_64_GOTPCREL 9u
 #define OBJ_R_X86_64_32   10u
 #define OBJ_R_X86_64_32S  11u
 #define OBJ_STB_LOCAL      0u
@@ -1448,7 +1452,11 @@ static void obj_write(const char *path)
              *（sasmconf 06/07/11）。只在 `.S` 模式、且目标是本地
              *（非 .globl）已定义的符号时改；C 编译器的重定位一个都不动。 */
             u32 si9 = map[fx->sym];
-            i64 ad9 = (fx->rtype ? 0 : -4) + fx->addend;
+            /* GOTPCREL（type 9）也是 PC 相对（字段末尾到槽的距离），所以
+             * addend 同样是 -4；只有绝对类型（64/32/32S）才是 0。
+             * 以前写成 `rtype ? 0 : -4`，type 9 会被当成绝对类型。 */
+            i64 ad9 = (fx->rtype == OBJ_R_X86_64_GOTPCREL ? -4
+                       : (fx->rtype ? 0 : -4)) + fx->addend;
 
             if (C6C_TEXT_ALIGN_SET
                 && (X64.sym[fx->sym].is_asm

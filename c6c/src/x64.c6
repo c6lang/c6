@@ -962,6 +962,63 @@ static int x64_emit_asmblob(X64State *st, u32 symi)
  * 定位。未定义符号在这种情况下是**正常**的：它对应一条 UND 重定位。 */
 static int X64_OBJ;
 
+/* --- -fPIC：外部符号取地址走 GOT 间接寻址（R_X86_64_GOTPCREL = 9） ---
+ *
+ * 契约（和 ld.c6 的 A1 那一半对齐）：指令是 `mov r64,[rip+disp32]`
+ * （REX.W 0x8B /r，mod=00 rm=101，和 x64_lea_sym_add 只差 opcode 与 ModRM
+ * 的 reg 位），重定位类型 9、addend = -4（PC 相对，PC 是字段末尾）。
+ * 链接器把槽地址 S+A-P 填进 disp32，槽里放符号的真实地址。
+ *
+ * 范围只管"本 TU **未定义**的外部符号"：
+ *   - extern 数据（`extern int optind;` 的读与 `&optind`）——-shared 里
+ *     外部数据必须走 GOT，否则 .text 里会留下一个需要动态改写的 PC32；
+ *   - extern 函数取地址（`&printf`、函数指针赋值）——同一个 type 9 契约，
+ *     链接器对 GLOB_DAT 不区分函数/数据；
+ *   - 函数**调用**（`call printf`）不走这里，仍是 PLT32（x64_fixup_call）。
+ *
+ * 本 TU 已定义的符号（defined == 1）继续 lea 直连：默认口径与自举产物
+ * 逐字节不变，而且同一 TU 内的全局被外部抢占（interposition）本来就不在
+ * 这一版的支持范围里（见 DESIGN.md §5）。
+ *
+ * 为什么要求 C6C_OBJ_OUT（-c 出 .o）：直接出静态 ELF 的那条路是
+ * x64_resolve() 自己按 S+A-P 回填 rel32 的，它不认识 type 9（会把符号地址
+ * 而不是 GOT 槽地址写进去）。-fPIC 单独用在"源码直接出 ELF"上没有意义——
+ * 那条路上 extern 数据本来就会被给一格 BSS 存储（defined == 1），走不到
+ * 这里；判断不能看 X64_OBJ，那个标志在 -c 的 pa_finish 里才置位，而普通
+ * 的 -c 编译是解析期就地发射代码的（只有 C6C_KERNEL_DCE=2 才延后）。
+ *
+ * asmblob 跳板符号（__c6_th_spawn 之类）也排除：它们在 x64_resolve 里会被
+ * 就地定义成"本 TU 的代码"，不是外部符号；给它们发 type 9 会让链接器把一份
+ * 本地代码当成要动态导入的符号。 */
+static int x64_got_wanted(X64State *st, u32 sym)
+{
+    if (!C6C_FPIC || !C6C_OBJ_OUT)
+        return 0;
+    if (sym >= st->nsym)
+        return 0;
+    if (st->sym[sym].defined || st->sym[sym].is_asm)
+        return 0;
+    if (asmblob_find(st->sym[sym].name))
+        return 0;
+    return 1;
+}
+
+/* mov reg, [rip+disp32]：disp32 由 obj.c6 按 R_X86_64_GOTPCREL（addend -4）
+ * 写进去。add 是 `sym +- 常量`（IR_ADDR flags&4）折进来的加数：GOTPCREL 的
+ * 语义是 GOT(S)+A-P，取槽地址再加常量，和 lea 版的 `sym + 常量` 等价。 */
+static void x64_got_sym_add(X64State *st, int reg, u32 sym, i64 add)
+{
+    Image *im = st->im;
+    u32 at = 0;
+
+    x_rex(im, 1, reg, 0, 0);
+    img_u8(im, 0x8B);            /* mov r64, r/m64 */
+    x_modrm(im, 0, reg, 5);      /* mod=0, rm=101 → RIP+disp32（不要 SIB） */
+    at = im->n;
+    x64_fixup_at_type_add(st, at, sym, 9 /* R_X86_64_GOTPCREL */, add);
+    img_u32(im, 0);              /* disp32 占位 */
+}
+
 /* 第一遍：把所有"没有定义、但编译器自带跳板"的符号补出来。跳板追加在
  * 代码段尾部，**必须在 BSS 布局之前**跑完——BSS 的地址是"代码段结束之处"，
  * 代码长度变了 BSS 就整体漂移。循环上界是 st->nfix：跳板自身带的重定位会
@@ -1386,15 +1443,17 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
     case IR_ADDR:
         x64_pend_flush(st);
         if (o->flags & 2) {
-            if (o->flags & 4) {
-                /* 前端把 `sym +- 常量` 折成了 IR_ADDR.c 里的 i64 addend：
-                 * 同一条 lea，只是重定位多带一个加数。flags&3 仍是 2，
-                 * 栈槽/普通 RIP 相对数据引用一律不走这里。 */
-                x64_lea_sym_add(st, R_RAX, o->imm,
-                                (i64)st->fn->kpool[o->c]);
-            } else {
+            /* `sym +- 常量`（flags&4）：前端把 addend 折进了 kpool，lea 版和
+             * GOT 版都要带同一个加数（GOTPCREL 的 A 同样是"槽地址 + 常量"）。 */
+            i64 kadd = (o->flags & 4) ? (i64)st->fn->kpool[o->c] : 0;
+
+            if (x64_got_wanted(st, o->imm))
+                /* -fPIC + 本 TU 未定义：mov rax,[rip+GOT 槽]（type 9） */
+                x64_got_sym_add(st, R_RAX, o->imm, kadd);
+            else if (o->flags & 4)
+                x64_lea_sym_add(st, R_RAX, o->imm, kadd);
+            else
                 x64_lea_sym(st, R_RAX, o->imm);        /* 全局/字符串：rip 相对 + 重定位 */
-            }
         } else if (o->flags & 1) {
             x_mov_ri64(im, R_RAX, (u64)o->imm);        /* 绝对地址（自测/hello 用） */
         } else {
