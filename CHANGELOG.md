@@ -7,6 +7,18 @@
 
 ## 未发布
 
+### 体积：wasm 函数可达性裁剪 + 全零初始化器进 BSS
+
+- **wasm32 后端函数可达性裁剪**（`--wasm-no-dce` 可 A/B 回退）：默认产物以
+  前把整份 `lib/rt.c6`（513 个函数）全链进去，现在只发从 `_start`/导出/数据里的
+  函数指针走得到的函数，并重映射 `call` 目标、ELEM 表项、EXPORT 索引与表槽内容。
+  `int main(){return 25;}` 从 307,086 B 降到 **8,338 B**（500 → 17 函数），
+  printf 用例 307,139 → 44,961；基准四例对 clang -O2 的体积倍率平均 928x → 22.7x。
+- **全零初始化器进 BSS**：`static char buf[1<<20] = {0}` 以前会把整块零写进数据段，
+  现在按字节验零后落 BSS（no-init 与全零语义等价，C11 6.7.9p10）。运行库里的
+  environ 缓冲（69,632 B）同样受益：native `int main(){return 25;}` 275,832 →
+  206,200（-25.2%，`filesz` 变小、`memsz` 不变）。
+
 ### wasm 产物与 clang 的基准对照
 
 新增 `c6c/tests/wasm/bench-vs-clang.sh`：4 个纯计算 fixture（递归 / 静态数组筛 /
