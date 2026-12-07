@@ -75,3 +75,16 @@ std/net/quictls.c6|native 侧自己 SIGSEGV（rc=139），wasm 反而跑完
 std/net/tlsrec.c6|native 侧自己 SIGSEGV（rc=139），wasm 反而跑完
 std/net/tlsclient.c6|native 侧 SIGSEGV、wasm 侧 trap——两边都炸
 std/core/half.c6|native 侧 fp16 的 -0 判错（既有），wasm 反而对
+
+# ---------- (c) 前端符号身份：不同模块的同名 static 被并成一份 ----------
+# std/text/aes.c6 / std/net/chacha20.c6 / std/crypto/sha512.c6 各自有一份同名的
+# static（hex_is / unhex / fill_range），名字相同、签名不同。前端把它们并成一份，
+# 谁最后定义谁赢：native 与 wasm 都错，而且方向相反（native 是 last-wins，
+# wasm 是 first-wins）；native 侧跑 test 块还会直接 SIGSEGV。要修得改前端的
+# 符号身份（static 加模块前缀）或让 wasm 改成 last-wins，不是 wasm.c6 的事。
+std/net/h3c.c6|前端同名 static 塌缩（hex_is/unhex 在 aes 与 chacha20 里重名），native 侧 SIGSEGV
+std/net/h3conn.c6|同上（连带 h3）
+std/net/h3d.c6|同上（连带 h3）
+std/net/quicconn.c6|同上（连带 quic）
+std/net/quicd.c6|同上（连带 quic）
+std/net/quichp.c6|同上（连带 quic）；native 侧结论与 wasm 相反，两边都不可信
