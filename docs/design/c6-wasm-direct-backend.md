@@ -215,16 +215,18 @@ worker 不跑 git，由监控者统一提交。
 | 数据段/全局/重定位 | ✅ | 静态字符串表、全局数组、`const char *tab[2]` 与指针槽都对 |
 | 函数指针/闭包 | ✅ | 表下标 + `call_indirect`（`__indirect_function_table` 4096 槽） |
 | 运行库 | ✅ | `lib/rt.c6` 的 `#ifdef __C6_WASM__` 分支 + `lib/rt_wasm.c6`；7 个汇编跳板有纯 c6 替身，单元测试 31/31 |
-| native 回归 | ✅ | `ctest -L c6c` **98/98 通过**（含 `c6c-check-all`、117 项前端回归、自举链） |
+| native 回归 | ✅ | `ctest -L c6c` **99/99 通过**（含 `c6c-check-all`、117 项前端回归、自举链；`c6c-check-all` 单独跑约 75s） |
 | async 任务体 | ✅ P2（`0ce63ae`） | 发"公开包装 + 隐藏 `f$body(task,frame,resume)`"，恢复走 `br_table` 分发；`tests/gc.c6` 11 块与 `tests/async_state.c6` 的非线程断言一致 |
 | `-test` | ✅ P2（`31f1eea`） | `--target=wasm32 -test` 落盘 + node 跑，报告与 native 逐字节一致（`tests/weak.c6` 6 块、`tests/defer_reent.c6` 5 块） |
 | 门禁/CI | ✅ P3（`b705c84`） | `wasmcheck.sh` 15 项（14 用例 + trap 负例）入 `fast`/`check-all-c6c`/CTest；CI 独立并行 job `wasm32`（ctest + 直跑 + "缺 node 必须红"负例） |
-| std 对拍 | ✅ 基线（`921cc1d`） | 397 个带 `test "` 的 std 模块：PASS 338 / FAIL 10 / SKIP 49；FAIL 只两个根因（方法短名/长名别名表缺失 9 个、同名 static 跨模块 1 个，后者 native 也错） |
+| std 对拍 | ✅ 终稿（`921cc1d`…`f3c1756`） | 397 个带 `test "` 的 std 模块：**PASS 351 / FAIL 0 / SKIP 46**（rc=0，全量约 5 分钟）。过程：基线 338/10/49 → 宿主补目录 fd/poll/getrandom 351/6/40 → 别名表 352/6/39 → 宿主补 procfs 351/0/46（多出的 SKIP 是前端同名 static 塌缩的 6 个模块，native 侧自己 SIGSEGV）。CI 只跑 `STD_PARITY_PRESET=smoke` 子集（220 模块 / 52.7s / FAIL 0） |
+| procfs | ✅（`f3c1756`） | 宿主合成 `/proc/self/{status,stat,maps,cmdline,exe,version,cpuinfo,meminfo}` 与 `/proc/self/fd/` 目录；`tests/async_state.c6` 5 块与 native 一致（`Threads: 1` 在单线程宿主上是真值） |
 
 已知取舍与后续项：
-- 产物把整份 `lib/rt.c6` 链进去了：488 个函数 / ≈368 KB（未优化）。P4 再做按需裁剪与
+- 产物把整份 `lib/rt.c6` 链进去了：≈490 个函数 / ≈370 KB（未优化）。P4 再做可达性裁剪与
   `nparams` 分型；现在优先正确性。
-- 运行库的堆起点暂用 `memsize/4`（4 MiB），等后端导出 `__heap_base` 后改成它（P4）。
+- 堆起点已改为后端导出的 `__heap_base`（`0ce63ae`）；栈仍固定在 initial memory 顶端，
+  想把堆用满 64 MiB 要先让栈可迁移（P4）。
 - 外部互操作：c6os 仓里的两个现成 node 宿主（`tools/wasm-linux/linux-host.mjs`、
   `tools/x64lang/tests/preempt/guest-host.mjs`）分别按 musl asm-generic 号 / x86-64 号
   实现，**导入签名是 i32 系**；本后端的 `linux.syscall(i64×8)` 按
