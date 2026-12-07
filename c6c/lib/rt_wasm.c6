@@ -116,6 +116,29 @@ long __c6_atomic_dec(void *p)
     return v;
 }
 
+/* ---------- 线程 / 信号：wasm 上如实"没有" ----------
+ * 这两样在 wasm32 上都没有宿主实现，但 rt.c6 的正文无条件引用它们
+ * （pthread_create 的 clone 跳板、sigaction 要填的 SA_RESTORER），所以给出
+ * **诚实的失败**而不是假成功：
+ *
+ *   - __c6_th_spawn：wasm32 没有 clone，单线程宿主里也没有共享内存可跑第二个
+ *     栈。返回 -1，pthread_create 走既有的失败路径（栈槽会被还回去）。
+ *     绝不返回一个假 tid：那会让 pthread_join 等一个永远不会结束的线程。
+ *   - __c6_sigrestorer：wasm 没有信号，宿主对 rt_sigaction 回 -ENOSYS，
+ *     这个地址只会被写进参数里、永远不会被调用。空函数只为了让 sigaction()
+ *     能编出来。 */
+long __c6_th_spawn(unsigned long flags, void *sp, void *slot)
+{
+    (void)flags;
+    (void)sp;
+    (void)slot;
+    return -1;
+}
+
+void __c6_sigrestorer(void)
+{
+}
+
 /* ---------- trap 之前的诊断 ----------
  * wasm 的 `unreachable` 到了宿主那边只剩一句 "RuntimeError: unreachable"，
  * 什么原因都看不出来，所以进 trap 之前先 write(2, ...) 打一行（能打一行就
@@ -248,5 +271,10 @@ static long c6c_wasm_sys(long nr, long a0, long a1, long a2, long a3, long a4,
         return c6c_wasm_mmap(a1, a4);
     if (nr == C6C_SYS_MUNMAP)
         return 0;                       /* 还不了页，但语义上"成功" */
+    /* 老的 open(2) 号：宿主侧只实现了 openat(257)（见 tests/wasm/linux-host.mjs
+     * 的 syscall 表），所以在这里按 AT_FDCWD 平移一次。少了这一条，wasm 上任何
+     * 一次 open() 都是 -ENOSYS —— 而 rt.c6 的 open() 走的正是 2 号。 */
+    if (nr == 2)
+        return __c6_wasm_syscall6(257, -100L /* AT_FDCWD */, a0, a1, a2, 0, 0);
     return __c6_wasm_syscall6(nr, a0, a1, a2, a3, a4, a5);
 }

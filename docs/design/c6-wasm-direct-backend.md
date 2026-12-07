@@ -1,0 +1,186 @@
+# c6c 直出 wasm32：`--target=wasm32` 与 `.c6wasm` 应用
+
+> **状态**：实施设计（配合 `docs/design/wasm-backend-scoping.md` 的评估结论）
+> **目标产物**：`c6c --target=wasm32 -o app.c6wasm app.c6`，不经 clang/LLVM/emcc，
+> 直接编码 wasm32 二进制；产物是 c6os-wasm-linux 的 **c6app（c6wasm 格式）**，
+> 即能被 c6os 的 wasm-linux loader 加载的 `_start` 程序模块。
+
+## 1. 目标 ABI（外部契约，以 c6os 仓库为准）
+
+`~/rtos-c6/c6os`（= `/media/winger/_dde_data/c6wk/c6os`）的
+`docs/c6os-wasm-linux-app.md` §§1–6 定义了 `.c6wasm`。本项目对齐其中的**程序模块（owner 形态）**：
+
+| 项 | 要求 |
+|---|---|
+| 导入 | `linux.syscall`，签名 `(i64,i64,i64,i64,i64,i64,i64,i64) -> i64`（nr + 7 参），返回 Linux 风格 `-errno` / 非负结果。这是**唯一**必需导入 |
+| 导入（可选） | `env.__x64_host_*` 一律不发；我们只需要 `linux.syscall` |
+| 导出 | `_start: () -> i64`（入口，返回 guest 退出码）；`memory`（owner）；`__indirect_function_table`（owner） |
+| 内存 | 模块自定义并导出；initial/max 见 §3.2 |
+| 表 | 模块自定义并导出，elem 段把函数填进去；函数指针值 = **表下标** |
+| 模块格式 | `c6os-wasm-linux-app/1`，guest abi = 1 |
+| 陷阱 | 直接 `unreachable`（宿主看到 `RuntimeError: unreachable`）；诊断信息由运行库先 `write(2, …)` |
+| syscall 号 | x86-64 Linux 号（`docs/c6os-linux-abi.md`；`abi/wasm-linux/wasm_abi.h` 的 `LX_SYS_*`），例如 read=0 write=1 close=3 brk=12 nanosleep=35 exit=60 clock_gettime=228 openat=257 |
+| 字节序/宽度 | wasm32 + LP64（c6 的 `long`=64 位）→ 所有值走 i64；指针在线性内存里是 32 位偏移，但 IR 里按 i64 传递 |
+
+**不做**（本设计范围外）：DSO/`x64_init_module` 的 §4 元数据表、重定位表、`dlopen`、
+`env.__x64_host_*` 服务、`x64lang` 兼容层。程序模块先跑通，DSO 另立项。
+
+本地验收不依赖 c6os 仓库：`c6c/tests/wasm/` 提供等价的 node 宿主（`linux.syscall` 的
+x86-64 号子集）；c6os 的 `tools/x64lang/tests/preempt/guest-host.mjs` 与
+`tools/wasm-linux/linux-host.mjs` 作为**外部互操作证据**（可选、不进 CI）。
+
+## 2. 现状与差距（一句话）
+
+- `src/ir.c6` 提供 55 个 opcode、24 字节定长记录，与目标无关；`ir_optimize` 可整套复用。
+- 三个后端可参考：`x64.c6`（帧槽 = `-16*(n+1)`、寄存器分配）、`aout.c6`（666 行、文本汇编、
+  同样的帧槽约定）、`llvm.c6`（55/55 op 的降级 + 数据段/重定位/ctor 处理，最像我们要做的事）。
+- 缺的只有三样：**(a) wasm 二进制编码器；(b) 结构化控制流（wasm 无 goto）；(c) 运行库的
+  wasm 分支（syscall 垫片 + 16 个汇编跳板替身 + 分配器）**。
+- `asmblob.c6` 的 16 个跳板在 wasm 下必须换掉；其中 `__c6_memcpy_rep`/`__c6_memset_rep`/
+  `__c6_strlen_rep`/`__c6_tsl`/`__c6_xchg8`/`__c6_atomic_inc`/`__c6_atomic_dec` 有纯 c6 等价物；
+  `__c6_swapstack`/`__c6_co_*`/`__c6_th_*`/`__c6_fsbase`/`__c6_sigrestorer` 在 wasm 下不需要
+  （c6 的 async 是无栈状态机，`rt.c6` 里 `__c6_swapstack` 引用 0 次）或永久不支持（线程）。
+
+## 3. 架构
+
+### 3.1 新增 `c6c/src/wasm.c6`（单 TU，C99 兼容，只能追加到 `src/c6c.c6` 的 include 链）
+
+分两层，同文件内：
+
+1. **二进制构建器**：`u8` 缓冲 + LEB128（u32/u64/i64/u32-padded）+ 节写入
+   （type/import/function/table/memory/global/export/start/elem/code/data）+ 类型 interning。
+   节顺序按 wasm 规范（1 type, 2 import, 3 func, 4 table, 5 memory, 6 global, 7 export,
+   9 elem, 10 code, 11 data）；除自定义节外不得乱序。
+2. **IR → wasm 代码生成**：与 `x64.c6` 同样的三段式
+   `wasm_open(out)` / `wasm_emit_fn(IrFn*, u32 sym)` / `wasm_finish(out)`，
+   在 `parse_core.c6:28 pa_emit_fn` 与 `parse_data.c6:2442 pa_finish` 里接一条分支
+   （与 `llvm_mode()` 并列），不触碰 x64/C99/LLVM 现有路径。
+
+符号解析用**定宽占位 + finish 回填**：函数下标、类型下标、table slot 在发射时未知，
+写 5 字节「padded LEB」（高位全 1、末字节低位 0），`wasm_finish` 时改写真实值，长度不变。
+
+### 3.2 内存布局（固定，不随程序变化）
+
+```
+0x0000_0000 ┌──────────────┐
+            │ 64 KiB 空洞   │  null / 小偏移越界必 trap（宿主看 unreachable）
+0x0001_0000 ├──────────────┤ DATA_BASE：数据段镜像（DATA_IMG 原样，16 对齐）
+            │ 数据段        │
+            ├──────────────┤ HEAP_BASE = align16(DATA_BASE + DATA_IMG.n)
+            │ 堆 ↑          │ 运行库 bump/sbrk，用 memory.grow 扩；不与栈相交
+            │              │
+            │ 栈 ↓          │ $sp 从 STACK_TOP 向下长
+0x0100_0000 ├──────────────┤ STACK_TOP = initial memory 顶端
+            │ 未提交（max） │
+0x0400_0000 └──────────────┘ max memory
+```
+
+- initial = **256 页（16 MiB）**，max = **1024 页（64 MiB）**（与 c6os 清单示例的
+  `memoryBytes: 67108864` 对齐）。两者最终由 `--wasm-initial-memory` / `--wasm-max-memory`
+  覆盖（P3 再做，P0 固定值即可）。
+- 栈上限：堆顶不得进入 `STACK_TOP - 256 KiB`，否则 `sbrk` 返回 0（OOM 诊断走 runmtime）。
+- 全局：`$sp: i32`（可变，不导出）、`$heap_end: i32`（不导出）。
+
+### 3.3 函数签名与调用约定
+
+- 内部统一签名 **`(i64 × 12) -> i64`**：与 `c99.c6` 的 `C99_WASM_NARGS=12` 同一口径，
+  好处是 `call_indirect` 永远签名匹配、函数指针=表下标即可；代价是每个调用点多 12 条
+  `i64.const 0`（P4 再按 `nparams` 分型优化）。
+- 参数在 callee 的 `$p0..$p11` 局部量里；变参函数在序言把它们写进帧内 128 字节保存区，
+  `IR_VASTART` 的 `imm`（named_gp 个数）决定保存区游标，`IR_VAARG` 按 8 字节步进
+  （与 SysV 的 va_list 语义一致，rt.c6 的 `s_c6c_vfmt` 不用改）。**实参 > 12 直接报错**
+  （P2 之前只给清晰诊断）。
+- 返回值 i64；`IR_VOID` 返回 0。
+- 函数指针：`IR_ADDR` 取函数符号 → 立即数 = 该函数的**表下标**（slot 0 保留给空指针）；
+  `IR_CALLI` → `call_indirect`。数据段里存函数指针的槽由 `__wasm_init` 在 `_start` 最前面写表下标。
+
+### 3.4 帧与控制流
+
+- 帧：`$frame` = `align16(16 * nvreg + 128 /* va 保存区 */ + 16)`；
+  序言 `$entry = $sp; $sp = $entry - $frame; $fp = $entry;`
+  尾声 `$sp = $entry`（`IR_SETRSP`/`IR_ALLOCA` 只改 `$sp`，VLA 因此自然回收）。
+  槽地址 = `$fp - 16*(n+1)`，与前端的编码完全一致，`IR_ADDR`/`IR_LEA` 不用改语义。
+- 控制流用**分发循环**（wasm 无 goto）：
+  ```
+  (loop $dispatch
+    (block $lN ... (block $l0
+      local.get $pc; br_table $l0 ... $lN
+    ) code(label 0); br $dispatch
+    ) code(label 1); br $dispatch
+    ...)
+  ```
+  `IR_BR`/`IR_JMP` 写 `$pc` 后 `br $dispatch`；顺序落入下一个标签的块尾补 `br $dispatch`。
+- 每个 vreg 直接映射成 wasm **局部量 i64**（`nvreg` 个；V8 上限 5 万，够用），
+  `IR_LOAD`/`IR_STORE` 的地址是 i64 线性偏移，用 `i32.wrap_i64` 后按宽度读写（不要求对齐）。
+- 浮点：`IR_F*` 用 f64（单精度用 f32 转换），`IR_F2I`/`IR_I2F`/`IR_FCVT` 用 wasm 的
+  trunc/convert；越界语义与 C 的 UB 一致，不做 saturating。
+- `IR_TRAP` → `unreachable`；`IR_LABELADDR`/`IR_JMPIND` → **明确诊断并拒绝**
+  （`--target=wasm32 不支持 &&label`），不做静默降级。
+
+### 3.5 数据段与载入期初始化
+
+- 数据段：`DATA_IMG` 原样作为 `data` 节（offset `DATA_BASE`），符号 VA 按
+  `VA = DATA_BASE + (sym_va - ELF_BASE_VA - ELF_HDR)` 平移；镜像内指向数据符号的
+  绝对地址（native 口径的 0x400000 基址）需要**重定位回填**，与 `llvm.c6` 读同一张
+  重定位表（`obj.c6`/`parse_data.c6` 的 fix 表），在发射 data 节时按目标宽度改写。
+- 导出 `_start`：`call $__wasm_init` → `call $main`（若用户定义了 main）→ 返回值即退出码；
+  若程序显式 `exit_group`，运行库发 `linux.syscall(231, code)`，宿主抛哨兵结束。
+- 未定义符号（除 `__c6_wasm_*` 内建与 `linux.syscall`）→ 链接期诊断，不生成 import。
+
+### 3.6 后端内建（按名字识别的内部函数，不产生导入）
+
+| 名字 | 签名 | 实现 |
+|---|---|---|
+| `__c6_wasm_syscall6` | `(i64 nr, i64 a0..a5) -> i64` | `call $linux.syscall(nr, a0..a5, 0, 0)` |
+| `__c6_wasm_grow` | `(i64 pages) -> i64` | `memory.grow`（返回旧页数，-1 失败） |
+| `__c6_wasm_memsize` | `() -> i64` | `memory.size` |
+| `__c6_wasm_trap` | `(i64 code) -> void` | `unreachable` |
+
+`lib/rt.c6` 的 wasm 分支只依赖这 4 个内建 + `-D__C6_WASM__`（P1 在 `main.c6` 的
+predefines 里按 target 自动加），因此运行库可以**同一份源码**编成 native 与 wasm。
+
+### 3.7 运行库 wasm 分支（`lib/rt.c6` + 新增 `lib/rt_wasm.c6`）
+
+- 16 个汇编跳板：`memcpy/memset/strlen/tsl/xchg8/atomic_inc/atomic_dec` 换成纯 c6 实现
+  （`#ifdef __C6_WASM__`）；`swapstack/co_*/th_*/fsbase/sigrestorer` 保持「不存在」，
+  相关调用点已在 wasm 分支里被裁掉（async 是无栈状态机，没有 swapstack 调用）。
+- `c6c_sysN` → `__c6_wasm_syscall6`；分配器（`brk`/`mmap` 路径）→ bump + `__c6_wasm_grow`；
+  时钟 → `clock_gettime(228)` + 宿主；`poll` 恒就绪（单线程宿主）。
+- 先支持 syscall 子集：0 1 3 8 12 35 39 60 228 231 257 262 217 22 33 16 9 11 158。
+  未收录号返回 `-ENOSYS`，且 `errno` 走运行库既有路径。
+
+## 4. 分期与验收（每期都要有可执行的验收命令）
+
+| 期 | 交付 | 验收 |
+|---|---|---|
+| **P0** | 编码器骨架 + `--target=wasm32` + 最小 IR 子集（const/算术/cmp/br/jmp/label/ret/call/load/store/addr）+ `_start` + memory/table 导出 + node 宿主与 `wasmcheck.sh` 第 1 例 | `node c6c/tests/wasm/run-c6wasm.mjs t.wasm` 打印 `main()=25`，`WebAssembly.validate` 通过，导入表恰为 `["linux.syscall"]` |
+| **P1** | 55/55 op（除 `labeladdr/jmpind`）+ 数据段/全局 + 递归/多函数/函数指针 + 运行库 wasm 分支 + hello/printf | `tests/wasmcheck.sh` 10 例全绿；`hello.c6` 输出与 native 逐字节一致 |
+| **P2** | 变参（`printf` 家族）、`-test` 报告、`examples/gc_demo.c6`、`async` | `gc_demo.c6` 在 node 里输出 `全部检查通过` 且 `main()==0`；`std/` 子集（纯计算 333 模块抽样 40 个）与 native 一致 |
+| **P3** | 门禁入册：`wasmcheck` 进 `c6c` CTest label、CI 作业、缺 node 时 `C6_WASM_REQUIRED=1` 硬失败、文档 3 处（README/参考/设计） | `ctest -R '^c6c-wasmcheck$'` 绿；`C6_WASM_REQUIRED=1` 且无 node 时**红** |
+| **P4** | 体积/性能：按 `nparams` 分型减少 12 个零参、`--wasm-initial-memory`、数据段去重 | 产物体积与 P3 比下降，`wasmcheck` 保持绿 |
+
+## 5. 文件归属（并行工作的边界；worker 只动自己那一列）
+
+| 任务 | 独占文件 |
+|---|---|
+| 编码器/代码生成 | 新增 `c6c/src/wasm.c6`；`c6c/src/c6c.c6`、`main.c6`、`parse_core.c6`、`parse_data.c6`（只加分支与 CLI） |
+| node 宿主 | 新增 `c6c/tests/wasm/linux-host.mjs`、`c6c/tests/wasm/run-c6wasm.mjs` |
+| 运行库 wasm 分支 | 新增 `c6c/lib/rt_wasm.c6`；`c6c/lib/rt.c6`（只加 `#ifdef __C6_WASM__` 分支） |
+| 门禁 | 新增 `c6c/tests/wasmcheck.sh`；`c6c/tests/CMakeLists.txt` 或根 `CMakeLists.txt` 的接线、`.github/workflows/ci.yml` |
+| 验证工具 | 新增 `c6c/tests/wasm/inspect.mjs`（导入/导出/节结构断言）、`c6c/tests/wasm/cases/*.c6` |
+
+规则：`c6c/src/*.c6` 全部要求 **C99 兼容**（stage0 是宿主 cc）、4 空格缩进、`static` 函数、
+声明先于语句、不使用 c6 专有语法；**禁止**修改 `x64.c6`/`llvm.c6`/`c99.c6`/`aout.c6` 的既有行为；
+worker 不跑 git，由监控者统一提交。
+
+## 6. 风险
+
+| # | 风险 | 缓解 |
+|---|---|---|
+| W1 | 数据段重定位（全局指针）算错会**静默**跑出错误结果 | P1 每例都比数值/文本，不只看退出码；先用「无全局数据」的纯计算例打底 |
+| W2 | 控制流分发块深度算错 → `WebAssembly.validate` 报 `br_table` 越界或栈类型错 | 编码器把「块深度」当显式栈维护；`validate` 放在每条验收命令里 |
+| W3 | 帧槽与前端 `-16*(n+1)` 约定不一致 → 读到别人的槽 | 一个断言函数：`ADDR` 只允许落在 `[$fp-$frame, $fp)`，否则编译期报错 |
+| W4 | LP64 与 wasm32 指针宽度混用（`(u32)(void*)` 到处有） | 线性内存偏移就是 32 位，指针按 i64 存；只允许在 load/store 处 `i32.wrap_i64` |
+| W5 | 运行库 7000 行里散落的 x86 假设 | 先只开 syscall 子集，`-D__C6_WASM__` 编译报错处逐个裁；不追求首次全绿 |
+| W6 | 与 c6os 主机的内存窗口/表大小不匹配（`WASM_MEM_LIMIT=2 MiB` 的内核路径） | 本地宿主按 [0, memsize) 全窗口；接 c6os 内核路径另做「guest base」适配（P4/另立项） |
+| W7 | `-test` 只支持 native（`main.c6:1424`），wasm 的测试报告要另写路径 | P2 先让 `synth_test_main` 的 `main` 在 wasm 下跑起来，报告走 stdout 断言 |

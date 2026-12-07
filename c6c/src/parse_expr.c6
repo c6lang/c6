@@ -2033,7 +2033,10 @@ static u32 clos_thunk(u32 fty)
     irfn_push(&FN, IR_CALLI, ir_ty_of(ty_target(fty)), dst, tgt, 0, 0, 0);
     FN.ops[FN.n - 1].narg = (u8)(np + nx < 16 ? np + nx : 16);
     irfn_push(&FN, IR_RET, ir_ty_of(ty_target(fty)), 0, dst, 0, 0, 0);
-    x64_compile(&X64, &FN, tsym);
+    if (wasm_mode())
+        wasm_emit_fn(&FN, tsym);   /* 闭包 thunk 走 CALLI：wasm 后端会明确报错 */
+    else
+        x64_compile(&X64, &FN, tsym);
     tmpl_restore_state(&sv);
     if (n0)
         memcpy(FN.ops, bak, (size_t)n0 * sizeof(IrOp));
