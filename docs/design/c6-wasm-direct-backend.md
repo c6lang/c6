@@ -63,7 +63,7 @@ x86-64 号子集）；c6os 的 `tools/x64lang/tests/preempt/guest-host.mjs` 与
 
 ```
 0x0000_0000 ┌──────────────┐
-            │ 64 KiB 空洞   │  null / 小偏移越界必 trap（宿主看 unreachable）
+            │ 64 KiB 空洞   │  null 区（wasm 里可访问，见下方说明；native 是 SIGSEGV）
 0x0001_0000 ├──────────────┤ DATA_BASE：数据段镜像（DATA_IMG 原样，16 对齐）
             │ 数据段        │
             ├──────────────┤ HEAP_BASE = align16(DATA_BASE + DATA_IMG.n)
@@ -80,6 +80,13 @@ x86-64 号子集）；c6os 的 `tools/x64lang/tests/preempt/guest-host.mjs` 与
   覆盖（P3 再做，P0 固定值即可）。
 - 栈上限：堆顶不得进入 `STACK_TOP - 256 KiB`，否则 `sbrk` 返回 0（OOM 诊断走 runmtime）。
 - 全局：`$sp: i32`（可变，不导出）、`$heap_end: i32`（不导出）。
+
+表格里那条「null / 小偏移越界必 trap」**在 wasm32 上做不到**：线性内存偏移 0 是合法可访问的
+（没有任何保护页机制能把低地址设成不可读）。所以 wasm 下 `p = 0; *p` 读到 0、写就写进去，
+**不会 trap**，与 native 的 SIGSEGV 不同口径。这是平台的永久偏差，靠"用例不依赖 null 解引用"
+和 lint（`-Wnull-dereference` 之类）来兜，不要指望后端拦住。越出内存顶端才会 trap（宿主看到
+`RuntimeError: unreachable`/out of bounds，`run-c6wasm.mjs` 退出码 3）。
+
 
 ### 3.3 函数签名与调用约定
 
