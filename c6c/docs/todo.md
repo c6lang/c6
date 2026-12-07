@@ -6107,3 +6107,72 @@ N 份拷贝。函数里最常见的形状恰好是重复的：同一组 `defer` 
 
 并行只覆盖独立任务：`c6c.c6` 这个单 TU 内部仍由单个 GCC 进程编译；要让
 单 TU 内部并行，仍得走第 188 轮记的拆 TU + 链接器路线。
+
+## 第 310 轮：动态库支持闭环（`.so` 的产出端 GOT + 消费端链接 `.so`）
+
+第 208 轮末尾记的「还差的：共享库里的外部数据符号（GOT 间接寻址）、
+`-Wl,-soname=` 别名」这一轮补齐；`.so` 也从「只能出、不能吃」变成合法链接
+输入。设计文档：`docs/design/dynamic-library-completion.md`。
+
+### 产出端：`-fPIC` 走 GOT
+
+- 新重定位 `R_X86_64_GOTPCREL = 9`（GNU as 的 `41/42` 松弛形态也收）：
+  `-fPIC -c` 取地址发 `mov r64,[rip+disp32]`，槽由链接器填。
+- 链接器扫全部输入 `type 9/41/42` 收 GOT 表（`LD_MAXGOT = 2048`）：
+  `-shared` 落成 `.rela.dyn` 的 `R_X86_64_GLOB_DAT`（导出符号复用导出
+  dynsym 索引；本地定义发 `RELATIVE`），静态/ET_EXEC 链接期直接写绝对地址。
+- 判据是「**可抢占**」：未定义外部符号 + 已定义的非 `static` 全局/函数取址；
+  `static`、汇编符号、`.L*` 字面量仍 `lea`。最初只给未定义符号走 GOT，实测
+  `.so` 里 `bump()` 读自己那份 `counter`，看不到可执行文件 COPY 进去的
+  那份（rc=11）；改成可抢占判据后 rc=9，与 GCC `-fPIC` 逐位一致。
+- 导出符号的 `.dynsym st_size` 写**真值**（之前恒 0）：消费端 COPY 靠它划
+  长度（`counter` 4、`greeting` 8、`twice` 64）。
+
+### 消费端：`.so` 当链接输入
+
+- `arlib.c6`：`-l` 只找到 `libfoo.so` 时返回该路径（`.a` 优先顺序不变，
+  跨目录也优先）；缺库诊断改成「找的是 `libX.a` / `libX.so`」。
+- `ld.c6`：`ld_load` 按 `e_type` 分流，`ET_DYN` 只读 `.dynsym`/`.dynstr`/
+  `.dynamic` 建库表（SONAME、导出名/类型/大小/bind，名字表按需翻倍，
+  边界校验）；符号解析顺序 本链接定义 → `.so` 导出 → libc.so.6；函数进
+  PLT（`JUMP_SLOT`），数据进 COPY（长度取该库 `st_size`，0 才回退
+  `ld_libc_size`）。
+- `DT_NEEDED` 从单条泛化成数组（第 0 条恒 `libc.so.6`，其余按输入顺序去重
+  记 SONAME），`.dynamic` 槽数按实际条数算；无 `.so` 输入时产物逐字节不变。
+- `main.c6`：`.so`（含 `libx.so.1` 形态）进输入分类、混给仍报「先分别 -c」；
+  `-Wl,-soname=NAME` / `-Wl,-soname,NAME` 覆盖 `-shared` 的默认 SONAME
+  （非 `-shared` 静默忽略）；`-r` 遇 `.so` 报「-r 不支持动态库输入」；有
+  `.so` 输入自动开动态链接。
+
+### 文档与回归
+
+- `tests/shared-check.sh` 19 → **28**：GOTPCREL 恰好 1 条、`GLOB_DAT`、
+  `extern int optind` 的 `dlopen` 读到 1、导出 `st_size`、`-Wl,-soname`、
+  不加 `-fPIC` 时如实拒绝（错误信息点出 `-fPIC`/`GOT`）。
+- 新增 `tests/so-use-check.sh`（**14** 条）+ CMake target `sousecheck`
+  （进 `fast` / `check-all-c6c`）：只有 `.so` 的 `-L/-l`、显式 `.so`、
+  `NEEDED`+`JUMP_SLOT`+`COPY`、真跑退出码、SONAME 别名与依赖方记名、`.a`
+  优先、混给/`-r` 两条边界。
+- `tests/lib-check.sh` 19 → **20**：只翻「只有 `.so` 拒绝」一条。
+- 文档：README 共享库节改写 + 新增「把 `.so` 当链接输入」一节、
+  `c6c/docs/acceptance.md` 两行、`CHANGELOG.md` 未发布、
+  `docs/design/dynamic-library-completion.md`（新增）、`docs/README.md` 索引。
+
+### 实测
+
+| 门禁 | 结果 |
+|---|---|
+| `sharedcheck` / `sousecheck` / `libcheck` | 28/0 · 14/0 · 20/0 |
+| `dyncheck` / `ldcheck` / `objcheck` / `stage1check` | 18/0 · 13/0 · 12/0 · 4/0 |
+| interposition e2e（c6c vs GCC） | 都是 rc=9；旧行为 11 |
+| GAS 差分（`cc -fPIC -c` 的 41/42） | `.so` 里 2 条 `GLOB_DAT`，`dlopen` 通过 |
+| 非 PIC 产物字节 | `.o`×2 / 静态 ET_EXEC / `-Wl,--dynamic` / 双源链接 / `-r` 全 `cmp` 相同；`-shared` 只差导出 `st_size` 3 个字节（有意修正） |
+| 默认口径 | 静态 ET_EXEC 字节不变；自举 fixpoint、`stage1check` 照旧 |
+
+### 还差的（下一轮起点）
+
+- 符号版本（`.gnu.version`）；
+- `--gc-sections`、`-rpath`/`$ORIGIN`；
+- 可执行文件自己定义、库里 `extern` 的符号反哺给库（GNU ld 的反向覆盖）；
+- `.so` 输入要求带节头表（`strip` 掉的不收）；
+- GOT 表上限 2048 个符号，超了干净报错（容量边界，不是语义缺口）。

@@ -7,7 +7,35 @@
 
 ## 未发布
 
-（暂无）
+### 动态库支持闭环：`.so` 的产出端与消费端
+
+之前 `-shared` 只能出「不碰外部数据、也不被别人当输入」的共享库。这一版把
+两头都接上：
+
+- **产出端 GOT**：`-fPIC` 下取外部**数据**符号的地址不再发 `lea`，改发
+  `R_X86_64_GOTPCREL`（`mov r64,[rip+disp32]`）；链接器把槽落成 `-shared`
+  产物 `.rela.dyn` 里的 `R_X86_64_GLOB_DAT`，静态产物则链接期直接填绝对地址。
+  `-fPIC` 的判据是「可抢占」：未定义外部符号 + 已定义的非 `static` 全局/函数；
+  文件作用域 `static`、汇编符号、`.L*` 字面量仍是 `lea`。所以库自己读被
+  可执行文件 COPY 走的数据时看到的是 COPY 之后那一份（与 GCC `-fPIC` 的
+  interposition 语义一致；实测同一 fixture GCC 与 c6c 都退出 9，只给未定义
+  符号走 GOT 的旧行为是 11——库读自己那份）。导出符号的 `.dynsym st_size`
+  写真值，消费端 COPY 靠它划长度。
+- **消费端**：`.so` 成为合法链接输入——`-L/-l` 只找到 `.so`（没有 `.a`）时
+  走动态库，也可以直接写路径。链接器读输入的 `.dynsym`/`.dynstr`/`.dynamic`
+  建库表：函数走 PLT（`R_X86_64_JUMP_SLOT`），数据走 COPY（长度取该库
+  dynsym 的 `st_size`），`DT_NEEDED` 从单条泛化成数组并记 **SONAME**
+  （不记路径）。有 `.so` 输入时自动打开动态链接；`-Wl,-soname=NAME` /
+  `-Wl,-soname,NAME` 覆盖 `-shared` 的默认 SONAME；`.a` 与 `.so` 同名仍
+  优先 `.a`；`-r` 遇 `.so`、`.so` 与源文件混给都如实报错。
+- **兼容**：没有任何 `.so` 输入时，`.o` / 静态 ET_EXEC / `-Wl,--dynamic` /
+  `-shared` 产物与改动前逐字节相同（`cmp` 全过），默认静态口径不变。
+- 回归：`sharedcheck` 19 → **28**（`GOTPCREL` / `GLOB_DAT` / `extern int optind`
+  的 `dlopen` / 导出 `st_size` / `-Wl,-soname`），新增 `sousecheck`（**14** 条：
+  只有 `.so` 的 `-L/-l`、显式 `.so`、`NEEDED`+`JUMP_SLOT`+`COPY`、真跑退出码、
+  SONAME 别名、`.a` 优先、混给/`-r` 边界），`libcheck` 19 → **20**。
+- 文档：`c6c/README.md` 共享库一节改写并新增「把 `.so` 当链接输入」，
+  `c6c/docs/todo.md` 第 310 轮，`c6c/docs/acceptance.md` 两行。
 
 ## 0.6.8 — 2026-12-06
 
