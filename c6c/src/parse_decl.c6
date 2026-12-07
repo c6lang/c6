@@ -206,9 +206,19 @@ static void pa_set_reloc(int v)
     PA_RELOC = v ? 1 : 0;
 }
 
-/* 全零静态存储能不能挪进 BSS：只有 native 最终 ELF（-o）能这么干。
+/* 全零静态存储能不能挪进 BSS：最终 ELF 由自己定段的那几条路才行
+ * （native 单镜像；wasm32 直出也认 BSS——wasm_bss_va，线性内存本来就全零）。
  * 其余后端的产物都从 DATA_IMG 取字节——-c 的 ET_REL 要真 ·bss 段、
- * -S 逐字节打印数据段、C99/LLVM 各发一份数组——零存储必须留在数据段里。 */
+ * -S 逐字节打印数据段、C99/LLVM 各发一份数组——零存储必须留在数据段里。
+ *
+ * "全零"有两条来源，判据都挂在 BSS 上：
+ *   1. 压根没写初始化器（gen_one_global_inner 里 PA_BSS_MIN 那段）；
+ *   2. 写了初始化器但**每个字节都是零**：`= {0}` / `= {}` / `= 0` /
+ *      `= NULL` / 嵌套 `{{0}}`。静态存储期对象没有初始化器就是全零
+ *      （C11 6.7.9p10），两者语义完全等价，所以同样该落 BSS——否则
+ *      `static char buf[1<<20] = {0};` 会实打实给可执行文件加 1 MiB。
+ *      裁决在 parse_data.c6 的 zblk_finish（字节层面验一遍，部分初始化、
+ *      地址常量、具名段/percpu/TLS/const 一律不搬）。 */
 #define PA_BSS_MIN 64
 static int pa_bss_ok(void)
 {

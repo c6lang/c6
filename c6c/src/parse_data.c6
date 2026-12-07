@@ -389,11 +389,85 @@ static void named_sec_data_register(int in_named, u32 symidx, u32 goff, u32 sz,
         NAMED_OFF[in_named] = goff;
 }
 
+/* ---- 全零初始化器 → BSS ------------------------------------------------
+ *
+ * 静态存储期的对象**没有初始化器**就是全零；有初始化器、但每个字节都是零，
+ * 语义上和"没有初始化器"一模一样（C11 6.7.9p10：没写到的成员按 0 补）。
+ * 所以 `static char buf[1 << 20] = {0};`、`= {}`、`= 0`、`= 0.0`、`= NULL`
+ * 都该跟 `static char buf[1 << 20];` 一样落到 BSS：文件里一个字节都不占，
+ * 内核按 p_memsz 清零。以前只有"根本没有初始化器"那条路认这个（见
+ * gen_one_global_inner 里 PA_BSS_MIN 那段），写了 `= {0}` 反而把整块零塞进
+ * 数据镜像 —— 用户写一个 1 MiB 的缓冲区，可执行文件就实打实大 1 MiB。
+ *
+ * 判据分两步，都在**字节层面**收口，不去分析初始化器的语法形状：
+ *   1. gen_one_global_inner 在分配完存储、开始解析初始化器**之前**记下候选
+ *      （段/对齐/大小/符号这时都已经定了）；
+ *   2. zblk_finish 在初始化器解析完**之后**再验一遍真身。
+ * 这样"部分初始化、其余补零"的 `{1}`（首字节非零）不会被误搬，`{ &x }`
+ * 也不会（解析期是 0，收尾才回填成地址），`char *p = ""` 同样不会（那 8
+ * 字节是指针，非零）。
+ */
+static int PA_ZBLK_ON;      /* 候选有效（初始化器还没解析完） */
+static u32 PA_ZBLK_SYM;     /* X64.sym 下标（发射名已带 TU 后缀） */
+static u32 PA_ZBLK_GOFF;    /* 数据段里已经分配到的偏移 */
+static u32 PA_ZBLK_SZ;      /* 对象大小（st_size 用的是这一份） */
+static u32 PA_ZBLK_AL;      /* 含 __aligned 提升后的对齐，BSS 要用同一份 */
+static u32 PA_ZBLK_END;     /* 分配完那一刻的 DATA_IMG.n（= GOFF + SZ） */
+static u32 PA_ZBLK_NDFIX;   /* 解析初始化器之前的 DFIX / CLBL 计数：
+                             * 这两类记录在解析期全是 0、收尾才回填地址 */
+static u32 PA_ZBLK_NCLBL;
+
+/* 对象本身（数组看元素）是不是 const 限定：`const char z[64] = {0}` 语义上
+ * 该进只读段，而 BSS 不是只读的，所以保守跳过。
+ * 注意 c6c 里**标量/聚合**上的 const 不进类型 id（只有数组按 C11 6.7.3p9
+ * 把限定符推到元素上，见 parse_typespec），所以 `const int x = 0` 看不出来；
+ * 那种对象本来也落在可写的 .data 里，搬与不搬语义一样。 */
+static int glob_type_ro(u32 ty)
+{
+    int guard = 0;
+
+    while (ty_is_array(ty) && guard++ < 32)
+        ty = ty_target(ty);
+    return (int)(TY_AT(ty)->qual & TQ_CONST);
+}
+
+/* 初始化器解析完之后的裁决：真 · 全零才搬。三条硬条件缺一不可：
+ *   1. 块还是数据段尾巴（DATA_IMG.n 既没往后长、也没被收缩）——初始化器
+ *      中途拉进了字符串字面量就做不到"把这段还给后面的分配"；
+ *   2. 这一个初始化器没有新增 DFIX / CLBL：数据里的地址常量（`{ (long)&x }`）
+ *      和 `&&label` 在解析期是零字节，回填才变成地址，搬进 BSS 会连回填的
+ *      位置一起丢掉；
+ *   3. 块里每一个字节都真的是 0。
+ * 满足就把符号改登记成 BSS 符号（x64_bss_sym 只改 off/va/bss_off，
+ * st_size、STB_LOCAL、weak 这些登记口径都保持原样）并把这段空间从数据段
+ * 退回去。和"没有初始化器"那条路走的是同一个 x64_bss_sym，它们不冲突：
+ * 那条路要求 `goff + sz == DATA_IMG.n`，这里多验的只是"块里真是零"。 */
+static void zblk_finish(void)
+{
+    u32 i = 0;
+
+    if (!PA_ZBLK_ON)
+        return;
+    PA_ZBLK_ON = 0;
+    if (DATA_IMG.n != PA_ZBLK_END || PA_ZBLK_END != PA_ZBLK_GOFF + PA_ZBLK_SZ)
+        return;
+    if (NDFIX != PA_ZBLK_NDFIX || NCLBL != PA_ZBLK_NCLBL)
+        return;
+    for (i = 0; i < PA_ZBLK_SZ; i++)
+        if (DATA_IMG.p[PA_ZBLK_GOFF + i])
+            return;
+    if (PA_ZBLK_SYM >= X64.nsym)
+        return;
+    (void)x64_bss_sym(&X64, X64.sym[PA_ZBLK_SYM].name, PA_ZBLK_SZ, PA_ZBLK_AL);
+    DATA_IMG.n = PA_ZBLK_GOFF;
+}
+
 /* 一个全局变量（声明已解析完类型和名字） */
 static void gen_one_global_inner(u32 ty, Declarator *d)
 {
     Sym *s = NULL;
     u32 sz = 0;
+    u32 gsym = 0;        /* s->val 的快照：符号表可能在解析途中搬家 */
     int was_inc = 0;
     int was_big = 0;
     int ate_eq = 0;      /* `[] = {…}` 那条路已经把 `=` 吃掉、把体重新压回源栈了 */
@@ -708,6 +782,7 @@ static void gen_one_global_inner(u32 ty, Declarator *d)
      * `size % id_size` 判断表类型，size=0 会报
      * "type mismatch between X[] and MODULE_DEVICE_TABLE(...)"。 */
     X64.sym[(u32)s->val].size = sz;
+    gsym = (u32)s->val;
     if (in_percpu)
         X64.sym[(u32)s->val].is_percpu = 1;
     if (in_named >= 0 && in_named < (int)C6C_NAMED_MAX)
@@ -735,6 +810,38 @@ static void gen_one_global_inner(u32 ty, Declarator *d)
         s->is_mgd = (u8)(d->mgd_kind == 1 ? 2 : 1);
     if (ty == ty_thread() && PA_TASK_KW == 1)
         pa_error("task 只能在函数里声明");   /* 全局托管量：2 = 弱 */
+    /* 全零初始化器的候选（判据与边界见 zblk_finish 上面那一大段）。
+     * 这里只**记状态**：现成的 `=` 还在游标上，存储也已经按数据段的规矩
+     * 分配好了，等初始化器解析完由 gen_one_global 调 zblk_finish 再裁决。
+     *
+     * 为什么不能在这儿就定：`{}`/`{0}` 与 `{1}`/`{&x}` 在 token 上是同一类
+     * 形状，只有把字节算出来才分得清（`{0}` 写 4 个零，`{1}` 写一个 1）。
+     *
+     * 排除项逐条：
+     *   - 只走后端自己认 BSS 的那几条路（pa_bss_ok）：native 单镜像和
+     *     wasm32 直出都有 bss（wasm_bss_va，线性内存本来就全零）；而 -c 的
+     *     ET_REL、-S、C99、LLVM 都从 DATA_IMG 逐字节取内容，零存储必须留在
+     *     数据段里；
+     *   - 具名段 / percpu / TLS / 托管量：位置或寻址方式由段决定，BSS 是
+     *     .data 之后的匿名尾巴，搬过去就变了段；
+     *   - `-fPIC` / `-DBUILD_VDSO`（要出共享库）：取址走 GOT/动态重定位，
+     *     依赖数据段里的位置，保守跳过；
+     *   - const 数组（glob_type_ro）：只读数据该进只读段；
+     *   - 不完整数组 `[] = {…}`：长度要到初始化器里才定，那条路已经把 `=`
+     *     吃掉了，游标上是 `{`，压根不会命中这里（见上面 was_inc 那段）；
+     *   - 小于 PA_BSS_MIN：BSS 区对齐填充可能比它本身还大。 */
+    if (pa_is_ch('=') && pa_bss_ok() && !PA_TLS && !d->mgd && !in_percpu
+        && in_named < 0 && !d->obj_const && !glob_type_ro(ty)
+        && !C6C_FPIC && !C6C_BUILD_VDSO && sz >= PA_BSS_MIN) {
+        PA_ZBLK_ON = 1;
+        PA_ZBLK_SYM = gsym;
+        PA_ZBLK_GOFF = goff;
+        PA_ZBLK_SZ = sz;
+        PA_ZBLK_AL = gal;
+        PA_ZBLK_END = DATA_IMG.n;
+        PA_ZBLK_NDFIX = NDFIX;
+        PA_ZBLK_NCLBL = NCLBL;
+    }
     if (!ate_eq && !pa_accept_ch('=')) {
         /* 静态存储期 + 没有初始化器 = 全零。零块留在数据段里要原样写进
          * ELF（自举编译器自己的几张大表就有 27 MB），挪到代码段之后的 BSS
@@ -1065,7 +1172,10 @@ static void gen_one_global(u32 ty, Declarator *d)
     u32 i = 0;
 
     PCPU_SZ = 0;
+    PA_ZBLK_ON = 0;         /* 上一个对象留下的候选（早退路径）不要漏过来 */
     gen_one_global_inner(ty, d);
+    /* 全零初始化器：把数据段里那块零还给 BSS（见 zblk_finish）。 */
+    zblk_finish();
     if (!PCPU_SZ)
         return;
     if ((u32)PERCPU_IMG.cap < PCPU_OFF + PCPU_SZ)
