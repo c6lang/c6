@@ -20,14 +20,22 @@
  * instead of touching host memory.
  *
  * errno: syscalls return Linux-style `-errno`; unknown numbers return
- * `-ENOSYS` (-38).
+ * `-ENOSYS` (-38). "非负成功 / -errno" is the return convention of every
+ * entry in the SYSCALLS table below; each one carries a comment with its
+ * number, its Linux signature and its return convention.
  *
  * Syscalls with real semantics here: 0 read, 1 write, 3 close, 12 brk,
  * 35 nanosleep, 60 exit, 228 clock_gettime, 231 exit_group, plus a small
- * host-fs-backed file layer (4/5/217/257/262/8/79/83) and in-memory pipes
- * (22/32/33/72/16/7). Everything else is -ENOSYS (see SYSCALLS table).
+ * host-fs-backed file layer (4/5/6/217/257/262/8/79/83 and the *at family
+ * 258/263/264/267/268/269 + legacy forms 82/84/87/89/90/91/74/75/77/80/332/19/20),
+ * in-memory pipes plus a real readiness model for poll(7) (22/32/33/72/16/7),
+ * getrandom(318), and the identity/sysinfo stubs (24/63/98/102/107/201).
+ * Numbers that are deliberately left at -ENOSYS (no socket/thread/process/
+ * signal machinery in a single-threaded host) are listed with reasons in
+ * UNIMPLEMENTED_SYSCALLS.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import nodePath from 'node:path';
 
@@ -421,8 +429,16 @@ const O_TRUNC = 0x200;
 const O_APPEND = 0x400;
 const O_DIRECTORY = 0x10000;
 
+/* *at(2) 系的 flag 位（x86-64 <fcntl.h>）：0x200 在 unlinkat 里是
+ * AT_REMOVEDIR、在 faccessat 里是 AT_EACCESS，名字按各自 syscall 用。 */
+const AT_SYMLINK_NOFOLLOW = 0x100;
+const AT_REMOVEDIR = 0x200;
+const AT_EMPTY_PATH = 0x1000;
+
 const POLLIN = 0x1;
 const POLLOUT = 0x4;
+const POLLERR = 0x8;
+const POLLHUP = 0x10;
 const POLLNVAL = 0x20;
 
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
@@ -461,7 +477,10 @@ function createState(options) {
         heapEnd: DEFAULT_HEAP_BASE,
         heapBaseOption: options.heapBase === undefined || options.heapBase === null
             ? null : Number(options.heapBase),
-        guestCwd: options.guestCwd || '/',
+        /* guest 看到的 cwd：默认就是宿主 cwd（绝对路径），getcwd(79) 因此和
+         * native 报出同一个字符串；chdir(80) 之后跟着变。它只影响
+         * getcwd/chdir 的**字符串**，相对路径的解析基点是 cwdHost。 */
+        guestCwd: options.guestCwd || cwd,
         root,
         cwdHost: cwd,
         argv: options.argv ? options.argv.map(String) : [],
@@ -519,23 +538,42 @@ function allocFd(state) {
 
 /* ------------------------------------------------------------ path mapping */
 
+/** Is `absolute` inside the confinement root (`state.root`)? */
+function insideRoot(state, absolute) {
+    const rel = nodePath.relative(state.root, absolute);
+    return !rel.startsWith('..') && !nodePath.isAbsolute(rel);
+}
+
+/**
+ * Map a guest path onto the host filesystem.
+ *
+ * 相对路径按 (dirfd | cwdHost) 解析；绝对路径先按**宿主绝对路径**解释——
+ * 这样 getcwd(79) 报出来的东西和 native 逐字节一致（测试里再拿它 chdir(80)
+ * 回来也走得通）——只有落在 root 外面的绝对路径才退回"root 下同名路径"，
+ * 免得破掉 root 沙箱。最后统一再做一次 root 检查（`..` 逃逸在两种解释下
+ * 都会被拒成 -EACCES）。
+ */
 function resolveGuestPath(state, dirfd, guestPath) {
-    let baseHost;
+    let host;
     if (guestPath.startsWith('/')) {
-        baseHost = state.root;
-    } else if (dirfd === AT_FDCWD || dirfd === undefined) {
-        baseHost = state.cwdHost;
+        const absolute = nodePath.resolve('/', guestPath);
+        host = insideRoot(state, absolute)
+            ? absolute
+            : nodePath.resolve(state.root, guestPath.replace(/^\/+/, ''));
     } else {
-        const entry = state.fds.get(dirfd);
-        if (!entry) return { err: -E.BADF };
-        if (entry.kind === 'dir') baseHost = entry.hostPath;
-        else if (entry.kind === 'file') baseHost = nodePath.dirname(entry.hostPath);
-        else return { err: -E.BADF };
+        let baseHost;
+        if (dirfd === AT_FDCWD || dirfd === undefined) {
+            baseHost = state.cwdHost;
+        } else {
+            const entry = state.fds.get(dirfd);
+            if (!entry) return { err: -E.BADF };
+            if (entry.kind === 'dir') baseHost = entry.hostPath;
+            else if (entry.kind === 'file') baseHost = nodePath.dirname(entry.hostPath);
+            else return { err: -E.BADF };
+        }
+        host = nodePath.resolve(baseHost, guestPath.length ? guestPath : '.');
     }
-    const relative = guestPath.replace(/^\/+/, '');
-    const host = nodePath.resolve(baseHost, relative.length ? relative : '.');
-    const relToRoot = nodePath.relative(state.root, host);
-    if (relToRoot.startsWith('..') || nodePath.isAbsolute(relToRoot)) return { err: -E.ACCES };
+    if (!insideRoot(state, host)) return { err: -E.ACCES };
     return { host };
 }
 
@@ -565,6 +603,8 @@ function writeStat(state, ptr, info) {
     buf.writeBigUInt64LE(BigInt(info.ino || 1), 8);
     buf.writeBigUInt64LE(BigInt(info.nlink || 1), 16);
     buf.writeUInt32LE(info.mode >>> 0, 24);
+    buf.writeUInt32LE((info.uid || 0) >>> 0, 28);
+    buf.writeUInt32LE((info.gid || 0) >>> 0, 32);
     buf.writeBigUInt64LE(BigInt(info.rdev || 0), 40);
     buf.writeBigInt64LE(BigInt(info.size || 0), 48);
     buf.writeBigInt64LE(BigInt(info.blksize || 4096), 56);
@@ -576,18 +616,54 @@ function writeStat(state, ptr, info) {
 }
 
 function hostStatInfo(st) {
-    const isDir = st.isDirectory();
-    const isLink = typeof st.isSymbolicLink === 'function' && st.isSymbolicLink();
-    const isChar = st.isCharacterDevice();
-    const base = isDir ? 0o040000 : isLink ? 0o120000 : isChar ? 0o020000 : 0o100000;
+    let base = 0o100000;
+    if (st.isFile()) base = 0o100000;
+    else if (st.isDirectory()) base = 0o040000;
+    else if (st.isSymbolicLink()) base = 0o120000;
+    else if (st.isCharacterDevice()) base = 0o020000;
+    else if (st.isBlockDevice()) base = 0o060000;
+    else if (typeof st.isFIFO === 'function' && st.isFIFO()) base = 0o010000;
+    else if (typeof st.isSocket === 'function' && st.isSocket()) base = 0o140000;
     return {
         mode: base | (st.mode & 0o7777),
         size: Number(st.size) || 0,
         ino: Number(st.ino) || 1,
         nlink: Number(st.nlink) || 1,
+        uid: Number(st.uid) || 0,
+        gid: Number(st.gid) || 0,
         rdev: 0,
         blksize: 4096,
     };
+}
+
+/* ------------------------------------------------------- struct statx (332)
+ *
+ * struct statx 是 256 字节（include/uapi/linux/stat.h）。宿主只填
+ * STATX_BASIC_STATS（0x7ff）那一套：blksize / nlink / uid / gid / mode /
+ * ino / size / blocks / 三个时间；btime（出生时间）、mnt_id 和 DIO 对齐这些
+ * 宿主根本不知道的字段保持 0 —— 编造数字比留 0 更糟。
+ */
+function writeStatx(state, ptr, info) {
+    const mem = memOf(state);
+    const buf = Buffer.alloc(256);
+    const nowSec = BigInt(Math.floor(Date.now() / 1000));
+    buf.writeUInt32LE(0x7ff, 0);                                          /* stx_mask */
+    buf.writeUInt32LE(info.blksize || 4096, 4);                           /* stx_blksize */
+    buf.writeBigUInt64LE(0n, 8);                                          /* stx_attributes */
+    buf.writeUInt32LE(info.nlink >>> 0, 16);                              /* stx_nlink */
+    buf.writeUInt32LE(info.uid >>> 0, 20);                                /* stx_uid */
+    buf.writeUInt32LE(info.gid >>> 0, 24);                                /* stx_gid */
+    buf.writeUInt16LE(info.mode & 0xffff, 28);                            /* stx_mode */
+    buf.writeBigUInt64LE(BigInt(info.ino || 1), 32);                      /* stx_ino */
+    buf.writeBigUInt64LE(BigInt(info.size || 0), 40);                     /* stx_size */
+    buf.writeBigUInt64LE(BigInt(Math.ceil((info.size || 0) / 512)), 48);  /* stx_blocks */
+    buf.writeBigUInt64LE(0n, 56);                                         /* attrs_mask */
+    /* struct statx_timestamp = { i64 tv_sec; u32 tv_nsec; i32 __reserved; } */
+    for (const at of [64, 96, 112]) {                                     /* atime / ctime / mtime */
+        buf.writeBigInt64LE(nowSec, at);
+        buf.writeUInt32LE(0, at + 8);
+    }
+    writeBytes(mem, ptr, buf);
 }
 
 /* ---------------------------------------------------------------- syscalls */
@@ -617,6 +693,14 @@ function sysRead(state, p) {
         shared.data = shared.data.subarray(n);
         return n;
     }
+    if (entry.kind === 'random') {
+        /* /dev/urandom：要多少给多少，永不 EOF、永不阻塞。 */
+        if (count === 0) return 0;
+        if (count > 0x7ffffff0) return -E.INVAL;
+        writeBytes(mem, ptr, crypto.randomFillSync(Buffer.alloc(count)));
+        return count;
+    }
+    if (entry.kind === 'dir') return -E.ISDIR;
     if (entry.kind === 'file') {
         const pos = entry.shared.pos;
         const n = Math.min(count, entry.data.length - pos);
@@ -797,20 +881,67 @@ function sysGettimeofday(state, p) {
     return 0;
 }
 
+/* 7 poll(struct pollfd *fds, nfds_t nfds, int timeout)
+ *
+ * 返回：>=0 就绪的 fd 个数（0 = 超时），失败 -errno。
+ *
+ * 单线程宿主没有内核级事件队列，但"有没有数据"必须是真的，否则
+ * std/os、std/net 里的轮询循环会空转或提前处理。就绪口径：
+ *   - 普通文件 / 目录 fd：恒 POLLIN|POLLOUT（读写都不阻塞）；
+ *   - stdout/stderr：恒 POLLOUT；
+ *   - stdin（字节源）：还有字节 → POLLIN；读完了 → POLLIN|POLLHUP（read 立刻 0）；
+ *   - pipe 读端：有数据 → POLLIN；写端关了 → 再加 POLLHUP（EOF 也算就绪）；
+ *   - pipe 写端：读端没关 → POLLOUT；读端关了 → POLLERR（write 会给 -EPIPE）；
+ *   - 没有这个 fd → POLLNVAL，并且和内核一样算"就绪"。
+ * revents 只放请求过的 POLLIN/POLLOUT，加上内核无条件上报的
+ * POLLERR|POLLHUP|POLLNVAL。没有任何就绪时按 timeout 睡（上限
+ * MAX_SLEEP_MS = 1s，宿主的 poll 永远不挂死），然后返回 0。
+ */
+function pollMask(state, fd) {
+    const entry = state.fds.get(fd);
+    if (!entry) return POLLNVAL;
+    switch (entry.kind) {
+        case 'stdout':
+        case 'stderr':
+            return POLLOUT;
+        case 'stdin':
+            return state.stdinPos < state.stdin.length ? POLLIN : POLLIN | POLLHUP;
+        case 'file':
+        case 'dir':
+            return POLLIN | POLLOUT;
+        case 'random':
+            return POLLIN | POLLOUT;   /* /dev/urandom 恒可读 */
+        case 'pipe-read':
+            if (entry.shared.data.length > 0) return POLLIN;
+            return entry.shared.writeClosed ? POLLIN | POLLHUP : 0;
+        case 'pipe-write':
+            return entry.shared.readClosed ? POLLERR : POLLOUT;
+        default:
+            return 0;
+    }
+}
+
 function sysPoll(state, p) {
     const mem = memOf(state);
     const fdsPtr = asU32(p[0]);
     const nfds = asI32(p[1]);
+    const timeout = asI32(p[2]);
     if (nfds < 0) return -E.INVAL;
+    let ready = 0;
     for (let i = 0; i < nfds; i++) {
         const base = fdsPtr + i * 8;
         const fd = readI32(mem, base);
         const events = readU16(mem, base + 4);
-        /* Single-threaded host: every live descriptor is immediately ready. */
-        const revents = state.fds.has(fd) ? (events & POLLOUT) | POLLIN : POLLNVAL;
+        const raw = pollMask(state, fd);
+        const revents = raw === POLLNVAL
+            ? POLLNVAL
+            : (raw & events) | (raw & (POLLERR | POLLHUP | POLLNVAL));
         writeU16(mem, base + 6, revents);
+        if (revents !== 0) ready++;
     }
-    return nfds;
+    if (ready > 0) return ready;
+    sleepSync(timeout < 0 ? MAX_SLEEP_MS : Math.min(timeout, MAX_SLEEP_MS));
+    return 0;
 }
 
 function sysExit(state, p) {
@@ -976,6 +1107,14 @@ function sysIoctl(state, p) {
     return -E.NOTTY;
 }
 
+/* 8 lseek(int fd, off_t offset, int whence)
+ *
+ * 返回新的绝对位置（>=0），失败 -errno。
+ *
+ * 目录 fd 也有自己的读位置（`shared.pos`，和 getdents64 共用同一个游标），
+ * SEEK_END 就是"条目表末尾"——`rewinddir(3)` 走的正是 `lseek(fd, 0, SEEK_SET)`，
+ * 以前目录 fd 没有 `shared` 字段，这个调用会直接抛 TypeError。
+ */
 function sysLseek(state, p) {
     const fd = asI32(p[0]);
     const offset = asI64(p[1]);
@@ -984,10 +1123,15 @@ function sysLseek(state, p) {
     if (!entry) return -E.BADF;
     if (entry.kind === 'pipe-read' || entry.kind === 'pipe-write') return -E.SPIPE;
     if (entry.kind === 'stdin' || entry.kind === 'stdout' || entry.kind === 'stderr') return -E.SPIPE;
+    /* /dev/urandom 用的是内核的 noop_llseek：忽略偏移，恒返回 0（没有文件位置
+     * 可跟踪，也不需要）。 */
+    if (entry.kind === 'random') return 0;
+    if (entry.kind !== 'file' && entry.kind !== 'dir') return -E.BADF;
+    const size = entry.kind === 'dir' ? entry.dirents.length : entry.data.length;
     let base;
     if (whence === 0) base = 0;
     else if (whence === 1) base = entry.shared.pos;
-    else if (whence === 2) base = entry.data.length;
+    else if (whence === 2) base = size;
     else return -E.INVAL;
     const next = base + Number(offset);
     if (next < 0) return -E.INVAL;
@@ -1009,7 +1153,11 @@ function sysFstat(state, p) {
         return 0;
     }
     if (entry.kind === 'dir') {
-        writeStat(state, statPtr, { mode: 0o040755, size: 4096 });
+        try {
+            writeStat(state, statPtr, hostStatInfo(fs.statSync(entry.hostPath)));
+        } catch {
+            writeStat(state, statPtr, { mode: 0o040755, size: 4096 });
+        }
         return 0;
     }
     if (entry.kind === 'pipe-read' || entry.kind === 'pipe-write') {
@@ -1020,16 +1168,22 @@ function sysFstat(state, p) {
     return 0;
 }
 
-function statAt(state, dirfd, pathPtr, statPtr, flags) {
+/* 4 stat / 5 fstat / 6 lstat / 262 newfstatat：同一套 struct stat 写回
+ * （144 字节，x86-64 布局），返回 0 或 -errno。lstat 与带
+ * AT_SYMLINK_NOFOLLOW 的 newfstatat 用 lstatSync（不跟随符号链接），
+ * 其余跟随——和内核一致。
+ */
+function statAt(state, dirfd, pathPtr, statPtr, flags, follow = true) {
     const mem = memOf(state);
-    const AT_EMPTY_PATH = 0x1000;
     const guestPath = readCString(mem, pathPtr);
     if (guestPath === '' && (flags & AT_EMPTY_PATH)) return sysFstat(state, [dirfd, statPtr]);
     const resolved = resolveGuestPath(state, dirfd, guestPath);
     if (resolved.err) return resolved.err;
     let st;
     try {
-        st = fs.statSync(resolved.host);
+        st = follow && !(flags & AT_SYMLINK_NOFOLLOW)
+            ? fs.statSync(resolved.host)
+            : fs.lstatSync(resolved.host);
     } catch (error) {
         return hostErrno(error);
     }
@@ -1042,6 +1196,10 @@ function sysStat(state, p) {
     return statAt(state, AT_FDCWD, asU32(p[0]), asU32(p[1]), 0);
 }
 
+function sysLstat(state, p) {
+    return statAt(state, AT_FDCWD, asU32(p[0]), asU32(p[1]), AT_SYMLINK_NOFOLLOW, false);
+}
+
 function sysNewfstatat(state, p) {
     return statAt(state, asI32(p[0]), asU32(p[1]), asU32(p[2]), asI32(p[3]));
 }
@@ -1052,6 +1210,15 @@ function sysOpenat(state, p) {
     const pathPtr = asU32(p[1]);
     const flags = asI32(p[2]);
     const guestPath = readCString(mem, pathPtr);
+    /* 虚拟字符设备：/dev/urandom 与 /dev/random。宿主自己就是"操作系统"，
+     * 这两个设备用 node 的密码学随机源真实现（std/encoding/random 打开的就是
+     * /dev/urandom，不是 getrandom(318)）。只支持只读打开。 */
+    if (guestPath === '/dev/urandom' || guestPath === '/dev/random') {
+        if ((flags & O_ACCMODE) === O_WRONLY || (flags & O_ACCMODE) === O_RDWR) return -E.ACCES;
+        const fd = allocFd(state);
+        state.fds.set(fd, { fd, kind: 'random', flags, readable: true, writable: false });
+        return fd;
+    }
     const resolved = resolveGuestPath(state, dirfd, guestPath);
     if (resolved.err) return resolved.err;
     const access = flags & O_ACCMODE;
@@ -1088,7 +1255,18 @@ function sysOpenat(state, p) {
             dirents.push({ name: dirent.name, type });
         }
         const fd = allocFd(state);
-        state.fds.set(fd, { fd, kind: 'dir', hostPath: resolved.host, dirents, pos: 0, flags });
+        /* 目录 fd 和普通文件 fd 一样把读位置放在共享的 `shared.pos` 上：
+         * getdents64 按它切条目，lseek(8) 重置它，rewinddir(3) 因此能用。 */
+        state.fds.set(fd, {
+            fd,
+            kind: 'dir',
+            hostPath: resolved.host,
+            dirents,
+            shared: { pos: 0 },
+            flags,
+            readable: true,
+            writable: false,
+        });
         return fd;
     }
     let data;
@@ -1116,6 +1294,15 @@ function sysOpenat(state, p) {
     return fd;
 }
 
+/* 217 getdents64(unsigned int fd, struct linux_dirent64 *dirp, unsigned int count)
+ *
+ * 返回写入的字节数（0 = 目录读完），失败 -errno。
+ *
+ * 游标就是 `entry.shared.pos`（和 lseek(8) 共用），每条记录按内核的
+ * linux_dirent64 布局：d_ino(8) d_off(8) d_reclen(2) d_type(1) d_name+NUL，
+ * reclen 按 8 字节对齐。缓冲区连一条都放不下时按内核口径给 -EINVAL，
+ * 而不是返回 0（返回 0 会被调用方当成"目录结束"，静默丢条目）。
+ */
 function sysGetdents64(state, p) {
     const mem = memOf(state);
     const fd = asI32(p[0]);
@@ -1125,44 +1312,447 @@ function sysGetdents64(state, p) {
     if (!entry) return -E.BADF;
     if (entry.kind !== 'dir') return -E.NOTDIR;
     let written = 0;
-    while (entry.pos < entry.dirents.length) {
-        const dirent = entry.dirents[entry.pos];
+    while (entry.shared.pos < entry.dirents.length) {
+        const pos = entry.shared.pos;
+        const dirent = entry.dirents[pos];
         const nameBytes = Buffer.from(dirent.name, 'utf8');
         const recordLen = alignUp(19 + nameBytes.length + 1, 8);
-        if (written + recordLen > count) break;
+        if (written + recordLen > count) {
+            if (written === 0) return -E.INVAL;
+            break;
+        }
         const record = Buffer.alloc(recordLen);
-        record.writeBigUInt64LE(BigInt(0x100 + entry.pos), 0);
-        record.writeBigInt64LE(BigInt(entry.pos + 1), 8);
+        record.writeBigUInt64LE(BigInt(0x100 + pos), 0);
+        record.writeBigInt64LE(BigInt(pos + 1), 8);
         record.writeUInt16LE(recordLen, 16);
         record.writeUInt8(dirent.type, 18);
         nameBytes.copy(record, 19);
         writeBytes(mem, dirp + written, record);
         written += recordLen;
-        entry.pos++;
+        entry.shared.pos = pos + 1;
     }
     return written;
 }
 
-function sysMkdir(state, p) {
-    const mem = memOf(state);
-    const pathPtr = asU32(p[0]);
-    const guestPath = readCString(mem, pathPtr);
-    const resolved = resolveGuestPath(state, AT_FDCWD, guestPath);
+/* ------------------------------------------------ 路径/元数据 syscall 组
+ *
+ * rt.c6（c6c 自带运行时，每个 TU 都会被 include）点的是**老号**：
+ * unlink 87 / rename 82 / rmdir 84 / chmod 90 / lstat 6 / mkdir 83 /
+ * chdir 80 / readlink 89；直接用 `syscall()` 的代码走 *at 形态
+ * （258/263/264/267/268/269）。两套共用一个 helper，语义必须一致：
+ *   非负成功（*at 系是 0），失败 -errno。
+ * 全部落在宿主的 root 沙箱里（resolveGuestPath 会拒绝逃出 root 的路径）。
+ */
+
+/** 解析 (dirfd, guest 路径指针) → `{ host }` 或 `{ err }`，*at 系共用。 */
+function resolveAt(state, dirfd, pathPtr) {
+    const guestPath = readCString(memOf(state), pathPtr);
+    if (guestPath === '') return { err: -E.NOENT };   /* 空路径只有带 AT_EMPTY_PATH 的才有意义 */
+    return resolveGuestPath(state, dirfd, guestPath);
+}
+
+/* 258 mkdirat(int dirfd, const char *path, mode_t mode) / 83 mkdir(path, mode) */
+function mkdirAt(state, dirfd, pathPtr, mode) {
+    const resolved = resolveAt(state, dirfd, pathPtr);
     if (resolved.err) return resolved.err;
     try {
-        fs.mkdirSync(resolved.host);
+        fs.mkdirSync(resolved.host, { mode: mode & 0o7777 });
     } catch (error) {
         return hostErrno(error);
     }
     return 0;
 }
 
+function sysMkdirat(state, p) {
+    return mkdirAt(state, asI32(p[0]), asU32(p[1]), asI32(p[2]));
+}
+
+function sysMkdir(state, p) {
+    return mkdirAt(state, AT_FDCWD, asU32(p[0]), asI32(p[1]));
+}
+
+/* 263 unlinkat(int dirfd, const char *path, int flags)
+ * 87 unlink(path) == unlinkat(AT_FDCWD, path, 0)
+ * 84 rmdir(path)  == unlinkat(AT_FDCWD, path, AT_REMOVEDIR) */
+function unlinkAt(state, dirfd, pathPtr, flags) {
+    const resolved = resolveAt(state, dirfd, pathPtr);
+    if (resolved.err) return resolved.err;
+    try {
+        if (flags & AT_REMOVEDIR) fs.rmdirSync(resolved.host);
+        else fs.unlinkSync(resolved.host);
+    } catch (error) {
+        return hostErrno(error);
+    }
+    return 0;
+}
+
+function sysUnlinkat(state, p) {
+    return unlinkAt(state, asI32(p[0]), asU32(p[1]), asI32(p[2]));
+}
+
+function sysUnlink(state, p) {
+    return unlinkAt(state, AT_FDCWD, asU32(p[0]), 0);
+}
+
+function sysRmdir(state, p) {
+    return unlinkAt(state, AT_FDCWD, asU32(p[0]), AT_REMOVEDIR);
+}
+
+/* 264 renameat(int olddirfd, const char *old, int newdirfd, const char *new)
+ * 82 rename(old, new) == renameat(AT_FDCWD, old, AT_FDCWD, new) */
+function renameAt(state, oldDirfd, oldPtr, newDirfd, newPtr) {
+    const from = resolveAt(state, oldDirfd, oldPtr);
+    if (from.err) return from.err;
+    const to = resolveAt(state, newDirfd, newPtr);
+    if (to.err) return to.err;
+    try {
+        fs.renameSync(from.host, to.host);
+    } catch (error) {
+        return hostErrno(error);
+    }
+    return 0;
+}
+
+function sysRenameat(state, p) {
+    return renameAt(state, asI32(p[0]), asU32(p[1]), asI32(p[2]), asU32(p[3]));
+}
+
+function sysRename(state, p) {
+    return renameAt(state, AT_FDCWD, asU32(p[0]), AT_FDCWD, asU32(p[1]));
+}
+
+/* 90 chmod(path, mode) / 268 fchmodat(dirfd, path, mode) —— x86-64 的
+ * fchmodat 只有 3 个参数（flags 由 glibc 自己模拟），这里按裸调用收 3 个。 */
+function chmodAt(state, dirfd, pathPtr, mode) {
+    const resolved = resolveAt(state, dirfd, pathPtr);
+    if (resolved.err) return resolved.err;
+    try {
+        fs.chmodSync(resolved.host, mode & 0o7777);
+    } catch (error) {
+        return hostErrno(error);
+    }
+    return 0;
+}
+
+function sysChmod(state, p) {
+    return chmodAt(state, AT_FDCWD, asU32(p[0]), asI32(p[1]));
+}
+
+function sysFchmodat(state, p) {
+    return chmodAt(state, asI32(p[0]), asU32(p[1]), asI32(p[2]));
+}
+
+/* 91 fchmod(int fd, mode_t mode)：普通文件/目录真改权限；终端（stdin/out/err）
+ * 改权限是空操作但合法；管道没有权限位，按内核口径给 -EINVAL。 */
+function sysFchmod(state, p) {
+    const entry = state.fds.get(asI32(p[0]));
+    if (!entry) return -E.BADF;
+    const mode = asI32(p[1]) & 0o7777;
+    if (entry.kind === 'file' || entry.kind === 'dir') {
+        try {
+            fs.chmodSync(entry.hostPath, mode);
+        } catch (error) {
+            return hostErrno(error);
+        }
+        return 0;
+    }
+    if (entry.kind === 'stdin' || entry.kind === 'stdout' || entry.kind === 'stderr') return 0;
+    return -E.INVAL;
+}
+
+/* 267 readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz)
+ * 89 readlink(path, buf, bufsiz) == readlinkat(AT_FDCWD, path, buf, bufsiz)
+ * 返回读到的字节数（**不写 NUL**，缓冲区不够就截断，和内核一样），
+ * 目标不是符号链接时 -EINVAL。 */
+function readlinkAt(state, dirfd, pathPtr, bufPtr, size) {
+    const mem = memOf(state);
+    const resolved = resolveAt(state, dirfd, pathPtr);
+    if (resolved.err) return resolved.err;
+    let target;
+    try {
+        target = fs.readlinkSync(resolved.host);
+    } catch (error) {
+        return hostErrno(error);
+    }
+    const bytes = Buffer.from(target, 'utf8');
+    const n = Math.min(bytes.length, size);
+    if (n > 0) writeBytes(mem, bufPtr, bytes.subarray(0, n));
+    return n;
+}
+
+function sysReadlinkat(state, p) {
+    return readlinkAt(state, asI32(p[0]), asU32(p[1]), asU32(p[2]), asU32(p[3]));
+}
+
+function sysReadlink(state, p) {
+    return readlinkAt(state, AT_FDCWD, asU32(p[0]), asU32(p[1]), asU32(p[2]));
+}
+
+/* 80 chdir(const char *path)：只改宿主的解析基点，不 chdir 宿主进程自己。
+ * guestCwd（getcwd(79) 报的字符串）和 cwdHost（相对路径的解析基点）一起更新；
+ * 两者都由 resolveGuestPath 的 root 检查约束，所以 chdir 出去也没法破沙箱。 */
+function sysChdir(state, p) {
+    const guestPath = readCString(memOf(state), asU32(p[0]));
+    const resolved = resolveGuestPath(state, AT_FDCWD, guestPath);
+    if (resolved.err) return resolved.err;
+    let st;
+    try {
+        st = fs.statSync(resolved.host);
+    } catch (error) {
+        return hostErrno(error);
+    }
+    if (!st.isDirectory()) return -E.NOTDIR;
+    state.cwdHost = resolved.host;
+    state.guestCwd = nodePath.posix.normalize(
+        guestPath.startsWith('/') ? guestPath : nodePath.posix.join(state.guestCwd, guestPath)
+    );
+    return 0;
+}
+
+/* 74 fsync(int fd) / 75 fdatasync(int fd)：宿主文件层是"每次 write 立刻把整个
+ * 文件回写到宿主"（见 sysWrite），到 fsync 时数据已经在盘上，所以对普通文件
+ * 和目录**诚实地**返回 0；管道/终端不是文件，按内核口径给 -EINVAL。 */
+function sysFsync(state, p) {
+    const entry = state.fds.get(asI32(p[0]));
+    if (!entry) return -E.BADF;
+    if (entry.kind === 'file' || entry.kind === 'dir') return 0;
+    return -E.INVAL;
+}
+
+/* 77 ftruncate(int fd, off_t len)：真截断（加长补 0），并回写宿主文件。
+ * 返回 0 或 -errno；目录 -EISDIR，管道/终端 -EINVAL。 */
+function sysFtruncate(state, p) {
+    const entry = state.fds.get(asI32(p[0]));
+    const len = asI64(p[1]);
+    if (!entry) return -E.BADF;
+    if (entry.kind !== 'file') return entry.kind === 'dir' ? -E.ISDIR : -E.INVAL;
+    if (len < 0n || len > 0x7fffffffn) return -E.INVAL;
+    const size = Number(len);
+    const data = Buffer.alloc(size);
+    entry.data.copy(data, 0, 0, Math.min(size, entry.data.length));
+    entry.data = data;
+    entry.size = size;
+    if (entry.shared.pos > size) entry.shared.pos = size;
+    try {
+        fs.writeFileSync(entry.hostPath, data);
+    } catch (error) {
+        return hostErrno(error);
+    }
+    return 0;
+}
+
+/* 19 readv(int fd, const struct iovec *iov, int iovcnt)
+ * 20 writev(int fd, const struct iovec *iov, int iovcnt)
+ * iovec 是 `{ u64 base; u64 len; }`（16 字节）。逐段走同一个 fd 的
+ * read/write 实现（共享读位置），短读/短写就停，返回总字节数或 -errno。 */
+function iovecList(state, iovPtr, iovCnt) {
+    const mem = memOf(state);
+    if (iovCnt < 0 || iovCnt > 1024) return { err: -E.INVAL };
+    const list = [];
+    for (let i = 0; i < iovCnt; i++) {
+        const base = iovPtr + i * 16;
+        list.push({ off: asU32(readU64(mem, base)), len: asU32(readU64(mem, base + 8)) });
+    }
+    return { list };
+}
+
+function sysReadv(state, p) {
+    const fd = asI32(p[0]);
+    const iovs = iovecList(state, asU32(p[1]), asI32(p[2]));
+    if (iovs.err) return iovs.err;
+    let total = 0;
+    for (const iov of iovs.list) {
+        if (iov.len === 0) continue;
+        const n = sysRead(state, [BigInt(fd), BigInt(iov.off), BigInt(iov.len)]);
+        if (n < 0) return total > 0 ? total : n;
+        total += n;
+        if (n < iov.len) break;
+    }
+    return total;
+}
+
+function sysWritev(state, p) {
+    const fd = asI32(p[0]);
+    const iovs = iovecList(state, asU32(p[1]), asI32(p[2]));
+    if (iovs.err) return iovs.err;
+    let total = 0;
+    for (const iov of iovs.list) {
+        if (iov.len === 0) continue;
+        const n = sysWrite(state, [BigInt(fd), BigInt(iov.off), BigInt(iov.len)]);
+        if (n < 0) return total > 0 ? total : n;
+        total += n;
+        if (n < iov.len) break;
+    }
+    return total;
+}
+
+/* 269 faccessat(int dirfd, const char *path, int mode, int flags)
+ * mode 就是 R_OK(4)/W_OK(2)/X_OK(1)/F_OK(0)，和 node 的 fs.constants 相同。
+ * AT_SYMLINK_NOFOLLOW 时悬空符号链接也算"存在"（内核口径）。 */
+function sysFaccessat(state, p) {
+    const resolved = resolveAt(state, asI32(p[0]), asU32(p[1]));
+    if (resolved.err) return resolved.err;
+    const mode = asI32(p[2]) & 0x7;
+    const flags = asI32(p[3]);
+    try {
+        if (flags & AT_SYMLINK_NOFOLLOW) {
+            const st = fs.lstatSync(resolved.host);
+            if (st.isSymbolicLink()) return 0;
+        }
+        fs.accessSync(resolved.host, mode);
+    } catch (error) {
+        return hostErrno(error);
+    }
+    return 0;
+}
+
+/* 332 statx(int dirfd, const char *path, int flags, unsigned mask,
+ *           struct statx *buf)
+ * 填 STATX_BASIC_STATS（见 writeStatx），返回 0 或 -errno。
+ * 空路径只在带 AT_EMPTY_PATH 时合法（等价 fstat(dirfd)）。 */
+function sysStatx(state, p) {
+    const dirfd = asI32(p[0]);
+    const pathPtr = asU32(p[1]);
+    const flags = asI32(p[2]);
+    const statxPtr = asU32(p[4]);
+    const guestPath = readCString(memOf(state), pathPtr);
+    let info;
+    if (guestPath === '') {
+        if (!(flags & AT_EMPTY_PATH)) return -E.NOENT;
+        const entry = state.fds.get(dirfd);
+        if (!entry) return -E.BADF;
+        try {
+            info = hostStatInfo(fs.statSync(entry.hostPath || '.'));
+        } catch {
+            info = { mode: 0o100644, size: entry.data ? entry.data.length : 0 };
+        }
+    } else {
+        const resolved = resolveGuestPath(state, dirfd, guestPath);
+        if (resolved.err) return resolved.err;
+        try {
+            info = hostStatInfo(
+                flags & AT_SYMLINK_NOFOLLOW ? fs.lstatSync(resolved.host) : fs.statSync(resolved.host)
+            );
+        } catch (error) {
+            return hostErrno(error);
+        }
+    }
+    writeStatx(state, statxPtr, info);
+    return 0;
+}
+
+/* 318 getrandom(void *buf, size_t buflen, unsigned int flags)
+ * 用 node 的密码学随机源（crypto.randomFillSync）。GRND_NONBLOCK /
+ * GRND_RANDOM / GRND_INSECURE 只影响"会不会阻塞"，宿主从不阻塞，全部忽略。
+ * 返回写入的字节数；buflen == 0 返回 0；buf 越界 -EFAULT。 */
+function sysGetrandom(state, p) {
+    const mem = memOf(state);
+    const ptr = asU32(p[0]);
+    const len = asU32(p[1]);
+    if (len === 0) return 0;
+    if (len > 0x7ffffff0) return -E.INVAL;
+    writeBytes(mem, ptr, crypto.randomFillSync(Buffer.alloc(len)));
+    return len;
+}
+
+/* 63 uname(struct utsname *)：6 个 65 字节的定长字段（390 字节）。
+ * guest 只看字符串内容，宿主的真实 nodename 与内核版本跟 native 那边一致
+ * 没意义（同一台机器上 native 拿到的是真的），所以这里给稳定的 wasm 标识。 */
+function sysUname(state, p) {
+    const mem = memOf(state);
+    const buf = Buffer.alloc(65 * 6);
+    ['Linux', 'c6wasm', '6.0.0-c6wasm', '#1 wasm32 smp', 'x86_64', '(none)'].forEach((text, i) => {
+        buf.write(text, i * 65, 'utf8');
+    });
+    writeBytes(mem, asU32(p[0]), buf);
+    return 0;
+}
+
+/* 98 getrusage(int who, struct rusage *usage)：144 字节 = 2 × timeval +
+ * 14 × long。只填 utime/stime（node 报的进程 CPU 时间），其余计数器保持 0——
+ * 宿主没有内核计数器，编造数字比留 0 更糟。返回 0 或 -EFAULT。 */
+function sysGetrusage(state, p) {
+    const mem = memOf(state);
+    const ptr = asU32(p[1]);
+    if (ptr === 0) return -E.FAULT;
+    const usage = process.cpuUsage();
+    const buf = Buffer.alloc(144);
+    buf.writeBigInt64LE(BigInt(Math.floor(usage.user / 1e6)), 0);
+    buf.writeBigInt64LE(BigInt((usage.user % 1e6) * 1000), 8);
+    buf.writeBigInt64LE(BigInt(Math.floor(usage.system / 1e6)), 16);
+    buf.writeBigInt64LE(BigInt((usage.system % 1e6) * 1000), 24);
+    writeBytes(mem, ptr, buf);
+    return 0;
+}
+
+/* 102 getuid / 107 geteuid：报宿主进程的真实 uid（std 的测试按"是不是 0"分支）。 */
+function sysGetuid(state, p) {
+    void state;
+    void p;
+    return typeof process.getuid === 'function' ? process.getuid() : 1000;
+}
+
+/* 24 sched_yield()：单线程宿主没有可让出的线程，恒成功（内核上它也只是提示）。 */
+function sysSchedYield(state, p) {
+    void state;
+    void p;
+    return 0;
+}
+
+/* 201 time(time_t *tloc)：秒级墙钟，tloc 非空时同时写回；返回秒数。 */
+function sysTime(state, p) {
+    const ptr = asU32(p[0]);
+    const sec = BigInt(Math.floor(Date.now() / 1000));
+    if (ptr !== 0) writeI64(memOf(state), ptr, sec);
+    return sec;
+}
+
+/* 41 socket：宿主没有 socket 层（AF_INET/AF_UNIX 的绑定、监听、连接都要事件
+ * 循环和内核网络栈），所以明确 -ENOSYS，绝不假装成功。 */
 function sysSocket(state, p) {
     void state;
     void p;
-    /* No socket layer in the local acceptance host. */
     return -E.NOSYS;
 }
+
+/* 53 socketpair（x86-64 是 53；199 不是 x86-64 的号）。同理：没有 socket
+ * 层，用内存管道冒充 AF_UNIX 流会让 std/net 走错分支，明确 -ENOSYS。 */
+function sysSocketpair(state, p) {
+    void state;
+    void p;
+    return -E.NOSYS;
+}
+
+/* -------------------------------------------------- 明确不做（-ENOSYS）的号
+ *
+ * 单线程 node 宿主没有这些机制的底层，下面每个号都保持默认的 -ENOSYS，
+ * 理由记在这里（同时在 makeSyscall 里被记进 state.unimplementedSyscalls，
+ * `run-c6wasm.mjs -v` 会打出来，方便对拍时确认"是缺口"还是"算错了"）：
+ *
+ *   13  rt_sigaction     没有信号机制（连 kill(62) 都是直接 exit）
+ *   41  socket           没有内核网络栈（见 sysSocket）
+ *   53  socketpair       没有 socket 层（见 sysSocketpair）
+ *   57  fork             没有进程模型；clone(56)/clone3(435) 同理
+ *   59  execve           同上
+ *   61  wait4            同上
+ *   202 futex            单线程宿主，FUTEX_WAIT 无法阻塞也不会被唤醒
+ *   232 epoll_wait       没有 epoll（reactor/executor 这一类要事件循环）
+ *   233 epoll_ctl        同上；291 epoll_create1 同理
+ *   99  sysinfo          结构体按内核版本变，宿主没有对应数据源
+ */
+export const UNIMPLEMENTED_SYSCALLS = Object.freeze({
+    13: 'rt_sigaction: no signal machinery in the host',
+    41: 'socket: no kernel network stack',
+    53: 'socketpair: no socket layer at all',
+    57: 'fork: no process model',
+    59: 'execve: no process model',
+    61: 'wait4: no process model',
+    99: 'sysinfo: no kernel data source',
+    202: 'futex: single-threaded, wait can never be satisfied',
+    232: 'epoll_wait: no epoll in the host',
+    233: 'epoll_ctl: no epoll in the host',
+    291: 'epoll_create1: no epoll in the host',
+});
 
 const SYSCALLS = new Map([
     [0, sysRead],
@@ -1170,34 +1760,62 @@ const SYSCALLS = new Map([
     [3, sysClose],
     [4, sysStat],
     [5, sysFstat],
+    [6, sysLstat],
     [7, sysPoll],
     [8, sysLseek],
     [9, sysMmap],
     [11, sysMunmap],
     [12, sysBrk],
     [16, sysIoctl],
+    [19, sysReadv],
+    [20, sysWritev],
     [22, sysPipe],
+    [24, sysSchedYield],
     [32, sysDup],
     [33, sysDup2],
     [35, sysNanosleep],
     [39, sysGetpid],
     [41, sysSocket],
+    [53, sysSocketpair],
     [60, sysExit],
     [62, sysKill],
+    [63, sysUname],
     [72, sysFcntl],
+    [74, sysFsync],
+    [75, sysFsync],
+    [77, sysFtruncate],
     [79, sysGetcwd],
+    [80, sysChdir],
+    [82, sysRename],
     [83, sysMkdir],
+    [84, sysRmdir],
+    [87, sysUnlink],
+    [89, sysReadlink],
+    [90, sysChmod],
+    [91, sysFchmod],
     [96, sysGettimeofday],
+    [98, sysGetrusage],
+    [102, sysGetuid],
+    [107, sysGetuid],
     [158, sysArchPrctl],
     [160, sysSetrlimit],
     [186, sysGettid],
+    [201, sysTime],
     [217, sysGetdents64],
     [218, sysSetTidAddress],
     [228, sysClockGettime],
     [231, sysExitGroup],
     [257, sysOpenat],
+    [258, sysMkdirat],
     [262, sysNewfstatat],
+    [263, sysUnlinkat],
+    [264, sysRenameat],
+    [267, sysReadlinkat],
+    [268, sysFchmodat],
+    [269, sysFaccessat],
     [302, sysPrlimit64],
+    [318, sysGetrandom],
+    [332, sysStatx],
 ]);
 
 /** Syscall numbers the local host has real (non -ENOSYS) semantics for. */
@@ -1345,7 +1963,7 @@ function normalizeExitCode(value) {
  *   stdin?: Buffer|Uint8Array|string       sequential byte source for read(0)
  *   cwd?: string                           host directory guest paths resolve under
  *   root?: string                          confinement root (defaults to cwd)
- *   guestCwd?: string                      what getcwd(79) reports (default '/')
+ *   guestCwd?: string                      what getcwd(79) reports (default: cwd)
  *   env?: Record<string,string>            recorded only; no env import in the ABI
  *   heapBase?: number                      override the brk(12) start
  *   stdio?: { out, err }                   stream-like or function sinks
