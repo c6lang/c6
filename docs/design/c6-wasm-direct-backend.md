@@ -184,3 +184,31 @@ worker 不跑 git，由监控者统一提交。
 | W5 | 运行库 7000 行里散落的 x86 假设 | 先只开 syscall 子集，`-D__C6_WASM__` 编译报错处逐个裁；不追求首次全绿 |
 | W6 | 与 c6os 主机的内存窗口/表大小不匹配（`WASM_MEM_LIMIT=2 MiB` 的内核路径） | 本地宿主按 [0, memsize) 全窗口；接 c6os 内核路径另做「guest base」适配（P4/另立项） |
 | W7 | `-test` 只支持 native（`main.c6:1424`），wasm 的测试报告要另写路径 | P2 先让 `synth_test_main` 的 `main` 在 wasm 下跑起来，报告走 stdout 断言 |
+
+## 7. 进展记录（每期追加，含证据）
+
+### P0/P1 已完成（提交 `e4c79b8`）
+
+| 项 | 状态 | 证据（本机 node v24.13.1、c6c 0.6.8） |
+|---|---|---|
+| `--target=wasm32` 直出 | ✅ | `c6c --target=wasm32 -o x.c6wasm x.c6`，产物 `validate=true` |
+| 模块契约 | ✅ | 导入恰为 `["linux.syscall"]`；导出 `_start`(func)/`memory`/`__indirect_function_table`；memory 256/1024 页 |
+| 整数/控制流/调用 | ✅ | `return 25`、循环求和 55、递归 `fib(10)=55`，共 7 个程序 native 与 wasm 的 stdout + 退出码逐字节一致 |
+| 浮点/变参/printf | ✅ | `%.3f`、`%s`、`sorted: 1 2 …` 全对（`qsort`+`double`+`snprintf` 用例） |
+| 数据段/全局/重定位 | ✅ | 静态字符串表、全局数组、`const char *tab[2]` 与指针槽都对 |
+| 函数指针/闭包 | ✅ | 表下标 + `call_indirect`（`__indirect_function_table` 4096 槽） |
+| 运行库 | ✅ | `lib/rt.c6` 的 `#ifdef __C6_WASM__` 分支 + `lib/rt_wasm.c6`；7 个汇编跳板有纯 c6 替身，单元测试 31/31 |
+| native 回归 | ✅ | `ctest -L c6c` **98/98 通过**（含 `c6c-check-all`、117 项前端回归、自举链） |
+| async 任务体 | ⏳ P2 | 当前**明确报错**（"不支持 async 任务体"），`gc_demo`/`async_demo` 还不能编 |
+| `-test` | ⏳ P2 | 当前 `--target=wasm32 -test` 被明确拒绝 |
+| 门禁/CI | ⏳ P3 | `wasmcheck.sh` + CTest + CI 作业在写 |
+
+已知取舍与后续项：
+- 产物把整份 `lib/rt.c6` 链进去了：488 个函数 / ≈368 KB（未优化）。P4 再做按需裁剪与
+  `nparams` 分型；现在优先正确性。
+- 运行库的堆起点暂用 `memsize/4`（4 MiB），等后端导出 `__heap_base` 后改成它（P4）。
+- 外部互操作：c6os 仓里的两个现成 node 宿主（`tools/wasm-linux/linux-host.mjs`、
+  `tools/x64lang/tests/preempt/guest-host.mjs`）分别按 musl asm-generic 号 / x86-64 号
+  实现，**导入签名是 i32 系**；本后端的 `linux.syscall(i64×8)` 按
+  `docs/c6os-wasm-linux-app.md` §2 的规范签名，接 c6os 真实 loader 时需要一层
+  i32↔i64 的宿主适配（P4/另立项）。
