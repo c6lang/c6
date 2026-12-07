@@ -215,8 +215,13 @@ static void usage(FILE *fp)
         "  --target=wasm32      直出 wasm32 二进制（.c6wasm，不经 clang/LLVM/emcc）：\n"
         "                       自带 memory/__indirect_function_table，导出\n"
         "                       `_start: () -> i64`，只导入 linux.syscall；\n"
-        "                       不自动带运行时（等价 -nostdlib），不能和\n"
+        "                       照常注入自带运行时 lib/rt.c6（wasm 分支带\n"
+        "                       stdio/GC/malloc；-nostdlib 可关掉），不能和\n"
         "                       -S/-c/-run/--emit-c/--emit-llvm/--emit-ctu 同用\n"
+        "  --target=wasm32 -test  只写模块、不执行（wasm 得在宿主里跑）：不给 -o\n"
+        "                       就写 a.c6wasm，模块的 _start 跑全部 test 块，\n"
+        "                       报告与退出码（失败数）同 native；跑法：\n"
+        "                       node c6c/tests/wasm/run-c6wasm.mjs <模块>\n"
         "  -S                   只出汇编文本（x86-64 / GNU as 语法，交给 as 或 cc 汇编）\n"
         "  --emit-c             C99 后端：-o 写 .c 源文件\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
@@ -1499,7 +1504,8 @@ for (i = 1; i < argc; i++) {
     }
     /* --target=wasm32 与其它产物的模式互斥：它出的是一整个程序模块
      * （自带 memory / 表 / 入口），既不是 .o、也不是汇编文本，而且只能
-     * 在 wasm 宿主里跑，所以这几种组合直接拒绝，别静默产出半成品。 */
+     * 在 wasm 宿主里跑，所以这几种组合直接拒绝，别静默产出半成品。
+     * 例外是 `-test`：它退化成"只写模块"（见下），报告由模块自己打。 */
     if (O.target_wasm) {
         if (c99_mode() || llvm_mode() || ctu_mode()) {
             diag_error_plain("--target=wasm32 不能和 --emit-c/--emit-llvm/"
@@ -1521,11 +1527,14 @@ for (i = 1; i < argc; i++) {
                              "（wasm 只能在宿主里跑：node / c6os）");
             return -1;
         }
-        if (O.test) {
-            diag_error_plain("--target=wasm32 不能和 -test 一起用"
-                             "（-test 的报告助手只支持 native）");
-            return -1;
-        }
+        /* `-test` 在这里**不被拒绝**，但也不是 native 那套"编完就地 exec"：
+         * wasm 没有进程内执行的路（run_elf 只认 ELF），所以口径是只写模块、
+         * 不自动跑。报告与退出码完全交给模块本身——synth_test_main 合成的
+         * c6c_test_main 跑完全部 test 块后返回失败数，wasm 的 `_start` 调它并
+         * 把 i64 返回值当模块返回值（run-c6wasm.mjs 再当进程退出码），所以两个
+         * 后端的报告文本是同一份运行库（lib/rt.c6 的 __c6c_test_run）打的。
+         * 自动执行的抑制点在 main() 的 tmp_out：`-test` 只在 native 下走临时
+         * ELF。 */
     }
     return 0;
 }
@@ -2144,8 +2153,11 @@ int main(int argc, char **argv)
             diag_error_plain("-o 给目录一次只编一个源文件（多个输入请分别调用）");
             return 2;
         }
-        /* -run 和"没给 -o 的 -test"都走临时 ELF：编完就地 exec，退出码照抄 */
-        int tmp_out = (O.mode == M_RUN) || (O.test && !O.out);
+        /* -run 和"没给 -o 的 -test"都走临时 ELF：编完就地 exec，退出码照抄。
+         * wasm 不在这条路上：它没有进程内执行，`--target=wasm32 -test` 只写
+         * 模块文件（不自动跑），产物名走上面那条 `a.c6wasm` 默认值。 */
+        int tmp_out = (O.mode == M_RUN)
+                      || (O.test && !O.out && !wasm_mode());
         int rc = 0;
 
         if (O.mode == M_OBJ && !O.out)
@@ -2338,6 +2350,12 @@ int main(int argc, char **argv)
             }
             unlink(RUN_PATH);
         }
+        /* wasm 的 -test 只落盘（没有进程内执行）：把"产物在哪、拿什么跑"说
+         * 清楚，别让用户以为它像 native 那样已经跑过了。退出码留给宿主
+         * （run-c6wasm.mjs 把模块返回值当进程退出码），这一行只走 stdout。 */
+        if (rc == 0 && O.test && wasm_mode())
+            printf("c6c: 已生成 %s；用 node c6c/tests/wasm/run-c6wasm.mjs %s 跑\n",
+                   out, out);
         if (rc == 0 && O.depfile)
             emit_depfile(O.depfile);
         return rc;
