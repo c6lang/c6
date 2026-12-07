@@ -199,6 +199,8 @@ worker 不跑 git，由监控者统一提交。
 | W5 | 运行库 7000 行里散落的 x86 假设 | 先只开 syscall 子集，`-D__C6_WASM__` 编译报错处逐个裁；不追求首次全绿 |
 | W6 | 与 c6os 主机的内存窗口/表大小不匹配（`WASM_MEM_LIMIT=2 MiB` 的内核路径） | 本地宿主按 [0, memsize) 全窗口；接 c6os 内核路径另做「guest base」适配（P4/另立项） |
 | W7 | `-test` 只支持 native（`main.c6:1424`），wasm 的测试报告要另写路径 | P2 先让 `synth_test_main` 的 `main` 在 wasm 下跑起来，报告走 stdout 断言 |
+| W8 | 前端把不同模块里的**同名 `static` 并成一份**（`hex_is`/`unhex`/`fill_range` 在 aes/chacha20/sha512 里重名且签名不同），谁最后定义谁赢 | native 是 last-wins、wasm 是 first-wins，两边结论相反且 native 侧直接 SIGSEGV（`std/net/{h3c,h3conn,h3d,quicconn,quicd,quichp}`）。这是前端符号身份问题（static 应带模块前缀），不在后端；这 6 个模块进 `std-parity-skip.txt` 的 (c) 类，等前端修 |
+| W9 | 模块体积：整份 `lib/rt.c6` 全链进去，最小程序也是 ~370 KB / 489 个函数 | P4 做可达性裁剪（按 `IR_CALL` 图只发可达函数），预计能砍到 1/4 以下；c6os 侧对体积敏感时再做 |
 
 ## 7. 进展记录（每期追加，含证据）
 
