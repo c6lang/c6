@@ -73,6 +73,23 @@
 #define WASM_SCR_I64      8u            /* 每个函数的 i64 便签局部量个数 */
 #define WASM_SCR_I32      4u            /* 每个函数的 i32 便签局部量个数 */
 
+/* 函数符号的**合成 VA** 基址。
+ *
+ * 为什么需要：同一份代码可以有两个名字 —— 方法式函数的短名（调用点先见到
+ * 声明时前端发的那个）和真名 `<结构体>_<函数名>`（定义处发的那个）。前端的
+ * 收尾 alias_apply() 用 x64_alias_idx() 把短名接到真名上，拷的正是
+ * off / va / defined，native 后端靠这个在链接期对上。wasm 后端没有链接期，
+ * 回填按"符号 → 函数下标"查，别名符号不在表里就查不到（报「未定义的符号」）。
+ *
+ * 而 va 在 native 是 x64_compile 按代码段偏移拍出来的，wasm 后端不跑那一段，
+ * 函数符号的 va 一直是 0 —— 别名拷到的也是 0，没法用来对齐。所以发射函数时
+ * 在这里拍一个只在本后端内有意义的 va（= 基址 + 函数序号，唯一且稳定），
+ * alias_apply() 原样拷给别名符号，收尾再按 va 反查回同一个函数下标。
+ *
+ * 基址取 0x7F000000 是为了不和数据符号撞：数据符号的 va = ELF_BASE_VA +
+ * 镜像偏移（< 0x500078，数据镜像上限 1 MiB），BSS 符号的 va 是 0。 */
+#define WASM_FN_VA        0x7F000000u
+
 /* wasm 值类型 / 块类型 */
 #define WV_I32      0x7Fu
 #define WV_I64      0x7Eu
@@ -399,6 +416,28 @@ static u32 wasm_sym_ord(u32 sym)
         if (fs == 0xFFFFFFFFu || fs >= X64.nsym || !X64.sym[fs].name)
             continue;
         if (strcmp(X64.sym[fs].name, nm) == 0) {
+            if (sym < WASM_SYMCAP)
+                WASM_SYMO[sym] = i + 1u;
+            return i + 1u;
+        }
+    }
+    /* 别名兜底（第三层）：名字不同、id 也不同，但 va 相同 = 同一份代码。
+     * 前端的 alias_apply() 已经跑过（pa_finish 开头），它把目标符号的
+     * off/va/defined 拷到了别名符号上；wasm 后端在发射时给每个函数符号拍了
+     * WASM_FN_VA + 序号（见 wasm_emit_fn2），两边自然对上。
+     * 只认 "defined 且 va 非 0"：未定义的占位符号 va 是 0，不能拿它去撞
+     * BSS 符号（BSS 的 va 也是 0）。这条必须排在名字匹配之后 —— 名字总是
+     * 更硬的证据，va 只是别名接过来的线索。 */
+    if (X64.sym[sym].defined && X64.sym[sym].va) {
+        u32 va = X64.sym[sym].va;
+
+        for (i = 0; i < WASM_NFN; i++) {
+            u32 fs = WASM_FN_SYM[i];
+
+            if (fs == 0xFFFFFFFFu || fs >= X64.nsym)
+                continue;
+            if (X64.sym[fs].va != va)
+                continue;
             if (sym < WASM_SYMCAP)
                 WASM_SYMO[sym] = i + 1u;
             return i + 1u;
@@ -1802,6 +1841,15 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
         if (wasm_symo_need(func_sym))
             WASM_SYMO[func_sym] = img_fn + 1u;   /* 存"序号+1"：0 表示未发射 */
         WASM_FN_SYM[img_fn] = func_sym;
+        /* 合成 VA + defined（见 WASM_FN_VA）：收尾的 alias_apply() 会把它拷给
+         * 同一份代码的其它名字（方法式函数的短名、__attribute__((alias))），
+         * wasm_sym_ord() 就靠这个值把别名查回本函数的下标。
+         * `defined` 也必须在这里拍：它平时由 native 的 x64_func_begin 设，
+         * wasm 不跑那一段，而 alias_apply() 的判据正是"目标 defined"——
+         * 没有它，别名那条线根本不会接上。 */
+        X64.sym[func_sym].va = WASM_FN_VA + img_fn;
+        X64.sym[func_sym].defined = 1;
+        X64.sym[func_sym].is_data = 0;
     }
 
     e.b = b;
@@ -2347,6 +2395,17 @@ static int wasm_finish(const char *out)
         }
         if (p->kind == WP_FUNC || p->kind == WP_SLOT) {
             v = wasm_sym_ord(p->val);
+            /* 数据别名兜底：`&别名` 发射时前端还没跑 alias_apply()，别名符号
+             * 那时既不 defined、也可能还没被标成 is_data，只能排成 WP_SLOT
+             * （函数指针口径）。收尾时它已经是"defined 的数据符号"，语义与
+             * IR_ADDR 的数据分支一致：填线性内存地址，不是表下标。 */
+            if (!v && p->kind == WP_SLOT && p->val < X64.nsym
+                && X64.sym[p->val].defined && X64.sym[p->val].is_data) {
+                if (X64.sym[p->val].is_bss)
+                    v = wasm_bss_va(p->val);
+                else if (X64.sym[p->val].off >= (u32)ELF_HDR)
+                    v = wasm_data_va(p->val);
+            }
             if (!v) {
                 wasm_err("wasm32: 未定义的符号 '%s'（后端不发 import，"
                          "请把它的实现编进同一次调用里：通常是用 -nostdlib 关掉了"
