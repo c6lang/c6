@@ -242,8 +242,9 @@ ar crs libfoo.a lib_mod.o
 
 口径：
 
-* 只支持**静态** `.a`：只找到 `libfoo.so` 时明确报「只支持静态 .a」，找不到
-  时报出搜索过的目录，退出 2；
+* `.a` 优先：同名时永远先用静态库；只找到 `libfoo.so` 时不再拒绝，而是把它
+  当动态库链进去（见下面「把 `.so` 当链接输入」一节）；连 `.so` 都没有时报出
+  搜索过的目录（找的是 `libfoo.a` / `libfoo.so` 两个名字），退出 2；
 * `-L` 按命令行顺序找，最后查当前目录；`-r` 部分链接仍由 `ldr.c6` 展开归档
   并按需取成员，`-l` 在 `-r` 下也接；
 * 成员**全部**进链接（等价 `--whole-archive`）：一个库里两个成员定义同一个
@@ -252,9 +253,9 @@ ar crs libfoo.a lib_mod.o
 * 源文件直接出 ELF 的模式（`-c` / `-run` / 默认）里 `-l` 仍「收下不生效」
   （`-lm` 兼容；libc/libm 常用面由自带运行时提供）。
 
-回归：`cmake --build build --target libcheck`（19 项：真链真跑 / `-L`/`-l`
-分开写 / `-L` 顺序 / 只有 `.so` 拒绝 / 缺库 / thin 归档 / 显式 `.a` / 重复
-定义口径 / 临时文件清理 / `-pthread` 的宏与 `-D`、`-U` 先后语义）。
+回归：`cmake --build build --target libcheck`（20 项：真链真跑 / `-L`/`-l`
+分开写 / `-L` 顺序 / 只有 `.so` 时改走动态库 / 缺库 / thin 归档 / 显式 `.a` /
+重复定义口径 / 临时文件清理 / `-pthread` 的宏与 `-D`、`-U` 先后语义）。
 
 回归：`cmake --build build --target ldcheck`（纯自足两个 `.o` / 真实规模的 `rt.o` 564 条
 重定位 / 构造函数顺序 / 跨 `.o` TLS / 缺符号报错 / `readelf` 结构核对）。
@@ -321,9 +322,10 @@ ET_EXEC / 两个 `PT_LOAD` / `PT_INTERP` / `PT_DYNAMIC` / `DT_NEEDED` /
   `dlopen` 起来或者被别的产物链进去的；`_start` 那套合成代码也不生成；
 * `.dynsym` 里除了导入的函数，还**导出**这个库里定义的全局/弱符号
   （函数 `T`、数据 `D`），`dlopen` + `dlsym` 就是查这张表；
-* 代码本来位置无关（全局地址走 `lea rip+rel32` + 重定位），所以数据里剩下的
+* 代码本来位置无关（默认全局地址走 `lea rip+rel32` + 重定位），所以数据里剩下的
   绝对地址（字符串指针、初始化器、`.init_array` 里的函数指针）全进 `.rela.dyn`
-  当 `R_X86_64_RELATIVE`，ld.so 加载时统一加基址；
+  当 `R_X86_64_RELATIVE`，ld.so 加载时统一加基址；按 `-fPIC` 编时全局取址改走
+  GOT（见下），槽里的值由 `.rela.dyn` 的 `R_X86_64_GLOB_DAT`/`RELATIVE` 填；
 * `DT_SONAME` 就是输出文件名（别的产物按这个名字记 `DT_NEEDED`），
   `DT_INIT_ARRAY`/`DT_FINI_ARRAY` 让 `__attribute__((constructor))` 在
   `dlopen` 那一刻就跑；
@@ -336,19 +338,64 @@ ET_EXEC / 两个 `PT_LOAD` / `PT_INTERP` / `PT_DYNAMIC` / `DT_NEEDED` /
 
 * 输入**必须**是 `.o`（先 `-c` 再 `-shared`）：`-shared lib.c6` 会直接报错，
   不猜；
-* 外部**数据**符号（`extern int optind;` 那种）如实拒绝——共享库里的外部数据
-  要走 GOT 间接寻址，这一版还没做（COPY 重定位只适合固定基址的可执行文件）；
-  外部**函数**没问题，走 PLT；
-* `-fPIC` / `-fpic` 收下不报错（native 后端本来就位置无关），不加 `-shared`
-  时同一个 `.o` 仍然出 `ET_EXEC`——共享库是**显式**选项；
-* 不做符号版本、`.a` 静态库、`-Wl,-soname=` 之类的别名控制。
+* 外部**数据**符号（`extern int optind;`）要按 **`-fPIC`** 编：取地址改发
+  `R_X86_64_GOTPCREL`（`mov r64,[rip+disp32]`），链接器把 GOT 槽落成
+  `.rela.dyn` 里的 `R_X86_64_GLOB_DAT`，ld.so 加载时按名字解析；不加 `-fPIC`
+  时如实拒绝（「需要按 -fPIC 编译（走 GOT 间接寻址）」），不悄悄写 0；
+* `-fPIC` 下**可抢占**的取址都走 GOT：未定义外部符号 + 已定义的非 `static`
+  全局/函数；文件作用域 `static`、汇编符号、`.L*` 字面量仍是 `lea`。所以
+  可执行文件对库数据的 COPY 能被库自己看到（与 GCC `-fPIC` 的 interposition
+  语义一致）；函数**调用**仍走 PLT；
+* `-Wl,-soname=NAME` / `-Wl,-soname,NAME` 覆盖默认 SONAME（默认是输出文件名），
+  别的产物按这个名字记 `DT_NEEDED`；非 `-shared` 时静默忽略；
+* 导出符号的 `st_size` 是**真值**（`counter` 4、`greeting` 8）：消费端 COPY
+  靠它划长度；
+* 不做符号版本（`.gnu.version`）、`--gc-sections`、`-rpath`/`$ORIGIN`；GOT 表
+  上限 2048 个符号，超了干净报错。
 
-回归：`cmake --build build --target sharedcheck`（19 条：`ET_DYN` / 入口 0 /
-无 `PT_INTERP` / 程序头 4 个 / `DT_SONAME` / `DT_INIT_ARRAY` / `RELATIVE` /
-节头表齐全 / 导出符号 `T`+`D` / `dlopen`+`dlsym` 真调通且数据读写一致 /
+## 把 `.so` 当链接输入：`c6c app.o -L. -lfoo -o app`
+
+`-l` 只找到 `libfoo.so`（没有 `libfoo.a`）时不再拒绝，而是把它当动态库链进去；
+也可以直接写路径：
+
+```sh
+./c6c/build/c6c -c app.c6 -o app.o
+./c6c/build/c6c app.o -L. -lfoo -o app           # 目录里只有 libfoo.so
+./c6c/build/c6c app.o ./libfoo.so -o app2         # 显式路径
+LD_LIBRARY_PATH=. ./app
+```
+
+有 `.so` 输入时产物**自动**是动态可执行文件（不用再写 `-Wl,--dynamic`）：
+
+* `.dynamic` 的 `DT_NEEDED` 记库的 **SONAME**（没有 SONAME 就记文件名 base，
+  不记路径），`libc.so.6` 那条仍在；
+* 库里定义的**函数**走 PLT：`.rela.plt` 一条 `R_X86_64_JUMP_SLOT`；
+* 库里定义的**数据**走 COPY：可执行文件的 `.bss` 里留一块同尺寸的区，加载时
+  把库里的初值拷进来——长度取库 `.dynsym` 的 `st_size`；库自己读这块数据也
+  走 GOT，所以看到的是 COPY 之后的同一份；
+* 解析顺序：本链接里的定义 → `.so` 导出表 → libc.so.6；没被任何符号用到的
+  库不会进 `DT_NEEDED`。
+
+口径与限制：
+
+* 输入 `.so` 必须带**节头表**（c6c 自己的产物有；`strip` 掉节头的库不收）；
+  链接器只读它的 `.dynsym`/`.dynstr`/`.dynamic`，不合并段；
+* `.a` 与 `.so` 同名时仍**优先 `.a`**（静态链接是默认口径）；
+* `-r` 部分链接遇到 `.so` 如实报错；`.so` 与源文件混给仍报「先分别 -c」；
+* 可执行文件自己定义、库里 `extern` 的符号不会反哺给库（GNU ld 的反向覆盖
+  语义没做）。
+
+回归：`cmake --build build --target sousecheck`（14 条：只有 `.so` 时 `-L/-l`、
+显式 `.so`、`DT_NEEDED` + `JUMP_SLOT` + `COPY` 三条 `readelf` 断言、真跑退出码、
+`-Wl,-soname` 别名与依赖方记 SONAME、`.a` 优先、混给/`-r` 两条边界）。
+
+回归：`cmake --build build --target sharedcheck`（28 条：`ET_DYN` / 入口 0 /
+无 `PT_INTERP` / 程序头 4 个 / `DT_SONAME` / `-Wl,-soname=alt.so` / `DT_INIT_ARRAY` /
+`RELATIVE` / 节头表齐全 / 导出符号 `T`+`D` / `dlopen`+`dlsym` 真调通且数据读写一致 /
 字符串指针经 `RELATIVE` 后指向正确 / 构造器在 `dlopen` 时跑 / `cc -L … -l`
-直接链也能跑 / 源文件与外部数据符号两条边界如实报错 / `-fPIC` 收下且默认
-仍是 `ET_EXEC`）。
+直接链也能跑 / 源文件边界如实报错 / `-fPIC` 编出的 `.o` 恰有 `GOTPCREL` /
+`-shared` 落成 `GLOB_DAT` / `extern int optind` 的 `dlopen` 读到 1 / 导出
+`st_size` 是真值 / 不加 `-fPIC` 时如实拒绝）。
 
 ## 汇编文本：`-S`
 

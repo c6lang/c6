@@ -13,8 +13,14 @@
 #   * 行为②：`__attribute__((constructor))` 在 dlopen 时就跑了
 #     （DT_INIT_ARRAY），不用谁来手动调；
 #   * 行为③：别的程序用 cc 直接链这个 .so 也能跑（SONAME + 节头都对才行）；
-#   * 边界：`-shared` 的输入必须是 .o（给源文件要报错）、共享库里的外部
-#     **数据**符号（optind 那种）要如实拒绝而不是悄悄写 0；
+#   * 外部**数据**符号（optind 那种）：`-fPIC -c` 时取地址发
+#     R_X86_64_GOTPCREL，`-shared` 把它落成 .rela.dyn 里的 GLOB_DAT
+#     （ld.so 加载时填槽），dlopen 后 peek() 读到 1；导出数据的 dynsym
+#     st_size 非 0（消费端 COPY 靠它划长度）；
+#   * 同一个文件不加 `-fPIC` 编，`-shared` 仍如实拒绝（错误信息点出
+#     -fPIC / GOT），不悄悄写 0；
+#   * 边界：`-shared` 的输入必须是 .o（给源文件要报错）；
+#   * `-Wl,-soname=NAME` 覆盖默认 SONAME（默认是输出文件名）；
 #   * `-fPIC` 收下不报错（native 后端本来就位置无关），不加 `-shared` 时
 #     同一个 .o 仍然出 ET_EXEC（说明它是显式开关，不是偷偷打开）。
 set -u
@@ -32,7 +38,11 @@ fail=0
 ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1${2:+：$2}"; }
 
-have() { command -v "$1" >/dev/null 2>&1; }
+have() {
+    # `command -v` 对同名 shell 函数也返回成功（下面的 readelf/nm 包装就是函数），
+    # 先 unset 掉函数再查，才真的在问"这个工具装了没有"。
+    ( unset -f "$1" 2>/dev/null; command -v "$1" >/dev/null 2>&1 )
+}
 
 # readelf/nm 的输出会按 locale 翻译，统一走 C locale，断言才不跟机器语言变
 readelf() { LC_ALL=C command readelf "$@"; }
@@ -249,7 +259,7 @@ else
     bad "cc 直接链 .so" "$(tail -3 "$WORK/use.log")"
 fi
 
-# --- 5. 边界：-shared 要 .o 输入；外部数据符号如实拒绝 ---
+# --- 5. 边界：-shared 要 .o 输入 ---
 if "$C6C" -shared "$WORK/lib.c6" -o "$WORK/x.so" >"$WORK/e1.log" 2>&1; then
     bad "-shared 给源文件" "居然成功了"
 else
@@ -260,20 +270,115 @@ else
     fi
 fi
 
+# --- 5b. 外部数据符号：-fPIC 编出走 GOT（GOTPCREL → GLOB_DAT），能链能跑 ---
 cat >"$WORK/extdata.c6" <<'EOF'
 extern int optind;
 
+int counter = 7;
+
 int peek(void) { return optind; }
 EOF
-if "$C6C" -c "$WORK/extdata.c6" -o "$WORK/extdata.o" >/dev/null 2>&1 &&
-        "$C6C" -shared "$WORK/extdata.o" -o "$WORK/libext.so" >"$WORK/e2.log" 2>&1; then
-    bad "共享库里的外部数据符号" "居然链接成功了（会到运行期才崩）"
-else
-    if grep -q "不支持外部数据符号" "$WORK/e2.log"; then
-        ok "共享库里的外部数据符号如实拒绝（要走 GOT，还没做）"
+
+# (a) -fPIC -c：取外部数据的地址要发 GOTPCREL，而不是 lea 出来的 PC32/PLT32
+if "$C6C" -fPIC -c "$WORK/extdata.c6" -o "$WORK/extdata.o" >"$WORK/e2c.log" 2>&1; then
+    ok "-fPIC -c 外部数据符号（出 GOT 间接寻址的 .o）"
+    if have readelf; then
+        ngot=$(readelf -rW "$WORK/extdata.o" 2>/dev/null |
+            grep -c "R_X86_64_GOTPCREL" | tr -d ' ')
+        if [ "${ngot:-0}" = 1 ]; then
+            ok "-fPIC 的 .o 里恰好 1 条 R_X86_64_GOTPCREL（optind 取地址）"
+        else
+            bad "R_X86_64_GOTPCREL 条数" "是 ${ngot:-?}，应为 1"
+        fi
     else
-        bad "外部数据符号的错误信息" "$(tail -2 "$WORK/e2.log" 2>/dev/null | tr '\n' ' ')"
+        echo "skip R_X86_64_GOTPCREL 核对（没装 readelf）"
     fi
+else
+    bad "-fPIC -c 外部数据符号" "$(tail -3 "$WORK/e2c.log")"
+fi
+
+# (a) -shared：GOT 槽改成 .rela.dyn 里的 GLOB_DAT，ld.so 加载时填
+if "$C6C" -shared "$WORK/extdata.o" -o "$WORK/libext.so" >"$WORK/e2.log" 2>&1; then
+    ok "-shared 收下带 GOT 引用的 .o（外部数据走 GLOB_DAT）"
+    if have readelf; then
+        if readelf -rW --use-dynamic "$WORK/libext.so" 2>/dev/null |
+                grep -q "R_X86_64_GLOB_DAT"; then
+            ok ".rela.dyn 里是 R_X86_64_GLOB_DAT（不是 RELATIVE 也不是 PC32）"
+        else
+            bad "R_X86_64_GLOB_DAT" \
+                "$(readelf -rW --use-dynamic "$WORK/libext.so" 2>&1 | head -3 | tr '\n' ' ')"
+        fi
+        # 导出数据的 st_size：消费端 COPY 靠它划长度，0 就只搬 0 字节
+        csz=$(readelf -sW --dyn-syms "$WORK/libext.so" 2>/dev/null |
+            awk '$NF == "counter" { print $3; exit }')
+        if [ "${csz:-}" = 4 ]; then
+            ok "导出数据 counter 的 dynsym st_size 是 4（COPY 有长度可依）"
+        else
+            bad "导出数据 st_size" "counter 的 size 是 '${csz:-?}'，应为 4"
+        fi
+    else
+        echo "skip GLOB_DAT / st_size 核对（没装 readelf）"
+    fi
+else
+    bad "-shared 收下带 GOT 引用的 .o" "$(tail -2 "$WORK/e2.log" | tr '\n' ' ')"
+fi
+
+# (a) 行为：dlopen 后 peek() 真的读到进程里的 optind（=1），不是 0
+cat >"$WORK/peek.c" <<'EOF'
+#include <stdio.h>
+#include <dlfcn.h>
+
+int main(int argc, char **argv)
+{
+    void *h = dlopen(argv[1], RTLD_NOW);
+    int (*peek)(void) = NULL;
+
+    if (!h) {
+        printf("dlopen 失败: %s\n", dlerror());
+        return 1;
+    }
+    peek = dlsym(h, "peek");
+    if (!peek) {
+        printf("dlsym(peek) 失败\n");
+        return 2;
+    }
+    printf("peek=%d\n", peek());
+    return peek() == 1 ? 0 : 3;
+}
+EOF
+if "$CC" -o "$WORK/peekdrv" "$WORK/peek.c" -ldl >"$WORK/peek.log" 2>&1; then
+    got=$("$WORK/peekdrv" "$WORK/libext.so" 2>&1)
+    rc=$?
+    if [ "$rc" = 0 ] && [ "$got" = "peek=1" ]; then
+        ok "dlopen 后 peek() 经 GLOB_DAT 读到 optind=1"
+    else
+        bad "dlopen 后 peek()" "退出码 $rc，输出『$got』"
+    fi
+else
+    bad "编译 peek 驱动（cc -ldl）" "$(tail -3 "$WORK/peek.log")"
+fi
+
+# (b) 同一个文件不加 -fPIC：仍如实拒绝（不能悄悄当成绝对地址写 0）
+if "$C6C" -c "$WORK/extdata.c6" -o "$WORK/extdata_np.o" >"$WORK/e3c.log" 2>&1 &&
+        "$C6C" -shared "$WORK/extdata_np.o" -o "$WORK/libextnp.so" >"$WORK/e3.log" 2>&1; then
+    bad "共享库里的外部数据符号（不加 -fPIC）" "居然链接成功了（运行期会读到错地址）"
+else
+    if grep -q -- "-fPIC" "$WORK/e3.log" && grep -q "GOT" "$WORK/e3.log"; then
+        ok "不加 -fPIC 时如实拒绝（错误信息点出 -fPIC / GOT）"
+    else
+        bad "外部数据符号的错误信息" "$(tail -2 "$WORK/e3.log" 2>/dev/null | tr '\n' ' ')"
+    fi
+fi
+if have readelf; then
+    nnp=$(readelf -rW "$WORK/extdata_np.o" 2>/dev/null |
+        grep -c "R_X86_64_GOTPCREL" | tr -d ' ')
+    if [ "${nnp:-0}" = 0 ]; then
+        ok "不加 -fPIC 的 .o 里没有 GOTPCREL（默认口径不变）"
+    else
+        bad "不加 -fPIC 的 .o" "有 ${nnp:-?} 条 GOTPCREL（-fPIC 开关失效了）"
+    fi
+else
+    echo "skip 默认口径 GOTPCREL 核对（没装 readelf）"
 fi
 
 # --- 6. -fPIC 收下；不加 -shared 时仍是 ET_EXEC（显式开关） ---
@@ -292,6 +397,25 @@ if have readelf; then
     else
         bad "默认产物类型" "$(readelf -hW "$WORK/exe" 2>&1 | grep -i type | head -1)"
     fi
+fi
+
+# --- 7. -Wl,-soname=NAME：产物 SONAME 用别名（依赖方按它记 NEEDED，不记路径）---
+if "$C6C" -shared -Wl,-soname=alt.so "$WORK/lib.o" -o "$WORK/whatever.so" \
+        >"$WORK/son.log" 2>&1; then
+    ok "-shared 收下 -Wl,-soname=alt.so"
+    if have readelf; then
+        if readelf -dW "$WORK/whatever.so" 2>/dev/null |
+                grep -q "SONAME.*\[alt.so\]"; then
+            ok "DT_SONAME 是 alt.so（不随输出文件名 whatever.so）"
+        else
+            bad "DT_SONAME（-Wl,-soname）" \
+                "$(readelf -dW "$WORK/whatever.so" 2>/dev/null | grep -i soname | head -1)"
+        fi
+    else
+        echo "skip DT_SONAME 核对（没装 readelf）"
+    fi
+else
+    bad "-Wl,-soname=alt.so" "$(tail -2 "$WORK/son.log" | tr '\n' ' ')"
 fi
 
 echo "c6c 共享库回归：通过 $pass / 失败 $fail"

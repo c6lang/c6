@@ -9,6 +9,26 @@
  * 代码里所有地址都按这个式子换算（写立即数、算 rel32 都用它）。
  */
 
+/* `-fPIC|-fpic` 的全局开关（1 = 位置无关代码生成）。
+ *
+ * 只影响"取**本 TU 未定义**的外部符号地址"这一条路：x64.c6 在 -c 出 .o 时
+ * 把 `lea reg,[rip+sym]`（R_X86_64_PC32/PLT32）换成 `mov reg,[rip+slot]`
+ * + R_X86_64_GOTPCREL；函数**调用**仍走 PLT32，本 TU 已定义的符号仍走 lea。
+ * 默认 0，所以不带 -fPIC 的产物逐字节不变（自举/tcc 差分靠这条）。
+ *
+ * 为什么定义在 elf.c6：c6c.c6 的 #include 顺序里它排在 x64.c6（用）与
+ * main.c6（置位）之前。main.c6 解析到 `-fPIC` 就把它置 1——命令行解析全部
+ * 发生在任何编译之前，所以代码生成看到的已经是最终值。 */
+int C6C_FPIC = 0;
+
+/* `-c`（ET_REL）的全局副本：1 = 这次产物是 .o，rel32 交给链接器按重定位表
+ * 处理（不是 x64_resolve 自己回填）。x64.c6 的 -fPIC GOT 只在 .o 上生效：
+ * 直接出静态 ELF 的那条路是 x64_resolve() 自己按 S+A-P 拍 rel32 的，它不认
+ * R_X86_64_GOTPCREL（会把符号地址当槽地址写进去）。由 main.c6 在开编之前
+ * 和 pa_set_reloc() 一起置位（PA_RELOC 是 parse_decl.c6 的 static，
+ * 在 x64.c6 的 include 位置还看不到，所以这里放一份全局）。 */
+int C6C_OBJ_OUT = 0;
+
 #define ELF_BASE_VA 0x400000u
 #define ELF_EHDR 64
 #define ELF_PHDR 56

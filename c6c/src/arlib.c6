@@ -363,8 +363,22 @@ static void arlib_path_join(const char *dir, const char *leaf, char *out, size_t
              dir[strlen(dir) - 1] == '/' ? "" : "/", leaf);
 }
 
-/* 按 -L 出现顺序（最后是当前目录）找 lib<name>.a。
- * 只找到 .so 时明确拒绝——c6c 没有动态链接输入这条路。
+/* `.so` / `.so.1` 这类动态库文件名（消费端链接输入）。 */
+static int arlib_is_so(const char *p)
+{
+    const char *s = p ? strstr(p, ".so") : NULL;
+
+    while (s) {
+        if (s[3] == 0 || s[3] == '.')
+            return 1;
+        s = strstr(s + 1, ".so");
+    }
+    return 0;
+}
+
+/* 按 -L 出现顺序（最后是当前目录）找 lib<name>.a；一个都没有时才退到
+ * lib<name>.so（动态库输入，见 ld.c6 的 ld_so_load）。`.a` 优先的顺序与
+ * GNU ld 一致：静态库排在前面，别的目录里先出现的 `.a` 也仍然赢过 `.so`。
  * 成功把路径写进 found 返回 0；失败打诊断返回 -1。 */
 static int arlib_find(const char *name, const char **dirs, int ndirs,
                       char *found, size_t cap)
@@ -410,21 +424,23 @@ static int arlib_find(const char *name, const char **dirs, int ndirs,
         }
     }
     if (have_so) {
-        fprintf(stderr, "c6c: 找到动态库 '%s'，但没有静态库 lib%s.a；"
-                        "c6c 只支持静态 .a 链接（-L 目录：%s）\n",
-                so_path, name, tried);
-        return -1;
+        /* 只有动态库：整条路径当链接输入（ld_link 按 e_type 分流到 ld_so_load），
+         * 不再展开——动态库没有"成员"可拆。 */
+        snprintf(found, cap, "%s", so_path);
+        return 0;
     }
-    fprintf(stderr, "c6c: 找不到库 -l%s（找的是 lib%s.a；-L 目录：%s）\n",
-            name, name, tried);
+    fprintf(stderr, "c6c: 找不到库 -l%s（找的是 lib%s.a / lib%s.so；"
+                    "-L 目录：%s）\n",
+            name, name, name, tried);
     return -1;
 }
 
-/* `-l<name>` 一步到位：找库 + 展开成员。 */
+/* `-l<name>` 一步到位：找库 + 展开成员（`.a`）或原样交给链接器（`.so`）。 */
 static int arlib_expand_lib(const char *name, const char **dirs, int ndirs,
                             const char **out, int *pn, int max)
 {
     char path[2048] = {0};
+    size_t plen = 0;
 
     if (!name || !name[0]) {
         fprintf(stderr, "c6c: -l 后面缺库名\n");
@@ -432,5 +448,28 @@ static int arlib_expand_lib(const char *name, const char **dirs, int ndirs,
     }
     if (arlib_find(name, dirs, ndirs, path, sizeof(path)))
         return -1;
+    /* 动态库：路径得自己留一份（path 是栈上的），所有权交给 ARLIB_TMP 那套
+     * 清理机制——它不是临时文件，只 free 不 unlink。 */
+    if (arlib_is_so(path)) {
+        char *cp = NULL;
+
+        plen = strlen(path);
+        cp = (char *)malloc(plen + 1u);
+        if (!cp) {
+            fprintf(stderr, "c6c: 内存不足（记动态库路径）\n");
+            return -1;
+        }
+        memcpy(cp, path, plen + 1u);
+        if (arlib_add_path(cp, 0)) {
+            free(cp);
+            return -1;
+        }
+        if (*pn >= max) {
+            fprintf(stderr, "c6c: 链接输入太多（上限 %d）\n", max);
+            return -1;
+        }
+        out[(*pn)++] = cp;
+        return 0;
+    }
     return arlib_expand(path, out, pn, max);
 }

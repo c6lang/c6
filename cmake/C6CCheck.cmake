@@ -71,6 +71,10 @@ c6c_target(ldcheck ENV C6C=${C6C_BIN} COMMAND ./tests/ld-check.sh)
 c6c_target(libcheck ENV C6C=${C6C_BIN} COMMAND ./tests/lib-check.sh)
 c6c_target(dyncheck ENV C6C=${C6C_BIN} COMMAND ./tests/dyn-check.sh)
 c6c_target(sharedcheck ENV C6C=${C6C_BIN} COMMAND ./tests/shared-check.sh)
+# 动态库**消费端**：只有 .so 时 `-L/-l` / 显式 .so 能链能跑（NEEDED / JUMP_SLOT /
+# COPY），`-Wl,-soname=` 覆盖 SONAME，`.a` 与 `.so` 同目录仍优先 `.a`，`-r` 遇
+# .so 报错。见 tests/so-use-check.sh 顶部的口径。
+c6c_target(sousecheck ENV C6C=${C6C_BIN} COMMAND ./tests/so-use-check.sh)
 # printf 的口径（宽度/精度/标志/%x/%g/舍入/-0.0）：同一份矩阵用宿主 cc 与 c6c
 # 各跑一遍逐行 diff，c6c/lib/rt.c6 的 c6c_vfmt 一旦和 glibc 分叉就在这里露出来。
 c6c_target(printfcheck ENV C6C=${C6C_BIN} COMMAND ./tests/printf-check.sh)

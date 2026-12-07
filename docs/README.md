@@ -69,6 +69,7 @@ tests2 / c-testsuite 的**编译语料**，以及 c6c 的**差分 oracle**（`bu
 | [design/closure-design.md](design/closure-design.md) | 函数字面量与闭包设计 | V1/V2 已落地 | 动闭包 |
 | [design/generics-design.md](design/generics-design.md) | 泛型设计 | 已落地 | 动模板 |
 | [design/tests2-boot-tests-migration-feasibility.md](design/tests2-boot-tests-migration-feasibility.md) | tests2 与裸机测试收拢到 `tests/` 的可行性 | 调研（结论已定，未执行） | 排期迁移前 |
+| [design/dynamic-library-completion.md](design/dynamic-library-completion.md) | c6c 动态库补齐：`.so` 产出端 GOT + 消费端链接 `.so` | 已落地（第 310 轮） | 动 `-fPIC` / `-shared` / `.so` 输入 |
 | [history/status.md](history/status.md) | 实施状态与验收 | 历史记录 | 评审、接手 |
 | [history/gc-todo.md](history/gc-todo.md) | GC 施工日志 | 历史记录 | 考古 |
 | [history/closure-todo.md](history/closure-todo.md) | 闭包施工日志 | 历史记录 | 考古 |
