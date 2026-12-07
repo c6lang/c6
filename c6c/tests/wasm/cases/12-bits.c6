@@ -1,0 +1,16 @@
+/* 大整数 / 位运算 / 移位。 */
+#include <stdio.h>
+
+int main(void)
+{
+    unsigned long long u = 0x0123456789abcdefULL;
+    long long s = -1234567890123LL;
+    unsigned v = 0xF0u;
+
+    v = (v | 0x0Fu) << 1;
+    v = (v >> 2) ^ 0x3Cu;
+    printf("%llx %llx\n", u << 4, (unsigned long long)s);
+    printf("%u %llu\n", v & 0xFFu, (unsigned long long)u >> 12);
+    printf("%d %d %d\n", (int)(1 << 30), -7 >> 1, (int)(u & 0x7f));
+    return 0;
+}

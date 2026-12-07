@@ -107,6 +107,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake make gcc binutils texinfo perl pkgconf python3
 
+      # 门禁目标 `fast` / `check-all-c6c` 现在含 `wasmcheck`，而该 target 带
+      # C6_WASM_REQUIRED=1：缺 node 时它是**红**的（不静默 SKIP）。本 job 的两步
+      # ctest（`-L c6c` 会选中 c6c-wasmcheck，c6c-check-all 又会建 check-all-c6c）
+      # 都会走到它，所以 runner 上必须真有 node。用 setup-node 而非 apt 的 nodejs：
+      # 版本可钉，避免发行版自带的老 node 缺 WebAssembly JS API。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Node 版本（wasmcheck 的宿主运行时）
+        run: node --version
+
       # c6c 是 CMake 里的 `c6c` 目标（`cmake/C6C.cmake`），stage0 = 宿主 cc，
       # `cmake --build build` 就会编出 c6c/build/c6c；不依赖任何 tcc 产物。
       - name: Configure and build (c6 + c6c)
@@ -134,6 +146,67 @@ jobs:
       - name: 性能与内存门槛（runner 抖动大，仅参考）
         continue-on-error: true
         run: ctest --test-dir build -L perf --output-on-failure
+
+  # -------------------------------------------------------------------------
+  # wasm32 直出后端：`c6c --target=wasm32` 自己编码 .c6wasm 二进制，不经
+  # clang / LLVM / emcc；node 只当宿主运行模块。因此这里**不装** clang 或
+  # emscripten，只装 node。
+  #
+  # 门禁口径见 c6c/tests/wasmcheck.sh 头注释：每个用例先验结构契约（导入恰为
+  # linux.syscall、导出 _start/memory/__indirect_function_table、memory ≥256 页），
+  # 再在 node 宿主里真跑，stdout 与退出码和 native `c6c -run` 逐字节比。
+  # C6_WASM_REQUIRED=1 让"缺 node"硬失败，绝不静默跳过。
+  # -------------------------------------------------------------------------
+  wasm32:
+    name: wasm32 (c6c 直出 .c6wasm + node 宿主)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake make gcc binutils
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Configure and build c6c
+        run: |
+          cmake -S . -B build -DC6_ENABLE_TCC=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target c6c --parallel "$(nproc)"
+          ls -l c6c/build/c6c
+          node --version
+
+      # 先走 CTest：顺带验证 CMake 接线本身（c6c-wasmcheck 注册在
+      # cmake/C6CGate.cmake，label c6c；BUILD_TESTING 由顶层 include(CTest)
+      # 默认 ON，所以这里不用显式 -DBUILD_TESTING=ON）。再直跑脚本：它的
+      # 每条 PASS 行比 CTest 的汇总更细，红的时候不用回头捞日志。
+      - name: wasm32 直出门禁（CTest 入口，验 CMake 接线）
+        env:
+          C6_WASM_REQUIRED: '1'
+        run: ctest --test-dir build -R '^c6c-wasmcheck$' --output-on-failure
+
+      - name: wasm32 直出门禁（直跑脚本，逐条 PASS/FAIL）
+        env:
+          C6_WASM_REQUIRED: '1'
+        run: bash c6c/tests/wasmcheck.sh
+
+      # 负例自检：证明上面两步不是空转。缺 node 且 C6_WASM_REQUIRED=1 时脚本
+      # **必须**失败（exit 1）；它若成功，说明门禁会静默跳过，本步要红。
+      # 不能写 `sh ...; test $? -ne 0`：GitHub 的 run 是 `bash -e`，前一条失败会
+      # 直接终止本步（实测 exit=1），反而把"应当失败"变成"步骤失败"。
+      - name: 负例自检（缺 node 时门禁必须红）
+        run: |
+          if NODE=/nonexistent/node C6_WASM_REQUIRED=1 bash c6c/tests/wasmcheck.sh; then
+            echo "::error::缺 node 时 wasmcheck 竟然退出 0：门禁是空转的"
+            exit 1
+          fi
+          echo "负例自检通过：缺 node 时 wasmcheck 确实失败（非 0 退出）"
 
   # -------------------------------------------------------------------------
   # Linux 内核编译：独立 job，只调度 CTest 用例 c6c-kernelvmlinux。
@@ -219,6 +292,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake make gcc binutils python3
+
+      # 与上面的 c6c job 同因：`ctest -L c6c` 里的 c6c-wasmcheck 与
+      # c6c-check-all（建 check-all-c6c → DEPENDS wasmcheck）都带
+      # C6_WASM_REQUIRED=1，runner 上没有 node 就会红。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Node 版本（wasmcheck 的宿主运行时）
+        run: node --version
 
       - name: Configure and build without tcc
         run: |

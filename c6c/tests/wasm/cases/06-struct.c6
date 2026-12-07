@@ -1,0 +1,40 @@
+/* struct / 数组 / slice 的传参与返回。 */
+#include <stdio.h>
+
+struct Pair { int a; int b; };
+
+static struct Pair mk(int a, int b)
+{
+    struct Pair p = { a, b };
+    return p;
+}
+
+static struct Pair add(struct Pair p, struct Pair q)
+{
+    return mk(p.a + q.a, p.b + q.b);
+}
+
+static int[:] tail(int[:] s)
+{
+    return s[1:];
+}
+
+static int sum(int[:] s)
+{
+    int i = 0;
+    int t = 0;
+
+    for (i = 0; i < (int)s.len; i++)
+        t += s[i];
+    return t;
+}
+
+int main(void)
+{
+    int a[5] = { 1, 2, 3, 4, 5 };
+    struct Pair p = add(mk(1, 2), mk(10, 20));
+    int[:] t = tail(a);
+
+    printf("%d %d %d %d %d\n", p.a, p.b, sum(a), (int)t.len, t[0]);
+    return 0;
+}

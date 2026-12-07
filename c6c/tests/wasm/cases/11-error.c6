@@ -1,0 +1,18 @@
+/* 错误路径：open 不存在 -> 负值 + errno（ENOENT），走分支而不是 trap。 */
+#include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+
+int main(void)
+{
+    int fd = open("no-such-file-here.tmp", O_RDONLY, 0);
+
+    if (fd < 0) {
+        printf("open-failed fd=%d errno=%d\n", fd, errno);
+        return 7;
+    }
+    close(fd);
+    printf("open-unexpected=%d\n", fd);
+    return 0;
+}

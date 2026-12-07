@@ -1,0 +1,20 @@
+/* 指针与 memcpy / memset / memmove。 */
+#include <stdio.h>
+#include <string.h>
+
+int main(void)
+{
+    char a[16] = { 0 };
+    char b[16] = { 0 };
+    int i = 0;
+    int s = 0;
+
+    memset(a, 'x', sizeof a - 1);
+    memcpy(b, a, sizeof a);
+    memmove(b + 2, b, 5);
+    for (i = 0; i < 12; i++)
+        s += b[i];
+    printf("%s %d %d\n", b, (int)strlen(b), s);
+    printf("%d %d\n", memcmp(a, b, 5) != 0, (int)(strchr(a, 'x') - a));
+    return 0;
+}
