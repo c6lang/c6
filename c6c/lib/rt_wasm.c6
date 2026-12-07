@@ -24,6 +24,9 @@ long __c6_wasm_syscall6(long nr, long a0, long a1, long a2, long a3, long a4,
 long __c6_wasm_grow(long pages);
 long __c6_wasm_memsize(void);
 void __c6_wasm_trap(long code);
+/* 数据段 + BSS 之后的第一个空闲地址（收尾时发出去的 `__heap_base` 全局量，
+ * 后端按名字识别，见 src/wasm.c6 的 WB_HEAP）。 */
+long __c6_wasm_heapbase(void);
 
 /* ---------- 汇编跳板的 wasm 替身 ----------
  * 语义按 src/asmblob.c6 里的机器码逐条对照，返回值的口径一个不少：
@@ -176,18 +179,18 @@ static void c6c_wasm_trap_diag(const char *msg, long code)
  * wasm 宿主没有 brk/mmap 的内核实现（§3.7 只收录了 syscall 子集），这一段自己
  * 管线性内存。三块地址空间按 §3.2 的图分工，互不相交：
  *
- *   0x00000  64 KiB 空洞（后端留的 null 页，越界必 trap）
- *   0x10000  数据段镜像
- *   ...      堆 ->（本文件）从 memsize/4 起往上涨，到"初始内存顶端 - 256KiB"
- *   ...      栈 <-（后端 $sp 的初值）从初始内存顶端往下长
+ *   0x00000  4 MiB 空洞（后端留的 null 页，越界必 trap）
+ *   0x400130 数据段镜像（= ELF_BASE_VA + ELF_HDR，和原生地址逐字节一致）
+ *   0x500130 BSS（数据镜像预留 1 MiB 之后的固定地址，见 wasm.c6 的说明）
+ *   ...      堆 ->（本文件）从 `__heap_base` 起往上涨，到"初始内存顶端 - 256KiB"
+ *   16 MiB   栈 <-（后端 $sp 的初值）从初始内存顶端往下长
  *   [当前内存顶端, ...)  memory.grow 新加的页：匿名 mmap 从这里划
  *
  * 为什么堆停在"初始顶端 - 256KiB"：栈是从**初始**顶端往下长的，而 memory.grow
  * 只会往当前顶端**之上**加页，所以堆一旦越过那 256KiB 的预留就一定会踩栈
  * （想让堆用满 §3.2 的 64MiB max，得先把栈搬到可迁移的位置，那是 P4 的布局
- * 改动）。初值取 memsize/4 而不是 __heap_base：__heap_base 要 P1 的后端才会发
- * 这个符号，现在引用它就是链接期"未定义符号"；等 §3.5 的数据段定下来，把
- * c6c_wasm_heap_base() 的实现换成 `(long)&__heap_base` 一行即可。
+ * 改动）。起点必须用后端发的 `__heap_base` 全局量（数据段 + BSS 之后），
+ * 见下面 c6c_wasm_heap_base() 的注释。
  *
  * 为什么 malloc 不用改：它本来就是"brk(0) 问堆顶、brk(cur+want) 要内存、
  * 拿回来的 got < cur+need 就 OOM"，这一段把 12 号（brk）在垫片里拦下来自己
@@ -205,10 +208,20 @@ static long c6c_wasm_align16(long v)
     return (v + 15L) & ~15L;
 }
 
-/* 堆的起点。P1 有 __heap_base 之后改这一处就够。 */
+/* 堆的起点 = `__heap_base`（数据段 + BSS 之后）。
+ *
+ * **不能**再用 "内存顶端/4"：初始内存顶端的 1/4 正好是 4 MiB = ELF_BASE_VA，
+ * 也就是数据镜像的起点，堆的第一块内存会和数据段重叠——任何一次
+ * `malloc` + 写入都会把全局量和字符串字面量抹掉（printf 的 `%d` 打出 NUL、
+ * 静态表读到垃圾）。async 的任务块是运行期 malloc 的，所以这条必须正。 */
 static long c6c_wasm_heap_base(long top)
 {
-    return c6c_wasm_align16(top / 4L);
+    long b = __c6_wasm_heapbase();
+
+    (void)top;
+    if (b <= 0)
+        return c6c_wasm_align16(top / 4L);   /* 兜底：理论上到不了 */
+    return c6c_wasm_align16(b);
 }
 
 static void c6c_wasm_heap_setup(void)

@@ -46,8 +46,22 @@
  * （`wasm_data_va` = 同一个式子）也自动一致。
  *
  * 代价：低 4 MiB 是空洞（只声明不写，线性内存是零填的，不占宿主内存），
- * 连带 null 解引用必然 trap。 */
+ * 连带 null 解引用必然 trap。
+ *
+ * BSS 呢？它没有文件内容，地址只由 `bss_off` 定。可是"数据段多大"要等所有
+ * 函数都发完（字符串字面量、浮点常量一路往数据段里加）才知道，而函数体里
+ * `&某个 bss 全局` 是**发射函数的时候**就要写死的常量。所以 BSS 不能紧跟在
+ * 数据段后面——那样每个函数的 BSS 地址都得事后回填，早发的那批算出来是
+ * "数据段长 0 字节"，地址全落在数据镜像里，**BSS 和数据重叠**：谁后写谁赢。
+ * 踩过：gc_demo 第 2 节的 `r->parent = root` 让 `__c6_co_unwind_flag` 里
+ * 冒出个堆指针，后面每个 async 任务体一恢复就看到"正在回卷"，直接跑清理
+ * 返回，body 一行都没执行。
+ *
+ * 正解：给数据镜像预留 `WASM_DATA_RESERVE` 字节，BSS 固定落在预留区之后。
+ * 两边的地址都与"当前数据段多大"无关，发射顺序就无所谓了；堆起点在收尾时
+ * 按两者末尾取大者算（那时数据段大小已知）。 */
 #define WASM_DATA_BASE    (ELF_BASE_VA + ELF_HDR)
+#define WASM_DATA_RESERVE 0x00100000u   /* 数据镜像预留 1 MiB，BSS 从这之后开始 */
 #define WASM_TABLE_SLOTS  4096u         /* 表槽数（槽 0 留给空指针） */
 #define WASM_TABLE_BASE   1u            /* 第一个函数从槽 1 开始 */
 #define WASM_NARGS        12            /* 内部统一签名 (i64 × 12) -> i64 */
@@ -67,6 +81,11 @@
 
 /* 全局量下标（不导出） */
 #define WG_SP 0u
+/* 第 2 个全局量是收尾时发出去的 `__heap_base`（导出）：数据段 + BSS 之后的
+ * 第一个空闲地址。运行库的 brk 垫片要按它定堆的起点——早先垫片用
+ * "内存顶端/4"（= 4 MiB = ELF_BASE_VA）当堆起点，会和数据镜像**重叠**，
+ * 任何一次 malloc + 写入都会把数据段（全局量、字符串字面量）抹掉。 */
+#define WG_HEAPBASE 1u
 
 /* 局部量下标：0..11 是形参，之后按 locals 声明顺序排 */
 #define WL_PARAM(k)  ((k))
@@ -414,9 +433,10 @@ static u32 wasm_align16(u32 v)
     return (v + 15u) & 0xFFFFFFF0u;
 }
 
+/* BSS 起点：固定地址，不依赖数据段大小（见上面的说明） */
 static u32 wasm_bss_base(void)
 {
-    return WASM_DATA_BASE + wasm_align16(wasm_data_bytes());
+    return WASM_DATA_BASE + WASM_DATA_RESERVE;
 }
 
 /* 数据符号的线性地址（off 是文件偏移） */
@@ -471,6 +491,8 @@ typedef struct WEmit {
     WBuf *b;            /* 函数体缓冲（含 locals 声明） */
     IrFn *f;
     u8 *need;           /* 每个 vreg 是否要"写穿"到内存槽（地址被取过的槽/形参） */
+    int memv;           /* 1 = vreg 全住帧内存（async 任务体：要跨挂起点活着。
+                         * wasm 局部量每次恢复都是新的，帧内存在任务块里） */
     u32 frame;          /* 本函数帧大小 */
     u32 nseg;           /* 标签个数（= 分发块个数） */
     u32 depth;          /* 当前位置回 $dispatch 的相对深度（按段算好） */
@@ -548,7 +570,7 @@ static void we_setv(WEmit *e, u32 v)
         return;
     }
     w_lset(e->b, WL_VREG(v));
-    if (e->need && e->need[v]) {
+    if (e->memv || (e->need && e->need[v])) {
         w_slot_addr_i32(e, v);
         w_lget(e->b, WL_VREG(v));
         w_store(e->b, 8);
@@ -560,6 +582,12 @@ static void we_getv(WEmit *e, u32 v)
     if (v >= e->f->nvreg) {
         wasm_err("wasm32: 读 vreg %u 越界（nvreg=%u）", v, e->f->nvreg);
         w_i64c(e->b, 0);
+        return;
+    }
+    if (e->memv) {
+        /* 任务体：vreg 全住帧内存（wasm 局部量跨不过挂起点） */
+        w_slot_addr_i32(e, v);
+        w_load(e->b, 8, 0);
         return;
     }
     w_lget(e->b, WL_VREG(v));
@@ -652,6 +680,7 @@ static void w_f64_out(WBuf *b) { wb_u8(b, 0xBD); }                  /* f64 → *
 #define WB_GROW    2u
 #define WB_MEMSIZE 3u
 #define WB_TRAP    4u
+#define WB_HEAP    5u
 
 static u32 wasm_builtin(u32 sym)
 {
@@ -668,6 +697,8 @@ static u32 wasm_builtin(u32 sym)
         return WB_MEMSIZE;
     if (strcmp(nm, "__c6_wasm_trap") == 0)
         return WB_TRAP;
+    if (strcmp(nm, "__c6_wasm_heapbase") == 0)
+        return WB_HEAP;
     return 0;
 }
 
@@ -1484,6 +1515,13 @@ static int we_op(WEmit *e, u32 img_fn, IrOp *o)
                 we_setv(e, o->dst);
                 return 0;
             }
+            if (bi == WB_HEAP) {
+                /* `__heap_base`：收尾发出去的那个不可变 i32 全局量 */
+                w_gget(b, WG_HEAPBASE);
+                w_op(b, 0xAD);              /* i64.extend_i32_u */
+                we_setv(e, o->dst);
+                return 0;
+            }
             /* WB_TRAP：先 write(2) 的活由运行库自己做，这里只负责 trap */
             w_op(b, 0x00);                  /* unreachable */
             return 1;
@@ -1550,7 +1588,59 @@ static u32 wasm_append_body(WBuf *b, u32 ty)
     return WASM_NFN++;
 }
 
-static void wasm_emit_fn(IrFn *f, u32 func_sym)
+/* ---------- async 任务体：序言 / 恢复分发 / wrapper ----------
+ * 权威口径见 docs/design/c6c-async-state-machine-design.md §2.2-§2.3。
+ *
+ * 前端把每个 `async T f(...)` 拆成 wrapper + body：对外符号 `f` 是 wrapper
+ * （原签名 + 末尾隐藏 `long run`，返回任务句柄），真正的函数体是隐藏符号
+ * `f$body`，ABI 是 `(void *task, void *frame, long resume)`。帧不住在调用栈上、
+ * 住在任务块里（`__c6_co_new2` 一次分配 C6Co + task + frame）。所以任务体和
+ * 普通函数有三处不同，全部在本文件里落地：
+ *
+ *   1. 序言不占栈：$sp 不动，$fp = 第二个实参（运行期给的帧顶），槽 0..3 =
+ *      task / frame / resume / 进入时的 $sp（与 x64.c6 的 async 序言逐字节
+ *      一致）；用户局部量从槽 4 起。局部量在 wasm 里本来是"栈上帧 + wasm
+ *      局部量"两套，这里帧换成任务块，前端访问局部量走的还是
+ *      `IR_ADDR 槽 + LOAD/STORE`，所以挂起/恢复之后读到的仍然是任务块里的值。
+ *   2. resume != 0 时不从头跑，直接派发到恢复站点——等价于 x64 序言末尾的
+ *      `test rdx,rdx; jne Ldispatch`。这里复用同一套 $pc + br_table 机制：
+ *      把 $pc 设成分发标签号再落进分发循环，**不**按普通函数那样落进第一个
+ *      标签（那会把参数绑定/gate 重跑一遍，恢复站点全丢）。
+ *   3. 尾声 $sp = 进入时的值。任务体没动过 $sp（帧在堆上），这一条只是沿用
+ *      we_ret 的通用口径。
+ *
+ * 帧大小与 native 同口径 `16*(nvreg+8+2)`（parse_toplevel.c6 就是这么算的），
+ * wrapper 把它交给运行期，运行期按它划 [frame_base, frame_base+fsz)、
+ * $fp = frame_base+fsz，于是槽 n 的地址 `$fp-16*(n+1)` 与 x64 完全一致。 */
+#define WASM_ASYNC_RSV 4u       /* 槽 0=task 1=frame 2=resume 3=进入时的 $sp */
+
+static u32 wasm_async_fsz(u32 nvreg)
+{
+    return 16u * (nvreg + 8u + 2u);
+}
+
+/* 原函数的形参个数。任务体自己没有形参：创建者按原顺序把实参写进 env 块，
+ * body 的形参绑定循环里**每个形参一条** `__c6_co_arg2(task)` + `load [env+8*i]`
+ * （parse_toplevel.c6）。数这个调用的条数就是个数——body 别处不会再调它。 */
+static u32 wasm_async_nparams(IrFn *f)
+{
+    u32 i = 0;
+    u32 n = 0;
+
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+
+        if (o->op != IR_CALL || o->imm >= X64.nsym || !X64.sym[o->imm].name)
+            continue;
+        if (strcmp(X64.sym[o->imm].name, "__c6_co_arg2") == 0)
+            n++;
+    }
+    return n;
+}
+
+static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async);
+
+static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
 {
     /* c6 的局部变量必须有初始化式（自举时 stage2 会在这里报错），所以这里
      * 一律写 `= {0}`；字段随后在 prologue 段里逐个赋值。 */
@@ -1574,11 +1664,6 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym)
 
     if (!f || WASM_ERR)
         return;
-    if (f->is_async_body) {
-        wasm_err("wasm32 后端（P0）不支持 async 任务体 `%s`："
-                 "async 帧要到 P2 才有", f->name ? f->name : "?");
-        return;
-    }
     if (func_sym != 0xFFFFFFFFu) {
         if (!wasm_symo_need(func_sym))
             return;
@@ -1721,6 +1806,7 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym)
 
     e.b = b;
     e.f = f;
+    e.memv = is_async;
     /* 帧底保留区：至少 WASM_FRAME_EXTRA（144），有溢出实参时按
      * 16 + (argmax-6)*8 抬（第 7 个实参落在 $sp+16） */
     if (argmax > WASM_ARG_OVER) {
@@ -1729,7 +1815,13 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym)
         if (need > fextra)
             fextra = (need + 15u) & 0xFFFFFFF0u;
     }
-    e.frame = 16u * nvreg + fextra;
+    /* 帧大小。async 任务体的帧就是运行期按 fsz 划的那一块（wrapper 把同一个
+     * 数交给 __c6_co_new2），这里用它做 IR_ADDR 的边界检查；$sp 不动，所以
+     * 溢出实参区仍然落在调度栈上（caller 的 $sp+16 起），不需要帧底保留区。 */
+    if (is_async)
+        e.frame = wasm_async_fsz(nvreg);
+    else
+        e.frame = 16u * nvreg + fextra;
     e.nseg = nseg;
     e.lt = WL_VREG(nvreg);
     e.li = e.lt + WASM_SCR_I64;
@@ -1743,15 +1835,43 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym)
     wb_leb(b, WASM_SCR_I32);
     wb_u8(b, WV_I32);
 
-    /* --- 序言：$entry = $sp; $sp = $entry - frame; $fp = $entry --- */
+    /* --- 序言：$entry = $sp; $sp = $entry - frame; $fp = $entry ---
+     * async 任务体反过来：帧在任务块里，$sp 一个字节都不动，$fp 来自实参 1；
+     * 槽 0..3 由序言直接落进任务帧（与 x64 的 async 序言同一张槽表）。 */
     w_gget(b, WG_SP);
     w_lset(b, WL_ENTRY);
-    w_lget(b, WL_ENTRY);
-    w_i32c(b, (i32)e.frame);
-    w_op(b, 0x6B);                      /* i32.sub */
-    w_gset(b, WG_SP);
-    w_lget(b, WL_ENTRY);
-    w_lset(b, WL_FP);
+    if (is_async) {
+        w_lget(b, WL_PARAM(1));         /* frame（任务块里的帧顶） */
+        w_op(b, 0xA7);                  /* i32.wrap_i64 */
+        w_lset(b, WL_FP);
+        for (k = 0; k < WASM_ASYNC_RSV; k++) {
+            /* 槽 k = 第 k 个实参；槽 3 是"进入体时的 $sp"（尾声要用）。
+             * 内存槽和 wasm 局部量都要有值：前端读 task 走的是
+             * `IR_ADDR slot0 + LOAD`，分发里读 resume 走的是 `IR_ADDR slot2`。 */
+            w_slot_addr_i32(&e, k);
+            if (k < 3)
+                w_lget(b, WL_PARAM(k));
+            else {
+                w_lget(b, WL_ENTRY);
+                w_op(b, 0xAD);          /* i64.extend_i32_u */
+            }
+            w_store(b, 8);
+            if (k < 3)
+                w_lget(b, WL_PARAM(k));
+            else {
+                w_lget(b, WL_ENTRY);
+                w_op(b, 0xAD);
+            }
+            w_lset(b, WL_VREG(k));
+        }
+    } else {
+        w_lget(b, WL_ENTRY);
+        w_i32c(b, (i32)e.frame);
+        w_op(b, 0x6B);                      /* i32.sub */
+        w_gset(b, WG_SP);
+        w_lget(b, WL_ENTRY);
+        w_lset(b, WL_FP);
+    }
 
     /* --- 形参落槽：内存槽 + 对应的 wasm 局部量都要有值 --- */
     for (k = 0; k < f->nparams; k++) {
@@ -1795,21 +1915,60 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym)
 
     /* --- $pc 初值 = 文件顺序上的第一个标签 ---
      * 必须先于序言段发出去：序言段里如果有 IR_BR/IR_JMP（少见但合法），
-     * 它只负责把 $pc 写好，然后"落进分发循环"就等价于跳转。 */
+     * 它只负责把 $pc 写好，然后"落进分发循环"就等价于跳转。
+     * async 任务体：resume != 0 就把 $pc 指到恢复分发标签（x64 序言末尾那条
+     * `jne Ldispatch` 的等价物），否则照常从第一个标签开始跑（参数绑定 +
+     * gate 只在 state 0 走一次）。 */
     if (nseg > 0) {
         first_lbl = bid[0];
-        w_i32c(b, (i32)first_lbl);
-        w_lset(b, WL_PC);
+        if (is_async) {
+            if (f->async_dispatch >= nseg) {
+                wasm_err("wasm32: async 任务体 `%s` 的恢复分发标签 %u 越界"
+                         "（nseg=%u）：恢复入口会跳飞",
+                         f->name ? f->name : "?", f->async_dispatch, nseg);
+            }
+            w_lget(b, WL_PARAM(2));     /* resume */
+            w_i64c(b, 0);
+            w_op(b, 0x52);              /* i64.ne → i32 */
+            wb_u8(b, 0x04);             /* if (result i32) */
+            wb_u8(b, WV_I32);
+            w_i32c(b, (i32)f->async_dispatch);
+            wb_u8(b, 0x05);             /* else */
+            w_i32c(b, (i32)first_lbl);
+            wb_u8(b, 0x0B);             /* end if */
+            w_lset(b, WL_PC);
+        } else {
+            w_i32c(b, (i32)first_lbl);
+            w_lset(b, WL_PC);
+        }
+    } else if (is_async && !WASM_ERR) {
+        /* 任务体一个标签都没有 = 没有恢复站点：挂起就再也回不来，恢复入口
+         * 也无处可派发。宁可不生成，也不留一个"能编但恢复不了"的模块。 */
+        wasm_err("wasm32: async 任务体 `%s` 没有恢复站点（标签数为 0），"
+                 "无法生成恢复分发", f->name ? f->name : "?");
     }
 
     /* --- 第一个标签之前的"序言段" ---
      * 这里没有分发循环可以 br，所以 e.noloop=1：IR_BR/IR_JMP 只写 $pc，
      * 由调用处自然落进下面的 loop 完成派发。一旦本段已经终结，后面的 op
-     * 在 IR 语义上就是死代码，直接不发（否则会在运行期真的执行）。 */
+     * 在 IR 语义上就是死代码，直接不发（否则会在运行期真的执行）。
+     *
+     * async 任务体：这一段的 op 是**只跑一次**的（形参从 env 搬进槽、起点
+     * 闸门 gate2），恢复调用必须整段跳过去。x64 侧是序言末尾那条
+     * `test rdx,rdx; jne Ldispatch` 一跳到分发就跳过了它；wasm 这边序言段
+     * 是直接发在 loop 前面的（$pc 只是写变量，不会真的跳），所以必须用
+     * 一个 `if (resume == 0) { … }` 把它裹起来，否则恢复调用会重新过一遍
+     * 闸门 → 又挂起 → 泵空转（踩过：任务永远跑不到体里）。 */
     e.noloop = 1;
     e.depth = 0;
     e.na = 0;
     term = 0;
+    if (is_async) {
+        w_lget(b, WL_PARAM(2));         /* resume */
+        w_op(b, 0x50);                  /* i64.eqz → i32 */
+        wb_u8(b, 0x04);                 /* if */
+        wb_u8(b, WT_EMPTY);
+    }
     for (i = 0; i < f->n; i++) {
         IrOp *o = &f->ops[i];
 
@@ -1819,6 +1978,8 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym)
         if (WASM_ERR || term)
             break;
     }
+    if (is_async)
+        wb_u8(b, 0x0B);                 /* end if（序言段只跑一次） */
     if (!WASM_ERR && nseg > 0) {
         e.noloop = 0;
         w_op(b, 0x03);                  /* loop $dispatch */
@@ -1827,7 +1988,9 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym)
             w_op(b, 0x02);
             wb_u8(b, WT_EMPTY);
         }
-        /* br_table：index = $pc，目标深度 = 标签号（l0 在最内层 = 深度 0） */
+        /* br_table：index = $pc = 标签号，目标深度 = 标签号。
+         * 段是**按标签号**发的（第 k 段 = 标签 k 的代码，见下面循环里的
+         * `sid = segof[k]`），和 IR 里 IR_LABEL 的出现顺序无关。 */
         w_lget(b, WL_PC);
         wb_u8(b, 0x0E);                 /* br_table */
         wb_leb(b, nseg);
@@ -1907,6 +2070,182 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym)
     free(bound);
     free(bid);
     free(segof);
+}
+
+/* ---------- async：wrapper（对外符号 f）+ 任务体（f$body） ----------
+ *
+ * 与 native 的 async_emit_wrapper（parse_toplevel.c6）逐句同形，只是最后交给
+ * wasm 后端而不是 x64_compile：
+ *
+ *   env = malloc(8*n);  env[i] = p_i;            // 实参块，8 字节/项
+ *   h = __c6_co_new2(f$body, tsize, fsz, env, run, val_off);
+ *   return __c6_co_launch2(h);                   // 同步跑 body 到 gate/挂起点
+ *
+ * tsize/fsz/val_off 只有任务体发完才知道，所以 wrapper 在 body 之后发。
+ * 形参个数在 body 的 IR 里数出来（见 wasm_async_nparams）；tty/voff 用前端
+ * 留在 CUR_TASK_TY / CUR_TASK_VAL_OFF 里的同一份值——pa_func_def 里那个
+ * "wasm 模式直接 return" 的分支正好还在它们的作用域内。 */
+static void wasm_async_wrapper(u32 fn_sym, u32 body_sym, u32 n, u32 tsize,
+                               u32 fsz, u32 voff)
+{
+    u32 i = 0;
+    u32 env = 0;
+    u32 runv = 0;
+    u32 h = 0;
+    u32 t = 0;
+    u32 c = 0;
+
+    if (n > 15) {
+        /* 内部签名 12 个 i64 形参 + 溢出区，前端形参上限 16；wrapper 还多一个
+         * 隐藏的 run。到不了这里，真到了就是前端契约变了。 */
+        wasm_err("wasm32: async 函数 `%s` 有 %u 个形参，wrapper 装不下（上限 15）",
+                 wasm_sym_name(fn_sym), n);
+        return;
+    }
+    irfn_reset(&FN, wasm_sym_name(fn_sym));
+    cv_next();
+    FN.is_variadic = 0;
+    /* 形参槽：wasm 的普通函数序言按 f->params 把 WL_PARAM(k) 落进槽 k */
+    for (i = 0; i < n; i++)
+        FN.params[FN.nparams++] = irfn_vreg(&FN);
+    runv = irfn_vreg(&FN);              /* 末尾隐藏的 `long run` */
+    FN.params[FN.nparams++] = runv;
+    /* env 块：n 个 8 字节项。n == 0 时是空指针（body 不会去取）。 */
+    env = irfn_vreg(&FN);
+    if (n) {
+        u32 msz = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_CONST, IRT_U64, msz, 0, 0, 0, 8u * n);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, msz, 0, 0, 0);
+        irfn_push(&FN, IR_CALL, IRT_PTR, env, 0, 0, 0,
+                  x64_sym(&X64, "malloc"));
+        FN.ops[FN.n - 1].narg = 1;
+    } else {
+        irfn_push(&FN, IR_CONST, IRT_U64, env, 0, 0, 0, 0);
+    }
+    for (i = 0; i < n; i++) {
+        u32 sa = irfn_vreg(&FN);
+        u32 sv = irfn_vreg(&FN);
+
+        /* 形参在 ABI 里已经是 8 字节一格，原样 8 字节搬进 env 就是 body 要的值 */
+        irfn_push(&FN, IR_ADDR, IRT_PTR, sa, 0, 0, 0, X64_SLOT(FN.params[i]));
+        irfn_push(&FN, IR_LOAD, IRT_PTR, sv, sa, 0, 0, 0);
+        irfn_push(&FN, IR_STORE, IRT_U64, gen_addr_off(env, 8u * i), sv, 0, 0, 0);
+    }
+    {
+        u32 ra = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, ra, 0, 0, 0, X64_SLOT(runv));
+        irfn_push(&FN, IR_LOAD, IRT_PTR, runv, ra, 0, 0, 0);
+    }
+    {
+        u32 fv = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, fv, 0, 0, 0, body_sym);
+        FN.ops[FN.n - 1].flags = 2;     /* 代码符号：wasm 侧填表下标 */
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, fv, 0, 0, 0);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, tsize);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 1);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, fsz);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 2);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, env, 0, 0, 3);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, runv, 0, 0, 4);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, voff);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 5);
+        h = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_PTR, h, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_new2"));
+        FN.ops[FN.n - 1].narg = 6;
+    }
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, h, 0, 0, 0);
+    t = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_PTR, t, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_launch2"));
+    FN.ops[FN.n - 1].narg = 1;
+    irfn_push(&FN, IR_RET, IRT_PTR, 0, t, 0, 0, 0);
+    ir_optimize(&FN);
+    wasm_emit_fn2(&FN, fn_sym, 0);
+}
+
+/* async 函数定义的总入口：先发任务体（隐藏符号），再发 wrapper（对外符号）。
+ *
+ * 两件事顺序有讲究：wrapper 里的 `IR_ADDR body_sym` 是**表下标**，收尾时按
+ * "符号 → 已发射序号" 回填，所以 body 必须先登记；反过来，body 的帧大小
+ * （fsz）要在 wrapper 的实参里定死，所以 fsz 在发 body 之前就算好。 */
+/* 任务结构类型（wrapper 的 tsize 从这里来）。pa_func_def 在解析体**之前**
+ * 就把它记进 CUR_TASK_TY，但"嵌套函数字面量的发射会把 CUR_TASK_TY 之类清掉"
+ * （见 parse_toplevel.c6 开头那条注释）：被清掉时值是 0，退到 TASK_TY 表尾
+ * ——任务结构只在 async 定义处合成，嵌套的普通函数不会往里加，所以表尾还是
+ * 当前这个。两边都拿不到就报错：tsize 偏小会让任务帧压在 val 上，是"能编但
+ * 跑起来错"的那一类。 */
+static u32 wasm_task_ty(void)
+{
+    if (CUR_TASK_TY)
+        return CUR_TASK_TY;
+    if (NTASKTY && NTASKTY <= TASK_TY_MAX)
+        return TASK_TY[NTASKTY - 1];
+    return 0;
+}
+
+static void wasm_async_fn(IrFn *f, u32 func_sym)
+{
+    u32 body_sym = CUR_BODY_SYM;
+    u32 nvreg = f->nvreg ? f->nvreg : 1;
+    u32 n = 0;
+    u32 tsize = 0;
+    u32 tty = 0;
+    u32 voff = CUR_TASK_VAL_OFF;
+
+    if (WASM_ERR)
+        return;
+    if (!body_sym || body_sym == func_sym || body_sym == 0xFFFFFFFFu) {
+        /* 前端没按契约建 `f$body`：绝不能把任务体按对外符号发出去（调用方会
+         * 按普通函数调它，ABI 差三个隐藏实参，跑起来是静默错），报错退出。 */
+        wasm_err("wasm32: async 任务体 `%s` 找不到隐藏符号（前端契约变了），"
+                 "拒绝按普通函数发射", f->name ? f->name : "?");
+        return;
+    }
+    wasm_emit_fn2(f, body_sym, 1);
+    if (WASM_ERR)
+        return;
+    n = wasm_async_nparams(f);
+    tty = wasm_task_ty();
+    if (!tty) {
+        wasm_err("wasm32: async 任务体 `%s` 定不出任务结构的 tsize，拒绝生成",
+                 f->name ? f->name : "?");
+        return;
+    }
+    tsize = ty_size(tty) ? ty_size(tty) : 8;
+    wasm_async_wrapper(func_sym, body_sym, n, tsize, wasm_async_fsz(nvreg), voff);
+}
+
+/* 后端的统一入口（parse_core.c6 的 pa_emit_fn 只认这个签名）。 */
+static void wasm_emit_fn(IrFn *f, u32 func_sym)
+{
+    if (!f || WASM_ERR)
+        return;
+    if (!f->is_async_body) {
+        wasm_emit_fn2(f, func_sym, 0);
+        return;
+    }
+    /* async 任务体：pa_func_def 的 wasm 分支走的是 `pa_emit_fn` 的早退
+     * （C99_MODE || llvm_mode() || wasm_mode() → pa_emit_fn → 这里），
+     * 到不了下面 native 那条 `async_body_dispatch(); …` 的路，所以恢复分发
+     * 得由后端自己补在体尾。补完必须重跑一遍 ir_optimize：pa_emit_fn 已经
+     * 优化过一遍，而分发是刚加进去的（native 路径同样是"先补分发再优化"）。
+     * 分发操作的是全局 FN（async_body_dispatch 只认它），所以只能对 &FN 用。 */
+    if (f != &FN) {
+        wasm_err("wasm32: async 任务体的发射入口不是全局 FN，拒绝生成");
+        return;
+    }
+    async_body_dispatch();
+    if (WASM_ERR)
+        return;
+    ir_optimize(f);
+    wasm_async_fn(f, func_sym);
 }
 
 /* ---------- 收尾：拼节 ---------- */
@@ -2220,6 +2559,12 @@ static int wasm_finish(const char *out)
             val += add;
             for (j = 0; j < 8; j++)
                 img[off + (u32)j] = (u8)((u64)val >> (8 * j));
+        }
+        if (wasm_data_bytes() > WASM_DATA_RESERVE) {
+            wasm_err("wasm32: 数据镜像 %u 字节，超过预留的 %u 字节",
+                     wasm_data_bytes(), WASM_DATA_RESERVE);
+            free(img);
+            return 1;
         }
         wb_init(&dt, DATA_IMG.n + 32u);
         wb_leb(&dt, 1);

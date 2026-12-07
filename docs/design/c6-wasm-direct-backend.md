@@ -59,34 +59,42 @@ x86-64 号子集）；c6os 的 `tools/x64lang/tests/preempt/guest-host.mjs` 与
 符号解析用**定宽占位 + finish 回填**：函数下标、类型下标、table slot 在发射时未知，
 写 5 字节「padded LEB」（高位全 1、末字节低位 0），`wasm_finish` 时改写真实值，长度不变。
 
-### 3.2 内存布局（固定，不随程序变化）
+### 3.2 内存布局（实现口径，2026-12 修订）
+
+**数据地址与 native 字节一致**是省掉数据重定位的关键：`WASM_DATA_BASE = ELF_BASE_VA + ELF_HDR`
+（= `0x400000 + ELF 头长度`），`DATA_IMG[i]` 就落在 `WASM_DATA_BASE + i`，前端写进 kpool/数据槽的
+原生 VA 因此不用翻（这也是为什么不能图省事把数据段挪到 0x10000）。
 
 ```
 0x0000_0000 ┌──────────────┐
-            │ 64 KiB 空洞   │  null 区（wasm 里可访问，见下方说明；native 是 SIGSEGV）
-0x0001_0000 ├──────────────┤ DATA_BASE：数据段镜像（DATA_IMG 原样，16 对齐）
-            │ 数据段        │
-            ├──────────────┤ HEAP_BASE = align16(DATA_BASE + DATA_IMG.n)
-            │ 堆 ↑          │ 运行库 bump/sbrk，用 memory.grow 扩；不与栈相交
+            │ 4 MiB 空洞     │  null / 小偏移区（wasm 里可读，见下方说明）
+0x0040_0078 ├──────────────┤ DATA_BASE = ELF_BASE_VA + ELF_HDR：数据镜像原样
+            │ 数据段（预留 1 MiB）│  超过 1 MiB 直接报错，不会静默覆盖 BSS
+0x0050_0078 ├──────────────┤ BSS_BASE = DATA_BASE + 1 MiB（固定，不随数据段大小变）
+            │ BSS           │  未初始化全局；地址在发射函数时就要写死，所以必须是固定值
+            ├──────────────┤ __heap_base = max(data_end, bss_end)（收尾时算，导出为全局量）
+            │ 堆 ↑          │  运行库 brk/bump，必要时 memory.grow；不与栈相交
             │              │
             │ 栈 ↓          │ $sp 从 STACK_TOP 向下长
-0x0100_0000 ├──────────────┤ STACK_TOP = initial memory 顶端
+0x0100_0000 ├──────────────┤ STACK_TOP = initial memory 顶端（256 页 = 16 MiB）
             │ 未提交（max） │
-0x0400_0000 └──────────────┘ max memory
+0x0400_0000 └──────────────┘ max memory（1024 页 = 64 MiB，与 c6os 清单示例的 memoryBytes 对齐）
 ```
 
-- initial = **256 页（16 MiB）**，max = **1024 页（64 MiB）**（与 c6os 清单示例的
-  `memoryBytes: 67108864` 对齐）。两者最终由 `--wasm-initial-memory` / `--wasm-max-memory`
-  覆盖（P3 再做，P0 固定值即可）。
-- 栈上限：堆顶不得进入 `STACK_TOP - 256 KiB`，否则 `sbrk` 返回 0（OOM 诊断走 runmtime）。
-- 全局：`$sp: i32`（可变，不导出）、`$heap_end: i32`（不导出）。
+- 堆起点**必须**用后端导出的 `__heap_base`（数据段与 BSS 的末尾），不能用"内存大小/4"：
+  16 MiB 的 1/4 正好是 4 MiB = 数据镜像起点，第一次 `malloc` 就会把全局量和字符串字面量抹掉
+  （这个坑真踩过：async 任务块是运行期 `malloc` 的，恢复点读到被覆盖的
+  `__c6_co_unwind_flag`，任务体一行都不执行）。运行库侧见 `lib/rt_wasm.c6` 的
+  `c6c_wasm_heap_base()`。
+- 栈上限：堆顶不得进入 `STACK_TOP - 256 KiB`，否则 `brk` 返回当前堆顶（`malloc` 判 OOM）。
+  想把堆用满 64 MiB 得先把栈搬到可迁移的位置（P4）。
+- 全局：`$sp: i32`（可变，不导出）、`__heap_base`（i32，导出，宿主可读）。
 
 表格里那条「null / 小偏移越界必 trap」**在 wasm32 上做不到**：线性内存偏移 0 是合法可访问的
 （没有任何保护页机制能把低地址设成不可读）。所以 wasm 下 `p = 0; *p` 读到 0、写就写进去，
 **不会 trap**，与 native 的 SIGSEGV 不同口径。这是平台的永久偏差，靠"用例不依赖 null 解引用"
-和 lint（`-Wnull-dereference` 之类）来兜，不要指望后端拦住。越出内存顶端才会 trap（宿主看到
+和 lint 来兜，不要指望后端拦住。越出内存顶端才会 trap（宿主看到
 `RuntimeError: unreachable`/out of bounds，`run-c6wasm.mjs` 退出码 3）。
-
 
 ### 3.3 函数签名与调用约定
 
