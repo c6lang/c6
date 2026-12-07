@@ -127,6 +127,16 @@ static u64 *LD_RELADD;
 static char LD_SONAME[256];
 static u32 LD_SONAMEOFF;
 
+/* `-Wl,-soname=NAME` / `-Wl,-soname,NAME`：-shared 的 SONAME 覆盖。main.c6
+ * 解析命令行后调这个 setter（它比 ld.c6 后 include，看不见下面的内部变量）。 */
+static char LD_SONAME_OPT[256];
+static void ld_set_soname(const char *n)
+{
+    LD_SONAME_OPT[0] = 0;
+    if (n && n[0])
+        snprintf(LD_SONAME_OPT, sizeof(LD_SONAME_OPT), "%s", n);
+}
+
 
 /* ---- 小工具：从映像里按小端读字段（不假设对齐，输入文件是任意字节流） ---- */
 static u16 ld_rd16(const u8 *p, u32 off) { return (u16)(p[off] | ((u16)p[off + 1] << 8)); }
@@ -186,6 +196,7 @@ typedef struct LdGSym {
     u8 defined;
     u8 used;                    /* 有没有被引用过（引用但没人定义 → 报错） */
     u64 size;                   /* st_size：objtool 要（pv_ops 的数组长度）*/
+    int so_lib;                 /* 从哪个 .so 输入解析来的（-1 = 不是） */
 } LdGSym;
 
 static LdObj LD_O[LD_MAXOBJ];
@@ -237,6 +248,7 @@ static u32 ld_gfind(const char *name, int create)
     memset(&LD_G[LD_NG], 0, sizeof(LdGSym));
     LD_G[LD_NG].name = name;
     LD_G[LD_NG].obj = -1;
+    LD_G[LD_NG].so_lib = -1;
     LD_G[LD_NG].bind = LD_STB_GLOBAL;
     return LD_NG++;
 }
@@ -359,6 +371,294 @@ static int ld_load(LdObj *o, const char *path)
         fprintf(stderr, "c6c: 内存不足（%s）\n", path);
         return 1;
     }
+    return 0;
+}
+
+/* ==================== `.so` 作为链接输入（消费端） ====================
+ *
+ * c6c 自己会产 ET_DYN（见 ld_dyn_plan / ld_write_exe_dyn），这里补的是**吃**
+ * 动态库：把一条 ET_DYN 输入当成"只提供符号定义"的东西，不合并它的段。
+ *
+ *   * 函数：仍然走既有 PLT —— `.rela.plt` 一条 R_X86_64_JUMP_SLOT，`.dynsym`
+ *     一条 UND FUNC，运行期由 ld.so 按 DT_NEEDED 里的 SONAME 去那个库解析；
+ *   * 数据：走 R_X86_64_COPY，拷贝长度取该库 `.dynsym` 里的 **st_size**
+ *     （查不到才退回 libc 的符号表 / 不小于 8）；
+ *   * DT_NEEDED：libc.so.6 恒有，之后按输入顺序补"真的用到了符号"的库的
+ *     SONAME（没有 SONAME 就用文件名 basename，不带目录），重名去重；
+ *   * 有 `.so` 输入时自动打开动态链接（等价 `-Wl,--dynamic`），不需要用户
+ *     再写 —— 不然就没 PLT/COPY 可用，符号永远解析不到。
+ *
+ * 只认**带节头表**的 .so（c6c 自己的产物满足）：符号名要走
+ * `.dynsym → .dynstr`，没有节头表就得去解析 `.dynamic` 的 DT_SYMTAB/DT_HASH，
+ * 收益不划算（DESIGN §5 明确划在界外）。
+ */
+#define LD_ET_DYN        3u
+#define LD_MAXSOLIB      32
+#define LD_SHT_STRTAB_   3u
+#define LD_SHT_DYNAMIC_  6u
+#define LD_SHT_DYNSYM_   11u
+#define LD_STT_NOTYPE_   0u
+#define LD_STT_OBJECT_   1u
+#define LD_STT_SECTION_  3u
+#define LD_STT_FILE_     4u
+
+typedef struct LdSoExp {
+    const char *name;
+    u64 size;                   /* st_size：COPY 靠它划长度 */
+    u8 type;                    /* STT_FUNC / STT_OBJECT */
+    u8 bind;                    /* STB_GLOBAL / STB_WEAK */
+} LdSoExp;
+
+typedef struct LdSoLib {
+    char path[512];
+    u8 *img;                    /* 留在内存里：导出的名字指针就指向它 */
+    u32 len;
+    char soname[256];           /* DT_SONAME；没有就留空（用路径 basename） */
+    LdSoExp *exp;
+    u32 nexp;
+    u8 used;                    /* 有符号真的从这里解析过 → 进 DT_NEEDED */
+} LdSoLib;
+
+static LdSoLib LD_SO[LD_MAXSOLIB];
+static int LD_NSO;
+
+/* 输入文件头里的 e_type（-1 = 读不了 / 不是 ELF64，交给 ld_load 去报那条错） */
+static int ld_peek_type(const char *path)
+{
+    FILE *f = NULL;
+    u8 h[20] = {0};                 /* c6 要求变量声明就带初值（自举门禁） */
+    size_t got = 0;
+    int ty = 0;
+
+    if (!path)
+        return -1;
+    f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    got = fread(h, 1, sizeof(h), f);
+    fclose(f);
+    if (got < sizeof(h))
+        return -1;
+    if (h[0] != 0x7f || h[1] != 'E' || h[2] != 'L' || h[3] != 'F')
+        return -1;
+    if (h[4] != 2)                      /* 只认 ELF64 */
+        return -1;
+    ty = (int)((u32)h[16] | ((u32)h[17] << 8));
+    return ty;
+}
+
+/* `.dynstr` 里第 off 字节起的名字。名字必须在 .dynstr 范围内有结尾 0
+ * （畸形/截断的 .so 靠这条挡住越界读），否则返回 NULL。 */
+static const char *ld_so_str(const u8 *img, u64 stroff, u64 strsz, u32 off)
+{
+    u64 i = 0;
+
+    if (!img || (u64)off >= strsz)
+        return NULL;
+    for (i = (u64)off; i < strsz; i++)
+        if (img[stroff + i] == 0)
+            return (const char *)(img + stroff + off);
+    return NULL;
+}
+
+/* 读一个 `.so` 的导出表（名字/类型/大小/bind）与 DT_SONAME。不合并段。 */
+static int ld_so_load(LdSoLib *lib, const char *path)
+{
+    FILE *f = NULL;
+    long sz = 0;
+    u64 shoff = 0;
+    u32 shentsize = 0;
+    u32 shnum = 0;
+    u32 i = 0;
+    u32 symsec = 0;
+    u32 dynsec = 0;
+    u32 symstr = 0;
+    u64 symoff = 0;
+    u64 symsz = 0;
+    u64 stroff = 0;
+    u32 nsym = 0;
+    u32 nexp = 0;
+    u32 want = 0;
+    u64 dynstr_off = 0;
+    u64 dynstr_sz = 0;
+
+    memset(lib, 0, sizeof(*lib));
+    if (LD_NSO >= LD_MAXSOLIB) {
+        fprintf(stderr, "c6c: 动态库输入太多（上限 %d）\n", LD_MAXSOLIB);
+        return 1;
+    }
+    if (strlen(path) >= sizeof(lib->path)) {
+        fprintf(stderr, "c6c: 路径太长：%s\n", path);
+        return 1;
+    }
+    strcpy(lib->path, path);
+    f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "c6c: 打不开 %s\n", path);
+        return 1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) <= 0) {
+        fprintf(stderr, "c6c: %s 不是有效文件\n", path);
+        fclose(f);
+        return 1;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 1;
+    }
+    lib->img = (u8 *)malloc((size_t)sz);
+    if (!lib->img) {
+        fclose(f);
+        return 1;
+    }
+    if (fread(lib->img, 1, (size_t)sz, f) != (size_t)sz) {
+        fprintf(stderr, "c6c: 读 %s 不完整\n", path);
+        fclose(f);
+        return 1;
+    }
+    fclose(f);
+    lib->len = (u32)sz;
+    if (ld_rd16(lib->img, 16) != LD_ET_DYN) {
+        fprintf(stderr, "c6c: %s 不是动态库（e_type=%u）\n", path,
+                (unsigned)ld_rd16(lib->img, 16));
+        return 1;
+    }
+    if (ld_rd16(lib->img, 18) != 0x3e) {
+        fprintf(stderr, "c6c: %s 的机器类型不是 x86-64（e_machine=0x%x）\n", path,
+                (unsigned)ld_rd16(lib->img, 18));
+        return 1;
+    }
+    shoff = ld_rd64(lib->img, 40);
+    shentsize = ld_rd16(lib->img, 58);
+    shnum = ld_rd16(lib->img, 60);
+    if (shoff == 0 || shnum == 0 || shentsize < 64u) {
+        fprintf(stderr, "c6c: %s 需要带节头表（这一版只认有节头的动态库）\n", path);
+        return 1;
+    }
+    if (shoff + (u64)shnum * (u64)shentsize > (u64)lib->len) {
+        fprintf(stderr, "c6c: %s 的段表越界\n", path);
+        return 1;
+    }
+    for (i = 0; i < shnum; i++) {
+        u64 b = shoff + (u64)i * (u64)shentsize;
+        u32 ty = ld_rd32(lib->img, (u32)(b + 4));
+
+        if (ty == LD_SHT_DYNSYM_ && !symsec)
+            symsec = i;
+        else if (ty == LD_SHT_DYNAMIC_ && !dynsec)
+            dynsec = i;
+    }
+    if (!symsec) {
+        fprintf(stderr, "c6c: %s 没有 .dynsym（不是可用的动态库）\n", path);
+        return 1;
+    }
+    {
+        u64 b = shoff + (u64)symsec * (u64)shentsize;
+
+        symoff = ld_rd64(lib->img, (u32)(b + 24));
+        symsz = ld_rd64(lib->img, (u32)(b + 32));
+        symstr = ld_rd32(lib->img, (u32)(b + 40));
+        if (symstr >= shnum) {
+            fprintf(stderr, "c6c: %s 的 .dynsym 没有关联 .dynstr\n", path);
+            return 1;
+        }
+        if (symoff + symsz > (u64)lib->len) {
+            fprintf(stderr, "c6c: %s 的 .dynsym 越界\n", path);
+            return 1;
+        }
+        stroff = ld_rd64(lib->img,
+                         (u32)(shoff + (u64)symstr * (u64)shentsize + 24));
+        dynstr_off = stroff;
+        dynstr_sz = ld_rd64(lib->img,
+                            (u32)(shoff + (u64)symstr * (u64)shentsize + 32));
+        if (dynstr_off + dynstr_sz > (u64)lib->len) {
+            fprintf(stderr, "c6c: %s 的 .dynstr 越界\n", path);
+            return 1;
+        }
+        nsym = (u32)(symsz / 24u);
+    }
+    /* DT_SONAME */
+    if (dynsec) {
+        u64 b = shoff + (u64)dynsec * (u64)shentsize;
+        u64 off = ld_rd64(lib->img, (u32)(b + 24));
+        u64 ssz = ld_rd64(lib->img, (u32)(b + 32));
+        u32 link = ld_rd32(lib->img, (u32)(b + 40));
+        u64 stro = dynstr_off;
+
+        if (link < shnum)
+            stro = ld_rd64(lib->img, (u32)(shoff + (u64)link * (u64)shentsize + 24));
+        if (off + ssz <= (u64)lib->len) {
+            u64 e = 0;
+            u64 n = ssz / 16u;
+
+            for (e = 0; e < n; e++) {
+                u64 tag = ld_rd64(lib->img, (u32)(off + e * 16u));
+                u64 v = ld_rd64(lib->img, (u32)(off + e * 16u + 8u));
+
+                if (tag == 0)           /* DT_NULL：后面不用看了 */
+                    break;
+                if (tag != 14u)         /* DT_SONAME */
+                    continue;
+                if (stro + v < (u64)lib->len) {
+                    /* 名字在映像里不保证有结尾 0（映像尾部就是文件尾），
+                     * 自己按剩余字节数截一段，别越界读。 */
+                    const char *nm2 = (const char *)(lib->img + stro + v);
+                    u64 avail = (u64)lib->len - (stro + v);
+                    u32 q = 0;
+
+                    while ((u64)q < avail && nm2[q]
+                           && q + 1u < (u32)sizeof(lib->soname)) {
+                        lib->soname[q] = nm2[q];
+                        q++;
+                    }
+                    lib->soname[q] = 0;
+                }
+                break;
+            }
+        }
+    }
+    /* 导出项：有定义（st_shndx != UNDEF）、GLOBAL/WEAK、名字非空、不是
+     * SECTION/FILE 这种链接器内部符号。数组按需翻倍，不用先数一遍。 */
+    for (i = 1; i < nsym; i++) {
+        u64 sb = symoff + (u64)i * 24u;
+        u8 info = lib->img[(u32)(sb + 4u)];
+        u8 bind = (u8)(info >> 4);
+        u8 ty = (u8)(info & 0x0fu);
+        u32 noff = ld_rd32(lib->img, (u32)sb);
+        u16 shndx = ld_rd16(lib->img, (u32)(sb + 6u));
+        const char *nm = NULL;
+
+        if (bind != LD_STB_GLOBAL && bind != LD_STB_WEAK)
+            continue;
+        if (shndx == LD_SHN_UNDEF)
+            continue;
+        if (ty == LD_STT_SECTION_ || ty == LD_STT_FILE_ || ty == LD_STT_NOTYPE_)
+            continue;
+        nm = ld_so_str(lib->img, dynstr_off, dynstr_sz, noff);
+        if (!nm)
+            continue;
+        if (nexp == want) {
+            u32 nc = want ? want * 2u : 64u;
+            LdSoExp *ne = (LdSoExp *)calloc((size_t)nc, sizeof(LdSoExp));
+
+            if (!ne) {
+                fprintf(stderr, "c6c: 内存不足（%s 的导出表）\n", path);
+                return 1;
+            }
+            if (lib->exp) {
+                memcpy(ne, lib->exp, (size_t)nexp * sizeof(LdSoExp));
+                free(lib->exp);
+            }
+            lib->exp = ne;
+            want = nc;
+        }
+        lib->exp[nexp].name = nm;
+        lib->exp[nexp].size = ld_rd64(lib->img, (u32)(sb + 16u));
+        lib->exp[nexp].type = ty;
+        lib->exp[nexp].bind = bind;
+        nexp++;
+    }
+    lib->nexp = nexp;
     return 0;
 }
 
@@ -1248,8 +1548,9 @@ static int ld_tls_fixup(void)
 #define LD_DT_SONAME    14u
 #define LD_DT_FLAGS     30u
 #define LD_DF_BIND_NOW  8u
-/* .dynamic 预留槽数（含结尾 DT_NULL）。共享库要多放 SONAME 与 init/fini_array
- * 这两对，所以按 22 留：多出来的槽写成 DT_NULL，ld.so 看到就停。 */
+/* .dynamic 预留槽数的**下限**（含结尾 DT_NULL）。共享库要多放 SONAME 与
+ * init/fini_array 这两对，所以按 22 留：多出来的槽写成 DT_NULL，ld.so 看到
+ * 就停。真正的槽数是 plan 里的 LD_DTN（多条 DT_NEEDED 时会长出来）。 */
 #define LD_DT_NUM       22u
 
 /* ---- -shared 的状态在文件顶部声明（重定位阶段要用），这里只补实现 ---- */
@@ -1299,6 +1600,18 @@ static u32 LD_DYNSTR_N;                 /* .dynstr 的字节数（DT_STRSZ 用�
 static u32 LD_IMPOFF[LD_MAXIMP];        /* 名字在 .dynstr 里的偏移 */
 static u32 LD_COPYNOFF[LD_MAXCOPY];     /* COPY 数据符号名字在 .dynstr 里的偏移 */
 static u32 LD_LIBCOFF;                  /* "libc.so.6" 在 .dynstr 里的偏移 */
+
+/* DT_NEEDED 从"一条 libc"泛化成数组：第 0 条永远是 libc.so.6（保持既有产物
+ * 字节不变），之后按输入顺序补真正用到了符号的 `.so` 的 SONAME。 */
+#define LD_MAXNEED 40
+static const char *LD_NEEDSN[LD_MAXNEED];
+static u32 LD_NEEDOFF[LD_MAXNEED];      /* 名字在 .dynstr 里的偏移 */
+static int LD_NEEDN;
+
+/* .dynamic 的槽数：以前固定 LD_DT_NUM（22），多一个 DT_NEEDED 就会溢出。
+ * 现在按实际条数算，但**不小于** LD_DT_NUM —— 不引入 .so 输入时算出来
+ * 不超过 22，产物与改动前逐字节相同（自举/tcc 差分依赖这条）。 */
+static u32 LD_DTN;
 
 /* 从 libc.so.6 的 .dynsym 里查一个符号的 st_size（查不到返回 0）。
  *
@@ -1405,6 +1718,9 @@ static int ld_dyn_collect(void)
          * RTLD_NOW 的 dlopen 会直接失败（"undefined symbol: _GLOBAL_OFFSET_TABLE_"）。 */
         if (strcmp(s->name, "_GLOBAL_OFFSET_TABLE_") == 0)
             continue;
+        /* 这个符号是从某个 `.so` 输入解析来的：那个库要进 DT_NEEDED */
+        if (s->so_lib >= 0 && s->so_lib < LD_NSO)
+            LD_SO[s->so_lib].used = 1;
         if (s->type == LD_STT_OBJECT) {
             u64 csz = 0;
 
@@ -1420,7 +1736,18 @@ static int ld_dyn_collect(void)
                                 "（走 GOT 间接寻址）\n", s->name);
                 return 1;
             }
-            csz = ld_libc_size(s->name);
+            if (s->so_lib >= 0) {
+                /* 长度取那个库 `.dynsym` 里的 st_size（导出时写的就是真实大小）；
+                 * 万一是 0 才退回 libc 的符号表，再不小于 8 —— 拷贝区短了会在
+                 * 运行期读到邻居的字节，宁可按 8 留足。 */
+                csz = s->size;
+                if (csz == 0)
+                    csz = ld_libc_size(s->name);
+                if (csz == 0)
+                    csz = 8;
+            } else {
+                csz = ld_libc_size(s->name);
+            }
 
             if (csz == 0) {
                 /* libc 里没有这个名字：没法 COPY，按 0 处理并点名 */
@@ -1476,6 +1803,50 @@ static int ld_shared_exports(void)
         LD_EXPG[LD_NEXP] = g;
         LD_EXPT[LD_NEXP] = (s->type == LD_STT_OBJECT) ? 1 : 0;
         LD_NEXP++;
+    }
+    return 0;
+}
+
+/* 未定义的全局符号按**输入顺序**查 `.so` 的导出表：命中就记下"从哪个库来"、
+ * 以及它的类型与 st_size（数据 COPY 要用）。
+ *
+ * 注意**不改 defined**：这个符号在本产物里仍然没有定义——重定位照旧走
+ * "未定义 → PLT 桩子（函数）/ COPY 区（数据）"那条既有的路，只是运行期由
+ * ld.so 按 DT_NEEDED 去那个库里解析。 */
+static int ld_resolve_so(void)
+{
+    u32 g = 0;
+    int k = 0;
+
+    for (g = 0; g < LD_NG; g++) {
+        LdGSym *s = &LD_G[g];
+
+        if (s->defined || !s->name || !s->name[0])
+            continue;
+        if (s->so_lib >= 0)
+            continue;                   /* 前面（更早的输入）已经认领 */
+        if (strcmp(s->name, "_GLOBAL_OFFSET_TABLE_") == 0)
+            continue;
+        for (k = 0; k < LD_NSO; k++) {
+            LdSoLib *lib = &LD_SO[k];
+            u32 e = 0;
+
+            for (e = 0; e < lib->nexp; e++) {
+                if (strcmp(lib->exp[e].name, s->name) != 0)
+                    continue;
+                s->so_lib = k;
+                s->size = lib->exp[e].size;
+                /* 类型以库里的为准：`.o` 里 `extern int x;` 往往只有
+                 * STT_NOTYPE，而 COPY 判定认的是 STT_OBJECT。 */
+                if (lib->exp[e].type == LD_STT_OBJECT)
+                    s->type = LD_STT_OBJECT;
+                else if (!s->type)
+                    s->type = lib->exp[e].type;
+                break;
+            }
+            if (s->so_lib >= 0)
+                break;
+        }
     }
     return 0;
 }
@@ -1823,6 +2194,35 @@ static int ld_dyn_plan(void)
     /* GOT 符号的 dynsym 索引要等导入/COPY/导出三张表定下来才算得出来 */
     if (ld_got_plan())
         return 1;
+    /* DT_NEEDED：第 0 条永远是 libc.so.6（既有行为，不改一个字节），之后按
+     * **输入顺序**列真正被用到的 `.so` 的 SONAME（没有 SONAME 的退到文件名
+     * basename，不带目录），重名只留一条。used 标记是 ld_dyn_collect 打的。 */
+    LD_NEEDN = 0;
+    LD_NEEDSN[LD_NEEDN++] = LD_DYN_LIBC;
+    for (i = 0; i < (u32)LD_NSO; i++) {
+        const char *nm = NULL;
+        u32 q = 0;
+
+        if (!LD_SO[i].used)
+            continue;
+        if (LD_SO[i].soname[0]) {
+            nm = LD_SO[i].soname;
+        } else {
+            const char *sl = strrchr(LD_SO[i].path, '/');
+
+            nm = sl ? sl + 1 : LD_SO[i].path;
+        }
+        for (q = 0; q < (u32)LD_NEEDN; q++)
+            if (strcmp(LD_NEEDSN[q], nm) == 0)
+                break;
+        if (q < (u32)LD_NEEDN)
+            continue;                   /* 已经列过了（多个路径指向同一个 SONAME） */
+        if (LD_NEEDN >= LD_MAXNEED) {
+            fprintf(stderr, "c6c: DT_NEEDED 太多（上限 %d）\n", LD_MAXNEED);
+            return 1;
+        }
+        LD_NEEDSN[LD_NEEDN++] = nm;
+    }
     plt_n = (u64)LD_NIMP * 6u;
     /* .got.plt：3 个保留槽 + 每个 PLT 导入一格 + 每个 GOT 符号一格 */
     got_n = 8u * (3u + (u64)LD_NIMP + (u64)LD_NGOT);
@@ -1859,6 +2259,10 @@ static int ld_dyn_plan(void)
     for (i = 0; i < LD_NIMP; i++)
         dynstr_n += (u64)strlen(LD_IMPN[i]) + 1u;
     dynstr_n += (u64)strlen(LD_DYN_LIBC) + 1u;
+    /* 额外的 DT_NEEDED 名字排在 .dynstr 末尾（libc 那条位置不动，保证不加
+     * .so 输入时 .dynstr 逐字节不变） */
+    for (i = 1; i < (u32)LD_NEEDN; i++)
+        dynstr_n += (u64)strlen(LD_NEEDSN[i]) + 1u;
     for (i = 0; i < LD_NCOPY; i++)
         dynstr_n += (u64)strlen(LD_COPYN[i]) + 1u;
     for (i = 0; i < LD_NEXP; i++)
@@ -1905,7 +2309,20 @@ static int ld_dyn_plan(void)
     LD_OFF_FINI = ld_align_up(off, 8);
     off = LD_OFF_FINI + LD_FINI.n;
     LD_OFF_DYN = ld_align_up(off, 8);
-    off = LD_OFF_DYN + (u64)LD_DT_NUM * 16u;
+    /* .dynamic 的槽数：按实际要写的条数算，但不小于 LD_DT_NUM（多出来的写成
+     * DT_NULL，ld.so 看到就停）——这样"没有 .so 输入"的产物与改动前逐字节相同。 */
+    LD_DTN = 12u + (u32)LD_NEEDN;       /* 13 条固定项里有一条是 NEEDED */
+    if (LD_NCOPY + LD_NGOTGD + LD_NREL)
+        LD_DTN += 3u;                   /* DT_RELA / DT_RELASZ / DT_RELAENT */
+    if (LD_SHARED && LD_SONAME[0])
+        LD_DTN += 1u;
+    if (LD_SHARED && LD_INIT.n)
+        LD_DTN += 2u;
+    if (LD_SHARED && LD_FINI.n)
+        LD_DTN += 2u;
+    if (LD_DTN < LD_DT_NUM)
+        LD_DTN = LD_DT_NUM;
+    off = LD_OFF_DYN + (u64)LD_DTN * 16u;
 
     LD_VA_INTERP = LD_BASE_VA + LD_OFF_INTERP;
     LD_VA_TEXT = LD_BASE_VA + LD_OFF_TEXT;
@@ -1948,7 +2365,17 @@ static int ld_dyn_plan(void)
             LD_GOTNOFF[i] = n;
             n += (u32)strlen(LD_GOTN[i]) + 1u;
         }
-        LD_SONAMEOFF = LD_SONAME[0] ? n : 0u;
+        LD_SONAMEOFF = 0;
+        if (LD_SHARED && LD_SONAME[0]) {
+            LD_SONAMEOFF = n;
+            n += (u32)strlen(LD_SONAME) + 1u;
+        }
+        /* 额外的 DT_NEEDED 名字（libc 那条在上面，位置不变） */
+        LD_NEEDOFF[0] = LD_LIBCOFF;
+        for (i = 1; i < (u32)LD_NEEDN; i++) {
+            LD_NEEDOFF[i] = n;
+            n += (u32)strlen(LD_NEEDSN[i]) + 1u;
+        }
     }
     return 0;
 }
@@ -2064,6 +2491,11 @@ static void ld_write_exe_dyn(const char *path, u64 entry)
     }
     if (LD_SHARED && LD_SONAME[0]) {
         ob_copy(&f, LD_SONAME, (u32)strlen(LD_SONAME));
+        ob_u8(&f, 0);
+    }
+    /* 额外 DT_NEEDED 的库名（第 1 条起；第 0 条 libc 在上面那段的固定位置） */
+    for (i = 1; i < (u32)LD_NEEDN; i++) {
+        ob_copy(&f, LD_NEEDSN[i], (u32)strlen(LD_NEEDSN[i]));
         ob_u8(&f, 0);
     }
     /* .dynsym：0 号是空项，之后每个导入一项（UND + FUNC） */
@@ -2195,8 +2627,11 @@ static void ld_write_exe_dyn(const char *path, u64 entry)
     ob_copy(&f, LD_FINI.p, LD_FINI.n);
     /* .dynamic */
     ld_pad_to(&f, LD_OFF_DYN);
-    ob_u64(&f, LD_DT_NEEDED);
-    ob_u64(&f, LD_LIBCOFF);
+    /* DT_NEEDED：第 0 条 libc.so.6（位置与改动前一致），之后每个用到的 .so */
+    for (i = 0; i < (u32)LD_NEEDN; i++) {
+        ob_u64(&f, LD_DT_NEEDED);
+        ob_u64(&f, (u64)LD_NEEDOFF[i]);
+    }
     ob_u64(&f, LD_DT_HASH);
     ob_u64(&f, LD_VA_HASH);
     ob_u64(&f, LD_DT_STRTAB);
@@ -2249,7 +2684,7 @@ static void ld_write_exe_dyn(const char *path, u64 entry)
     ob_u64(&f, 0);
     /* PT_DYNAMIC 的 filesz 是预留的整块：留白也要在文件里，否则 readelf
      * 会说"动态段越过了文件尾" */
-    ld_pad_to(&f, LD_OFF_DYN + (u64)LD_DT_NUM * 16u);
+    ld_pad_to(&f, LD_OFF_DYN + (u64)LD_DTN * 16u);
 
     data_sz = f.n - LD_OFF_DATA_PAGE;
     mem_sz = data_sz + ld_align_up(LD_BSS, LD_BSS_ALIGN);
@@ -2327,8 +2762,8 @@ static void ld_write_exe_dyn(const char *path, u64 entry)
             ob_patch64(&f, p + 8, LD_OFF_DYN);
             ob_patch64(&f, p + 16, LD_VA_DYN);
             ob_patch64(&f, p + 24, LD_VA_DYN);
-            ob_patch64(&f, p + 32, (u64)LD_DT_NUM * 16u);
-            ob_patch64(&f, p + 40, (u64)LD_DT_NUM * 16u);
+            ob_patch64(&f, p + 32, (u64)LD_DTN * 16u);
+            ob_patch64(&f, p + 40, (u64)LD_DTN * 16u);
             ob_patch64(&f, p + 48, 8);
             n++;
         }
@@ -2416,7 +2851,7 @@ static void ld_write_exe_dyn(const char *path, u64 entry)
         ld_shdr(&f, nm_bss, LD_SHT_NOBITS, 0x3, LD_VA_BSS, LD_OFF_FINI + LD_FINI.n,
                 LD_BSS, 0, 0, 8, 0);
         ld_shdr(&f, nm_dynamic, LD_SHT_DYNAMIC, 0x3, LD_VA_DYN, LD_OFF_DYN,
-                (u64)LD_DT_NUM * 16u, LD_SI_DYNSTR, 0, 8, 16);
+                (u64)LD_DTN * 16u, LD_SI_DYNSTR, 0, 8, 16);
         ld_shdr(&f, nm_shstr, LD_SHT_STRTAB, 0, 0, stroff, str.n, 0, 0, 1, 0);
 
         ob_patch64(&f, 40, shoff);              /* e_shoff */
@@ -2482,6 +2917,9 @@ static int ld_link(const char **files, int nfiles, const char *out)
 
     LD_NOBJ = 0;
     LD_NG = 0;
+    LD_NSO = 0;
+    LD_NEEDN = 0;
+    LD_SONAME[0] = 0;
     if (nfiles <= 0) {
         fprintf(stderr, "c6c: 没有输入文件\n");
         return 2;
@@ -2490,22 +2928,47 @@ static int ld_link(const char **files, int nfiles, const char *out)
         fprintf(stderr, "c6c: 一次最多链接 %d 个目标文件\n", LD_MAXOBJ);
         return 2;
     }
+    /* 输入分两路：ET_REL 进 LD_O（归并段、收符号），ET_DYN 进 LD_SO
+     * （只读导出表，不合并段）。e_type 先探一眼，两条路的诊断各说各的。 */
     for (k = 0; k < nfiles; k++) {
-        if (ld_load(&LD_O[k], files[k]))
+        int et = ld_peek_type(files[k]);
+
+        if (et == (int)LD_ET_DYN) {
+            if (ld_so_load(&LD_SO[LD_NSO], files[k]))
+                return 2;
+            LD_NSO++;
+            continue;
+        }
+        if (ld_load(&LD_O[LD_NOBJ], files[k]))
             return 2;
         LD_NOBJ++;
+    }
+    if (LD_NOBJ <= 0) {
+        fprintf(stderr, "c6c: 只有动态库输入，没有目标文件（缺入口与代码）\n");
+        return 2;
     }
     if (ld_layout_inputs())
         return 2;
     if (ld_collect_symbols())
         return 2;
+    /* 未定义符号 → 按输入顺序查 .so 的导出表（命中就记住来自哪个库、
+     * 类型与 st_size；不改成"已定义"，重定位仍走 PLT/COPY） */
+    if (ld_resolve_so())
+        return 2;
+    /* 有 .so 输入就自动开动态链接（等价 -Wl,--dynamic）：不然没有 PLT 桩子
+     * 与 COPY 区，外部符号只能按 0 处理，产物一运行就崩。 */
+    if (LD_NSO > 0)
+        ld_set_dynamic(1);
 
     if (LD_SHARED) {
         /* 共享库：基址 0（VA 就是段内偏移，加载基址由 ld.so 选），没有入口，
          * 也没有合成的 _start——它是被 dlopen 或者别的产物链进去用的。 */
         LD_BASE_VA = 0;
         ld_set_dynamic(1);
-        ld_shared_soname(out);
+        if (LD_SONAME_OPT[0])           /* -Wl,-soname=NAME 覆盖 */
+            snprintf(LD_SONAME, sizeof(LD_SONAME), "%s", LD_SONAME_OPT);
+        else
+            ld_shared_soname(out);
     } else {
         LD_BASE_VA = 0x400000u;
         /* 找 main：_start 要靠它；没有就如实说清 */

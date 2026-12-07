@@ -7,7 +7,8 @@
 #   * 输入是 `.o`（完整链接）时，`-l名字` 按 `-L目录`（按命令行顺序，最后当前
 #     目录）找 `lib名字.a`，把归档成员展开成临时 .o 交给链接器；
 #     `-l 名字` / `-L 目录` 分开写也行；
-#   * 只找到 `.so` 要明确报"只支持静态 .a"；找不到要报搜索过的目录，退出 2；
+#   * 只找到 `.so` 时 `-l名字` 也解析到它（动态链接语义由 tests/so-use-check.sh
+#     覆盖）；`.a` 在时仍优先 `.a`；找不到要报搜索过的目录，退出 2；
 #   * 普通归档（`ar crs`）与 thin 归档（`ar crsT`）都支持；显式 `.a` 输入在
 #     完整链接里也展开；
 #   * 成员**全部**进链接（等价 --whole-archive），所以两个成员定义同一个强
@@ -138,17 +139,35 @@ else
     bad "缺库退出 2 且列出搜索目录" "退出码 $rc：$(cat "$WORK/miss.err")"
 fi
 
-# --- 7. 只有 .so：明确拒绝（只支持静态 .a） ---
+# --- 7. 只有 .so：-l 能解析到它（动态链接语义由 tests/so-use-check.sh 覆盖） ---
+# 这条以前是「只找到 .so 就明确拒绝（只支持静态 .a）」；消费端接上 .so 之后
+# 口径翻面：`-L` 里没有 `.a`、只有 `libbar.so` 时 `-lbar` 要解析成功，产物是
+# 动态可执行文件（有对 libbar.so 的 DT_NEEDED）。同一目录里 `.a` 优先的顺序
+# 不变（用例 5 钉住）。
 mkdir -p "$WORK/soon"
-: >"$WORK/soon/libbar.so"
-"$C6C" "$WORK/lib_main.o" -L"$WORK/soon" -lbar -o "$WORK/y" \
-    >"$WORK/so.log" 2>"$WORK/so.err"
-rc=$?
-if [ "$rc" = 2 ] && grep -q "只支持静态 .a" "$WORK/so.err" \
-        && grep -q "libbar.so" "$WORK/so.err"; then
-    ok "只有 .so 时明确拒绝"
+if "$C6C" -fPIC -c -nostdlib -o "$WORK/libbar_pic.o" "$MOD" >"$WORK/so_c.log" 2>&1 \
+   && "$C6C" -shared "$WORK/libbar_pic.o" -o "$WORK/soon/libbar.so" \
+        >"$WORK/so_s.log" 2>&1; then
+    "$C6C" "$WORK/lib_main.o" -L"$WORK/soon" -lbar -o "$WORK/y" \
+        >"$WORK/so.log" 2>"$WORK/so.err"
+    rc=$?
+    if [ "$rc" = 0 ]; then
+        ok "只有 .so 时 -l 能解析到它（不再报只支持静态 .a）"
+        if have readelf; then
+            if readelf -dW "$WORK/y" 2>/dev/null |
+                    grep -q "NEEDED.*\[libbar\.so\]"; then
+                ok "只有 .so 的产物是动态的（DT_NEEDED libbar.so）"
+            else
+                bad "只有 .so 的产物" "没有对 libbar.so 的 NEEDED"
+            fi
+        else
+            say_skip "只有 .so 的产物是否动态" "没装 readelf"
+        fi
+    else
+        bad "只有 .so 时 -l 能解析到它" "退出码 $rc：$(cat "$WORK/so.err")"
+    fi
 else
-    bad "只有 .so 时明确拒绝" "退出码 $rc：$(cat "$WORK/so.err")"
+    bad "只有 .so 时 -l 能解析到它" "建 libbar.so 失败：$(tail -2 "$WORK/so_s.log" 2>/dev/null | tr '\n' ' ')"
 fi
 
 # --- 8. 显式 .a 输入（完整链接里也展开成员） ---
