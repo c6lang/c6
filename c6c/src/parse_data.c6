@@ -239,7 +239,10 @@ static void pa_emit_deferred(void)
 
         if (!d->emitted)
             continue;
-        x64_compile(&X64, &d->ir, d->sym);
+        if (wasm_mode())
+            wasm_emit_fn(&d->ir, d->sym);
+        else
+            x64_compile(&X64, &d->ir, d->sym);
         if (d->alias_sym && !X64.sym[d->alias_sym].defined) {
             x64_alias_idx(&X64, d->alias_sym, d->sym);
             pa_weak_module_alias(d->alias_sym);
@@ -2317,6 +2320,9 @@ static int pa_setup(const char *out)
     }
     if (llvm_mode() && !llvm_open(out))
         return 1;
+    /* wasm32 直出后端：函数体先写进各自的内存缓冲，收尾时按节拼装。 */
+    if (wasm_mode() && !wasm_open(out))
+        return 1;
     return 0;
 }
 
@@ -2341,6 +2347,22 @@ static int pa_push_rt(const char *argv0)
              * TU 里不能因为挂了 rt.c6 就按 c6 查外部头。 */
             C6_RT_FILE = rf->id;
             pp_push_file_ex(rf, -1, 0);
+            /* wasm32 的目标身份宏必须**先于运行库正文**生效：预处理栈是
+             * 后进先出，命令行 -D 的合成文件在运行库下面（它是更早压的），
+             * 够不着这里。运行库和用户代码共用一套 -D 语义，所以补一个
+             * 只含目标宏的合成文件压在栈顶（同一份宏重复定义，值一样，
+             * 不冲突）。 */
+            if (wasm_mode()) {
+                static const char WASM_PREDEF[] =
+                    "#define __C6_WASM__ 1\n"
+                    "#define __wasm32__ 1\n";
+                u32 pn = (u32)(sizeof(WASM_PREDEF) - 1u);
+                char *pb = (char *)arena_alloc(&A_main, pn + 1u);
+
+                memcpy(pb, WASM_PREDEF, (size_t)pn);
+                pb[pn] = 0;
+                pp_push_synth_file(src_new("<wasm32 预定义>", pb, pn, 1));
+            }
         }
     }
     return 0;
@@ -2482,7 +2504,7 @@ static int pa_finish(const char *out)
         diag_emit("c6c: 有未定义的外部符号，不写输出");
         return 1;
     }
-    if (!PA_MAIN && !PA_SYNTAX_ONLY && !PA_RELOC && !llvm_mode()) {
+    if (!PA_MAIN && !PA_SYNTAX_ONLY && !PA_RELOC && !llvm_mode() && !wasm_mode()) {
         diag_emit("c6c: 没有 main（可执行文件需要入口）");
         return 1;
     }
@@ -2568,6 +2590,10 @@ static int pa_finish(const char *out)
     }
     if (llvm_mode())
         return llvm_finish(out);
+    /* wasm32 直出：模块（type/import/func/table/memory/global/export/elem/
+     * code/data）在这一步才拼得出来——函数下标与表下标到这儿才全定下来。 */
+    if (wasm_mode())
+        return wasm_finish(out);
     if (aso_on()) {                 /* -S：写汇编文本，不写 ELF */
         if (aout_on()) {
             aout_write(out);

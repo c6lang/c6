@@ -1,0 +1,10 @@
+/* printf 的格式化：%d %s %.3f。 */
+#include <stdio.h>
+
+int main(void)
+{
+    printf("%d %s %.3f\n", 42, "abc", 3.14159);
+    printf("%5d|%-5d|%05d\n", 7, 7, 7);
+    printf("%s=%d\n", "x", 1234567);
+    return 0;
+}

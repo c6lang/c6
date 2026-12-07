@@ -19,6 +19,11 @@ static int llvm_mode(void);
 static int llvm_open(const char *out);
 static int llvm_finish(const char *out);
 static void be_emit_fn(IrFn *f, u32 func_sym);
+/* wasm32 直出后端（src/wasm.c6，include 在 obj.c6 之后）同理由这里先声明。 */
+static int wasm_mode(void);
+static int wasm_open(const char *out);
+static int wasm_finish(const char *out);
+static void wasm_emit_fn(IrFn *f, u32 func_sym);
 /* -S（文本汇编）后端也算“从数据段逐字节取内容”，BSS 不适用，见 pa_bss_ok()。 */
 static int aso_on(void);
 static int pa_bss_ok(void);
@@ -35,6 +40,8 @@ static void pa_emit_fn(IrFn *f, u32 func_sym)
         be_emit_fn(f, func_sym);
     } else if (llvm_mode())
         be_emit_fn(f, func_sym);
+    else if (wasm_mode())
+        wasm_emit_fn(f, func_sym);          /* wasm32 直出：自己编码二进制 */
     else
         x64_compile(&X64, f, func_sym);
 }

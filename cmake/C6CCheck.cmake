@@ -110,6 +110,17 @@ c6c_target(kernelvmlinux ENV C6C=${C6C_BIN}
   COMMENT "c6c: kernelvmlinux（c6c .o 链接 vmlinux + qemu 启动验证）")
 c6c_target(a64check ENV C6C=${C6C_BIN} COMMAND ./tests/a64check.sh)
 c6c_target(archcheck ENV C6C=${C6C_BIN} COMMAND ./tests/archcheck.sh)
+# wasm32 直出后端（--target=wasm32）：每个 .c6wasm 先做结构契约检查，再在 node
+# 宿主里真跑，stdout/退出码与 native `c6c -run` 逐字节比。期望值是 native 的快照
+# （cases/*.expected），不是 wasm 的输出。门禁里**不允许**静默跳过：缺 node 时
+# C6_WASM_REQUIRED=1 让它硬失败（脚本默认只在"node 缺失且未要求"时 SKIP(0)）。
+set(_c6c_wasmcheck_env C6C=${C6C_BIN} C6_WASM_REQUIRED=1)
+if(NOT "${C6_NODE}" STREQUAL "")
+  list(APPEND _c6c_wasmcheck_env NODE=${C6_NODE})
+endif()
+c6c_target(wasmcheck ENV ${_c6c_wasmcheck_env}
+  COMMAND ./tests/wasmcheck.sh
+  COMMENT "c6c: wasmcheck（wasm32 直出：结构契约 + node 真跑 + native 逐字节对照）")
 
 c6c_target(embedcheck DEPENDS c6c-lib
   ENV C6C_LIB=${C6C_BUILD} C6C_INC=${C6C_DIR}/include

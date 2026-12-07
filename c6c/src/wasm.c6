@@ -1,0 +1,2659 @@
+/* wasm.c6 —— wasm32 直出后端（P0）：wasm 二进制编码器 + IR → wasm 代码生成。
+ *
+ * 为什么是"直接编码二进制"而不是再走 LLVM/clang：
+ *   见 docs/design/c6-wasm-direct-backend.md。P0 的口径只有三条：
+ *     1. `c6c --target=wasm32 -o app.c6wasm app.c6` 一条命令出 wasm32 模块，
+ *        不经 clang / wasm-ld / emcc；
+ *     2. 产物是 owner 形态的程序模块：自带 memory / __indirect_function_table，
+ *        导出 `_start: () -> i64`，唯一导入是 `linux.syscall`；
+ *     3. 整数子集的 op 全绿，浮点 / 变参 / async / 间接跳转一律**明确报错**
+ *        （宁可不生成，也不静默算错，见设计文档 W1/W2）。
+ *
+ * 本文件分两层（同文件，避免多 TU 引导链）：
+ *   A. 二进制构建器：u8 缓冲 + LEB128 + 节写入 + 类型 interning；
+ *   B. IR → wasm：栈机取放、帧、分发循环（wasm 没有 goto，只能 br_table）。
+ *
+ * 两个必须守住的契约：
+ *   · 帧槽地址 `$fp - 16*(n+1)` 与前端（X64_SLOT，见 x64.c6:378 /
+ *     parse_arith.c6:16）逐字节一致，否则 IR_ADDR 读到的就是别人的槽；
+ *   · 函数下标 / 类型下标 / 表下标在发射时未知，一律先写 5 字节
+ *     "padded LEB"占位（末字节高位 0、前 4 字节高位 1），收尾就地回填。
+ *     这样长度不变、不用记录搬移，也就不可能因为回填把后面的字节顶歪。
+ *
+ * C99 口径：stage0 是宿主 cc（cmake/C6CBuild.cmake 的 `-x c`），
+ * 所以这里不用 c6 专有语法、不用 VLA、不用可变长数组、声明在语句之前。
+ */
+
+/* ---------- 目标模块的固定形状（P3 才参数化） ---------- */
+
+#define WASM_INIT_PAGES   256u          /* initial = 16 MiB */
+#define WASM_MAX_PAGES    1024u         /* max     = 64 MiB */
+#define WASM_STACK_TOP    0x01000000u   /* $sp 初值 = 16 MiB（= initial 顶端） */
+/* 数据映像放在 `ELF_BASE_VA + ELF_HDR`，**不是**一个好看的整数：这是必须的，
+ * 不是审美问题。
+ *
+ * 前端给"静态指针初始化"（`static const char *s = "abc";`、指针表等）填的是
+ * **解析期就算好的原生绝对地址**（`ELF_BASE_VA + sym.off`），到 wasm 这里既
+ * 没有重定位记录、事后也分辨不出哪个 8 字节是地址还是整数。所以唯一的正解是
+ * 让 wasm 的地址布局和原生布局**逐字节一致**：
+ *
+ *   原生：文件偏移 off 的字节在 VA `ELF_BASE_VA + off`；
+ *   这里：DATA_IMG[i]（= 文件偏移 ELF_HDR + i）放在 wasm 线性内存
+ *         `WASM_DATA_BASE + i` = `ELF_BASE_VA + ELF_HDR + i`。
+ *
+ * 两条式子对上了，解析期写进映像的地址（数据符号、函数指针、字符串字面量）
+ * 到 wasm 里就是对的，一个字节都不用改。DFIX 那套显式重定位算出来的值
+ * （`wasm_data_va` = 同一个式子）也自动一致。
+ *
+ * 代价：低 4 MiB 是空洞（只声明不写，线性内存是零填的，不占宿主内存），
+ * 连带 null 解引用必然 trap。
+ *
+ * BSS 呢？它没有文件内容，地址只由 `bss_off` 定。可是"数据段多大"要等所有
+ * 函数都发完（字符串字面量、浮点常量一路往数据段里加）才知道，而函数体里
+ * `&某个 bss 全局` 是**发射函数的时候**就要写死的常量。所以 BSS 不能紧跟在
+ * 数据段后面——那样每个函数的 BSS 地址都得事后回填，早发的那批算出来是
+ * "数据段长 0 字节"，地址全落在数据镜像里，**BSS 和数据重叠**：谁后写谁赢。
+ * 踩过：gc_demo 第 2 节的 `r->parent = root` 让 `__c6_co_unwind_flag` 里
+ * 冒出个堆指针，后面每个 async 任务体一恢复就看到"正在回卷"，直接跑清理
+ * 返回，body 一行都没执行。
+ *
+ * 正解：给数据镜像预留 `WASM_DATA_RESERVE` 字节，BSS 固定落在预留区之后。
+ * 两边的地址都与"当前数据段多大"无关，发射顺序就无所谓了；堆起点在收尾时
+ * 按两者末尾取大者算（那时数据段大小已知）。 */
+#define WASM_DATA_BASE    (ELF_BASE_VA + ELF_HDR)
+#define WASM_DATA_RESERVE 0x00100000u   /* 数据镜像预留 1 MiB，BSS 从这之后开始 */
+#define WASM_TABLE_SLOTS  4096u         /* 表槽数（槽 0 留给空指针） */
+#define WASM_TABLE_BASE   1u            /* 第一个函数从槽 1 开始 */
+#define WASM_NARGS        12            /* 内部统一签名 (i64 × 12) -> i64 */
+#define WASM_SYS_NARGS    8             /* linux.syscall(nr + 7 参数) */
+#define WASM_ARG_OVER     6             /* SysV 口径：整型寄存器只有 6 个，第 7 个起进溢出区 */
+#define WASM_GP_SAVE      48u           /* 寄存器保存区大小（6 × 8）：va_arg 的 gp_offset 阈值 */
+#define WASM_FRAME_EXTRA  144u          /* 帧底保留区（对齐 16，见 §3.4） */
+#define WASM_FN_MAX       65536u        /* 一个模块最多多少个函数 */
+#define WASM_SCR_I64      8u            /* 每个函数的 i64 便签局部量个数 */
+#define WASM_SCR_I32      4u            /* 每个函数的 i32 便签局部量个数 */
+
+/* 函数符号的**合成 VA** 基址。
+ *
+ * 为什么需要：同一份代码可以有两个名字 —— 方法式函数的短名（调用点先见到
+ * 声明时前端发的那个）和真名 `<结构体>_<函数名>`（定义处发的那个）。前端的
+ * 收尾 alias_apply() 用 x64_alias_idx() 把短名接到真名上，拷的正是
+ * off / va / defined，native 后端靠这个在链接期对上。wasm 后端没有链接期，
+ * 回填按"符号 → 函数下标"查，别名符号不在表里就查不到（报「未定义的符号」）。
+ *
+ * 而 va 在 native 是 x64_compile 按代码段偏移拍出来的，wasm 后端不跑那一段，
+ * 函数符号的 va 一直是 0 —— 别名拷到的也是 0，没法用来对齐。所以发射函数时
+ * 在这里拍一个只在本后端内有意义的 va（= 基址 + 函数序号，唯一且稳定），
+ * alias_apply() 原样拷给别名符号，收尾再按 va 反查回同一个函数下标。
+ *
+ * 基址取 0x7F000000 是为了不和数据符号撞：数据符号的 va = ELF_BASE_VA +
+ * 镜像偏移（< 0x500078，数据镜像上限 1 MiB），BSS 符号的 va 是 0。 */
+#define WASM_FN_VA        0x7F000000u
+
+/* wasm 值类型 / 块类型 */
+#define WV_I32      0x7Fu
+#define WV_I64      0x7Eu
+#define WV_FUNCREF  0x70u
+#define WT_EMPTY    0x40u
+
+/* 全局量下标（不导出） */
+#define WG_SP 0u
+/* 第 2 个全局量是收尾时发出去的 `__heap_base`（导出）：数据段 + BSS 之后的
+ * 第一个空闲地址。运行库的 brk 垫片要按它定堆的起点——早先垫片用
+ * "内存顶端/4"（= 4 MiB = ELF_BASE_VA）当堆起点，会和数据镜像**重叠**，
+ * 任何一次 malloc + 写入都会把数据段（全局量、字符串字面量）抹掉。 */
+#define WG_HEAPBASE 1u
+
+/* 局部量下标：0..11 是形参，之后按 locals 声明顺序排 */
+#define WL_PARAM(k)  ((k))
+#define WL_ENTRY     12u
+#define WL_FP        13u
+#define WL_PC        14u
+#define WL_VREG(n)   (15u + (n))
+
+/* 回填种类 */
+#define WP_FUNC   0u    /* 按符号查"函数下标" */
+#define WP_TYPE   1u    /* 类型下标（值就是类型 id） */
+#define WP_SLOT   2u    /* 按符号查"表下标" */
+#define WP_FIXED  3u    /* 固定值（导入函数下标 0） */
+
+/* ---------- 错误：编码器里的问题一律走诊断，不写产物 ---------- */
+
+static int WASM_ERR;
+
+static void wasm_err(const char *fmt, ...)
+{
+    char msg[512] = {0};
+    va_list ap = {0};
+
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    msg[sizeof(msg) - 1] = 0;
+    diag_error_plain("c6c: %s", msg);
+    WASM_ERR = 1;
+}
+
+/* ---------- A. 二进制构建器 ---------- */
+
+typedef struct WBuf {
+    u8 *p;
+    u32 n;
+    u32 cap;
+} WBuf;
+
+static void wb_init(WBuf *b, u32 cap)
+{
+    b->p = (u8 *)calloc(cap ? cap : 64, 1);
+    b->n = 0;
+    b->cap = b->p ? (cap ? cap : 64) : 0;
+    if (!b->p) {
+        b->cap = 0;
+        wasm_err("wasm32: 内存不足（缓冲 %u 字节）", cap);
+    }
+}
+
+/* 扩容。失败时只置 WASM_ERR 并返回 0：所有写入函数都会因为
+ * `n >= cap` 变成空操作，绝不会写越界（防御性要求，见任务约束）。 */
+static int wb_grow(WBuf *b, u32 need)
+{
+    u32 ncap = b->cap ? b->cap : 64;
+    u8 *np = NULL;
+
+    /* 注意判据是"**容量**够不够装 need"，不是"还有没有空格"：wb_bytes 一次
+     * 要写 n 个字节，只要 cap >= need 就已经够，否则必须扩（早先这里写成
+     * `b->n < b->cap` 就返回，多字节写入会越过缓冲区尾部把堆写坏）。 */
+    if (b->cap >= need)
+        return 1;
+    while (ncap < need) {
+        if (ncap > 0x40000000u) {
+            wasm_err("wasm32: 缓冲超过 1 GiB，放弃");
+            return 0;
+        }
+        ncap = ncap * 2 + 64;
+    }
+    np = (u8 *)realloc(b->p, ncap);
+    if (!np) {
+        wasm_err("wasm32: 内存不足（缓冲扩到 %u 字节）", ncap);
+        b->cap = b->n;      /* 之后所有写入都变成空操作 */
+        return 0;
+    }
+    b->p = np;
+    b->cap = ncap;
+    return 1;
+}
+
+static void wb_u8(WBuf *b, u32 v)
+{
+    if (b->n >= b->cap && !wb_grow(b, b->n + 1))
+        return;
+    b->p[b->n++] = (u8)(v & 0xFFu);
+}
+
+static void wb_bytes(WBuf *b, const u8 *src, u32 n)
+{
+    u32 i = 0;
+
+    if (!n)
+        return;
+    if (b->n + n < b->n) {              /* u32 溢出 */
+        wasm_err("wasm32: 缓冲长度溢出");
+        return;
+    }
+    if (b->n + n > b->cap && !wb_grow(b, b->n + n))
+        return;
+    for (i = 0; i < n; i++)
+        b->p[b->n + i] = src[i];
+    b->n += n;
+}
+
+/* 无符号 LEB128（最多 10 字节，超了就是编码器自己的 bug） */
+static void wb_leb(WBuf *b, u64 v)
+{
+    int guard = 0;
+
+    for (;;) {
+        u8 byte = (u8)(v & 0x7Fu);
+        u64 rest = v >> 7;
+
+        if (rest)
+            byte = (u8)(byte | 0x80u);
+        wb_u8(b, byte);
+        if (!rest)
+            return;
+        v = rest;
+        if (++guard > 10) {
+            wasm_err("wasm32: LEB128 超长（编码器内部错误）");
+            return;
+        }
+    }
+}
+
+/* 有符号 LEB128 */
+static void wb_sleb(WBuf *b, i64 v)
+{
+    int guard = 0;
+
+    for (;;) {
+        u8 byte = (u8)((u64)v & 0x7Fu);
+        i64 rest = v >> 7;
+        int more = 1;
+
+        if (rest == 0 && !(byte & 0x40u))
+            more = 0;
+        else if (rest == -1 && (byte & 0x40u))
+            more = 0;
+        if (more)
+            byte = (u8)(byte | 0x80u);
+        wb_u8(b, byte);
+        if (!more)
+            return;
+        v = rest;
+        if (++guard > 10) {
+            wasm_err("wasm32: 有符号 LEB128 超长（编码器内部错误）");
+            return;
+        }
+    }
+}
+
+/* 5 字节 "padded LEB"：前 4 字节高位全 1、末字节高位 0。
+ * 任意 u32 都能无损放下（4×7 + 4 位），所以占位与回填长度永远一致。 */
+static void wb_pad(WBuf *b, u32 v)
+{
+    wb_u8(b, (v & 0x7Fu) | 0x80u);
+    wb_u8(b, ((v >> 7) & 0x7Fu) | 0x80u);
+    wb_u8(b, ((v >> 14) & 0x7Fu) | 0x80u);
+    wb_u8(b, ((v >> 21) & 0x7Fu) | 0x80u);
+    wb_u8(b, (v >> 28) & 0x0Fu);
+}
+
+static void wb_pad_set(WBuf *b, u32 off, u32 v)
+{
+    if (!b || off + 5u > b->n) {
+        wasm_err("wasm32: 回填位置越界（编码器内部错误：off=%u len=%u）",
+                 off, b ? b->n : 0u);
+        return;
+    }
+    b->p[off + 0] = (u8)((v & 0x7Fu) | 0x80u);
+    b->p[off + 1] = (u8)(((v >> 7) & 0x7Fu) | 0x80u);
+    b->p[off + 2] = (u8)(((v >> 14) & 0x7Fu) | 0x80u);
+    b->p[off + 3] = (u8)(((v >> 21) & 0x7Fu) | 0x80u);
+    b->p[off + 4] = (u8)((v >> 28) & 0x0Fu);
+}
+
+/* 名字（import/export 用）：vec 字节，长度是 LEB */
+static void wb_str(WBuf *b, const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+
+    wb_leb(b, (u64)n);
+    if (n)
+        wb_bytes(b, (const u8 *)s, (u32)n);
+}
+
+/* ---------- 类型 interning ----------
+ * 本后端只出现"若干个 i64 形参 → 一个 i64 返回值"这一族签名（以及 _start 的
+ * 无参版本），所以 (np, nr) 就能唯一确定一个 functype。类型数上限 16 足够
+ * （P4 按 nparams 分型后也远小于它）。 */
+#define WASM_TY_MAX 16u
+
+static u8 WASM_TY_NP[WASM_TY_MAX];
+static u8 WASM_TY_NR[WASM_TY_MAX];
+static u32 WASM_NTY;
+
+static u32 wtype_id(u32 np, u32 nr)
+{
+    u32 i = 0;
+
+    for (i = 0; i < WASM_NTY; i++)
+        if ((u32)WASM_TY_NP[i] == np && (u32)WASM_TY_NR[i] == nr)
+            return i;
+    if (WASM_NTY >= WASM_TY_MAX) {
+        wasm_err("wasm32: functype 太多（上限 %u）", WASM_TY_MAX);
+        return 0;
+    }
+    WASM_TY_NP[WASM_NTY] = (u8)np;
+    WASM_TY_NR[WASM_NTY] = (u8)nr;
+    return WASM_NTY++;
+}
+
+/* ---------- 模块状态 ---------- */
+
+static int WASM_MODE;
+static WBuf WASM_MOD;               /* 最终模块字节 */
+static u32 WASM_TY_MAIN;            /* (i64×12) -> i64 */
+static u32 WASM_TY_START;           /* () -> i64 */
+static u32 WASM_TY_SYS;             /* (i64×8) -> i64 */
+
+static WBuf *WASM_FN_BODY[WASM_FN_MAX];
+static u32 WASM_FN_SYM[WASM_FN_MAX];
+static u32 WASM_FN_TY[WASM_FN_MAX];
+static u32 WASM_NFN;
+
+static u32 *WASM_SYMO;              /* 符号 id → 函数序号+1（0 = 没发射过） */
+static u32 WASM_SYMCAP;
+
+/* 回填表：每条记录一个 5 字节占位的位置 */
+typedef struct WPatch {
+    u32 fn;         /* 属于哪个函数体（WASM_FN_BODY 下标） */
+    u32 off;        /* 在函数体缓冲里的偏移 */
+    u32 kind;       /* WP_* */
+    u32 val;        /* 符号 id / 类型 id / 固定值 */
+} WPatch;
+
+static WPatch *WASM_PT;
+static u32 WASM_NPT;
+static u32 WASM_PTCAP;
+
+static void wasm_set_mode(void) { WASM_MODE = 1; }
+static int wasm_mode(void) { return WASM_MODE; }
+
+static void wasm_patch_add(u32 fn, u32 off, u32 kind, u32 val)
+{
+    if (WASM_NPT >= WASM_PTCAP) {
+        u32 ncap = WASM_PTCAP ? WASM_PTCAP * 2 : 256;
+        WPatch *np = (WPatch *)calloc(ncap, sizeof(WPatch));
+
+        if (!np) {
+            wasm_err("wasm32: 内存不足（回填表 %u 项）", ncap);
+            return;
+        }
+        if (WASM_PT) {
+            memcpy(np, WASM_PT, (size_t)WASM_NPT * sizeof(WPatch));
+            free(WASM_PT);
+        }
+        WASM_PT = np;
+        WASM_PTCAP = ncap;
+    }
+    WASM_PT[WASM_NPT].fn = fn;
+    WASM_PT[WASM_NPT].off = off;
+    WASM_PT[WASM_NPT].kind = kind;
+    WASM_PT[WASM_NPT].val = val;
+    WASM_NPT++;
+}
+
+/* 符号表扩容：函数随着解析不断出现，符号 id 也在长，所以按需加 */
+static int wasm_symo_need(u32 sym)
+{
+    u32 ncap = 0;
+    u32 *np = NULL;
+
+    if (sym < WASM_SYMCAP)
+        return 1;
+    ncap = sym + 4096u;
+    np = (u32 *)calloc(ncap, sizeof(u32));
+    if (!np) {
+        wasm_err("wasm32: 内存不足（符号表 %u 项）", ncap);
+        return 0;
+    }
+    if (WASM_SYMO) {
+        memcpy(np, WASM_SYMO, (size_t)WASM_SYMCAP * sizeof(u32));
+        free(WASM_SYMO);
+    }
+    WASM_SYMO = np;
+    WASM_SYMCAP = ncap;
+    return 1;
+}
+
+/* 符号 id → 函数序号+1。**不能只按 id 查**：前向声明/递归/跨 TU 引用拿到
+ * 的符号 id 可能与真正定义的那个 id 不同（x64.c6 的 x64_sym 按名字 hash-consing，
+ * 但前端在某些路径上会先建一个占位 id）。llvm.c6 处理同一个坑的办法是从暂存
+ * 流里按 "define @名字" 反查，这里照同一个口径：id 查不到就按名字找已发射的
+ * 函数，找到后把映射补上（下次直接命中）。 */
+static u32 wasm_sym_ord(u32 sym)
+{
+    u32 i = 0;
+    const char *nm = NULL;
+
+    if (sym < WASM_SYMCAP && WASM_SYMO[sym])
+        return WASM_SYMO[sym];
+    if (sym >= X64.nsym || !X64.sym[sym].name)
+        return 0;
+    nm = X64.sym[sym].name;
+    for (i = 0; i < WASM_NFN; i++) {
+        u32 fs = WASM_FN_SYM[i];
+
+        if (fs == 0xFFFFFFFFu || fs >= X64.nsym || !X64.sym[fs].name)
+            continue;
+        if (strcmp(X64.sym[fs].name, nm) == 0) {
+            if (sym < WASM_SYMCAP)
+                WASM_SYMO[sym] = i + 1u;
+            return i + 1u;
+        }
+    }
+    /* 别名兜底（第三层）：名字不同、id 也不同，但 va 相同 = 同一份代码。
+     * 前端的 alias_apply() 已经跑过（pa_finish 开头），它把目标符号的
+     * off/va/defined 拷到了别名符号上；wasm 后端在发射时给每个函数符号拍了
+     * WASM_FN_VA + 序号（见 wasm_emit_fn2），两边自然对上。
+     * 只认 "defined 且 va 非 0"：未定义的占位符号 va 是 0，不能拿它去撞
+     * BSS 符号（BSS 的 va 也是 0）。这条必须排在名字匹配之后 —— 名字总是
+     * 更硬的证据，va 只是别名接过来的线索。 */
+    if (X64.sym[sym].defined && X64.sym[sym].va) {
+        u32 va = X64.sym[sym].va;
+
+        for (i = 0; i < WASM_NFN; i++) {
+            u32 fs = WASM_FN_SYM[i];
+
+            if (fs == 0xFFFFFFFFu || fs >= X64.nsym)
+                continue;
+            if (X64.sym[fs].va != va)
+                continue;
+            if (sym < WASM_SYMCAP)
+                WASM_SYMO[sym] = i + 1u;
+            return i + 1u;
+        }
+    }
+    return 0;
+}
+
+static const char *wasm_sym_name(u32 sym)
+{
+    if (sym < X64.nsym && X64.sym[sym].name && X64.sym[sym].name[0])
+        return X64.sym[sym].name;
+    return "?";
+}
+
+/* ---------- 数据段 / BSS / 堆的地址空间（§3.2） ----------
+ *   [0, 64KiB)      空洞（null 必 trap）
+ *   DATA_BASE       数据镜像（DATA_IMG 原样）
+ *   +align16(n)     BSS（线性内存天然全零，不占 data 段）
+ *   __heap_base     堆起点（运行库自己从这儿往上 bump，见 rt_wasm.c6）
+ *   ...
+ *   STACK_TOP       栈顶，往下长
+ * DATA_IMG 的下标 i 对应线性地址 DATA_BASE + i（符号的 off 是文件偏移，
+ * 要减掉 ELF 头长度才是下标——与 aout.c6 / c99.c6 的口径一致）。 */
+static u32 wasm_data_bytes(void)
+{
+    return DATA_IMG.n;
+}
+
+static u32 wasm_align16(u32 v)
+{
+    return (v + 15u) & 0xFFFFFFF0u;
+}
+
+/* BSS 起点：固定地址，不依赖数据段大小（见上面的说明） */
+static u32 wasm_bss_base(void)
+{
+    return WASM_DATA_BASE + WASM_DATA_RESERVE;
+}
+
+/* 数据符号的线性地址（off 是文件偏移） */
+static u32 wasm_data_va(u32 sym)
+{
+    return WASM_DATA_BASE + (X64.sym[sym].off - (u32)ELF_HDR);
+}
+
+static u32 wasm_bss_va(u32 sym)
+{
+    return wasm_bss_base() + X64.sym[sym].bss_off;
+}
+
+/* 堆起点 = BSS 之后的第一个 16 对齐地址 */
+static u32 wasm_heap_base(void)
+{
+    return wasm_align16(wasm_bss_base() + X64.bss_n);
+}
+
+/* ---------- 打开 / 收尾 ---------- */
+
+static int wasm_open(const char *out)
+{
+    u32 i = 0;
+
+    (void)out;
+    WASM_MODE = 1;
+    WASM_ERR = 0;
+    WASM_NFN = 0;
+    WASM_NPT = 0;
+    WASM_NTY = 0;
+    WASM_SYMO = NULL;
+    WASM_SYMCAP = 0;
+    for (i = 0; i < WASM_FN_MAX; i++) {
+        WASM_FN_BODY[i] = NULL;
+        WASM_FN_SYM[i] = 0;
+        WASM_FN_TY[i] = 0;
+    }
+    wb_init(&WASM_MOD, 8192);
+    /* 顺序固定：0 = 内部统一签名（call_indirect 的签名），1 = _start，
+     * 2 = linux.syscall。后面 wtype_id 只会命中它们。 */
+    WASM_TY_MAIN = wtype_id(WASM_NARGS, 1);
+    WASM_TY_START = wtype_id(0, 1);
+    WASM_TY_SYS = wtype_id(WASM_SYS_NARGS, 1);
+    return 1;
+}
+
+/* ---------- B. IR → wasm 代码生成 ---------- */
+
+/* 每个函数一份的发射上下文 */
+typedef struct WEmit {
+    WBuf *b;            /* 函数体缓冲（含 locals 声明） */
+    IrFn *f;
+    u8 *need;           /* 每个 vreg 是否要"写穿"到内存槽（地址被取过的槽/形参） */
+    int memv;           /* 1 = vreg 全住帧内存（async 任务体：要跨挂起点活着。
+                         * wasm 局部量每次恢复都是新的，帧内存在任务块里） */
+    u32 frame;          /* 本函数帧大小 */
+    u32 nseg;           /* 标签个数（= 分发块个数） */
+    u32 depth;          /* 当前位置回 $dispatch 的相对深度（按段算好） */
+    int noloop;         /* 1 = 还在序言段：没有分发循环可以 br，只写 $pc */
+    u32 lt;             /* i64 便签局部量的起始下标 */
+    u32 li;             /* i32 便签局部量的起始下标 */
+    u32 av[64];         /* IR_ARG 收下的实参 vreg（按出现顺序） */
+    u32 na;             /* 收下几个 */
+} WEmit;
+
+static void w_op(WBuf *b, u32 op) { wb_u8(b, op); }
+static void w_lget(WBuf *b, u32 i) { wb_u8(b, 0x20); wb_leb(b, i); }
+static void w_lset(WBuf *b, u32 i) { wb_u8(b, 0x21); wb_leb(b, i); }
+static void w_ltee(WBuf *b, u32 i) { wb_u8(b, 0x22); wb_leb(b, i); }
+static void w_gget(WBuf *b, u32 i) { wb_u8(b, 0x23); wb_leb(b, i); }
+static void w_gset(WBuf *b, u32 i) { wb_u8(b, 0x24); wb_leb(b, i); }
+static void w_i32c(WBuf *b, i32 v) { wb_u8(b, 0x41); wb_sleb(b, (i64)v); }
+static void w_i64c(WBuf *b, i64 v) { wb_u8(b, 0x42); wb_sleb(b, v); }
+
+/* 地址（i64 线性偏移）→ i32 之后按宽度读写。align 一律写 0（= 1 字节），
+ * 不做对齐假设：IR 说的地址是字节偏移，前端也没有对齐保证。 */
+static void w_load(WBuf *b, u32 size, int sign)
+{
+    u32 op = 0x29;      /* i64.load */
+
+    if (size == 4)
+        op = sign ? 0x34 : 0x35;    /* i64.load32_s / _u */
+    else if (size == 2)
+        op = sign ? 0x32 : 0x33;    /* i64.load16_s / _u */
+    else if (size == 1)
+        op = sign ? 0x30 : 0x31;    /* i64.load8_s / _u */
+    wb_u8(b, op);
+    wb_leb(b, 0);       /* memarg.align = 0 */
+    wb_leb(b, 0);       /* memarg.offset = 0 */
+}
+
+static void w_store(WBuf *b, u32 size)
+{
+    u32 op = 0x37;      /* i64.store */
+
+    if (size == 4)
+        op = 0x3E;      /* i64.store32 */
+    else if (size == 2)
+        op = 0x3D;      /* i64.store16 */
+    else if (size == 1)
+        op = 0x3C;      /* i64.store8 */
+    wb_u8(b, op);
+    wb_leb(b, 0);
+    wb_leb(b, 0);
+}
+
+/* 帧槽 n 的地址 = $fp - 16*(n+1)，与前端 X64_SLOT 同一条公式。
+ * IR 里的地址一律是 i64（LP64），而 wasm 的 load/store 取 i32 偏移，
+ * 所以两个形状各留一个：i64 给 IR 值用，i32 给 store 的地址操作数用。 */
+static void w_slot_addr_i32(WEmit *e, u32 n)
+{
+    w_lget(e->b, WL_FP);
+    w_i32c(e->b, (i32)(0u - 16u * (n + 1u)));
+    w_op(e->b, 0x6A);           /* i32.add */
+}
+
+static void w_slot_addr(WEmit *e, u32 n)
+{
+    w_slot_addr_i32(e, n);
+    w_op(e->b, 0xAD);           /* i64.extend_i32_u */
+}
+
+/* 栈顶 → vreg。地址被取用过的槽（含形参）要同步写内存：
+ * 前端对局部标量的访问是"先 IR_ADDR 拿槽地址、再 LOAD/STORE"，
+ * 只写 wasm 局部量会让那条内存路径读到旧值（设计文档 W3）。 */
+static void we_setv(WEmit *e, u32 v)
+{
+    if (v >= e->f->nvreg) {
+        wasm_err("wasm32: 写 vreg %u 越界（nvreg=%u）", v, e->f->nvreg);
+        return;
+    }
+    w_lset(e->b, WL_VREG(v));
+    if (e->memv || (e->need && e->need[v])) {
+        w_slot_addr_i32(e, v);
+        w_lget(e->b, WL_VREG(v));
+        w_store(e->b, 8);
+    }
+}
+
+static void we_getv(WEmit *e, u32 v)
+{
+    if (v >= e->f->nvreg) {
+        wasm_err("wasm32: 读 vreg %u 越界（nvreg=%u）", v, e->f->nvreg);
+        w_i64c(e->b, 0);
+        return;
+    }
+    if (e->memv) {
+        /* 任务体：vreg 全住帧内存（wasm 局部量跨不过挂起点） */
+        w_slot_addr_i32(e, v);
+        w_load(e->b, 8, 0);
+        return;
+    }
+    w_lget(e->b, WL_VREG(v));
+}
+
+/* 尾声 + return：先把 $sp 还回去（每个 return 都要还，否则调用者的
+ * 栈指针一路漏下去），再返回值。 */
+static void we_ret(WEmit *e, int hasv, u32 v)
+{
+    if (hasv)
+        we_getv(e, v);
+    else
+        w_i64c(e->b, 0);
+    w_lget(e->b, WL_ENTRY);
+    w_gset(e->b, WG_SP);
+    w_op(e->b, 0x0F);           /* return */
+}
+
+/* IR_CONST 的立即数按 IR 类型宽度扩展（与 llvm.c6 的 cv 计算同口径） */
+static i64 wasm_const_val(u8 type, u32 imm)
+{
+    i64 cv = (i64)(u32)imm;
+
+    if (type == IRT_U8)
+        cv = (i64)(u8)cv;
+    else if (type == IRT_U16)
+        cv = (i64)(u16)cv;
+    else if (type == IRT_U32)
+        cv = (i64)(u32)cv;
+    else if (type == IRT_I8)
+        cv = (i64)(int8_t)(u8)cv;
+    else if (type == IRT_I16)
+        cv = (i64)(int16_t)(u16)cv;
+    else if (type == IRT_I32)
+        cv = (i64)(i32)(u32)cv;
+    return cv;
+}
+
+/* SEXT/ZEXT/TRUNC 的落地：宽度与有符号性决定用哪条（与 x64 的 x_extend_self
+ * 一致——TRUNC 到无符号类型要**零**扩，`(unsigned int)-1` 不是 -1）。 */
+static void w_extend(WBuf *b, u32 width, int sign)
+{
+    if (width >= 8)
+        return;                 /* 64 位：原样 */
+    if (width == 4) {
+        if (sign) {
+            wb_u8(b, 0xC4);     /* i64.extend32_s */
+        } else {
+            w_i64c(b, 0xFFFFFFFFLL);
+            wb_u8(b, 0x83);     /* i64.and */
+        }
+        return;
+    }
+    if (width == 2) {
+        if (sign) {
+            wb_u8(b, 0xC3);     /* i64.extend16_s */
+        } else {
+            w_i64c(b, 0xFFFFLL);
+            wb_u8(b, 0x83);
+        }
+        return;
+    }
+    if (sign) {
+        wb_u8(b, 0xC2);         /* i64.extend8_s */
+    } else {
+        w_i64c(b, 0xFFLL);
+        wb_u8(b, 0x83);
+    }
+}
+
+/* 二元整数运算：a op b */
+static void w_binop(WBuf *b, u32 op, u8 type)
+{
+    (void)type;
+    wb_u8(b, op);
+}
+
+/* ---------- 浮点 ----------
+ * 约定：浮点值在 vreg（i64 局部量）里存的是**位模式**——f32 在低 32 位，f64 占
+ * 满 64 位。这样 LOAD/STORE/CONST/COPY/BITCAST 一律按位搬，不需要为浮点单开一条
+ * 通路；只有真正做浮点运算时才 reinterpret 进来、算完再装回去。
+ * 与 x64 后端的口径一致（那边浮点值也是放在通用寄存器/帧槽里的位模式）。 */
+static void w_f32_in(WBuf *b) { wb_u8(b, 0xA7); wb_u8(b, 0xBE); }   /* → f32 */
+static void w_f32_out(WBuf *b) { wb_u8(b, 0xBC); wb_u8(b, 0xAD); }  /* f32 → */
+static void w_f64_in(WBuf *b) { wb_u8(b, 0xBF); }                   /* → f64 */
+static void w_f64_out(WBuf *b) { wb_u8(b, 0xBD); }                  /* f64 → */
+
+/* ---------- 后端内建（§3.6，按名字识别，不产生导入） ---------- */
+#define WB_SYS6    1u
+#define WB_GROW    2u
+#define WB_MEMSIZE 3u
+#define WB_TRAP    4u
+#define WB_HEAP    5u
+
+static u32 wasm_builtin(u32 sym)
+{
+    const char *nm = NULL;
+
+    if (sym >= X64.nsym || !X64.sym[sym].name)
+        return 0;
+    nm = X64.sym[sym].name;
+    if (strcmp(nm, "__c6_wasm_syscall6") == 0)
+        return WB_SYS6;
+    if (strcmp(nm, "__c6_wasm_grow") == 0)
+        return WB_GROW;
+    if (strcmp(nm, "__c6_wasm_memsize") == 0)
+        return WB_MEMSIZE;
+    if (strcmp(nm, "__c6_wasm_trap") == 0)
+        return WB_TRAP;
+    if (strcmp(nm, "__c6_wasm_heapbase") == 0)
+        return WB_HEAP;
+    return 0;
+}
+
+/* 实参多于 6 个时，第 7 个起同时放进调用者帧底的"溢出区"：
+ * 地址 = $sp + 16 + (k-6)*8，而 $sp 在调用点就是被调者的 $fp，
+ * 所以被调者看到的溢出区与 SysV 完全同形（va_start/va_arg 直接复用）。 */
+static void w_arg_over(WEmit *e, u32 k, u32 v)
+{
+    w_gget(e->b, WG_SP);
+    w_i32c(e->b, (i32)(16u + (k - WASM_ARG_OVER) * 8u));
+    w_op(e->b, 0x6A);                   /* i32.add */
+    we_getv(e, v);
+    w_store(e->b, 8);
+    we_getv(e, v);                      /* 再取一次：值还要留给 call */
+}
+
+/* 压实参：前 12 个走内部签名的 i64 形参，超过 6 个的同时进溢出区。
+ * 返回 0 表示实参个数超出这个 ABI 能表达的范围。 */
+static int w_push_args(WEmit *e, const u32 *av, u32 na)
+{
+    u32 k = 0;
+
+    for (k = 0; k < na && k < 64; k++) {
+        if (k >= WASM_ARG_OVER && k < WASM_NARGS)
+            w_arg_over(e, k, av[k]);
+        else
+            we_getv(e, av[k]);
+    }
+    for (k = na; k < WASM_NARGS; k++)
+        w_i64c(e->b, 0);                /* 缺的补 0：内部函数只取自己那几个 */
+    if (na > WASM_NARGS) {
+        /* 13 个以上实参：多出来的只能走溢出区（形参上限 16，见 IrFn.params） */
+        for (k = WASM_NARGS; k < na && k < 64; k++) {
+            /* 溢出区的第 13 个及以后由 callee 自己按 [fp+16+...] 读，
+             * 这里只需要把值写进去（不占形参）。store 取 [地址, 值]。 */
+            w_gget(e->b, WG_SP);
+            w_i32c(e->b, (i32)(16u + (k - WASM_ARG_OVER) * 8u));
+            w_op(e->b, 0x6A);
+            we_getv(e, av[k]);
+            w_store(e->b, 8);
+        }
+    }
+    return 1;
+}
+
+/* 一段一条的 op 发射。返回 0 表示"这条 op 已经终结了这个基本块"。
+ * 注意：IR 里允许出现"紧跟在 br/jmp/ret 后面的死代码"（前端在 return 与
+ * cleanup 的边界上留了几段），wasm 的校验器对不可达代码是宽松的（多态栈），
+ * 所以照原样线性发出去就好，不需要像 LLVM 后端那样开死块接住。 */
+static int we_op(WEmit *e, u32 img_fn, IrOp *o)
+{
+    WBuf *b = e->b;
+    u32 sz = ir_type_size(o->type);
+    int sign = ir_type_signed(o->type);
+
+    switch (o->op) {
+    case IR_NOP:
+    case IR_COMMENT:
+        return 0;
+
+    case IR_CONST:
+        w_i64c(b, wasm_const_val(o->type, o->imm));
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_CONSTK:
+        if (o->imm >= e->f->nk) {
+            wasm_err("wasm32: 常量池下标越界（%u/%u）", o->imm, e->f->nk);
+            return 0;
+        }
+        w_i64c(b, (i64)e->f->kpool[o->imm]);
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_MOV:
+        we_getv(e, o->a);
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_BITCAST:
+        /* 位模式重解释：两边在槽/局部量里本来就是原始位，整值搬即可 */
+        we_getv(e, o->a);
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_LOAD:
+        we_getv(e, o->a);
+        w_op(b, 0xA7);          /* i32.wrap_i64 */
+        w_load(b, sz, sign);
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_STORE:
+        we_getv(e, o->dst);     /* 地址 */
+        w_op(b, 0xA7);          /* i32.wrap_i64 */
+        we_getv(e, o->a);       /* 值 */
+        w_store(b, sz);
+        return 0;
+
+    case IR_ADDR: {
+        i32 disp = (i32)o->imm;
+
+        if (o->flags & 2u) {
+            /* 符号地址：数据符号 → 线性内存地址；代码符号 → 表下标 */
+            u32 sym = o->imm;
+
+            if (sym >= X64.nsym || !X64.sym[sym].name) {
+                wasm_err("wasm32: IR_ADDR 引用了不存在的符号（%u）", sym);
+                return 0;
+            }
+            if (!X64.sym[sym].defined && X64.sym[sym].is_data) {
+                wasm_err("wasm32: 未定义的数据符号 '%s'", wasm_sym_name(sym));
+                return 0;
+            }
+            if (X64.sym[sym].is_data) {
+                u32 off = X64.sym[sym].off;
+
+                if (X64.sym[sym].is_bss) {
+                    /* BSS 紧跟在数据镜像之后；线性内存本来就是全零，
+                     * 所以 BSS 不需要 data 段，只占地址空间。 */
+                    w_i64c(b, (i64)wasm_bss_va(sym));
+                    if (o->flags & 4u) {
+                        if (!e->f->kpool || o->c >= e->f->nk) {
+                            wasm_err("wasm32: IR_ADDR 的加数下标越界（%u/%u）",
+                                     o->c, e->f->kpool ? e->f->nk : 0u);
+                            return 0;
+                        }
+                        w_i64c(b, (i64)e->f->kpool[o->c]);
+                        w_op(b, 0x7C);
+                    }
+                    if (o->a) {
+                        we_getv(e, o->a);
+                        w_op(b, 0x7C);
+                    }
+                    we_setv(e, o->dst);
+                    return 0;
+                }
+                if (off < (u32)ELF_HDR) {
+                    wasm_err("wasm32: 数据符号 '%s' 的镜像偏移 %u 落在 ELF 头里",
+                             wasm_sym_name(sym), off);
+                    return 0;
+                }
+                w_i64c(b, (i64)wasm_data_va(sym));
+            } else {
+                wb_u8(b, 0x42);             /* i64.const <表下标>（收尾回填） */
+                wasm_patch_add(img_fn, b->n, WP_SLOT, sym);
+                wb_pad(b, 0);
+            }
+        } else if (o->flags & 1u) {
+            w_i64c(b, (i64)(u32)o->imm);    /* 绝对地址（自测/hello 用） */
+        } else {
+            /* 帧槽：-16*(n+1)，必须落在 [$fp-$frame, $fp) 之内 */
+            i32 lo = (i32)(0u - e->frame);
+
+            if (disp >= 0 || disp < lo || (disp & 15) != 0) {
+                wasm_err("wasm32: 帧槽偏移 %d 越界（帧 %u 字节，"
+                         "槽必须落在 [%d, 0) 且 16 对齐）", (int)disp, e->frame, (int)lo);
+                return 0;
+            }
+            w_slot_addr(e, (u32)((0 - disp) / 16 - 1));
+        }
+        if (o->flags & 4u) {
+            /* `sym +- 常量`：加数在 kpool 里（正负都按有符号） */
+            if (!e->f->kpool || o->c >= e->f->nk) {
+                wasm_err("wasm32: IR_ADDR 的加数下标越界（%u/%u）",
+                         o->c, e->f->kpool ? e->f->nk : 0u);
+                return 0;
+            }
+            w_i64c(b, (i64)e->f->kpool[o->c]);
+            w_op(b, 0x7C);                  /* i64.add */
+        }
+        if (o->a) {
+            we_getv(e, o->a);
+            w_op(b, 0x7C);                  /* i64.add */
+        }
+        we_setv(e, o->dst);
+        return 0;
+    }
+
+    case IR_LEA: {
+        u32 sc = (o->imm == 2u || o->imm == 4u || o->imm == 8u) ? o->imm : 1u;
+
+        we_getv(e, o->a);
+        if (o->b) {
+            we_getv(e, o->b);
+            if (sc != 1u) {
+                w_i64c(b, (i64)sc);
+                w_op(b, 0x7E);              /* i64.mul */
+            }
+            w_op(b, 0x7C);                  /* i64.add */
+        } else if (o->imm) {
+            w_i64c(b, (i64)o->imm);
+            w_op(b, 0x7C);
+        }
+        we_setv(e, o->dst);
+        return 0;
+    }
+
+    case IR_COPY:
+    case IR_MEMCPY: {
+        /* 逐字节循环。P0 只要求正确，P4 再看要不要 8 字节块搬。 */
+        u32 dl = e->li + 0u;
+        u32 sl = e->li + 1u;
+        u32 nl = e->li + 2u;
+
+        we_getv(e, o->dst);
+        w_op(b, 0xA7);
+        w_lset(b, dl);
+        we_getv(e, o->a);
+        w_op(b, 0xA7);
+        w_lset(b, sl);
+        w_i32c(b, (i32)o->imm);
+        w_lset(b, nl);
+        w_op(b, 0x02);                      /* block */
+        wb_u8(b, WT_EMPTY);
+        w_op(b, 0x03);                      /* loop */
+        wb_u8(b, WT_EMPTY);
+        w_lget(b, nl);
+        w_op(b, 0x45);                      /* i32.eqz */
+        wb_u8(b, 0x0D); wb_leb(b, 1);       /* br_if 1（退出 block） */
+        w_lget(b, dl);
+        w_lget(b, sl);
+        wb_u8(b, 0x2D); wb_leb(b, 0); wb_leb(b, 0);   /* i32.load8_u */
+        wb_u8(b, 0x3A); wb_leb(b, 0); wb_leb(b, 0);   /* i32.store8 */
+        w_lget(b, dl); w_i32c(b, 1); w_op(b, 0x6A); w_lset(b, dl);
+        w_lget(b, sl); w_i32c(b, 1); w_op(b, 0x6A); w_lset(b, sl);
+        w_lget(b, nl); w_i32c(b, 1); w_op(b, 0x6B); w_lset(b, nl);
+        wb_u8(b, 0x0C); wb_leb(b, 0);        /* br 0 */
+        wb_u8(b, 0x0B);                      /* end loop */
+        wb_u8(b, 0x0B);                      /* end block */
+        return 0;
+    }
+
+    case IR_MEMSET: {
+        u32 dl = e->li + 0u;
+        u32 vl = e->li + 1u;
+        u32 nl = e->li + 2u;
+
+        we_getv(e, o->dst);
+        w_op(b, 0xA7);
+        w_lset(b, dl);
+        we_getv(e, o->a);
+        w_op(b, 0xA7);                      /* 低 8 位就是填充字节 */
+        w_lset(b, vl);
+        w_i32c(b, (i32)o->imm);
+        w_lset(b, nl);
+        w_op(b, 0x02);
+        wb_u8(b, WT_EMPTY);
+        w_op(b, 0x03);
+        wb_u8(b, WT_EMPTY);
+        w_lget(b, nl);
+        w_op(b, 0x45);
+        wb_u8(b, 0x0D); wb_leb(b, 1);
+        w_lget(b, dl);
+        w_lget(b, vl);
+        wb_u8(b, 0x3A); wb_leb(b, 0); wb_leb(b, 0);   /* i32.store8 */
+        w_lget(b, dl); w_i32c(b, 1); w_op(b, 0x6A); w_lset(b, dl);
+        w_lget(b, nl); w_i32c(b, 1); w_op(b, 0x6B); w_lset(b, nl);
+        wb_u8(b, 0x0C); wb_leb(b, 0);
+        wb_u8(b, 0x0B);
+        wb_u8(b, 0x0B);
+        return 0;
+    }
+
+    case IR_ADD:
+    case IR_SUB:
+    case IR_MUL:
+    case IR_AND:
+    case IR_OR:
+    case IR_XOR:
+    case IR_DIV:
+    case IR_MOD:
+    case IR_UDIV:
+    case IR_UMOD:
+    case IR_SHL:
+    case IR_SHR:
+    case IR_SAR: {
+        u32 op = 0x7C;      /* i64.add */
+
+        if (o->op == IR_SUB)
+            op = 0x7D;
+        else if (o->op == IR_MUL)
+            op = 0x7E;
+        else if (o->op == IR_DIV)
+            op = 0x7F;      /* i64.div_s */
+        else if (o->op == IR_UDIV)
+            op = 0x80;      /* i64.div_u */
+        else if (o->op == IR_MOD)
+            op = 0x81;      /* i64.rem_s */
+        else if (o->op == IR_UMOD)
+            op = 0x82;      /* i64.rem_u */
+        else if (o->op == IR_AND)
+            op = 0x83;
+        else if (o->op == IR_OR)
+            op = 0x84;
+        else if (o->op == IR_XOR)
+            op = 0x85;
+        else if (o->op == IR_SHL)
+            op = 0x86;      /* i64.shl（wasm 自己按 64 取模，和 x86 一致） */
+        else if (o->op == IR_SAR)
+            op = 0x87;      /* i64.shr_s */
+        else if (o->op == IR_SHR)
+            op = 0x88;      /* i64.shr_u */
+        we_getv(e, o->a);
+        we_getv(e, o->b);
+        w_binop(b, op, o->type);
+        we_setv(e, o->dst);
+        return 0;
+    }
+
+    case IR_NEG:
+        w_i64c(b, 0);
+        we_getv(e, o->a);
+        w_op(b, 0x7D);                  /* 0 - a */
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_NOT:
+        we_getv(e, o->a);
+        w_i64c(b, -1);
+        w_op(b, 0x85);                  /* xor -1 */
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_CMP: {
+        u32 cond = o->flags;
+        u32 op = 0x51;                  /* i64.eq */
+
+        if (o->type == IRT_F32 || o->type == IRT_F64) {
+            /* 浮点比较：wasm 的 f32/f64 比较语义与 x86 的 ucomis+setcc 对齐——
+             * lt/le/gt/ge 碰上 NaN 得 0，eq 得 0，ne 得 1（x64 那边 EQ/NE 的
+             * NaN 特判就是为了这个）。有序比较在 x64 里被折算成 U* 那组，
+             * 这里同样先 +4 再映射。 */
+            u32 cc = o->flags;
+            u32 fop = 0;
+
+            if (cc >= IRCC_LT && cc <= IRCC_GE)
+                cc = cc + 4u;
+            if (o->type == IRT_F32) {
+                if (cc == IRCC_EQ)
+                    fop = 0x5B;
+                else if (cc == IRCC_NE)
+                    fop = 0x5C;
+                else if (cc == IRCC_ULT)
+                    fop = 0x5D;
+                else if (cc == IRCC_UGT)
+                    fop = 0x5E;
+                else if (cc == IRCC_ULE)
+                    fop = 0x5F;
+                else if (cc == IRCC_UGE)
+                    fop = 0x60;
+            } else {
+                if (cc == IRCC_EQ)
+                    fop = 0x61;
+                else if (cc == IRCC_NE)
+                    fop = 0x62;
+                else if (cc == IRCC_ULT)
+                    fop = 0x63;
+                else if (cc == IRCC_UGT)
+                    fop = 0x64;
+                else if (cc == IRCC_ULE)
+                    fop = 0x65;
+                else if (cc == IRCC_UGE)
+                    fop = 0x66;
+            }
+            if (!fop) {
+                wasm_err("wasm32: 浮点比较的条件码 %u 不认识", o->flags);
+                return 0;
+            }
+            we_getv(e, o->a);
+            if (o->type == IRT_F32)
+                w_f32_in(b);
+            else
+                w_f64_in(b);
+            we_getv(e, o->b);
+            if (o->type == IRT_F32)
+                w_f32_in(b);
+            else
+                w_f64_in(b);
+            w_op(b, fop);               /* 结果 i32 0/1 */
+            w_op(b, 0xAD);              /* i64.extend_i32_u */
+            we_setv(e, o->dst);
+            return 0;
+        }
+
+        if (cond == IRCC_NE)
+            op = 0x52;
+        else if (cond == IRCC_LT)
+            op = 0x53;
+        else if (cond == IRCC_ULT)
+            op = 0x54;
+        else if (cond == IRCC_GT)
+            op = 0x55;
+        else if (cond == IRCC_UGT)
+            op = 0x56;
+        else if (cond == IRCC_LE)
+            op = 0x57;
+        else if (cond == IRCC_ULE)
+            op = 0x58;
+        else if (cond == IRCC_GE)
+            op = 0x59;
+        else if (cond == IRCC_UGE)
+            op = 0x5A;
+        else if (cond != IRCC_EQ) {
+            wasm_err("wasm32: 未知的比较条件码 %u", cond);
+            return 0;
+        }
+        we_getv(e, o->a);
+        we_getv(e, o->b);
+        w_op(b, op);                    /* 结果 i32 0/1 */
+        w_op(b, 0xAD);                  /* i64.extend_i32_u */
+        we_setv(e, o->dst);
+        return 0;
+    }
+
+    case IR_SEXT:
+    case IR_ZEXT:
+    case IR_TRUNC: {
+        int uns = (o->type == IRT_U8 || o->type == IRT_U16 || o->type == IRT_U32
+                   || o->type == IRT_U64 || o->type == IRT_PTR);
+        int sg = !(o->op == IR_ZEXT || (o->op == IR_TRUNC && uns));
+
+        we_getv(e, o->a);
+        w_extend(b, sz, sg);
+        we_setv(e, o->dst);
+        return 0;
+    }
+
+    case IR_FADD:
+    case IR_FSUB:
+    case IR_FMUL:
+    case IR_FDIV: {
+        u32 fop = 0;
+
+        if (o->type == IRT_F32) {
+            fop = 0x92;                 /* f32.add */
+            if (o->op == IR_FSUB)
+                fop = 0x93;
+            else if (o->op == IR_FMUL)
+                fop = 0x94;
+            else if (o->op == IR_FDIV)
+                fop = 0x95;
+        } else {
+            fop = 0xA0;                 /* f64.add */
+            if (o->op == IR_FSUB)
+                fop = 0xA1;
+            else if (o->op == IR_FMUL)
+                fop = 0xA2;
+            else if (o->op == IR_FDIV)
+                fop = 0xA3;
+        }
+        we_getv(e, o->a);
+        if (o->type == IRT_F32)
+            w_f32_in(b);
+        else
+            w_f64_in(b);
+        we_getv(e, o->b);
+        if (o->type == IRT_F32)
+            w_f32_in(b);
+        else
+            w_f64_in(b);
+        w_op(b, fop);
+        if (o->type == IRT_F32)
+            w_f32_out(b);
+        else
+            w_f64_out(b);
+        we_setv(e, o->dst);
+        return 0;
+    }
+
+    case IR_FNEG:
+        we_getv(e, o->a);
+        if (o->type == IRT_F32) {
+            w_f32_in(b);
+            w_op(b, 0x8C);              /* f32.neg */
+            w_f32_out(b);
+        } else {
+            w_f64_in(b);
+            w_op(b, 0x9A);              /* f64.neg */
+            w_f64_out(b);
+        }
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_F2I:
+        /* type 是**源**浮点宽度，flags bit0 = 无符号目标（与 x64 一致） */
+        we_getv(e, o->a);
+        if (o->type == IRT_F32) {
+            w_f32_in(b);
+            w_op(b, (o->flags & 1u) ? 0xAF : 0xAE);   /* i64.trunc_f32_u/s */
+        } else {
+            w_f64_in(b);
+            w_op(b, (o->flags & 1u) ? 0xB1 : 0xB0);   /* i64.trunc_f64_u/s */
+        }
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_I2F:
+        /* type 是**目标**浮点宽度，flags bit0 = 无符号源 */
+        we_getv(e, o->a);
+        if (o->type == IRT_F32) {
+            w_op(b, (o->flags & 1u) ? 0xB5 : 0xB4);   /* f32.convert_i64_u/s */
+            w_f32_out(b);
+        } else {
+            w_op(b, (o->flags & 1u) ? 0xBA : 0xB9);   /* f64.convert_i64_u/s */
+            w_f64_out(b);
+        }
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_FCVT:
+        if (o->type == IRT_F64) {
+            /* f32 → f64 */
+            we_getv(e, o->a);
+            w_f32_in(b);
+            w_op(b, 0xBB);              /* f64.promote_f32 */
+            w_f64_out(b);
+        } else {
+            /* f64 → f32 */
+            we_getv(e, o->a);
+            w_f64_in(b);
+            w_op(b, 0xB6);              /* f32.demote_f64 */
+            w_f32_out(b);
+        }
+        we_setv(e, o->dst);
+        return 0;
+
+    /* ---------- 变参（SysV x86-64 的 va_list 形状，见 §3.4） ----------
+     * ap 指向 { gp_offset(u32) @0, fp_offset(u32) @4,
+     *            overflow_arg_area(ptr) @8, reg_save_area(ptr) @16 }
+     * 寄存器保存区 = 帧底（$fp - frame），形参落槽时已经按 0/8/16… 填好，
+     * 所以 va_start 只需要写四个字段，va_arg 则按 gp_offset < 48 分流。 */
+    case IR_VASTART: {
+        u32 named_gp = o->imm / 8u;
+        u32 ovf = 16u + (named_gp > WASM_ARG_OVER
+                         ? (named_gp - WASM_ARG_OVER) * 8u : 0u);
+        u32 tap = e->li + 0u;
+
+        we_getv(e, o->a);
+        w_op(b, 0xA7);                  /* i32.wrap_i64 */
+        w_lset(b, tap);
+        w_lget(b, tap);
+        w_i32c(b, (i32)o->imm);
+        wb_u8(b, 0x36); wb_leb(b, 0); wb_leb(b, 0);   /* i32.store：gp_offset */
+        w_lget(b, tap);
+        w_i32c(b, 4);
+        w_op(b, 0x6A);
+        w_i32c(b, (i32)WASM_GP_SAVE);
+        wb_u8(b, 0x36); wb_leb(b, 0); wb_leb(b, 0);   /* fp_offset = 48 */
+        /* overflow_arg_area = $fp + ovf */
+        w_lget(b, tap);
+        w_i32c(b, 8);
+        w_op(b, 0x6A);
+        w_lget(b, WL_FP);
+        w_i32c(b, (i32)ovf);
+        w_op(b, 0x6A);
+        w_op(b, 0xAD);                  /* i64.extend_i32_u */
+        wb_u8(b, 0x37); wb_leb(b, 0); wb_leb(b, 0);   /* i64.store */
+        /* reg_save_area = $fp - frame */
+        w_lget(b, tap);
+        w_i32c(b, 16);
+        w_op(b, 0x6A);
+        w_lget(b, WL_FP);
+        w_i32c(b, (i32)(0u - e->frame));
+        w_op(b, 0x6A);
+        w_op(b, 0xAD);
+        wb_u8(b, 0x37); wb_leb(b, 0); wb_leb(b, 0);
+        return 0;
+    }
+
+    case IR_VAARG: {
+        u32 tap = e->li + 0u;
+        u32 tgp = e->li + 1u;
+        u32 tov = e->li + 2u;
+        u32 tva = e->lt + 7u;
+
+        we_getv(e, o->a);
+        w_op(b, 0xA7);
+        w_lset(b, tap);
+        w_lget(b, tap);
+        wb_u8(b, 0x28); wb_leb(b, 0); wb_leb(b, 0);   /* i32.load：gp_offset */
+        w_lset(b, tgp);
+        w_lget(b, tgp);
+        w_i32c(b, (i32)WASM_GP_SAVE);
+        w_op(b, 0x49);                  /* i32.lt_u */
+        wb_u8(b, 0x04);
+        wb_u8(b, WV_I64);               /* if (result i64) */
+        /* 寄存器保存区：[ap+16] + gp_offset */
+        w_lget(b, tap);
+        w_i32c(b, 16);
+        w_op(b, 0x6A);
+        wb_u8(b, 0x29); wb_leb(b, 0); wb_leb(b, 0);   /* i64.load：reg_save_area */
+        w_op(b, 0xA7);
+        w_lget(b, tgp);
+        w_op(b, 0x6A);
+        wb_u8(b, 0x29); wb_leb(b, 0); wb_leb(b, 0);   /* value */
+        w_lset(b, tva);
+        w_lget(b, tap);
+        w_lget(b, tgp);
+        w_i32c(b, 8);
+        w_op(b, 0x6A);
+        wb_u8(b, 0x36); wb_leb(b, 0); wb_leb(b, 0);   /* gp_offset += 8 */
+        w_lget(b, tva);
+        wb_u8(b, 0x05);                 /* else */
+        /* 溢出区：[ap+8] 指向的当前位置 */
+        w_lget(b, tap);
+        w_i32c(b, 8);
+        w_op(b, 0x6A);
+        wb_u8(b, 0x29); wb_leb(b, 0); wb_leb(b, 0);
+        w_op(b, 0xA7);
+        w_ltee(b, tov);
+        wb_u8(b, 0x29); wb_leb(b, 0); wb_leb(b, 0);   /* value */
+        w_lset(b, tva);
+        w_lget(b, tap);
+        w_i32c(b, 8);
+        w_op(b, 0x6A);
+        w_lget(b, tov);
+        w_i32c(b, 8);
+        w_op(b, 0x6A);
+        w_op(b, 0xAD);
+        wb_u8(b, 0x37); wb_leb(b, 0); wb_leb(b, 0);   /* overflow += 8 */
+        w_lget(b, tva);
+        wb_u8(b, 0x0B);                 /* end if */
+        we_setv(e, o->dst);
+        return 0;
+    }
+
+    case IR_VAEND:
+        return 0;                       /* 无状态，空操作 */
+
+    case IR_LABELADDR:
+        /* `&&label` 的值就是这个标签在分发表里的下标（= 标签号），
+         * 与 $pc 同一套编号，JMPIND 直接拿来 br_table。 */
+        if (o->a >= e->nseg) {
+            wasm_err("wasm32: IR_LABELADDR 的标签号 %u 越界（nseg=%u）",
+                     o->a, e->nseg);
+            return 0;
+        }
+        w_i64c(b, (i64)o->a);
+        we_setv(e, o->dst);
+        return 0;
+
+    case IR_JMPIND: {
+        u32 tp = e->li + 3u;
+
+        if (e->nseg == 0) {
+            wasm_err("wasm32: IR_JMPIND 出现在没有标签的函数里");
+            return 0;
+        }
+        we_getv(e, o->a);
+        w_op(b, 0xA7);                  /* i32.wrap_i64 */
+        w_ltee(b, tp);
+        w_i32c(b, (i32)e->nseg);
+        w_op(b, 0x4F);                  /* i32.ge_u */
+        wb_u8(b, 0x04);                 /* if（空块类型） */
+        wb_u8(b, WT_EMPTY);
+        w_op(b, 0x00);                  /* unreachable：野指针跳转直接 trap */
+        wb_u8(b, 0x0B);
+        w_lget(b, tp);
+        w_lset(b, WL_PC);
+        if (!e->noloop) {
+            wb_u8(b, 0x0C);
+            wb_leb(b, e->depth);
+        }
+        return 1;
+    }
+
+    case IR_ALLOCA: {
+        /* dst = $sp - align16(a * imm)；$sp 随之下降（VLA 自然回收） */
+        u32 tmp = e->li + 0u;
+
+        w_gget(b, WG_SP);
+        we_getv(e, o->a);
+        if (o->imm > 1u) {
+            w_i64c(b, (i64)o->imm);
+            w_op(b, 0x7E);              /* i64.mul */
+        }
+        w_i64c(b, 15);
+        w_op(b, 0x7C);
+        w_i64c(b, -16);
+        w_op(b, 0x83);                  /* i64.and：align16 */
+        w_op(b, 0xA7);                  /* i32.wrap_i64 */
+        w_op(b, 0x6B);                  /* i32.sub */
+        w_ltee(b, tmp);
+        w_gset(b, WG_SP);
+        w_lget(b, tmp);
+        w_op(b, 0xAD);                  /* i64.extend_i32_u */
+        we_setv(e, o->dst);
+        return 0;
+    }
+
+    case IR_SETRSP:
+        we_getv(e, o->a);
+        w_op(b, 0xA7);
+        w_gset(b, WG_SP);
+        return 0;
+
+    case IR_BR: {
+        if (e->nseg == 0) {
+            wasm_err("wasm32: IR_BR 出现在没有标签的函数里");
+            return 0;
+        }
+        we_getv(e, o->a);
+        w_i64c(b, 0);
+        w_op(b, 0x52);                  /* i64.ne → i32 */
+        wb_u8(b, 0x04); wb_u8(b, WV_I32);   /* if (result i32) */
+        w_i32c(b, (i32)o->b);
+        wb_u8(b, 0x05);                 /* else */
+        w_i32c(b, (i32)o->c);
+        wb_u8(b, 0x0B);                 /* end if */
+        w_lset(b, WL_PC);
+        if (!e->noloop) {
+            wb_u8(b, 0x0C);             /* br $dispatch */
+            wb_leb(b, e->depth);
+        }
+        return 1;
+    }
+
+    case IR_JMP:
+        if (e->nseg == 0) {
+            wasm_err("wasm32: IR_JMP 出现在没有标签的函数里");
+            return 0;
+        }
+        w_i32c(b, (i32)o->a);
+        w_lset(b, WL_PC);
+        if (!e->noloop) {
+            wb_u8(b, 0x0C);             /* br $dispatch */
+            wb_leb(b, e->depth);
+        }
+        return 1;
+
+    case IR_RET:
+        /* 注意别拿 `a == 0` 当"没有返回值"：vreg 0 是合法的
+         * （`int main(void){ return 77; }` 的 77 就落在 vreg 0 上） */
+        if (o->type == IRT_VOID)
+            we_ret(e, 0, 0);
+        else
+            we_ret(e, 1, o->a);
+        return 1;
+
+    case IR_TRAP:
+        w_op(b, 0x00);                  /* unreachable */
+        return 1;
+
+    case IR_ARG:
+        /* 实参只是"记账"，真正压栈在 IR_CALL 处（与 llvm.c6 / x64.c6 同口径：
+         * 按 IR_ARG 出现的顺序取，imm 只是编号） */
+        if (e->na < 64)
+            e->av[e->na] = o->a;
+        e->na++;
+        return 0;
+
+    case IR_CALLI: {
+        u32 na = e->na;
+        u32 k = 0;
+
+        e->na = 0;
+        if (na > 64) {
+            wasm_err("wasm32: 间接调用实参 %u 个，超过上限 64", na);
+            return 0;
+        }
+        w_push_args(e, e->av, na);
+        we_getv(e, o->a);                   /* 表下标 = 函数指针值 */
+        w_op(b, 0xA7);                      /* i32.wrap_i64 */
+        wb_u8(b, 0x11);                     /* call_indirect */
+        wb_leb(b, WASM_TY_MAIN);            /* 统一签名 (i64×12) -> i64 */
+        wb_leb(b, 0);                       /* table 0 */
+        we_setv(e, o->dst);
+        (void)k;
+        return 0;
+    }
+
+    case IR_CALL: {
+        u32 na = e->na;
+        u32 k = 0;
+        u32 bi = 0;
+
+        e->na = 0;
+        /* 后端内建（§3.6）：按名字识别，不产生导入，也不占函数序号 */
+        bi = wasm_builtin(o->imm);
+        if (bi) {
+            if (na > 64) {
+                wasm_err("wasm32: 内建调用实参 %u 个，超过上限 64", na);
+                return 0;
+            }
+            if (bi == WB_SYS6) {
+                /* linux.syscall(nr, a0..a5, 0, 0) —— 导入签名是 nr + 7 个参数 */
+                for (k = 0; k < na && k < 7; k++)
+                    we_getv(e, e->av[k]);
+                for (k = na; k < 7; k++)
+                    w_i64c(b, 0);
+                w_i64c(b, 0);
+                wb_u8(b, 0x10);
+                wasm_patch_add(img_fn, b->n, WP_FIXED, 0);
+                wb_pad(b, 0);
+                we_setv(e, o->dst);
+                return 0;
+            }
+            if (bi == WB_GROW) {
+                if (na < 1) {
+                    wasm_err("wasm32: __c6_wasm_grow 少了页数实参");
+                    return 0;
+                }
+                we_getv(e, e->av[0]);
+                w_op(b, 0xA7);              /* i32.wrap_i64 */
+                wb_u8(b, 0x40); wb_leb(b, 0);   /* memory.grow → 旧页数 / -1 */
+                w_op(b, 0xAC);              /* i64.extend_i32_s */
+                we_setv(e, o->dst);
+                return 0;
+            }
+            if (bi == WB_MEMSIZE) {
+                wb_u8(b, 0x3F); wb_leb(b, 0);   /* memory.size */
+                w_op(b, 0xAD);              /* i64.extend_i32_u */
+                we_setv(e, o->dst);
+                return 0;
+            }
+            if (bi == WB_HEAP) {
+                /* `__heap_base`：收尾发出去的那个不可变 i32 全局量 */
+                w_gget(b, WG_HEAPBASE);
+                w_op(b, 0xAD);              /* i64.extend_i32_u */
+                we_setv(e, o->dst);
+                return 0;
+            }
+            /* WB_TRAP：先 write(2) 的活由运行库自己做，这里只负责 trap */
+            w_op(b, 0x00);                  /* unreachable */
+            return 1;
+        }
+        if (o->flags & 2u) {
+            /* 系统调用约定：arg0 = 调用号，其余按顺序进内核参数 */
+            if (na > WASM_SYS_NARGS) {
+                wasm_err("wasm32: syscall 实参 %u 个，超过上限 %u",
+                         na, (u32)WASM_SYS_NARGS);
+                return 0;
+            }
+            for (k = 0; k < na && k < 64; k++)
+                we_getv(e, e->av[k]);
+            for (k = na; k < WASM_SYS_NARGS; k++)
+                w_i64c(b, 0);
+            wb_u8(b, 0x10);                     /* call（导入 0 = linux.syscall） */
+            wasm_patch_add(img_fn, b->n, WP_FIXED, 0);
+            wb_pad(b, 0);
+            we_setv(e, o->dst);
+            return 0;
+        }
+        if (na > 64) {
+            wasm_err("wasm32: 调用实参 %u 个，超过上限 64", na);
+            return 0;
+        }
+        if (o->imm >= X64.nsym || !X64.sym[o->imm].name) {
+            wasm_err("wasm32: IR_CALL 调用了不存在的符号（%u）", o->imm);
+            return 0;
+        }
+        if (X64.sym[o->imm].is_data && X64.sym[o->imm].defined) {
+            wasm_err("wasm32: 调用目标 '%s' 是数据符号，不是函数",
+                     wasm_sym_name(o->imm));
+            return 0;
+        }
+        w_push_args(e, e->av, na);
+        wb_u8(b, 0x10);                         /* call */
+        wasm_patch_add(img_fn, b->n, WP_FUNC, o->imm);
+        wb_pad(b, 0);
+        we_setv(e, o->dst);
+        return 0;
+    }
+
+    default:
+        /* 走到这里说明 IR 里出现了本后端还没实现的 op：报错而不是静默降级
+         * （设计文档 W1/W2：宁可不生成，也不产出算错的模块）。 */
+        wasm_err("wasm32 后端不支持 op `%s`（IR op %u）",
+                 (o->op < IRK_N) ? IR_NAME[o->op] : "?", o->op);
+        return 0;
+    }
+}
+
+/* ---------- 一个函数的完整发射 ---------- */
+
+static u32 wasm_append_body(WBuf *b, u32 ty)
+{
+    if (WASM_NFN >= WASM_FN_MAX) {
+        wasm_err("wasm32: 函数太多（上限 %u）", WASM_FN_MAX);
+        free(b->p);
+        return 0xFFFFFFFFu;
+    }
+    WASM_FN_BODY[WASM_NFN] = b;
+    WASM_FN_SYM[WASM_NFN] = 0xFFFFFFFFu;     /* 0 是合法符号 id，用 -1 当哨兵 */
+    WASM_FN_TY[WASM_NFN] = ty;
+    return WASM_NFN++;
+}
+
+/* ---------- async 任务体：序言 / 恢复分发 / wrapper ----------
+ * 权威口径见 docs/design/c6c-async-state-machine-design.md §2.2-§2.3。
+ *
+ * 前端把每个 `async T f(...)` 拆成 wrapper + body：对外符号 `f` 是 wrapper
+ * （原签名 + 末尾隐藏 `long run`，返回任务句柄），真正的函数体是隐藏符号
+ * `f$body`，ABI 是 `(void *task, void *frame, long resume)`。帧不住在调用栈上、
+ * 住在任务块里（`__c6_co_new2` 一次分配 C6Co + task + frame）。所以任务体和
+ * 普通函数有三处不同，全部在本文件里落地：
+ *
+ *   1. 序言不占栈：$sp 不动，$fp = 第二个实参（运行期给的帧顶），槽 0..3 =
+ *      task / frame / resume / 进入时的 $sp（与 x64.c6 的 async 序言逐字节
+ *      一致）；用户局部量从槽 4 起。局部量在 wasm 里本来是"栈上帧 + wasm
+ *      局部量"两套，这里帧换成任务块，前端访问局部量走的还是
+ *      `IR_ADDR 槽 + LOAD/STORE`，所以挂起/恢复之后读到的仍然是任务块里的值。
+ *   2. resume != 0 时不从头跑，直接派发到恢复站点——等价于 x64 序言末尾的
+ *      `test rdx,rdx; jne Ldispatch`。这里复用同一套 $pc + br_table 机制：
+ *      把 $pc 设成分发标签号再落进分发循环，**不**按普通函数那样落进第一个
+ *      标签（那会把参数绑定/gate 重跑一遍，恢复站点全丢）。
+ *   3. 尾声 $sp = 进入时的值。任务体没动过 $sp（帧在堆上），这一条只是沿用
+ *      we_ret 的通用口径。
+ *
+ * 帧大小与 native 同口径 `16*(nvreg+8+2)`（parse_toplevel.c6 就是这么算的），
+ * wrapper 把它交给运行期，运行期按它划 [frame_base, frame_base+fsz)、
+ * $fp = frame_base+fsz，于是槽 n 的地址 `$fp-16*(n+1)` 与 x64 完全一致。 */
+#define WASM_ASYNC_RSV 4u       /* 槽 0=task 1=frame 2=resume 3=进入时的 $sp */
+
+static u32 wasm_async_fsz(u32 nvreg)
+{
+    return 16u * (nvreg + 8u + 2u);
+}
+
+/* 原函数的形参个数。任务体自己没有形参：创建者按原顺序把实参写进 env 块，
+ * body 的形参绑定循环里**每个形参一条** `__c6_co_arg2(task)` + `load [env+8*i]`
+ * （parse_toplevel.c6）。数这个调用的条数就是个数——body 别处不会再调它。 */
+static u32 wasm_async_nparams(IrFn *f)
+{
+    u32 i = 0;
+    u32 n = 0;
+
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+
+        if (o->op != IR_CALL || o->imm >= X64.nsym || !X64.sym[o->imm].name)
+            continue;
+        if (strcmp(X64.sym[o->imm].name, "__c6_co_arg2") == 0)
+            n++;
+    }
+    return n;
+}
+
+static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async);
+
+static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
+{
+    /* c6 的局部变量必须有初始化式（自举时 stage2 会在这里报错），所以这里
+     * 一律写 `= {0}`；字段随后在 prologue 段里逐个赋值。 */
+    WEmit e = {0};
+    WBuf *b = NULL;
+    u32 img_fn = 0;
+    u32 nvreg = 0;
+    u32 i = 0;
+    u32 k = 0;
+    u32 nseg = 0;
+    u32 nb = 0;
+    u32 *bound = NULL;         /* 每个 IR_LABEL 的 op 下标 */
+    u32 *bid = NULL;           /* 该 IR_LABEL 的标签号 */
+    u32 *segof = NULL;         /* 标签号 → 边界下标（0xFFFFFFFF = 没有代码） */
+    u32 first_lbl = 0;
+    u32 argmax = 0;
+    u32 lblmax = 0;
+    u32 fextra = WASM_FRAME_EXTRA;
+    int term = 0;
+    int bad = 0;
+
+    if (!f || WASM_ERR)
+        return;
+    if (func_sym != 0xFFFFFFFFu) {
+        if (!wasm_symo_need(func_sym))
+            return;
+        if (WASM_SYMO[func_sym])
+            return;                 /* 同一符号已经发过（别名/TU 重复） */
+    }
+    /* 前 12 个形参走内部签名，13..16 个从溢出区读（IrFn.params 上限 16）。 */
+    if (f->nparams > 16) {
+        wasm_err("wasm32: 函数 `%s` 有 %u 个形参，超过上限 16",
+                 f->name ? f->name : "?", f->nparams);
+        return;
+    }
+    nvreg = f->nvreg;
+    if (nvreg == 0)
+        nvreg = 1;                  /* 至少留一个槽，帧/局部量表都非空 */
+
+    /* --- 预扫 0：本函数发出的实参个数上限 / 计算 goto 的标签号 ---
+     * 溢出区就摆在调用者的帧底（$sp 之上 16 字节起），所以帧至少要有
+     * 16 + (argmax-6)*8 字节给它；LABELADDR 的标签号也要并进 nseg，
+     * 否则 br_table 的段数不够、回填时就找不到那个标签。 */
+    argmax = 0;
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+
+        if ((o->op == IR_CALL || o->op == IR_CALLI) && o->narg > argmax)
+            argmax = o->narg;
+        if (o->op == IR_LABELADDR && o->a + 1u > lblmax)
+            lblmax = o->a + 1u;
+    }
+
+    /* --- 预扫 1：哪些槽的地址被取过（要写穿到内存） --- */
+    e.need = (u8 *)calloc(f->nvreg ? f->nvreg : 1, 1);
+    if (!e.need) {
+        wasm_err("wasm32: 内存不足（need 表）");
+        return;
+    }
+    for (i = 0; i < f->nparams; i++) {
+        u32 slot = f->params[i];
+
+        if (slot < f->nvreg)
+            e.need[slot] = 1;
+    }
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+
+        if (o->op == IR_ADDR && !(o->flags & 2u) && !(o->flags & 1u)) {
+            i32 disp = (i32)o->imm;
+            u32 slot = 0;
+
+            if (disp < 0 && (disp & 15) == 0) {
+                slot = (u32)((0 - disp) / 16 - 1);
+                if (slot < f->nvreg)
+                    e.need[slot] = 1;
+            }
+        }
+    }
+
+    /* --- 预扫 2：标签边界 --- */
+    for (i = 0; i < f->n; i++)
+        if (f->ops[i].op == IR_LABEL)
+            nb++;
+    nseg = f->nlbl;
+    if (lblmax > nseg)
+        nseg = lblmax;
+    /* BR/JMP 指向的标签号可能比 nlbl 大（理论上不会，但别让它越界） */
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+
+        if (o->op == IR_BR) {
+            if (o->b + 1u > nseg)
+                nseg = o->b + 1u;
+            if (o->c + 1u > nseg)
+                nseg = o->c + 1u;
+        } else if (o->op == IR_JMP) {
+            if (o->a + 1u > nseg)
+                nseg = o->a + 1u;
+        }
+    }
+    bound = (u32 *)calloc(nb ? nb : 1, sizeof(u32));
+    bid = (u32 *)calloc(nb ? nb : 1, sizeof(u32));
+    segof = (u32 *)calloc(nseg ? nseg : 1, sizeof(u32));
+    if (!bound || !bid || !segof) {
+        wasm_err("wasm32: 内存不足（标签表）");
+        free(e.need);
+        free(bound);
+        free(bid);
+        free(segof);
+        return;
+    }
+    for (i = 0; i < nseg; i++)
+        segof[i] = 0xFFFFFFFFu;
+    nb = 0;
+    for (i = 0; i < f->n; i++) {
+        if (f->ops[i].op != IR_LABEL)
+            continue;
+        bound[nb] = i;
+        bid[nb] = f->ops[i].a;
+        if (f->ops[i].a < nseg && segof[f->ops[i].a] == 0xFFFFFFFFu)
+            segof[f->ops[i].a] = nb;
+        /* 标签号非法：直接报错，别生成一个跳不进去的模块 */
+        if (f->ops[i].a >= nseg) {
+            wasm_err("wasm32: 函数 `%s` 的标签号 %u 越界（nseg=%u）",
+                     f->name ? f->name : "?", f->ops[i].a, nseg);
+            bad = 1;
+        }
+        nb++;
+    }
+    if (bad) {
+        free(e.need);
+        free(bound);
+        free(bid);
+        free(segof);
+        return;
+    }
+
+    /* --- 分配函数序号：body 先建好，收尾时按序拼 code 节 --- */
+    b = (WBuf *)calloc(1, sizeof(WBuf));
+    if (!b) {
+        wasm_err("wasm32: 内存不足（函数体）");
+        free(e.need);
+        free(bound);
+        free(bid);
+        free(segof);
+        return;
+    }
+    wb_init(b, 256);
+    img_fn = wasm_append_body(b, WASM_TY_MAIN);
+    if (img_fn == 0xFFFFFFFFu) {
+        free(e.need);
+        free(bound);
+        free(bid);
+        free(segof);
+        return;
+    }
+    if (func_sym != 0xFFFFFFFFu) {
+        if (wasm_symo_need(func_sym))
+            WASM_SYMO[func_sym] = img_fn + 1u;   /* 存"序号+1"：0 表示未发射 */
+        WASM_FN_SYM[img_fn] = func_sym;
+        /* 合成 VA + defined（见 WASM_FN_VA）：收尾的 alias_apply() 会把它拷给
+         * 同一份代码的其它名字（方法式函数的短名、__attribute__((alias))），
+         * wasm_sym_ord() 就靠这个值把别名查回本函数的下标。
+         * `defined` 也必须在这里拍：它平时由 native 的 x64_func_begin 设，
+         * wasm 不跑那一段，而 alias_apply() 的判据正是"目标 defined"——
+         * 没有它，别名那条线根本不会接上。 */
+        X64.sym[func_sym].va = WASM_FN_VA + img_fn;
+        X64.sym[func_sym].defined = 1;
+        X64.sym[func_sym].is_data = 0;
+    }
+
+    e.b = b;
+    e.f = f;
+    e.memv = is_async;
+    /* 帧底保留区：至少 WASM_FRAME_EXTRA（144），有溢出实参时按
+     * 16 + (argmax-6)*8 抬（第 7 个实参落在 $sp+16） */
+    if (argmax > WASM_ARG_OVER) {
+        u32 need = 16u + (argmax - WASM_ARG_OVER) * 8u;
+
+        if (need > fextra)
+            fextra = (need + 15u) & 0xFFFFFFF0u;
+    }
+    /* 帧大小。async 任务体的帧就是运行期按 fsz 划的那一块（wrapper 把同一个
+     * 数交给 __c6_co_new2），这里用它做 IR_ADDR 的边界检查；$sp 不动，所以
+     * 溢出实参区仍然落在调度栈上（caller 的 $sp+16 起），不需要帧底保留区。 */
+    if (is_async)
+        e.frame = wasm_async_fsz(nvreg);
+    else
+        e.frame = 16u * nvreg + fextra;
+    e.nseg = nseg;
+    e.lt = WL_VREG(nvreg);
+    e.li = e.lt + WASM_SCR_I64;
+
+    /* --- locals 声明：i32×3（entry/fp/pc）+ i64×(nvreg+便签) + i32×便签 --- */
+    wb_leb(b, 3);
+    wb_leb(b, 3);
+    wb_u8(b, WV_I32);
+    wb_leb(b, nvreg + WASM_SCR_I64);
+    wb_u8(b, WV_I64);
+    wb_leb(b, WASM_SCR_I32);
+    wb_u8(b, WV_I32);
+
+    /* --- 序言：$entry = $sp; $sp = $entry - frame; $fp = $entry ---
+     * async 任务体反过来：帧在任务块里，$sp 一个字节都不动，$fp 来自实参 1；
+     * 槽 0..3 由序言直接落进任务帧（与 x64 的 async 序言同一张槽表）。 */
+    w_gget(b, WG_SP);
+    w_lset(b, WL_ENTRY);
+    if (is_async) {
+        w_lget(b, WL_PARAM(1));         /* frame（任务块里的帧顶） */
+        w_op(b, 0xA7);                  /* i32.wrap_i64 */
+        w_lset(b, WL_FP);
+        for (k = 0; k < WASM_ASYNC_RSV; k++) {
+            /* 槽 k = 第 k 个实参；槽 3 是"进入体时的 $sp"（尾声要用）。
+             * 内存槽和 wasm 局部量都要有值：前端读 task 走的是
+             * `IR_ADDR slot0 + LOAD`，分发里读 resume 走的是 `IR_ADDR slot2`。 */
+            w_slot_addr_i32(&e, k);
+            if (k < 3)
+                w_lget(b, WL_PARAM(k));
+            else {
+                w_lget(b, WL_ENTRY);
+                w_op(b, 0xAD);          /* i64.extend_i32_u */
+            }
+            w_store(b, 8);
+            if (k < 3)
+                w_lget(b, WL_PARAM(k));
+            else {
+                w_lget(b, WL_ENTRY);
+                w_op(b, 0xAD);
+            }
+            w_lset(b, WL_VREG(k));
+        }
+    } else {
+        w_lget(b, WL_ENTRY);
+        w_i32c(b, (i32)e.frame);
+        w_op(b, 0x6B);                      /* i32.sub */
+        w_gset(b, WG_SP);
+        w_lget(b, WL_ENTRY);
+        w_lset(b, WL_FP);
+    }
+
+    /* --- 形参落槽：内存槽 + 对应的 wasm 局部量都要有值 --- */
+    for (k = 0; k < f->nparams; k++) {
+        u32 slot = f->params[k];
+
+        if (slot >= f->nvreg) {
+            wasm_err("wasm32: 形参 %u 的槽号 %u 超过 nvreg=%u",
+                     k, slot, f->nvreg);
+            break;
+        }
+        if (k < WASM_NARGS) {
+            w_slot_addr_i32(&e, slot);
+            w_lget(b, WL_PARAM(k));
+            w_store(b, 8);
+            w_lget(b, WL_PARAM(k));
+            w_lset(b, WL_VREG(slot));
+        } else {
+            /* 13..16 个形参：调用者把它们放在溢出区 [fp+16+(k-6)*8] */
+            w_slot_addr_i32(&e, slot);
+            w_lget(b, WL_FP);
+            w_i32c(b, (i32)(16u + (k - WASM_ARG_OVER) * 8u));
+            w_op(b, 0x6A);
+            wb_u8(b, 0x29); wb_leb(b, 0); wb_leb(b, 0);   /* i64.load */
+            w_ltee(b, WL_VREG(slot));       /* 顺手留一份给局部量 */
+            w_store(b, 8);
+        }
+    }
+    /* 变参函数：把前 6 个整型形参铺进寄存器保存区（帧底），
+     * va_start 的 reg_save_area 就指向那里（与 x64 的 rbp-frame 同口径）。 */
+    if (f->is_variadic) {
+        /* 前 6 个寄存器实参**全部**要铺进去，不能只看 nparams：
+         * `int add(int n, ...)` 的 nparams 是 1，但 p1..p5 里装着变参。 */
+        for (k = 0; k < WASM_ARG_OVER; k++) {
+            w_lget(b, WL_FP);
+            w_i32c(b, (i32)((0u - e.frame) + 8u * k));
+            w_op(b, 0x6A);
+            w_lget(b, WL_PARAM(k));
+            w_store(b, 8);
+        }
+    }
+
+    /* --- $pc 初值 = 文件顺序上的第一个标签 ---
+     * 必须先于序言段发出去：序言段里如果有 IR_BR/IR_JMP（少见但合法），
+     * 它只负责把 $pc 写好，然后"落进分发循环"就等价于跳转。
+     * async 任务体：resume != 0 就把 $pc 指到恢复分发标签（x64 序言末尾那条
+     * `jne Ldispatch` 的等价物），否则照常从第一个标签开始跑（参数绑定 +
+     * gate 只在 state 0 走一次）。 */
+    if (nseg > 0) {
+        first_lbl = bid[0];
+        if (is_async) {
+            if (f->async_dispatch >= nseg) {
+                wasm_err("wasm32: async 任务体 `%s` 的恢复分发标签 %u 越界"
+                         "（nseg=%u）：恢复入口会跳飞",
+                         f->name ? f->name : "?", f->async_dispatch, nseg);
+            }
+            w_lget(b, WL_PARAM(2));     /* resume */
+            w_i64c(b, 0);
+            w_op(b, 0x52);              /* i64.ne → i32 */
+            wb_u8(b, 0x04);             /* if (result i32) */
+            wb_u8(b, WV_I32);
+            w_i32c(b, (i32)f->async_dispatch);
+            wb_u8(b, 0x05);             /* else */
+            w_i32c(b, (i32)first_lbl);
+            wb_u8(b, 0x0B);             /* end if */
+            w_lset(b, WL_PC);
+        } else {
+            w_i32c(b, (i32)first_lbl);
+            w_lset(b, WL_PC);
+        }
+    } else if (is_async && !WASM_ERR) {
+        /* 任务体一个标签都没有 = 没有恢复站点：挂起就再也回不来，恢复入口
+         * 也无处可派发。宁可不生成，也不留一个"能编但恢复不了"的模块。 */
+        wasm_err("wasm32: async 任务体 `%s` 没有恢复站点（标签数为 0），"
+                 "无法生成恢复分发", f->name ? f->name : "?");
+    }
+
+    /* --- 第一个标签之前的"序言段" ---
+     * 这里没有分发循环可以 br，所以 e.noloop=1：IR_BR/IR_JMP 只写 $pc，
+     * 由调用处自然落进下面的 loop 完成派发。一旦本段已经终结，后面的 op
+     * 在 IR 语义上就是死代码，直接不发（否则会在运行期真的执行）。
+     *
+     * async 任务体：这一段的 op 是**只跑一次**的（形参从 env 搬进槽、起点
+     * 闸门 gate2），恢复调用必须整段跳过去。x64 侧是序言末尾那条
+     * `test rdx,rdx; jne Ldispatch` 一跳到分发就跳过了它；wasm 这边序言段
+     * 是直接发在 loop 前面的（$pc 只是写变量，不会真的跳），所以必须用
+     * 一个 `if (resume == 0) { … }` 把它裹起来，否则恢复调用会重新过一遍
+     * 闸门 → 又挂起 → 泵空转（踩过：任务永远跑不到体里）。 */
+    e.noloop = 1;
+    e.depth = 0;
+    e.na = 0;
+    term = 0;
+    if (is_async) {
+        w_lget(b, WL_PARAM(2));         /* resume */
+        w_op(b, 0x50);                  /* i64.eqz → i32 */
+        wb_u8(b, 0x04);                 /* if */
+        wb_u8(b, WT_EMPTY);
+    }
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+
+        if (o->op == IR_LABEL)
+            break;
+        term = we_op(&e, img_fn, o);
+        if (WASM_ERR || term)
+            break;
+    }
+    if (is_async)
+        wb_u8(b, 0x0B);                 /* end if（序言段只跑一次） */
+    if (!WASM_ERR && nseg > 0) {
+        e.noloop = 0;
+        w_op(b, 0x03);                  /* loop $dispatch */
+        wb_u8(b, WT_EMPTY);
+        for (k = nseg; k > 0; k--) {    /* 打开 nseg 个 block（外→内） */
+            w_op(b, 0x02);
+            wb_u8(b, WT_EMPTY);
+        }
+        /* br_table：index = $pc = 标签号，目标深度 = 标签号。
+         * 段是**按标签号**发的（第 k 段 = 标签 k 的代码，见下面循环里的
+         * `sid = segof[k]`），和 IR 里 IR_LABEL 的出现顺序无关。 */
+        w_lget(b, WL_PC);
+        wb_u8(b, 0x0E);                 /* br_table */
+        wb_leb(b, nseg);
+        for (k = 0; k < nseg; k++)
+            wb_leb(b, k);
+        wb_leb(b, 0);                   /* default：越界就回到 label 0 */
+
+        /* 逐段：关一个 block → 发这个标签的代码 → 回到分发 */
+        for (k = 0; k < nseg; k++) {
+            u32 sid = segof[k];
+            u32 beg = 0;
+            u32 endi = f->n;
+            u32 nextlbl = 0xFFFFFFFFu;
+            int hasnext = 0;
+
+            e.depth = nseg - 1u - k;    /* 此刻 loop 的相对深度 */
+            wb_u8(b, 0x0B);             /* end（关闭 label k 的 block） */
+            if (sid == 0xFFFFFFFFu)
+                continue;               /* 没有代码：自然落入下一段 */
+            beg = bound[sid] + 1u;
+            endi = (sid + 1u < nb) ? bound[sid + 1u] : f->n;
+            if (sid + 1u < nb) {
+                nextlbl = bid[sid + 1u];
+                hasnext = 1;
+            }
+            e.na = 0;
+            term = 0;
+            for (i = beg; i < endi; i++) {
+                term = we_op(&e, img_fn, &f->ops[i]);
+                if (WASM_ERR)
+                    break;
+            }
+            if (WASM_ERR)
+                break;
+            if (term)
+                continue;
+            /* 顺序落入下一个标签：写 $pc 再回分发（= 无条件的块尾 br） */
+            if (hasnext) {
+                w_i32c(b, (i32)nextlbl);
+                w_lset(b, WL_PC);
+                wb_u8(b, 0x0C);
+                wb_leb(b, e.depth);
+            } else {
+                /* 函数末尾没有 ret：按 C 的语义返回 0 */
+                we_ret(&e, 0, 0);
+            }
+        }
+        if (!WASM_ERR) {
+            wb_u8(b, 0x0B);             /* end loop */
+            /* 循环之后的兜底返回：不是可达路径，但校验器要求函数体
+             * 在任何情况下都能收尾成合法的 i64 返回值。 */
+            w_i64c(b, 0);
+            w_lget(b, WL_ENTRY);
+            w_gset(b, WG_SP);
+            w_op(b, 0x0F);              /* return */
+        }
+    } else if (!WASM_ERR) {
+        /* 没有标签：上面那段循环已经把全部 op 发完了（BR/JMP 不可能存在） */
+        if (!term)
+            we_ret(&e, 0, 0);
+    }
+    if (WASM_ERR) {
+        /* 出过错就别留半成品：把这个函数换成一个合法的空桩，
+         * 收尾时 WASM_ERR 会拦住写产物（不会产出坏模块）。 */
+        free(b->p);
+        b->p = NULL;
+        b->n = 0;
+        b->cap = 0;
+        wb_init(b, 32);
+        wb_leb(b, 0);                   /* 没有 locals */
+        w_op(b, 0x00);                  /* unreachable */
+        wb_u8(b, 0x0B);                 /* end */
+    } else {
+        wb_u8(b, 0x0B);                 /* end（函数体） */
+    }
+    free(e.need);
+    free(bound);
+    free(bid);
+    free(segof);
+}
+
+/* ---------- async：wrapper（对外符号 f）+ 任务体（f$body） ----------
+ *
+ * 与 native 的 async_emit_wrapper（parse_toplevel.c6）逐句同形，只是最后交给
+ * wasm 后端而不是 x64_compile：
+ *
+ *   env = malloc(8*n);  env[i] = p_i;            // 实参块，8 字节/项
+ *   h = __c6_co_new2(f$body, tsize, fsz, env, run, val_off);
+ *   return __c6_co_launch2(h);                   // 同步跑 body 到 gate/挂起点
+ *
+ * tsize/fsz/val_off 只有任务体发完才知道，所以 wrapper 在 body 之后发。
+ * 形参个数在 body 的 IR 里数出来（见 wasm_async_nparams）；tty/voff 用前端
+ * 留在 CUR_TASK_TY / CUR_TASK_VAL_OFF 里的同一份值——pa_func_def 里那个
+ * "wasm 模式直接 return" 的分支正好还在它们的作用域内。 */
+static void wasm_async_wrapper(u32 fn_sym, u32 body_sym, u32 n, u32 tsize,
+                               u32 fsz, u32 voff)
+{
+    u32 i = 0;
+    u32 env = 0;
+    u32 runv = 0;
+    u32 h = 0;
+    u32 t = 0;
+    u32 c = 0;
+
+    if (n > 15) {
+        /* 内部签名 12 个 i64 形参 + 溢出区，前端形参上限 16；wrapper 还多一个
+         * 隐藏的 run。到不了这里，真到了就是前端契约变了。 */
+        wasm_err("wasm32: async 函数 `%s` 有 %u 个形参，wrapper 装不下（上限 15）",
+                 wasm_sym_name(fn_sym), n);
+        return;
+    }
+    irfn_reset(&FN, wasm_sym_name(fn_sym));
+    cv_next();
+    FN.is_variadic = 0;
+    /* 形参槽：wasm 的普通函数序言按 f->params 把 WL_PARAM(k) 落进槽 k */
+    for (i = 0; i < n; i++)
+        FN.params[FN.nparams++] = irfn_vreg(&FN);
+    runv = irfn_vreg(&FN);              /* 末尾隐藏的 `long run` */
+    FN.params[FN.nparams++] = runv;
+    /* env 块：n 个 8 字节项。n == 0 时是空指针（body 不会去取）。 */
+    env = irfn_vreg(&FN);
+    if (n) {
+        u32 msz = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_CONST, IRT_U64, msz, 0, 0, 0, 8u * n);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, msz, 0, 0, 0);
+        irfn_push(&FN, IR_CALL, IRT_PTR, env, 0, 0, 0,
+                  x64_sym(&X64, "malloc"));
+        FN.ops[FN.n - 1].narg = 1;
+    } else {
+        irfn_push(&FN, IR_CONST, IRT_U64, env, 0, 0, 0, 0);
+    }
+    for (i = 0; i < n; i++) {
+        u32 sa = irfn_vreg(&FN);
+        u32 sv = irfn_vreg(&FN);
+
+        /* 形参在 ABI 里已经是 8 字节一格，原样 8 字节搬进 env 就是 body 要的值 */
+        irfn_push(&FN, IR_ADDR, IRT_PTR, sa, 0, 0, 0, X64_SLOT(FN.params[i]));
+        irfn_push(&FN, IR_LOAD, IRT_PTR, sv, sa, 0, 0, 0);
+        irfn_push(&FN, IR_STORE, IRT_U64, gen_addr_off(env, 8u * i), sv, 0, 0, 0);
+    }
+    {
+        u32 ra = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, ra, 0, 0, 0, X64_SLOT(runv));
+        irfn_push(&FN, IR_LOAD, IRT_PTR, runv, ra, 0, 0, 0);
+    }
+    {
+        u32 fv = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, fv, 0, 0, 0, body_sym);
+        FN.ops[FN.n - 1].flags = 2;     /* 代码符号：wasm 侧填表下标 */
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, fv, 0, 0, 0);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, tsize);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 1);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, fsz);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 2);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, env, 0, 0, 3);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, runv, 0, 0, 4);
+        c = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CONST, IRT_U64, c, 0, 0, 0, voff);
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 5);
+        h = irfn_vreg(&FN);
+        irfn_push(&FN, IR_CALL, IRT_PTR, h, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_new2"));
+        FN.ops[FN.n - 1].narg = 6;
+    }
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, h, 0, 0, 0);
+    t = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_PTR, t, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_launch2"));
+    FN.ops[FN.n - 1].narg = 1;
+    irfn_push(&FN, IR_RET, IRT_PTR, 0, t, 0, 0, 0);
+    ir_optimize(&FN);
+    wasm_emit_fn2(&FN, fn_sym, 0);
+}
+
+/* async 函数定义的总入口：先发任务体（隐藏符号），再发 wrapper（对外符号）。
+ *
+ * 两件事顺序有讲究：wrapper 里的 `IR_ADDR body_sym` 是**表下标**，收尾时按
+ * "符号 → 已发射序号" 回填，所以 body 必须先登记；反过来，body 的帧大小
+ * （fsz）要在 wrapper 的实参里定死，所以 fsz 在发 body 之前就算好。 */
+/* 任务结构类型（wrapper 的 tsize 从这里来）。pa_func_def 在解析体**之前**
+ * 就把它记进 CUR_TASK_TY，但"嵌套函数字面量的发射会把 CUR_TASK_TY 之类清掉"
+ * （见 parse_toplevel.c6 开头那条注释）：被清掉时值是 0，退到 TASK_TY 表尾
+ * ——任务结构只在 async 定义处合成，嵌套的普通函数不会往里加，所以表尾还是
+ * 当前这个。两边都拿不到就报错：tsize 偏小会让任务帧压在 val 上，是"能编但
+ * 跑起来错"的那一类。 */
+static u32 wasm_task_ty(void)
+{
+    if (CUR_TASK_TY)
+        return CUR_TASK_TY;
+    if (NTASKTY && NTASKTY <= TASK_TY_MAX)
+        return TASK_TY[NTASKTY - 1];
+    return 0;
+}
+
+static void wasm_async_fn(IrFn *f, u32 func_sym)
+{
+    u32 body_sym = CUR_BODY_SYM;
+    u32 nvreg = f->nvreg ? f->nvreg : 1;
+    u32 n = 0;
+    u32 tsize = 0;
+    u32 tty = 0;
+    u32 voff = CUR_TASK_VAL_OFF;
+
+    if (WASM_ERR)
+        return;
+    if (!body_sym || body_sym == func_sym || body_sym == 0xFFFFFFFFu) {
+        /* 前端没按契约建 `f$body`：绝不能把任务体按对外符号发出去（调用方会
+         * 按普通函数调它，ABI 差三个隐藏实参，跑起来是静默错），报错退出。 */
+        wasm_err("wasm32: async 任务体 `%s` 找不到隐藏符号（前端契约变了），"
+                 "拒绝按普通函数发射", f->name ? f->name : "?");
+        return;
+    }
+    wasm_emit_fn2(f, body_sym, 1);
+    if (WASM_ERR)
+        return;
+    n = wasm_async_nparams(f);
+    tty = wasm_task_ty();
+    if (!tty) {
+        wasm_err("wasm32: async 任务体 `%s` 定不出任务结构的 tsize，拒绝生成",
+                 f->name ? f->name : "?");
+        return;
+    }
+    tsize = ty_size(tty) ? ty_size(tty) : 8;
+    wasm_async_wrapper(func_sym, body_sym, n, tsize, wasm_async_fsz(nvreg), voff);
+}
+
+/* 后端的统一入口（parse_core.c6 的 pa_emit_fn 只认这个签名）。 */
+static void wasm_emit_fn(IrFn *f, u32 func_sym)
+{
+    if (!f || WASM_ERR)
+        return;
+    if (!f->is_async_body) {
+        wasm_emit_fn2(f, func_sym, 0);
+        return;
+    }
+    /* async 任务体：pa_func_def 的 wasm 分支走的是 `pa_emit_fn` 的早退
+     * （C99_MODE || llvm_mode() || wasm_mode() → pa_emit_fn → 这里），
+     * 到不了下面 native 那条 `async_body_dispatch(); …` 的路，所以恢复分发
+     * 得由后端自己补在体尾。补完必须重跑一遍 ir_optimize：pa_emit_fn 已经
+     * 优化过一遍，而分发是刚加进去的（native 路径同样是"先补分发再优化"）。
+     * 分发操作的是全局 FN（async_body_dispatch 只认它），所以只能对 &FN 用。 */
+    if (f != &FN) {
+        wasm_err("wasm32: async 任务体的发射入口不是全局 FN，拒绝生成");
+        return;
+    }
+    async_body_dispatch();
+    if (WASM_ERR)
+        return;
+    ir_optimize(f);
+    wasm_async_fn(f, func_sym);
+}
+
+/* ---------- 收尾：拼节 ---------- */
+
+static void wasm_sec(WBuf *m, u32 id, WBuf *body)
+{
+    if (!body->n && id != 0)
+        return;
+    wb_u8(m, id);
+    wb_leb(m, (u64)body->n);
+    wb_bytes(m, body->p, body->n);
+}
+
+static void wb_free(WBuf *b)
+{
+    if (b->p)
+        free(b->p);
+    b->p = NULL;
+    b->n = 0;
+    b->cap = 0;
+}
+
+/* _start: () -> i64 —— 调用户 main（没有 main 就返回 0） */
+static u32 wasm_emit_start(void)
+{
+    WBuf *b = (WBuf *)calloc(1, sizeof(WBuf));
+    u32 ord = 0;
+    u32 k = 0;
+
+    if (!b) {
+        wasm_err("wasm32: 内存不足（_start）");
+        return 0xFFFFFFFFu;
+    }
+    wb_init(b, 64);
+    wb_leb(b, 0);                       /* 没有 locals */
+    /* 全局构造器（__attribute__((constructor)) / 静态 C++ 风格初始化）：
+     * 在 main 之前按登记顺序跑一遍，返回值丢掉（它们都是 void）。 */
+    for (k = 0; k < NCTOR; k++) {
+        u32 j = 0;
+
+        for (j = 0; j < WASM_NARGS; j++)
+            w_i64c(b, 0);
+        wb_u8(b, 0x10);                 /* call */
+        wasm_patch_add(WASM_NFN, b->n, WP_FUNC, CTORS[k]);
+        wb_pad(b, 0);
+        wb_u8(b, 0x1A);                 /* drop：构造器的返回值没人要 */
+    }
+    if (PA_MAIN) {
+        for (k = 0; k < WASM_NARGS; k++)
+            w_i64c(b, 0);               /* argc / argv 先按 0 传 */
+        wb_u8(b, 0x10);                 /* call */
+        wasm_patch_add(WASM_NFN, b->n, WP_FUNC, (u32)PA_MAIN->val);
+        wb_pad(b, 0);
+    } else {
+        w_i64c(b, 0);
+    }
+    w_op(b, 0x0F);                      /* return */
+    wb_u8(b, 0x0B);                     /* end */
+    ord = wasm_append_body(b, WASM_TY_START);
+    return ord;
+}
+
+static int wasm_finish(const char *out)
+{
+    WBuf t = {0};
+    WBuf im = {0};
+    WBuf fn = {0};
+    WBuf tb = {0};
+    WBuf mm = {0};
+    WBuf gl = {0};
+    WBuf ex = {0};
+    WBuf el = {0};
+    WBuf cd = {0};
+    WBuf dt = {0};
+    u32 i = 0;
+    u32 k = 0;
+    u32 start_ord = 0;
+    u32 start_idx = 0;
+    u32 pages = 0;
+    FILE *fp = NULL;
+
+    if (WASM_ERR)
+        return 1;
+
+    /* _start 也当一个函数发出去：它的函数下标要等序号定下来 */
+    start_ord = wasm_emit_start();
+    if (start_ord == 0xFFFFFFFFu)
+        return 1;
+    start_idx = 1u + start_ord;         /* 导入占了下标 0 */
+
+    /* --- 回填所有占位 --- */
+    for (k = 0; k < WASM_NPT; k++) {
+        WPatch *p = &WASM_PT[k];
+        u32 v = 0;
+
+        if (p->fn >= WASM_NFN || !WASM_FN_BODY[p->fn]) {
+            wasm_err("wasm32: 回填指向不存在的函数体（%u/%u）", p->fn, WASM_NFN);
+            return 1;
+        }
+        if (p->kind == WP_FUNC || p->kind == WP_SLOT) {
+            v = wasm_sym_ord(p->val);
+            /* 数据别名兜底：`&别名` 发射时前端还没跑 alias_apply()，别名符号
+             * 那时既不 defined、也可能还没被标成 is_data，只能排成 WP_SLOT
+             * （函数指针口径）。收尾时它已经是"defined 的数据符号"，语义与
+             * IR_ADDR 的数据分支一致：填线性内存地址，不是表下标。 */
+            if (!v && p->kind == WP_SLOT && p->val < X64.nsym
+                && X64.sym[p->val].defined && X64.sym[p->val].is_data) {
+                if (X64.sym[p->val].is_bss)
+                    v = wasm_bss_va(p->val);
+                else if (X64.sym[p->val].off >= (u32)ELF_HDR)
+                    v = wasm_data_va(p->val);
+            }
+            if (!v) {
+                wasm_err("wasm32: 未定义的符号 '%s'（后端不发 import，"
+                         "请把它的实现编进同一次调用里：通常是用 -nostdlib 关掉了"
+                         "自带运行时，或者引用了只有 x86-64/汇编里才有的符号）",
+                         wasm_sym_name(p->val));
+                return 1;
+            }
+        } else if (p->kind == WP_TYPE) {
+            v = p->val;
+        } else {
+            v = p->val;
+        }
+        wb_pad_set(WASM_FN_BODY[p->fn], p->off, v);
+        if (WASM_ERR)
+            return 1;
+    }
+
+    /* --- 组装模块 --- */
+    wb_u8(&WASM_MOD, 0x00);             /* \0asm */
+    wb_u8(&WASM_MOD, 0x61);
+    wb_u8(&WASM_MOD, 0x73);
+    wb_u8(&WASM_MOD, 0x6D);
+    wb_u8(&WASM_MOD, 0x01);             /* version 1 */
+    wb_u8(&WASM_MOD, 0x00);
+    wb_u8(&WASM_MOD, 0x00);
+    wb_u8(&WASM_MOD, 0x00);
+
+    /* 1: type */
+    wb_init(&t, 64);
+    wb_leb(&t, WASM_NTY);
+    for (i = 0; i < WASM_NTY; i++) {
+        u32 np = WASM_TY_NP[i];
+        u32 nr = WASM_TY_NR[i];
+
+        wb_u8(&t, 0x60);                /* func type */
+        wb_leb(&t, np);
+        for (k = 0; k < np; k++)
+            wb_u8(&t, WV_I64);
+        wb_leb(&t, nr);
+        for (k = 0; k < nr; k++)
+            wb_u8(&t, WV_I64);
+    }
+    wasm_sec(&WASM_MOD, 1, &t);
+    wb_free(&t);
+
+    /* 2: import —— 唯一导入 linux.syscall（nr + 7 参 → i64） */
+    wb_init(&im, 64);
+    wb_leb(&im, 1);
+    wb_str(&im, "linux");
+    wb_str(&im, "syscall");
+    wb_u8(&im, 0x00);                   /* 导入种类：函数 */
+    wb_leb(&im, WASM_TY_SYS);
+    wasm_sec(&WASM_MOD, 2, &im);
+    wb_free(&im);
+
+    /* 3: function（每个定义函数的类型下标） */
+    wb_init(&fn, 64);
+    wb_leb(&fn, WASM_NFN);
+    for (i = 0; i < WASM_NFN; i++)
+        wb_leb(&fn, WASM_FN_TY[i]);
+    wasm_sec(&WASM_MOD, 3, &fn);
+    wb_free(&fn);
+
+    /* 4: table（funcref，槽 0 留给空指针） */
+    wb_init(&tb, 32);
+    wb_leb(&tb, 1);
+    wb_u8(&tb, WV_FUNCREF);
+    wb_u8(&tb, 0x00);                   /* limits：只有 min */
+    wb_leb(&tb, WASM_TABLE_SLOTS);
+    wasm_sec(&WASM_MOD, 4, &tb);
+    wb_free(&tb);
+
+    /* 5: memory（owner 形态：模块自己定义，initial 至少 16 MiB / max 64 MiB） */
+    pages = WASM_INIT_PAGES;
+    {
+        u32 want = wasm_heap_base() + 64u * 1024u;
+        u32 need = (want + 65535u) / 65536u;
+
+        if (need > pages)
+            pages = need;
+    }
+    if (pages > WASM_MAX_PAGES) {
+        wasm_err("wasm32: 数据段 + BSS 太大（要 %u 页，上限 %u 页）",
+                 pages, WASM_MAX_PAGES);
+        return 1;
+    }
+    wb_init(&mm, 32);
+    wb_leb(&mm, 1);
+    wb_u8(&mm, 0x01);                   /* limits：min + max */
+    wb_leb(&mm, pages);
+    wb_leb(&mm, WASM_MAX_PAGES);
+    wasm_sec(&WASM_MOD, 5, &mm);
+    wb_free(&mm);
+
+    /* 6: global（$sp 不导出；__heap_base 导出给宿主/运行库） */
+    wb_init(&gl, 48);
+    wb_leb(&gl, 2);
+    wb_u8(&gl, WV_I32);
+    wb_u8(&gl, 0x01);                   /* $sp：mutable */
+    wb_u8(&gl, 0x41);                   /* i32.const */
+    wb_sleb(&gl, (i64)WASM_STACK_TOP);
+    wb_u8(&gl, 0x0B);                   /* end */
+    wb_u8(&gl, WV_I32);
+    wb_u8(&gl, 0x00);                   /* __heap_base：const */
+    wb_u8(&gl, 0x41);
+    wb_sleb(&gl, (i64)wasm_heap_base());
+    wb_u8(&gl, 0x0B);
+    wasm_sec(&WASM_MOD, 6, &gl);
+    wb_free(&gl);
+
+    /* 7: export（_start / memory / __indirect_function_table） */
+    wb_init(&ex, 160);
+    wb_leb(&ex, 4);
+    wb_str(&ex, "_start");
+    wb_u8(&ex, 0x00);
+    wb_leb(&ex, start_idx);
+    wb_str(&ex, "memory");
+    wb_u8(&ex, 0x02);
+    wb_leb(&ex, 0);
+    wb_str(&ex, "__indirect_function_table");
+    wb_u8(&ex, 0x01);
+    wb_leb(&ex, 0);
+    wb_str(&ex, "__heap_base");
+    wb_u8(&ex, 0x03);                   /* global */
+    wb_leb(&ex, 1);
+    wasm_sec(&WASM_MOD, 7, &ex);
+    wb_free(&ex);
+
+    /* 9: elem（槽 1 起，按函数序号填表；函数指针值 = 表下标） */
+    wb_init(&el, 64);
+    wb_leb(&el, 1);
+    wb_u8(&el, 0x00);                   /* active，table 0，funcidx 向量 */
+    wb_u8(&el, 0x41);
+    wb_sleb(&el, (i64)WASM_TABLE_BASE);
+    wb_u8(&el, 0x0B);
+    wb_leb(&el, WASM_NFN);
+    for (i = 0; i < WASM_NFN; i++)
+        wb_leb(&el, 1u + i);
+    wasm_sec(&WASM_MOD, 9, &el);
+    wb_free(&el);
+
+    /* 10: code */
+    wb_init(&cd, 4096);
+    wb_leb(&cd, WASM_NFN);
+    for (i = 0; i < WASM_NFN; i++) {
+        WBuf *body = WASM_FN_BODY[i];
+
+        if (!body) {
+            wasm_err("wasm32: 函数体缺失（%u）", i);
+            wb_free(&cd);
+            return 1;
+        }
+        wb_leb(&cd, (u64)body->n);
+        wb_bytes(&cd, body->p, body->n);
+        if (WASM_ERR) {
+            wb_free(&cd);
+            return 1;
+        }
+    }
+    wasm_sec(&WASM_MOD, 10, &cd);
+    wb_free(&cd);
+
+    /* 11: data（DATA_IMG 镜像到 DATA_BASE，先把数据重定位拍进副本） */
+    if (DATA_IMG.n > 0) {
+        u8 *img = (u8 *)calloc(DATA_IMG.n, 1);
+
+        if (!img) {
+            wasm_err("wasm32: 内存不足（数据镜像 %u 字节）", DATA_IMG.n);
+            return 1;
+        }
+        memcpy(img, DATA_IMG.p, (size_t)DATA_IMG.n);
+        for (i = 0; i < NDFIX; i++) {
+            u32 off = DFIX_OFF[i];
+            u32 sym = DFIX_SYM[i];
+            i64 add = DFIX_ADD[i];
+            i64 val = 0;
+            int j = 0;
+
+            if (off + 8u > DATA_IMG.n) {
+                wasm_err("wasm32: 数据重定位偏移 %u 越过数据段（%u 字节）",
+                         off, DATA_IMG.n);
+                free(img);
+                return 1;
+            }
+            if (sym >= X64.nsym) {
+                wasm_err("wasm32: 数据重定位引用了不存在的符号（%u）", sym);
+                free(img);
+                return 1;
+            }
+            if (X64.sym[sym].is_data && X64.sym[sym].defined) {
+                val = (i64)(X64.sym[sym].is_bss ? wasm_bss_va(sym)
+                                                : wasm_data_va(sym));
+            } else if (!X64.sym[sym].is_data) {
+                /* 代码符号：数据里存的是"表下标"，也就是函数下标 */
+                u32 fi = wasm_sym_ord(sym);
+
+                if (!fi) {
+                    wasm_err("wasm32: 数据重定位引用了未定义的函数 '%s'",
+                             wasm_sym_name(sym));
+                    free(img);
+                    return 1;
+                }
+                val = (i64)fi;
+            } else {
+                wasm_err("wasm32: 数据重定位引用了未定义的数据符号 '%s'",
+                         wasm_sym_name(sym));
+                free(img);
+                return 1;
+            }
+            val += add;
+            for (j = 0; j < 8; j++)
+                img[off + (u32)j] = (u8)((u64)val >> (8 * j));
+        }
+        if (wasm_data_bytes() > WASM_DATA_RESERVE) {
+            wasm_err("wasm32: 数据镜像 %u 字节，超过预留的 %u 字节",
+                     wasm_data_bytes(), WASM_DATA_RESERVE);
+            free(img);
+            return 1;
+        }
+        wb_init(&dt, DATA_IMG.n + 32u);
+        wb_leb(&dt, 1);
+        wb_u8(&dt, 0x00);               /* active，mem 0 */
+        wb_u8(&dt, 0x41);
+        wb_sleb(&dt, (i64)WASM_DATA_BASE);
+        wb_u8(&dt, 0x0B);
+        wb_leb(&dt, (u64)DATA_IMG.n);
+        wb_bytes(&dt, img, DATA_IMG.n);
+        wasm_sec(&WASM_MOD, 11, &dt);
+        wb_free(&dt);
+        free(img);
+    }
+
+    if (WASM_ERR)
+        return 1;
+
+    /* --- 落盘 --- */
+    fp = fopen(out, "wb");
+    if (!fp) {
+        diag_error_plain("c6c: 写不了 %s", out);
+        return 1;
+    }
+    if (WASM_MOD.n && fwrite(WASM_MOD.p, 1, (size_t)WASM_MOD.n, fp) !=
+        (size_t)WASM_MOD.n) {
+        fclose(fp);
+        diag_error_plain("c6c: 写 %s 失败", out);
+        return 1;
+    }
+    fclose(fp);
+    printf("c6c: %s（wasm32 后端，%u 个函数，%u 字节）\n", out, WASM_NFN, WASM_MOD.n);
+    return 0;
+}

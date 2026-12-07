@@ -14,16 +14,16 @@
 
 add_custom_target(fast
   DEPENDS lint unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
-          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck dbgcheck asmcheck asmnativecheck a64check archcheck
+          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
           embedcheck pkgcheck tests2-check tests1-check ctutest c99suite ${C6C_LLVM_TARGETS}
-  COMMENT "c6c: fast（快速门禁 ≈40 s，含外部语料 c99suite / 上游 tests1·tests2 / native 内联汇编机器码 / tests/unit 单元测试（含 bf16 三后端））")
+  COMMENT "c6c: fast（快速门禁 ≈40 s，含外部语料 c99suite / 上游 tests1·tests2 / native 内联汇编机器码 / wasm32 直出 / tests/unit 单元测试（含 bf16 三后端））")
 
 add_custom_target(check-all-c6c
   DEPENDS unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
-          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck dbgcheck asmcheck asmnativecheck a64check archcheck
+          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
           embedcheck pkgcheck ctutest selfhost selfhost-opt selftest stdtest diagtest c99test
           c99suite ${C6C_LLVM_TARGETS} test-c6c build-tcc tests1-check tests2-check regression-c6c kernelvmlinux
-  COMMENT "c6c: check-all-c6c（全量验收：fixpoint / 全部后端 / 语料 / 编出 tcc + 第三代 selfhost + c6c .o 链接 vmlinux 启动）")
+  COMMENT "c6c: check-all-c6c（全量验收：fixpoint / 全部后端 / wasm32 直出 / 语料 / 编出 tcc + 第三代 selfhost + c6c .o 链接 vmlinux 启动）")
 
 add_custom_target(check-all-perf
   DEPENDS check-all-c6c bench-c6c
@@ -64,6 +64,14 @@ if(BUILD_TESTING)
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target tests1-check)
   set_tests_properties(c6c-tests1 PROPERTIES LABELS "c6c" TIMEOUT 1800
+                       RESOURCE_LOCK "c6c-builddir")
+
+  # wasm32 直出：结构契约 + node 宿主真跑 + 与 native 逐字节比。target 里带
+  # C6_WASM_REQUIRED=1，所以缺 node 时这条用例是**红**的（不会静默 SKIP）。
+  add_test(NAME c6c-wasmcheck
+           COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+                   --target wasmcheck)
+  set_tests_properties(c6c-wasmcheck PROPERTIES LABELS "c6c" TIMEOUT 600
                        RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-pm

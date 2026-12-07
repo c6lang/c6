@@ -55,6 +55,10 @@ typedef int64_t i64;
 #include "header.c6"
 #include "llvm.c6"
 #include "obj.c6"
+/* wasm32 直出后端（--target=wasm32）：要读数据段（DATA_IMG）、符号表与
+ * 重定位表（NDFIX），所以排在 obj.c6 之后；main.c6 又要用它的模式开关，
+ * 所以必须排在 main.c6 之前。 */
+#include "wasm.c6"
 #include "asms.c6"
 #include "asmout.c6"
 #include "aout.c6"

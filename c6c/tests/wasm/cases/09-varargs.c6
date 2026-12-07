@@ -1,0 +1,23 @@
+/* 变参转发：自己写一个 vprintf 风格的格式化函数。 */
+#include <stdio.h>
+#include <stdarg.h>
+
+static int fmt(char *dst, int cap, const char *f, ...)
+{
+    va_list ap = { { 0, 0, 0, 0 } };
+    int n = 0;
+
+    va_start(ap, f);
+    n = vsnprintf(dst, (size_t)cap, f, ap);
+    va_end(ap);
+    return n;
+}
+
+int main(void)
+{
+    char buf[64] = { 0 };
+    int n = fmt(buf, (int)sizeof buf, "%s:%d", "answer", 42);
+
+    printf("%d %s\n", n, buf);
+    return 0;
+}

@@ -570,7 +570,7 @@ static void pa_func_def(Sym *fn, Declarator *d)
         irfn_push(&FN, IR_RET, IRT_I64, 0, zero, 0, 0, 0);
     }
     scope_leave();
-    if (C99_MODE || llvm_mode()) {
+    if (C99_MODE || llvm_mode() || wasm_mode()) {
         pa_emit_fn(&FN, (u32)fn->val);
         return;
     }
@@ -594,6 +594,15 @@ static void pa_func_def(Sym *fn, Declarator *d)
          * tsize/fsz/val_off 都定了才能发（设计文档 §2.2）。 */
         u32 fsz = 0;
 
+        if (wasm_mode()) {
+            /* wasm 后端还没有 async 帧（P2）：交给 wasm_emit_fn 报一条明确的
+             * "不支持 async 任务体"，绝不能落进 x64_compile 发机器码——
+             * 那会把 x86 指令混进 wasm 模块的 code 节。 */
+            async_body_dispatch();
+            ir_optimize(&FN);
+            wasm_emit_fn(&FN, task_body);
+            return;
+        }
         async_body_dispatch();
         ir_optimize(&FN);
         fsz = 16u * (FN.nvreg + 8u + 2u);
@@ -792,6 +801,10 @@ static void synth_test_main(void)
     PA_MAIN = s;
     if (C99_MODE || llvm_mode()) {
         be_emit_fn(&FN, (u32)s->val);
+        return;
+    }
+    if (wasm_mode()) {
+        wasm_emit_fn(&FN, (u32)s->val);
         return;
     }
     x64_compile(&X64, &FN, (u32)s->val);

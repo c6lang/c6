@@ -122,6 +122,10 @@ typedef struct Opts {
     const char *pfn;
     /* --target=aarch64：第二套 native 后端（只出汇编文本，配 -S 用） */
     int target_a64;
+    /* --target=wasm32：第 5 个后端——直接编码 wasm32 二进制（.c6wasm），
+     * 不经 clang/LLVM/emcc（见 src/wasm.c6 与 docs/design/
+     * c6-wasm-direct-backend.md）。P0 口径：整数子集 + 隐式 -nostdlib。 */
+    int target_wasm;
     /* `-ffreestanding-kernel`：按"编 Linux 内核"的形态给编译器身份宏。
      *
      * 为什么要单开一个开关，而不是直接在内建宏里加 __GNUC__：c6c 现在不定义
@@ -208,6 +212,16 @@ static void usage(FILE *fp)
         "                       失败数当退出码；给 -o 就只写文件不跑\n"
         "  -test-filter[=子串]   只跑描述里含这个子串的 test 块（-test 用；也可空格分开）\n"
         "  --target=aarch64     第二套 native 后端：出 aarch64 汇编文本（要配 -S）\n"
+        "  --target=wasm32      直出 wasm32 二进制（.c6wasm，不经 clang/LLVM/emcc）：\n"
+        "                       自带 memory/__indirect_function_table，导出\n"
+        "                       `_start: () -> i64`，只导入 linux.syscall；\n"
+        "                       照常注入自带运行时 lib/rt.c6（wasm 分支带\n"
+        "                       stdio/GC/malloc；-nostdlib 可关掉），不能和\n"
+        "                       -S/-c/-run/--emit-c/--emit-llvm/--emit-ctu 同用\n"
+        "  --target=wasm32 -test  只写模块、不执行（wasm 得在宿主里跑）：不给 -o\n"
+        "                       就写 a.c6wasm，模块的 _start 跑全部 test 块，\n"
+        "                       报告与退出码（失败数）同 native；跑法：\n"
+        "                       node c6c/tests/wasm/run-c6wasm.mjs <模块>\n"
         "  -S                   只出汇编文本（x86-64 / GNU as 语法，交给 as 或 cc 汇编）\n"
         "  --emit-c             C99 后端：-o 写 .c 源文件\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
@@ -759,6 +773,13 @@ static void push_defines_at(int ndefs, int nundefs)
                                * 操作数的整条 asm 会被丢掉（copy_user_generic
                                * 因此丢了 `call`，copy_to_user 永远不拷贝）。 */
                               "#define __C6C__ 1\n");
+    /* `--target=wasm32`：目标身份宏。运行时（lib/rt.c6）与用户代码靠它选路，
+     * 口径与 docs/design/c6-wasm-direct-backend.md §3.6 一致。
+     * 放在用户 -D/-U 之前：`-U__C6_WASM__` 仍能取消它。 */
+    if (O.target_wasm)
+        n += (size_t)snprintf(buf + n, cap - n,
+                              "#define __C6_WASM__ 1\n"
+                              "#define __wasm32__ 1\n");
     for (i = 0; i < ndefs; i++) {
         const char *d = O.defs[i];
         const char *eq = strchr(d, '=');
@@ -823,7 +844,8 @@ for (i = 1; i < argc; i++) {
              * 实现名，版本号按 binutils 兼容口径给（GNU ld 接口的惯例做法，
              * 和 clang 打印 "(compatible with GNU linkers)" 同理）。 */
             printf("GNU ld (c6c %s) 2.42\n", C6C_VERSION);
-            printf("c6c %s（c6 的自举编译器；native / C99 / LLVM IR 三后端）\n", C6C_VERSION);
+            printf("c6c %s（c6 的自举编译器；native x86-64 / aarch64(-S) / C99 / "
+                   "LLVM IR / wasm32 五后端）\n", C6C_VERSION);
             exit(0);
         } else if (strcmp(a, "-v") == 0) {
             /* `ld -v` 打印版本；内核的 link-vmlinux.sh 会读它。先打一行
@@ -905,8 +927,14 @@ for (i = 1; i < argc; i++) {
         } else if (strcmp(a, "--target=aarch64") == 0) {
             /* 第二套 native 后端：出 aarch64 汇编文本（必须配 -S） */
             O.target_a64 = 1;
+        } else if (strcmp(a, "--target=wasm32") == 0) {
+            /* 第五个后端：直出 wasm32 二进制。模式开关放在这里，让 pa_setup /
+             * pa_emit_fn / pa_finish 三条分支与 --emit-llvm 并列生效。 */
+            O.target_wasm = 1;
+            wasm_set_mode();
         } else if (strncmp(a, "--target=", 9) == 0) {
-            diag_error_plain("不认识的 --target=%s（只支持 x86-64 默认与 aarch64）", a + 9);
+            diag_error_plain("不认识的 --target=%s（只支持 x86-64 默认、"
+                             "aarch64 与 wasm32）", a + 9);
             return -1;
         } else if (strcmp(a, "-S") == 0) {
             /* 出汇编文本（x86-64，GNU as 语法），不写 ELF */
@@ -1473,6 +1501,40 @@ for (i = 1; i < argc; i++) {
         O.run = 0;
         O.test = 0;
         O.run_argi = 0;
+    }
+    /* --target=wasm32 与其它产物的模式互斥：它出的是一整个程序模块
+     * （自带 memory / 表 / 入口），既不是 .o、也不是汇编文本，而且只能
+     * 在 wasm 宿主里跑，所以这几种组合直接拒绝，别静默产出半成品。
+     * 例外是 `-test`：它退化成"只写模块"（见下），报告由模块自己打。 */
+    if (O.target_wasm) {
+        if (c99_mode() || llvm_mode() || ctu_mode()) {
+            diag_error_plain("--target=wasm32 不能和 --emit-c/--emit-llvm/"
+                             "--emit-ctu 一起用（wasm32 自己编码二进制）");
+            return -1;
+        }
+        if (O.mode == M_ASM) {
+            diag_error_plain("--target=wasm32 不能和 -S 一起用"
+                             "（wasm32 出的是二进制模块，不是汇编文本）");
+            return -1;
+        }
+        if (O.mode == M_OBJ) {
+            diag_error_plain("--target=wasm32 不能和 -c 一起用"
+                             "（wasm32 只出完整程序模块）");
+            return -1;
+        }
+        if (O.mode == M_RUN || O.run) {
+            diag_error_plain("--target=wasm32 不能和 -run 一起用"
+                             "（wasm 只能在宿主里跑：node / c6os）");
+            return -1;
+        }
+        /* `-test` 在这里**不被拒绝**，但也不是 native 那套"编完就地 exec"：
+         * wasm 没有进程内执行的路（run_elf 只认 ELF），所以口径是只写模块、
+         * 不自动跑。报告与退出码完全交给模块本身——synth_test_main 合成的
+         * c6c_test_main 跑完全部 test 块后返回失败数，wasm 的 `_start` 调它并
+         * 把 i64 返回值当模块返回值（run-c6wasm.mjs 再当进程退出码），所以两个
+         * 后端的报告文本是同一份运行库（lib/rt.c6 的 __c6c_test_run）打的。
+         * 自动执行的抑制点在 main() 的 tmp_out：`-test` 只在 native 下走临时
+         * ELF。 */
     }
     return 0;
 }
@@ -2046,7 +2108,9 @@ int main(int argc, char **argv)
         SrcFile *sf = NULL;
         char objname[512] = {0};
         char rtpath[1024] = {0};   /* --use-iface 时临时的运行时声明接口 */
-        const char *out = O.out ? O.out : "a.out";
+        /* `--target=wasm32` 的默认产物名是 a.c6wasm（.c6wasm 就是 wasm32
+         * 模块，c6os 的 wasm-linux loader 按这个后缀认）。 */
+        const char *out = O.out ? O.out : (wasm_mode() ? "a.c6wasm" : "a.out");
         /* -o 给目录：按后端取扩展名，一个输入一个输出文件（tcc 同口径）。
          * rtos-c6 的 TLS 规则就是 `--emit-c -c -o build/wifi/tls/c99/ x.c6`。 */
         char outname[1024] = {0};
@@ -2065,12 +2129,14 @@ int main(int argc, char **argv)
                 ext = ".c";
             else if (llvm_mode())
                 ext = ".ll";
+            else if (wasm_mode())
+                ext = ".c6wasm";
             else if (O.mode == M_OBJ)
                 ext = ".o";
             else if (O.mode == M_ASM)
                 ext = ".s";
             if (!ext) {
-                diag_error_plain("-o 给目录只适用于 -c / -S / --emit-c / --emit-llvm");
+                diag_error_plain("-o 给目录只适用于 -c / -S / --emit-c / --emit-llvm / --target=wasm32");
                 return 2;
             }
             if (O.nfiles < 1) {
@@ -2087,8 +2153,11 @@ int main(int argc, char **argv)
             diag_error_plain("-o 给目录一次只编一个源文件（多个输入请分别调用）");
             return 2;
         }
-        /* -run 和"没给 -o 的 -test"都走临时 ELF：编完就地 exec，退出码照抄 */
-        int tmp_out = (O.mode == M_RUN) || (O.test && !O.out);
+        /* -run 和"没给 -o 的 -test"都走临时 ELF：编完就地 exec，退出码照抄。
+         * wasm 不在这条路上：它没有进程内执行，`--target=wasm32 -test` 只写
+         * 模块文件（不自动跑），产物名走上面那条 `a.c6wasm` 默认值。 */
+        int tmp_out = (O.mode == M_RUN)
+                      || (O.test && !O.out && !wasm_mode());
         int rc = 0;
 
         if (O.mode == M_OBJ && !O.out)
@@ -2161,7 +2230,8 @@ int main(int argc, char **argv)
          * 产出可执行文件的形态开：tcc 的口径是 EXE/DLL/MEMORY，c6c 对应
          * M_EXE / M_RUN / -test（tmp_out）。-c / -S / --emit-c 不建表。 */
         MOD_ERRBASE_CREATE_OK = ((O.mode == M_EXE || O.mode == M_RUN || tmp_out)
-                                 && !c99_mode() && !llvm_mode()) ? 1 : 0;
+                                 && !c99_mode() && !llvm_mode()
+                                 && !wasm_mode()) ? 1 : 0;
         if (O.nfiles > 1) {
             /* 多 TU：一个源文件 = 一个翻译单元。符号表 / 数据段 / 代码段
              * 整份镜像一份（外部符号按名字互认），文件作用域的 static 按
@@ -2251,6 +2321,9 @@ int main(int argc, char **argv)
                 C6_HEADER_EMIT_PATH = O.emit_header;
                 C6_HEADER_FILE_ID = sf->id;
             }
+            /* 运行库照常注入：lib/rt.c6 在 __C6_WASM__ 下切到 wasm 分支
+             * （rt_wasm.c6 提供跳板替身 + 分配器 + syscall 垫片），所以同一份
+             * 源码能编出 native 和 wasm 两套。 */
             rc = pa_compile_ex(out, argv[0],
                                (O.mode == M_EXE || O.mode == M_RUN || O.mode == M_ASM
                                 || tmp_out) && !O.nostdlib);
@@ -2277,6 +2350,12 @@ int main(int argc, char **argv)
             }
             unlink(RUN_PATH);
         }
+        /* wasm 的 -test 只落盘（没有进程内执行）：把"产物在哪、拿什么跑"说
+         * 清楚，别让用户以为它像 native 那样已经跑过了。退出码留给宿主
+         * （run-c6wasm.mjs 把模块返回值当进程退出码），这一行只走 stdout。 */
+        if (rc == 0 && O.test && wasm_mode())
+            printf("c6c: 已生成 %s；用 node c6c/tests/wasm/run-c6wasm.mjs %s 跑\n",
+                   out, out);
         if (rc == 0 && O.depfile)
             emit_depfile(O.depfile);
         return rc;

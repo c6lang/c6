@@ -75,6 +75,13 @@ static long c6c_sys_errno(long r)
 #define C6C_SYS_DUP2 33
 #define C6C_SYS_PIPE 22
 
+#ifdef __C6_WASM__
+/* wasm32 分支：汇编跳板的纯 c6 替身 + syscall 垫片 + 线性内存分配器。
+ * 位置有讲究——必须在 C6C_SYS_* 之后（它要认 brk/mmap/munmap 的号），
+ * 又必须在 c6c_sys1..6 之前（那几个包装要调它的 c6c_wasm_sys）。 */
+#include "rt_wasm.c6"
+#endif
+
 /* close/dup2 会改变 fd 的生命周期：v2 调度器用的是**持久** level-triggered
  * epoll 注册（见协程段的 c6c_co2_arm），内核在 close/dup2 时会把这个 fd 从
  * epoll 集里摘掉，用户态那份"已经注册过"的记录（REG/SLOT）必须跟着失效，
@@ -85,7 +92,11 @@ static void c6c_co2_fd_forget(int fd);
 
 static long c6c_sys1(long nr, long a)
 {
+#ifdef __C6_WASM__
+    long r = c6c_sys_errno(c6c_wasm_sys(nr, a, 0, 0, 0, 0, 0));
+#else
     long r = c6c_sys_errno(__builtin_syscall(nr, a));
+#endif
 
     if (nr == C6C_SYS_CLOSE && r == 0)
         c6c_co2_fd_forget((int)a);
@@ -94,7 +105,11 @@ static long c6c_sys1(long nr, long a)
 
 static long c6c_sys2(long nr, long a, long b)
 {
+#ifdef __C6_WASM__
+    long r = c6c_sys_errno(c6c_wasm_sys(nr, a, b, 0, 0, 0, 0));
+#else
     long r = c6c_sys_errno(__builtin_syscall(nr, a, b));
+#endif
 
     if (nr == C6C_SYS_DUP2 && r >= 0)
         c6c_co2_fd_forget((int)b);      /* dup2 隐式关掉了 newfd */
@@ -103,17 +118,29 @@ static long c6c_sys2(long nr, long a, long b)
 
 static long c6c_sys3(long nr, long a, long b, long c)
 {
+#ifdef __C6_WASM__
+    return c6c_sys_errno(c6c_wasm_sys(nr, a, b, c, 0, 0, 0));
+#else
     return c6c_sys_errno(__builtin_syscall(nr, a, b, c));
+#endif
 }
 
 static long c6c_sys4(long nr, long a, long b, long c, long d)
 {
+#ifdef __C6_WASM__
+    return c6c_sys_errno(c6c_wasm_sys(nr, a, b, c, d, 0, 0));
+#else
     return c6c_sys_errno(__builtin_syscall(nr, a, b, c, d));
+#endif
 }
 
 static long c6c_sys6(long nr, long a, long b, long c, long d, long e, long f)
 {
+#ifdef __C6_WASM__
+    return c6c_sys_errno(c6c_wasm_sys(nr, a, b, c, d, e, f));
+#else
     return c6c_sys_errno(__builtin_syscall(nr, a, b, c, d, e, f));
+#endif
 }
 
 /* ---------- 基本 I/O ---------- */
@@ -134,7 +161,12 @@ long write(long fd, const void *buf, unsigned long n)
 
 long read(long fd, void *buf, unsigned long n)
 {
+#ifdef __C6_WASM__
+    return c6c_sys_errno(c6c_wasm_sys(C6C_SYS_READ, fd, (long)buf, (long)n,
+                                      0, 0, 0));
+#else
     return c6c_sys_errno(__builtin_syscall(C6C_SYS_READ, fd, (long)buf, (long)n));
+#endif
 }
 
 long close(long fd)
@@ -225,6 +257,10 @@ void _exit(int code)
 
 void abort(void)
 {
+#ifdef __C6_WASM__
+    /* wasm 的 unreachable 到宿主那边只剩一句 RuntimeError，先打一行原因再 trap */
+    c6c_wasm_trap_diag("c6c: abort()\n", 134);
+#endif
     c6c_sys1(C6C_SYS_EXIT_GROUP, 134);
     c6c_sys1(C6C_SYS_EXIT, 134);
 }
@@ -4616,8 +4652,13 @@ __attribute__((weak)) int connect(int fd, const void *addr, unsigned int len)
  * 而这几个 weak 符号又会遮蔽 libc 的同名函数，所有 c6c socket 代码都中招。 */
 __attribute__((weak)) long send(int fd, const void *buf, unsigned long n, int flags)
 {
+#ifdef __C6_WASM__
+    return c6c_sys_errno(c6c_wasm_sys(C6C_SYS_SENDTO, fd, (long)buf, (long)n,
+                                      (long)flags, 0, 0));
+#else
     return c6c_sys_errno(__builtin_syscall(C6C_SYS_SENDTO, fd, (long)buf, (long)n,
                                            (long)flags, 0, 0));
+#endif
 }
 
 __attribute__((weak)) long recv(int fd, void *buf, unsigned long n, int flags)
