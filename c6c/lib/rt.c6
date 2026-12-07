@@ -2354,13 +2354,118 @@ void __tcc_err_set(int id, const char *msg)
     c6c_err_msg = (char *)msg;
 }
 
-void *malloc(long n)
+/* ---------- 堆：块头 + 尺寸分级空闲表（仍然只走 brk，无 libc / 无 mmap） ----------
+ *
+ * 旧实现是纯 brk 碰撞指针：free() 是空的，realloc() 按**新长度**从旧块拷，
+ * 于是每分配一次就永久多占一块，realloc() 变大还会读越界。这里换成带块头的
+ * 分级空闲表：
+ *
+ *     块首（16 字节，16 对齐）              载荷（size 字节，16 的倍数）
+ *     +---------------------+-------------+---------------------------+
+ *     | 0: size  | 8: magic | 已分配：用户数据                         |
+ *     +---------------------+-------------+---------------------------+
+ *                            空闲时载荷前 8 字节放 next 指针
+ *
+ * malloc 返回「块首 + 16」；块首 16 对齐 ⇒ 返回指针 16 对齐（x86-64 的
+ * max_align_t）。size 记的是**载荷**字节数，永远是 16 的倍数。
+ *
+ * 尺寸分级（39 级 + 大块表）：
+ *   级 0..31   载荷 16,32,...,512          —— 16 字节粒度，正好不浪费
+ *   级 32..38  载荷 1024,2048,...,65536     —— 2 的幂，513..1024 归 1024
+ *   >65536     大块表：按 size **升序**，分配时从最小的够用的块取（best fit），
+ *              只有剩料 >= 65536+16 才切；大块不落进小尺寸级，小尺寸级也就
+ *              不会被 40 MB 的块撑碎（反过来大块也不会被小块挤占）。
+ *
+ * 双释放防护：magic 写 USED/FREE。free() 先看 magic：已是 FREE 就报一行、
+ * 直接返回（块不会再入表，所以两次 free 不会把同一个块串成自环）；既不是
+ * USED 也不是 FREE 的（野指针 / 内指针）同样只报一行就返回，不碰堆。
+ *
+ * 线程：rt.c6 的 pthread_create 是真线程（clone），堆是进程共享的，所以这里
+ * 用一条 xchg 自旋锁把 malloc/free/realloc 串起来（__c6_xchg8，和 atomic_flag
+ * 同一个原语；无竞争时一次 xchg）。旧碰撞指针连这个都没有。
+ */
+#define C6C_BLK_HDR 16
+#define C6C_BLK_USED 0x63366275       /* "c6bu" */
+#define C6C_BLK_FREE 0x63366266       /* "c6bf" */
+#define C6C_SMALL_MAX 512L
+#define C6C_NSMALL 32
+#define C6C_NPOW2 7
+#define C6C_NCLASS 39L                /* 32 + 7 */
+#define C6C_BIG_MIN 65536L            /* > 这个数的走大块表 */
+#define C6C_REFILL_CHUNK 65536L       /* 一级一次向 brk 要多少字节 */
+
+struct c6c_blk {
+    long size;                        /* 载荷字节数（16 的倍数） */
+    long magic;                       /* USED / FREE */
+};
+
+static struct c6c_blk *c6c_free_small[C6C_NCLASS];
+static struct c6c_blk *c6c_free_big;  /* 按 size 升序 */
+static long c6c_heap_lock;
+
+/* __c6_xchg8 在上面的 atomic_flag 段已经声明过（xchg 指令，真原子）。 */
+static void c6c_heap_enter(void)
+{
+    while (__c6_xchg8(&c6c_heap_lock, 1) != 0)
+        ;                             /* 堆操作之间不会重入，空转即可 */
+}
+
+static void c6c_heap_leave(void)
+{
+    c6c_heap_lock = 0;
+}
+
+static void c6c_heap_warn(const char *msg)
+{
+    long n = 0;
+
+    while (msg[n])
+        n++;
+    (void)c6c_sys3(C6C_SYS_WRITE, 2, (long)msg, n);
+}
+
+static struct c6c_blk *c6c_bnext(struct c6c_blk *b)
+{
+    return *(struct c6c_blk **)(b + 1);
+}
+
+static void c6c_bsetnext(struct c6c_blk *b, struct c6c_blk *n)
+{
+    *(struct c6c_blk **)(b + 1) = n;
+}
+
+static long c6c_class_payload(long idx)
+{
+    if (idx < C6C_NSMALL)
+        return (idx + 1) * 16;
+    return 1024L << (idx - C6C_NSMALL);
+}
+
+/* need 已经 16 对齐且 <= C6C_BIG_MIN */
+static long c6c_class_of(long need)
+{
+    long idx = C6C_NSMALL;
+    long sz = 1024;
+
+    if (need <= C6C_SMALL_MAX)
+        return (need + 15) / 16 - 1;
+    if (need <= 1024)
+        return C6C_NSMALL;
+    while (sz < need) {
+        sz = sz << 1;
+        idx++;
+    }
+    return idx;
+}
+
+/* 唯一向内核要内存的地方：brk 碰撞指针，返回 16 对齐的 need 字节 */
+static void *c6c_arena(long need)
 {
     char *p = 0;
-    long need = (n + 15) & ~15L;
 
     if (need <= 0)
         need = 16;
+    need = (need + 15) & ~15L;
     if (need > c6c_brk_left) {
         long cur = c6c_sys1(C6C_SYS_BRK, 0);
         long want = need + 1048576;
@@ -2377,36 +2482,213 @@ void *malloc(long n)
     return p;
 }
 
-/* calloc：malloc 那块 brk 内存本来就是零，但语义上还是要清零（复用的槽） */
+/* 大块表按 size 升序插入（表很短：只有 >64 KiB 的块才进来） */
+static void c6c_big_insert(struct c6c_blk *b)
+{
+    struct c6c_blk *prev = 0;
+    struct c6c_blk *cur = c6c_free_big;
+
+    while (cur && cur->size < b->size) {
+        prev = cur;
+        cur = c6c_bnext(cur);
+    }
+    c6c_bsetnext(b, cur);
+    if (prev)
+        c6c_bsetnext(prev, b);
+    else
+        c6c_free_big = b;
+}
+
+/* 把一块（magic 已经是 FREE、size 已填）挂回对应尺寸级 */
+static void c6c_bpush(struct c6c_blk *b)
+{
+    long idx = 0;
+
+    if (b->size > C6C_BIG_MIN) {
+        c6c_big_insert(b);
+        return;
+    }
+    idx = c6c_class_of(b->size);
+    if (c6c_class_payload(idx) != b->size) {
+        /* 构造上不会发生（级的载荷都是精确值）；真出现了也只放大块表，
+         * 宁可漏用也不把小块挂进大一级的表（那会越界写）。 */
+        c6c_big_insert(b);
+        return;
+    }
+    c6c_bsetnext(b, c6c_free_small[idx]);
+    c6c_free_small[idx] = b;
+}
+
+/* 一级空了：向 brk 要一块 chunk，切成 k 个同尺寸块全挂上，返回表头 */
+static struct c6c_blk *c6c_refill(long idx)
+{
+    long pay = c6c_class_payload(idx);
+    long tot = pay + C6C_BLK_HDR;
+    long k = C6C_REFILL_CHUNK / tot;
+    long i = 0;
+    char *chunk = 0;
+
+    if (k < 1)
+        k = 1;
+    if (k > 1024)
+        k = 1024;
+    chunk = (char *)c6c_arena(k * tot);
+    if (!chunk)
+        return 0;
+    for (i = 0; i < k; i++) {
+        struct c6c_blk *b = (struct c6c_blk *)(chunk + i * tot);
+
+        b->size = pay;
+        b->magic = C6C_BLK_FREE;
+        c6c_bsetnext(b, c6c_free_small[idx]);
+        c6c_free_small[idx] = b;
+    }
+    return c6c_free_small[idx];
+}
+
+static void *c6c_big_alloc(long need)
+{
+    struct c6c_blk *prev = 0;
+    struct c6c_blk *b = c6c_free_big;
+    long rest = 0;
+
+    while (b && b->size < need) {
+        prev = b;
+        b = c6c_bnext(b);
+    }
+    if (b) {
+        if (prev)
+            c6c_bsetnext(prev, c6c_bnext(b));
+        else
+            c6c_free_big = c6c_bnext(b);
+        rest = b->size - need;
+        if (rest >= C6C_BIG_MIN + C6C_BLK_HDR) {
+            struct c6c_blk *tail = (struct c6c_blk *)((char *)(b + 1) + need);
+
+            tail->size = rest - C6C_BLK_HDR;
+            tail->magic = C6C_BLK_FREE;
+            c6c_bpush(tail);
+            b->size = need;
+        }
+        b->magic = C6C_BLK_USED;
+        return (void *)(b + 1);
+    }
+    b = (struct c6c_blk *)c6c_arena(need + C6C_BLK_HDR);
+    if (!b)
+        return 0;
+    b->size = need;
+    b->magic = C6C_BLK_USED;
+    return (void *)(b + 1);
+}
+
+void *malloc(long n)
+{
+    long need = 0;
+    long idx = 0;
+    struct c6c_blk *b = 0;
+    void *p = 0;
+
+    if (n <= 0)
+        need = 16;
+    else {
+        need = (n + 15) & ~15L;
+        if (need <= 0 || need < n)     /* n 大到溢出：按失败处理，不落进尺寸表 */
+            return 0;
+    }
+    c6c_heap_enter();
+    if (need > C6C_BIG_MIN) {
+        p = c6c_big_alloc(need);
+        c6c_heap_leave();
+        return p;
+    }
+    idx = c6c_class_of(need);
+    b = c6c_free_small[idx];
+    if (!b)
+        b = c6c_refill(idx);
+    if (b) {
+        c6c_free_small[idx] = c6c_bnext(b);
+        b->magic = C6C_BLK_USED;
+        p = (void *)(b + 1);
+    }
+    c6c_heap_leave();
+    return p;
+}
+
+/* calloc：复用的槽里是脏的，必须真清零（brk 新内存本来就零，但不能赖） */
 void *calloc(long n, long sz)
 {
-    long total = n * sz;
+    long total = 0;
     char *p = 0;
-    long i = 0;
 
-    if (n == 0 || sz == 0)
-        total = 1;
+    if (n <= 0 || sz <= 0) {
+        n = 1;
+        sz = 1;
+    }
+    total = n * sz;
+    if (total / sz != n)              /* 乘法溢出：按失败处理 */
+        return 0;
     p = (char *)malloc(total);
     if (!p)
         return 0;
-    for (i = 0; i < total; i++)
-        p[i] = 0;
+    c6c_mem_zero(p, total);
     return p;
 }
 
 void free(void *p)
 {
-    (void)p;   /* 复用先不做：c6c 的运行时够用就行 */
+    struct c6c_blk *b = 0;
+
+    if (!p)
+        return;                       /* free(NULL) 是空操作 */
+    b = ((struct c6c_blk *)p) - 1;
+    c6c_heap_enter();
+    if (b->magic == C6C_BLK_FREE) {
+        c6c_heap_leave();
+        c6c_heap_warn("c6c: free(): 重复释放已忽略（块已空闲）\n");
+        return;
+    }
+    if (b->magic != C6C_BLK_USED) {
+        c6c_heap_leave();
+        c6c_heap_warn("c6c: free(): 不是 malloc/realloc 的指针，已忽略\n");
+        return;
+    }
+    b->magic = C6C_BLK_FREE;
+    c6c_bpush(b);
+    c6c_heap_leave();
 }
 
 void *realloc(void *old, long n)
 {
-    void *p = malloc(n);
+    struct c6c_blk *b = 0;
+    void *p = 0;
+    long oldsz = 0;
+    long cpy = 0;
 
+    if (!old)
+        return malloc(n);
+    if (n <= 0) {                     /* C89/C99 口径：等价于 free + NULL */
+        free(old);
+        return 0;
+    }
+    b = ((struct c6c_blk *)old) - 1;
+    c6c_heap_enter();
+    if (b->magic != C6C_BLK_USED) {
+        c6c_heap_leave();
+        c6c_heap_warn("c6c: realloc(): 不是 malloc/realloc 的指针，返回 NULL\n");
+        return 0;
+    }
+    oldsz = b->size;
+    if (n <= oldsz) {
+        c6c_heap_leave();             /* 原地缩小/不缩：前缀天然不变 */
+        return old;
+    }
+    c6c_heap_leave();
+    p = malloc(n);
     if (!p)
         return 0;
-    if (old)
-        c6c_mem_copy(p, old, n);
+    cpy = oldsz < n ? oldsz : n;      /* 只拷旧块的**实际**载荷，不按新长度读 */
+    c6c_mem_copy(p, old, cpy);
+    free(old);
     return p;
 }
 
