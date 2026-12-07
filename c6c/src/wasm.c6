@@ -345,6 +345,14 @@ static WPatch *WASM_PT;
 static u32 WASM_NPT;
 static u32 WASM_PTCAP;
 
+/* 可达性裁剪（DCE）开关：默认开。`--wasm-no-dce`（main.c6）把它关掉，
+ * 用于 A/B 归因——关掉之后产物必须与"还没有 DCE"的版本逐字节相同，
+ * 这样"体积差"就能干净地只归到"删了不可达函数"这一件事上。
+ * 注意：wasm_open() **不**重置它（它是命令行给的，不是每次编译的状态）。 */
+static int WASM_DCE = 1;
+
+static void wasm_set_dce(int on) { WASM_DCE = on; }
+
 static void wasm_set_mode(void) { WASM_MODE = 1; }
 static int wasm_mode(void) { return WASM_MODE; }
 
@@ -2316,6 +2324,221 @@ static void wb_free(WBuf *b)
     b->cap = 0;
 }
 
+/* ---------- 回填记录的解析 ----------
+ * 把一条 5 字节占位的记录解析成"逻辑值"，**不改字节**：
+ *   WP_FUNC / WP_SLOT → 函数序号 + 1（= 函数下标 = 表下标，两者在本后端里
+ *                       恒等，见 WASM_TABLE_BASE）或数据符号的线性地址；
+ *   WP_TYPE / WP_FIXED → 原样（类型下标 / 导入函数下标 0）。
+ * out_fn 写出"这个值是不是函数"：只有函数值才需要跟着重映射走，数据地址
+ * 一个字节都不能动。返回 0 表示解析失败（已发诊断）。 */
+static int wasm_patch_resolve(WPatch *p, u32 *out_v, int *out_fn)
+{
+    u32 v = 0;
+    int isfn = 0;
+
+    *out_v = 0;
+    *out_fn = 0;
+    if (p->kind != WP_FUNC && p->kind != WP_SLOT) {
+        *out_v = p->val;
+        return 1;
+    }
+    v = wasm_sym_ord(p->val);
+    if (v)
+        isfn = 1;
+    /* 数据别名兜底：`&别名` 发射时前端还没跑 alias_apply()，别名符号那时
+     * 既不 defined、也可能还没被标成 is_data，只能排成 WP_SLOT（函数指针
+     * 口径）。收尾时它已经是"defined 的数据符号"，语义与 IR_ADDR 的数据
+     * 分支一致：填线性内存地址，不是表下标。 */
+    else if (p->kind == WP_SLOT && p->val < X64.nsym
+             && X64.sym[p->val].defined && X64.sym[p->val].is_data) {
+        if (X64.sym[p->val].is_bss)
+            v = wasm_bss_va(p->val);
+        else if (X64.sym[p->val].off >= (u32)ELF_HDR)
+            v = wasm_data_va(p->val);
+    }
+    if (!v) {
+        wasm_err("wasm32: 未定义的符号 '%s'（后端不发 import，"
+                 "请把它的实现编进同一次调用里：通常是用 -nostdlib 关掉了"
+                 "自带运行时，或者引用了只有 x86-64/汇编里才有的符号）",
+                 wasm_sym_name(p->val));
+        return 0;
+    }
+    *out_v = v;
+    *out_fn = isfn;
+    return 1;
+}
+
+/* ---------- 函数可达性裁剪（DCE） ----------
+ *
+ * 为什么要它：wasm 后端没有链接期，除了 `-nostdlib` 之外一律把整份
+ * lib/rt.c6 的五百多个函数全发进模块 —— 一个 `int main(void){return 25;}`
+ * 也要 376 KB，CODE 段里 304 KB 全是没人调用的运行库。native 那条路靠
+ * 链接器 --gc-sections 做同一件事，wasm 这边只能在收尾时自己算。
+ *
+ * 放在**收尾**（wasm_finish）而不是发射时：那时全部函数都已发射，符号 →
+ * 函数序号也定下来了。而且不用再解析一遍 IR —— 回填表里 WP_FUNC（直接
+ * call）与"取到函数地址"的 WP_SLOT 两类记录**就是**调用图的边。
+ *
+ * roots（宁可多留，不可误删：删错在运行期 trap，宿主退出码 3）：
+ *   · `_start`（后端合成的 main 包装；-test 时是测试 main 的包装）；
+ *   · 导出表里的函数（第 7 节只导出 `_start` 一个函数，所以就是它；
+ *     将来加函数导出，把它的序号加进下面的 root 列表）；
+ *   · 数据镜像里的函数指针（DFIX 的代码符号项）：数据段总是原样发给宿主，
+ *     谁都能从里面捞出函数指针去 call_indirect，静态根本看不到调用点。
+ * 其余"函数地址被取"的地方按**边**处理：取地址的那个函数可达，目标就
+ * 必须可达。async 的 wrapper → `$body` 正是靠这条边成对保留（wrapper 里
+ * `IR_ADDR body_sym` 交给 `__c6_co_new2` 存进任务块，恢复时由运行期
+ * call_indirect 回来），所以不需要再写一条"成对保留"的特例。
+ * ctor 链同理：`_start` 里那些 `call CTORS[k]` 就是 WP_FUNC 边。
+ *
+ * 裁剪之后**函数序号和表槽一起压缩**，并且保持原来的恒等式
+ * "表下标 = 函数下标 = 新序号 + 1"：IR_ADDR 取到的函数指针值、ELEM 表项、
+ * 数据段里的代码指针、call 目标、EXPORT 的 _start 全部都走同一张
+ * neword[] 映射，不可能对不上。槽 0 照旧留给空指针。
+ *
+ * 输出 neword[old] = 新序号，0xFFFFFFFF = 裁掉。
+ * 返回裁剪后还剩几个函数（DCE 关掉时就是 WASM_NFN，映射恒等）；出错返回
+ * 0xFFFFFFFF。 */
+static u32 wasm_dce(u32 start_ord, u32 *neword, const u32 *prv,
+                    const u32 *pisfn)
+{
+    u8 *keep = NULL;        /* 每个函数是否可达 */
+    u32 *off = NULL;        /* CSR 前缀和（长度 WASM_NFN+1） */
+    u32 *cur = NULL;        /* CSR 填充游标 */
+    u32 *adj = NULL;        /* CSR 边表（目标函数序号） */
+    u32 *stk = NULL;        /* DFS 工作栈 */
+    u32 nstk = 0;
+    u32 i = 0;
+    u32 k = 0;
+    u32 nkeep = 0;
+
+    if (!WASM_DCE) {
+        for (i = 0; i < WASM_NFN; i++)
+            neword[i] = i;
+        return WASM_NFN;
+    }
+    if (!WASM_NFN) {
+        wasm_err("wasm32: 没有函数可裁剪（编码器内部错误）");
+        return 0xFFFFFFFFu;
+    }
+    keep = (u8 *)calloc(WASM_NFN, 1);
+    off = (u32 *)calloc((size_t)WASM_NFN + 1u, sizeof(u32));
+    cur = (u32 *)calloc(WASM_NFN, sizeof(u32));
+    stk = (u32 *)calloc(WASM_NFN, sizeof(u32));
+    adj = (u32 *)calloc(WASM_NPT ? WASM_NPT : 1, sizeof(u32));
+    if (!keep || !off || !cur || !stk || !adj) {
+        wasm_err("wasm32: 内存不足（可达性裁剪表）");
+        free(keep);
+        free(off);
+        free(cur);
+        free(stk);
+        free(adj);
+        return 0xFFFFFFFFu;
+    }
+
+    /* 1. 数出边（off[f+1] 先当计数用）：WP_FUNC 是 call，WP_SLOT 是"取了
+     *    函数地址"。两者都只在本函数可达时才成立，所以都不是 root。 */
+    for (k = 0; k < WASM_NPT; k++) {
+        WPatch *p = &WASM_PT[k];
+
+        if (!pisfn[k] || p->fn >= WASM_NFN)
+            continue;
+        if (prv[k] < 1u || prv[k] > WASM_NFN)
+            continue;               /* 不该发生：解析阶段已经拦过 */
+        off[p->fn + 1u]++;
+    }
+    /* 2. 前缀和 → 每个函数的边区间 [off[f], off[f+1]) */
+    for (i = 0; i < WASM_NFN; i++) {
+        off[i + 1u] += off[i];
+        cur[i] = off[i];
+    }
+    /* 3. 填边表（同一对函数之间可能有多条边，重复无害） */
+    for (k = 0; k < WASM_NPT; k++) {
+        WPatch *p = &WASM_PT[k];
+
+        if (!pisfn[k] || p->fn >= WASM_NFN || cur[p->fn] >= off[p->fn + 1u])
+            continue;
+        adj[cur[p->fn]++] = prv[k] - 1u;
+    }
+
+    /* 4. roots：_start（= 导出表里的那个函数） */
+    keep[start_ord] = 1;
+    stk[nstk++] = start_ord;
+
+    /*    数据镜像里的函数指针（DFIX 的代码符号项）：全当 root */
+    for (i = 0; i < NDFIX; i++) {
+        u32 sym = DFIX_SYM[i];
+        u32 fi = 0;
+
+        if (sym >= X64.nsym || X64.sym[sym].is_data)
+            continue;               /* 数据符号，不是函数 */
+        fi = wasm_sym_ord(sym);
+        if (!fi)
+            continue;   /* 解析不到：留给第 11 节的数据段循环去报错 */
+        fi--;
+        if (fi < WASM_NFN && !keep[fi]) {
+            keep[fi] = 1;
+            stk[nstk++] = fi;
+        }
+    }
+
+    /* 5. DFS。每个函数最多入栈一次（入栈前就置 keep），栈深不会超过 NFN */
+    while (nstk > 0) {
+        u32 f = stk[--nstk];
+
+        for (k = off[f]; k < off[f + 1u]; k++) {
+            u32 t = adj[k];
+
+            if (t >= WASM_NFN || keep[t])
+                continue;
+            keep[t] = 1;
+            stk[nstk++] = t;
+        }
+    }
+
+    /* 6. old → new，按原发射顺序编号（稳定，便于 A/B 对照） */
+    for (i = 0; i < WASM_NFN; i++) {
+        if (!keep[i]) {
+            neword[i] = 0xFFFFFFFFu;
+            continue;
+        }
+        neword[i] = nkeep;
+        nkeep++;
+    }
+    free(keep);
+    free(off);
+    free(cur);
+    free(stk);
+    free(adj);
+    return nkeep;
+}
+
+/* 收尾用的三张表：回填解析值 / 是否函数 / 序号重映射。
+ * 生命周期就是一次 wasm_finish，所以统一走这两个小函数，别在每条错误路上
+ * 各写一遍 free（漏一条就是一次内存写坏）。 */
+static void wasm_dce_release(u32 *prv, u32 *pisfn, u32 *neword)
+{
+    if (prv)
+        free(prv);
+    if (pisfn)
+        free(pisfn);
+    if (neword)
+        free(neword);
+}
+
+static int wasm_dce_reserve(u32 **prv, u32 **pisfn, u32 **neword)
+{
+    *prv = (u32 *)calloc(WASM_NPT ? WASM_NPT : 1, sizeof(u32));
+    *pisfn = (u32 *)calloc(WASM_NPT ? WASM_NPT : 1, sizeof(u32));
+    *neword = (u32 *)calloc(WASM_NFN ? WASM_NFN : 1, sizeof(u32));
+    if (!*prv || !*pisfn || !*neword) {
+        wasm_err("wasm32: 内存不足（回填 / 裁剪表）");
+        wasm_dce_release(*prv, *pisfn, *neword);
+        return 0;
+    }
+    return 1;
+}
+
 /* _start: () -> i64 —— 调用户 main（没有 main 就返回 0） */
 static u32 wasm_emit_start(void)
 {
@@ -2373,6 +2596,10 @@ static int wasm_finish(const char *out)
     u32 start_ord = 0;
     u32 start_idx = 0;
     u32 pages = 0;
+    u32 nkeep = 0;
+    u32 *prv = NULL;        /* 每条回填解析后的逻辑值 */
+    u32 *pisfn = NULL;      /* 该值是不是函数（表下标 = 函数下标） */
+    u32 *neword = NULL;     /* 函数序号重映射：old → new，0xFFFFFFFF = 裁掉 */
     FILE *fp = NULL;
 
     if (WASM_ERR)
@@ -2382,45 +2609,69 @@ static int wasm_finish(const char *out)
     start_ord = wasm_emit_start();
     if (start_ord == 0xFFFFFFFFu)
         return 1;
-    start_idx = 1u + start_ord;         /* 导入占了下标 0 */
 
-    /* --- 回填所有占位 --- */
+    if (!wasm_dce_reserve(&prv, &pisfn, &neword))
+        return 1;
+
+    /* --- 回填第一步：把每条占位解析成逻辑值（不写字节） --- */
     for (k = 0; k < WASM_NPT; k++) {
         WPatch *p = &WASM_PT[k];
         u32 v = 0;
+        int isfn = 0;
 
         if (p->fn >= WASM_NFN || !WASM_FN_BODY[p->fn]) {
             wasm_err("wasm32: 回填指向不存在的函数体（%u/%u）", p->fn, WASM_NFN);
+            wasm_dce_release(prv, pisfn, neword);
             return 1;
         }
-        if (p->kind == WP_FUNC || p->kind == WP_SLOT) {
-            v = wasm_sym_ord(p->val);
-            /* 数据别名兜底：`&别名` 发射时前端还没跑 alias_apply()，别名符号
-             * 那时既不 defined、也可能还没被标成 is_data，只能排成 WP_SLOT
-             * （函数指针口径）。收尾时它已经是"defined 的数据符号"，语义与
-             * IR_ADDR 的数据分支一致：填线性内存地址，不是表下标。 */
-            if (!v && p->kind == WP_SLOT && p->val < X64.nsym
-                && X64.sym[p->val].defined && X64.sym[p->val].is_data) {
-                if (X64.sym[p->val].is_bss)
-                    v = wasm_bss_va(p->val);
-                else if (X64.sym[p->val].off >= (u32)ELF_HDR)
-                    v = wasm_data_va(p->val);
-            }
-            if (!v) {
-                wasm_err("wasm32: 未定义的符号 '%s'（后端不发 import，"
-                         "请把它的实现编进同一次调用里：通常是用 -nostdlib 关掉了"
-                         "自带运行时，或者引用了只有 x86-64/汇编里才有的符号）",
+        if (!wasm_patch_resolve(p, &v, &isfn)) {
+            wasm_dce_release(prv, pisfn, neword);
+            return 1;
+        }
+        prv[k] = v;
+        pisfn[k] = isfn ? 1u : 0u;
+    }
+
+    /* --- 回填第二步：可达性裁剪，算 old → new 映射 --- */
+    nkeep = wasm_dce(start_ord, neword, prv, pisfn);
+    if (nkeep == 0xFFFFFFFFu) {
+        wasm_dce_release(prv, pisfn, neword);
+        return 1;
+    }
+
+    /* --- 回填第三步：按新序号写值 --- */
+    for (k = 0; k < WASM_NPT; k++) {
+        WPatch *p = &WASM_PT[k];
+        u32 v = prv[k];
+
+        if (neword[p->fn] == 0xFFFFFFFFu)
+            continue;           /* 所在函数被裁掉了：这段字节不进模块 */
+        if (pisfn[k]) {
+            /* 函数（表下标 / 函数下标）：跟着重映射走 */
+            u32 old = prv[k] - 1u;
+
+            if (old >= WASM_NFN || neword[old] == 0xFFFFFFFFu) {
+                /* 不可能：算 keep 集合时，"可达函数里取到的地址"本身就是边。
+                 * 真到了这里说明裁剪逻辑有 bug，宁可报错也不产出坏模块。 */
+                wasm_err("wasm32: 回填目标 ' %s' 被裁掉了（裁剪逻辑有 bug）",
                          wasm_sym_name(p->val));
+                wasm_dce_release(prv, pisfn, neword);
                 return 1;
             }
-        } else if (p->kind == WP_TYPE) {
-            v = p->val;
-        } else {
-            v = p->val;
+            v = 1u + neword[old];
         }
         wb_pad_set(WASM_FN_BODY[p->fn], p->off, v);
-        if (WASM_ERR)
+        if (WASM_ERR) {
+            wasm_dce_release(prv, pisfn, neword);
             return 1;
+        }
+    }
+
+    start_idx = 1u + neword[start_ord];  /* 导入占了下标 0 */
+    if (neword[start_ord] == 0xFFFFFFFFu) {
+        wasm_err("wasm32: _start 被裁掉了（裁剪逻辑有 bug）");
+        wasm_dce_release(prv, pisfn, neword);
+        return 1;
     }
 
     /* --- 组装模块 --- */
@@ -2461,11 +2712,14 @@ static int wasm_finish(const char *out)
     wasm_sec(&WASM_MOD, 2, &im);
     wb_free(&im);
 
-    /* 3: function（每个定义函数的类型下标） */
+    /* 3: function（每个**留下**的函数的类型下标，顺序沿用原发射顺序） */
     wb_init(&fn, 64);
-    wb_leb(&fn, WASM_NFN);
-    for (i = 0; i < WASM_NFN; i++)
+    wb_leb(&fn, nkeep);
+    for (i = 0; i < WASM_NFN; i++) {
+        if (neword[i] == 0xFFFFFFFFu)
+            continue;
         wb_leb(&fn, WASM_FN_TY[i]);
+    }
     wasm_sec(&WASM_MOD, 3, &fn);
     wb_free(&fn);
 
@@ -2490,6 +2744,7 @@ static int wasm_finish(const char *out)
     if (pages > WASM_MAX_PAGES) {
         wasm_err("wasm32: 数据段 + BSS 太大（要 %u 页，上限 %u 页）",
                  pages, WASM_MAX_PAGES);
+        wasm_dce_release(prv, pisfn, neword);
         return 1;
     }
     wb_init(&mm, 32);
@@ -2534,34 +2789,41 @@ static int wasm_finish(const char *out)
     wasm_sec(&WASM_MOD, 7, &ex);
     wb_free(&ex);
 
-    /* 9: elem（槽 1 起，按函数序号填表；函数指针值 = 表下标） */
+    /* 9: elem（槽 1 起，只填**留下**的函数；函数指针值 = 表下标 = 函数下标） */
     wb_init(&el, 64);
     wb_leb(&el, 1);
     wb_u8(&el, 0x00);                   /* active，table 0，funcidx 向量 */
     wb_u8(&el, 0x41);
     wb_sleb(&el, (i64)WASM_TABLE_BASE);
     wb_u8(&el, 0x0B);
-    wb_leb(&el, WASM_NFN);
-    for (i = 0; i < WASM_NFN; i++)
+    wb_leb(&el, nkeep);
+    /* 槽号压缩之后与函数下标重新对齐：新序号 j 的函数占槽 j+1，而它的
+     * 函数下标也是 j+1（导入占了 0），所以第 j 个表项就是 j+1 —— IR_ADDR
+     * 取到的表下标、数据段里的代码指针、call 目标三者仍然是同一个数。 */
+    for (i = 0; i < nkeep; i++)
         wb_leb(&el, 1u + i);
     wasm_sec(&WASM_MOD, 9, &el);
     wb_free(&el);
 
-    /* 10: code */
+    /* 10: code（与 FUNCTION 节同序，只发留下的函数体） */
     wb_init(&cd, 4096);
-    wb_leb(&cd, WASM_NFN);
+    wb_leb(&cd, nkeep);
     for (i = 0; i < WASM_NFN; i++) {
         WBuf *body = WASM_FN_BODY[i];
 
+        if (neword[i] == 0xFFFFFFFFu)
+            continue;
         if (!body) {
             wasm_err("wasm32: 函数体缺失（%u）", i);
             wb_free(&cd);
+            wasm_dce_release(prv, pisfn, neword);
             return 1;
         }
         wb_leb(&cd, (u64)body->n);
         wb_bytes(&cd, body->p, body->n);
         if (WASM_ERR) {
             wb_free(&cd);
+            wasm_dce_release(prv, pisfn, neword);
             return 1;
         }
     }
@@ -2574,6 +2836,7 @@ static int wasm_finish(const char *out)
 
         if (!img) {
             wasm_err("wasm32: 内存不足（数据镜像 %u 字节）", DATA_IMG.n);
+            wasm_dce_release(prv, pisfn, neword);
             return 1;
         }
         memcpy(img, DATA_IMG.p, (size_t)DATA_IMG.n);
@@ -2588,31 +2851,44 @@ static int wasm_finish(const char *out)
                 wasm_err("wasm32: 数据重定位偏移 %u 越过数据段（%u 字节）",
                          off, DATA_IMG.n);
                 free(img);
+                wasm_dce_release(prv, pisfn, neword);
                 return 1;
             }
             if (sym >= X64.nsym) {
                 wasm_err("wasm32: 数据重定位引用了不存在的符号（%u）", sym);
                 free(img);
+                wasm_dce_release(prv, pisfn, neword);
                 return 1;
             }
             if (X64.sym[sym].is_data && X64.sym[sym].defined) {
                 val = (i64)(X64.sym[sym].is_bss ? wasm_bss_va(sym)
                                                 : wasm_data_va(sym));
             } else if (!X64.sym[sym].is_data) {
-                /* 代码符号：数据里存的是"表下标"，也就是函数下标 */
+                /* 代码符号：数据里存的是"表下标"，也就是函数下标。
+                 * 裁剪之后要换成压缩后的新下标（数据段本身不裁剪）。 */
                 u32 fi = wasm_sym_ord(sym);
 
                 if (!fi) {
                     wasm_err("wasm32: 数据重定位引用了未定义的函数 '%s'",
                              wasm_sym_name(sym));
                     free(img);
+                    wasm_dce_release(prv, pisfn, neword);
                     return 1;
                 }
-                val = (i64)fi;
+                if (neword[fi - 1u] == 0xFFFFFFFFu) {
+                    /* 不可能：DFIX 的代码符号项在算 keep 集合时是 root */
+                    wasm_err("wasm32: 数据里的函数指针 '%s' 被裁掉了"
+                             "（裁剪逻辑有 bug）", wasm_sym_name(sym));
+                    free(img);
+                    wasm_dce_release(prv, pisfn, neword);
+                    return 1;
+                }
+                val = (i64)(1u + neword[fi - 1u]);
             } else {
                 wasm_err("wasm32: 数据重定位引用了未定义的数据符号 '%s'",
                          wasm_sym_name(sym));
                 free(img);
+                wasm_dce_release(prv, pisfn, neword);
                 return 1;
             }
             val += add;
@@ -2623,6 +2899,7 @@ static int wasm_finish(const char *out)
             wasm_err("wasm32: 数据镜像 %u 字节，超过预留的 %u 字节",
                      wasm_data_bytes(), WASM_DATA_RESERVE);
             free(img);
+            wasm_dce_release(prv, pisfn, neword);
             return 1;
         }
         wb_init(&dt, DATA_IMG.n + 32u);
@@ -2638,22 +2915,29 @@ static int wasm_finish(const char *out)
         free(img);
     }
 
-    if (WASM_ERR)
+    if (WASM_ERR) {
+        wasm_dce_release(prv, pisfn, neword);
         return 1;
+    }
 
     /* --- 落盘 --- */
     fp = fopen(out, "wb");
     if (!fp) {
         diag_error_plain("c6c: 写不了 %s", out);
+        wasm_dce_release(prv, pisfn, neword);
         return 1;
     }
     if (WASM_MOD.n && fwrite(WASM_MOD.p, 1, (size_t)WASM_MOD.n, fp) !=
         (size_t)WASM_MOD.n) {
         fclose(fp);
         diag_error_plain("c6c: 写 %s 失败", out);
+        wasm_dce_release(prv, pisfn, neword);
         return 1;
     }
     fclose(fp);
-    printf("c6c: %s（wasm32 后端，%u 个函数，%u 字节）\n", out, WASM_NFN, WASM_MOD.n);
+    /* 报告的是**进模块的**函数个数（= 裁剪后），不是发射过多少个 */
+    printf("c6c: %s（wasm32 后端，%u 个函数，%u 字节）\n", out, nkeep,
+           WASM_MOD.n);
+    wasm_dce_release(prv, pisfn, neword);
     return 0;
 }

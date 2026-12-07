@@ -126,6 +126,10 @@ typedef struct Opts {
      * 不经 clang/LLVM/emcc（见 src/wasm.c6 与 docs/design/
      * c6-wasm-direct-backend.md）。P0 口径：整数子集 + 隐式 -nostdlib。 */
     int target_wasm;
+    /* `--wasm-no-dce`：关掉 wasm32 后端的函数可达性裁剪（默认开）。
+     * 只用于 A/B 归因——关掉时产物与"没有 DCE 的版本"逐字节相同，
+     * 体积差才能干净地只归到"删了不可达函数"这一件事上。 */
+    int wasm_no_dce;
     /* `-ffreestanding-kernel`：按"编 Linux 内核"的形态给编译器身份宏。
      *
      * 为什么要单开一个开关，而不是直接在内建宏里加 __GNUC__：c6c 现在不定义
@@ -222,6 +226,10 @@ static void usage(FILE *fp)
         "                       就写 a.c6wasm，模块的 _start 跑全部 test 块，\n"
         "                       报告与退出码（失败数）同 native；跑法：\n"
         "                       node c6c/tests/wasm/run-c6wasm.mjs <模块>\n"
+        "  --wasm-no-dce        关掉 wasm32 后端的函数可达性裁剪（默认开：\n"
+        "                       只发从 _start/导出/数据里的函数指针走得到的\n"
+        "                       函数）。A/B 对照用：关掉后产物与未做 DCE 时\n"
+        "                       逐字节相同\n"
         "  -S                   只出汇编文本（x86-64 / GNU as 语法，交给 as 或 cc 汇编）\n"
         "  --emit-c             C99 后端：-o 写 .c 源文件\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
@@ -932,6 +940,12 @@ for (i = 1; i < argc; i++) {
              * pa_emit_fn / pa_finish 三条分支与 --emit-llvm 并列生效。 */
             O.target_wasm = 1;
             wasm_set_mode();
+        } else if (strcmp(a, "--wasm-no-dce") == 0) {
+            /* A/B 开关：关掉 wasm32 后端的函数可达性裁剪。默认是开的
+             * （见 wasm.c6 的 wasm_dce）；关掉之后产物必须与没有 DCE 的
+             * 那一版逐字节相同，用 cmp 验。 */
+            O.wasm_no_dce = 1;
+            wasm_set_dce(0);
         } else if (strncmp(a, "--target=", 9) == 0) {
             diag_error_plain("不认识的 --target=%s（只支持 x86-64 默认、"
                              "aarch64 与 wasm32）", a + 9);
