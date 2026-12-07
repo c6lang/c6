@@ -1,0 +1,252 @@
+/* c6c 运行时的 wasm32 分支。
+ *
+ * rt.c6 在 `#ifdef __C6_WASM__` 下 include 本文件，位置在 C6C_SYS_* 定义之后、
+ * c6c_sys* 包装之前（那一段要用到这里的 c6c_wasm_sys）。wasm32 上没有内联
+ * 汇编、没有 x86 特权指令、没有线程和 TLS，所以运行库要换掉三样东西：
+ *
+ *   1. src/asmblob.c6 里那 7 个**有纯 c6 等价物**的跳板（本文件上半部分：
+ *      memcpy/memset/strlen/tsl/xchg8/atomic_inc/atomic_dec）。另外 6 个
+ *      （th_spawn / co_spawn / swapstack / fsbase / sigrestorer …）在 wasm 下
+ *      根本不存在，**不在这里造假实现**——rt.c6 里还有谁在引用它们，见交付
+ *      报告的 REMAINING 清单。
+ *   2. 裸 syscall：只有一个导入 `linux.syscall`，编号沿用 x86-64 的
+ *      C6C_SYS_*（后端把它转成 `linux.syscall(nr, a0..a5, 0, 0)`）。
+ *   3. 分配：wasm 宿主没有 brk/mmap 的内核实现，线性内存自己管（bump +
+ *      memory.grow，见下半部分）。
+ *
+ * 唯一的接口约定是后端那 4 个按名字识别的内建（不产生 import），见
+ * docs/design/c6-wasm-direct-backend.md §3.6。
+ */
+
+/* ---------- 后端内建（§3.6） ---------- */
+long __c6_wasm_syscall6(long nr, long a0, long a1, long a2, long a3, long a4,
+                        long a5);
+long __c6_wasm_grow(long pages);
+long __c6_wasm_memsize(void);
+void __c6_wasm_trap(long code);
+
+/* ---------- 汇编跳板的 wasm 替身 ----------
+ * 语义按 src/asmblob.c6 里的机器码逐条对照，返回值的口径一个不少：
+ *   - memcpy/memset/strlen 是 rep movsb / rep stosb / repne scasb 的 C 循环；
+ *   - tsl/xchg8/atomic_inc/atomic_dec 在单线程 wasm 下就是"普通读写 + 返回
+ *     旧值/新值"（wasm32 现在没有 clone，见 REMAINING：真线程永久不支持）。
+ * 这些都是运行库自己的外部符号（rt.c6 里有它们的前置声明），不能加 static。
+ */
+
+/* 对应 blobs 的 `mov %rdi,%rax; rep movsb`：返回 dst。
+ * 前向逐字节拷贝，所以 dst < src 的重叠和 rep movsb 一致。 */
+void *__c6_memcpy_rep(void *dst, const void *src, long n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    long i = 0;
+
+    for (i = 0; i < n; i++)
+        d[i] = s[i];
+    return dst;
+}
+
+/* 对应 `mov %sil,%al; rep stosb`：填充低 8 位，返回 dst。 */
+void *__c6_memset_rep(void *dst, int c, long n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    unsigned char b = (unsigned char)c;
+    long i = 0;
+
+    for (i = 0; i < n; i++)
+        d[i] = b;
+    return dst;
+}
+
+/* 对应 `repne scasb` + `not %rcx` + `lea -1(%rcx),%rax`：不越过 NUL，长度不含 0。 */
+long __c6_strlen_rep(const char *s)
+{
+    long n = 0;
+
+    while (s[n])
+        n++;
+    return n;
+}
+
+/* 对应 `mov $1,%eax; xchg %eax,(%rdi); xor $1,%eax`：
+ * 把 1 写进去，返回"之前是不是 0"（1 = 拿到锁）。 */
+int __c6_tsl(void *p)
+{
+    volatile int *q = (volatile int *)p;
+    int old = *q;
+
+    *q = 1;
+    return old == 0;
+}
+
+/* 对应 `movl $0,(%rdi)`。 */
+void __c6_unlock_(void *p)
+{
+    *(volatile int *)p = 0;
+}
+
+/* 对应 `xchg %al,(%rdi)` + `movzbl`：**只交换 1 个字节**，返回旧字节
+ * （0/1）。pthread_mutex_lock 传的是 long*，blob 也只动低字节，这里照做。 */
+long __c6_xchg8(void *p, long v)
+{
+    volatile unsigned char *q = (volatile unsigned char *)p;
+    unsigned char old = *q;
+
+    *q = (unsigned char)v;
+    return (long)old;
+}
+
+/* 对应 `lock xadd` 之后再 inc：返回**加完之后**的值（引用计数要这个口径）。 */
+long __c6_atomic_inc(void *p)
+{
+    volatile long *q = (volatile long *)p;
+    long v = *q + 1;
+
+    *q = v;
+    return v;
+}
+
+/* 对应 `lock xadd`（imm = -1）之后再 dec：返回**减完之后**的值。 */
+long __c6_atomic_dec(void *p)
+{
+    volatile long *q = (volatile long *)p;
+    long v = *q - 1;
+
+    *q = v;
+    return v;
+}
+
+/* ---------- trap 之前的诊断 ----------
+ * wasm 的 `unreachable` 到了宿主那边只剩一句 "RuntimeError: unreachable"，
+ * 什么原因都看不出来，所以进 trap 之前先 write(2, ...) 打一行（能打一行就
+ * 打一行）。走裸垫片而不是 rt.c6 的 write()：abort() 可能在运行库还没初始化
+ * 好、或者栈已经很糟的时候进来，这里只依赖"syscall 1"。 */
+static long c6c_wasm_msglen(const char *s)
+{
+    long n = 0;
+
+    if (!s)
+        return 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+static void c6c_wasm_diag(const char *msg)
+{
+    __c6_wasm_syscall6(C6C_SYS_WRITE, 2, (long)msg, c6c_wasm_msglen(msg),
+                       0, 0, 0);
+}
+
+/* abort()/断言失败用：打一行原因再 trap（宿主看到 unreachable + 我们那行字）。
+ * __c6_wasm_trap 不返回，后面的死循环只是给编译器看"这条路径没有出口"。 */
+static void c6c_wasm_trap_diag(const char *msg, long code)
+{
+    c6c_wasm_diag(msg);
+    __c6_wasm_trap(code);
+    for (;;)
+        ;
+}
+
+/* ---------- 分配：brk 语义（bump）+ memory.grow ----------
+ *
+ * wasm 宿主没有 brk/mmap 的内核实现（§3.7 只收录了 syscall 子集），这一段自己
+ * 管线性内存。三块地址空间按 §3.2 的图分工，互不相交：
+ *
+ *   0x00000  64 KiB 空洞（后端留的 null 页，越界必 trap）
+ *   0x10000  数据段镜像
+ *   ...      堆 ->（本文件）从 memsize/4 起往上涨，到"初始内存顶端 - 256KiB"
+ *   ...      栈 <-（后端 $sp 的初值）从初始内存顶端往下长
+ *   [当前内存顶端, ...)  memory.grow 新加的页：匿名 mmap 从这里划
+ *
+ * 为什么堆停在"初始顶端 - 256KiB"：栈是从**初始**顶端往下长的，而 memory.grow
+ * 只会往当前顶端**之上**加页，所以堆一旦越过那 256KiB 的预留就一定会踩栈
+ * （想让堆用满 §3.2 的 64MiB max，得先把栈搬到可迁移的位置，那是 P4 的布局
+ * 改动）。初值取 memsize/4 而不是 __heap_base：__heap_base 要 P1 的后端才会发
+ * 这个符号，现在引用它就是链接期"未定义符号"；等 §3.5 的数据段定下来，把
+ * c6c_wasm_heap_base() 的实现换成 `(long)&__heap_base` 一行即可。
+ *
+ * 为什么 malloc 不用改：它本来就是"brk(0) 问堆顶、brk(cur+want) 要内存、
+ * 拿回来的 got < cur+need 就 OOM"，这一段把 12 号（brk）在垫片里拦下来自己
+ * 实现，malloc 的代码路径（rt.c6:2357）一个字节都不用动。第一次 malloc 必然
+ * 先问 brk(0)：c6c_brk_left 的初值是 0，而 need 最小也是 16，所以 rt.c6 里
+ * c6c_brk_cur=0 那个初值在 wasm 下永远读不到，不需要另给。 */
+#define C6C_WASM_PAGE 65536L
+#define C6C_WASM_STACK_RESERVE (256L * 1024L)
+
+static long c6c_wasm_cur;               /* 当前 brk（0 = 还没定过） */
+static long c6c_wasm_end;               /* 本段末尾：初始顶端 - 栈预留 */
+
+static long c6c_wasm_align16(long v)
+{
+    return (v + 15L) & ~15L;
+}
+
+/* 堆的起点。P1 有 __heap_base 之后改这一处就够。 */
+static long c6c_wasm_heap_base(long top)
+{
+    return c6c_wasm_align16(top / 4L);
+}
+
+static void c6c_wasm_heap_setup(void)
+{
+    long top = 0;
+
+    if (c6c_wasm_end)
+        return;
+    top = __c6_wasm_memsize() * C6C_WASM_PAGE;
+    if (top < 4L * C6C_WASM_PAGE)       /* 宿主给的初始内存小得离谱：按 4 页兜底 */
+        top = 4L * C6C_WASM_PAGE;
+    c6c_wasm_cur = c6c_wasm_heap_base(top);
+    c6c_wasm_end = top - C6C_WASM_STACK_RESERVE;
+    if (c6c_wasm_end < c6c_wasm_cur + C6C_WASM_PAGE)
+        c6c_wasm_end = c6c_wasm_cur + C6C_WASM_PAGE;
+}
+
+/* brk(2) 的替身：addr == 0 是"问当前堆顶"，否则抬/缩。放不下时**返回当前堆顶
+ * 不动**（内核也是这个口径），malloc 那边 `got < cur + need` 正好判成 OOM。 */
+static long c6c_wasm_brk(long addr)
+{
+    long cur = 0;
+
+    c6c_wasm_heap_setup();
+    cur = c6c_wasm_cur;
+    if (addr <= 0 || addr > c6c_wasm_end)
+        return cur;
+    c6c_wasm_cur = addr;
+    return addr;
+}
+
+/* mmap 的替身：匿名映射用 memory.grow 在"当前内存顶端之上"划一块，和堆、栈都
+ * 永不相交（所以 munmap 不用真还页——wasm 的 memory 只能长不能缩）。 */
+static long c6c_wasm_mmap(long len, long fd)
+{
+    long pages = 0;
+    long base = 0;
+
+    if (fd >= 0)
+        return -38;                     /* -ENOSYS：wasm 侧没有文件映射 */
+    if (len <= 0)
+        return -22;                     /* -EINVAL */
+    base = __c6_wasm_memsize() * C6C_WASM_PAGE;
+    pages = (len + C6C_WASM_PAGE - 1L) / C6C_WASM_PAGE;
+    if (__c6_wasm_grow(pages) < 0)
+        return -12;                     /* -ENOMEM */
+    return base;
+}
+
+/* ---------- syscall 垫片 ----------
+ * c6c_sys1..6 全部收到这里：三个"没有宿主实现"的号自己处理，其余原样转给
+ * `linux.syscall` 导入。返回口径和裸 syscall 一样（非负结果 / -errno），
+ * -errno → errno 的那半段仍在 rt.c6 的 c6c_sys_errno 里，本文件不碰。 */
+static long c6c_wasm_sys(long nr, long a0, long a1, long a2, long a3, long a4,
+                         long a5)
+{
+    if (nr == C6C_SYS_BRK)
+        return c6c_wasm_brk(a0);
+    if (nr == C6C_SYS_MMAP)
+        return c6c_wasm_mmap(a1, a4);
+    if (nr == C6C_SYS_MUNMAP)
+        return 0;                       /* 还不了页，但语义上"成功" */
+    return __c6_wasm_syscall6(nr, a0, a1, a2, a3, a4, a5);
+}
