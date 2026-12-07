@@ -14,8 +14,17 @@
 #   bash c6c/tests/wasm/std-parity.sh                     # 全量
 #   STD_PARITY_FILTER=encoding/ bash …/std-parity.sh      # 只跑路径含该子串的模块
 #   STD_PARITY_LIMIT=20 bash …/std-parity.sh              # 只跑前 20 个模块
+#   STD_PARITY_PRESET=smoke bash …/std-parity.sh          # 预设子集（CI 用，目标 ≤90s）
 #   C6C=./c6c/build/c6c bash …/std-parity.sh              # 指定被测编译器
 #   STD_PARITY_KEEP=1 …                                   # 留下 $WORK（失败模块的 .c6wasm/日志）
+#
+# 预设（STD_PARITY_PRESET）是为了给 CI 一个"快、但跑的仍是真实 std 代码"的信号：
+#   smoke —— 把 std/container、std/text、std/encoding、std/data 四类目录**整目录**
+#            跑一遍（≈220 个模块），只排除两个单跑就 60s+ 的模块（见下面的
+#            SMOKE_EXCLUDE），总预算 ≲90s；这四类目录全跑本身约 2.5min，进不了 CI。
+#   预设只换"选哪些模块"，判定与汇总口径一个字不动；与 STD_PARITY_FILTER 同时给
+#   时**预设优先**（开头打一行说明）；STD_PARITY_LIMIT 照旧在选中集合上生效。
+#   不给该变量时行为与以前完全一样（全量）。
 #
 # 汇总行：`std-parity: PASS n, FAIL m, SKIP k`；FAIL>0 时退出码非 0。
 set -u
@@ -79,6 +88,51 @@ case "$LIMIT" in
 esac
 TIMEOUT=${STD_PARITY_TIMEOUT:-60}
 GAP_TIMEOUT=${STD_PARITY_GAP_TIMEOUT:-15}
+
+# --- 预设子集：只换"选哪些模块"的匹配模式集合，判定/汇总完全复用下面的逻辑 ---
+# smoke：把 std/{container,text,encoding,data} 四类目录整目录跑一遍（≈220 个模块，
+# 本机 ~50s），再排除两个单跑就 60s+ 的模块，才压得进 CI 的 ≲90s 预算：
+#   std/container/chan.c6  跨线程通道，native 侧一直等到 gap 超时
+#   std/data/stl.c6        STL 用例本身慢，native/wasm 各 40s+
+# 模式还是 STD_PARITY_FILTER 那套"路径子串，任一命中即选"。
+SMOKE_FILTERS='std/container/ std/text/ std/encoding/ std/data/'
+SMOKE_EXCLUDE='std/container/chan.c6 std/data/stl.c6'
+PRESET=${STD_PARITY_PRESET:-}
+# 过滤模式集合：默认就是 $FILTER 一个；任一模式命中即选中，空集合 = 全选。
+FILTERS=$FILTER
+EXCLUDE=''
+case "$PRESET" in
+'') ;;
+smoke)
+    FILTERS=$SMOKE_FILTERS
+    EXCLUDE=$SMOKE_EXCLUDE
+    if [ -n "$FILTER" ]; then
+        echo "std-parity: 预设 smoke 优先，忽略 STD_PARITY_FILTER='$FILTER'"
+    fi
+    echo "std-parity: 预设 smoke：std/{container,text,encoding,data} 四类（排除 chan/stl 两个慢模块）"
+    ;;
+*)
+    echo "std-parity: 未知 STD_PARITY_PRESET='$PRESET'（可选：smoke）"
+    exit 2
+    ;;
+esac
+
+# 路径子串匹配：命中任一过滤模式就选、再排除 $EXCLUDE 里的；没有模式时全选
+# （= 原来的 FILTER='' 语义）。
+selected() {
+    for pat in $EXCLUDE; do
+        case "$1" in
+        *"$pat"*) return 1 ;;
+        esac
+    done
+    [ -n "$FILTERS" ] || return 0
+    for pat in $FILTERS; do
+        case "$1" in
+        *"$pat"*) return 0 ;;
+        esac
+    done
+    return 1
+}
 
 WORK=$(mktemp -d)
 if [ -n "${STD_PARITY_KEEP:-}" ]; then
@@ -153,11 +207,23 @@ if [ -z "$mods" ]; then
     exit 0
 fi
 
+# 预设的目录是写死的：目录改名/搬走后不能悄悄少跑，直接报错让人来改预设。
+if [ -n "$PRESET" ]; then
+    missing=''
+    for pat in $FILTERS; do
+        case "$mods" in
+        *"$pat"*) ;;
+        *) missing="$missing $pat" ;;
+        esac
+    done
+    if [ -n "$missing" ]; then
+        echo "std-parity: 预设 $PRESET 里这些模式在 std/ 下一个模块都没选中（目录改名了？改 SMOKE_FILTERS）：$missing"
+        exit 2
+    fi
+fi
+
 for mod in $mods; do
-    case "$mod" in
-    *"$FILTER"*) ;;
-    *) continue ;;
-    esac
+    selected "$mod" || continue
     if [ -n "$LIMIT" ] && [ "$n" -ge "$LIMIT" ]; then
         break
     fi
@@ -271,7 +337,13 @@ for mod in $mods; do
 done
 
 echo "std-parity: PASS $pass, FAIL $fail, SKIP $skip"
-[ "$n" = 0 ] && echo "std-parity: 一个模块都没选中（STD_PARITY_FILTER='${FILTER}'？）"
+if [ "$n" = 0 ]; then
+    if [ -n "$PRESET" ]; then
+        echo "std-parity: 一个模块都没选中（STD_PARITY_PRESET='$PRESET'）"
+    else
+        echo "std-parity: 一个模块都没选中（STD_PARITY_FILTER='${FILTER}'？）"
+    fi
+fi
 [ -n "$failed" ] && echo "std-parity: FAILED$failed"
 [ -n "$skipped" ] && echo "std-parity: SKIPPED$skipped"
 [ -n "$native_failing" ] && echo "std-parity: native 自己就有失败块（对拍仍算过）$native_failing"

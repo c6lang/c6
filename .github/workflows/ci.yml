@@ -196,6 +196,19 @@ jobs:
           C6_WASM_REQUIRED: '1'
         run: bash c6c/tests/wasmcheck.sh
 
+      # 快速子集对拍：全量 std-parity.sh 要 ~6min，不进 CI；这里用它的 `smoke`
+      # 预设——std/{container,text,encoding,data} 四类目录整目录跑（≈220 个真实
+      # std 模块，逐字节比 native 与 wasm32 的报告+退出码），只排除两个单跑就
+      # 60s+ 的模块，预算 ≲90s。比上面 15 个手写用例强得多：它跑的是没人专门
+      # 为 wasm 改过的 std 代码。脚本 FAIL>0 时自己非 0 退出，这步因此直接红
+      # （不要加 `|| true`）。
+      - name: wasm32 std 对拍（子集）
+        env:
+          C6C: c6c/build/c6c
+          STD_PARITY_PRESET: smoke
+          STD_PARITY_TIMEOUT: '30'
+        run: bash c6c/tests/wasm/std-parity.sh
+
       # 负例自检：证明上面两步不是空转。缺 node 且 C6_WASM_REQUIRED=1 时脚本
       # **必须**失败（exit 1）；它若成功，说明门禁会静默跳过，本步要红。
       # 不能写 `sh ...; test $? -ne 0`：GitHub 的 run 是 `bash -e`，前一条失败会
