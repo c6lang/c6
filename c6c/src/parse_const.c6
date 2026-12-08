@@ -566,6 +566,11 @@ static int PA_TYPE_ATOM;
 static u32 TESTS[512];
 static const char *TEST_NAMES[512];    /* "test:描述"（旧版 FAIL 行用） */
 static const char *TEST_DESCS[512];    /* 只有描述：-test 的 PASS/FAIL/过滤用 */
+/* 去重键 =（源文件路径，`test` 关键字的偏移）。模块是文本内联的，同一个模块被
+ * import 多次会得到多个 owned=1 的 SrcFile（编号不同），所以不能按 Tok.file 去重；
+ * 路径和改写后文本的偏移才是稳定的身份。 */
+static const char *TEST_KPATH[512];
+static u32 TEST_KOFF[512];
 static u32 NTESTS;
 
 static u32 CTORS[256];

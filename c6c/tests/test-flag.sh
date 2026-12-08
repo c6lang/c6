@@ -161,6 +161,56 @@ else
     bad "多 TU" "rc=$rc：$(cat "$WORK/tu.out")$(cat "$WORK/tu.err")"
 fi
 
+# 6b) 同一个模块被 import 多次：import 是文本内联（改写成 #include，改写产物
+# owned=1，不走 already_loaded 去重），模块里的 test 块会被解析多遍；
+# 同（路径，偏移）的块只能登记一次、只跑一次。两种拼法都要覆盖：
+#   same.c6    同一个文件里连写两次 import rp.dup;
+#   diamond.c6 经 rp.a 和 rp.b 各 import 一次（菱形依赖）
+mkdir -p "$WORK/dup/rp"
+cat > "$WORK/dup/rp/dup.c6" <<'EOF'
+module rp.dup;
+
+test "dup-once" {
+}
+EOF
+cat > "$WORK/dup/rp/a.c6" <<'EOF'
+module rp.a;
+import rp.dup;
+EOF
+cat > "$WORK/dup/rp/b.c6" <<'EOF'
+module rp.b;
+import rp.dup;
+EOF
+cat > "$WORK/dup/same.c6" <<'EOF'
+import rp.dup;
+import rp.dup;
+
+int main(void)
+{
+    return 0;
+}
+EOF
+cat > "$WORK/dup/diamond.c6" <<'EOF'
+import rp.a;
+import rp.b;
+
+int main(void)
+{
+    return 0;
+}
+EOF
+for f in same diamond; do
+    out=$("$C6C" -I "$WORK/dup" -test "$WORK/dup/$f.c6" 2>"$WORK/err")
+    rc=$?
+    if [ "$rc" = 0 ] \
+       && [ "$(printf '%s\n' "$out" | grep -c '^PASS: dup-once$')" = 1 ] \
+       && [ "$(printf '%s\n' "$out" | tail -n 1)" = "1 test(s), 0 failure(s)" ]; then
+        ok "重复 import 的 test 块只登记一次（$f）"
+    else
+        bad "重复 import 的 test 块（$f）" "rc=$rc：$out$(cat "$WORK/err")"
+    fi
+done
+
 # 7) 模式互斥：-test 是"编完就跑"，和只出文件/只查错的模式不能一起用
 for badflag in -fsyntax-only -c -E --emit-c --emit-llvm -nostdlib; do
     "$C6C" -test "$badflag" -o "$WORK/x" "$WORK/blocks.c6" >"$WORK/m.out" 2>"$WORK/m.err"

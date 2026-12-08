@@ -1468,7 +1468,38 @@ static void pa_parse_tu(void)
             char nm[128] = {0};
             char desc[128] = {0};
             Declarator td = {0};
+            Tok *ttok = pa_cur();
+            SrcFile *tsf = file_by_id(ttok->file);
+            const char *tpath = tsf ? src_path_of(tsf) : "";
+            u32 toff = ttok->off;
+            u32 ti = 0;
+            int tdup = 0;
 
+            /* 同一个模块被 import 多次：同（路径，偏移）的 test 块只登记、只编一次。 */
+            for (ti = 0; ti < NTESTS; ti++) {
+                if (TEST_KOFF[ti] == toff && TEST_KPATH[ti] && strcmp(TEST_KPATH[ti], tpath) == 0) {
+                    tdup = 1;
+                    break;
+                }
+            }
+            if (tdup) {
+                int depth = 0;
+
+                pa_advance();                       /* test */
+                if (pa_cur()->kind == TK_STR)
+                    pa_advance();                   /* 描述 */
+                /* 跳过整个 { … }，不生成代码、不占 c6test_N 编号 */
+                while (pa_cur()->kind != TK_EOF) {
+                    if (TOK_EQ(pa_cur(), "{"))
+                        depth++;
+                    else if (TOK_EQ(pa_cur(), "}"))
+                        depth--;
+                    pa_advance();
+                    if (depth == 0)
+                        break;
+                }
+                continue;
+            }
             pa_advance();
             if (pa_cur()->kind == TK_STR) {
                 /* 名字太长就截断，但别把 UTF-8 多字节字符从中间切开——
@@ -1508,7 +1539,12 @@ static void pa_parse_tu(void)
                     TEST_NAMES[NTESTS] = arena_strdup(&A_main, nm);
                     /* 报告行/过滤用描述本身（"test:" 前缀和引号已经去掉） */
                     TEST_DESCS[NTESTS] = arena_strdup(&A_main, desc);
+                    TEST_KPATH[NTESTS] = arena_strdup(&A_main, tpath);
+                    TEST_KOFF[NTESTS] = toff;
                     NTESTS++;
+                } else {
+                    /* 不再静默丢弃：超出登记表就明确报错，避免 -test 少跑却显示全过 */
+                    pa_error("test 块太多（上限 512），无法登记：%s", nm);
                 }
                 pa_func_def(s, &td);
             }
