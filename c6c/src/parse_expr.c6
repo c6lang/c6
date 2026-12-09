@@ -2286,8 +2286,11 @@ static void store_conv(u32 addr, u32 ty, u32 v, u32 vty)
     /* 结构体 → 接口的隐式转换（`Shape s = q;`）：胖指针是 {self, vt}，
      * self 存源对象的地址、vt 存静态 vtable 的地址。
      * 以前这里直接当聚合拷贝，第一字段进了 self、vt 留空，一调方法就跳野指针。 */
-    if (TY_HAS_IFACE && NIFACE > 0 && ty_is_iface(ty, &ifx) && ty_is_agg(vty)
-        && !ty_is_iface(vty, NULL)) {
+    if (TY_HAS_IFACE && NIFACE > 0 && ty_is_iface(ty, &ifx)
+        && !ty_is_iface(vty, NULL)
+        && ((ty_is_agg(vty) && !ty_is_ptr(vty))
+            || (ty_is_ptr(vty) && ty_is_agg(ty_target(vty))
+                && !ty_is_iface(ty_target(vty), NULL)))) {
         u32 sty = ty_is_ptr(vty) ? ty_target(vty) : vty;
         u32 vv = irfn_vreg(&FN);
         u32 sym = 0;

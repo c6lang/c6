@@ -594,7 +594,10 @@ static void gen_stmt(void)
              * 的 {self, vt} 拷走——vt 读到的是相邻数据，分派就跳野指针。
              * 这里按赋值同一条路先物化出 {self, vt} 再返回。 */
             if (TY_HAS_IFACE && NIFACE > 0 && ty_is_iface(CUR_RET_TY, NULL)
-                && ty_is_agg(rty) && !ty_is_iface(rty, NULL)) {
+                && !ty_is_iface(rty, NULL)
+                && ((ty_is_agg(rty) && !ty_is_ptr(rty))
+                    || (ty_is_ptr(rty) && ty_is_agg(ty_target(rty))
+                        && !ty_is_iface(ty_target(rty), NULL)))) {
                 u32 rs = ty_size(CUR_RET_TY) ? ty_size(CUR_RET_TY) : 16;
                 u32 ra = irfn_vreg(&FN);
 

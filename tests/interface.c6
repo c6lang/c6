@@ -204,3 +204,21 @@ test "接口跨翻译单元：另一个 TU 转换同一个结构体" {
     if (area_via_vt(&q) != 16)
         return err(2, "另一个 TU 的 vtable 分派不对");
 }
+
+static Shape shape_of(Circle *c) { return c; }
+
+test "指针初始化为接口值" {
+    Circle c = {0};
+    c.r = 5;
+    Shape s = &c;
+    if (s.area() != 75)
+        return err(1, "*T 初始化为接口后分派不对");
+}
+
+test "接口类型函数返回 *T" {
+    Circle c = {0};
+    c.r = 5;
+    Shape s = shape_of(&c);
+    if (s.area() != 75)
+        return err(1, "return *T 为接口后分派不对");
+}
