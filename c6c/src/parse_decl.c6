@@ -261,17 +261,33 @@ static u32 addr_sym_of(Sym *t)
  * 也可能在别的 TU 里（120_alias 的 asm_for_target 就是），所以先记账，
  * 等所有 TU 解析完、回填之前一次性接上（x64_alias_idx 就是"名字 → 偏移表"
  * 里再加一条）。 */
-#define ALIAS_MAX 256
-static const char *ALIAS_FROM[ALIAS_MAX];
-static const char *ALIAS_TO[ALIAS_MAX];
+#define ALIAS_CAP0 256
+static const char **ALIAS_FROM;
+static const char **ALIAS_TO;
 static u32 NALIAS;
+static u32 ALIAS_CAP;
+
+static void alias_tab_grow(void)
+{
+    u32 nc = ALIAS_CAP ? ALIAS_CAP * 2 : ALIAS_CAP0;
+    const char **nf = arena_alloc(&A_main, (size_t)nc * sizeof(char *));
+    const char **nt = arena_alloc(&A_main, (size_t)nc * sizeof(char *));
+
+    if (ALIAS_FROM && NALIAS) {
+        memcpy(nf, ALIAS_FROM, (size_t)NALIAS * sizeof(char *));
+        memcpy(nt, ALIAS_TO, (size_t)NALIAS * sizeof(char *));
+    }
+    ALIAS_FROM = nf;
+    ALIAS_TO = nt;
+    ALIAS_CAP = nc;
+}
 
 static void alias_register(const char *from, const char *to)
 {
     if (!from || !to || !to[0] || from[0] == 0)
         return;
-    if (NALIAS >= ALIAS_MAX)
-        return;
+    if (NALIAS >= ALIAS_CAP)
+        alias_tab_grow();
     ALIAS_FROM[NALIAS] = from;
     ALIAS_TO[NALIAS] = to;
     NALIAS++;
@@ -289,15 +305,33 @@ static void alias_register(const char *from, const char *to)
  * 一启动就段错误，就是这条线踩的）。等所有 TU 解析完、代码都发出来，
  * `alias_apply()` 里再接，那会儿偏移才是定下来的。
  */
-#define METH_ALIAS_MAX 1024
-static u32 METH_ALIAS_FROM[METH_ALIAS_MAX];
-static u32 METH_ALIAS_TO[METH_ALIAS_MAX];
+#define METH_ALIAS_CAP0 1024
+static u32 *METH_ALIAS_FROM;
+static u32 *METH_ALIAS_TO;
 static u32 NMETH_ALIAS;
+static u32 METH_ALIAS_CAP;
+
+static void meth_alias_tab_grow(void)
+{
+    u32 nc = METH_ALIAS_CAP ? METH_ALIAS_CAP * 2 : METH_ALIAS_CAP0;
+    u32 *nf = arena_alloc(&A_main, (size_t)nc * sizeof(u32));
+    u32 *nt = arena_alloc(&A_main, (size_t)nc * sizeof(u32));
+
+    if (METH_ALIAS_FROM && NMETH_ALIAS) {
+        memcpy(nf, METH_ALIAS_FROM, (size_t)NMETH_ALIAS * sizeof(u32));
+        memcpy(nt, METH_ALIAS_TO, (size_t)NMETH_ALIAS * sizeof(u32));
+    }
+    METH_ALIAS_FROM = nf;
+    METH_ALIAS_TO = nt;
+    METH_ALIAS_CAP = nc;
+}
 
 static void meth_alias_register(u32 from, u32 to)
 {
-    if (from == to || NMETH_ALIAS >= METH_ALIAS_MAX)
+    if (from == to)
         return;
+    if (NMETH_ALIAS >= METH_ALIAS_CAP)
+        meth_alias_tab_grow();
     METH_ALIAS_FROM[NMETH_ALIAS] = from;
     METH_ALIAS_TO[NMETH_ALIAS] = to;
     NMETH_ALIAS++;
