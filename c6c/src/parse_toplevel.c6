@@ -193,7 +193,12 @@ static void async_emit_wrapper(Sym *fn, Declarator *d, u32 body_sym, u32 tsize,
     FN.ops[FN.n - 1].narg = 1;
     irfn_push(&FN, IR_RET, IRT_PTR, 0, t, 0, 0, 0);
     ir_optimize(&FN);
-    x64_compile(&X64, &FN, (u32)fn->val);
+    /* C99 async 帧：wrapper 也是普通函数，交给 pa_emit_fn 按后端分派，
+     * 别硬编码 x64_compile（会把 x86 代码发进 C99 模式）。 */
+    if (C99_MODE)
+        pa_emit_fn(&FN, (u32)fn->val);
+    else
+        x64_compile(&X64, &FN, (u32)fn->val);
 }
 
 static void pa_func_def(Sym *fn, Declarator *d)
@@ -284,9 +289,10 @@ static void pa_func_def(Sym *fn, Declarator *d)
              * scratch 语义，首版不做（设计文档 §2.3）。 */
             if (ty_func_variadic(fn->type))
                 pa_error("'async' 不支持变参（首版）");
-            /* 任务帧住在任务块里，C99/LLVM 后端只会发普通函数（帧在 OS 栈），
-             * 两者不能混。首版显式报错，别静默生成错的代码。 */
-            if (C99_MODE || llvm_mode() || aso_on())
+            /* 任务帧住在任务块里，LLVM/汇编后端只会发普通函数（帧在 OS 栈），
+             * 两者不能混。首版显式报错，别静默生成错的代码。C99 已按任务帧
+             * ABI 发射（c99.c6 的 async 序言/恢复分发），不再拦。 */
+            if (llvm_mode() || aso_on())
                 pa_error("async 帧在任务里，该后端未实现；请用 native x64");
         }
     }
@@ -571,6 +577,18 @@ static void pa_func_def(Sym *fn, Declarator *d)
     }
     scope_leave();
     if (C99_MODE || llvm_mode() || wasm_mode()) {
+        if (C99_MODE && task_ty) {
+            /* C99 async 帧：和 native/wasm 一样，先补恢复分发再发任务体
+             * （隐藏符号 f$body），最后按 body 的 nvreg 算 fsz 发 wrapper。 */
+            u32 fsz = 0;
+
+            async_body_dispatch();
+            ir_optimize(&FN);
+            fsz = 16u * (FN.nvreg + 8u + 2u);
+            pa_emit_fn(&FN, task_body);
+            async_emit_wrapper(fn, d, task_body, task_tsize, fsz, task_voff);
+            return;
+        }
         pa_emit_fn(&FN, (u32)fn->val);
         return;
     }
