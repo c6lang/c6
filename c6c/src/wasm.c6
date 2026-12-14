@@ -626,6 +626,8 @@ typedef struct WEmit {
     u32 nseg;           /* 标签个数（= 分发块个数） */
     u32 depth;          /* 当前位置回 $dispatch 的相对深度（按段算好） */
     int noloop;         /* 1 = 还在序言段：没有分发循环可以 br，只写 $pc */
+    u32 *lmap;          /* vreg → 压缩后的 wasm 局部量下标（0 = 未声明） */
+    u32 nvl;            /* 实际声明的 vreg 局部量个数（lmap 的秩） */
     u32 lt;             /* i64 便签局部量的起始下标 */
     u32 li;             /* i32 便签局部量的起始下标 */
     u32 av[64];         /* IR_ARG 收下的实参 vreg（按出现顺序） */
@@ -636,6 +638,20 @@ static void w_op(WBuf *b, u32 op) { wb_u8(b, op); }
 static void w_lget(WBuf *b, u32 i) { wb_u8(b, 0x20); wb_leb(b, i); }
 static void w_lset(WBuf *b, u32 i) { wb_u8(b, 0x21); wb_leb(b, i); }
 static void w_ltee(WBuf *b, u32 i) { wb_u8(b, 0x22); wb_leb(b, i); }
+
+/* vreg → 实际声明的 wasm 局部量下标。只给"函数体真的读写过的 vreg"发局部量：
+ * 聚合局部量按 16 字节槽预留出来的那批 vreg 只有帧内存地址（IR_ADDR 的 imm）
+ * 会用到，它们在 wasm 里没有局部量；若硬按 vreg 号声明，一个 6.8 MB 的
+ * Linker 局部量就会变成 42 万个 local（V8 上限 50,000）。 */
+static u32 w_vloc(WEmit *e, u32 v)
+{
+    if (!e || !e->f || v >= e->f->nvreg || !e->lmap || e->lmap[v] == 0) {
+        wasm_err("wasm32: 引用未声明的局部量 vreg %u（nvreg=%u）", v,
+                 (e && e->f) ? e->f->nvreg : 0u);
+        return 0;
+    }
+    return e->lmap[v];
+}
 static void w_gget(WBuf *b, u32 i) { wb_u8(b, 0x23); wb_leb(b, i); }
 static void w_gset(WBuf *b, u32 i) { wb_u8(b, 0x24); wb_leb(b, i); }
 static void w_i32c(WBuf *b, i32 v) { wb_u8(b, 0x41); wb_sleb(b, (i64)v); }
@@ -702,20 +718,27 @@ static void w_slot_addr(WEmit *e, u32 n)
  * 只写 wasm 局部量会让那条内存路径读到旧值（设计文档 W3）。 */
 static void we_setv(WEmit *e, u32 v)
 {
+    u32 loc = 0;
+
     if (v >= e->f->nvreg) {
         wasm_err("wasm32: 写 vreg %u 越界（nvreg=%u）", v, e->f->nvreg);
         return;
     }
-    w_lset(e->b, WL_VREG(v));
+    loc = w_vloc(e, v);
+    if (WASM_ERR)
+        return;
+    w_lset(e->b, loc);
     if (e->memv || (e->need && e->need[v])) {
         w_slot_addr_i32(e, v);
-        w_lget(e->b, WL_VREG(v));
+        w_lget(e->b, loc);
         w_store(e->b, 8);
     }
 }
 
 static void we_getv(WEmit *e, u32 v)
 {
+    u32 loc = 0;
+
     if (v >= e->f->nvreg) {
         wasm_err("wasm32: 读 vreg %u 越界（nvreg=%u）", v, e->f->nvreg);
         w_i64c(e->b, 0);
@@ -727,7 +750,12 @@ static void we_getv(WEmit *e, u32 v)
         w_load(e->b, 8, 0);
         return;
     }
-    w_lget(e->b, WL_VREG(v));
+    loc = w_vloc(e, v);
+    if (WASM_ERR) {
+        w_i64c(e->b, 0);
+        return;
+    }
+    w_lget(e->b, loc);
 }
 
 /* 尾声 + return：先把 $sp 还回去（每个 return 都要还，否则调用者的
@@ -1802,6 +1830,7 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
     u32 argmax = 0;
     u32 lblmax = 0;
     u32 fextra = WASM_FRAME_EXTRA;
+    u8 *used = NULL;
     int term = 0;
     int bad = 0;
 
@@ -1864,6 +1893,63 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
         }
     }
 
+    /* --- 预扫 1b：只给"真的被读写"的 vreg 声明 wasm 局部量 ---
+     * 帧槽预留（frame_slots_for 给聚合局部量占的连续槽）不是 wasm 局部量：
+     * 它们只通过 IR_ADDR 的槽偏移访问内存，若按 vreg 号逐个声明，一个
+     * 6.8 MB 的聚合局部量就能让函数声明 42 万个 local（V8 上限 50,000）。
+     * 这里先标出所有 op 引用的 vreg（含形参 / async 保留槽），再按出现顺序
+     * 压缩成 15..15+nvl-1；帧大小仍按原 nvreg 算，所以 IR_ADDR 的
+     * `$fp - 16*(n+1)` 地址布局与语义一个字节都不变。 */
+    e.lmap = (u32 *)calloc(f->nvreg ? f->nvreg : 1u, sizeof(u32));
+    used = (u8 *)calloc(f->nvreg ? f->nvreg : 1u, 1);
+    if (!e.lmap || !used) {
+        wasm_err("wasm32: 内存不足（局部量表）");
+        free(e.lmap);
+        free(used);
+        free(e.need);
+        return;
+    }
+    for (i = 0; i < f->nparams; i++)
+        if (f->params[i] < f->nvreg)
+            used[f->params[i]] = 1;
+    if (is_async) {
+        for (k = 0; k < WASM_ASYNC_RSV; k++)
+            if (k < f->nvreg)
+                used[k] = 1;
+    }
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+        u8 fm = o->op < IRK_N ? IR_FIELDS[o->op] : 0;
+        u8 lm = o->op < IRK_N ? IR_LABELS[o->op] : 0;
+
+        if ((fm & IRF_DST) && o->dst < f->nvreg)
+            used[o->dst] = 1;
+        if ((fm & IRF_A) && !(lm & IRF_A) && o->a < f->nvreg)
+            used[o->a] = 1;
+        if ((fm & IRF_B) && !(lm & IRF_B) && o->b < f->nvreg)
+            used[o->b] = 1;
+        if ((fm & IRF_C) && !(lm & IRF_C) && o->c < f->nvreg)
+            used[o->c] = 1;
+        /* IR_FIELDS 没记 / 记成别的字段的 vreg 操作数 */
+        if (o->op == IR_ALLOCA || o->op == IR_MEMSET) {
+            if (o->a < f->nvreg)
+                used[o->a] = 1;
+        }
+        if (o->op == IR_LABELADDR && o->dst < f->nvreg)
+            used[o->dst] = 1;
+        if (o->op == IR_JMPIND && o->a < f->nvreg)
+            used[o->a] = 1;
+    }
+    e.nvl = 0;
+    for (i = 0; i < f->nvreg; i++) {
+        if (!used[i])
+            continue;
+        e.lmap[i] = 15u + e.nvl;
+        e.nvl++;
+    }
+    free(used);
+    used = NULL;
+
     /* --- 预扫 2：标签边界 --- */
     for (i = 0; i < f->n; i++)
         if (f->ops[i].op == IR_LABEL)
@@ -1891,6 +1977,7 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
     if (!bound || !bid || !segof) {
         wasm_err("wasm32: 内存不足（标签表）");
         free(e.need);
+        free(e.lmap);
         free(bound);
         free(bid);
         free(segof);
@@ -1916,6 +2003,7 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
     }
     if (bad) {
         free(e.need);
+        free(e.lmap);
         free(bound);
         free(bid);
         free(segof);
@@ -1927,6 +2015,7 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
     if (!b) {
         wasm_err("wasm32: 内存不足（函数体）");
         free(e.need);
+        free(e.lmap);
         free(bound);
         free(bid);
         free(segof);
@@ -1936,6 +2025,7 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
     img_fn = wasm_append_body(b, WASM_TY_MAIN);
     if (img_fn == 0xFFFFFFFFu) {
         free(e.need);
+        free(e.lmap);
         free(bound);
         free(bid);
         free(segof);
@@ -1977,14 +2067,14 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
     else
         e.frame = 16u * nvreg + fextra;
     e.nseg = nseg;
-    e.lt = WL_VREG(nvreg);
+    e.lt = 15u + e.nvl;
     e.li = e.lt + WASM_SCR_I64;
 
-    /* --- locals 声明：i32×3（entry/fp/pc）+ i64×(nvreg+便签) + i32×便签 --- */
+    /* --- locals 声明：i32×3（entry/fp/pc）+ i64×(nvl+便签) + i32×便签 --- */
     wb_leb(b, 3);
     wb_leb(b, 3);
     wb_u8(b, WV_I32);
-    wb_leb(b, nvreg + WASM_SCR_I64);
+    wb_leb(b, e.nvl + WASM_SCR_I64);
     wb_u8(b, WV_I64);
     wb_leb(b, WASM_SCR_I32);
     wb_u8(b, WV_I32);
@@ -2016,7 +2106,7 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
                 w_lget(b, WL_ENTRY);
                 w_op(b, 0xAD);
             }
-            w_lset(b, WL_VREG(k));
+            w_lset(b, w_vloc(&e, k));
         }
     } else {
         w_lget(b, WL_ENTRY);
@@ -2041,7 +2131,7 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
             w_lget(b, WL_PARAM(k));
             w_store(b, 8);
             w_lget(b, WL_PARAM(k));
-            w_lset(b, WL_VREG(slot));
+            w_lset(b, w_vloc(&e, slot));
         } else {
             /* 13..16 个形参：调用者把它们放在溢出区 [fp+16+(k-6)*8] */
             w_slot_addr_i32(&e, slot);
@@ -2049,7 +2139,7 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
             w_i32c(b, (i32)(16u + (k - WASM_ARG_OVER) * 8u));
             w_op(b, 0x6A);
             wb_u8(b, 0x29); wb_leb(b, 0); wb_leb(b, 0);   /* i64.load */
-            w_ltee(b, WL_VREG(slot));       /* 顺手留一份给局部量 */
+            w_ltee(b, w_vloc(&e, slot));    /* 顺手留一份给局部量 */
             w_store(b, 8);
         }
     }
@@ -2221,6 +2311,7 @@ static void wasm_emit_fn2(IrFn *f, u32 func_sym, int is_async)
         wb_u8(b, 0x0B);                 /* end（函数体） */
     }
     free(e.need);
+    free(e.lmap);
     free(bound);
     free(bid);
     free(segof);

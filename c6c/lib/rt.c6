@@ -125,8 +125,8 @@ static int c6c_sys_calib(void)
 {
     long fs = 0;
     long p = 0;
-    int snap0[128];
-    int snap1[128];
+    int snap0[128] = {0};
+    int snap1[128] = {0};
     int i = 0;
 
     /* 不直接碰 %fs:0：原生刚启动时 %fs 是 0，解引用会崩。 */
@@ -890,14 +890,24 @@ typedef struct C6Co2Tls {
 /* 只保存进程范围的共享变量（不能放进每线程结构）： */
 long __c6_co_unwind_flag = 0;   /* 正在回卷的 v2 任务计数（>0 时恢复点的闸门跳清理） */
 
+#ifdef __C6_WASM__
+/* wasm 单线程：没有 %fs / arch_prctl，每线程状态就是一块静态结构。
+ * 保留 per-thread 结构布局，调度器与 errno 的宏不用改。 */
+static C6Co2Tls c6c_wasm_tls;
+#endif
+
 static C6Co2Tls *c6c_co2_tls(void)
 {
+#ifdef __C6_WASM__
+    return &c6c_wasm_tls;
+#else
     char *m = 0;
 
     if (!c6c_tls_ready)
         c6c_tls_ensure();
     m = (char *)__c6_fsbase();
     return (C6Co2Tls *)(m - (long)C6C_TLS_STEP);
+#endif
 }
 
 int *c6c_errno_ptr(void)
@@ -2331,6 +2341,13 @@ void c6c_tls_ensure(void)
 {
     long old = 0;
 
+#ifdef __C6_WASM__
+    /* wasm32 运行时没有 %fs，也没有线程克隆：静态块就是"当前线程"的块。 */
+    if (c6c_tls_ready)
+        return;
+    c6c_tls_ready = 1;
+    return;
+#endif
     if (c6c_tls_ready || c6c_tls_busy)
         return;
     c6c_tls_busy = 1;
@@ -2503,8 +2520,11 @@ static void c6c_at_lock(void)
             return;
         /* C99 后端把 volatile 丢了，纯空转的 while 读会被 -O2 提到循环外
          * 变成死循环；借一次不内联的汇编跳板调用挡住优化，每一圈重读。 */
-        while (C6C_AT_LOCK)
+        while (C6C_AT_LOCK) {
+#ifndef __C6_WASM__
             (void)__c6_fsbase();
+#endif
+        }
     }
 }
 
