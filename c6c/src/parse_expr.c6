@@ -3006,6 +3006,10 @@ static u32 keep_agg_ret(u32 dst)
 
 static u32 gen_call(Sym *fs)
 {
+    /* 进调用前先清掉“上一次新建的任务”标记：只有本次调用自己（在下面
+     * is_async_call 分支里）才能把它设成自己的任务指针，实参求值里
+     * 顺带创建的临时任务不算这个 await/表达式的操作数。 */
+    E_LAST_TASK = 0;
     /* 记下这次调用可不可失败：catch / 表达式语句要据此判断 */
     E_CALL_FALLIBLE = (fs && fs->fallible) ? 1 : 2;
     u32 args[PA_ARG_MAX] = {0};   /* 必须和 narg 上限一致；16 会在 narg>=16 时栈溢出覆盖 fs */
@@ -3217,6 +3221,7 @@ static u32 gen_call(Sym *fs)
         FN.ops[FN.n - 1].narg = (u8)narg;
         GEN_TY = ty_func_ret(fs->type);
         E_WAS_CALL = 1;
+        E_LAST_TASK = dst;      /* 这次调用新建了一个临时任务块 */
         return dst;
     }
     (void)sret_pass(args, &narg, fs->type);
@@ -3231,6 +3236,7 @@ static u32 gen_call(Sym *fs)
     GEN_TY = ty_target(fs->type);
     dst = keep_agg_ret(dst);
     E_WAS_CALL = 1;
+    E_LAST_TASK = 0;            /* 普通调用不产生临时任务 */
     return dst;
 }
 

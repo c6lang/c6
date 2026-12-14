@@ -217,6 +217,7 @@ static void pa_func_def(Sym *fn, Declarator *d)
     memset(FSTR_SLOT, 0, sizeof(FSTR_SLOT));
     FSTR_DEPTH = 0;
     NDF = 0;
+    E_LAST_TASK = 0;    /* “新建临时任务”标记是每函数一份（vreg 编号每函数重置） */
     NFWD_GOTO = 0;      /* 前向 goto 审计记录是每函数一份 */
     DEF_DEPTH = 0;
     NRET_EPI = 0;

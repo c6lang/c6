@@ -485,8 +485,82 @@ static int pa_vla_sizeof(u32 *cnt_out, u32 *esz_out, int *esz_run)
 }
 
 
+/* `await` 的直接 async 调用产生的是临时任务：成功路径在 load 出 val 之后
+ * destroy；但如果父任务在等待期间被 destroy（回卷），async_unwind_gate 会直接
+ * 走 unwind 出口，走不到成功路径的 destroy，临时子任务就漏了。这里复制一份
+ * async_child_wait + unwind 闸门，在回卷出口先回收临时子任务再跑父任务清理。 */
+static void async_child_wait_cleanup(u32 taskv, u32 child, u32 cleanup)
+{
+    u32 need = 0;
+    u32 lneed = 0;
+    u32 lcont = 0;
+    u32 site = 0;
+    u32 uv = 0;
+    u32 z = 0;
+    u32 cc = 0;
+    u32 lclean = 0;
+    u32 cont = 0;
+
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, child, 0, 0, 0);
+    irfn_push(&FN, IR_ARG, IRT_U64, 0, taskv, 0, 0, 1);
+    need = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CALL, IRT_I64, need, 0, 0, 0,
+              x64_sym(&X64, "__c6_co_await2"));
+    FN.ops[FN.n - 1].narg = 2;
+    lneed = irfn_label(&FN);
+    lcont = irfn_label(&FN);
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, need, lneed, lcont, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lneed, 0, 0, 0);
+    site = irfn_label(&FN);
+    async_site_add(site);
+    async_suspend(taskv, 2, site);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, site, 0, 0, 0);
+    if (!CUR_TASK_TY)
+        return;
+    uv = irfn_vreg(&FN);
+    {
+        u32 av2 = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ADDR, IRT_PTR, av2, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_unwind_flag"));
+        FN.ops[FN.n - 1].flags = 2;
+        irfn_push(&FN, IR_LOAD, IRT_I64, uv, av2, 0, 0, 0);
+    }
+    z = irfn_vreg(&FN);
+    cc = irfn_vreg(&FN);
+    irfn_push(&FN, IR_CONST, IRT_U64, z, 0, 0, 0, 0);
+    irfn_push(&FN, IR_CMP, IRT_I64, cc, uv, z, 0, 0);
+    FN.ops[FN.n - 1].flags = (u8)IRCC_NE;
+    lclean = irfn_label(&FN);
+    cont = irfn_label(&FN);
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, cc, lclean, cont, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lclean, 0, 0, 0);
+    if (cleanup) {
+        u32 dc = irfn_vreg(&FN);
+
+        irfn_push(&FN, IR_ARG, IRT_U64, 0, cleanup, 0, 0, 0);
+        irfn_push(&FN, IR_CALL, IRT_VOID, dc, 0, 0, 0,
+                  x64_sym(&X64, "__c6_co_destroy"));
+        FN.ops[FN.n - 1].narg = 1;
+    }
+    {
+        u32 dt = 0;
+
+        defer_run(1, 1);
+        dt = task_get();
+        task_seal(dt);
+        irfn_push(&FN, IR_RET, IRT_PTR, 0, dt, 0, 0, 0);
+    }
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, cont, 0, 0, 0);
+}
+
 static u32 gen_unary(void)
 {
+    /* 每进一层一元表达式都清掉“新建临时任务”标记：只有在这一层里真正
+     * 求值出来的那个直接 async 调用才会重新置它，防止更早/同级表达式的
+     * 标记漏到 `await` 的操作数上。 */
+    E_LAST_TASK = 0;
     /* GNU 的 `__real__ z` / `__imag__ z`：取复数的实部/虚部。C99 里没有直接
      * 取分量的语法（那是 <complex.h> 的 creal/cimag，属于库），但这两个是
      * gcc 扩展，几乎所有复数代码都在用，实现起来就是一次分量 load。
@@ -948,6 +1022,7 @@ static u32 gen_unary(void)
                  || TOK_EQ(pa_peek(1), ".") || TOK_EQ(pa_peek(1), "[")))) {
         u32 av = 0;
         u32 aty = 0;
+        int fresh_task = 0;
 
         pa_advance();
         /* await 只能在 async 函数里；defer 体里不行（defer 必须同步跑完）、
@@ -999,6 +1074,13 @@ static u32 gen_unary(void)
             return gen_postfix_ops(rv2);
         }
         av = gen_unary();
+        /* 操作数是不是**新建的临时任务**（直接 async 调用）？看它是不是
+         * async wrapper 刚返回的那个 vreg（E_LAST_TASK 在 gen_call 的 async
+         * 分支里记的就是它，且进 gen_unary/gen_call 时先清零）。命名句柄
+         * （`await t`）先经过标识符 load、三元式会落到单独的汇合槽，都不是
+         * 这个 vreg，绝不能在这里 destroy——所有权在句柄/作用域（`task t =
+         * f()` 由 task_defer_push 回收），重复 destroy 会把句柄语义弄坏。 */
+        fresh_task = (E_LAST_TASK != 0 && E_LAST_TASK == av);
         /* 按值返回聚合体的调用给出的是**地址**，别再取值（元组/struct
          * 结果被 `await` 时多 load 一次就是一堆垃圾，踩过）。 */
         if (!ty_is_agg(GEN_TY) && !ty_is_array(GEN_TY))
@@ -1013,19 +1095,47 @@ static u32 gen_unary(void)
                 u32 la = 0;
                 u32 lv = 0;
 
-                /* 孩子没结束就在这里挂起；child 指针在帧槽里，跨挂起有效 */
-                if (CUR_TASK_TY)
-                    async_child_wait(task_get(), av);
+                /* 孩子没结束就在这里挂起；child 指针在帧槽里，跨挂起有效。
+                 * 标量/指针的临时子任务把 av 传给回卷闸门，父任务被 destroy
+                 * 时也要回收；聚合/数组结果保守不自动 destroy（成功路径返回
+                 * 的地址还指着任务块里的 val），回卷路径也保持一致不碰它。 */
+                {
+                    int scalar_destroy = fresh_task
+                        && !ty_is_agg(mty2) && !ty_is_array(mty2);
+
+                    if (CUR_TASK_TY) {
+                        if (scalar_destroy)
+                            async_child_wait_cleanup(task_get(), av, av);
+                        else
+                            async_child_wait(task_get(), av);
+                    }
+                }
                 la = irfn_vreg(&FN);
                 irfn_push(&FN, IR_LEA, IRT_PTR, la, av, 0, 0, (u32)moff2);
                 if (ty_is_agg(mty2) || ty_is_array(mty2)) {
-                    /* `t->val` 本身是聚合体：按地址约定，地址就是那个 LEA */
+                    /* `t->val` 本身是聚合体：按地址约定，地址就是那个 LEA。
+                     * 这里**不自动 destroy**：返回的地址还指着任务块里的
+                     * val，回收了就是悬空指针；聚合/数组 await 目前很少走
+                     * 热路径，保守保留旧行为（由调用方/句柄负责）。 */
                     GEN_TY = mty2;
                     PEND_LVAL = 0;
                     return gen_postfix_ops(la);
                 }
                 lv = irfn_vreg(&FN);
                 irfn_push(&FN, IR_LOAD, ir_ty_of(mty2), lv, la, 0, 0, 0);
+                if (fresh_task) {
+                    /* 直接 async 调用产生的是没人持有的临时任务块：每个
+                     * `await f()` 都会漏一整个任务帧（几十 KB/请求，真把
+                     * airouter 打到 GB 级），这里在 load 出 val 之后立刻
+                     * destroy。必须先 load 再 destroy，否则读的是已释放的
+                     * t->val；错误标志/返回值都在父任务里，不影响失败传播。 */
+                    u32 dc = irfn_vreg(&FN);
+
+                    irfn_push(&FN, IR_ARG, IRT_U64, 0, av, 0, 0, 0);
+                    irfn_push(&FN, IR_CALL, IRT_VOID, dc, 0, 0, 0,
+                              x64_sym(&X64, "__c6_co_destroy"));
+                    FN.ops[FN.n - 1].narg = 1;
+                }
                 GEN_TY = mty2;
                 PEND_LVAL = 0;
                 return gen_postfix_ops(lv);
