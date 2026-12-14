@@ -34,10 +34,54 @@
 __attribute__((weak)) int errno = 0;
 #endif
 
+/* 多 worker 下 errno 必须每线程一份：否则一个 worker 刚看到 EAGAIN，另一个
+ * worker 的 syscall 就把它改成别的值，非阻塞分支会走错。
+ *
+ * 为什么不用 __thread：c6c 0.7 的解析器把 PA_TLS 做成文件级粘性状态，rt.c6
+ * 又被前置到每个 TU 最前面，在 rt 里写一个 __thread 会把该 TU 后面的所有
+ * 全局量（包括各模块的静态状态）都标成线程局部。这里用显式每线程结构
+ * （挂在 %fs 块的头部，见 c6c_tls_setup）实现等价存储：syscall 包装写当前
+ * 线程结构的 errno_val；文件末尾再把标识符 errno 宏成 (*c6c_errno_ptr())，
+ * 于是模块里的 `extern int errno;`（<errno.h>）展开成兼容的函数声明，所有
+ * 读写自动落到本线程。启动早期 TLS 块还没装好时用单线程的 boot 槽。 */
+int *c6c_errno_ptr(void);
+void c6c_tls_setup(void);
+void c6c_tls_ensure(void);
+long __c6_fsbase(void);                  /* 编译器自带的汇编跳板 */
+static int c6c_boot_errno;
+static int c6c_tls_ready;
+static int c6c_tls_busy;
+
+/* C99 后端把 __builtin_syscall 发射成 glibc 的 syscall()：失败时它返回 -1
+ * 并把真实错误码写进 glibc 的 TLS errno，而不是像原生裸 syscall 那样返回
+ * -errno。第一次撞到 -1 时用两只探针标定「是不是 libc 包装」以及 errno
+ * 相对 %fs 的偏移（静态 glibc x86-64 常见是 -64，__thread 大时会更负），
+ * 之后把 -1 还原成 -errno，两条后端对外行为就一致了。 */
+#ifndef __C6_WASM__
+static int c6c_sys_libc = -1;          /* -1 未知 / 0 裸 syscall / 1 libc */
+static int c6c_libc_errno_off = -64;
+static int c6c_sys_calib(void);
+#endif
+
 static long c6c_sys_errno(long r)
 {
-    if (r < 0 && r > -4096)
-        errno = (int)(-r);
+    int e = 0;
+
+    if (r >= 0 || r <= -4096)
+        return r;
+#ifndef __C6_WASM__
+    if (r == -1 && c6c_sys_libc != 0) {
+        if (c6c_sys_libc < 0)
+            e = c6c_sys_calib();
+        else
+            e = *(int *)((char *)__c6_fsbase() + c6c_libc_errno_off);
+        if (e < 1 || e > 4095)
+            e = 1;
+        *c6c_errno_ptr() = e;
+        return -(long)e;               /* 还原成裸 syscall 的 -errno 口径 */
+    }
+#endif
+    *c6c_errno_ptr() = (int)(-r);
     return r;
 }
 
@@ -74,6 +118,54 @@ static long c6c_sys_errno(long r)
 #define C6C_SYS_DUP 32
 #define C6C_SYS_DUP2 33
 #define C6C_SYS_PIPE 22
+
+#ifndef __C6_WASM__
+/* 首次碰到 r == -1 时标定（只在 C99/glibc 下会走这里）：见文件头注释。 */
+static int c6c_sys_calib(void)
+{
+    long fs = 0;
+    long p = 0;
+    int snap0[128];
+    int snap1[128];
+    int i = 0;
+
+    /* 不直接碰 %fs:0：原生刚启动时 %fs 是 0，解引用会崩。 */
+    (void)__builtin_syscall(158 /* arch_prctl */, 0x1003 /* ARCH_GET_FS */,
+                            (long)&fs);
+    if (fs == 0) {
+        c6c_sys_libc = 0;              /* 裸 syscall：-1 就是 EPERM */
+        return 1;
+    }
+    for (i = 0; i < 128; i++)
+        snap0[i] = *(int *)((char *)fs - 4 * (i + 1));
+    /* 探针 1：mkdir((char *)1, 0700)。裸 syscall 返回 -14，libc 返回 -1
+     * 并把 EFAULT(14) 写进 errno。先存快照，别把原始错误码冲掉。 */
+    p = __builtin_syscall(C6C_SYS_MKDIR, (long)1, 0700);
+    if (p != -1) {
+        c6c_sys_libc = 0;
+        return 1;
+    }
+    for (i = 0; i < 128; i++)
+        snap1[i] = *(int *)((char *)fs - 4 * (i + 1));
+    /* 探针 2：close(-1) → EBADF(9)。连着两次变 14 再变 9 的槽就是 errno，
+     * 它在探针前的内容（snap0）就是调用方那次失败的真实错误码。 */
+    (void)__builtin_syscall(C6C_SYS_CLOSE, (long)-1);
+    c6c_sys_libc = 1;
+    for (i = 0; i < 128; i++) {
+        int now = *(int *)((char *)fs - 4 * (i + 1));
+
+        if (snap1[i] == 14 && now == 9) {
+            c6c_libc_errno_off = -4 * (i + 1);
+            if (snap0[i] >= 1 && snap0[i] <= 4095)
+                return snap0[i];
+            return 1;
+        }
+    }
+    if (snap0[15] >= 1 && snap0[15] <= 4095)   /* 退回 -64 的常见偏移 */
+        return snap0[15];
+    return 1;
+}
+#endif
 
 #ifdef __C6_WASM__
 /* wasm32 分支：汇编跳板的纯 c6 替身 + syscall 垫片 + 线性内存分配器。
@@ -346,13 +438,16 @@ static void c6c_mem_copy(void *dst, const void *src, long n)
         *d++ = *s++;
 }
 
-/* 最近一次 err(id, msg) 的消息指针。`catch e { e.msg }` 从这里取。 */
+/* 最近一次 err(id, msg) 的消息指针。`catch e { e.msg }` 从这里取。
+ *
+ * 这个全局符号必须保留：编译器生成的 err() 直接按符号名 store/load 它
+ * （ident_addr 只认 __thread，而 __thread 在 rt 里会粘到后面的所有全局）。
+ * 运行期真正的每线程错误槽在 C6Co2Tls 里，__tcc_err_set/get 读写的是那
+ * 一份；这里只作为编译器 store/load 的落点。 */
 char *c6c_err_msg = 0;
 
-/* 错误槽的存储本身。定义放前面，协程 park/restore 直接读写，省掉
- * __tcc_err_* 的跨函数调用（c6c 没有内联器）。 */
-static int c6c_err_flag;
-static int c6c_err_id;
+/* 每个线程一份错误槽（字段在 C6Co2Tls 里，下面用宏映射到这些名字）：
+ * park/restore 直接读写，省掉 __tcc_err_* 的跨函数调用（c6c 没有内联器）。 */
 
 /* 错误槽的读写口子：c6 的 err()/try/catch 是前端直接发的，但"当前有没有
  * 错误"这件事得有地方存，测试和用户代码都按 __tcc_err_* 这组名字访问。 */
@@ -366,12 +461,21 @@ void __c6_th_join_all(void)
     c6c_th_join_all();
 }
 
+/* 主线程启动时保存的原始 %fs（C99/glibc 下是 glibc TCB，原生自举下为 0）。 */
+static long c6c_tls_saved_fs;
+
 /* 进程收尾：把 spawn 出去还活着的线程等回来。_start 在 main 之后、真正
  * 退进程之前跑析构函数，所以挂在这里正好（tests/exit/go_join.c6 期望
  * main 的 defer 先跑、线程的输出再出现，退出码还是 main 的 7）。 */
 __attribute__((destructor)) static void c6c_th_drain_dtor(void)
 {
     c6c_th_join_all();
+    /* C99 后端下 main 由 glibc 的 __libc_start_main 调起，c6c_tls_setup 会把
+     * %fs 换成自己的每线程块；返回 glibc 收尾（exit/atexit）前必须换回 glibc
+     * 的 TCB，否则它读 TLS 字段会崩。原生 _start 保存的 fsbase 是 0，不换。 */
+    if (c6c_tls_saved_fs != 0)
+        c6c_sys2(158 /* arch_prctl */, 0x1002 /* ARCH_SET_FS */,
+                 c6c_tls_saved_fs);
 }
 
 /* ---------- GC / 协程的内建（目前是"如实报告未跟踪"的桩） ----------
@@ -739,9 +843,115 @@ typedef struct C6Co {
 #define C6_CO2_K_GATE    3    /* 停在起点闸门（创建 / start 之间） */
 #define C6_CO2_K_ABORT   4    /* 回卷：`__c6_co_finish` 把它映射成对外 ERR */
 
-static C6Co *C6_CO2_CUR;        /* 正在跑的 v2 任务（c6_io 的判据） */
+struct c6c_epev;
+long __c6_fsbase(void);             /* 编译器自带的汇编跳板 */
+
+/* 每线程状态块的布局：%fs 指向块里的 m，块头（m - STEP）放 C6Co2Tls，
+ * m 之前再留一页 guard（C99/glibc 的 syscall 出错会写 %fs:-64）。 */
+#define C6C_TLS_HDR   4096UL       /* 块头页：放 C6Co2Tls */
+#define C6C_TLS_GUARD 4096UL       /* 保护页：吸收 glibc 的负偏移 TLS 写 */
+#define C6C_TLS_STEP  (C6C_TLS_HDR + C6C_TLS_GUARD)
+
+/* 每线程的调度器/错误槽/errno/临时缓冲。为什么必须每线程：v2 的一个任务只是
+ * 当前线程 runlist 上的一个帧，await c6_io 依赖当前任务指针；多个 worker
+ * 共用同一份任务表/runlist/epoll 等待集时，A 线程的 pump 会把 B 线程的任务
+ * 当成自己的去恢复，帧和 epoll 事件全串了。每线程独立一份后，worker 之间只
+ * 在业务层的原子计数上相交，调度器内部零共享。 */
+typedef struct C6Co2Tls {
+    C6Co *cur;                  /* 正在跑的 v2 任务（c6_io 的判据） */
+    long reapneed;              /* detached 任务里有可回收的（reap 快速判据） */
+    C6Co *tasks;                /* 全部 v2 任务（双向链表，无 C6_CO_MAX） */
+    C6Co *run;                  /* 根任务 runlist（头插，LIFO 轮转） */
+    C6Co *free;                 /* 任务块 freelist */
+    long nlive;
+    int epfd;                   /* -2 未初始化 / -1 不可用 / >= 0 epoll fd */
+    long cap;                   /* 工作区容量（按需翻倍） */
+    int *fds;
+    long *evs;
+    C6Co **leafs;
+    struct c6c_epev *evbuf;
+    struct c6c_pollfd *pfds;
+    long *reg;                  /* reg[fd]：已注册事件位 | ARMED */
+    long *slot;                 /* slot[fd]：fd -> leaf 下标（-1 不在等待集） */
+    long capreg;
+    long nio;                   /* 等待集大小：挂起加入，唤醒/销毁删除 */
+    long wdup;                  /* 同一 fd 多个等待者：之后走全扫慢路径 */
+    long narmed;                /* 还挂在核里的 fd 数（REG 里 ARMED 数） */
+    long npoll;                 /* 等待集里挂在"内核不收的 fd"上的数 */
+    int err_flag;               /* 当前线程错误槽（编译器 err/catch 用） */
+    int err_id;
+    char *err_msg;
+    int errno_val;              /* 当前线程 errno */
+    unsigned long rand_state;
+    char *strtok_next;
+    void *tmp[8];               /* 按需分配的每线程临时缓冲（时间/目录/口令） */
+} C6Co2Tls;
+
+/* 只保存进程范围的共享变量（不能放进每线程结构）： */
 long __c6_co_unwind_flag = 0;   /* 正在回卷的 v2 任务计数（>0 时恢复点的闸门跳清理） */
-static long C6_CO2_REAPNEED;    /* detached 任务里有可回收的（reap 的快速判据） */
+
+static C6Co2Tls *c6c_co2_tls(void)
+{
+    char *m = 0;
+
+    if (!c6c_tls_ready)
+        c6c_tls_ensure();
+    m = (char *)__c6_fsbase();
+    return (C6Co2Tls *)(m - (long)C6C_TLS_STEP);
+}
+
+int *c6c_errno_ptr(void)
+{
+    if (!c6c_tls_ready)
+        return &c6c_boot_errno;
+    return &c6c_co2_tls()->errno_val;
+}
+
+/* 每线程临时缓冲：首次用到时按 size 分配并清零（malloc 自带堆锁，跨线程安全）。
+ * 只在冷路径（时间格式化/readdir/getpw/getgr）调用，不碰请求热路径。 */
+static void *c6c_tls_tmp(int idx, long sz)
+{
+    C6Co2Tls *t = c6c_co2_tls();
+    char *p = 0;
+    long i = 0;
+
+    if (idx < 0 || idx >= 8)
+        return 0;
+    if (t->tmp[idx])
+        return t->tmp[idx];
+    p = (char *)malloc(sz);
+    if (!p)
+        return 0;
+    for (i = 0; i < sz; i++)
+        p[i] = 0;
+    t->tmp[idx] = p;
+    return p;
+}
+
+/* 把原来的全局名映射到每线程结构的字段：下面的调度器代码一个字不用改。 */
+#define C6_CO2_CUR       (c6c_co2_tls()->cur)
+#define C6_CO2_REAPNEED  (c6c_co2_tls()->reapneed)
+#define C6_CO2_TASKS     (c6c_co2_tls()->tasks)
+#define C6_CO2_RUN       (c6c_co2_tls()->run)
+#define C6_CO2_FREE      (c6c_co2_tls()->free)
+#define C6_CO2_NLIVE     (c6c_co2_tls()->nlive)
+#define C6_CO2_EPFD      (c6c_co2_tls()->epfd)
+#define C6_CO2_CAP       (c6c_co2_tls()->cap)
+#define C6_CO2_FDS       (c6c_co2_tls()->fds)
+#define C6_CO2_EVS       (c6c_co2_tls()->evs)
+#define C6_CO2_LEAFS     (c6c_co2_tls()->leafs)
+#define C6_CO2_EVBUF     (c6c_co2_tls()->evbuf)
+#define C6_CO2_PFDS      (c6c_co2_tls()->pfds)
+#define C6_CO2_REG       (c6c_co2_tls()->reg)
+#define C6_CO2_SLOT      (c6c_co2_tls()->slot)
+#define C6_CO2_CAPREG    (c6c_co2_tls()->capreg)
+#define C6_CO2_NIO       (c6c_co2_tls()->nio)
+#define C6_CO2_WDUP      (c6c_co2_tls()->wdup)
+#define C6_CO2_NARMED    (c6c_co2_tls()->narmed)
+#define C6_CO2_NPOLL     (c6c_co2_tls()->npoll)
+#define c6c_err_flag     (c6c_co2_tls()->err_flag)
+#define c6c_err_id       (c6c_co2_tls()->err_id)
+#define c6c_err_msg      (c6c_co2_tls()->err_msg)
 
 /* ---- v2 调度器的内部入口（实现见协程段末尾） ---- */
 static C6Co *c6c_co2_find(void *task);
@@ -872,25 +1082,7 @@ struct c6c_epev {
     unsigned int data_hi;
 };
 
-/* 单线程的进程级状态（没有 per-thread 结构：调度器只有一个） */
-static C6Co *C6_CO2_TASKS;      /* 全部 v2 任务（双向链表，没有 C6_CO_MAX） */
-static C6Co *C6_CO2_RUN;        /* 根任务 runlist（头插，LIFO 轮转） */
-static C6Co *C6_CO2_FREE;       /* 任务块 freelist */
-static long C6_CO2_NLIVE;
-static int C6_CO2_EPFD = -2;    /* -2 未初始化 / -1 不可用 / >= 0 epoll fd */
-static long C6_CO2_CAP;         /* 工作区容量（按需翻倍） */
-static int *C6_CO2_FDS;
-static long *C6_CO2_EVS;
-static C6Co **C6_CO2_LEAFS;
-static struct c6c_epev *C6_CO2_EVBUF;
-static struct c6c_pollfd *C6_CO2_PFDS;
-static long *C6_CO2_REG;        /* reg[fd]：已注册事件位 | ARMED */
-static long *C6_CO2_SLOT;       /* slot[fd]：当前 fd -> leaf 下标（-1 = 不在等待集） */
-static long C6_CO2_CAPREG;
-static long C6_CO2_NIO;         /* 等待集大小：挂起时加入，唤醒/销毁时删除 */
-static long C6_CO2_WDUP;        /* 同一 fd 上出现过多个等待者：1 之后一直走全扫慢路径 */
-static long C6_CO2_NARMED;      /* 还挂在核里的 fd 数（REG 里 ARMED 的个数） */
-static long C6_CO2_NPOLL;       /* 等待集里挂在"内核不收的 fd"上的等待者数 */
+/* 调度器状态在 C6Co2Tls 里（每线程一份），上面已用宏映射到 C6_CO2_* 名字。 */
 
 static long c6c_co2_align(long n)
 {
@@ -2070,38 +2262,77 @@ extern unsigned long __c6_tls_delta;
 
 long __c6_fsbase(void);                 /* 编译器自带的汇编跳板 */
 
-/* 每个线程一份 TLS 块。布局（M = mmap 的块首，也就是 %fs）：
+/* 每个线程一块。布局（M = %fs = 映射块首 + HDR + GUARD）：
  *
- *   M            : M 自己（自指针，`%fs:0` 就读到基址）
- *   M + delta    : 数据段里 [TLS_LO, TLS_HI) 那一小段的拷贝
+ *   raw             : C6Co2Tls（每线程调度器/错误槽/errno/临时缓冲）
+ *   raw + HDR       : guard 页，吸收 C99/glibc syscall 的 `%fs:-64` 写
+ *   M               : M 自己（自指针，`%fs:0` 就读到基址）
+ *   M + delta       : 数据段里 [TLS_LO, TLS_HI) 那一小段的拷贝（有 __thread 时）
  *
- * delta 是影像相对数据段起点的偏移，所以拷贝里第 goff 个字节就在
- * M + goff 上——正好和编译期生成的 `%fs:goff` 对齐，编译期不用知道
- * 任何运行期常量。 */
+ * 无 __thread 的程序（n == 0）也照样装块：调度器状态和 errno 不依赖编译器
+ * 的 __thread 机制，而是靠 m - STEP 取到 C6Co2Tls。
+ *
+ * 为什么在 C99 下要 guard + 保存/恢复 %fs：glibc 启动的程序里 %fs 原本指向
+ * glibc 的 TCB；换成自己的块后，glibc syscall() 出错会写 `%fs:-64`，落到未
+ * 映射页会崩；退出时 glibc 收尾也会读 TCB。guard 让负偏移写安全落地，
+ * c6c_th_drain_dtor 在返回 glibc 前换回原 fsbase。 */
 void c6c_tls_setup(void)
 {
     unsigned long n = __c6_tls_len;
     unsigned long delta = __c6_tls_delta;
-    void *m = 0;
+    unsigned long hdr = C6C_TLS_HDR;
+    unsigned long guard = C6C_TLS_GUARD;
+    char *raw = 0;
+    char *m = 0;
+    C6Co2Tls *st = 0;
 
-    if (n == 0)
+    raw = (char *)c6c_sys6(C6C_SYS_MMAP, 0, hdr + guard + delta + n + 64, 3,
+                           0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if (!raw || (long)raw <= 0)         /* mmap 出错按 POSIX 给 MAP_FAILED */
         return;
-    m = (void *)c6c_sys6(C6C_SYS_MMAP, 0, delta + n + 64, 3,
-                         0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
-    if (!m || (long)m <= 0)             /* mmap 出错按 POSIX 给 MAP_FAILED */
-        return;
-    memcpy((char *)m + delta, __c6_tls_img, n);
+    st = (C6Co2Tls *)raw;
+    st->epfd = -2;                      /* 每线程 epoll 延迟创建 */
+    st->rand_state = 12345;
+    m = raw + hdr + guard;
+    if (n > 0)
+        memcpy(m + delta, __c6_tls_img, n);
     *(void **)m = m;
     /* arch_prctl(ARCH_SET_FS = 0x1002, 基址)：只换段基址，不动线程栈 */
     c6c_sys2(158 /* arch_prctl */, 0x1002, (long)m);
 }
 
-/* 构造函数：_start 在 main 之前按源码顺序调用（见 src/x64.c6 的
- * x64_emit_start）。主线程的线程块必须在这之前就位，否则 main 里第一次
- * 读 `__thread` 变量就是 `%fs:偏移` 而 %fs 还是 0——直接段错误。 */
+/* 首次用到每线程状态时再装块（第一次可能在 main 里，属于普通调用，ABI
+ * 允许改 rdi/rsi/rdx；不能放进构造函数，原因见 c6c_tls_init）。busy 标志
+ * 防递归：装块本身要 mmap，而 syscall 包装会回来看 errno；busy 时 errno 落
+ * 到启动期的单线程槽。 */
+void c6c_tls_ensure(void)
+{
+    long old = 0;
+
+    if (c6c_tls_ready || c6c_tls_busy)
+        return;
+    c6c_tls_busy = 1;
+    /* ARCH_GET_FS(0x1003)：不能直接调 __c6_fsbase()，原生刚启动时 %fs 是
+     * 0，解引用 %fs:0 会崩；让内核把当前 fsbase 写出来。 */
+    c6c_sys2(158 /* arch_prctl */, 0x1003 /* ARCH_GET_FS */, (long)&old);
+    c6c_tls_saved_fs = old;
+    c6c_tls_setup();
+    c6c_tls_ready = 1;
+    c6c_tls_busy = 0;
+}
+
+/* 构造函数：只在程序里真有 __thread 变量时立刻装块（TLS 变量在 main 第一行
+ * 可能就被访问）。没有 __thread 时这里只做一次比较、不调任何函数：
+ *
+ *   c6c 对象链接器的入口桩（src/ld.c6）在调构造函数前没保存 argc/argv，
+ *   构造函数一旦调子函数改掉 rdi/rsi/rdx，随后 `call main` 就会拿到
+ *   argc=0、argv=垃圾。所以无 __thread 的原生工程构建必须把装块延迟到
+ *   main 里的第一次普通调用；direct 编译的 x64_emit_start 虽有保存栈，
+ *   但统一延迟后行为一致（C99 下由 glibc 正常调构造函数，无此问题）。 */
 __attribute__((constructor)) static void c6c_tls_init(void)
 {
-    c6c_tls_setup();
+    if (__c6_tls_len != 0)
+        c6c_tls_ensure();
 }
 
 /* 子线程入口：由跳板在新栈上调用。**只用全局**，永不返回。 */
@@ -2133,6 +2364,10 @@ int pthread_create(unsigned long *th, const void *attr, void *(*fn)(void *), voi
     long tid = 0;
 
     (void)attr;
+    /* 起线程前先把当前线程的块装好：子线程继承当前 %fs，而且子线程
+     * 的首次使用会看全局 ready；若父线程还没装，首个跑起来的子线程会
+     * 把父线程的 fsbase 当成“原 glibc fs”存起来并在退出时恢复错。 */
+    c6c_tls_ensure();
     c6c_th_lock();                     /* 分槽位 + 起线程：别的线程也在 spawn */
     i = c6c_th_new();
     if (i < 0) {
@@ -2244,8 +2479,10 @@ static void c6c_at_lock(void)
     for (;;) {
         if (!C6C_AT_LOCK && __c6_tsl((int *)&C6C_AT_LOCK))
             return;
+        /* C99 后端把 volatile 丢了，纯空转的 while 读会被 -O2 提到循环外
+         * 变成死循环；借一次不内联的汇编跳板调用挡住优化，每一圈重读。 */
         while (C6C_AT_LOCK)
-            ;
+            (void)__c6_fsbase();
     }
 }
 
@@ -4786,8 +5023,6 @@ typedef struct C6CTm {
     const char *tm_zone;
 } C6CTm;
 
-static C6CTm c6c_tm;
-
 static void c6c_tm_fill(C6CTm *t, long tt)
 {
     long days = tt / 86400;
@@ -4821,10 +5056,15 @@ static void c6c_tm_fill(C6CTm *t, long tt)
 
 struct tm *gmtime(const long *tt)
 {
+    C6CTm *tm = 0;
+
     if (!tt)
         return NULL;
-    c6c_tm_fill(&c6c_tm, *tt);
-    return (struct tm *)&c6c_tm;
+    tm = (C6CTm *)c6c_tls_tmp(0, (long)sizeof(C6CTm));
+    if (!tm)
+        return NULL;
+    c6c_tm_fill(tm, *tt);
+    return (struct tm *)tm;
 }
 
 struct tm *localtime(const long *tt)
@@ -4900,18 +5140,17 @@ char *strerror(int e)
     return (char *)"error";
 }
 
-static unsigned long c6c_rand_state = 12345;
-
 int rand(void)
 {
-    c6c_rand_state = c6c_rand_state * 1103515245UL + 12345UL;
+    unsigned long *st = &c6c_co2_tls()->rand_state;
 
-    return (int)((c6c_rand_state >> 16) & 0x7FFFFFFF);
+    *st = *st * 1103515245UL + 12345UL;
+    return (int)((*st >> 16) & 0x7FFFFFFF);
 }
 
 void srand(unsigned int seed)
 {
-    c6c_rand_state = seed;
+    c6c_co2_tls()->rand_state = seed;
 }
 
 long long llabs(long long v)
@@ -5273,8 +5512,6 @@ typedef struct C6CDir {
     char buf[4096];
 } C6CDir;
 
-static C6CDirEnt C6C_DE;
-
 void *opendir(const char *path)
 {
     C6CDir *d = 0;
@@ -5297,6 +5534,7 @@ void *opendir(const char *path)
 void *readdir(void *dir)
 {
     C6CDir *d = (C6CDir *)dir;
+    C6CDirEnt *de = 0;
     unsigned char *rec = 0;
     long r = 0;
     long i = 0;
@@ -5304,9 +5542,13 @@ void *readdir(void *dir)
 
     if (!d)
         return 0;
+    de = (C6CDirEnt *)c6c_tls_tmp(1, (long)sizeof(C6CDirEnt));
+    if (!de)
+        return 0;
     for (;;) {
         if (d->pos >= d->len) {
-            r = c6c_sys3(C6C_SYS_GETDENTS64, d->fd, (long)d->buf, (long)sizeof(d->buf));
+            r = c6c_sys3(C6C_SYS_GETDENTS64, d->fd, (long)d->buf,
+                         (long)sizeof(d->buf));
             if (r <= 0)
                 return 0;
             d->pos = 0;
@@ -5319,17 +5561,17 @@ void *readdir(void *dir)
             return 0;
         }
         d->pos += (long)rl;
-        C6C_DE.d_ino = *(unsigned long *)rec;
-        C6C_DE.d_off = *(long *)(rec + 8);
-        C6C_DE.d_reclen = rl;
-        C6C_DE.d_type = rec[18];
+        de->d_ino = *(unsigned long *)rec;
+        de->d_off = *(long *)(rec + 8);
+        de->d_reclen = rl;
+        de->d_type = rec[18];
         i = 0;
         while (i < 255 && rec[19 + i]) {
-            C6C_DE.d_name[i] = (char)rec[19 + i];
+            de->d_name[i] = (char)rec[19 + i];
             i++;
         }
-        C6C_DE.d_name[i] = 0;
-        return (void *)&C6C_DE;
+        de->d_name[i] = 0;
+        return (void *)de;
     }
 }
 
@@ -5834,10 +6076,6 @@ typedef struct C6CPasswd {
     char *pw_shell;
 } C6CPasswd;
 
-static C6CPasswd C6C_PW;
-static char C6C_PWBUF[1024];
-
-
 static char *c6c_pw_field(char *line, int *pos)
 {
     char *start = line + *pos;
@@ -5861,34 +6099,44 @@ typedef struct C6CGroup {
     char **gr_mem;
 } C6CGroup;
 
-static C6CGroup C6C_GR;
-static char C6C_GRBUF[1024];
-static char *C6C_GRMEM[33];
+/* 口令/组查询的返回结构体和缓冲：每线程一份（按需分配），否则多 worker
+ * 同时 getpw* 会把对方返回的结构体内容覆盖掉。 */
+typedef struct C6GrSlot {
+    C6CGroup gr;
+    char buf[1024];
+    char *mem[33];
+} C6GrSlot;
 
 /* 切成员列表：逗号分隔，就地写 0，最多 32 个（glibc 也是这么多） */
-static void c6c_gr_mem(char *list)
+static void c6c_gr_mem(C6GrSlot *s, char *list)
 {
     int n = 0;
     int i = 0;
 
     while (list[i] && n < 32) {
-        C6C_GRMEM[n++] = list + i;
+        s->mem[n++] = list + i;
         while (list[i] && list[i] != ',' && list[i] != '\n')
             i++;
         if (list[i])
             list[i++] = 0;
     }
-    C6C_GRMEM[n] = 0;
-    C6C_GR.gr_mem = C6C_GRMEM;
+    s->mem[n] = 0;
+    s->gr.gr_mem = s->mem;
 }
 
 void *getgrgid(unsigned int gid)
 {
     FILE *f = fopen("/etc/group", "r");
     char line[512] = { 0 };
+    C6GrSlot *s = 0;
 
     if (!f)
         return 0;
+    s = (C6GrSlot *)c6c_tls_tmp(4, (long)sizeof(C6GrSlot));
+    if (!s) {
+        fclose(f);
+        return 0;
+    }
     while (fgets(line, (int)sizeof(line), f)) {
         int pos = 0;
         char *p = 0;
@@ -5896,46 +6144,53 @@ void *getgrgid(unsigned int gid)
         unsigned long v = 0;
         int i = 0;
 
-        snprintf(C6C_GRBUF, sizeof(C6C_GRBUF), "%s", line);
-        p = C6C_GRBUF;
+        snprintf(s->buf, sizeof(s->buf), "%s", line);
+        p = s->buf;
         while (*p && *p != '\n')
             p++;
         *p = 0;
-        C6C_GR.gr_name = c6c_pw_field(C6C_GRBUF, &pos);
-        C6C_GR.gr_passwd = c6c_pw_field(C6C_GRBUF, &pos);
-        sgid = c6c_pw_field(C6C_GRBUF, &pos);
+        s->gr.gr_name = c6c_pw_field(s->buf, &pos);
+        s->gr.gr_passwd = c6c_pw_field(s->buf, &pos);
+        sgid = c6c_pw_field(s->buf, &pos);
         while (sgid[i] >= '0' && sgid[i] <= '9') {
             v = v * 10 + (unsigned long)(sgid[i] - '0');
             i++;
         }
         if (i == 0 || v != (unsigned long)gid)
             continue;
-        C6C_GR.gr_gid = gid;
-        c6c_gr_mem(C6C_GRBUF + pos);
+        s->gr.gr_gid = gid;
+        c6c_gr_mem(s, s->buf + pos);
         fclose(f);
-        return (void *)&C6C_GR;
+        return (void *)&s->gr;
     }
     fclose(f);
     return 0;
 }
 
-/* 把 C6C_PWBUF 里那条（已经被 c6c_pw_field 切开的）记录填进 C6C_PW */
-static void *c6c_pw_fill(void)
+/* 把 buf 里那条（已经被 c6c_pw_field 切开的）记录填进每线程的 passwd 槽 */
+static void *c6c_pw_fill(char *buf)
 {
+    C6CPasswd *pw = (C6CPasswd *)c6c_tls_tmp(2, (long)sizeof(C6CPasswd));
     int pos = 0;
-    char *name = c6c_pw_field(C6C_PWBUF, &pos);
-    char *pass = c6c_pw_field(C6C_PWBUF, &pos);
-    char *suid = c6c_pw_field(C6C_PWBUF, &pos);
-    char *sgid = c6c_pw_field(C6C_PWBUF, &pos);
+    char *name = 0;
+    char *pass = 0;
+    char *suid = 0;
+    char *sgid = 0;
 
-    C6C_PW.pw_name = name;
-    C6C_PW.pw_passwd = pass;
-    C6C_PW.pw_uid = (unsigned int)strtoul(suid, 0, 10);
-    C6C_PW.pw_gid = (unsigned int)strtoul(sgid, 0, 10);
-    C6C_PW.pw_gecos = c6c_pw_field(C6C_PWBUF, &pos);
-    C6C_PW.pw_dir = c6c_pw_field(C6C_PWBUF, &pos);
-    C6C_PW.pw_shell = c6c_pw_field(C6C_PWBUF, &pos);
-    return (void *)&C6C_PW;
+    if (!pw)
+        return 0;
+    name = c6c_pw_field(buf, &pos);
+    pass = c6c_pw_field(buf, &pos);
+    suid = c6c_pw_field(buf, &pos);
+    sgid = c6c_pw_field(buf, &pos);
+    pw->pw_name = name;
+    pw->pw_passwd = pass;
+    pw->pw_uid = (unsigned int)strtoul(suid, 0, 10);
+    pw->pw_gid = (unsigned int)strtoul(sgid, 0, 10);
+    pw->pw_gecos = c6c_pw_field(buf, &pos);
+    pw->pw_dir = c6c_pw_field(buf, &pos);
+    pw->pw_shell = c6c_pw_field(buf, &pos);
+    return (void *)pw;
 }
 
 /* 返回 struct passwd *（按 glibc 的 ABI 摆：两个指针 + 两个 32 位 id +
@@ -5945,9 +6200,15 @@ void *getpwuid(unsigned int uid)
 {
     FILE *f = fopen("/etc/passwd", "r");
     char line[512] = { 0 };
+    char *buf = 0;
 
     if (!f)
         return 0;
+    buf = (char *)c6c_tls_tmp(3, 1024);
+    if (!buf) {
+        fclose(f);
+        return 0;
+    }
     while (fgets(line, (int)sizeof(line), f)) {
         int pos = 0;
         unsigned long v = 0;
@@ -5955,14 +6216,14 @@ void *getpwuid(unsigned int uid)
         char *p = 0;
         char *suid = 0;
 
-        snprintf(C6C_PWBUF, sizeof(C6C_PWBUF), "%s", line);
-        p = C6C_PWBUF;
+        snprintf(buf, 1024, "%s", line);
+        p = buf;
         while (*p && *p != '\n')
             p++;
         *p = 0;
-        (void)c6c_pw_field(C6C_PWBUF, &pos);           /* name */
-        (void)c6c_pw_field(C6C_PWBUF, &pos);           /* passwd */
-        suid = c6c_pw_field(C6C_PWBUF, &pos);
+        (void)c6c_pw_field(buf, &pos);           /* name */
+        (void)c6c_pw_field(buf, &pos);           /* passwd */
+        suid = c6c_pw_field(buf, &pos);
         while (suid[i] >= '0' && suid[i] <= '9') {
             v = v * 10 + (unsigned long)(suid[i] - '0');
             i++;
@@ -5970,7 +6231,7 @@ void *getpwuid(unsigned int uid)
         if (i == 0 || v != (unsigned long)uid)
             continue;
         fclose(f);
-        return c6c_pw_fill();
+        return c6c_pw_fill(buf);
     }
     fclose(f);
     return 0;
@@ -5981,24 +6242,30 @@ void *getpwnam(const char *name)
 {
     FILE *f = fopen("/etc/passwd", "r");
     char line[512] = { 0 };
+    char *buf = 0;
 
     if (!f || !name)
         return 0;
+    buf = (char *)c6c_tls_tmp(3, 1024);
+    if (!buf) {
+        fclose(f);
+        return 0;
+    }
     while (fgets(line, (int)sizeof(line), f)) {
         int pos = 0;
         char *p = 0;
         char *n = 0;
 
-        snprintf(C6C_PWBUF, sizeof(C6C_PWBUF), "%s", line);
-        p = C6C_PWBUF;
+        snprintf(buf, 1024, "%s", line);
+        p = buf;
         while (*p && *p != '\n')
             p++;
         *p = 0;
-        n = c6c_pw_field(C6C_PWBUF, &pos);
+        n = c6c_pw_field(buf, &pos);
         if (strcmp(n, name) != 0)
             continue;
         fclose(f);
-        return c6c_pw_fill();
+        return c6c_pw_fill(buf);
     }
     fclose(f);
     return 0;
@@ -7304,11 +7571,10 @@ ssize_t copy_file_range(int fd_in, long *off_in, int fd_out, long *off_out,
     return (ssize_t)done;
 }
 
-/* strtok：用 static 游标保存下一次扫描位置。delim 里的字符都当分隔符。 */
-static char *c6c_strtok_next = 0;
-
+/* strtok：游标保存在每线程结构里。delim 里的字符都当分隔符。 */
 char *strtok(char *s, const char *delim)
 {
+    char **next = &c6c_co2_tls()->strtok_next;
     char *p = 0;
 
     if (!delim)
@@ -7316,15 +7582,15 @@ char *strtok(char *s, const char *delim)
     if (s)
         p = s;
     else
-        p = c6c_strtok_next;
+        p = *next;
     if (!p || !*p) {
-        c6c_strtok_next = 0;
+        *next = 0;
         return 0;
     }
     while (*p && strchr(delim, *p))
         p++;
     if (!*p) {
-        c6c_strtok_next = 0;
+        *next = 0;
         return 0;
     }
     {
@@ -7334,9 +7600,9 @@ char *strtok(char *s, const char *delim)
             p++;
         if (*p) {
             *p = 0;
-            c6c_strtok_next = p + 1;
+            *next = p + 1;
         } else {
-            c6c_strtok_next = p;
+            *next = p;
         }
         return start;
     }
@@ -7373,5 +7639,10 @@ char *strchrnul(const char *s, int c)
         s++;
     return (char *)s;
 }
+
+/* 放在运行时代码最后，让 rt 自己的实现不受影响；后面的每个用户 TU 里
+ * `extern int errno;` 展开成 `extern int (*c6c_errno_ptr());`（合法声明），
+ * 读写 `errno` 展开成 `(*c6c_errno_ptr())`，即当前线程的 errno 槽。 */
+#define errno (*c6c_errno_ptr())
 
 #endif /* _C6C_RT_C6 */
