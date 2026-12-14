@@ -391,9 +391,11 @@ static void c99_emit_data(void)
             fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %d));\n",
                     DFIX_OFF[i],
                     (int)((i64)(X64.sym[DFIX_SYM[i]].off - (u32)ELF_HDR) + DFIX_ADD[i]));
-        else
+        else {
+            c99_ext_add_sym(DFIX_SYM[i]);
             fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)((char *)&%s + %d));\n",
                     DFIX_OFF[i], sn, (int)DFIX_ADD[i]);
+        }
     }
     for (i = 0; i < C99_NRL; i++)
         fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %u));\n", C99_RLOFF[i],
@@ -3109,6 +3111,8 @@ static int pa_finish(const char *out)
         for (i = 0; i < C99_NFN; i++) {
             u32 k2 = 0;
 
+            if (C99_FNSTAT[i])
+                fprintf(cf, "static ");
             fprintf(cf, "uint64_t %s(", C99_FNNAME[i]);
             if (c99_wasm_mode() && !c99_real_variadic(C99_FNNAME[i])) {
                 /* wasm call_indirect 要求签名严格一致：非真变参函数一律
@@ -3124,6 +3128,12 @@ static int pa_finish(const char *out)
                 fprintf(cf, "uint64_t");
             fprintf(cf, ", ...);\n");
         }
+        /* 数据段 fixup 里取址的函数符号也可能没在函数体里出现过（接口
+         * vtable/回调表），应在函数体之前一起发原型。 */
+        for (i = 0; i < NDFIX; i++)
+            if (DFIX_SYM[i] < X64.nsym && !X64.sym[DFIX_SYM[i]].is_data)
+                c99_ext_add_sym(DFIX_SYM[i]);
+        c99_emit_ext_protos(cf);
         fprintf(cf, "\n");
         {
             char buf[65536] = {0};
@@ -3148,26 +3158,83 @@ static int pa_finish(const char *out)
          * 注意：synth_test_main() 并不看 PA_RELOC——既没有 main 又有 test
          * 块时它会合成一个 "main" 并回填 PA_MAIN，所以 `-c` 下带 test 块
          * 的 TU 会走"有 main"分支，维持改动前的行为。 */
-        if (PA_MAIN) {
-            c99_sym((u32)PA_MAIN->val, mn, sizeof(mn));
-            fprintf(cf, "int main(int argc, char **argv)\n{\n  uint64_t r = 0;\n  c6c_init_data();\n");
+        if (C6C_OBJ_OUT && !c99_wasm_mode()) {
+            /* 逐 TU C99：每个 TU（含入口 TU）都把本 TU 的 data init /
+             * CTORS / DTORS 放进带名 section，由入口 TU 的 main 包装显式按
+             * data→ctors→main→dtors(逆序) 调用。不能挂 ELF 的
+             * init_array/fini_array：glibc 的 exit() 先跑 __exit_funcs，
+             * 此时 %fs 还是运行时换上去的 C6 TLS 块，读 TCB 指针直接崩，
+             * 根本轮不到 fini_array 里的换回 %fs。空列表也照样发函数和
+             * 指针条目，保证链接产物里 section 一定存在。 */
+            fprintf(cf, "static void c6c_tu_data(void)\n{\n  c6c_init_data();\n}\n"
+                        "static void c6c_tu_ctors(void)\n{\n");
             for (i = 0; i < NCTOR; i++) {
                 char cn[256] = {0};
 
                 c99_sym(CTORS[i], cn, sizeof(cn));
                 fprintf(cf, "  ((uint64_t(*)(void))%s)();\n", cn);
             }
-            fprintf(cf, "  {\n    r = ((uint64_t(*)(uint64_t, uint64_t))%s)"
-                        "((uint64_t)argc, (uint64_t)(uintptr_t)argv);\n", mn);
+            fprintf(cf, "}\nstatic void c6c_tu_dtors(void)\n{\n");
             for (i = 0; i < NDTOR; i++) {
                 char dn[256] = {0};
 
                 c99_sym(DTORS[i], dn, sizeof(dn));
-                fprintf(cf, "    (void)r;\n  }\n  ((uint64_t(*)(void))%s)();\n", dn);
+                fprintf(cf, "  ((uint64_t(*)(void))%s)();\n", dn);
             }
-            if (NDTOR == 0)
-                fprintf(cf, "    (void)r;\n  }\n");
-            fprintf(cf, "  return (int)r;\n}\n");
+            fprintf(cf, "}\n"
+                        "__attribute__((used, section(\"c6c_data\"))) "
+                        "static void (*const c6c_tu_data_p)(void) = c6c_tu_data;\n"
+                        "__attribute__((used, section(\"c6c_ctors\"))) "
+                        "static void (*const c6c_tu_ctors_p)(void) = c6c_tu_ctors;\n"
+                        "__attribute__((used, section(\"c6c_dtors\"))) "
+                        "static void (*const c6c_tu_dtors_p)(void) = c6c_tu_dtors;\n");
+        }
+        if (PA_MAIN) {
+            c99_sym((u32)PA_MAIN->val, mn, sizeof(mn));
+            if (C6C_OBJ_OUT && !c99_wasm_mode()) {
+                fprintf(cf,
+                        "extern void (*const __start_c6c_data[])(void);\n"
+                        "extern void (*const __stop_c6c_data[])(void);\n"
+                        "extern void (*const __start_c6c_ctors[])(void);\n"
+                        "extern void (*const __stop_c6c_ctors[])(void);\n"
+                        "extern void (*const __start_c6c_dtors[])(void);\n"
+                        "extern void (*const __stop_c6c_dtors[])(void);\n"
+                        "int main(int argc, char **argv)\n{\n"
+                        "  uint64_t r = 0;\n"
+                        "  void (*const *p)(void);\n"
+                        "  for (p = __start_c6c_data; p < __stop_c6c_data; p++)\n"
+                        "    if (*p) (*p)();\n"
+                        "  for (p = __start_c6c_ctors; p < __stop_c6c_ctors; p++)\n"
+                        "    if (*p) (*p)();\n"
+                        "  r = ((uint64_t(*)(uint64_t, uint64_t))%s)"
+                        "((uint64_t)argc, (uint64_t)(uintptr_t)argv);\n"
+                        "  for (p = __stop_c6c_dtors; p > __start_c6c_dtors; ) {\n"
+                        "    p--;\n"
+                        "    if (*p) (*p)();\n"
+                        "  }\n"
+                        "  return (int)r;\n}\n", mn);
+            } else {
+                fprintf(cf, "int main(int argc, char **argv)\n{\n"
+                            "  uint64_t r = 0;\n  c6c_init_data();\n");
+                for (i = 0; i < NCTOR; i++) {
+                    char cn[256] = {0};
+
+                    c99_sym(CTORS[i], cn, sizeof(cn));
+                    fprintf(cf, "  ((uint64_t(*)(void))%s)();\n", cn);
+                }
+                fprintf(cf, "  {\n    r = ((uint64_t(*)(uint64_t, uint64_t))%s)"
+                            "((uint64_t)argc, (uint64_t)(uintptr_t)argv);\n", mn);
+                for (i = 0; i < NDTOR; i++) {
+                    char dn[256] = {0};
+
+                    c99_sym(DTORS[i], dn, sizeof(dn));
+                    fprintf(cf,
+                            "    (void)r;\n  }\n  ((uint64_t(*)(void))%s)();\n", dn);
+                }
+                if (NDTOR == 0)
+                    fprintf(cf, "    (void)r;\n  }\n");
+                fprintf(cf, "  return (int)r;\n}\n");
+            }
         }
         fclose(cf);
         printf("c6c: %s（C99 后端，%u 个符号）\n", out, X64.nsym);

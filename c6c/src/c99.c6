@@ -20,8 +20,17 @@ static int C99_MODE;
 #define C99_FN_MAX 8192
 static char C99_FNNAME[C99_FN_MAX][192];
 static u32 C99_FNNP[C99_FN_MAX];
+static u8 C99_FNSTAT[C99_FN_MAX];
 static u32 C99_NFN;
 static char C99_TMP[512];
+
+/* 逐 TU `-c --emit-c` 时，本 TU 会直接调用/取地址很多外部函数符号。
+ * 这些符号不在本 TU 的定义表里，C99 输出必须给原型，否则 gcc 报
+ * "函数未声明"（C99 之前的单 TU 路径把运行库一起展开，所以没这个问题）。
+ * 按出现顺序去重记录，收尾时统一发 `uint64_t s_NAME(uint64_t, ...);`。 */
+#define C99_EXT_MAX 8192
+static char C99_EXT_NAME[C99_EXT_MAX][192];
+static u32 C99_NEXT;
 
 /* 数据段里直接写进去的"虚拟地址"（`char *p = "abc"`、`{ "Jan", ... }` 这种）。
  * native 后端把 ELF 虚拟地址原样落进镜像就完事；C99 后端的"地址"是宿主机的
@@ -183,6 +192,96 @@ static void c99_sym(u32 sym, char *buf, size_t n)
     buf[k] = 0;
 }
 
+/* 本 TU 引用的外部函数符号进表。只对逐 TU C99 模式（`-c --emit-c`）启用：
+ * 单 TU `--emit-c` 维持原有输出不变；wasm 有自己固定的调用签名，也不动。 */
+static void c99_ext_add_sym(u32 sym)
+{
+    char nm[192] = {0};
+    u32 i = 0;
+
+    if (!C99_MODE || c99_wasm_mode() || !C6C_OBJ_OUT)
+        return;
+    if (sym >= X64.nsym || !X64.sym[sym].name || X64.sym[sym].is_data)
+        return;
+    c99_sym(sym, nm, sizeof(nm));
+    for (i = 0; i < C99_NEXT; i++)
+        if (strcmp(C99_EXT_NAME[i], nm) == 0)
+            return;
+    if (C99_NEXT < C99_EXT_MAX)
+        snprintf(C99_EXT_NAME[C99_NEXT++], sizeof(C99_EXT_NAME[0]), "%s", nm);
+}
+
+/* prologue 已经显式声明过的符号（签名比通用原型更精确），不重复发。 */
+static int c99_predecl_fn(const char *nm)
+{
+    static const char *const PRE[64] = {
+        "s_malloc", "s___c6_co_new2", "s___c6_co_launch2", "s___c6_co_gate2",
+        "s___c6_co_restore", "s___c6_co_suspend", "s___c6_co_finish",
+        "s___c6_co_arg2", "s___c6_co_await2", "s___c6_co_io_wait",
+        "s___c6_co_rev", "s___c6_co_wait", "s___c6_co_destroy",
+        "s___c6_co_run", NULL
+    };
+    u32 i = 0;
+
+    for (i = 0; PRE[i]; i++)
+        if (strcmp(PRE[i], nm) == 0)
+            return 1;
+    return 0;
+}
+
+/* 符号是否已经在 C99_SEEN 里登记过（即本 TU 已发出定义）。 */
+static int c99_seen_has(const char *nm)
+{
+    u32 h = c99_seen_hash(nm);
+    u32 i = 0;
+
+    for (i = 0; i < C99_SEEN_MAX; i++) {
+        u32 k = (h + i) & (C99_SEEN_MAX - 1);
+        char *slot = C99_SEEN_NAMES[k];
+
+        if (!slot[0])
+            return 0;
+        if (strcmp(slot, nm) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* 函数定义限定符：逐 TU C99 下，C6 的文件作用域 static 要落成 C 的
+ * 文件作用域 static（否则上 43 个 TU 里的 hex_is/unhex/glibc 内联 helper
+ * 会跨 TU 同名相撞）。但模块化方法符号（名字带模块前缀，如
+ * air__state__Fake_load）可能被别的方法/接口转换跨 TU 引用（native 侧
+ * 它们靠别名/weak 暴露），对这类降成 weak 全局定义而不是 static。
+ * 其余模式（单 TU / wasm）返回空串，保持原输出不变。 */
+static const char *c99_fn_qual(u32 func_sym)
+{
+    const char *on = NULL;
+
+    if (!C99_MODE || c99_wasm_mode() || !C6C_OBJ_OUT)
+        return "";
+    if (func_sym >= X64.nsym || !X64.sym[func_sym].is_static)
+        return "";
+    on = X64.sym[func_sym].name ? X64.sym[func_sym].name : "";
+    if (strstr(on, "__") && on[0] != '_')
+        return "__attribute__((weak)) ";
+    return "static ";
+}
+
+static void c99_emit_ext_protos(FILE *f)
+{
+    u32 i = 0;
+
+    if (!C99_MODE || c99_wasm_mode() || !C6C_OBJ_OUT)
+        return;
+    for (i = 0; i < C99_NEXT; i++) {
+        const char *nm = C99_EXT_NAME[i];
+
+        if (c99_predecl_fn(nm) || c99_seen_has(nm))
+            continue;
+        fprintf(f, "uint64_t %s(uint64_t, ...);\n", nm);
+    }
+}
+
 /* 按类型宽度从内存读；浮点按位模式原样搬。
  *
  * 有符号窄类型必须走**符号扩展**的载入助手（c6_ld1s/2s/4s），不能一律零扩：
@@ -270,6 +369,8 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
             if (fi != 0xffffffffu && fi < C99_NFN) {
                 snprintf(C99_FNNAME[fi], sizeof(C99_FNNAME[0]), "%s", nm);
                 C99_FNNP[fi] = f->is_async_body ? 3 : f->nparams;
+                C99_FNSTAT[fi] =
+                    (c99_fn_qual(func_sym)[0] == 's') ? 1 : 0;
             }
         } else {
             if (slot < C99_SEEN_MAX) {
@@ -283,6 +384,8 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
                 /* C99 async 帧：任务体 ABI 固定是 (task, frame, resume) 三个字，
                  * IR 里 nparams=0（形参从 env 块取），前向声明必须按 3 个发。 */
                 C99_FNNP[C99_NFN] = f->is_async_body ? 3 : f->nparams;
+                C99_FNSTAT[C99_NFN] =
+                    (c99_fn_qual(func_sym)[0] == 's') ? 1 : 0;
                 if (slot < C99_SEEN_MAX)
                     C99_SEEN_FI[slot] = C99_NFN;
                 C99_NFN++;
@@ -297,13 +400,16 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
      * 而真变参函数在 wasm 里签名不同，混用会 "function signature mismatch"。
      * c6c_vfmt/vsscanf 是仅有的两个真用 va_arg 的函数，且只被直接调用，
      * 保留它们的变参签名；其余一律 8 个定参（实测最多 7 个实参）。 */
+    {
+        const char *qual = c99_fn_qual(func_sym);
+
     if (f->is_async_body) {
         /* C99 async 帧：帧区在任务块里，由运行时通过 p1 传进来；不能用栈上的
          * FR[]，也不能 memset（恢复调用会带着上次挂起时的帧回来）。序言按
          * 和 x64 相同的槽表落 task/frame/resume，resume != 0 直接去末尾的
          * 恢复分发（标签号 = f->async_dispatch，由 parse_const 补在体尾）。 */
-        fprintf(out, "uint64_t %s(uint64_t p0, uint64_t p1, uint64_t p2, ...)\n{\n",
-                nm);
+        fprintf(out, "%suint64_t %s(uint64_t p0, uint64_t p1, uint64_t p2, ...)\n{\n",
+                qual, nm);
         fprintf(out, "  unsigned char *rbp = (unsigned char*)(uintptr_t)p1;\n");
         fprintf(out, "  c6_st8(rbp + (int)-16, p0);\n");
         fprintf(out, "  c6_st8(rbp + (int)-32, p1);\n");
@@ -318,7 +424,7 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
         for (k = f->nparams; k < C99_WASM_NARGS; k++)
             fprintf(out, "  (void)p%u;\n", k);
     } else {
-        fprintf(out, "uint64_t %s(", nm);
+        fprintf(out, "%suint64_t %s(", qual, nm);
         for (k = 0; k < f->nparams; k++)
             fprintf(out, "%suint64_t p%u", k ? ", " : "", k);
         if (f->nparams == 0)
@@ -349,6 +455,7 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
             fprintf(out, "  va_start(ap, p%u);\n", f->nparams - 1);
         else
             fprintf(out, "  va_start(ap, 0);\n");
+    }
     }
     }
 
@@ -412,6 +519,7 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
                     goto c99_addr_tail;
                 }
                 c99_sym(o->imm, sn, sizeof(sn));
+                c99_ext_add_sym(o->imm);
                 fprintf(out, "  R(%u) = (uint64_t)(uintptr_t)&%s", o->dst, sn);
                 if (add)
                     fprintf(out, " + (uint64_t)(int64_t)%lld", (long long)add);
@@ -578,6 +686,7 @@ c99_addr_tail:
             }
             if (o->op == IR_CALL) {
                 c99_sym(o->imm, sn, sizeof(sn));
+                c99_ext_add_sym(o->imm);
                 /* 函数是流式发出去的，调用点可能在前——块作用域里补一条
                  * 老式声明（无原型）就够了，链接期再对上真正的定义。 */
                 if (c99_wasm_mode() && !c99_real_variadic(sn))
@@ -737,7 +846,16 @@ static void c99_blobs(void)
 
         fprintf(C99_OUT, "uint64_t s_%s(uint64_t, ...);\n", b->name);
         for (; t && t[j] && k + 8 < sizeof(line); j++)
-            if (t[j] == '_' && t[j + 1] == '_' && t[j + 2] == 'c' && t[j + 3] == '6'
+            if (C6C_OBJ_OUT && t[j] == '.' && t[j + 1] == 'g' && t[j + 2] == 'l'
+                && t[j + 3] == 'o' && t[j + 4] == 'b' && t[j + 5] == 'l') {
+                /* 逐 TU C99：每个 .o 都带一份跳板，降成 weak 免得重复定义。 */
+                line[k++] = '.';
+                line[k++] = 'w';
+                line[k++] = 'e';
+                line[k++] = 'a';
+                line[k++] = 'k';
+                j += 5;
+            } else if (t[j] == '_' && t[j + 1] == '_' && t[j + 2] == 'c' && t[j + 3] == '6'
                 && t[j + 4] == '_') {
                 line[k++] = 's';
                 line[k++] = '_';
