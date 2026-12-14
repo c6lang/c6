@@ -20,6 +20,11 @@ typedef struct ModEnt {
 static ModEnt MODS[MOD_MAX];
 static u32 NMOD;
 static u32 FILE_MOD[MOD_FILE_MAX];
+/* `module x;` 那条声明在本文件里的偏移 + 1（0 = 还没登记）。同一个 .c6 在
+ * 进程里只有一份文件身份（src.c6 的 src_c6_cache_add），被 import 多次时会
+ * 再看到同一条声明：名字相同、偏移也相同就不是"文件里写了两次"（真写两次
+ * 偏移不同，tests/errors/module.c6 的 MODDUP 仍然报错）。 */
+static u32 FILE_MOD_OFF[MOD_FILE_MAX];
 static u32 MOD_IMP[MOD_IMP_MAX];
 static u32 NMODIMP;
 /* 这个模块是被**声明**出来的（文件里写了 `module a.b;`），不是只被 import
@@ -66,10 +71,13 @@ static u32 mod_intern(const char *dotted)
     return NMOD;
 }
 
-static void mod_set_file(u32 file_id, u32 mod1)
+/* `decl_off1` = 声明 token 的偏移 + 1（0 保留给"没声明过"）。 */
+static void mod_set_file(u32 file_id, u32 mod1, u32 decl_off1)
 {
-    if (file_id < MOD_FILE_MAX)
+    if (file_id < MOD_FILE_MAX) {
         FILE_MOD[file_id] = mod1;
+        FILE_MOD_OFF[file_id] = decl_off1;
+    }
     if (mod1 >= 1 && mod1 <= NMOD)
         MOD_DECL[mod1 - 1] = 1;
 }
@@ -77,6 +85,12 @@ static void mod_set_file(u32 file_id, u32 mod1)
 static u32 mod_of_file(u32 file_id)
 {
     return file_id < MOD_FILE_MAX ? FILE_MOD[file_id] : 0;
+}
+
+/* 该文件 `module` 声明的偏移 + 1；0 = 没登记（或文件 id 超界） */
+static u32 mod_decl_off(u32 file_id)
+{
+    return file_id < MOD_FILE_MAX ? FILE_MOD_OFF[file_id] : 0;
 }
 
 /* 模块名的改写前缀；没有模块的文件是空串 */

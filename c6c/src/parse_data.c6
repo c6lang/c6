@@ -1418,6 +1418,7 @@ static void pa_parse_tu(void)
             char mnm[200] = {0};
             u32 ml = 0;
             u16 mfile = pa_cur()->file;   /* CUR_FILE 在解析期是 NULL，用 token 的 */
+            u32 moff = pa_cur()->off + 1;  /* 0 留给"没登记"，见 mod.c6 */
 
             pa_advance();
             pa_advance();
@@ -1438,12 +1439,23 @@ static void pa_parse_tu(void)
             pa_expect_ch(')');
             (void)pa_accept_ch(';');
             if (ml) {
-                if (mod_of_file((u32)mfile))
-                    pa_error("module '%s' already declared in this file", mnm);
-                else if (any_decl && decl_file == mfile)
+                u32 prev = mod_of_file((u32)mfile);
+
+                if (prev) {
+                    /* 同一个 .c6 只有一份文件身份（src.c6），被 import 多次、
+                     * 或在 M_CHECK 里既是根文件又被别人 import 时，同一条
+                     * `module` 声明会被再看到一次：名字和偏移都一样就放过。
+                     * 真在同一文件里写两条（偏移不同）仍然报错。 */
+                    const char *prevp = mod_path(prev);
+
+                    if (!(prevp && strcmp(prevp, mnm) == 0
+                          && mod_decl_off((u32)mfile) == moff))
+                        pa_error("module '%s' already declared in this file", mnm);
+                } else if (any_decl && decl_file == mfile) {
                     pa_error("'module' must be the first declaration in the file");
-                else
-                    mod_set_file((u32)mfile, mod_intern(mnm));
+                } else {
+                    mod_set_file((u32)mfile, mod_intern(mnm), moff);
+                }
             }
             continue;
         }

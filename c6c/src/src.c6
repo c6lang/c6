@@ -350,38 +350,48 @@ static void src_trigraphs(char *p, size_t *size)
 /* 定义在文件后面（src_synthetic），这里先声明：src_load 对字符设备要用的上。 */
 static SrcFile *src_synthetic(const char *name, const char *text);
 
-/* CTU 模式的 .c6 缓存（缺陷 B）。
+/* `.c6` 按路径的缓存：同一个 .c6 在**进程里只建一个 SrcFile**。
  *
  * `.c6` 的 module/import 改写产物是 malloc 的（owned=1），src_new 故意不把它
  * 塞进 SRC_PATH_BUCKET（那张表只收磁盘文件），于是同一个模块被 import 14 次
- * 就会有 14 个 SrcFile —— pragma_once 的 included 标志各自为政，去重失效。
- * CTU 模式下补一张按（规范化）路径的缓存：同一个 .c6 在进程里只建一个
- * SrcFile，include-once 才有文件身份。其它模式不走这张表，行为不变。 */
-#define SRC_CTU_BUCKETS 1024
-static SrcFile *SRC_CTU_BUCKET[SRC_CTU_BUCKETS];
+ * 就会有 14 个 SrcFile —— 文件 id 数的是"展开次数"而不是"文件数"。
+ *
+ * 为什么所有模式都要这张表（以前只有 CTU 模式走它）：文件 id 落在 u16 里，
+ * 而 FILES.by_id / FILE_MOD / C6K_CLASS 三张表按 8192 项开。一个进程里同时
+ * 编多个 TU（`c6c -o a.out x.c6 y.c6 …`、M_CHECK 把所有源文件压进同一个预处理
+ * 栈）时，每个 TU 都要把 import 链重展开一遍，累加很容易冲过 8192：
+ * mod_of_file() 对超界 id 一律返回 0，`enum Error` 的号段基址就算成 0、成员
+ * 登记成裸值，于是报一堆假的 "redeclaration of 'INVAL'"（airouter 22 个源
+ * 文件 `c6c check` 就是这么红的），诊断的文件/行号也回落到 FILES.head。
+ *
+ * 共享文件身份**不改变展开语义**：pragma_once 仍然只在 CTU 模式预置，别的
+ * 模式该展开几次还是几次（只是复用同一个 SrcFile）；模块登记那边按
+ * （模块名，声明偏移）容忍同一条声明被再看到，见 parse_data.c6。 */
+#define SRC_C6_BUCKETS 1024
+static SrcFile *SRC_C6_BUCKET[SRC_C6_BUCKETS];
 
-static SrcFile *src_ctu_cached(const char *path)
+static SrcFile *src_c6_cached(const char *path)
 {
     u32 ph = src_path_hash(path);
-    u32 h = ph & (SRC_CTU_BUCKETS - 1);
+    u32 h = ph & (SRC_C6_BUCKETS - 1);
     SrcFile *f = NULL;
 
-    for (f = SRC_CTU_BUCKET[h]; f; f = f->hash_next)
+    for (f = SRC_C6_BUCKET[h]; f; f = f->hash_next)
         if (f->path_hash == ph && strcmp(f->path, path) == 0)
             return f;
     return NULL;
 }
 
-static void src_ctu_cache_add(SrcFile *f)
+static void src_c6_cache_add(SrcFile *f)
 {
     u32 h = 0;
 
     if (!f || !f->path)
         return;
     f->path_hash = src_path_hash(f->path);
-    h = f->path_hash & (SRC_CTU_BUCKETS - 1);
-    f->hash_next = SRC_CTU_BUCKET[h];
-    SRC_CTU_BUCKET[h] = f;
+    h = f->path_hash & (SRC_C6_BUCKETS - 1);
+    f->hash_next = SRC_C6_BUCKET[h];
+    SRC_C6_BUCKET[h] = f;
 }
 
 static SrcFile *src_load(const char *path)
@@ -390,9 +400,10 @@ static SrcFile *src_load(const char *path)
     struct stat st = {0};
     char *p = NULL;
 
-    /* CTU：同一个 .c6 只建一个 SrcFile（include-once 的文件身份） */
-    if (ctu_mode()) {
-        SrcFile *cf = src_ctu_cached(path);
+    /* 同一个 .c6 只建一个 SrcFile：id 是文件身份，不是展开身份。
+     * 命中就不必再读盘/再改写（内容在进程里不会变）。 */
+    {
+        SrcFile *cf = src_c6_cached(path);
 
         if (cf)
             return cf;
@@ -471,10 +482,10 @@ static SrcFile *src_load(const char *path)
                  * 重复展开（rtos-c6 的 TLS TU 里 enum Limits 出现过 14 份）。
                  * CTU 模式下给每个 .c6 预置 pragma_once，复用 pp 的 included
                  * 判定 = 每个模块文件每个 TU 只展开一次。其它模式一个字节不动。 */
-                if (ctu_mode()) {
+                if (ctu_mode())
                     nf->pragma_once = 1;
-                    src_ctu_cache_add(nf);
-                }
+                /* 所有模式都把 .c6 的身份记进缓存（上面 src_load 开头查它）。 */
+                src_c6_cache_add(nf);
                 return nf;
             }
         }
@@ -485,7 +496,7 @@ static SrcFile *src_load(const char *path)
 
             /* 空 .c6 / 没有 module 行而走快路的 .c6，同样要 include-once。
              * 这种是 owned=0，src_new 已经把它放进 SRC_PATH_BUCKET，
-             * already_loaded 会复用同一个 SrcFile，不用再进 CTU 缓存
+             * already_loaded 会复用同一个 SrcFile，不用再进 .c6 缓存
              * （两张表共用 hash_next，不能重复挂）。 */
             if (is_c6 && ctu_mode())
                 nf->pragma_once = 1;
