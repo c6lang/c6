@@ -1090,22 +1090,32 @@ static long c6c_co2_align(long n)
 }
 
 /* 任务块：[C6Co][pad][task][pad][frame]，一次分配。freelist 里挑一块够大的
- * 复用（同一个 async 函数的块一样大，命中的总是表头）。 */
+ * 复用：选**恰好够用的最小块**（best fit）。为什么不用 first fit：小任务的
+ * 块会抢走大任务的块，下一轮大任务又得重新 malloc；按首次分配的大小选块，
+ * 同尺寸的热任务才能稳定命中同一批块。 */
 static C6Co *c6c_co2_block(long need)
 {
     C6Co **pp = &C6_CO2_FREE;
+    C6Co **bestp = 0;
+    C6Co *best = 0;
+    C6Co *c = 0;
 
     while (*pp) {
-        C6Co *c = *pp;
-
-        if (c->bsize >= need) {
-            *pp = c->fnext;
-            c->fnext = 0;
-            return c;
+        if ((*pp)->bsize >= need && (!best || (*pp)->bsize < best->bsize)) {
+            best = *pp;
+            bestp = pp;
         }
-        pp = &c->fnext;
+        pp = &(*pp)->fnext;
     }
-    return (C6Co *)malloc(need);
+    if (best) {
+        *bestp = best->fnext;
+        best->fnext = 0;
+        return best;
+    }
+    c = (C6Co *)malloc(need);
+    if (c)
+        c->bsize = need;        /* 新块的真实容量只在首次分配时钉死 */
+    return c;
 }
 
 static void c6c_co2_recycle(C6Co *c)
@@ -1761,6 +1771,14 @@ static void c6c_co2_destroy(void *task)
     c6c_co2_wait_del(c);
     c->state = 3;
     c->task = 0;                /* 让 __co 反查立刻失效 */
+    /* env 是编译器 wrapper 用 malloc 建的实参块（无参时是 NULL），所有权
+     * 在任务：销毁（含 abort / detached 回收）时必须还回堆。清 0 保证重复
+     * 销毁或回收后不会二次释放。err_msg 是错误生产者的消息指针（多为静态
+     * 字面量），不归任务所有，不能 free。 */
+    if (c->arg) {
+        free(c->arg);
+        c->arg = 0;
+    }
     c6c_co2_recycle(c);
 }
 
@@ -1906,6 +1924,7 @@ static void *c6c_co2_new(void *body, long tsize, long fsz, void *env,
 {
     long co_sz = c6c_co2_align((long)sizeof(C6Co));
     long need = 0;
+    long cap = 0;
     C6Co *c = 0;
     char *task = 0;
     char *fbase = 0;
@@ -1920,8 +1939,11 @@ static void *c6c_co2_new(void *body, long tsize, long fsz, void *env,
     c = c6c_co2_block(need);
     if (!c)
         return 0;
+    /* 复用块的真实容量可能大于 need：先存下来，memset 后再恢复。容量只增
+     * 不减，否则这块被小任务用过之后大任务就再也认不出它，只能反复 malloc。 */
+    cap = c->bsize;
     memset(c, 0, need);         /* 复用块里可能留着上一个任务的内容 */
-    c->bsize = need;
+    c->bsize = cap;
     c->v2 = C6_CO2_MAGIC;
     c->fn3 = (long (*)(void *, void *, long))body;
     c->arg = env;
