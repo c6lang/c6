@@ -1,0 +1,162 @@
+/* stdlex.c6 —— 把 std/analysis/lex.c6 按「宿主 C 口径」并进 c6c 单 TU
+ *                （移植期脚手架：--lex-dump，AST 后端搬完后整段摘掉）
+ *
+ * 为什么需要这一层：
+ *   最终形态是 `c6c --emit-c` 直出人可读 C99、只留一个程序，所以
+ *   std/analysis/{lex,pp,ast,parse,emitc,cfg}.c6 必须进 c6c 本体，不能
+ *   fork/exec 调 c6c99。而 c6c 的 stage0 是**宿主 C 编译器把单个 TU 直接编
+ *   出来**（cmake/C6CBuild.cmake:26-35；C6_ENABLE_TCC=OFF 时就是
+ *   `${CC} -x c -O2 c6c/src/c6c.c6`），宿主 cc 不认 `module` / `import` /
+ *   `char[:]` / `test` 块。前人已实测：直接 append 进 c6c.c6 → 2,177~2,592
+ *   条 gcc error（module 声明、切片复合字面量、test 语法三类）。
+ *
+ * 本文件就是那三类差异的**宿主侧替身**：定义 C6C_STD_C，给出与 c6 的 char[:]
+ * 字段名一致（data/len）的 LxSlice、以及 std.text.str 的 Str 的同形替身，然后
+ * 文本 include std 那份 lex.c6。lex.c6 内部靠 `#ifdef C6C_STD_C` 分口径，
+ * 词法行为（token 种类、行列号、三字符组与 pp-token 前缀语义）一份没改。
+ *
+ * 后续批次照抄这份配方：
+ *   1. 在 pp.c6 / ast.c6 / parse.c6 / emitc.c6 / cfg.c6 里各自加 C6C_STD_C 分支
+ *      （module/import 段、切片写法、test 段、撞 c6c 符号的名字）；
+ *   2. 在这里按依赖顺序追加 `#include "../../std/analysis/<x>.c6"`；
+ *   3. 新撞出来的 c6c 重名 → 在**该模块自己的 C 分支**里 alias 加 LX_ 前缀，
+ *      文件末尾 #undef 还回去；不去改 c6c 既有符号（旧 c99.c6 迟早整体删）。
+ *
+ * 排位：必须在 main.c6 之前（main.c6 的 --lex-dump 分支调本文件的
+ * std_lex_dump），且在任何用到 LxSlice/Str 替身的 std 模块之前。
+ */
+
+/* c6 的 char[:] 在内存里就是 { 指针, 长度 }；宿主 C 里用同字段名的结构体顶替，
+ * 所以 `x.s.data` / `x.s.len` 两套口径写出来一模一样。
+ * Str 是它的一层包装（std/text/str.c6 的 `struct Str { char[:] s; }`）；
+ * lex.c6 只读 `.s`，不调 Str 上的方法，所以这个替身够用。 */
+typedef struct LxSlice {
+    char *data;
+    int len;
+} LxSlice;
+
+typedef struct LxStr {
+    LxSlice s;
+} LxStr;
+
+#define C6C_STD_C 1
+#define Str  LxStr
+#define LXS(d, n) ((LxSlice){ (char *)(d), (int)(n) })
+
+/* ---- 撞名对齐：整组 std 模块共用一套别名，include 完一起 #undef ----
+ *
+ * std.analysis.lex 的 TK_* 枚举常量与 c6c/src/lex.c6 的匿名枚举同名**不同值**
+ * （c6c 那份没有 TK_KEYWORD / TK_FLOAT，序号整体错位一位）：单 TU 里两份定义
+ * 直接撞；而且后并入的 std/analysis/parse.c6 也写 `TK_IDENT`。所以别名必须放在
+ * **桥上**、覆盖整组 include，而不是放在某个 std 文件里（放在 std 文件里、出了
+ * 那个文件就 #undef，后面的 std 模块会静默落回 c6c 自己的同名常量，值还不一样
+ * —— 是最难查的一类错）。
+ *
+ * 后续批次（pp/ast/parse/emitc/cfg）照这里加：新撞出来的名字在本段追加
+ * `#define 旧名 LX_旧名`，并在下面的 #undef 清单里同步；std 文件里不写别名。
+ * 已实测的其余撞名（本批不改，留给对应批次）：parse.c6 的 Sym / ty_int /
+ * ty_ptr / ty_slice / ty_array / ty_func / ty_float + TY_* 枚举常量 10 个、
+ * mem.c6 的 Arena、path.c6 的 path_join、types.c6 的 i64/u64（与 c6c.c6 顶部
+ * stdint 版**不同型**：unsigned long long vs unsigned long → 硬错）。 */
+#define TK_EOF     LX_TK_EOF
+#define TK_IDENT   LX_TK_IDENT
+#define TK_KEYWORD LX_TK_KEYWORD
+#define TK_NUM     LX_TK_NUM
+#define TK_FLOAT   LX_TK_FLOAT
+#define TK_STR     LX_TK_STR
+#define TK_CHAR    LX_TK_CHAR
+#define TK_PUNCT   LX_TK_PUNCT
+
+#include "../../std/analysis/lex.c6"
+
+/* ---- --lex-dump：进程内调用上面这份词法器（移植期脚手架） ----
+ *
+ * 用法：c6c --lex-dump FILE ...      每个文件一段，token 一行。
+ * 输出格式与 std 侧参考程序（`import std.analysis.lex` 编出来的 dumper）
+ * 逐字节一致，便于 diff 证明「搬进口径 = 模块口径」。
+ * 每行：kind kw line col base uns nlong ival len<TAB>token原文
+ * 尾部：`# nerr=<词法错误数> tokens=<token 数>`（EOF 也算一个 token）。
+ */
+static int std_lex_dump(int argc, char **argv, int at)
+{
+    int i = 0;
+    int bad = 0;
+
+    for (i = at + 1; i < argc; i++) {
+        const char *path = argv[i];
+        FILE *f = NULL;
+        long sz = 0;
+        char *buf = NULL;
+        Str src = { LXS(0, 0) };
+        Lexer lx = {0};
+        Token t = {0};
+        long nt = 0;
+
+        if (strcmp(path, "--") == 0)
+            continue;
+        f = fopen(path, "rb");
+        if (!f) {
+            fprintf(stderr, "c6c: --lex-dump: 打不开 %s\n", path);
+            bad = 1;
+            continue;
+        }
+        if (fseek(f, 0, SEEK_END) != 0) {
+            fclose(f);
+            fprintf(stderr, "c6c: --lex-dump: 读不了 %s\n", path);
+            bad = 1;
+            continue;
+        }
+        sz = ftell(f);
+        if (sz < 0)
+            sz = 0;
+        fseek(f, 0, SEEK_SET);
+        buf = (char *)malloc((size_t)sz + 1);
+        if (!buf) {
+            fclose(f);
+            fprintf(stderr, "c6c: --lex-dump: 内存不够（%s）\n", path);
+            return 1;
+        }
+        if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+            free(buf);
+            fclose(f);
+            fprintf(stderr, "c6c: --lex-dump: 读坏 %s\n", path);
+            bad = 1;
+            continue;
+        }
+        fclose(f);
+        buf[sz] = 0;
+        src = (Str){ LXS(buf, (int)sz) };
+        printf("# file %s size=%ld\n", path, sz);
+        lx = lx_open(src);
+        for (;;) {
+            t = lx_next(&lx);
+            printf("%d %d %d %d %d %d %d %lld %d\t%.*s\n",
+                   t.kind, t.kw, t.line, t.col, t.base, t.uns, t.nlong,
+                   (long long)t.ival, t.text.s.len,
+                   t.text.s.len, t.text.s.data ? t.text.s.data : "");
+            nt++;
+            if (t.kind == TK_EOF)
+                break;
+        }
+        printf("# nerr=%d tokens=%ld\n", lx.nerr, nt);
+        free(buf);
+    }
+    return bad ? 1 : 0;
+}
+
+/* 替身与对齐宏只服务于上面这组 std 模块的并入，用完就还：本文件之后还要
+ * include main.c6 / ctu.c6 / embed.c6，它们用的 TK_* 是 c6c 自己那套值。
+ * 后续批次把 pp/ast/parse/emitc/cfg 依次 include 进来时，#undef 必须留在
+ * **整组**的最后（不是每个模块后面），否则组内后一个模块的 TK_ 系列、ty_ 系列、
+ * Sym 这些名字会指回 c6c 的同名符号。 */
+#undef Str
+#undef LXS
+#undef TK_EOF
+#undef TK_IDENT
+#undef TK_KEYWORD
+#undef TK_NUM
+#undef TK_FLOAT
+#undef TK_STR
+#undef TK_CHAR
+#undef TK_PUNCT
+#undef C6C_STD_C
