@@ -4,8 +4,9 @@
 # 口径：
 #   * 不设 C6_STDUB，并且从临时 cwd 启动（cwd 下没有 build/stdub，PATH 只有
 #     /usr/bin:/bin），验证 c6c 靠 <c6c 同目录>/stdub 找到随构建产出的 stdub；
-#   * 16 类检查（DIV0/INTMIN/OVFL/SHIFT/OOB/NULL/UAF/DFREE/ESCAPE/UNINIT/
-#     VLA/OVERLAP/NULLARG/BADFREE/RACE/UNAUDITED）各有正例命中对应 [UB-XXX]，
+#   * 22 类检查（DIV0/INTMIN/OVFL/SHIFT/OOB/NULL/UAF/DFREE/ESCAPE/UNINIT/
+#     VLA/OVERLAP/NULLARG/BADFREE/RACE/ALIGN/STRICTALIAS/PTRARITH/PTRCMP/
+#     NULLCALL/CALLTYPE/UNAUDITED）各有正例命中对应 [UB-XXX]，
 #     UNAUDITED 用 -S，RACE/UNINIT 用 -W 让「可能」也算失败；
 #   * 负例不误报；两档置信度（一定/可能）、Fix 两行（修法/代码）；
 #   * `/// c6ub-ignore` / `/// c6ub-proven` 抑制；
@@ -51,7 +52,7 @@ run_c6c() {
     ) >"$OUT" 2>&1
 }
 
-# ---- 正例：16 类检查各一份最小触发源 ----
+# ---- 正例：22 类检查各一份最小触发源 ----
 cat >div0.c6 <<'EOF'
 int f(int a) { return a / 0; }
 EOF
@@ -121,6 +122,53 @@ void f(void) {
     thread_spawn(worker, &counter);
 }
 EOF
+cat >align.c6 <<'EOF'
+int f(void) {
+    char b[8] = { 0 };
+    int *p = (int *)(b + 1);
+    return *p;
+}
+EOF
+cat >strictalias.c6 <<'EOF'
+int f(void) {
+    int x = 1;
+    float *p = (float *)&x;
+    return (int)*p;
+}
+EOF
+cat >ptrarith.c6 <<'EOF'
+int f(void) {
+    int a[4] = { 0 };
+    int *p = a + 5;
+    return *p;
+}
+EOF
+cat >ptrcmp.c6 <<'EOF'
+int f(void) {
+    int x = 0;
+    int y = 0;
+    return &x < &y;
+}
+EOF
+cat >nullcall.c6 <<'EOF'
+void f(void) {
+    void (*fp)(void) = 0;
+    fp();
+}
+EOF
+cat >calltype.c6 <<'EOF'
+int add(int a, int b) { return a + b; }
+int f(void) {
+    int (*fp)(int) = add;
+    return fp(1);
+}
+EOF
+cat >auditnew.c6 <<'EOF'
+int use(int (*fp)(int), int *p, int *q) {
+    int x = p < q;
+    return fp(x);
+}
+EOF
 cat >unaudited.c6 <<'EOF'
 int pick(int *p, int i) { return p[i]; }
 EOF
@@ -150,6 +198,12 @@ for item in \
     "nullarg.c6 UB-NULLARG 一定" \
     "badfree.c6 UB-BADFREE 一定" \
     "race.c6 UB-RACE 可能" \
+    "align.c6 UB-ALIGN 一定" \
+    "strictalias.c6 UB-STRICTALIAS 一定" \
+    "ptrarith.c6 UB-PTRARITH 一定" \
+    "ptrcmp.c6 UB-PTRCMP 一定" \
+    "nullcall.c6 UB-NULLCALL 一定" \
+    "calltype.c6 UB-CALLTYPE 一定" \
     "unaudited.c6 UB-UNAUDITED 可能"
 do
     set -- $item
@@ -199,6 +253,28 @@ if [ "$rc" = 0 ] && ! grep -q '\[UB-' "$OUT"; then
     ok "负例：-S 下能证明的安全访问不报 UNAUDITED"
 else
     bad "负例：-S 下能证明的安全访问不报 UNAUDITED" "rc=$rc"
+fi
+cat >newsafe.c6 <<'EOF'
+int add(int a, int b) { return a + b; }
+int f(void) {
+    int a[4] = { 1, 2, 3, 4 };
+    int *p = malloc(16);
+    int (*fp)(int, int) = add;
+    int x = 0;
+    p[0] = 1;
+    if (p)
+        x = p[0] + (int)(&a[0] < &a[3]) + fp(a[0], a[1]);
+    free(p);
+    p = 0;
+    return x;
+}
+EOF
+run_c6c -W newsafe.c6
+rc=$?
+if [ "$rc" = 0 ] && ! grep -q '\[UB-' "$OUT" && grep -q '0 条发现' "$OUT"; then
+    ok "负例：对齐/别名/指针关系/函数指针的安全写法不误报"
+else
+    bad "负例：对齐/别名/指针关系/函数指针的安全写法不误报" "rc=$rc"
 fi
 
 # ---- 两档置信度与 -q / -W / -S / -n ----
@@ -315,6 +391,29 @@ if [ "$rc" = 1 ] && [ "$n" = 1 ] && ! grep -q 'proven.c6:2:' "$OUT" &&
     ok "/// c6ub-proven 只放过标注行，未标注行仍报"
 else
     bad "/// c6ub-proven 只放过标注行，未标注行仍报" "rc=$rc，命中 $n 条"
+fi
+cat >ign_align.c6 <<'EOF'
+int f(void) {
+    char b[8] = { 0 };
+    int *p = (int *)(b + 1);
+    return *p;   /// c6ub-ignore UB-ALIGN
+}
+EOF
+run_c6c ign_align.c6
+rc=$?
+if [ "$rc" = 0 ] && ! grep -q '\[UB-ALIGN\]' "$OUT" &&
+    grep -q '压掉 1 条' "$OUT"; then
+    ok "/// c6ub-ignore UB-ALIGN 压掉新检查"
+else
+    bad "/// c6ub-ignore UB-ALIGN 压掉新检查" "rc=$rc"
+fi
+run_c6c -S auditnew.c6
+rc=$?
+if [ "$rc" = 1 ] && grep -q '\[UB-UNAUDITED\]' "$OUT" &&
+    grep -q '指针关系' "$OUT" && grep -q '函数指针' "$OUT"; then
+    ok "-S 审计覆盖新访问类型（指针比较/函数指针调用）"
+else
+    bad "-S 审计覆盖新访问类型（指针比较/函数指针调用）" "rc=$rc"
 fi
 
 # ---- 出错路径：无文件 / 读不了 / 语法错 / 目录递归 ----

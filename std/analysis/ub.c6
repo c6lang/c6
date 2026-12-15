@@ -37,6 +37,12 @@
  * | UB-OVERLAP | `memcpy` 源与目标同一个对象 | 一定 |
  * | UB-NULLARG | `memcpy`/`memset` 传常量 0 指针 | 一定 |
  * | UB-BADFREE | `free(&局部变量)`：释放的不是堆指针 | 一定 |
+ * | UB-ALIGN | 解引用/成员/下标/实参指向未对齐地址 | 一定/可能 |
+ * | UB-STRICTALIAS | 左值类型与对象有效类型不兼容（C99 6.5p7） | 一定/可能 |
+ * | UB-PTRARITH | 指针算术越出对象（含 one-past-end 解引用、空指针算术） | 一定/可能 |
+ * | UB-PTRCMP | 不同对象的指针关系比较 / 相减（`== !=` 安全） | 一定/可能 |
+ * | UB-NULLCALL | 调用空函数指针（常量 0 / 赋过 0 的变量） | 一定/可能 |
+ * | UB-CALLTYPE | 函数指针签名与目标函数不兼容 | 一定/可能 |
  *
  * 抑制：在出问题的行（或上一行）写 `/// c6ub-ignore`，那一行的所有发现都跳过；
  * 写 `/// c6ub-ignore UB-OOB` 只跳过这一个检查。被压掉的条数在
@@ -49,7 +55,13 @@
  *   - 守卫：`if (p)` / `p && …` / `!p || …` / `if (!p) return;` 之后 p 视为非空，
  *     分支汇合时两边状态不一致就退回「未知」，不硬报；
  *   - 字符串：`strcpy(dst, "字面量")` 长度算得出来就判 dst 装不装得下；
- *   - 指针算术：`*(a + k)` 等价于 `a[k]`，一起判越界。
+ *   - 指针算术：`*(a + k)` 等价于 `a[k]`，一起判越界；`p + k` 记偏移，
+ *     后续解引用/下标/相减/比较都按同一对象边界判；
+ *   - 对齐/严格别名：整数强转、`&packed_field`、`(T*)(char*+odd)`、切片/数组元素、
+ *     malloc 基址（max_align_t）和结构体字段偏移都进地址对齐抽象；有效类型取
+ *     points-to 根（变量声明 / 堆分配点 / 字段 / 返回类型）；
+ *   - 函数指针：空目标、签名不兼容（返回类型/参数/变参/fallible）与实参对齐；
+ *     目标未知时在 `-S` 下进 `UB-UNAUDITED`，不静默。
  *
  * 已知边界（文档里也写了）：跨函数只有「释放了哪个参数」这一种摘要，不做全程序
  * 数据流、不认 `realloc` 之后的旧指针、堆块大小只认常量长度；位宽靠类型名认
@@ -86,6 +98,12 @@ enum UbCheck {
     UB_NULL_ARG,
     UB_FREE_NONHEAP,
     UB_RACE,
+    UB_ALIGN,                /* 未对齐的指针访问（C99 6.3.2.3 / 6.5.3.2） */
+    UB_STRICT_ALIAS,         /* 严格别名违规（C99 6.5p7） */
+    UB_PTR_ARITH,            /* 指针算术越出对象 / 空指针算术 */
+    UB_PTR_CMP,              /* 不同对象的指针关系比较 / 相减 */
+    UB_NULL_CALL,            /* 调用空函数指针 */
+    UB_CALL_TYPE,            /* 函数指针类型不兼容调用 */
     UB_UNAUDITED,            /* 说不准的访问：审计模式下逐条报 */
 };
 
@@ -101,6 +119,7 @@ enum FixShape {
     FIX_REPLACE,             /* 换一个值 / 换一个函数 */
     FIX_GUARD,               /* 加一句判断 */
     FIX_NOTE,                /* 改结构（换调用约定、删掉某行） */
+    FIX_CAST,                /* 改类型 / 加对齐转换 / 换字节拷贝 */
 };
 
 /* ---- 记录 ---- */
@@ -192,6 +211,15 @@ struct Var {
     int ral_line;            /* p 在 realloc 之前的行号 */
     int tainted;             /* 被「说不准」的跨函数作用污染：这一处不能算已证明 */
     int rebound;             /* 本槽被重新指向新对象：它对「原对象」的作用不算数 */
+    /* 指针值的地址对齐来源（UB-ALIGN）：
+     *   al_state = 0 未知；
+     *   al_state = 1 精确：基址对齐 al_base 字节 + 字节偏移 al_off；
+     *   al_state = 2 区间：对齐在 al_lo..al_hi（合流后的「可能」）。 */
+    int al_state;
+    int al_base;
+    i64 al_off;
+    int al_lo;
+    int al_hi;
     Var *next;
 };
 
@@ -344,6 +372,7 @@ struct Ctx {
     int ret_state;           /* 摘要模式：返回指针的出口状态 */
     int ret_conf;            /* 上者的置信度（join 降级） */
     int ret_has;             /* 摘要模式：确实看到过返回指针的 return */
+    AstExpr *last_audit;     /* 同一访问点只报一次 UB-UNAUDITED（避免重复计数） */
 };
 
 /* ---- 前向声明 ---- */
@@ -369,6 +398,8 @@ static void ipa_opaque(Ctx *c, AstExpr *call, int taint);
 static int try_inline(Ctx *c, AstExpr *n, Str name);
 static int ub_cfg_func(Ctx *c, Func *f);
 static void join_state_val(int sa, int ca, int sb, int cb, int *so, int *co);
+static void chk_deref_bounds(Ctx *c, AstExpr *ptr, AstExpr *site);
+static void chk_ptr_bin(Ctx *c, AstExpr *n);
 
 /* ---- 字符串小工具（全部落在 Arena 上，不释放） ---- */
 
@@ -865,6 +896,12 @@ const char *ub_check_name(int check)
     case UB_NULL_ARG: return "UB-NULLARG";
     case UB_FREE_NONHEAP: return "UB-BADFREE";
     case UB_RACE: return "UB-RACE";
+    case UB_ALIGN: return "UB-ALIGN";
+    case UB_STRICT_ALIAS: return "UB-STRICTALIAS";
+    case UB_PTR_ARITH: return "UB-PTRARITH";
+    case UB_PTR_CMP: return "UB-PTRCMP";
+    case UB_NULL_CALL: return "UB-NULLCALL";
+    case UB_CALL_TYPE: return "UB-CALLTYPE";
     case UB_UNAUDITED: return "UB-UNAUDITED";
     default: return "UB-?";
     }
@@ -888,6 +925,12 @@ const char *ub_check_title(int check)
     case UB_NULL_ARG: return "内存函数收到空指针";
     case UB_FREE_NONHEAP: return "释放的不是堆指针";
     case UB_RACE: return "跨线程共享可变状态";
+    case UB_ALIGN: return "未对齐的指针访问";
+    case UB_STRICT_ALIAS: return "严格别名违规";
+    case UB_PTR_ARITH: return "指针算术越出对象";
+    case UB_PTR_CMP: return "不同对象的指针比较";
+    case UB_NULL_CALL: return "调用空函数指针";
+    case UB_CALL_TYPE: return "函数指针类型不兼容";
     case UB_UNAUDITED: return "没审计过的内存访问";
     default: return "未分类";
     }
@@ -903,6 +946,7 @@ const char *ub_fix_name(int shape)
     switch (shape) {
     case FIX_REPLACE: return "替换";
     case FIX_GUARD: return "加判断";
+    case FIX_CAST: return "改类型/对齐";
     default: return "说明";
     }
 }
@@ -1004,6 +1048,11 @@ static Var *var_get(Ctx *c, Str name, Type *type)
     v->ral_state = VS_UNKNOWN;
     v->ral_size = sx_unk();
     v->ral_line = 0;
+    v->al_state = 0;
+    v->al_base = 0;
+    v->al_off = 0;
+    v->al_lo = 0;
+    v->al_hi = 0;
     v->next = c->vars;
     c->vars = v;
     return v;
@@ -1026,6 +1075,11 @@ static void var_set(Ctx *c, Str name, Type *type, int state, Sx size, int line)
     v->ral_size = sx_unk();
     v->ral_line = 0;
     v->loop_const = 0;
+    v->al_state = 0;
+    v->al_base = 0;
+    v->al_off = 0;
+    v->al_lo = 0;
+    v->al_hi = 0;
 }
 
 static Var *vars_clone_from(Ctx *c, Var *snap);
@@ -1091,6 +1145,11 @@ static void vars_merge(Ctx *c, Var *a, Var *b)
             v->alias = sx_empty();
             v->off = 0;
             v->loop_const = 0;
+            v->al_state = 0;
+            v->al_base = 0;
+            v->al_off = 0;
+            v->al_lo = 0;
+            v->al_hi = 0;
         }
     }
 }
@@ -1112,6 +1171,11 @@ static void var_forget(Ctx *c, Str name, Type *type)
     v->ral_size = sx_unk();
     v->ral_line = 0;
     v->loop_const = 0;
+    v->al_state = 0;
+    v->al_base = 0;
+    v->al_off = 0;
+    v->al_lo = 0;
+    v->al_hi = 0;
 }
 
 /* 顺着 `q = p; r = q` 的拷贝链找到真正的堆对象（最多 8 跳，防环）。
@@ -1638,10 +1702,30 @@ static void emit_unproven(Ctx *c, AstExpr *n, Str base, int kind)
     Str code = { (char[:]){ 0, 0 } };
     Sb *b = sb_open(u->a, 220);
 
+    if (!n || u->no_emit)
+        return;
+    /* 同一个访问点（AST 节点）只报一次：下标/解引用/对齐/别名都会走到这里，
+     * 重复调用只会把「压掉 N 条」的账重复计一遍 */
+    if (c->last_audit == n)
+        return;
+    c->last_audit = n;
     if (kind == 1) {
         sb_s(b, base);
         sb_cs(b, " 这块内存的边界静态上定不下来（长度来自参数或运行期计算），"
                  "这次访问没有被证明是安全的");
+    } else if (kind == 3) {
+        sb_s(b, base);
+        sb_cs(b, " 的地址对齐静态上定不下来（基址对齐或偏移未知），"
+                 "这次访问没有被证明是安全的");
+    } else if (kind == 4) {
+        sb_s(b, base);
+        sb_cs(b, " 指向对象的有效类型静态上定不下来，严格别名没有被证明是安全的");
+    } else if (kind == 5) {
+        sb_s(b, base);
+        sb_cs(b, " 的指针关系/边界静态上定不下来，这次指针运算或比较没有被证明是安全的");
+    } else if (kind == 6) {
+        sb_s(b, base);
+        sb_cs(b, " 的函数指针目标/签名静态上定不下来，这次调用没有被证明是安全的");
     } else {
         sb_s(b, base);
         sb_cs(b, " 的状态静态上定不下来（可能为空、可能已释放），这次解引用没有被证明是安全的");
@@ -2840,6 +2924,846 @@ static Type *expr_type(Ctx *c, AstExpr *e)
     }
 }
 
+
+/* ---- 地址对齐来源（UB-ALIGN）与有效类型（UB-STRICTALIAS） ----
+ *
+ * `Addr` 是「这个指针值指向的地址」的抽象：只关心对齐，不关心具体数值。
+ *   - state=1：基址对齐 base 字节 + 常量字节偏移 off（精确）；
+ *   - state=2：合流后的对齐区间 lo..hi（lo 是所有路径都保证的对齐，hi 是最好
+ *     那条路径的对齐；hi < need 才是「一定」，lo < need <= hi 是「可能」）；
+ *   - state=0：不知道（只进审计，不报）。
+ * 所有对齐值都是 2 的幂；`al_gcd` 就是「加上偏移后还剩多少对齐」。
+ * 边界：类型模型来自 `parse.c6`（x86-64 SysV）；栈/全局上的字节数组按 16 字节
+ * 基址对齐处理（避免把 `(int *)buf` 这种常见且实际对齐的写法误报成一定错），
+ * 只有偏移/强转/字段布局能证出不满足时才报。 */
+
+struct Addr {
+    int state;
+    int base;
+    i64 off;
+    int lo;
+    int hi;
+    int is_null;
+};
+
+static int al_gcd(int a, i64 b)
+{
+    i64 x = 0;
+    int r = 0;
+
+    if (a <= 0)
+        return 0;
+    if (a == 1)
+        return 1;
+    x = b < 0 ? -b : b;
+    if (x == 0)
+        return a;
+    r = a;
+    while (r > 1 && (x % (i64)r) != 0)
+        r = r / 2;
+    return r;
+}
+
+static int al_lowbit(i64 v)
+{
+    i64 x = v < 0 ? -v : v;
+    int r = 1;
+
+    if (x == 0)
+        return 16;
+    while (r < 16 && (x % (i64)(r * 2)) == 0)
+        r = r * 2;
+    return r;
+}
+
+/* 栈/全局对象起始地址的对齐：按类型对齐；字节数组按 16（实用对齐） */
+static int obj_addr_align(Type *t)
+{
+    int a = 0;
+
+    if (!t)
+        return 0;
+    if (t->kind == TY_ARRAY && t->elem && type_is_char(t->elem))
+        return 16;
+    a = type_align_of(t);
+    if (a <= 0)
+        return 0;
+    return a > 16 ? 16 : a;
+}
+
+static void addr_unknown(Addr *a)
+{
+    if (!a)
+        return;
+    a->state = 0;
+    a->base = 0;
+    a->off = 0;
+    a->lo = 0;
+    a->hi = 0;
+    a->is_null = 0;
+}
+
+static void addr_exact(Addr *a, int base, i64 off)
+{
+    if (!a)
+        return;
+    a->state = 1;
+    a->base = base;
+    a->off = off;
+    a->lo = 0;
+    a->hi = 0;
+    a->is_null = 0;
+}
+
+static void addr_add_bytes(Addr *a, i64 bytes)
+{
+    if (!a || a->state == 0)
+        return;
+    if (a->state == 1) {
+        if (bytes > 1000000000 || bytes < -1000000000) {
+            addr_unknown(a);
+            return;
+        }
+        a->off = a->off + bytes;
+        return;
+    }
+    a->lo = al_gcd(a->lo, bytes);
+    a->hi = al_gcd(a->hi, bytes);
+    if (a->lo == a->hi) {
+        a->state = 1;
+        a->base = a->lo;
+        a->off = 0;
+    }
+}
+
+static int addr_align_lo(Addr a)
+{
+    if (a.state == 1)
+        return al_gcd(a.base, a.off);
+    if (a.state == 2)
+        return a.lo;
+    return 0;
+}
+
+static int addr_align_hi(Addr a)
+{
+    if (a.state == 1)
+        return al_gcd(a.base, a.off);
+    if (a.state == 2)
+        return a.hi;
+    return 0;
+}
+
+static void addr_join(Addr *o, Addr a, Addr b)
+{
+    int alo = 0;
+    int ahi = 0;
+    int blo = 0;
+    int bhi = 0;
+
+    if (!o)
+        return;
+    if (a.is_null && b.is_null) {
+        addr_unknown(o);
+        o->is_null = 1;
+        return;
+    }
+    if (a.state == 0 || b.state == 0) {
+        addr_unknown(o);
+        return;
+    }
+    if (a.state == 1 && b.state == 1 && a.base == b.base && a.off == b.off) {
+        *o = a;
+        return;
+    }
+    alo = addr_align_lo(a);
+    ahi = addr_align_hi(a);
+    blo = addr_align_lo(b);
+    bhi = addr_align_hi(b);
+    if (alo <= 0 || ahi <= 0 || blo <= 0 || bhi <= 0) {
+        addr_unknown(o);
+        return;
+    }
+    alo = alo < blo ? alo : blo;
+    ahi = ahi > bhi ? ahi : bhi;
+    if (alo == ahi) {
+        addr_exact(o, alo, 0);
+        return;
+    }
+    o->state = 2;
+    o->base = 0;
+    o->off = 0;
+    o->lo = alo;
+    o->hi = ahi;
+    o->is_null = 0;
+}
+
+static void addr_copy_var(Addr *a, Var *v)
+{
+    if (!a)
+        return;
+    if (!v || v->al_state == 0) {
+        addr_unknown(a);
+        return;
+    }
+    if (v->al_state == 1) {
+        addr_exact(a, v->al_base, v->al_off);
+        return;
+    }
+    a->state = 2;
+    a->base = 0;
+    a->off = 0;
+    a->lo = v->al_lo;
+    a->hi = v->al_hi;
+    a->is_null = 0;
+}
+
+static void addr_save_var(Var *v, Addr a)
+{
+    if (!v)
+        return;
+    if (a.state == 1) {
+        v->al_state = 1;
+        v->al_base = a.base;
+        v->al_off = a.off;
+        v->al_lo = 0;
+        v->al_hi = 0;
+        return;
+    }
+    if (a.state == 2) {
+        v->al_state = 2;
+        v->al_base = 0;
+        v->al_off = 0;
+        v->al_lo = a.lo;
+        v->al_hi = a.hi;
+        return;
+    }
+    v->al_state = 0;
+    v->al_base = 0;
+    v->al_off = 0;
+    v->al_lo = 0;
+    v->al_hi = 0;
+}
+
+static Type *lval_type_of_expr(Ctx *c, AstExpr *e, int *unc);
+static int addr_lvalue(Ctx *c, AstExpr *e, Addr *out);
+static int addr_of(Ctx *c, AstExpr *e, Addr *out);
+
+static int expr_elem_size(Ctx *c, AstExpr *e)
+{
+    Type *t = 0;
+
+    if (!e)
+        return 0;
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR) {
+        Type *et = lval_type_of_expr(c, e->a, 0);
+
+        if (et && et->size > 0)
+            return et->size;
+        return 0;
+    }
+    if (e->kind == AE_CAST && e->type) {
+        t = parse_type_of(c->u->prog, e->type);
+        if (t && t->kind == TY_PTR && t->elem && t->elem->size > 0)
+            return t->elem->size;
+    }
+    t = expr_type(c, e);
+    if (t && (t->kind == TY_PTR || t->kind == TY_ARRAY || t->kind == TY_SLICE)
+        && t->elem && t->elem->size > 0)
+        return t->elem->size;
+    return 0;
+}
+
+/* 槽键（`s.f` / `a[0]` / `p[0]`）对应的左值类型 */
+static Type *slot_lval_type(Ctx *c, Str key, int *unc)
+{
+    int b = 0;
+    int i = 0;
+    Str base = { (char[:]){ 0, 0 } };
+    Type *t = 0;
+    Var *v = 0;
+
+    if (key.s.len > 1 && (key.s.data[0] == '&' || key.s.data[0] == '*'))
+        key = str_tail(key, 1);
+    while (b < key.s.len && key.s.data[b] != '.' && key.s.data[b] != '[')
+        b++;
+    if (b <= 0)
+        return 0;
+    base = (Str){ (char[:]){ key.s.data, b } };
+    t = ident_type(c, base);
+    if (!t) {
+        v = var_find(c, base);
+        if (v)
+            t = v->type;
+    }
+    if (!t)
+        return 0;
+    i = b;
+    while (i < key.s.len) {
+        if (key.s.data[i] == '.') {
+            int j = i + 1;
+            Str fn = { (char[:]){ 0, 0 } };
+            Type *bt = t;
+            TypeField *f = 0;
+
+            while (j < key.s.len && key.s.data[j] != '.' && key.s.data[j] != '[')
+                j++;
+            fn = (Str){ (char[:]){ key.s.data + i + 1, j - i - 1 } };
+            if (bt->kind == TY_PTR || bt->kind == TY_SLICE)
+                bt = bt->elem;
+            f = type_find_field(bt, fn);
+            if (!f || !f->type)
+                return 0;
+            t = f->type;
+            i = j;
+        } else if (key.s.data[i] == '[') {
+            while (i < key.s.len && key.s.data[i] != ']')
+                i++;
+            if (i < key.s.len)
+                i++;
+            if (t && (t->kind == TY_ARRAY || t->kind == TY_PTR
+                      || t->kind == TY_SLICE))
+                t = t->elem;
+            else
+                return 0;
+        } else {
+            i++;
+        }
+    }
+    (void)unc;
+    return t;
+}
+
+static Type *lval_type_of_expr(Ctx *c, AstExpr *e, int *unc)
+{
+    if (!e)
+        return 0;
+    if (e->kind == AE_CAST && e->type)
+        return parse_type_of(c->u->prog, e->type);
+    if (e->kind == AE_IDENT) {
+        Var *v = var_find(c, e->name);
+        Type *t = ident_type(c, e->name);
+
+        if (!t && v)
+            t = v->type;
+        if (v && v->tainted && unc)
+            *unc = 1;
+        return t;
+    }
+    if (e->kind == AE_MEMBER) {
+        Type *bt = 0;
+        TypeField *f = 0;
+
+        if (e->op == AST_OP_ARROW) {
+            bt = expr_type(c, e->a);
+            if (bt && (bt->kind == TY_PTR || bt->kind == TY_ARRAY
+                       || bt->kind == TY_SLICE))
+                bt = bt->elem;
+        } else {
+            bt = lval_type_of_expr(c, e->a, unc);
+        }
+        if (!bt)
+            return 0;
+        f = type_find_field(bt, e->name);
+        return f ? f->type : 0;
+    }
+    if (e->kind == AE_INDEX) {
+        Type *bt = expr_type(c, e->a);
+
+        if (bt && (bt->kind == TY_PTR || bt->kind == TY_ARRAY
+                   || bt->kind == TY_SLICE))
+            return bt->elem;
+        return 0;
+    }
+    if (e->kind == AE_UNARY && e->op == AST_OP_DEREF) {
+        Type *bt = expr_type(c, e->a);
+
+        if (bt && (bt->kind == TY_PTR || bt->kind == TY_ARRAY
+                   || bt->kind == TY_SLICE))
+            return bt->elem;
+        return 0;
+    }
+    return 0;
+}
+
+static int addr_lvalue(Ctx *c, AstExpr *e, Addr *out)
+{
+    addr_unknown(out);
+    if (!e)
+        return 0;
+    if (e->kind == AE_IDENT) {
+        Type *t = ident_type(c, e->name);
+        int a = obj_addr_align(t);
+
+        if (a > 0) {
+            addr_exact(out, a, 0);
+            return 1;
+        }
+        return 0;
+    }
+    if (e->kind == AE_UNARY && e->op == AST_OP_DEREF)
+        return addr_of(c, e->a, out);
+    if (e->kind == AE_MEMBER) {
+        Type *bt = 0;
+        i64 off = 0;
+
+        if (e->op == AST_OP_ARROW) {
+            if (!addr_of(c, e->a, out))
+                return 0;
+            bt = expr_type(c, e->a);
+            if (bt && (bt->kind == TY_PTR || bt->kind == TY_ARRAY
+                       || bt->kind == TY_SLICE))
+                bt = bt->elem;
+        } else {
+            if (!addr_lvalue(c, e->a, out))
+                return 0;
+            bt = lval_type_of_expr(c, e->a, 0);
+        }
+        if (!bt || !type_field_offset(bt, e->name, &off))
+            return 0;
+        addr_add_bytes(out, off);
+        return 1;
+    }
+    if (e->kind == AE_INDEX) {
+        Type *bt = expr_type(c, e->a);
+        int esz = 0;
+        i64 k = 0;
+        Sx sx = sx_unk();
+
+        if (bt && bt->kind == TY_ARRAY) {
+            if (!addr_lvalue(c, e->a, out))
+                return 0;
+        } else {
+            if (!addr_of(c, e->a, out))
+                return 0;
+        }
+        if (!bt || (bt->kind != TY_PTR && bt->kind != TY_ARRAY))
+            return 0;
+        esz = (bt->elem && bt->elem->size > 0) ? bt->elem->size : 0;
+        if (esz <= 0)
+            return 0;
+        if (node_const_int(c->u->prog, e->b, &k)) {
+            addr_add_bytes(out, k * (i64)esz);
+            return 1;
+        }
+        sx = sx_of_expr(c, e->b);
+        if (sx_const_val(sx, &k)) {
+            addr_add_bytes(out, k * (i64)esz);
+            return 1;
+        }
+        addr_unknown(out);
+        return 0;
+    }
+    return 0;
+}
+
+static int addr_of(Ctx *c, AstExpr *e, Addr *out)
+{
+    addr_unknown(out);
+    if (!e)
+        return 0;
+    if (e->kind == AE_CAST) {
+        Type *tt = e->type ? parse_type_of(c->u->prog, e->type) : 0;
+        Type *it = 0;
+        i64 k = 0;
+
+        if (tt && tt->kind != TY_PTR) {
+            addr_unknown(out);
+            return 0;
+        }
+        it = expr_type(c, e->a);
+        if (it && (it->kind == TY_PTR || it->kind == TY_ARRAY
+                   || it->kind == TY_SLICE))
+            return addr_of(c, e->a, out);
+        if (node_const_int(c->u->prog, e->a, &k)) {
+            addr_exact(out, 16, k);
+            if (k == 0)
+                out->is_null = 1;
+            return 1;
+        }
+        if (is_nullish(c, e->a)) {
+            addr_exact(out, 16, 0);
+            out->is_null = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR)
+        return addr_lvalue(c, e->a, out);
+    if (e->kind == AE_IDENT) {
+        Type *t = ident_type(c, e->name);
+        Var *v = 0;
+
+        if (t && t->kind == TY_ARRAY) {
+            int a = obj_addr_align(t);
+
+            if (a > 0) {
+                addr_exact(out, a, 0);
+                return 1;
+            }
+            return 0;
+        }
+        if (!t || (t->kind != TY_PTR && t->kind != TY_SLICE
+                   && t->kind != TY_FUNC))
+            return 0;
+        v = var_find(c, e->name);
+        if (v) {
+            addr_copy_var(out, v);
+            if (v->tainted)
+                addr_unknown(out);
+            return out->state != 0;
+        }
+        return 0;
+    }
+    if (e->kind == AE_BINARY && (e->op == AST_OP_ADD || e->op == AST_OP_SUB)) {
+        AstExpr *p = 0;
+        AstExpr *ix = 0;
+        int esz = 0;
+        i64 k = 0;
+        Sx sx = sx_unk();
+        Type *ta = expr_type(c, e->a);
+        Type *tb = expr_type(c, e->b);
+
+        if (ta && (ta->kind == TY_PTR || ta->kind == TY_ARRAY)) {
+            p = e->a;
+            ix = e->b;
+        } else if (e->op == AST_OP_ADD && tb
+                   && (tb->kind == TY_PTR || tb->kind == TY_ARRAY)) {
+            p = e->b;
+            ix = e->a;
+        } else {
+            return 0;
+        }
+        if (!addr_of(c, p, out))
+            return 0;
+        esz = expr_elem_size(c, p);
+        if (esz <= 0) {
+            addr_unknown(out);
+            return 0;
+        }
+        if (node_const_int(c->u->prog, ix, &k)) {
+            /* 常量 */
+        } else {
+            sx = sx_of_expr(c, ix);
+            if (!sx_const_val(sx, &k)) {
+                addr_unknown(out);
+                return 0;
+            }
+        }
+        if (k > 100000000 || k < -100000000) {
+            addr_unknown(out);
+            return 0;
+        }
+        if (e->op == AST_OP_SUB && p == e->a)
+            k = -k;
+        addr_add_bytes(out, k * (i64)esz);
+        return out->state != 0;
+    }
+    if (e->kind == AE_UNARY && e->op == AST_OP_DEREF) {
+        Str k = slot_key(c, e, 0);
+
+        if (k.s.len > 0) {
+            Var *v = var_find(c, k);
+
+            if (v) {
+                addr_copy_var(out, v);
+                if (v->tainted)
+                    addr_unknown(out);
+                return out->state != 0;
+            }
+        }
+        return 0;
+    }
+    if (e->kind == AE_MEMBER || e->kind == AE_INDEX) {
+        Str k = slot_key(c, e, 0);
+
+        if (k.s.len > 0) {
+            Var *v = var_find(c, k);
+
+            if (v) {
+                addr_copy_var(out, v);
+                if (v->tainted)
+                    addr_unknown(out);
+                return out->state != 0;
+            }
+        }
+        return 0;
+    }
+    if (e->kind == AE_COND) {
+        Addr a = { 0, 0, 0, 0, 0, 0 };
+        Addr b = { 0, 0, 0, 0, 0, 0 };
+
+        if (!addr_of(c, e->b, &a) || !addr_of(c, e->c, &b))
+            return 0;
+        addr_join(out, a, b);
+        return out->state != 0;
+    }
+    if (e->kind == AE_COMMA)
+        return addr_of(c, e->b, out);
+    if (e->kind == AE_CALL) {
+        Sx sz = sx_unk();
+        int zeroed = 0;
+
+        if (heap_of(c, e, &sz, &zeroed)) {
+            addr_exact(out, 16, 0);     /* malloc/calloc/realloc: max_align_t */
+            return 1;
+        }
+        return 0;
+    }
+    if (e->kind == AE_ASSIGN)
+        return addr_of(c, e->b, out);
+    if (is_nullish(c, e)) {
+        addr_exact(out, 16, 0);
+        out->is_null = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* 指针表达式指向对象的有效类型（UB-STRICTALIAS）。
+ * 来自 points-to 根：变量声明类型 / 堆分配点（指针的 pointee） / 字段类型。
+ * `unc` 置 1 表示来自「说不准」的跨函数作用（结论降级为「可能」）。 */
+static Type *obj_type_of_ptr(Ctx *c, AstExpr *e, int *unc)
+{
+    if (!e)
+        return 0;
+    if (e->kind == AE_CAST)
+        return obj_type_of_ptr(c, e->a, unc);
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR)
+        return lval_type_of_expr(c, e->a, unc);
+    if (e->kind == AE_BINARY && (e->op == AST_OP_ADD || e->op == AST_OP_SUB)) {
+        Type *ta = expr_type(c, e->a);
+        Type *tb = expr_type(c, e->b);
+
+        if (ta && (ta->kind == TY_PTR || ta->kind == TY_ARRAY))
+            return obj_type_of_ptr(c, e->a, unc);
+        if (e->op == AST_OP_ADD && tb
+            && (tb->kind == TY_PTR || tb->kind == TY_ARRAY))
+            return obj_type_of_ptr(c, e->b, unc);
+        return 0;
+    }
+    if (e->kind == AE_COND) {
+        int u1 = 0;
+        int u2 = 0;
+        Type *a = obj_type_of_ptr(c, e->b, &u1);
+        Type *b = obj_type_of_ptr(c, e->c, &u2);
+
+        if (u1 || u2) {
+            if (unc)
+                *unc = 1;
+        }
+        if (a && b && type_is_compatible(a, b))
+            return a;
+        return 0;
+    }
+    if (e->kind == AE_COMMA)
+        return obj_type_of_ptr(c, e->b, unc);
+    if (e->kind == AE_IDENT) {
+        Var *v = var_find(c, e->name);
+        Var *r = 0;
+
+        if (v) {
+            if (v->tainted && unc)
+                *unc = 1;
+            if (v->alias.s.len > 1 && v->alias.s.data[0] == '&') {
+                Type *t = slot_lval_type(c, str_tail(v->alias, 1), unc);
+
+                if (t)
+                    return t;
+            }
+            r = var_resolve(c, v);
+            if (r && r->tainted && unc)
+                *unc = 1;
+            if (r && r->type) {
+                if (r->type->kind == TY_PTR)
+                    return r->type->elem;
+                return r->type;
+            }
+            if (v->type) {
+                if (v->type->kind == TY_PTR)
+                    return v->type->elem;
+                return v->type;
+            }
+        }
+        {
+            Type *t = ident_type(c, e->name);
+
+            if (t && t->kind == TY_PTR)
+                return t->elem;
+            if (t && t->kind == TY_ARRAY)
+                return t;
+        }
+        return 0;
+    }
+    if (e->kind == AE_MEMBER || e->kind == AE_INDEX
+        || (e->kind == AE_UNARY && e->op == AST_OP_DEREF)) {
+        Str k = slot_key(c, e, 0);
+
+        if (k.s.len > 0) {
+            Var *v = var_find(c, k);
+
+            if (v) {
+                if (v->tainted && unc)
+                    *unc = 1;
+                if (v->alias.s.len > 1 && v->alias.s.data[0] == '&') {
+                    Type *t = slot_lval_type(c, str_tail(v->alias, 1), unc);
+
+                    if (t)
+                        return t;
+                }
+                {
+                    Var *r = var_resolve(c, v);
+
+                    if (r && r->type) {
+                        if (r->type->kind == TY_PTR)
+                            return r->type->elem;
+                        return r->type;
+                    }
+                }
+            }
+            {
+                Type *lt = slot_lval_type(c, k, unc);
+
+                if (lt) {
+                    if (lt->kind == TY_PTR)
+                        return lt->elem;
+                    return lt;
+                }
+            }
+        }
+        {
+            Type *t = expr_type(c, e);
+
+            if (t && t->kind == TY_PTR)
+                return t->elem;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* 对齐检查：地址对齐可证不满足 → 一定；合流后有的路径不满足 → 可能；
+ * 对齐未知 → 不报（-S 下记 UB-UNAUDITED）。 */
+static void chk_align_at(Ctx *c, Addr a, Type *need, AstExpr *site, Str base)
+{
+    Ub *u = c->u;
+    int req = 0;
+    int lo = 0;
+    int hi = 0;
+
+    if (!site || !need || c->sum_mode)
+        return;
+    req = type_align_of(need);
+    if (req <= 1)
+        return;                        /* char/void/char 数组：对齐 1 */
+    if (a.is_null)
+        return;                        /* 空指针由 UB-NULL 管 */
+    if (a.state == 0) {
+        if (u->opts.audit_unproven)
+            emit_unproven(c, site, base, 3);
+        return;
+    }
+    lo = addr_align_lo(a);
+    hi = addr_align_hi(a);
+    if (hi > 0 && (hi % req) != 0) {
+        Str msg = ub_cat4(u->a, base, ub_s(u->a, " 的地址对齐只有 "),
+                          ub_i(u->a, hi < req ? hi : req),
+                          ub_cat4(u->a, ub_s(u->a, " 字节，访问 "),
+                                  ty_name(u->a, need),
+                                  ub_cat3(u->a, ub_s(u->a, " 需要按 "),
+                                          ub_i(u->a, req),
+                                          ub_s(u->a, " 字节对齐（未对齐访问是未定义行为）")),
+                                  ub_s(u->a, "")));
+        Str text = ub_cat4(u->a, ub_s(u->a, "把地址对齐到 "),
+                           ub_i(u->a, req),
+                           ub_s(u->a, " 字节（偏移改成 "),
+                           ub_cat3(u->a, ub_i(u->a, req),
+                                   ub_s(u->a, " 的倍数），或者用 memcpy 按字节读写"),
+                                   ub_s(u->a, "")));
+        Str code = ub_cat4(u->a, ty_name(u->a, need),
+                           ub_s(u->a, " tmp = 0; memcpy(&tmp, "), base,
+                           ub_s(u->a, ", sizeof tmp);   // 字节拷贝，避开未对齐访问"));
+
+        ub_emit(u, UB_ALIGN, CONF_CERTAIN, site->line, site->col,
+                ub_snip(u, site, site->line), msg,
+                ub_fix(FIX_CAST, site->line, text, code));
+        return;
+    }
+    if (lo > 0 && (lo % req) != 0) {
+        Str msg = ub_cat4(u->a, base, ub_s(u->a, " 的地址可能没有对齐到 "),
+                          ub_i(u->a, req),
+                          ub_cat3(u->a, ub_s(u->a, " 字节（有的路径对齐只有 "),
+                                  ub_i(u->a, lo),
+                                  ub_s(u->a, "），访问可能未对齐")));
+        Str text = ub_cat4(u->a, ub_s(u->a, "保证所有路径上的地址都对齐到 "),
+                           ub_i(u->a, req),
+                           ub_s(u->a, " 字节，或者统一用 memcpy 按字节读写"),
+                           ub_s(u->a, ""));
+        Str code = ub_cat4(u->a, ty_name(u->a, need),
+                           ub_s(u->a, " tmp = 0; memcpy(&tmp, "), base,
+                           ub_s(u->a, ", sizeof tmp);   // 字节拷贝，避开未对齐访问"));
+
+        ub_emit(u, UB_ALIGN, CONF_POSSIBLE, site->line, site->col,
+                ub_snip(u, site, site->line), msg,
+                ub_fix(FIX_CAST, site->line, text, code));
+    }
+}
+
+/* 严格别名检查（C99 6.5p7）：用 `type_alias_compatible` 判左值类型与对象
+ * 有效类型；字符类型/对应有符号无符号/union 成员/void* 转换都由它放行。
+ * 保守边界：对象是聚合（struct/union）或字节存储（char/u8）时不报——socket
+ * 地址转换、缓冲区视图这类写法在 C 里广泛依赖，交给 -S 审计而不是硬判死。 */
+static void chk_alias_at(Ctx *c, Type *lval, Type *obj, AstExpr *site, Str base,
+                         int unc)
+{
+    Ub *u = c->u;
+    Type *o = 0;
+    Type *l = 0;
+
+    if (!site || c->sum_mode)
+        return;
+    if (!lval || !obj) {
+        if (u->opts.audit_unproven)
+            emit_unproven(c, site, base, 4);
+        return;
+    }
+    l = lval;
+    o = obj;
+    if (o->kind == TY_ARRAY)
+        o = o->elem;
+    if (o && o->kind == TY_SLICE)
+        o = o->elem;
+    if (!o || o->kind == TY_UNKNOWN || o->kind == TY_VOID) {
+        if (u->opts.audit_unproven)
+            emit_unproven(c, site, base, 4);
+        return;
+    }
+    if (o->kind == TY_STRUCT || o->kind == TY_UNION)
+        return;                        /* 聚合对象保守放行（含 union 成员例外） */
+    if (type_is_char(o))
+        return;                        /* 字节缓冲区按存储视图放行 */
+    if (!l || l->kind == TY_UNKNOWN || l->kind == TY_VOID)
+        return;
+    if (type_alias_compatible(l, o))
+        return;
+    {
+        Str msg = ub_cat4(u->a, ub_s(u->a, "通过 "),
+                          ty_name(u->a, l),
+                          ub_s(u->a, " 左值访问有效类型为 "),
+                          ub_cat3(u->a, ty_name(u->a, o),
+                                  ub_s(u->a, " 的对象 "), base));
+        Str text = ub_s(u->a, "用 memcpy 按字节拷贝，或者让访问的指针类型与对象有效类型一致"
+                              "（只有同类型/兼容类型/对应有符号无符号/字符类型/union 成员能互访）");
+        Str code = ub_cat4(u->a, ty_name(u->a, l),
+                           ub_s(u->a, " tmp = 0; memcpy(&tmp, "), base,
+                           ub_s(u->a, ", sizeof tmp);   // 按字节拷贝，避免严格别名违规"));
+
+        ub_emit(u, UB_STRICT_ALIAS, unc ? CONF_POSSIBLE : CONF_CERTAIN,
+                site->line, site->col, ub_snip(u, site, site->line), msg,
+                ub_fix(FIX_CAST, site->line, text, code));
+    }
+}
+
 /* 堆字节数 → 元素个数：只在能精确换算时给结果，否则未知（别向下取整猜界） */
 static Sx sx_elems(Sx bytes, i64 elem)
 {
@@ -2912,6 +3836,574 @@ static Sx ptr_off(Ctx *c, AstExpr *e)
     if (sk.s.len == 0)
         return sx_unk();
     return slot_off(c, sk);
+}
+
+/* ---- 指针算术/比较（UB-PTRARITH / UB-PTRCMP） ---- */
+
+static int expr_is_ptr(Ctx *c, AstExpr *e)
+{
+    Type *t = 0;
+
+    if (!e)
+        return 0;
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR)
+        return 1;
+    if (e->kind == AE_CAST && e->type) {
+        t = parse_type_of(c->u->prog, e->type);
+        return t && (t->kind == TY_PTR || t->kind == TY_ARRAY);
+    }
+    if (e->kind == AE_IDENT) {
+        t = ident_type(c, e->name);
+        if (t && (t->kind == TY_PTR || t->kind == TY_ARRAY
+                  || t->kind == TY_SLICE))
+            return 1;
+    }
+    if (e->kind == AE_BINARY && (e->op == AST_OP_ADD || e->op == AST_OP_SUB)) {
+        if (expr_is_ptr(c, e->a) && expr_is_ptr(c, e->b))
+            return 0;                  /* 指针相减的结果是整数 */
+        return expr_is_ptr(c, e->a) || expr_is_ptr(c, e->b);
+    }
+    if (e->kind == AE_COND)
+        return expr_is_ptr(c, e->b) || expr_is_ptr(c, e->c);
+    if (e->kind == AE_COMMA)
+        return expr_is_ptr(c, e->b);
+    if (e->kind == AE_ASSIGN)
+        return expr_is_ptr(c, e->a);
+    t = expr_type(c, e);
+    if (t && (t->kind == TY_PTR || t->kind == TY_ARRAY || t->kind == TY_SLICE))
+        return 1;
+    return 0;
+}
+
+static int expr_is_null_ptr(Ctx *c, AstExpr *e)
+{
+    Str k = sx_empty();
+    Var *v = 0;
+
+    while (e && e->kind == AE_CAST)
+        e = e->a;
+    if (!e)
+        return 0;
+    if (is_nullish(c, e))
+        return 1;
+    k = slot_key(c, e, 0);
+    if (k.s.len == 0 || k.s.data[0] == '&')
+        return 0;
+    v = var_resolve(c, var_find(c, k));
+    if (v && v->state == VS_NULL)
+        return 1;
+    return 0;
+}
+
+/* 指针指向对象的大小（元素个数）与当前偏移（元素个数，符号式） */
+static int ptr_obj_bounds_sx(Ctx *c, AstExpr *e, Sx *cnt, Sx *off, int *off_ok)
+{
+    Type *t = 0;
+    Type *elem = 0;
+    Var *root = 0;
+    Sx po = sx_unk();
+    Str key = sx_empty();
+
+    *cnt = sx_unk();
+    *off = sx_unk();
+    *off_ok = 0;
+    if (!e)
+        return 0;
+    t = expr_type(c, e);
+    if (!t)
+        return 0;
+    if (t->kind == TY_ARRAY) {
+        if (t->n_known && t->n_elem >= 0) {
+            Sx ao = ptr_off(c, e);
+
+            *cnt = sx_const(t->n_elem);
+            if (sx_is_unk(ao)) {
+                if (e->kind == AE_BINARY
+                    && (e->op == AST_OP_ADD || e->op == AST_OP_SUB))
+                    return 0;        /* 偏移是区间/符号且算不出：别当 0 */
+                *off = sx_const(0);
+            } else {
+                *off = ao;
+            }
+            *off_ok = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (t->kind != TY_PTR)
+        return 0;
+    elem = t->elem;
+    if (!elem || elem->size <= 0)
+        return 0;
+    po = ptr_off(c, e);
+    if (!sx_is_unk(po)) {
+        *off = po;
+        *off_ok = 1;
+    }
+    root = pointee_root(c, e);
+    if (root) {
+        if (root->type && root->type->kind == TY_ARRAY && root->type->n_known) {
+            *cnt = sx_const(root->type->n_elem);
+            if (!*off_ok) {
+                if (e->kind == AE_BINARY
+                    && (e->op == AST_OP_ADD || e->op == AST_OP_SUB))
+                    return 0;
+                *off = sx_const(0);
+                *off_ok = 1;
+            }
+            return 1;
+        }
+        if (root->state != VS_UNKNOWN && !sx_is_unk(root->size)) {
+            Sx cc = sx_elems(root->size, (i64)elem->size);
+
+            if (!sx_is_unk(cc)) {
+                *cnt = cc;
+                if (!*off_ok) {
+                    *off = sx_const(0);
+                    *off_ok = 1;
+                }
+                return 1;
+            }
+        }
+    }
+    /* `&x` / `&a[i]` 形状：points-to 根不是堆变量，直接从槽键解析 */
+    key = ptr_key(c, e, 0);
+    if (key.s.len > 1 && key.s.data[0] == '&') {
+        Str tail = str_tail(key, 1);
+        int b = 0;
+        Str base = { (char[:]){ 0, 0 } };
+        Type *bt = 0;
+
+        while (b < tail.s.len && tail.s.data[b] != '.' && tail.s.data[b] != '[')
+            b++;
+        if (b <= 0)
+            return 0;
+        base = (Str){ (char[:]){ tail.s.data, b } };
+        bt = ident_type(c, base);
+        if (!bt) {
+            Var *bv = var_find(c, base);
+
+            if (bv)
+                bt = bv->type;
+        }
+        if (!bt)
+            return 0;
+        if (bt->kind == TY_ARRAY && bt->n_known) {
+            *cnt = sx_const(bt->n_elem);
+            *off = sx_const(0);
+            *off_ok = 1;
+            if (b < tail.s.len && tail.s.data[b] == '[') {
+                int i = b + 1;
+                i64 iv = 0;
+                int neg = 0;
+                int got = 0;
+
+                if (i < tail.s.len && tail.s.data[i] == '-') {
+                    neg = 1;
+                    i++;
+                }
+                while (i < tail.s.len && tail.s.data[i] >= '0'
+                       && tail.s.data[i] <= '9') {
+                    iv = iv * 10 + (i64)(tail.s.data[i] - '0');
+                    i++;
+                    got = 1;
+                }
+                if (got)
+                    *off = sx_const(neg ? -iv : iv);
+            }
+            return 1;
+        }
+        if (bt->kind != TY_UNKNOWN) {
+            *cnt = sx_const(1);
+            *off = sx_const(0);
+            *off_ok = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 指针所属对象（根键）：&x / 数组 / 堆分配点 / 已知别名根；
+ * 参数或未知来源返回 known=0。字段链/数组元素归到同一根基址。 */
+static Str ptr_root_base(Ctx *c, AstExpr *e, int *known, int *unc)
+{
+    Str k = sx_empty();
+    Var *v = 0;
+    Var *r = 0;
+
+    *known = 0;
+    if (unc)
+        *unc = 0;
+    k = ptr_key(c, e, 0);
+    if (k.s.len == 0)
+        return k;
+    if (k.s.data[0] == '&') {
+        Str tail = str_tail(k, 1);
+        int b = 0;
+
+        while (b < tail.s.len && tail.s.data[b] != '.' && tail.s.data[b] != '[')
+            b++;
+        if (b <= 0)
+            return sx_empty();
+        *known = 1;
+        return (Str){ (char[:]){ tail.s.data, b } };
+    }
+    v = var_find(c, k);
+    if (v) {
+        if (v->tainted && unc)
+            *unc = 1;
+        if (v->state_conf && unc)
+            *unc = 1;
+        if (v->alias.s.len > 1 && v->alias.s.data[0] == '&') {
+            Str tail = str_tail(v->alias, 1);
+            int b = 0;
+
+            while (b < tail.s.len && tail.s.data[b] != '.'
+                   && tail.s.data[b] != '[')
+                b++;
+            if (b > 0) {
+                *known = 1;
+                return (Str){ (char[:]){ tail.s.data, b } };
+            }
+        }
+        r = var_resolve(c, v);
+        if (r) {
+            if (r->tainted && unc)
+                *unc = 1;
+            if (r->state_conf && unc)
+                *unc = 1;
+            if (r->alias.s.len > 1 && r->alias.s.data[0] == '&') {
+                Str tail = str_tail(r->alias, 1);
+                int b = 0;
+
+                while (b < tail.s.len && tail.s.data[b] != '.'
+                       && tail.s.data[b] != '[')
+                    b++;
+                if (b > 0) {
+                    *known = 1;
+                    return (Str){ (char[:]){ tail.s.data, b } };
+                }
+            }
+            if (r->state == VS_HEAP || r->state == VS_HEAP_ZERO
+                || r->state == VS_HEAP_INIT
+                || (r->type && r->type->kind == TY_ARRAY)) {
+                *known = 1;
+                return r->name;
+            }
+        }
+        if (v->type && v->type->kind == TY_ARRAY) {
+            *known = 1;
+            return v->name;
+        }
+        return sx_empty();
+    }
+    {
+        Type *t = ident_type(c, k);
+
+        if (t && t->kind == TY_ARRAY) {
+            *known = 1;
+            return k;
+        }
+    }
+    return sx_empty();
+}
+
+static void emit_ptr_arith(Ctx *c, AstExpr *site, int conf, Str msg, Str text,
+                           Str code)
+{
+    ub_emit(c->u, UB_PTR_ARITH, conf, site->line, site->col,
+            ub_snip(c->u, site, site->line), msg,
+            ub_fix(FIX_GUARD, site->line, text, code));
+}
+
+static void emit_ptr_cmp(Ctx *c, AstExpr *site, int conf, Str msg, Str text,
+                         Str code)
+{
+    ub_emit(c->u, UB_PTR_CMP, conf, site->line, site->col,
+            ub_snip(c->u, site, site->line), msg,
+            ub_fix(FIX_GUARD, site->line, text, code));
+}
+
+/* 未知一侧是不是函数形参（或形参的别名）：参数与已知对象比较时
+ * 报「可能」；函数返回值/外部来源的指针只进审计，避免把分配器
+ * 自测这类「返回指针落回调用方缓冲区」误报成可能 UB。 */
+static int expr_root_is_param(Ctx *c, AstExpr *e)
+{
+    Str k = sx_empty();
+    Str base = sx_empty();
+    int b = 0;
+    Sym *p = 0;
+
+    if (!c->fn)
+        return 0;
+    k = ptr_key(c, e, 0);
+    if (k.s.len == 0 || k.s.data[0] == '&')
+        return 0;
+    while (b < k.s.len && k.s.data[b] != '.' && k.s.data[b] != '[')
+        b++;
+    if (b <= 0)
+        return 0;
+    base = (Str){ (char[:]){ k.s.data, b } };
+    for (p = c->fn->params; p; p = p->next)
+        if (str_eq(p->name, base))
+            return 1;
+    return 0;
+}
+
+static void chk_ptr_pair(Ctx *c, AstExpr *site, AstExpr *x, AstExpr *y,
+                         int is_sub)
+{
+    Ub *u = c->u;
+    Str rx = sx_empty();
+    Str ry = sx_empty();
+    int kx = 0;
+    int ky = 0;
+    int ux = 0;
+    int uy = 0;
+    int conf = CONF_CERTAIN;
+
+    if (!site || c->sum_mode)
+        return;
+    if (expr_is_null_ptr(c, x) || expr_is_null_ptr(c, y)) {
+        if (is_sub) {
+            Str msg = ub_s(u->a, "空指针参与指针相减：空指针不属于任何数组对象，这是未定义行为");
+            Str text = ub_s(u->a, "指针相减前先保证两个指针都指向同一个有效对象");
+            Str code = ub_s(u->a, "if (p && q) { d = p - q; }   // 空指针不参与指针运算");
+
+            emit_ptr_arith(c, site, CONF_CERTAIN, msg, text, code);
+        } else {
+            Str msg = ub_s(u->a, "空指针和指针做关系比较（< <= > >=）：只有 == != 对空指针有定义");
+            Str text = ub_s(u->a, "判空改用 == / != 0，不要用 < / <= / > / >=");
+            Str code = ub_s(u->a, "if (p == 0) { /* 空指针 */ }   // 判空用 ==/!=，关系比较只在同一对象内用");
+
+            emit_ptr_cmp(c, site, CONF_CERTAIN, msg, text, code);
+        }
+        return;
+    }
+    u->naccess++;
+    rx = ptr_root_base(c, x, &kx, &ux);
+    ry = ptr_root_base(c, y, &ky, &uy);
+    if (ux || uy)
+        conf = CONF_POSSIBLE;
+    if (kx && ky) {
+        if (str_eq(rx, ry)) {
+            u->nproven++;
+            return;
+        }
+        if (is_sub) {
+            Str msg = ub_cat4(u->a, ub_s(u->a, "两个指针 "), rx,
+                              ub_s(u->a, " 和 "), ub_cat(u->a, ry,
+                              ub_s(u->a, " 指向不同对象，相减没有定义")));
+            Str text = ub_s(u->a, "只对同一个数组/对象内的两个指针做相减；跨对象比较改用 == / !=");
+            Str code = ub_s(u->a, "/* 让两个指针来自同一个数组：p = base + i; q = base + j; d = p - q; */");
+
+            emit_ptr_cmp(c, site, conf, msg, text, code);
+        } else {
+            Str msg = ub_cat4(u->a, ub_s(u->a, "指针 "), rx,
+                              ub_s(u->a, " 和 "), ub_cat(u->a, ry,
+                              ub_s(u->a, " 指向不同对象，关系比较（< <= > >=）没有定义")));
+            Str text = ub_s(u->a, "不同对象的指针只能比较 == / !=；要排序/区间判断请先确认它们来自同一个数组");
+            Str code = ub_s(u->a, "if (p != q) { /* 不同对象只做 ==/!=，不做 < > 比较 */ }");
+
+            emit_ptr_cmp(c, site, conf, msg, text, code);
+        }
+        return;
+    }
+    /* 根对象未知（参数 / 运行期指针）：两边都未知时不硬说可能跨对象
+     * （典型如 `while (p < end)`，参数约定本身保证同对象），只进审计；
+     * 一边已知、另一边未知时才报「可能」。 */
+    if (kx || ky) {
+        int up = 0;
+
+        if (kx && !ky)
+            up = expr_root_is_param(c, y);
+        else if (ky && !kx)
+            up = expr_root_is_param(c, x);
+        if (!up) {
+            if (u->opts.audit_unproven)
+                emit_unproven(c, site, ub_snip(u, site, site->line), 5);
+            return;
+        }
+        if (is_sub) {
+            Str msg = ub_s(u->a, "两个指针的所属对象静态上定不下来，相减可能跨对象（未定义行为）");
+            Str text = ub_s(u->a, "确保两个指针都指向同一个数组，或者改用下标差而不是指针相减");
+            Str code = ub_s(u->a, "d = i - j;   // 用同一数组的两个下标相减");
+
+            emit_ptr_cmp(c, site, CONF_POSSIBLE, msg, text, code);
+        } else {
+            Str msg = ub_s(u->a, "两个指针的所属对象静态上定不下来，关系比较可能跨对象（未定义行为）");
+            Str text = ub_s(u->a, "确认两个指针来自同一个数组再比较，或者只用 == / !=");
+            Str code = ub_s(u->a, "if (p == q) { /* 关系比较请只在同一数组内用 */ }");
+
+            emit_ptr_cmp(c, site, CONF_POSSIBLE, msg, text, code);
+        }
+    }
+    if (u->opts.audit_unproven)
+        emit_unproven(c, site, ub_snip(u, site, site->line), 5);
+}
+
+static void chk_ptr_bin(Ctx *c, AstExpr *n)
+{
+    Ub *u = c->u;
+    int op = 0;
+    int pa = 0;
+    int pb = 0;
+
+    if (!n || c->sum_mode)
+        return;
+    op = n->op;
+    if (op != AST_OP_ADD && op != AST_OP_SUB && op != AST_OP_LT
+        && op != AST_OP_LE && op != AST_OP_GT && op != AST_OP_GE)
+        return;
+    pa = expr_is_ptr(c, n->a);
+    pb = expr_is_ptr(c, n->b);
+    if (op == AST_OP_ADD || op == AST_OP_SUB) {
+        AstExpr *ptr = 0;
+        AstExpr *idx = 0;
+        int is_sub = 0;
+
+        if (pa && !pb) {
+            ptr = n->a;
+            idx = n->b;
+            is_sub = op == AST_OP_SUB;
+        } else if (pb && !pa && op == AST_OP_ADD) {
+            ptr = n->b;
+            idx = n->a;
+            is_sub = 0;
+        } else if (op == AST_OP_SUB && pa && pb) {
+            chk_ptr_pair(c, n, n->a, n->b, 1);
+            return;
+        } else {
+            return;
+        }
+        if (expr_is_null_ptr(c, ptr) && c->depth == 0) {
+            Str msg = ub_s(u->a, "对空指针做算术（0 + 偏移）：空指针不属于任何对象，结果没有定义");
+            Str text = ub_s(u->a, "空指针不能做算术：先指向有效对象，或者先判空再算");
+            Str code = ub_s(u->a, "if (p) { p = p + 1; }   // 空指针不参与指针算术");
+
+            emit_ptr_arith(c, n, CONF_CERTAIN, msg, text, code);
+            return;
+        }
+        {
+            Sx cnt = sx_unk();
+            Sx off = sx_unk();
+            Sx klo = sx_unk();
+            Sx khi = sx_unk();
+            int off_ok = 0;
+            int known_k = 0;
+            Rng kr = rng_none();
+            i64 kk = 0;
+
+            u->naccess++;
+            kr = rng_of_expr(c, idx);
+            if (node_const_int(u->prog, idx, &kk)) {
+                klo = sx_const(kk);
+                khi = klo;
+                known_k = 1;
+            } else if (kr.has) {
+                klo = kr.lo;
+                khi = kr.hi;
+                known_k = 1;
+            }
+            if (is_sub && known_k) {
+                Sx tlo = sx_neg(khi);
+                Sx thi = sx_neg(klo);
+
+                klo = tlo;
+                khi = thi;
+            }
+            if (!ptr_obj_bounds_sx(c, ptr, &cnt, &off, &off_ok) || !off_ok
+                || !known_k) {
+                if (u->opts.audit_unproven)
+                    emit_unproven(c, n, ub_snip(u, ptr, n->line), 5);
+                return;
+            }
+            {
+                Sx rlo = sx_add(off, klo);
+                Sx rhi = sx_add(off, khi);
+                Sx zero = sx_const(0);
+                int lo_c = (rlo.inf == 0 && rlo.sym.s.len == 0);
+                int hi_c = (rhi.inf == 0 && rhi.sym.s.len == 0);
+                int cl = sx_cmp(rlo, zero);
+                int ch = sx_cmp(rhi, cnt);
+                int clc = sx_cmp(rlo, cnt);
+                int chz = sx_cmp(rhi, zero);
+
+                if (chz == -1 || clc == 1) {
+                    Str msg = ub_cat4(u->a, ub_s(u->a, "指针算术 "),
+                                      ub_snip(u, n, n->line),
+                                      ub_s(u->a, " 的结果越出了对象（合法范围是 0.."),
+                                      ub_cat3(u->a, sx_str(u->a, cnt),
+                                              ub_s(u->a, "，最多 one-past-end）"),
+                                              ub_s(u->a, "")));
+                    Str text = ub_s(u->a, "把偏移收回到 0..元素个数-1 内；one-past-end 只能用于比较，不能解引用");
+                    Str code = ub_s(u->a, "p = base + (count - 1);   // 指针只能落在对象内（one-past-end 仅可比较）");
+
+                    emit_ptr_arith(c, n, CONF_CERTAIN, msg, text, code);
+                    return;
+                }
+                if (cl >= 0 && (ch == -1 || ch == 0)) {
+                    u->nproven++;
+                    return;
+                }
+                if (lo_c && hi_c && (cl == -1 || ch == 1)) {
+                    Str msg = ub_s(u->a, "指针算术在有的路径上会越出对象（偏移范围部分落在 0..元素个数 之外）");
+                    Str text = ub_s(u->a, "把偏移/循环范围收进对象大小内，或者先判断下标再算指针");
+                    Str code = ub_s(u->a, "if (i >= 0 && i < n) p = base + i;   // 先判范围再算指针");
+
+                    emit_ptr_arith(c, n, CONF_POSSIBLE, msg, text, code);
+                    return;
+                }
+                if (u->opts.audit_unproven)
+                    emit_unproven(c, n, ub_snip(u, ptr, n->line), 5);
+            }
+        }
+        return;
+    }
+    if (op == AST_OP_LT || op == AST_OP_LE || op == AST_OP_GT
+        || op == AST_OP_GE) {
+        if (pa && pb) {
+            chk_ptr_pair(c, n, n->a, n->b, 0);
+            return;
+        }
+        if ((pa && expr_is_null_ptr(c, n->b))
+            || (pb && expr_is_null_ptr(c, n->a))) {
+            Str msg = ub_s(u->a, "空指针和指针做关系比较（< <= > >=）：只有 == != 对空指针有定义");
+            Str text = ub_s(u->a, "判空改用 == / != 0，关系比较只在同一个对象内用");
+            Str code = ub_s(u->a, "if (p == 0) { /* 空指针 */ }   // 判空用 ==/!=，关系比较只在同一对象内用");
+
+            emit_ptr_cmp(c, n, CONF_CERTAIN, msg, text, code);
+        }
+    }
+}
+
+static void chk_deref_bounds(Ctx *c, AstExpr *ptr, AstExpr *site)
+{
+    Ub *u = c->u;
+    Sx cnt = sx_unk();
+    Sx off = sx_unk();
+    int off_ok = 0;
+
+    if (!c || c->sum_mode || !ptr || !site)
+        return;
+    if (!ptr_obj_bounds_sx(c, ptr, &cnt, &off, &off_ok) || !off_ok) {
+        if (u->opts.audit_unproven)
+            emit_unproven(c, site, ub_snip(u, ptr, site->line), 5);
+        return;
+    }
+    if (sx_cmp(off, sx_const(0)) == -1 || sx_cmp(off, cnt) == 0
+        || sx_cmp(off, cnt) == 1) {
+        Str msg = ub_cat4(u->a, ub_s(u->a, "解引用的指针偏移 "),
+                          sx_str(u->a, off),
+                          ub_s(u->a, " 越出了对象（合法元素 0.."),
+                          ub_cat3(u->a, sx_str(u->a, sx_sub(cnt, sx_const(1))),
+                                  ub_s(u->a, "；one-past-end 指针不能解引用）"),
+                                  ub_s(u->a, "")));
+        Str text = ub_s(u->a, "解引用前把指针移回对象范围内（one-past-end 只能比较，不能解引用）");
+        Str code = ub_s(u->a, "p = base + (count - 1);   // one-past-end 不能解引用");
+
+        emit_ptr_arith(c, site, CONF_CERTAIN, msg, text, code);
+    }
 }
 
 /* 容器元素个数（数组声明长度 / 堆块字节数换算）；bytes 给消息用 */
@@ -3009,6 +4501,41 @@ static void chk_index(Ctx *c, AstExpr *site, AstExpr *base, AstExpr *idx, int wr
 
         if (lv && lv->loop_const && lv->rng.has)
             loop_idx = 1;            /* 下标就是常量 for 的循环变量：区间可信 */
+    }
+    {
+        /* 对齐 + 严格别名：地址 = base 的地址 + 下标 * 元素大小 */
+        Addr aa = { 0, 0, 0, 0, 0, 0 };
+        int unc = 0;
+        Type *obj = 0;
+        int esz = (t->elem && t->elem->size > 0) ? t->elem->size : 0;
+        i64 ix = 0;
+        int ix_ok = node_const_int(u->prog, idx, &ix);
+
+        if (!ix_ok && idx && idx->kind == AE_IDENT) {
+            Var *ivv = var_resolve(c, var_find(c, idx->name));
+
+            if (ivv && ivv->has_val) {
+                ix = ivv->val;
+                ix_ok = 1;
+            }
+        }
+        if (!ix_ok) {
+            Sx sxv = sx_of_expr(c, idx);
+
+            if (sx_const_val(sxv, &ix))
+                ix_ok = 1;
+        }
+        if (addr_of(c, base, &aa)) {
+            if (ix_ok && esz > 0)
+                addr_add_bytes(&aa, ix * (i64)esz);
+            else
+                addr_unknown(&aa);
+        }
+        chk_align_at(c, aa, t->elem, site,
+                     ub_cat(c->u->a, ub_s(c->u->a, "&"),
+                            ub_snip(c->u, site, site->line)));
+        obj = obj_type_of_ptr(c, base, &unc);
+        chk_alias_at(c, t->elem, obj, site, bname, unc);
     }
     if (sx_const_val(off, &offk)) {
         if (const_idx) {
@@ -3218,12 +4745,50 @@ static void chk_member(Ctx *c, AstExpr *n, int wr)
             return;                  /* `p->m()` 的 self 可以显式给 0：方法自己判空 */
         if (deref_check(c, n->a, n, wr))
             return;
+        {
+            Type *bt = expr_type(c, n->a);
+            Type *ft = expr_type(c, n);
+            int unc = 0;
+            Type *obj = 0;
+
+            if (bt && (bt->kind == TY_PTR || bt->kind == TY_ARRAY
+                       || bt->kind == TY_SLICE))
+                bt = bt->elem;
+            if (bt && ft) {
+                Addr aa = { 0, 0, 0, 0, 0, 0 };
+                i64 foff = 0;
+
+                if (addr_of(c, n->a, &aa)) {
+                    if (type_field_offset(bt, n->name, &foff))
+                        addr_add_bytes(&aa, foff);
+                    else
+                        addr_unknown(&aa);
+                }
+                chk_align_at(c, aa, ft, n,
+                             ub_cat3(u->a, ub_s(u->a, "&("),
+                                     ub_snip(u, n, n->line), ub_s(u->a, ")")));
+            }
+            obj = obj_type_of_ptr(c, n->a, &unc);
+            chk_alias_at(c, ft, obj, n, ub_snip(u, n->a, n->line), unc);
+        }
         /* `p->f = v` 也算写过这块内存 */
         if (wr && n->a && n->a->kind == AE_IDENT) {
             Var *v = var_find(c, n->a->name);
 
             if (v && v->state == VS_HEAP)
                 v->state = VS_HEAP_INIT;
+        }
+    } else {
+        Type *ft = expr_type(c, n);
+        Type *bt = lval_type_of_expr(c, n->a, 0);
+
+        if (ft && bt) {
+            Addr aa = { 0, 0, 0, 0, 0, 0 };
+
+            if (addr_lvalue(c, n, &aa))
+                chk_align_at(c, aa, ft, n,
+                             ub_cat(u->a, ub_s(u->a, "&"),
+                                    ub_snip(u, n, n->line)));
         }
     }
     (void)u;
@@ -3253,6 +4818,11 @@ static int chk_ptr_arith(Ctx *c, AstExpr *n, int wr)
 
 static void chk_un(Ctx *c, AstExpr *n, int wr)
 {
+    Ub *u = c->u;
+    Type *pt = 0;
+    Type *lv = 0;
+    int bad = 0;
+
     if (c->sum_mode) {
         return;
     }
@@ -3261,7 +4831,22 @@ static void chk_un(Ctx *c, AstExpr *n, int wr)
     }
     if (chk_ptr_arith(c, n, wr))
         return;
-    deref_check(c, n->a, n, wr);
+    bad = deref_check(c, n->a, n, wr);
+    pt = expr_type(c, n->a);
+    if (pt && (pt->kind == TY_PTR || pt->kind == TY_ARRAY
+               || pt->kind == TY_SLICE))
+        lv = pt->elem;
+    if (lv && !bad) {
+        Addr aa = { 0, 0, 0, 0, 0, 0 };
+        int unc = 0;
+        Type *obj = 0;
+
+        addr_of(c, n->a, &aa);
+        chk_align_at(c, aa, lv, n, ub_snip(u, n->a, n->line));
+        obj = obj_type_of_ptr(c, n->a, &unc);
+        chk_alias_at(c, lv, obj, n, ub_snip(u, n->a, n->line), unc);
+        chk_deref_bounds(c, n->a, n);
+    }
 }
 
 /* memcpy / memset 之类：空指针参数。
@@ -4135,7 +5720,7 @@ static int try_inline(Ctx *c, AstExpr *n, Str name)
     /* 展开出来的状态（子 ctx 的 Var）挂在同一个临时池上：展开完就用不着了，
      * 池一旦回卷就回收，不占 Arena——大函数里调用点多的时候这点很关键 */
     sub = (Ctx){ u, callee, 0, 0, 0, c->depth + 1, c->inline_budget - nst, c,
-                 0, 0, c->pool, 0, 0, 0, 0, 0, 0 };
+                 0, 0, c->pool, 0, 0, 0, 0, 0, 0, 0 };
     arg = n->args;
     for (p = callee->params; p && arg; p = p->next, arg = arg->next) {
         Var *sp = var_get(&sub, p->name, p->type);
@@ -4165,6 +5750,12 @@ static int try_inline(Ctx *c, AstExpr *n, Str name)
                 sp->state = VS_NULL;
         } else if (is_nullish(c, arg)) {
             sp->state = VS_NULL;
+        }
+        {
+            Addr aa = { 0, 0, 0, 0, 0, 0 };
+
+            addr_of(c, arg, &aa);
+            addr_save_var(sp, aa);
         }
     }
     u->ipawork += nst;
@@ -4292,6 +5883,333 @@ static int chk_builtin_name(Str n)
     return str_is(n, "free") || str_is(n, "memcpy") || str_is(n, "memmove")
         || str_is(n, "memset") || str_is(n, "strcpy") || str_is(n, "strcat")
         || str_is(n, "strncpy") || is_thread_entry_api(n);
+}
+
+/* ---- 函数指针调用检查（UB-NULLCALL / UB-CALLTYPE / 参数对齐） ---- */
+
+static Type *call_strip(Type *t)
+{
+    int guard = 0;
+
+    while (t && t->underlying && guard++ < 16)
+        t = t->underlying;
+    return t;
+}
+
+static int call_type_compat(Type *a, Type *b)
+{
+    Type *x = 0;
+    Type *y = 0;
+
+    if (!a || !b)
+        return 1;
+    if (type_is_compatible(a, b))
+        return 1;
+    x = call_strip(a);
+    y = call_strip(b);
+    if (!x || !y)
+        return 1;
+    if (x->kind == TY_UNKNOWN || y->kind == TY_UNKNOWN)
+        return 1;
+    if (type_is_integer(x) && type_is_integer(y) && x->bits == y->bits)
+        return 1;
+    if (type_is_pointer(x) && type_is_pointer(y)) {
+        if (!x->elem || !y->elem)
+            return 1;
+        if (type_is_void(x->elem) || type_is_void(y->elem))
+            return 1;
+        return call_type_compat(x->elem, y->elem);
+    }
+    return 0;
+}
+
+static AstType *ast_func_extract(AstType *t)
+{
+    int guard = 0;
+
+    while (t && guard++ < 8) {
+        if (t->kind == AT_PTR || t->kind == AT_ARRAY) {
+            t = t->elem;
+            continue;
+        }
+        if (t->kind == AT_FUNC || t->kind == AT_CLOSURE)
+            return t;
+        return 0;
+    }
+    return 0;
+}
+
+static AstType *decl_ast_type(Ctx *c, Str name)
+{
+    Ub *u = c->u;
+    Sym *s = 0;
+    AstParam *ap = 0;
+
+    if (c->fn && c->fn->decl) {
+        for (ap = c->fn->decl->params; ap; ap = ap->next)
+            if (ap->type && str_eq(ap->name, name))
+                return ap->type;
+    }
+    s = parse_local_find(u->prog, c->fn, name);
+    if (s && s->decl && s->decl->type)
+        return s->decl->type;
+    s = prog_find(u->prog, name, 0);
+    if (s && s->decl && s->decl->type)
+        return s->decl->type;
+    return 0;
+}
+
+static AstType *func_ast_of_expr(Ctx *c, AstExpr *e)
+{
+    if (!e)
+        return 0;
+    if (e->kind == AE_CAST && e->type)
+        return ast_func_extract(e->type);
+    if (e->kind == AE_IDENT) {
+        AstType *dt = decl_ast_type(c, e->name);
+
+        return dt ? ast_func_extract(dt) : 0;
+    }
+    if (e->kind == AE_UNARY && e->op == AST_OP_DEREF)
+        return func_ast_of_expr(c, e->a);
+    return 0;
+}
+
+static int is_funcptr_expr(Ctx *c, AstExpr *e)
+{
+    Type *t = 0;
+
+    if (!e)
+        return 0;
+    if (func_ast_of_expr(c, e))
+        return 1;
+    t = expr_type(c, e);
+    if (!t)
+        return 0;
+    if (t->kind == TY_FUNC)
+        return 1;
+    if (t->kind == TY_PTR && t->elem && t->elem->kind == TY_FUNC)
+        return 1;
+    return 0;
+}
+
+static int call_targets(Ctx *c, AstExpr *callee, Func **out, int max)
+{
+    Ub *u = c->u;
+    Str nm = sx_empty();
+    Str slot = sx_empty();
+    AstExpr *e = callee;
+    FpPt *fp = 0;
+    Func *g = 0;
+    int n = 0;
+    int j = 0;
+
+    if (func_designator(c, callee, &nm)) {
+        g = find_func(u, nm);
+        if (g && max > 0) {
+            out[0] = g;
+            return 1;
+        }
+    }
+    while (e && e->kind == AE_CAST)
+        e = e->a;
+    if (e && e->kind == AE_UNARY && e->op == AST_OP_DEREF)
+        e = e->a;
+    if (!e)
+        return 0;
+    slot = slot_key(c, e, 0);
+    if (slot.s.len == 0)
+        slot = ptr_key(c, e, 0);
+    if (slot.s.len > 1 && (slot.s.data[0] == '&' || slot.s.data[0] == '*'))
+        slot = str_tail(slot, 1);
+    if (slot.s.len == 0)
+        return 0;
+    for (fp = u->fpts; fp; fp = fp->next) {
+        if (!str_eq(fp->slot, slot))
+            continue;
+        if (fp->owner.s.len > 0
+            && (!c->fn || !str_eq(fp->owner, c->fn->name)))
+            continue;
+        g = find_func(u, fp->fn);
+        if (!g)
+            continue;
+        for (j = 0; j < n; j++)
+            if (out[j] == g)
+                break;
+        if (j < n)
+            continue;
+        if (n >= max)
+            break;
+        out[n++] = g;
+    }
+    return n;
+}
+
+/* 目标函数的签名与期望的函数指针类型是否兼容（返回 1=兼容，0=明显不兼容） */
+static int func_sig_match(Ctx *c, AstType *exp, Func *f)
+{
+    AstParam *ep = 0;
+    AstParam *ap = 0;
+    Type *eret = 0;
+    int exp_var = 0;
+    int act_var = 0;
+    int exp_fall = 0;
+    int act_fall = 0;
+
+    if (!exp || !f)
+        return 1;
+    eret = exp->ret ? parse_type_of(c->u->prog, exp->ret) : 0;
+    if (eret && f->ret && !call_type_compat(eret, f->ret))
+        return 0;
+    if (!f->decl)
+        return 1;
+    exp_var = (exp->flags & AST_TF_VARIADIC) != 0;
+    exp_fall = (exp->flags & AST_TF_FALLIBLE) != 0;
+    act_fall = (f->decl->flags & AST_DF_FALLIBLE) != 0;
+    if (exp_fall != act_fall)
+        return 0;
+    ep = exp->params;
+    ap = f->decl->params;
+    for (;;) {
+        Type *et = 0;
+        Type *at = 0;
+
+        while (ep && (ep->type == 0 || str_is(ep->name, "..."))) {
+            exp_var = 1;
+            ep = ep->next;
+        }
+        while (ap && (ap->type == 0 || str_is(ap->name, "..."))) {
+            act_var = 1;
+            ap = ap->next;
+        }
+        if (!ep && !ap)
+            break;
+        if (!ep || !ap)
+            return 0;
+        et = parse_type_of(c->u->prog, ep->type);
+        at = parse_type_of(c->u->prog, ap->type);
+        if (!call_type_compat(et, at))
+            return 0;
+        ep = ep->next;
+        ap = ap->next;
+    }
+    if (exp_var != act_var)
+        return 0;
+    return 1;
+}
+
+static void chk_call_safety(Ctx *c, AstExpr *n)
+{
+    Ub *u = c->u;
+    AstExpr *callee = n ? n->a : 0;
+    Func *direct = 0;
+    int is_null = 0;
+    int conf = CONF_CERTAIN;
+
+    if (!n || !callee || c->sum_mode)
+        return;
+    if (callee->kind == AE_IDENT) {
+        direct = find_func(u, callee->name);
+        if (direct) {
+            Sym *p = direct->params;
+            AstExpr *arg = n->args;
+
+            /* 直接调用：检查实参指针的对齐是否满足形参 pointee 的对齐 */
+            for (; p && arg; p = p->next, arg = arg->next) {
+                Type *pt = p->type;
+
+                if (pt && pt->kind == TY_PTR && pt->elem
+                    && type_align_of(pt->elem) > 1) {
+                    Addr aa = { 0, 0, 0, 0, 0, 0 };
+
+                    if (addr_of(c, arg, &aa) && aa.state != 0 && !aa.is_null)
+                        chk_align_at(c, aa, pt->elem, n,
+                                     ub_snip(u, arg, n->line));
+                }
+            }
+            return;
+        }
+    }
+    /* 空函数指针调用 */
+    if (is_nullish(c, callee)) {
+        is_null = 1;
+    } else if (callee->kind == AE_UNARY && callee->op == AST_OP_DEREF
+               && is_nullish(c, callee->a)) {
+        is_null = 1;
+    } else {
+        Str k = slot_key(c, callee, 0);
+
+        if (k.s.len > 0 && k.s.data[0] != '&' && !str_has(k, "[")) {
+            Var *v = var_resolve(c, var_find(c, k));
+
+            if (v && v->state == VS_NULL) {
+                is_null = 1;
+                conf = v->state_conf ? CONF_POSSIBLE : CONF_CERTAIN;
+            }
+        }
+    }
+    if (is_null) {
+        Str base = ub_snip(u, callee, n->line);
+        Str call = ub_snip(u, n, n->line);
+        Str msg = ub_cat3(u->a, ub_s(u->a, "调用的是空函数指针 "), base,
+                          ub_s(u->a, "：跳转到地址 0 是未定义行为"));
+        Str text = ub_s(u->a, "调用前先判断函数指针非空，或者先给它赋一个真实的函数");
+        Str code = ub_cat4(u->a, ub_s(u->a, "if ("), base,
+                           ub_s(u->a, ") "), ub_cat3(u->a, call, ub_s(u->a, ""),
+                                                     ub_s(u->a, "")));
+
+        ub_emit(u, UB_NULL_CALL, conf, n->line, n->col,
+                ub_snip(u, n, n->line), msg,
+                ub_fix(FIX_GUARD, n->line, text, code));
+        return;
+    }
+    if (!is_funcptr_expr(c, callee))
+        return;                        /* 外部库函数（malloc/free…）：不是函数指针调用 */
+    /* 函数指针类型兼容性 */
+    {
+        AstType *exp = func_ast_of_expr(c, callee);
+        Func *ts[8] = { 0 };
+        int nt = call_targets(c, callee, ts, 8);
+        int i = 0;
+        int bad = 0;
+        int good = 0;
+        Str nm = sx_empty();
+
+        if (nt <= 0 || !exp) {
+            if (u->opts.audit_unproven)
+                emit_unproven(c, n, ub_snip(u, callee, n->line), 6);
+            return;
+        }
+        for (i = 0; i < nt; i++) {
+            if (!ts[i])
+                continue;
+            if (func_sig_match(c, exp, ts[i]))
+                good++;
+            else {
+                bad++;
+                if (nm.s.len == 0)
+                    nm = ts[i]->name;
+            }
+        }
+        u->naccess++;
+        if (bad <= 0) {
+            u->nproven++;
+            return;
+        }
+        {
+            int cf = (good == 0) ? CONF_CERTAIN : CONF_POSSIBLE;
+            Str msg = ub_cat3(u->a, ub_s(u->a, "函数指针调用签名与目标函数 "), nm,
+                              ub_s(u->a, " 不兼容（返回类型/参数类型/变参/可失败标注不一致）"));
+            Str text = ub_s(u->a, "让函数指针的签名与目标函数一致，不要强转成不兼容的函数指针再调用");
+            Str code = ub_cat4(u->a, ub_s(u->a, "/* 声明与 "), nm,
+                               ub_s(u->a, " 一致的函数指针：ret (*fp)(参数类型…) = "),
+                               ub_cat3(u->a, nm, ub_s(u->a, "; */"), ub_s(u->a, "")));
+
+            ub_emit(u, UB_CALL_TYPE, cf, n->line, n->col,
+                    ub_snip(u, n, n->line), msg,
+                    ub_fix(FIX_CAST, n->line, text, code));
+        }
+    }
 }
 
 static void chk_call(Ctx *c, AstExpr *n)
@@ -4648,6 +6566,11 @@ static void realloc_takeover(Ctx *c, Str newkey, AstExpr *rhs, int line)
     nv->ral_state = oldstate;
     nv->ral_size = oldsize;
     nv->ral_line = oldline;
+    nv->al_state = 1;
+    nv->al_base = 16;
+    nv->al_off = 0;
+    nv->al_lo = 0;
+    nv->al_hi = 0;
 }
 
 /* 符号下标弱更新：把 `base[` 打头的旧事实都作废（说不出是哪一格） */
@@ -4666,6 +6589,11 @@ static void forget_elems(Ctx *c, Str base)
             v->off = 0;
             v->has_val = 0;
             v->rng = rng_none();
+            v->al_state = 0;
+            v->al_base = 0;
+            v->al_off = 0;
+            v->al_lo = 0;
+            v->al_hi = 0;
         }
     }
 }
@@ -4693,6 +6621,7 @@ static void slot_alias(Ctx *c, Str key, AstExpr *rhs, Type *type)
     Sx off = ptr_off(c, rhs);
     Var *s = 0;
     i64 offk = 0;
+    Addr aa = { 0, 0, 0, 0, 0, 0 };
 
     /* 出参 / 解引用出来的槽（`*slot = …`）：内容没法用别名链表示。
      * 若在这里挂别名，`var_resolve` 会顺链追到源对象上，连「这一格被写过」
@@ -4701,11 +6630,13 @@ static void slot_alias(Ctx *c, Str key, AstExpr *rhs, Type *type)
         var_forget(c, key, type);
         return;
     }
+    addr_of(c, rhs, &aa);
     d = var_get(c, key, type);
     d->has_val = 0;
     d->rng = rng_none();
     if (pk.s.len == 0) {
         var_forget(c, key, type);        /* 说不准指向哪 */
+        addr_save_var(var_get(c, key, type), aa);
         return;
     }
     if (pk.s.data[0] == '&') {           /* 指向栈上槽本身：没有堆状态 */
@@ -4714,6 +6645,7 @@ static void slot_alias(Ctx *c, Str key, AstExpr *rhs, Type *type)
         d->state = VS_UNKNOWN;
         d->state_conf = 0;
         d->size = sx_unk();
+        addr_save_var(d, aa);
         return;
     }
     d->alias = pk;
@@ -4723,6 +6655,7 @@ static void slot_alias(Ctx *c, Str key, AstExpr *rhs, Type *type)
     d->state_conf = s ? s->state_conf : 0;
     d->size = s ? s->size : sx_unk();
     d->line = s ? s->line : 0;
+    addr_save_var(d, aa);
 }
 
 static void ub_assign(Ctx *c, AstExpr *n)
@@ -4753,7 +6686,13 @@ static void ub_assign(Ctx *c, AstExpr *n)
         } else if (n->op == AST_OP_ASSIGN && is_realloc_call(n->b)) {
             realloc_takeover(c, key, n->b, n->line);   /* 全别名失效 + 新对象 + NULL 回退 */
         } else if (n->op == AST_OP_ASSIGN && heap_of(c, n->b, &size, &zeroed)) {
+            Var *hv = 0;
+            Addr ha = { 0, 0, 0, 0, 0, 0 };
+
             var_set(c, key, lt, zeroed ? VS_HEAP_ZERO : VS_HEAP, size, n->line);
+            hv = var_get(c, key, lt);
+            addr_of(c, n->b, &ha);
+            addr_save_var(hv, ha);
             realloc_takeover(c, key, n->b, n->line);
         } else if (n->op == AST_OP_ASSIGN && is_nullish(c, n->b)) {
             var_set(c, key, lt, VS_NULL, sx_unk(), n->line);
@@ -4765,6 +6704,11 @@ static void ub_assign(Ctx *c, AstExpr *n)
             v->state_conf = 0;
             v->has_val = 0;
             v->rng = rng_none();
+            v->al_state = 0;
+            v->al_base = 0;
+            v->al_off = 0;
+            v->al_lo = 0;
+            v->al_hi = 0;
             ipa_ret_apply(c, call_of(n->b), key);   /* 返回已释放/恒空的指针：接住就记 */
         } else if (n->op == AST_OP_ASSIGN && is_alias_rhs(c, n->b)) {
             if (n->b->kind == AE_MEMBER || n->b->kind == AE_INDEX) {
@@ -4793,6 +6737,12 @@ static void ub_assign(Ctx *c, AstExpr *n)
                     d->size = sx_unk();
                     d->line = 0;
                 }
+                {
+                    Addr da = { 0, 0, 0, 0, 0, 0 };
+
+                    addr_of(c, n->b, &da);
+                    addr_save_var(d, da);
+                }
             } else {
                 slot_alias(c, key, n->b, lt);
             }
@@ -4820,6 +6770,11 @@ static void ub_assign(Ctx *c, AstExpr *n)
             v->size = sx_unk();
             v->alias = sx_empty();
             v->off = 0;
+            v->al_state = 0;
+            v->al_base = 0;
+            v->al_off = 0;
+            v->al_lo = 0;
+            v->al_hi = 0;
             if (is_alias_rhs(c, n->b))
                 slot_alias(c, key, n->b, lt);
         }
@@ -4911,6 +6866,7 @@ static void ub_expr(Ctx *c, AstExpr *n, int wr)
         if (n->a && n->a->kind == AE_IDENT)
             cf = find_func(c->u, n->a->name);
         trust = cf && cf->body ? 1 : 0;   /* 函数体展开过：状态是精确算的 */
+        chk_call_safety(c, n);
         chk_call(c, n);
         for (; arg; arg = arg->next) {
             /* `f(&x)` 且 f 没有函数体（库函数）：x 可能被写，别拿旧状态下结论 */
@@ -4936,6 +6892,7 @@ static void ub_expr(Ctx *c, AstExpr *n, int wr)
         Str guard = { (char[:]){ 0, 0 } };
 
         chk_bin(c, n);
+        chk_ptr_bin(c, n);
         ub_expr(c, n->a, 0);
         if (n->op == AST_OP_OROR || n->op == AST_OP_ANDAND) {
             Str gn[8] = { 0 };
@@ -5121,13 +7078,22 @@ static void ub_decl_chain(Ctx *c, AstDecl *d)
         v = var_get(c, y->name, y->type);
         v->type = y->type;               /* 同名再声明：以本次的类型为准 */
         v->is_static = y->is_static || ((d->flags & AST_DF_STATIC) != 0);
+        v->al_state = 0;
+        v->al_base = 0;
+        v->al_off = 0;
+        v->al_lo = 0;
+        v->al_hi = 0;
         if (init) {
             if (is_realloc_call(init)) {
                 realloc_takeover(c, y->name, init, y->line);
             } else if (heap_of(c, init, &size, &zeroed)) {
+                Addr ha = { 0, 0, 0, 0, 0, 0 };
+
                 v->state = zeroed ? VS_HEAP_ZERO : VS_HEAP;
                 v->size = size;
                 v->line = y->line;
+                addr_of(c, init, &ha);
+                addr_save_var(v, ha);
             } else if (is_nullish(c, init) && y->type && y->type->kind == TY_PTR) {
                 v->state = VS_NULL;
                 v->size = sx_unk();
@@ -5146,6 +7112,12 @@ static void ub_decl_chain(Ctx *c, AstDecl *d)
                 v->size = sx_unk();
                 v->line = y->line;
                 v->rng = rng_none();
+            }
+            {
+                Str tgt = sx_empty();
+
+                if (func_designator(c, init, &tgt))
+                    fp_note(c, y->name, tgt);
             }
             ub_expr(c, init, 0);
         }
@@ -5571,6 +7543,19 @@ static int join_var_fields(Var *t, Var *s)
         t->rebound = 1;
         chg = 1;
     }
+    if (t->al_state != s->al_state || t->al_base != s->al_base
+        || t->al_off != s->al_off || t->al_lo != s->al_lo
+        || t->al_hi != s->al_hi) {
+        Addr a1 = { 0, 0, 0, 0, 0, 0 };
+        Addr b1 = { 0, 0, 0, 0, 0, 0 };
+        Addr o1 = { 0, 0, 0, 0, 0, 0 };
+
+        addr_copy_var(&a1, t);
+        addr_copy_var(&b1, s);
+        addr_join(&o1, a1, b1);
+        addr_save_var(t, o1);
+        chg = 1;
+    }
     return chg;
 }
 
@@ -5985,12 +7970,18 @@ static int ub_cfg_func(Ctx *c, Func *f)
                 v->off = 0;
                 v->has_val = 0;
                 v->rng = rng_none();
+                v->al_state = 0;
+                v->al_base = 0;
+                v->al_off = 0;
+                v->al_lo = 0;
+                v->al_hi = 0;
             }
         }
     }
     /* 收敛后按各块入状态各跑一遍：这时才落 Finding，避免迭代中途的
      * 暂态（还没收到另一条边的状态）报出假阳性；访问计数也重新记。 */
     u->no_emit = 0;
+    c->last_audit = 0;
     u->naccess = saved_access;
     u->nproven = saved_proven;
     if (c->sum_mode) {
@@ -6022,7 +8013,7 @@ static int ub_cfg_func(Ctx *c, Func *f)
 
 static void ub_func(Ub *u, Func *f)
 {
-    Ctx ctx = { u, f, 0, 0, 0, 0, IPA_WORK, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    Ctx ctx = { u, f, 0, 0, 0, 0, IPA_WORK, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     Ctx *c = &ctx;
     Sym *p = f->params;
     Var *v = 0;
@@ -6180,7 +8171,7 @@ static int compute_summary(Ub *u, Func *f, FnSum *s)
         s->partial = 1;
         return 0;
     }
-    ctx = (Ctx){ u, f, 0, 0, 0, 0, IPA_WORK, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 };
+    ctx = (Ctx){ u, f, 0, 0, 0, 0, IPA_WORK, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
     for (p = f->params; p; p = p->next) {
         v = var_get(c, p->name, p->type);
         v->is_static = 0;
@@ -6511,6 +8502,11 @@ Ub *ub_open(Arena *a, Str file, Str src, UbOpts opts)
     u->vnull.ral_state = VS_UNKNOWN;
     u->vnull.ral_size = sx_unk();
     u->vnull.ral_line = 0;
+    u->vnull.al_state = 0;
+    u->vnull.al_base = 0;
+    u->vnull.al_off = 0;
+    u->vnull.al_lo = 0;
+    u->vnull.al_hi = 0;
     u->vnull.next = 0;
     return u;
 }
@@ -8128,4 +10124,384 @@ test "跨函数 L1：互递归释放参数后再用，审计模式必须报说�
         return err(1, "互递归的释放证明不了，必须记说不准并报出来，不能静默放过");
     if (first(u, UB_USE_AFTER_FREE) && first(u, UB_USE_AFTER_FREE)->conf == CONF_CERTAIN)
         return err(2, "互递归只能算「可能」，不许当成「一定」");
+}
+
+/* ---- 新检查回归：UB-ALIGN / UB-STRICTALIAS / UB-PTRARITH / UB-PTRCMP /
+ *      UB-NULLCALL / UB-CALLTYPE ---- */
+
+test "对齐：未对齐强转一定报，malloc 基址与 char* 合法" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    char b[8] = { 0 };\n"
+                 "    int *p = (int *)(b + 1);\n"
+                 "    return *p;\n"
+                 "}", UB_ALIGN);
+    Finding *f = first(u, UB_ALIGN);
+
+    if (!f)
+        return err(1, "char 缓冲区 +1 强转 int* 解引用应该报未对齐");
+    if (f->conf != CONF_CERTAIN)
+        return err(2, "偏移 1 可证不满足 4 字节对齐，应该是「一定」");
+    if (!str_has(f->msg, "4"))
+        return err(3, "消息里该说需要 4 字节对齐");
+    if (!str_has(f->fix.code, "memcpy"))
+        return err(4, "修法应该给出 memcpy 字节拷贝");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int *p = malloc(16);\n"
+             "    p[0] = 1;\n"
+             "    return p[0];\n"
+             "}", UB_ALIGN);
+    if (first(u, UB_ALIGN))
+        return err(5, "malloc 返回地址按 max_align_t 对齐，不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int x = 1;\n"
+             "    char *p = (char *)&x;\n"
+             "    return p[0];\n"
+             "}", UB_ALIGN);
+    if (first(u, UB_ALIGN))
+        return err(6, "char* 对齐 1，不该报");
+}
+
+test "对齐：分支汇合可能未对齐、packed 字段与函数实参" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(int c) {\n"
+                 "    char b[16] = { 0 };\n"
+                 "    int *p = (int *)b;\n"
+                 "    if (c)\n"
+                 "        p = (int *)(b + 1);\n"
+                 "    return *p;\n"
+                 "}", UB_ALIGN);
+    Finding *f = first(u, UB_ALIGN);
+
+    if (!f)
+        return err(1, "一条路径对齐、一条路径未对齐应该报");
+    if (f->conf != CONF_POSSIBLE)
+        return err(2, "合流后只能说「可能」未对齐");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "struct __attribute__((packed)) S { char c; int x; };\n"
+             "int f(void) {\n"
+             "    struct S s = { 0 };\n"
+             "    return s.x;\n"
+             "}", UB_ALIGN);
+    f = first(u, UB_ALIGN);
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(3, "packed 结构体字段偏移 1，访问 int 应该报一定");
+    if (!str_has(f->fix.code, "memcpy"))
+        return err(4, "packed 字段的修法应该给出 memcpy");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void take(int *p) { *p = 1; }\n"
+             "int f(void) {\n"
+             "    char b[8] = { 0 };\n"
+             "    take((int *)(b + 1));\n"
+             "    return 0;\n"
+             "}", UB_ALIGN);
+    if (!first(u, UB_ALIGN))
+        return err(5, "传给形参的指针未对齐也要报");
+}
+
+test "严格别名：int/float 违规，char / 对应无符号 / union 例外" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    int x = 1;\n"
+                 "    float *p = (float *)&x;\n"
+                 "    return (int)*p;\n"
+                 "}", UB_STRICT_ALIAS);
+    Finding *f = first(u, UB_STRICT_ALIAS);
+
+    if (!f)
+        return err(1, "int 对象用 float 左值访问应该报严格别名违规");
+    if (f->conf != CONF_CERTAIN)
+        return err(2, "有效类型明确是 int，应该是「一定」");
+    if (!str_has(f->fix.code, "memcpy"))
+        return err(3, "修法应该给出 memcpy 字节拷贝");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int x = 1;\n"
+             "    char *p = (char *)&x;\n"
+             "    return p[0];\n"
+             "}", UB_STRICT_ALIAS);
+    if (first(u, UB_STRICT_ALIAS))
+        return err(4, "char* 可以按字节访问任意对象，不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int x = 1;\n"
+             "    unsigned *p = (unsigned *)&x;\n"
+             "    return (int)*p;\n"
+             "}", UB_STRICT_ALIAS);
+    if (first(u, UB_STRICT_ALIAS))
+        return err(5, "对应有符号/无符号类型兼容，不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "union U { int i; float f; };\n"
+             "int f(void) {\n"
+             "    union U u = { 0 };\n"
+             "    u.i = 1;\n"
+             "    float *p = &u.f;\n"
+             "    return (int)*p;\n"
+             "}", UB_STRICT_ALIAS);
+    if (first(u, UB_STRICT_ALIAS))
+        return err(6, "union 成员互访是允许的，不该报");
+}
+
+test "指针算术：越出对象、one-past-end 解引用、空指针算术" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    int a[4] = { 0 };\n"
+                 "    int *p = a + 5;\n"
+                 "    return *p;\n"
+                 "}", UB_PTR_ARITH);
+    Finding *f = first(u, UB_PTR_ARITH);
+
+    if (!f)
+        return err(1, "a + 5 越过 4 元素数组应该报");
+    if (f->conf != CONF_CERTAIN)
+        return err(2, "偏移可证越界，应该是「一定」");
+    if (!str_has(f->fix.text, "one-past-end"))
+        return err(3, "修法里要说明 one-past-end 只能比较");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int a[4] = { 0 };\n"
+             "    int *p = a + 4;\n"
+             "    return *p;\n"
+             "}", UB_PTR_ARITH);
+    f = first(u, UB_PTR_ARITH);
+    if (!f)
+        return err(4, "a + 4 是 one-past-end，再解引用应该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int *p = 0;\n"
+             "    int *q = p + 1;\n"
+             "    return q == 0;\n"
+             "}", UB_PTR_ARITH);
+    if (!first(u, UB_PTR_ARITH))
+        return err(5, "空指针做算术应该报");
+}
+
+test "指针比较：不同对象一定报，同对象/== 安全，未知对象可能报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    int x = 0;\n"
+                 "    int y = 0;\n"
+                 "    return &x < &y;\n"
+                 "}", UB_PTR_CMP);
+    Finding *f = first(u, UB_PTR_CMP);
+
+    if (!f)
+        return err(1, "两个不同局部对象做 < 比较应该报");
+    if (f->conf != CONF_CERTAIN)
+        return err(2, "对象可证不同，应该是「一定」");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int a[4] = { 0 };\n"
+             "    return &a[0] < &a[3];\n"
+             "}", UB_PTR_CMP);
+    if (first(u, UB_PTR_CMP))
+        return err(3, "同一数组内元素比较是合法的，不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int x = 0;\n"
+             "    int y = 0;\n"
+             "    return &x == &y;\n"
+             "}", UB_PTR_CMP);
+    if (first(u, UB_PTR_CMP))
+        return err(4, "不同对象 == / != 是安全的，不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int *p) {\n"
+             "    int x = 0;\n"
+             "    return p < &x;\n"
+             "}", UB_PTR_CMP);
+    f = first(u, UB_PTR_CMP);
+    if (!f || f->conf != CONF_POSSIBLE)
+        return err(5, "形参指针与已知对象比较，对象说不准应该报「可能」");
+}
+
+test "空函数指针调用：常量 0 报，守卫后合法不报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    void (*fp)(void) = 0;\n"
+                 "    fp();\n"
+                 "}", UB_NULL_CALL);
+    Finding *f = first(u, UB_NULL_CALL);
+
+    if (!f)
+        return err(1, "调用空函数指针应该报");
+    if (f->conf != CONF_CERTAIN)
+        return err(2, "赋过 0 的局部函数指针应该是「一定」");
+    if (!str_has(f->fix.code, "if ("))
+        return err(3, "修法应该给出 if (fp) 守卫");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void (*fp)(void)) {\n"
+             "    if (fp)\n"
+             "        fp();\n"
+             "}", UB_NULL_CALL);
+    if (first(u, UB_NULL_CALL))
+        return err(4, "判空后调用不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    ((void (*)(void))0)();\n"
+             "}", UB_NULL_CALL);
+    if (!first(u, UB_NULL_CALL))
+        return err(5, "((void (*)(void))0)() 应该报");
+}
+
+test "函数指针类型：签名不兼容报，兼容不报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int add(int a, int b) { return a + b; }\n"
+                 "int f(void) {\n"
+                 "    int (*fp)(int) = add;\n"
+                 "    return fp(1);\n"
+                 "}", UB_CALL_TYPE);
+    Finding *f = first(u, UB_CALL_TYPE);
+
+    if (!f)
+        return err(1, "参数个数不一致的函数指针调用应该报");
+    if (f->conf != CONF_CERTAIN)
+        return err(2, "目标函数确定且签名明显不兼容，应该是「一定」");
+    if (!str_has(f->msg, "add"))
+        return err(3, "消息里要点出目标函数名");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int add(int a, int b) { return a + b; }\n"
+             "int f(void) {\n"
+             "    int (*fp)(int, int) = add;\n"
+             "    return fp(1, 2);\n"
+             "}", UB_CALL_TYPE);
+    if (first(u, UB_CALL_TYPE))
+        return err(4, "签名一致的函数指针调用不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int add(int a, int b) { return a + b; }\n"
+             "int f(void) {\n"
+             "    return ((int (*)(int))add)(1);\n"
+             "}", UB_CALL_TYPE);
+    if (!first(u, UB_CALL_TYPE))
+        return err(5, "强转成不兼容函数指针再调用也要报");
+}
+
+test "新检查的编号/标题/修法齐全，c6ub-ignore 按编号能压住" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    char b[8] = { 0 };\n"
+                 "    int *p = (int *)(b + 1);\n"
+                 "    return *p;   /// c6ub-ignore UB-ALIGN\n"
+                 "}", UB_ALIGN);
+
+    if (first(u, UB_ALIGN))
+        return err(1, "带编号的 c6ub-ignore UB-ALIGN 没压住");
+    if (ub_suppressed(u) != 1)
+        return err(2, "压掉的条数应该是 1");
+    if (!str_is(ub_lit(ub_check_name(UB_ALIGN)), "UB-ALIGN")
+        || !str_is(ub_lit(ub_check_name(UB_STRICT_ALIAS)), "UB-STRICTALIAS")
+        || !str_is(ub_lit(ub_check_name(UB_PTR_ARITH)), "UB-PTRARITH")
+        || !str_is(ub_lit(ub_check_name(UB_PTR_CMP)), "UB-PTRCMP")
+        || !str_is(ub_lit(ub_check_name(UB_NULL_CALL)), "UB-NULLCALL")
+        || !str_is(ub_lit(ub_check_name(UB_CALL_TYPE)), "UB-CALLTYPE"))
+        return err(3, "新检查编号名字不对");
+    if (ub_lit(ub_check_title(UB_ALIGN)).s.len <= 0
+        || ub_lit(ub_check_title(UB_STRICT_ALIAS)).s.len <= 0
+        || ub_lit(ub_check_title(UB_PTR_ARITH)).s.len <= 0
+        || ub_lit(ub_check_title(UB_PTR_CMP)).s.len <= 0
+        || ub_lit(ub_check_title(UB_NULL_CALL)).s.len <= 0
+        || ub_lit(ub_check_title(UB_CALL_TYPE)).s.len <= 0)
+        return err(4, "新检查标题不能为空");
+}
+
+test "审计模式：新访问类型（对齐/别名/指针关系/函数调用）都进 UB-UNAUDITED" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    UbOpts o = ub_opts_default();
+    Str src = ub_lit(
+        "int use(int (*fp)(int), int *p, int *q) {\n"
+        "    int x = p < q;\n"
+        "    return fp(x);\n"
+        "}\n"
+        "int pick(int *p, int i) { return p[i]; }\n");
+    Ub *u = 0;
+    Finding *f = 0;
+    int seen_rel = 0;
+    int seen_call = 0;
+    int seen_access = 0;
+
+    o.audit_unproven = 1;
+    u = ub_open(&a, ub_lit("t.c6"), src, o);
+    ub_run(u);
+    for (f = ub_findings(u); f; f = f->next) {
+        if (f->check != UB_UNAUDITED)
+            continue;
+        if (str_has(f->msg, "指针关系"))
+            seen_rel = 1;
+        if (str_has(f->msg, "函数指针"))
+            seen_call = 1;
+        if (str_has(f->msg, "对齐") || str_has(f->msg, "有效类型"))
+            seen_access = 1;
+    }
+    if (!seen_rel)
+        return err(1, "未知对象的指针比较没有进审计");
+    if (!seen_call)
+        return err(2, "未知目标的函数指针调用没有进审计");
+    if (!seen_access)
+        return err(3, "说不准的对齐/有效类型访问没有进审计");
+}
+
+test "新检查负例：安全写法一条都不报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int add(int a, int b) { return a + b; }\n"
+                 "int f(void) {\n"
+                 "    int a[4] = { 1, 2, 3, 4 };\n"
+                 "    int *p = malloc(4 * sizeof(int));\n"
+                 "    int (*fp)(int, int) = add;\n"
+                 "    int x = 0;\n"
+                 "    p[0] = 1;\n"
+                 "    if (p)\n"
+                 "        x = p[0] + (int)(&a[0] < &a[3]) + fp(a[0], a[1]);\n"
+                 "    free(p);\n"
+                 "    p = 0;\n"
+                 "    return x;\n"
+                 "}", UB_NONE);
+
+    if (first(u, UB_ALIGN))
+        return err(1, "malloc 分配与数组访问不该报对齐");
+    if (first(u, UB_STRICT_ALIAS))
+        return err(2, "同类型访问不该报严格别名");
+    if (first(u, UB_PTR_ARITH))
+        return err(3, "数组内指针不该报指针算术");
+    if (first(u, UB_PTR_CMP))
+        return err(4, "同一数组内比较不该报指针比较");
+    if (first(u, UB_NULL_CALL))
+        return err(5, "签名兼容的函数指针调用不该报空调用");
+    if (first(u, UB_CALL_TYPE))
+        return err(6, "签名兼容的函数指针调用不该报类型");
 }

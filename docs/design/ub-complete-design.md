@@ -190,3 +190,52 @@ std.analysis.lex → std.analysis.parse（完整 AST：AstProgram/AstUnit）
 - **保守降级与口径**（守住 0 误报）：摘要超限（`IPA_KEYS`/`IPA_BINDS`）或 `partial`/`opaque` 的调用点把绑定的实参 taint，`-S` 下逐条报 `UB-UNAUDITED`；`cfg` 轮数/步数超限置 `cfg_partial`、摘要不当作已证明。
 - **测试**：`std/analysis/ub.c6` 新增 8 个 L1 测试块（三层/四层 free 链、超过 48 条语句的大函数 free、全局指针跨函数释放、结构体字段指针跨函数、函数指针目标摘要、递归/互递归释放后使用的审计模式口径），总 test 由 116 增至 124，全绿（`-test` 124/124）。
 - **验收实测**：`stdub -W std` 退出码 0、0 条发现、0 「没看懂」、无 arena 溢出，耗时约 63 秒（<90 秒）；演示样例保持 9 条（一定 8、可能 1）；`ub-complete` 36 项全绿。消除误报时顺带修掉几处**真问题**：短路右式的非空前提（`!p || p->f` 链）、`free(s.p)` 该作用在字段而非整个 `s`、`T *a[N] = {0}` / 结构体零初始化不再被当成空指针、线程入口函数被当共享可写变量误报竞争。
+
+## 9. 内存访问/指针/调用一期实现记录（L6 + 新增 6 类检查）
+
+全部落在 `std/analysis/ub.c6`（不改 `parse.c6`/`cfg.c6`/`ast.c6`/`emitc.c6`/`examples/stdub.c6`），
+在原有 16 类检查之外接入 6 个新编号：
+
+- **编号/记录/修法**：`UbCheck` 新增 `UB_ALIGN`、`UB_STRICT_ALIAS`、`UB_PTR_ARITH`、
+  `UB_PTR_CMP`、`UB_NULL_CALL`、`UB_CALL_TYPE`（位于 `UB_RACE` 与 `UB_UNAUDITED` 之间）；
+  `ub_check_name`/`ub_check_title` 给出 `UB-ALIGN`/`UB-STRICTALIAS`/`UB-PTRARITH`/
+  `UB-PTRCMP`/`UB-NULLCALL`/`UB-CALLTYPE` 与中文标题；`FixShape` 增加 `FIX_CAST`
+  （改类型/对齐/字节拷贝）；每条发现都带 `Fix.text` 与可粘贴的 `Fix.code`。
+- **对齐 `UB-ALIGN`**：新增地址抽象 `Addr`（精确 `base+off` / 合流区间 `lo..hi` /
+  未知 / 空指针）与 `Var` 上的对齐事实；`addr_of`/`addr_lvalue` 覆盖整数强转、
+  `&x`、`&packed_field`、`(T*)(char*+odd)`、数组/切片元素、结构体字段偏移，
+  malloc/calloc/realloc 基址按 `max_align_t`（16）对齐、栈/全局字节数组按 16 字节
+  基址保守处理；`chk_align_at` 在解引用、下标、成员（`.`/`->`，含 packed 字段）
+  与函数实参处判一定/可能，未知在 `-S` 进 `UB-UNAUDITED`。分支汇合用 `addr_join`
+  取对齐区间，赋值/声明/别名/内联实参/摘要 join 同步传播，`var_forget`/`realloc`
+  失效时清零。
+- **严格别名 `UB-STRICTALIAS`**：`obj_type_of_ptr` 从 points-to 根取有效类型
+  （变量声明 / 堆分配点 / 字段 / 返回类型），`chk_alias_at` 用
+  `type_alias_compatible` 判定；字符类型、兼容类型、同宽有/无符号、union 成员、
+  `void*` 回转、聚合保守放行，`memcpy` 视为字节访问；不兼容报一定/可能，未知进
+  `-S` 审计；解引用/下标/成员（箭头）都接入。
+- **指针算术 `UB-PTRARITH`**：`ptr_obj_bounds_sx` 复用数组长度/堆字节数/符号区间
+  给出对象元素数与偏移；`chk_ptr_bin` 判 `p ± k` 的偏移范围是否落在 `0..元素个数`
+  （含 one-past-end 再解引用），空指针算术单独报；`chk_deref_bounds` 在 `*p` 处
+  判 one-past-end/越界；偏移通过既有 points-to 的 `off` 传给后续 `*p`/`p[i]`/
+  相减/比较。符号偏移算不出时不默认成 0（避免 `buf + n - 24` 误报）。
+- **指针比较 `UB-PTRCMP`**：`ptr_root_base` 归一到根对象键；`< <= > >=` 与指针相减
+  判不同对象（同一对象/字段链/数组安全，`== !=` 不报）；空指针关系比较报一定；
+  两边对象都未知时只进审计（避免把 `while (p < end)` 这类参数约定误报），一边
+  已知、另一边是未知形参时报可能。
+- **函数指针调用 `UB-NULLCALL` / `UB-CALLTYPE`**：`chk_call_safety` 在调用前判
+  常量 `0`/`NULL`/`(T*)0` 或状态 `VS_NULL` 的函数指针（守卫后清空不报；含弱下标
+  的成员槽不拿旧赋值硬断言）；用 `fp_note`/函数设计符取目标函数，对比返回类型、
+  参数列表、variadic、fallible 报 `UB-CALLTYPE`（保守放行未知目标，`-S` 进审计）；
+  直接调用还检查指针实参的对齐是否满足形参 pointee 对齐。
+- **审计与抑制**：`emit_unproven` 扩展 kind 3/4/5/6（对齐 / 严格别名 / 指针关系 /
+  函数调用），同 AST 节点去重避免重复计数；`/// c6ub-ignore [UB-XXX]` 按新编号
+  生效；`-q`/`-W`/`-S`/`-n` 语义不变；演示样例保持 9 条（一定 8、可能 1）。
+- **测试与回归**：`std/analysis/ub.c6` 新增 10 个测试块（对齐一定/可能/合法 malloc/
+  char*/packed/实参、严格别名违规与 char/有符号无符号/union 例外、指针算术越界与
+  one-past-end/空算术、指针比较不同对象/同对象/`==`/未知形参、空函数指针与守卫、
+  函数指针签名不兼容/兼容/强转、编号与 `c6ub-ignore`、`-S` 新访问类型审计、安全
+  写法负例），总 test 由 124 增至 134，全绿；`c6c/tests/ub-complete.sh` 扩到 22 类
+  检查正例（45 项通过），并加新检查负例、按编号抑制与 `-S` 审计断言。
+- **验收实测**：`stdub -W std` 0 条发现、耗时约 58 秒（<120 秒目标）；演示 9 条；
+  `stdub -W std` 的预处理器内存上限提示为既有现象（ub.c6 体量大，非本次引入）。
