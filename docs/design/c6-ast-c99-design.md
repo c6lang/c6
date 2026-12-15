@@ -215,6 +215,16 @@ C99 源码 ──► 宿主 cc（-std=c99 -pedantic -Wall -Wextra）──► �
 3. 汇总为 TSV + 总计行，输出下降百分比；同时用 `cc -std=c99 -pedantic -Wall -Wextra -Werror -c` 编一遍并统计 warning，再与 native 运行结果比对（stdout+退出码）。
 4. 阈值写进脚本参数（例如 `--max-ratio 2.0`、`--min-reduction 0.9`），不达标退出 1，供 CI 门禁使用。
 
+### 5.4 性能门禁（c6c99）
+
+与体积测量并行，新后端另有独立的性能门禁：语料 `c6c/bench/c99/*.c6`（纯 C
+子集、无 c6 扩展、确定性校验和），脚本 `c6c/bench/c99perf.py`，阈值
+`c6c/bench/c99-thresholds.json`，CMake target `c99perf`（只进
+`check-all-perf` 与 CTest `perf` 标签）。它把 §4.2 的 R1/R5、§5.2 的纯 C
+子集体积目标与「生成 C 用 `-O2` 编译后运行不慢于原生 1.5 倍」的耗时目标
+一起卡住；口径、指标定义与调阈值/加 bench 方法见
+[reference/c99-backend.md](../reference/c99-backend.md) 的「新 C99 后端（c6c99）性能门禁」一节。
+
 ## 6. 输出布局与 CLI 草案
 
 ### 6.1 默认：一源文件一 `.c`（`--emit-c99`）

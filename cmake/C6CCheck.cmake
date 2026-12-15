@@ -227,6 +227,15 @@ c6c_target(bench-c6c DEPENDS c6c-opt ENV ROOT=${C6C_ROOT}
           --runs 5 --assert --json "${CMAKE_BINARY_DIR}/c6c-bench-last.json"
   COMMENT "c6c: bench-c6c（c6c-opt 跑分并按 thresholds.json 断言）")
 
+# 新 C99 后端（c6 -> AST -> 可读 C99）性能门禁：语料在 c6c/bench/c99/，
+# 阈值在 c6c/bench/c99-thresholds.json。c6c99 的 CLI 与 CMake target 尚在
+# 并行落地，这里**不挂 DEPENDS c6c99**（避免当前配置失败）；脚本在运行期
+# 检查 ${C6C_BUILD}/c6c99 可执行，缺失时清晰报错退出 2。
+# TODO: c6c99 target 落地后在这里补 DEPENDS c6c99。
+c6c_target(c99perf ENV C6C=${C6C_BIN} C6C99=${C6C_BUILD}/c6c99
+  COMMAND ./tests/c99-perf.sh
+  COMMENT "c6c: c99perf（c6c99 新 C99 后端性能门禁：可读性/体积/运行比/发射+编译耗时）")
+
 # --- 2.8 c6c 编出上游 tcc（G2c），再让那个 tcc 跑 tests2 ---
 # 这一步编的是 tcc 的**源码**（语料），它要用三个**生成**物：
 #   config.h / config.mak —— tcc/CMakeLists.txt 生成（tcc-config target）

@@ -61,7 +61,7 @@ tests2 / c-testsuite 的**编译语料**，以及 c6c 的**差分 oracle**（`bu
 | [../c6c/README.md](../c6c/README.md) | c6c 自举编译器总入口 | 现行 | c6c 编译与验收 |
 | [../c6c/docs/management.md](../c6c/docs/management.md) | c6c 工程管理规范（清单/锁/打包/固件） | 现行 | 用 c6c 管理工程 |
 | [../c6c/docs/acceptance.md](../c6c/docs/acceptance.md) | c6c 四条验收命令与数字 | 现行 | 查 c6c 验收基线 |
-| [reference/c99-backend.md](reference/c99-backend.md) | C99 输出后端（c6c 默认 + tcc 形态） | 现行 | 跨平台、自举 |
+| [reference/c99-backend.md](reference/c99-backend.md) | C99 输出后端（c6c 默认 + tcc 形态；含 c6c99 性能门禁） | 现行 | 跨平台、自举、性能门禁 |
 | [reference/llvm-backend.md](reference/llvm-backend.md) | LLVM IR 后端（tcc 形态；c6c 仅 `--emit-llvm`） | 现行（需 `C6_ENABLE_TCC=ON`） | 交叉编译 |
 | [design/plan.md](design/plan.md) | 语言设计总方案 | 现行 | 改语义前 |
 | [design/implementation-notes.md](design/implementation-notes.md) | 实现说明与实现位置 | 现行 | 改代码 |
