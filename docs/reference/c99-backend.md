@@ -198,12 +198,30 @@ ptr/dbl/end[_dup]`），支持 `{expr}` 与宽度/对齐/精度/进制格式说�
 struct 单态化 `struct Vec@T` → `struct Vec_int`/`Vec_char`/`Vec_double`，实例
 按需生成并去重（与已有类型名冲突时加 `_gN` 后缀）。
 
+接口与闭包：接口 `interface I { ... }` 落成两指针值
+`typedef struct I { void *obj; const struct I_vt *vt; } I;`，对用到的
+`(接口, 结构体)` 对生成静态 vtable（`c6_vt_<I>_<S>`）与 `static inline` 包装
+方法（按实现函数首参绑定接收者，支持指针/值接收者与同名方法）；在变量初始化、
+赋值、函数实参、`return`、`(I)c` 强转与 `&c` 处插入结构体→接口转换，方法调用
+`s.m(args)` 降为 `((s).vt->m)((s).obj, args)`；接口方法可返回 `T!error`
+（`try`/`catch` 与错误槽 runtime 复用普通可失败函数路径）。闭包
+`closure RET(params)` 映射为单指针 `void *`（`sizeof` 与 `void *` 相同）；
+无捕获/捕获字面量 `AE_FN_LIT` 生成 `struct c6_cenv_N`（`struct c6_closig_N head`
+加捕获字段）、`c6_fn_N` 与 `c6_cenv_N` 堆拷贝，调用发
+`((struct c6_closig_N *)(f))->code(f, args)`；支持标量/结构体/切片捕获（含每个
+闭包实例的状态副本、返回闭包、`defer` 清理、struct 返回值闭包、推断声明
+`f = int(){...};`），函数指针转闭包生成 `struct c6_cwrap_N` + 跳板 thunk +
+`c6_clos_new` 包装；数组捕获只允许 `sizeof(a)`（按数组类型发 `sizeof`，不落
+env 字段）。闭包变参、可失败闭包、托管 `@T`/`own`/`weak`/`shared` 捕获、嵌套
+闭包、非 `sizeof` 的数组捕获以及超过 16 个捕获按 `em_todo` 显式报未支持并计入
+`emitc_errors`，不输出错误语义 C。
+
 仍未支持（按未支持节点报 `emitc_errors` 并退出 1）：函数模板 `|T|`（当前
-parse 阶段即拒绝）、嵌套/依赖型复杂泛型与泛型函数、闭包、`async`/`await`、
-接口/vtable、迭代器 `foreach`、结构体内联方法、`@T`/GC、嵌套元组类型
-`((int,int),int)`、`u[0][1]` 与 `t.__c6_t0` 直接成员名、`try`/`catch` 出现在
-`for` 头等非表达式位置。`test` 块默认不输出；`#define` 由预处理展开后不进生成
-C；不生成每模块 `.h`。
+parse 阶段即拒绝）、嵌套/依赖型复杂泛型与泛型函数、`async`/`await`、迭代器
+`foreach`、结构体内联方法、`@T`/GC（含托管捕获闭包）、变参/可失败/嵌套闭包、
+嵌套元组类型 `((int,int),int)`、`u[0][1]` 与 `t.__c6_t0` 直接成员名、
+`try`/`catch` 出现在 `for` 头等非表达式位置。`test` 块默认不输出；`#define` 由
+预处理展开后不进生成 C；不生成每模块 `.h`。
 
 切片边界检查与 `c6rt` 运行时：默认对 `s[i]` 发 `c6_slice_at(len, i)`、对区间
 `s[lo:hi]` 发 `c6_slice_span(len, lo, hi)`（越界打印并 `abort`）。错误槽
@@ -221,13 +239,16 @@ helper（使用切片边界/错误槽/f-string 的代码需自带实现）。`--
 - 语料在 `c6c/bench/c99/*.c6`：纯 C 子集的 `arith` / `array` / `calls` / `structs` /
   `branch`，加上扩展语料 `slice`（切片退化 + 边界检查下标）、`foreach`（数组/切片
   迭代）、`methods`（值/指针接收者方法）、`tuple`（元组返回/解构/字面量/下标）、
-  `defer`（defer/errdefer/err/try/catch 热循环）；所有局部变量带初始化器（C19），
-  `int main(void)` 返回确定性校验和（0-255）。扩展语料单文件模式内联 runtime
-  （自包含），逐文件模式额外发 `c6rt.c`（作为其中一个 `.c` 一起严格 `-c` 编译）。
-- `c6c/tests/c99-ext.sh`（CMake target `c99ext`）现有 17 项：`slice`/`foreach`/
-  `methods`/`tuple`/`defer`/`fstr`/`gen`/`cleanup` 等语料三向差分、inline runtime
-  内容、泛型实例命名、共享 runtime 按需裁剪（err/fstr 不含 slice helper）、
-  `--no-bounds`、`--c99-runtime=none` 与非法取值。
+  `defer`（defer/errdefer/err/try/catch 热循环）、`iface`（接口转换 + vtable 分派
+  热循环）、`closure`（捕获式/无捕获闭包调用热循环）；所有局部变量带初始化器
+  （C19），`int main(void)` 返回确定性校验和（0-255）。扩展语料单文件模式内联
+  runtime（自包含），逐文件模式额外发 `c6rt.c`（作为其中一个 `.c` 一起严格 `-c`
+  编译）。
+- `c6c/tests/c99-ext.sh`（CMake target `c99ext`）现有 25 项：`slice`/`foreach`/
+  `methods`/`tuple`/`defer`/`fstr`/`gen`/`cleanup`/`iface`/`closure` 等语料三向
+  差分、接口/闭包跨 TU 逐文件三向一致、闭包未支持构造（可失败/变参/嵌套/数组非 sizeof/托管捕获）显式报错且不落
+  产物、inline runtime 内容、泛型实例命名、共享 runtime 按需裁剪（err/fstr 不含
+  slice helper）、`--no-bounds`、`--c99-runtime=none` 与非法取值。
 - 单文件模式：`c6c99 --emit-c99 --single-c -o out.c bench.c6`，生成 C 经宿主
   `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror` 编译+链接后运行。
 - 逐文件模式：`c6c99 --emit-c99 -o outdir/ bench.c6`，检查生成的 `.c` 存在、
