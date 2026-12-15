@@ -4136,11 +4136,14 @@ static AstType *ps_typespec_raw(Parser *self)
         } else if (seen_float)
             nm = "float _Complex";
         else if (seen_double)
-            /* `long double _Complex` 不照抄拼写：发射层本来把 long double 落到
-             * `double`（8 字节），复数得跟着分量宽才对——照抄的话 cc 眼里的
-             * long double 是 16 字节，sizeof 就跟 `2 * sizeof(double)` 打架
-             * （tests/c/complex.c 的 CHECK(3)）。 */
-            nm = "double _Complex";
+            /* `long double _Complex` 照源码拼写发：发射层对 80 位浮点本来就
+             * 保留 `long double` 的拼写（emitc 的 em_float_type 认 bits==80），
+             * 复数得跟分量走同一口径——发成 `double _Complex` 的话，cc 眼里
+             * `sizeof(long double _Complex)` 是 16 字节，跟
+             * `2 * sizeof(long double)`（32）打架，tests/c/complex.c 的
+             * CHECK(3) 直接挂（native rc=0 / 发射 rc=3 那条「值不符」）。
+             * 宽度记账照旧按 c6c 的 long double=8 字节，别在这跟发射形状混改。 */
+            nm = nlong ? "long double _Complex" : "double _Complex";
         else if (seen_bool || seen_char || seen_int || seen_signed || nshort
                  || uns || nlong) {
             ps_err(self, "_Complex 只能配 float / double / long double");
