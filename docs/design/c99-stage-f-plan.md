@@ -169,23 +169,30 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
 | `docs(c99): 四把尺子的同刻基线复测` | `c99-parity-baseline.md`；查明 A/B/C 三组合数字本就相同、旧文档差值是相对路径假差 | 行为不符两语料均为 **0**；产物 `R(`/`FR[`/`D[`/`__asm__` 命中 0/0/0/0 |
 | `fix(analysis): 解析层补齐 C 语料缺口` | 区间/嵌套指定初始化、`va_arg`、`_Complex`/`__int128`、函数 typedef 声明符、`int (*p)[4]`、`[const 4]`、三字符组、`__builtin_offsetof` 带下标等 | C 语料发射 **73→94/110**、严格零告警 **55→70**、可比集行为一致 **73→91/103** |
 
-### 当前门禁状态（合入 CLI 指令识别与 parse qflags 第二批之后，本分支实测）
+### 当前门禁状态（合入横切批次 9 + 危险类清零 + pp 第三刀之后，monitor 在自己树实测）
 
-`build rc=0`、`-L daily` **5/5**、`c99cli` **70/0**、`c99ext` **25/0**、
-`std-ub`/`ubcheck`/`c6c-lint` **3/3**、`regression -LE aux` **114/114**、`aux` **4/4**、
-`c99perf` PASS（`size_ratio ≤4.03`、`run_ratio ≤0.33`，阈值文件未动）。
+`build rc=0`、`-L daily` **5/5**、`c99cli` **75/0**（批次 9 加了 5 条用例）、`c99ext` **25/0**、
+`std-ub`/`ubcheck`/`c6c-lint` **3/3**、**`-L c6c -LE perf` 7/7 全绿**、`aux` **4/4**
+（`-L regression -LE aux` 在批次 9 之前为 114/114，批次 9 之后未完整复跑，重验统一放在
+门槛 3 合入后）；`c99perf` PASS（`size_ratio ≤4.03`、`run_ratio ≤0.33`，阈值文件未动）。
 C 语料普查：**发射 95/110、严格零告警 72**（本轮起点 73/55）。
-可比集 103（`C6_EMIT_BACKEND=ast` 跑 `c99-diff.sh`）：**一致 92 / 不一致 11 / 跳过 1**。
+可比集 103（`C6_EMIT_BACKEND=ast` 跑 `c99-diff.sh`）：**一致 94 / 不一致 9 / 跳过 1**。
+自举两条线都在（pp 第三刀合入后实测）：`C6_ENABLE_TCC=OFF` 强制重编 stage0
+（`用 /usr/bin/cc 编出自举编译器`，产物 1,473,424 B，`nm -u` 无 libtcc、`ldd` 无 tcc），
+该二进制 `--pp-dump` 真进程内（`execve=1`、`clone/fork/vfork=0`）；
+`--target selfhost` → **`c6c2 == c6c3` 逐字节相同**。
 
-11 条不一致的构成，`REMAINING` 按这个分：
+**9 条不一致全部是显式发射失败**（会报错，不会给错答案）：`cleanup_attr`、
+`generic_array_decay`、`glob_addr_paren`、`invlpg`、`ltr_clflush`、`packed_size`、
+`ternary_npc`、`typeof_func`、`typeof_qualifier`。
 
-- **2 条属危险类**（产物编得过、跑得出，但退出码不符）：`complex`（rc 0≠3）、
-  `is_constexpr`（rc 42≠9）。这两条原先在 30 条显式发射失败里，解析打通后变成
-  「值错而不知」——**静默错计数从 0 回到 2**，是本轮唯一的质量倒退，必须先清。
-- **9 条是显式发射失败**（会报错，不会给错答案）：`cleanup_attr`、`generic_array_decay`、
-  `glob_addr_paren`、`invlpg`、`ltr_clflush`、`packed_size`、`ternary_npc`、`typeof_func`、
-  `typeof_qualifier`。其中 `invlpg`/`ltr_clflush` 是内联汇编（旧后端同样做不到，属 §8 坑 4
-  的账，正在被登记进 `c6c/tests/c99-out-of-scope.txt` 而不是留给测试红）。
+- 危险类 2 条**已清零**（原记「静默错计数从 0 回到 2」的倒退已回收）：`complex` 的根因是
+  复数目标类型被磨平（改按拼写发 `long double _Complex`）；`is_constexpr` 是 ICE 三目
+  折叠丢掉空指针常量的类型合成。各自有最小复现，改动前值错、改动后与 native 同值。
+- `invlpg`/`ltr_clflush` 的定性**更正过一次**：它们曾被准备登记成「旧后端同样做不到」，
+  但三向对拍实测 native 与旧后端产物行为一致（`ok=7`/`ok=9`）——旧后端是靠**整段丢弃用户
+  `__asm__`** 过尺子，新后端是显式报错。按登记口径它们属真缺口，归 `c99-emitc-parity.md`
+  **批次 11（用户 `__asm__` 发射）**，不进 out-of-scope。
 
 ### 事故记录（工程纪律，写给下一个接手的人）
 
@@ -194,6 +201,27 @@ C 语料普查：**发射 95/110、严格零告警 72**（本轮起点 73/55）�
 `.c6`）在下一位 worker 的树里报红——一度被误判成代码缺陷。处置：随 `f45ac0a` 提交把这些路径
 清出跟踪，并补 `.gitignore` 规则（`/.vtmp/`、`/.gate-tmp/`）。**以后每次 worker-finish 前，
 先确认它树里没有 scratch。**
+
+同类事故又记两笔（都出在并行验收的工程边界上，不是代码缺陷）：
+
+1. **工人在 monitor 的工作树里写文件，成品被我一次还原删掉。** 门槛 3（登记表）那批交付时，
+   `c6c/tests/{c99-diff.sh,c99-out-of-scope.txt,emit-backend.inc}` 同时出现在工人树**和 monitor
+   树**里，内容还不同（工人树是含 2 条已撤销生效行的旧版，monitor 树是修正版）。因为门槛 3
+   从未提交（`git log -S EMIT_READ_OOS` 为空、HEAD 的 `c99-diff.sh` 里 0 处该变量），monitor 树
+   那份就是唯一副本；我为「回到干净基线」执行 `git checkout --` 时把它删了，只能令工人重做。
+   教训：**工人只能写自己那棵树**（派工单里已写成硬条款），monitor 侧还原前必须先确认
+   「HEAD 里有没有这份成品」，两者内容不同时以提交为准、不许直接覆盖。
+2. **`c99test` 用 dash 跑，`set -u` 下引用未定义变量就红。** `ctest -L c6c` 的 `c6c-check-all`
+   报 `./tests/c99-diff.sh: 44: EMIT_READ_OOS: parameter not set`——不是代码退步，而是 CMake
+   目标用 `./tests/c99-diff.sh`（即 `/bin/sh`=dash）执行，而手工验收习惯用 `bash`，两边行为不同。
+   凡是往 `c6c/tests/*.sh` 加变量，必须同时保证**跨 shell**：变量在 `emit-backend.inc` 里无条件
+   赋值，或引用处写 `${VAR:-默认}`。自查命令：`cd c6c && sh ./tests/c99-diff.sh`。
+3. **ON 与 OFF 两棵构建树的 stage0 产物同名同路径**（`cmake/C6CBuild.cmake` 里 `${C6C_BIN}`
+   实际落在 `c6c/build/c6c`）。所以「`C6_ENABLE_TCC=OFF` 也编得过」这条判据裸跑
+   `cmake --build build-off` 会得到**假绿**（被上一个树的产物顶着、ninja 认为无需重做）。
+   取证必须：`rm -f c6c/build/c6c` → `cmake --build build-off --target c6c` → 看日志出现
+   `用 /usr/bin/cc 编出自举编译器`、`nm -u | grep -c libtcc` 为 0、`ldd | grep -c tcc` 为 0；
+   验完**记得再 `cmake --build build` 把 ON 版盖回去**，否则后续门禁用的是无 tcc 的产物。
 
 ### 剩余门槛（按危险度）
 
