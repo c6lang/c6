@@ -11,7 +11,7 @@
 
 ```
    源码 ──► pp ──► lex ──► parse ──► ub ──► 报告（原始 文件:行:列 + 修法 + 代码）
-             宏/包含   词法     务实 AST   16 类检查   └ pp_locate 映射回原文
+             宏/包含   词法     务实 AST   22 类检查   └ pp_locate 映射回原文
 ```
 
 ## 1. 跑起来
@@ -43,7 +43,7 @@ guard 去重、`expr`/`stmt` 等**角色宏**展开，宏生成的代码**同样
 * 没有任何 `#` 指令、也没有角色宏的文件走快路（不进预处理，文本原样分析）。
 
 **c6c 的 `--ub` 入口**：`c6c --ub` 把参数原样转交给**完整 stdub**（`examples/stdub.c6` +
-`std/analysis/*` 编出来的那个），c6c 里没有第二套 UB 检查规则——16 类检查、两档置信度、
+`std/analysis/*` 编出来的那个），c6c 里没有第二套 UB 检查规则——22 类检查、两档置信度、
 数据流/跨函数分析、`/// c6ub-ignore [UB-XXX]`、`/// c6ub-proven`、`-q`/`-W`/`-S`/`-n N`、
 目录递归和退出码 0/1/2 都以 stdub 为准。
 
@@ -120,7 +120,7 @@ demo.c6:2:44: 一定 [UB-OOB] 常量下标越界
 
   这条存在的意义是：**「没报」不等于「查过了」**。
 
-## 3. 十六类检查
+## 3. 二十二类检查
 
 每条都给「判据 / 什么时候报」和「修法形状」——修法不是散文，是能落地的动作。
 
@@ -140,10 +140,16 @@ demo.c6:2:44: 一定 [UB-OOB] 常量下标越界
 | `UB-OVERLAP` | `memcpy` 源与目标重叠 | 两个实参是同一个对象（同名标识符） | 换成 `memmove` |
 | `UB-NULLARG` | `memcpy`/`memset` 等传常量 0 指针 | 实参是字面量 0/`NULL`，且该位置必须非空 | 传真实缓冲区，或加空指针守卫 |
 | `UB-BADFREE` | `free(&局部变量)` | free 的实参是栈上变量的地址 | 删掉这次 free（栈内存自动回收） |
-| `UB-UNAUDITED` | 没证明过的内存访问（只在 `--sound` 下报） | 下标/解引用的边界或状态静态上定不下来，且没标 `c6ub-proven` | 补边界判断，或标 `/// c6ub-proven` 承认人工审计 |
+| `UB-ALIGN` | 未对齐的指针访问（解引用/成员/下标/实参） | 地址对齐可证不满足访问类型的 `alignof`：整数强转、`&packed_field`、`(int*)(char*+odd)`、切片/数组元素、结构体字段偏移；malloc/calloc/realloc 基址按 `max_align_t` 对齐；`char*`/`void*` 对齐 1 例外 | 用 `memcpy` 按字节读写，或把地址/偏移对齐到 `alignof(T)` 的倍数（给整行代码） |
+| `UB-STRICTALIAS` | 严格别名违规（C99 6.5p7） | 左值类型与 points-to 根对象有效类型（变量声明 / 堆分配点 / 字段 / 返回类型）不兼容；字符类型、兼容类型、对应有/无符号、union 成员、`void*` 转回原类型、`memcpy` 例外 | 用 `memcpy` 拷贝到正确类型的临时变量，或统一指针/对象类型 |
+| `UB-PTRARITH` | 指针算术越出对象 | `p + k` / `p - k` 的偏移可证落在 `0..元素个数` 之外（含 one-past-end 再解引用）；空指针参与算术；符号范围可证越界 | 把偏移/循环范围收进对象大小内，one-past-end 只用于比较，空指针先判空（给守卫代码） |
+| `UB-PTRCMP` | 不同对象的指针比较/相减 | `< <= > >=` 或指针相减的两个指针可证来自不同对象；同一对象/字段链/数组不报；`== !=` 始终安全；一边对象已知、一边是未知形参时按「可能」报，两边都未知只进审计 | 不同对象改用 `==` / `!=`，或把两个指针放进同一数组再比较/相减 |
+| `UB-NULLCALL` | 调用空函数指针 | 被调函数指针是常量 `0`/`NULL`/`(T*)0`，或可追到赋过 0 的变量；`if (fp)` 等守卫后合法不报 | 调用前判空并给兜底路径，或先赋真实函数（给 `if (fp) fp(...)`） |
+| `UB-CALLTYPE` | 函数指针类型不兼容 | 已知目标函数的返回类型/参数类型/变参/fallible 标注与函数指针签名明显不兼容（含强转后调用）；保守避免误报 | 声明与目标函数签名一致的函数指针，不要强转成不兼容签名再调用 |
+| `UB-UNAUDITED` | 没证明过的内存访问（只在 `--sound` 下报） | 下标/解引用的边界或状态静态上定不下来，且没标 `c6ub-proven`；新访问类型（对齐/有效类型/指针关系/函数指针目标）无法证明时同样逐条记 | 补边界/对齐/类型判断，或标 `/// c6ub-proven` 承认人工审计 |
 | `UB-RACE` | 跨线程共享可写状态 | 地址被交给**起线程**的 API（`thread_spawn` / `thread_create` / `pthread_create` …）的全局/静态变量；或者同一个局部变量/堆块交给过**两个**线程入口 | 用 `std.os.sync` 的锁或 `std.core.atomic` 的原子量包住；共享缓冲区改成每线程一份（都给到代码行） |
 
-> 上表 16 类全部由同一个完整 stdub 引擎判定；`c6c --ub` 只是把参数原样转交给它，
+> 上表 22 类全部由同一个完整 stdub 引擎判定；`c6c --ub` 只是把参数原样转交给它，
 > 不再有「c6c 内置只覆盖 9 类」的第二套实现。`UB-UNAUDITED` 需要 `-S`；
 > `UB-RACE`/`UB-UNINIT` 默认是「可能」级（`-W` 下才算失败）。
 
@@ -170,6 +176,10 @@ demo.c6:2:44: 一定 [UB-OOB] 常量下标越界
 | 出参 | `f(&x)` 且被调函数体里有 `*p = …` ⇒ 回来之后 x 状态作废；被调函数 `free(*p)` ⇒ 调用方那个变量算已释放 | `get(&bits); bits[0]`、`release(&p); p[1]` |
 | 字符串长度 | `strcpy/strcat` 的字面量长度对得上目标数组 | `char b[4]; strcpy(b, "hello")` |
 | realloc | `q = realloc(p, n)` 新建分配点，`p` 及其**全部别名**（按 points-to 反查）标失效：后续解引用/读写报 UAF、`free` 报 UAF/DFREE/BADFREE；`p = realloc(p, n)` 把 `p` 更新到新对象（旧别名仍失效）；考虑 NULL 分支（`if (!q)` 回退用 `p` 则 `p` 仍有效），旧块大小/内容状态迁移 | `q = realloc(p, 32); p[1]`、`if (!q) return; p = q;` |
+| 对齐（L6） | 地址抽象 `Addr {state=精确 base+off / 区间 lo..hi / 未知}`：栈/全局对象按 `type_align_of` 给基址对齐（字节数组按 16 字节基址保守处理），malloc/calloc/realloc 基址按 `max_align_t` 对齐；整数强转、`&x`、`&packed_field`、`(char*)p + odd`、切片/数组元素、结构体字段偏移都累加字节偏移；分支汇合取对齐区间（lo=所有路径保证、hi=最好路径），`hi % need != 0` 报一定、`lo % need != 0` 报可能、未知进 `-S` 审计 | `(int *)(b + 1)` 解引用、`&s.x`（packed）、`(int *)((char *)p + 3)`、malloc 后 `p[0]` 不报 |
+| 严格别名（L6） | 左值类型 vs points-to 根的有效类型（变量声明 / 堆分配点 / 字段 / 返回类型）；`type_alias_compatible` 放行兼容类型、同宽有/无符号、字符类型、union 成员、`void*` 回转、聚合保守放行；不兼容时一定/可能报，未知进 `-S` 审计 | `*(float *)&i` 报、`char *` 读不报、`unsigned *` 读 `int` 不报、union 成员不报 |
+| 指针算术/比较 | `p + k`/`p - k` 复用对象大小/符号区间判偏移是否落在 `0..元素个数`（含 one-past-end 边界），偏移 points-to 会沿别名传递到后续 `*p`/`p[i]`/相减/比较；空指针算术与关系比较单独判；`< <= > >=` 与指针相减按根对象键判定，同对象/字段链/数组安全，`== !=` 不报 | `a + 5` 越界、`a + 4` 解引用报、`&x < &y` 报、`&a[0] < &a[3]` 不报、`p < &x`（p 为形参）报可能 |
+| 函数指针调用 | 调用点解析 callee：常量 0/NULL 或状态 `VS_NULL` 报 `UB-NULLCALL`（`if (fp)` 守卫后状态清空）；按 `fp_note`/设计符取目标函数，对比返回类型、参数列表、variadic、fallible 报 `UB-CALLTYPE`；直接调用还检查指针实参的对齐是否满足形参 pointee 对齐；目标未知进 `-S` 审计 | `fp = 0; fp()` 报、`if (fp) fp()` 不报、`int (*)(int) = add(int,int)` 报、签名一致不报 |
 | 线程 | 全局变量地址进线程入口 ⇒ 可能的数据竞争 | `thread_spawn(worker, &g)` |
 | 位宽 | 按类型名认 `u64`/`size_t`…，说不准就当不知道，不硬报 | `u64 v; v >> 33` 合法 |
 
@@ -383,12 +393,15 @@ async 是单线程协作式，但 `std.os.thread` 共享状态仍需人工保证
    见 §1）。剩下的限制：`#include <...>` 保持 opaque——只有展开后文本里出现的
    构造才参与分析，定义在系统头里的宏生成的代码看不到；命令行 `-D` 预定义没有，
    条件编译只按文件里已有的宏算；本地 include 找不到按预处理错误算（见 §1）。
-6. **类型模型**：`parse.c6` 的语义类型层已按 x86-64 SysV 给出基础宽度/对齐、
-   struct/union/位域/packed/aligned/数组/tuple/泛型实例/enum 布局，并提供
+6. **类型模型与 L6 已实现**：`parse.c6` 的语义类型层按 x86-64 SysV 给出基础宽度/
+   对齐、struct/union/位域/packed/aligned/数组/tuple/泛型实例/enum 布局，并提供
    `type_align_of`/`type_size_of`/`type_find_field`/`type_alias_compatible`
-   等查询接口（`node_const_int` 能折叠 `sizeof`/`_Alignof`）；但不对齐/严格别名
-   （strict aliasing）这两类 UB **仍不查**——`ub.c6` 尚未接入 `UB-ALIGN`/
-   `UB-STRICTALIAS` 检查，接口先就位。
+   等查询接口（`node_const_int` 能折叠 `sizeof`/`_Alignof`）；`ub.c6` 已接入
+   `UB-ALIGN`（解引用/成员/下标/实参的地址对齐）与 `UB-STRICTALIAS`（C99 6.5p7
+   有效类型兼容）两类检查，**类型模型不再是这两类检查的限制**。边界：对齐/有效
+   类型来自静态抽象，来源未知（参数、未内联函数返回、复杂控制流）时不硬报「一定」，
+   只按「可能」或 `-S` 下的 `UB-UNAUDITED` 记账；函数指针签名不兼容检查对
+   typedef 函数指针/目标未知的调用保守放行（进审计），不做跨翻译单元的类型合并。
 7. **控制流已升级为 CFG 数据流，但不是全程序/SSA**：`std/analysis/cfg.c6` 建基本块
    与精确边（`switch` 穿透、无限循环、`goto`、`defer`/`errdefer` 清理链、`try`/`err`/
    `catch`），`ub.c6` 做工作表前向不动点、分支细化与状态 join；但仍是**函数内**分析
@@ -405,7 +418,7 @@ async 是单线程协作式，但 `std.os.thread` 共享状态仍需人工保证
 ```sh
 cmake --build build --target stdub       # 用 c6c 编出 c6c/build/stdub（无参数直接跑会分析演示样例）
 cmake --build build --target stdtest     # 三个模块的 test 块全绿（349 个模块、0 failure）
-cmake --build build --target ubcli-complete  # c6c --ub 完整 UB 引擎回归（不设 C6_STDUB，36 项）
+cmake --build build --target ubcli-complete  # c6c --ub 完整 UB 引擎回归（不设 C6_STDUB，45 项）
 cmake --build build --target ubcli       # 外部 stdub 转交路径回归（8 项，用随 c6c 构建的 stdub）
 cmake --build build --target ubpp        # stdub 预处理接入回归（tests/ub-pp.sh，19 项：宏/#include/-I/角色宏/opaque/抑制注释）
 ```
