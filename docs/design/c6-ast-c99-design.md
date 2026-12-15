@@ -354,6 +354,7 @@ C99 源码 ──► 宿主 cc（-std=c99 -pedantic -Wall -Wextra）──► �
 ### 阶段 E：c6 扩展与 runtime 共享、体积对比
 
 - 交付：切片、元组、方法/接口、泛型单态化、`foreach`、`f".."`、`defer`/`errdefer`、`T!error`/`try`/`catch`、`test` 块（`-test` 单文件）、`bf16`（可选）；共享 `c6rt.h`/`c6rt.c`；`tests/measure-c99-size.sh`；`c6c99test`（新后端差分/严格编译门禁）。
+- 当前进度：已完成切片、`foreach`、方法（规范形态）、元组（`struct c6_tuple_<tag>` + 字面量/解构/常量下标）、`defer`/`errdefer`（块尾 LIFO 清理，早退/`return`/`break`/`continue`/`goto` 正确执行，`errdefer` 仅错误路径）、`T!error`/`try`/`err`/`catch`/`iserr`（普通返回类型 + 线程局部错误槽）、f-string/`@f-string`（`c6_fmt_*` helper，逐 part 求值，支持格式说明）、简单 `struct Vec@T` 单态化（按需实例化去重，冲突加 `_gN` 后缀）；`c6rt` 按位掩码按需输出 slice/err/fstr 三组，支持 shared/inline/none；`c99-ext.sh` 扩到 17 项，新增 `tuple`/`defer` bench。剩余见 §9 末尾「未落地 / 限制」。
 - 验收命令：
   ```sh
   cmake --build build --target c6c99test
@@ -455,16 +456,21 @@ C99 源码 ──► 宿主 cc（-std=c99 -pedantic -Wall -Wextra）──► �
     发；`--no-bounds` 关闭边界 helper。名字表/作用域在发射两趟内平衡（函数进出入
     push/pop，两趟字节一致）。
 - **实测性能门禁**（`python3 c6c/bench/c99perf.py --assert`，本机 gcc）：
-  arith/array/branch/calls/structs/slice/foreach/methods 单文件 run_ratio 0.05–0.32、
-  emit_ms 1.4–2.5、cc_ms 43–86、size_ratio 1.56–2.91、warn 0、forbidden 0；逐文件
-  size_ratio 1.39–2.64，全部 PASS。
-- **门禁（一期扩展）**：新增 `c6c/tests/c99-ext.sh`（CMake target `c99ext`，已接入
-  `fast` / `check-all-c6c`）：对 `slice`/`foreach`/`methods` 三向差分（native vs
-  逐文件 vs 单文件，退出码 + stdout 一致），加开边界切片、切片切片、值/指针接收者、
-  `--no-bounds`、`shared` 落 `c6rt`、`--c99-runtime=none`、非法取值 rc2；共 9 项。
-- **未落地 / 限制**：`sema.c6`（符号/类型/常量/泛型单态化/接口 vtable/结构体内联
-  方法）仍未做——方法仅支持规范形态（顶层函数 + 点调用糖），`x.m()` 的接收者需可
-  静态判定为具名聚合；元组（`AT_TUPLE`）、闭包、`async`、接口、泛型、迭代器
-  `foreach` 仍按未支持节点报 `emitc_errors` 并退出 1；数组→切片退化只在「数组名
-  （简单式）」这一形态识别；`-test`（单文件测试运行器）、`--ub` 复用 AST 未做；
-  `#define` 展开后不进生成 C（宏已展开）；`pp` 不处理 `#include_next`/`__has_include`。
+  arith/array/branch/calls/structs/slice/foreach/methods/tuple/defer 单文件
+  run_ratio 0.05–0.33、emit_ms 1.5–4.7、cc_ms 43–88、size_ratio 1.59–3.99、
+  warn 0、forbidden 0；逐文件 size_ratio 1.40–3.84，全部 PASS。
+- **门禁（阶段 E 扩展）**：`c6c/tests/c99-ext.sh`（CMake target `c99ext`，已接入
+  `fast` / `check-all-c6c`）扩到 17 项：对 `slice`/`foreach`/`methods`/`tuple`/
+  `defer`/`fstr`/`gen`/`cleanup` 做三向差分（native vs 逐文件 vs 单文件，退出码 +
+  stdout 一致），覆盖 inline runtime 内容、泛型实例命名、共享 runtime 按需裁剪
+  （仅 err/fstr 时不带 slice helper）、`--no-bounds`、`--c99-runtime=none`、非法
+  取值 rc2。
+- **未落地 / 限制**：`sema.c6`（符号/类型/常量/接口 vtable/结构体内联方法）仍未
+  做——方法仅支持规范形态（顶层函数 + 点调用糖），`x.m()` 的接收者需可静态判定
+  为具名聚合；函数模板 `|T|`（parse 阶段即拒绝）、嵌套/依赖型复杂泛型与泛型函数、
+  闭包、`async`/`await`、接口、`@T`/GC、迭代器 `foreach`、嵌套元组类型
+  `((int,int),int)`、`u[0][1]`/`t.__c6_t0` 直接成员名、`try`/`catch` 在 `for` 头等
+  非表达式位置仍按未支持节点报 `emitc_errors` 并退出 1；数组→切片退化只在
+  「数组名（简单式）」这一形态识别；`-test`（单文件测试运行器）、`--ub` 复用 AST
+  未做；`#define` 展开后不进生成 C（宏已展开）；`pp` 不处理
+  `#include_next`/`__has_include`。

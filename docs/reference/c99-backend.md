@@ -155,8 +155,8 @@ cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -o /tmp/one /tmp/one.c && /tmp/o
 选项：`--emit-c99`（可省略，默认就是新后端）、`--single-c`（别名
 `--emit-c99-single`）、`-o FILE|DIR`、`-I DIR`（可重复，传给预处理/头搜索）、
 `--line-markers`（`EmitOpts.line_markers=1`，额外发 `#line N "path"`）、
-`--c99-runtime=shared|inline|none`（切片 c6 运行时的落法，缺省 AUTO：单文件内联、
-逐文件共享，纯 C 子集不发）、`--no-bounds`（切片下标/区间不发边界检查 helper）、
+`--c99-runtime=shared|inline|none`（c6 运行时按需落法：切片边界、错误槽
+`c6_err_*`、格式化 `c6_fmt_*`；缺省 AUTO：单文件内联、逐文件共享，纯 C 子集不发）、`--no-bounds`（切片下标/区间不发边界检查 helper）、
 `--dump-ast`（打印每个 unit 的 `ast_dump` 后退出 0）、`--check`（只解析+语义
 检查，不写 `.c`）、`-h/--help`。未知选项 / 缺参数 / 无输入 / `--c99-runtime` 非法取值
 退出 2。
@@ -182,29 +182,52 @@ cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -o /tmp/one /tmp/one.c && /tmp/o
 解析并发射到内存，任何解析/发射错误都退出 1 且**一个输出文件都不写**；写文件
 失败退出 1。不产生 `.o` 或临时文件。
 
-已知限制：一期已落地常见 c6 扩展——切片 `T[:]`（数组隐式退化、`s.data`/`s.len`、
-下标/区间 `s[i]`/`s[lo:hi]`、作形参/返回值）、`foreach` 数组/切片迭代（区间
-`foreach` 本已降级为 C `for`）、以及规范形态的方法（顶层函数首参为接收者，点调用
-`x.m()`/`p->m()` mangle 成 `T_m`）。仍未支持：元组（`AT_TUPLE`）、闭包、`async`、
-接口、泛型、迭代器 `foreach`、结构体内联方法——按未支持节点报 `emitc_errors`
-并退出 1。`test` 块默认不输出；`#define` 由预处理展开后不进生成 C；不生成每模块
-`.h`。
+已知限制：阶段 E 当前已落地常见 c6 扩展——切片 `T[:]`（数组隐式退化、
+`s.data`/`s.len`、下标/区间 `s[i]`/`s[lo:hi]`、作形参/返回值）、`foreach`
+数组/切片迭代（区间 `foreach` 本已降级为 C `for`）、规范形态的方法（顶层函数
+首参为接收者，点调用 `x.m()`/`p->m()` mangle 成 `T_m`）；元组 `(T1,T2)` 落成
+`struct c6_tuple_<tag> { T0 __c6_t0; ... }`，支持元组字面量 `(T1,T2){...}`、
+`return {a,b}`、`(int q,int r)=f()` 解构（`_` 丢弃、已有变量赋值）、常量下标
+`t[0]`；`defer`/`errdefer` 降级为块尾 LIFO 清理，直线路径、早退、`return`、
+`break`/`continue`/`goto` 都执行对应清理，`errdefer` 只在错误路径执行，清理体内
+`iserr()`/`err()` 折成当前路径；`T!error` 返回普通类型 + 线程局部错误槽，
+`return err(id,msg)` 设槽并执行清理，`try` 提升为 clear + 调用 + iserr 检查并
+传播，`catch e { ... }` 读槽并运行处理块，`iserr()` 查槽；f-string/`@f-string`
+逐 part 求值并调用 `c6_fmt_*`（`c6_fmt_begin/text/str/slice/int/uint/bool/char/
+ptr/dbl/end[_dup]`），支持 `{expr}` 与宽度/对齐/精度/进制格式说明；简单泛型
+struct 单态化 `struct Vec@T` → `struct Vec_int`/`Vec_char`/`Vec_double`，实例
+按需生成并去重（与已有类型名冲突时加 `_gN` 后缀）。
+
+仍未支持（按未支持节点报 `emitc_errors` 并退出 1）：函数模板 `|T|`（当前
+parse 阶段即拒绝）、嵌套/依赖型复杂泛型与泛型函数、闭包、`async`/`await`、
+接口/vtable、迭代器 `foreach`、结构体内联方法、`@T`/GC、嵌套元组类型
+`((int,int),int)`、`u[0][1]` 与 `t.__c6_t0` 直接成员名、`try`/`catch` 出现在
+`for` 头等非表达式位置。`test` 块默认不输出；`#define` 由预处理展开后不进生成
+C；不生成每模块 `.h`。
 
 切片边界检查与 `c6rt` 运行时：默认对 `s[i]` 发 `c6_slice_at(len, i)`、对区间
-`s[lo:hi]` 发 `c6_slice_span(len, lo, hi)`（越界打印并 `abort`）。运行时随
+`s[lo:hi]` 发 `c6_slice_span(len, lo, hi)`（越界打印并 `abort`）。错误槽
+（`c6_err_set/iserr/clear/take/peek/catch_fallthrough`）和 f-string 构造器
+（`c6_fmt_*`）同样按需进入运行时；`emitc_runtime_flags` 以位掩码 1=slice、
+2=err、4=fstr 告知 CLI，`c6rt.h`/`c6rt.c` 只声明/实现实际用到的组。运行时随
 `--c99-runtime=MODE` 决定落法：`shared`（逐文件默认）生成 `.c` 里 `#include
 "c6rt.h"`，CLI 另把 `c6rt.h` + `c6rt.c` 写到输出根目录一次；`inline`（单文件默认）
-把用到的 `static inline` helper 直接内联进同一个自包含 `.c`；`none` 不发运行时
-（自负边界）。`--no-bounds` 让下标/区间都不发边界 helper（此时 `none` 与 `shared`
-产物等价）。纯 C 子集语料（无切片）不触发运行时，`--c99-runtime` 保持 `none`。
+把用到的 `static inline` helper 直接内联进同一个自包含 `.c`；`none` 不发任何
+helper（使用切片边界/错误槽/f-string 的代码需自带实现）。`--no-bounds` 只让
+下标/区间不发边界 helper（纯 C 子集与只含 err/fstr 的语料同样不触发 slice 组）。
 
 ### 语料与 CLI 约定
 
 - 语料在 `c6c/bench/c99/*.c6`：纯 C 子集的 `arith` / `array` / `calls` / `structs` /
-  `branch`，加上一期扩展的 `slice`（切片退化 + 边界检查下标）、`foreach`（数组/切片
-  迭代）、`methods`（值/指针接收者方法）；所有局部变量带初始化器（C19），
-  `int main(void)` 返回确定性校验和（0-255）。扩展语料单文件模式内联 runtime（自包含），
-  逐文件模式额外发 `c6rt.c`（作为其中一个 `.c` 一起严格 `-c` 编译）。
+  `branch`，加上扩展语料 `slice`（切片退化 + 边界检查下标）、`foreach`（数组/切片
+  迭代）、`methods`（值/指针接收者方法）、`tuple`（元组返回/解构/字面量/下标）、
+  `defer`（defer/errdefer/err/try/catch 热循环）；所有局部变量带初始化器（C19），
+  `int main(void)` 返回确定性校验和（0-255）。扩展语料单文件模式内联 runtime
+  （自包含），逐文件模式额外发 `c6rt.c`（作为其中一个 `.c` 一起严格 `-c` 编译）。
+- `c6c/tests/c99-ext.sh`（CMake target `c99ext`）现有 17 项：`slice`/`foreach`/
+  `methods`/`tuple`/`defer`/`fstr`/`gen`/`cleanup` 等语料三向差分、inline runtime
+  内容、泛型实例命名、共享 runtime 按需裁剪（err/fstr 不含 slice helper）、
+  `--no-bounds`、`--c99-runtime=none` 与非法取值。
 - 单文件模式：`c6c99 --emit-c99 --single-c -o out.c bench.c6`，生成 C 经宿主
   `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror` 编译+链接后运行。
 - 逐文件模式：`c6c99 --emit-c99 -o outdir/ bench.c6`，检查生成的 `.c` 存在、
