@@ -4,10 +4,11 @@
 # 口径：
 #   * 不设 C6_STDUB，并且从临时 cwd 启动（cwd 下没有 build/stdub，PATH 只有
 #     /usr/bin:/bin），验证 c6c 靠 <c6c 同目录>/stdub 找到随构建产出的 stdub；
-#   * 22 类检查（DIV0/INTMIN/OVFL/SHIFT/OOB/NULL/UAF/DFREE/ESCAPE/UNINIT/
+#   * 27 类检查（DIV0/INTMIN/OVFL/SHIFT/OOB/NULL/UAF/DFREE/ESCAPE/UNINIT/
 #     VLA/OVERLAP/NULLARG/BADFREE/RACE/ALIGN/STRICTALIAS/PTRARITH/PTRCMP/
-#     NULLCALL/CALLTYPE/UNAUDITED）各有正例命中对应 [UB-XXX]，
-#     UNAUDITED 用 -S，RACE/UNINIT 用 -W 让「可能」也算失败；
+#     NULLCALL/CALLTYPE/UNAUDITED/DANGLE/UNINIT-STACK/RODATA/NORETURN/
+#     UNSEQ）各有正例命中对应 [UB-XXX]，
+#     UNAUDITED 用 -S，RACE/UNINIT/ALIGN 用 -W 让「可能」也算失败；
 #   * 负例不误报；两档置信度（一定/可能）、Fix 两行（修法/代码）；
 #   * `/// c6ub-ignore` / `/// c6ub-proven` 抑制；
 #   * -q / -W / -S / -n 行为；
@@ -52,7 +53,7 @@ run_c6c() {
     ) >"$OUT" 2>&1
 }
 
-# ---- 正例：22 类检查各一份最小触发源 ----
+# ---- 正例：27 类检查各一份最小触发源 ----
 cat >div0.c6 <<'EOF'
 int f(int a) { return a / 0; }
 EOF
@@ -129,6 +130,44 @@ int f(void) {
     return *p;
 }
 EOF
+cat >alignparam.c6 <<'EOF'
+int f(char *buf) {
+    int *p = (int *)(buf + 1);
+    return *p;
+}
+EOF
+cat >uninitstack.c6 <<'EOF'
+struct S { int a; int b; };
+int f(void) {
+    struct S s;
+    return s.b;
+}
+EOF
+cat >rodatap.c6 <<'EOF'
+int f(void) {
+    char *s = "abc";
+    s[0] = 120;
+    return 0;
+}
+EOF
+cat >danglep.c6 <<'EOF'
+void f(int **out) {
+    int x = 1;
+    *out = &x;
+}
+EOF
+cat >noreturnp.c6 <<'EOF'
+int f(int c) {
+    if (c)
+        return 1;
+}
+EOF
+cat >unseqp.c6 <<'EOF'
+int f(int i) {
+    i = i++ + 1;
+    return i;
+}
+EOF
 cat >strictalias.c6 <<'EOF'
 int f(void) {
     int x = 1;
@@ -199,12 +238,18 @@ for item in \
     "badfree.c6 UB-BADFREE 一定" \
     "race.c6 UB-RACE 可能" \
     "align.c6 UB-ALIGN 一定" \
+    "alignparam.c6 UB-ALIGN 可能" \
     "strictalias.c6 UB-STRICTALIAS 一定" \
     "ptrarith.c6 UB-PTRARITH 一定" \
     "ptrcmp.c6 UB-PTRCMP 一定" \
     "nullcall.c6 UB-NULLCALL 一定" \
     "calltype.c6 UB-CALLTYPE 一定" \
-    "unaudited.c6 UB-UNAUDITED 可能"
+    "unaudited.c6 UB-UNAUDITED 可能" \
+    "uninitstack.c6 UB-UNINIT-STACK 一定" \
+    "rodatap.c6 UB-RODATA 一定" \
+    "danglep.c6 UB-DANGLE 一定" \
+    "noreturnp.c6 UB-NORETURN 一定" \
+    "unseqp.c6 UB-UNSEQ 一定"
 do
     set -- $item
     pfile=$1
@@ -212,7 +257,7 @@ do
     pconf=$3
     case "$pcode" in
     UB-UNAUDITED) pflags="-S" ;;
-    UB-UNINIT | UB-RACE) pflags="-W" ;;
+    UB-UNINIT | UB-RACE | UB-ALIGN) pflags="-W" ;;
     *) pflags="" ;;
     esac
     if [ -n "$pflags" ]; then
@@ -276,6 +321,69 @@ if [ "$rc" = 0 ] && ! grep -q '\[UB-' "$OUT" && grep -q '0 条发现' "$OUT"; th
 else
     bad "负例：对齐/别名/指针关系/函数指针的安全写法不误报" "rc=$rc"
 fi
+cat >uninitstack_ok.c6 <<'EOF'
+struct S { int a; };
+int f(void) {
+    int x = 1;
+    int a[2] = { 0, 0 };
+    struct S s = { 1 };
+    return x + a[1] + s.a;
+}
+EOF
+cat >rodata_ok.c6 <<'EOF'
+int f(void) {
+    char buf[] = "abc";
+    char *s = "abc";
+    buf[0] = 120;
+    s = "xyz";
+    return buf[0];
+}
+EOF
+cat >dangle_ok.c6 <<'EOF'
+static int keep = 1;
+int *gp;
+void save(void) { gp = &keep; }
+int f(void) {
+    int x = 1;
+    int *p = &x;
+    *p = 2;
+    return x;
+}
+EOF
+cat >noreturn_ok.c6 <<'EOF'
+int f(int c) {
+    if (c)
+        return 1;
+    return 0;
+}
+int g(int c) {
+    if (c)
+        return 1;
+    abort();
+}
+int h(int c) {
+    if (c)
+        return 1;
+    err();
+}
+EOF
+cat >unseq_ok.c6 <<'EOF'
+int g(int a, int b) { return a + b; }
+int f(int i) {
+    int j = i++;
+    int k = g(j, i++);
+    return k + (i + 1);
+}
+EOF
+for nfile in uninitstack_ok.c6 rodata_ok.c6 dangle_ok.c6 noreturn_ok.c6 unseq_ok.c6; do
+    run_c6c -W "$nfile"
+    rc=$?
+    if [ "$rc" = 0 ] && ! grep -q '\[UB-' "$OUT" && grep -q '0 条发现' "$OUT"; then
+        ok "负例：$nfile 不误报"
+    else
+        bad "负例：$nfile 不误报" "rc=$rc"
+    fi
+done
 
 # ---- 两档置信度与 -q / -W / -S / -n ----
 run_c6c uninit.c6
