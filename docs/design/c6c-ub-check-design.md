@@ -1,8 +1,13 @@
 # c6c 内置 UB 检查（设计）
 
-> **状态**：设计稿（只调研、未改代码）· **层**：编译器 / 分析 · **相关**：
+> **状态**：历史设计稿（**已废弃，未采用**）· **层**：编译器 / 分析 · **相关**：
 > [ubcheck.md](../ubcheck.md)、[c6c-gap-fixes.md](c6c-gap-fixes.md) §5、[cli.md](../reference/cli.md)、
 > `c6c/src/main.c6` 的 `c6c_run_ub`、`c6c/tests/ub-check.sh`、`tcc/tcc.c:557-633`
+>
+> 需求已改为交付**完整** UB 检查：唯一实现是 `examples/stdub.c6` + `std/analysis/*` 的
+> 完整引擎，随 c6c 默认构建/安装（CMake target `stdub`，输出 `c6c/build/stdub`）；
+> `c6c/src` 不保留内置 UB 规则，`--ub` 仍只 fork/exec stdub。本文保留作为当时 MVP 方案
+> 的调研记录，§0–§8 的实现建议均已作废。
 
 ## 0. 结论（先看这段）
 

@@ -243,7 +243,8 @@ static void usage(FILE *fp)
         "                       用系统 cc/gcc 链接后可 gdb/addr2line）\n"
         "  -b                   数组下标边界检查（越界打印一行、退出码 2；\n"
         "                       只查编译期知道长度的数组）\n"
-        "  --ub|-fub            转交 stdub 做 UB 检查（不编译）\n"
+        "  --ub|-fub            用完整 stdub 做 UB 检查（不编译、不产 .o；默认用\n"
+        "                       随 c6c 构建/安装的 stdub，C6_STDUB 可覆盖）\n"
         "  -O0|-O1|-O2|-O3      IR 分级优化（默认 -O0；-O 等价于 -O1）\n"
         "  -nostdlib            不自动带上 c6c 自带运行时（lib/rt.c6）\n"
         "  C6_RT_ONDEMAND=0     环境开关，关掉“运行库按需保留”：-o 产物默认\n"
@@ -1902,7 +1903,8 @@ static int c6c_run_ub(int argc, char **argv)
         fprintf(stderr, "c6c: C6_STDUB 指向的 '%s' 跑不起来\n", env);
     else
         fprintf(stderr, "c6c: 找不到 UB 检查器 stdub"
-                        "（先跑 'make std-ub'，或用 C6_STDUB=/path/to/stdub 指定）\n");
+                        "（先跑 'cmake --build build --target stdub'，"
+                        "或用 C6_STDUB=/path/to/stdub 指定）\n");
     return 2;
 }
 

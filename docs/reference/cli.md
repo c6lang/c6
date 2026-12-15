@@ -79,7 +79,7 @@ c6c 的类型系统只把 `const` 记在**对象**上（`int *const p`），基�
 | `-errbase-file=FILE` | 指定别的钉号表（必须存在，否则报 C128） |
 | `-no-errbase` | 完全不读钉号表（自动号段照旧） |
 | `-Wgeneric-depth` / `-Wno-generic-depth` | 泛型实例嵌套深度告警（默认开） |
-| `--ub FILE|DIR...`（别名 `-fub`） | 不编译，直接把源码交给 UB 检查器 `stdub`（第八十四批）；给目录会递归扫里面所有 `*.c6`：`--ub -W` 走安全门模式、`--ub -S` 走健全模式；找不到 `stdub` 时用 `C6_STDUB=/path` 指定。详见 [ubcheck.md](../ubcheck.md) |
+| `--ub FILE|DIR...`（别名 `-fub`） | 不编译、不产 `.o` 的 UB 检查：把参数原样转交随 c6c 构建/安装的完整 `stdub`（16 类检查：`UB-DIV0`/`UB-INTMIN`/`UB-OVFL`/`UB-SHIFT`/`UB-OOB`/`UB-NULL`/`UB-UAF`/`UB-DFREE`/`UB-ESCAPE`/`UB-UNINIT`/`UB-VLA`/`UB-OVERLAP`/`UB-NULLARG`/`UB-BADFREE`/`UB-RACE`/`UB-UNAUDITED`），目录递归扫 `*.c6`；`-W` 安全门（「可能」与「没看懂」算失败）、`-S` 健全模式（逐条报 `UB-UNAUDITED`，`/// c6ub-proven` 可压）、`-q` 只留「一定」、`-n N` 限条数、`-h` 帮助，支持 `/// c6ub-ignore [UB-XXX]`。查找顺序 `C6_STDUB`（设了只用它）→ `./build/stdub` → `./stdub` → `<c6c 同目录>/stdub`；默认构建/安装都带 stdub，退出码 0/1/2 原样返回。详见 [ubcheck.md](../ubcheck.md) |
 
 ### 后端选择
 
