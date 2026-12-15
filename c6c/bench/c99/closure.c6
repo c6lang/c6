@@ -1,0 +1,23 @@
+/* 闭包热循环：捕获式闭包与无捕获闭包在循环里反复调用。
+ * 覆盖 closure 类型、捕获 env、隐藏首参 thunk 调用。
+ * 返回值是确定性校验和（0-255）；与原生 c6c 退出码一致。 */
+int main(void)
+{
+    int step = 7;
+    int seed = 3;
+    closure int(int) f = int(int x) {
+        seed = (seed + step) & 255;
+        return (x + seed) & 255;
+    };
+    closure int(int) g = int(int x) {
+        return (x + 3) & 255;
+    };
+    int acc = 1;
+    int i = 0;
+
+    for (i = 0; i < 20000000; i++) {
+        acc = f(acc);
+        acc = g(acc);
+    }
+    return acc & 255;
+}

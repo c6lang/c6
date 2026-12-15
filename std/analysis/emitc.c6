@@ -73,15 +73,26 @@
  *     f-string/`@f-string` -> 逐 part 求值并调用 `c6_fmt_*`（`@f` 用 dup 副本）；
  *     简单 `struct Vec@T` -> 按需单态化 `struct Vec_int` 等并去重；
  *     区间 `foreach` -> C for；数组/切片 foreach -> 隐藏下标循环；
+ *     接口 `interface I` -> 两指针值 `struct I { void *obj; const struct I_vt *vt; }`；
+ *       按用到的 `(I, 结构体)` 对发 `static const struct I_vt c6_vt_I_S` 与
+ *       `static inline` 包装函数；赋值/实参/返回/`(I)c`/`&c` 插入转换；
+ *       接口方法调用 -> `((s).vt->m)((s).obj, ...)`；可失败接口方法复用错误槽；
+ *     闭包 `closure RET(P...)` -> `void *`；无捕获/捕获字面量 ->
+ *       `struct c6_cenv_N { struct c6_closig_N head; ...捕获字段 }` + `c6_fn_N` +
+ *       堆拷贝 `c6_clos_new`，调用 `((struct c6_closig_N *)(f))->code(f, ...)`；
+ *       标量/结构体/切片捕获、返回闭包、`defer`、struct 返回、数组仅 `sizeof`；
+ *       函数指针→闭包 -> `struct c6_cwrap_N` + `static inline` 跳板包装；
+ *       变参/可失败闭包、托管捕获、嵌套闭包、非 sizeof 数组捕获显式 TODO；
  *     `AD_MACRO`：发 `macro ... (not expanded)` 块注释并 `nerr++`；
  *     `AD_TEST`：默认不输出（只发 `test: ...` 块注释），不执行 test 体；
  *     结构体内联方法：发成 struct 后面的普通函数并注明 `method ...`。
  * - **未支持节点**：不静默丢弃：输出 `TODO emitc: <kind> @ line` 块注释（表达式
  *   位置再补一个 `0` 占位）并 `nerr++`；`emitc_finish` 返回 -2，调用方据此知道
- *   「这块没翻译」。当前未支持：AE_AWAIT/AE_FN_LIT/AE_SLICE/AE_STMT_EXPR/
- *   AE_ALIGNOF、闭包/接口/异步、AS_ASM/AS_CO/AS_SPAWN/AS_TASK/AS_THREAD、
- *   非区间非数组/切片 AS_FOREACH、AD_INTERFACE、复杂/嵌套泛型与函数模板、
- *   AT_CLOSURE/AT_TYPEOF/AT_AUTO/AT_VALUE/AT_UNKNOWN、嵌套元组类型/`u[0][1]`、
+ *   「这块没翻译」。当前未支持：AE_AWAIT/AE_STMT_EXPR/AE_ALIGNOF 等、
+ *   变参/可失败闭包与嵌套/托管捕获闭包、非 sizeof 数组捕获、接口缺失 vtable
+ *   的转换、`async`/`await`/GC、函数模板与复杂/嵌套泛型、AD_MACRO、
+ *   AS_ASM/AS_CO/AS_SPAWN/AS_TASK/AS_THREAD、非区间非数组/切片 AS_FOREACH、
+ *   AT_TYPEOF/AT_AUTO/AT_VALUE/AT_UNKNOWN、嵌套元组类型/`u[0][1]`、
  *   `t.__c6_t0` 直接成员名等。
  * - **单文件模式**：`emitc_program` 先发公共 preamble + 去重后的 slice 定义 +
  *   跨 unit 去重后的函数原型，再按 `p->units` 顺序发每个 unit 的 module/import
@@ -120,6 +131,36 @@ enum EmitCLimits {
     EMITC_MAX_TRY = 16,
     EMITC_MAX_GEN = 32,
     EMITC_MAX_GENARGS = 4,
+    EMITC_MAX_IFACE = 32,
+    EMITC_MAX_CSIG = 32,
+    EMITC_MAX_FNLIT = 32,
+    EMITC_MAX_CAPS = 16,
+    EMITC_MAX_IFVT = 32,
+};
+
+/* 闭包字面量的捕获项与签名（C99 后端：单指针 + 堆 env + 隐藏首参）。 */
+struct EmClosCap {
+    Str name;
+    AstType *type;
+    int is_array;            /* 数组捕获只用于 sizeof（不落 env 字段） */
+};
+
+struct EmClosLit {
+    AstExpr *expr;
+    int sig;
+    int line;
+    int fallible;
+    int variadic;
+    int unsupported;
+    int ncap;
+    EmClosCap cap[EMITC_MAX_CAPS];
+};
+
+struct EmClosSig {
+    AstType *ret;
+    AstParam *params;
+    int variadic;
+    int fallible;
 };
 
 /* 运行时模式（--c99-runtime=shared|inline|none 的发射层位）：
@@ -184,12 +225,43 @@ struct EmitC {
     Str plain[EMITC_MAX_NAMES];   /* 扫描期：被当作 `f()` 调用的普通名集合 */
     int n_plain;
     /* 顶层函数记录：返回值类型（供 slice 传播）+ 方法信息（接收者结构名/自参指针性） */
+    AstDecl *fr_decl[EMITC_MAX_NAMES];
     Str fr_name[EMITC_MAX_NAMES];
     AstType *fr_ret[EMITC_MAX_NAMES];
     AstParam *fr_params[EMITC_MAX_NAMES];
     Str fr_struct[EMITC_MAX_NAMES]; /* 非空=是方法，值为接收者结构名 */
     int fr_self_ptr[EMITC_MAX_NAMES];
     int n_fr;
+    /* 接口表：名字 -> AD_INTERFACE（vtable/转换用） */
+    Str if_name[EMITC_MAX_IFACE];
+    AstDecl *if_decl[EMITC_MAX_IFACE];
+    int n_if;
+    /* 闭包签名/字面量（扫描期收集，两趟发射一致） */
+    EmClosSig csig[EMITC_MAX_CSIG];
+    AstType syn_clos[EMITC_MAX_CSIG];
+    int n_csig;
+    EmClosLit fl[EMITC_MAX_FNLIT];
+    int n_fl;
+    int need_closure;
+    /* 接口实现对（iface, struct）在扫描期按转换点收集，只发用到的 vtable/wrapper */
+    Str ifvt_if[EMITC_MAX_IFVT];
+    Str ifvt_st[EMITC_MAX_IFVT];
+    int n_ifvt;
+    /* 闭包捕获收集器的局部作用域表 */
+    Str sn_name[EMITC_MAX_NAMES];
+    AstType *sn_type[EMITC_MAX_NAMES];
+    int sn_n;
+    int cap_mode;
+    int cap_outer;
+    int cap_lit;
+    AstType *collect_ret;
+    /* 当前正在发射闭包函数体时的上下文 */
+    int in_closure;
+    int clos_active;
+    /* 闭包函数体发射时暂存 nm 名字表，避免局部名覆盖全局名后无法恢复 */
+    Str bk_name[EMITC_MAX_NAMES];
+    AstType *bk_type[EMITC_MAX_NAMES];
+    int bk_n;
     int need_runtime;   /* 扫描期发现需要 c6rt（边界检查的切片下标/区间） */
     int need_slice_rt;  /* 需要切片边界 helper */
     int need_err;       /* 需要错误槽 helper（T!error/try/catch/err/iserr） */
@@ -673,6 +745,21 @@ static int em_type_same(AstType *a, AstType *b)
                 return 0;
         return x == 0 && y == 0;
     }
+    case AT_FUNC:
+    case AT_CLOSURE: {
+        AstParam *x = a->params;
+        AstParam *y = b->params;
+
+        if (!em_type_same(a->ret, b->ret))
+            return 0;
+        while (x && y) {
+            if (!em_type_same(x->type, y->type))
+                return 0;
+            x = x->next;
+            y = y->next;
+        }
+        return x == 0 && y == 0;
+    }
     default:
         return 0;
     }
@@ -1043,6 +1130,187 @@ static AstType *em_typedef_find(EmitC *self, Str name)
     return 0;
 }
 
+/* ---- 接口与闭包的表（扫描期登记，发射期查询） ---- */
+
+static void em_iface_add(EmitC *self, Str name, AstDecl *d)
+{
+    int i = 0;
+
+    if (!self || !d || name.s.len <= 0 || !name.s.data)
+        return;
+    for (i = 0; i < self->n_if; i++) {
+        if (em_str_eq(self->if_name[i], name)) {
+            self->if_decl[i] = d;
+            return;
+        }
+    }
+    if (self->n_if < EMITC_MAX_IFACE) {
+        self->if_name[self->n_if] = name;
+        self->if_decl[self->n_if] = d;
+        self->n_if++;
+    }
+}
+
+static AstDecl *em_iface_find(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return 0;
+    for (i = 0; i < self->n_if; i++)
+        if (em_str_eq(self->if_name[i], name))
+            return self->if_decl[i];
+    return 0;
+}
+
+static AstDecl *em_iface_of_type(EmitC *self, AstType *t)
+{
+    int guard = 0;
+
+    if (!self || !t)
+        return 0;
+    while (t && t->kind == AT_NAMED && guard < 8) {
+        AstType *u = em_typedef_find(self, t->name);
+
+        if (!u || u == t)
+            break;
+        t = u;
+        guard++;
+    }
+    if (t && t->kind == AT_NAMED)
+        return em_iface_find(self, t->name);
+    return 0;
+}
+
+static AstType *em_closure_resolve(EmitC *self, AstType *t)
+{
+    int guard = 0;
+
+    if (!self || !t)
+        return 0;
+    while (t && t->kind == AT_NAMED && guard < 8) {
+        AstType *u = em_typedef_find(self, t->name);
+
+        if (!u || u == t)
+            break;
+        t = u;
+        guard++;
+    }
+    if (t && t->kind == AT_CLOSURE)
+        return t;
+    return 0;
+}
+
+static int em_params_is_variadic(AstParam *p)
+{
+    for (; p; p = p->next)
+        if (em_str_is(p->name, "..."))
+            return 1;
+    return 0;
+}
+
+static int em_params_same(AstParam *a, AstParam *b)
+{
+    while (a && b) {
+        if (!em_type_same(a->type, b->type))
+            return 0;
+        a = a->next;
+        b = b->next;
+    }
+    return a == 0 && b == 0;
+}
+
+static int em_csig_add(EmitC *self, AstType *ret, AstParam *params, int flags)
+{
+    int i = 0;
+    int variadic = em_params_is_variadic(params);
+    int fallible = (flags & AST_TF_FALLIBLE) != 0;
+
+    if (!self || !ret)
+        return -1;
+    if (flags & AST_TF_VARIADIC)
+        variadic = 1;
+    for (i = 0; i < self->n_csig; i++) {
+        EmClosSig *s = &self->csig[i];
+
+        if (s->variadic == variadic && s->fallible == fallible
+            && em_type_same(s->ret, ret)
+            && em_params_same(s->params, params))
+            return i;
+    }
+    if (self->n_csig >= EMITC_MAX_CSIG)
+        return -1;
+    self->csig[self->n_csig].ret = ret;
+    self->csig[self->n_csig].params = params;
+    self->csig[self->n_csig].variadic = variadic;
+    self->csig[self->n_csig].fallible = fallible;
+    self->syn_clos[self->n_csig].kind = AT_CLOSURE;
+    self->syn_clos[self->n_csig].flags = (variadic ? AST_TF_VARIADIC : 0)
+                                        | (fallible ? AST_TF_FALLIBLE : 0);
+    self->syn_clos[self->n_csig].ret = ret;
+    self->syn_clos[self->n_csig].params = params;
+    self->n_csig++;
+    return self->n_csig - 1;
+}
+
+static int em_csig_of_type(EmitC *self, AstType *t)
+{
+    AstType *ct = em_closure_resolve(self, t);
+    int i = 0;
+
+    if (!self || !ct)
+        return -1;
+    for (i = 0; i < self->n_csig; i++) {
+        EmClosSig *s = &self->csig[i];
+
+        if (s->variadic == (em_params_is_variadic(ct->params)
+                            || (ct->flags & AST_TF_VARIADIC) != 0)
+            && s->fallible == ((ct->flags & AST_TF_FALLIBLE) != 0)
+            && em_type_same(s->ret, ct->ret)
+            && em_params_same(s->params, ct->params))
+            return i;
+    }
+    return em_csig_add(self, ct->ret, ct->params, ct->flags);
+}
+
+static int em_fl_find(EmitC *self, AstExpr *e)
+{
+    int i = 0;
+
+    if (!self || !e)
+        return -1;
+    for (i = 0; i < self->n_fl; i++)
+        if (self->fl[i].expr == e)
+            return i;
+    return -1;
+}
+
+static AstDecl *em_method_decl(EmitC *self, Str fname, Str sname)
+{
+    int i = 0;
+
+    if (!self || fname.s.len <= 0)
+        return 0;
+    for (i = 0; i < self->n_fr; i++) {
+        if (em_str_eq(self->fr_name[i], fname)
+            && em_str_eq(self->fr_struct[i], sname))
+            return self->fr_decl[i];
+    }
+    return 0;
+}
+
+static int em_params_count(AstParam *p)
+{
+    int n = 0;
+
+    for (; p; p = p->next) {
+        if (em_str_is(p->name, "..."))
+            continue;
+        n++;
+    }
+    return n;
+}
+
 /* 若 t 是「具名聚合」类型（struct/union，含 typedef 名），返回其结构名，否则空名 */
 static Str em_named_tag(Str name, int tag_kind)
 {
@@ -1115,6 +1383,15 @@ static Str em_expr_struct(EmitC *self, AstExpr *e, int *is_ptr)
     *is_ptr = 0;
     if (!self || !e)
         return em_empty();
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR) {
+        Str s = em_expr_struct(self, e->a, is_ptr);
+
+        if (s.s.len > 0) {
+            *is_ptr = 1;
+            return s;
+        }
+        return em_empty();
+    }
     if (e->kind == AE_IDENT)
         t = em_name_lookup(self, e->name);
     else if (e->kind == AE_CALL && e->a && e->a->kind == AE_IDENT)
@@ -1138,6 +1415,8 @@ static int em_simple(AstExpr *e)
 /* ---- 表达式类型推断（供 f-string 选择 helper 与 tuple 成员访问） ---- */
 
 static AstType *em_expr_type(EmitC *self, AstExpr *e);
+static AstType *em_resolve_td(EmitC *self, AstType *t);
+static AstDecl *em_iface_member_find(AstDecl *iface, Str name);
 
 static AstType *em_tuple_elem(AstType *t, i64 idx)
 {
@@ -1193,6 +1472,18 @@ static AstType *em_struct_field_type(EmitC *self, AstType *t, Str name, int *is_
         if (d)
             return em_fields_type(d->fields, name);
     }
+    return 0;
+}
+
+static int em_is_top_func_name(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0)
+        return 0;
+    for (i = 0; i < self->n_fr; i++)
+        if (em_str_eq(self->fr_name[i], name))
+            return 1;
     return 0;
 }
 
@@ -1255,10 +1546,35 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
         return 0;
     }
     if (e->kind == AE_CALL) {
-        if (e->a && e->a->kind == AE_IDENT)
+        if (e->a && e->a->kind == AE_MEMBER) {
+            AstType *rt = em_expr_type(self, e->a->a);
+            AstDecl *ifc = em_iface_of_type(self, rt);
+
+            if (ifc) {
+                AstDecl *mb = em_iface_member_find(ifc, e->a->name);
+                return mb ? mb->type : 0;
+            }
             return em_name_lookup(self, e->a->name);
-        if (e->a && e->a->kind == AE_MEMBER)
-            return em_name_lookup(self, e->a->name);
+        }
+        if (e->a && e->a->kind == AE_IDENT) {
+            AstType *ft = em_name_lookup(self, e->a->name);
+            AstType *ct = 0;
+
+            if (em_is_top_func_name(self, e->a->name))
+                return ft;
+            ct = em_closure_resolve(self, ft);
+            if (ct)
+                return ct->ret;
+            {
+                AstType *rt = em_resolve_td(self, ft);
+                if (rt && rt->kind == AT_PTR) {
+                    AstType *et = em_resolve_td(self, rt->elem);
+                    if (et && et->kind == AT_FUNC)
+                        return et->ret;
+                }
+            }
+            return ft;
+        }
         return 0;
     }
     if (e->kind == AE_ASSIGN)
@@ -1314,6 +1630,7 @@ static void em_func_reg(EmitC *self, AstDecl *d)
     if (self->n_fr >= EMITC_MAX_NAMES)
         return;
     sname = d->params ? em_recv_struct(d->params->type, &sp) : em_empty();
+    self->fr_decl[self->n_fr] = d;
     self->fr_name[self->n_fr] = d->name;
     self->fr_ret[self->n_fr] = d->type;
     self->fr_params[self->n_fr] = d->params;
@@ -1403,7 +1720,12 @@ static void em_scan_type(EmitC *self, AstType *t)
         em_scan_expr(self, t->len_expr);
         return;
     case AT_FUNC:
+        em_scan_type(self, t->ret);
+        em_scan_params(self, t->params);
+        return;
     case AT_CLOSURE:
+        self->need_closure = 1;
+        em_csig_add(self, t->ret, t->params, t->flags);
         em_scan_type(self, t->ret);
         em_scan_params(self, t->params);
         return;
@@ -1547,6 +1869,10 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
         else if (e->a->kind == AE_IDENT)
             em_name_set_add(self->plain, &self->n_plain, e->a->name);
     }
+    if (e->kind == AE_FN_LIT) {
+        self->need_closure = 1;
+        em_csig_add(self, e->type, e->params, e->flags);
+    }
     em_scan_type(self, e->type);
     em_scan_expr(self, e->a);
     em_scan_expr(self, e->b);
@@ -1589,6 +1915,14 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
     if ((d->kind == AD_STRUCT || d->kind == AD_UNION || d->kind == AD_ENUM)
         && d->name.s.len > 0)
         em_struct_add(self, d->name, d);
+    if (d->kind == AD_INTERFACE && d->name.s.len > 0) {
+        AstDecl *m = 0;
+
+        em_iface_add(self, d->name, d);
+        for (m = d->members; m; m = m->next)
+            if (m->name.s.len > 0)
+                em_name_set_add(self->meth, &self->n_meth, m->name);
+    }
     if (d->kind == AD_TYPEDEF && d->name.s.len > 0)
         em_typedef_add(self, d->name, d->type);
     em_scan_type(self, d->type);
@@ -1599,6 +1933,456 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
     em_scan_items(self, d->items);
     em_scan_decl(self, d->members);
     em_scan_decl(self, d->next);
+}
+
+/* ---- 闭包捕获收集（扫描期）：维护局部作用域表，给每个 AE_FN_LIT
+ * 算出自由变量清单。两趟发射都按同一 AST 顺序收集，编号稳定。 ---- */
+
+static void em_collect_stmt(EmitC *self, AstStmt *s);
+static void em_collect_expr(EmitC *self, AstExpr *e);
+
+static void em_sn_add(EmitC *self, Str name, AstType *t)
+{
+    if (!self || name.s.len <= 0)
+        return;
+    if (self->sn_n >= EMITC_MAX_NAMES)
+        return;
+    self->sn_name[self->sn_n] = name;
+    self->sn_type[self->sn_n] = t;
+    self->sn_n++;
+}
+
+static int em_sn_find(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0)
+        return -1;
+    for (i = self->sn_n - 1; i >= 0; i--)
+        if (em_str_eq(self->sn_name[i], name))
+            return i;
+    return -1;
+}
+
+/* ---- 接口转换点收集：记录用到的 (接口, 结构体) vtable 对 ---- */
+
+static AstType *em_resolve_td(EmitC *self, AstType *t)
+{
+    int guard = 0;
+
+    if (!self || !t)
+        return t;
+    while (t && t->kind == AT_NAMED && guard < 8) {
+        AstType *u = em_typedef_find(self, t->name);
+
+        if (!u || u == t)
+            break;
+        if (u->kind == AT_NAMED && em_str_eq(u->name, t->name)
+            && u->tag_kind == t->tag_kind)
+            break;
+        t = u;
+        guard++;
+    }
+    return t;
+}
+
+static AstDecl *em_iface_member_find(AstDecl *iface, Str name)
+{
+    AstDecl *m = 0;
+
+    if (!iface)
+        return 0;
+    for (m = iface->members; m; m = m->next)
+        if (em_str_eq(m->name, name))
+            return m;
+    return 0;
+}
+
+static int em_ifvt_find(EmitC *self, Str ifname, Str stname)
+{
+    int i = 0;
+
+    if (!self)
+        return -1;
+    for (i = 0; i < self->n_ifvt; i++)
+        if (em_str_eq(self->ifvt_if[i], ifname)
+            && em_str_eq(self->ifvt_st[i], stname))
+            return i;
+    return -1;
+}
+
+static int em_ifvt_add(EmitC *self, Str ifname, Str stname)
+{
+    int i = 0;
+
+    if (!self || ifname.s.len <= 0 || stname.s.len <= 0)
+        return -1;
+    i = em_ifvt_find(self, ifname, stname);
+    if (i >= 0)
+        return i;
+    if (self->n_ifvt >= EMITC_MAX_IFVT)
+        return -1;
+    self->ifvt_if[self->n_ifvt] = ifname;
+    self->ifvt_st[self->n_ifvt] = stname;
+    self->n_ifvt++;
+    return self->n_ifvt - 1;
+}
+
+static AstType *em_collect_etype(EmitC *self, AstExpr *e)
+{
+    int i = 0;
+
+    if (!self || !e)
+        return 0;
+    if (e->kind == AE_IDENT) {
+        int idx = em_sn_find(self, e->name);
+        if (idx >= 0)
+            return self->sn_type[idx];
+        return em_name_lookup(self, e->name);
+    }
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR)
+        return em_collect_etype(self, e->a);
+    if (e->kind == AE_UNARY) {
+        AstType *t = em_collect_etype(self, e->a);
+
+        if (t && t->kind == AT_PTR && (e->op == AST_OP_DEREF || e->op == 0))
+            return t->elem;
+        return t;
+    }
+    if (e->kind == AE_CAST && e->type)
+        return e->type;
+    if (e->kind == AE_CALL && e->a && e->a->kind == AE_IDENT) {
+        for (i = 0; i < self->n_fr; i++)
+            if (em_str_eq(self->fr_name[i], e->a->name))
+                return self->fr_ret[i];
+    }
+    return e->type;
+}
+
+static void em_ifvt_add_src(EmitC *self, AstDecl *iface, AstExpr *src)
+{
+    AstType *t = 0;
+    AstType *rt = 0;
+    Str st = em_empty();
+
+    if (!self || !iface || !src || !iface->name.s.len)
+        return;
+    if (src->kind == AE_INIT_LIST)
+        return;
+    if (src->kind == AE_INT && src->ival == 0)
+        return;
+    if (src->kind == AE_IDENT && em_str_is(src->name, "NULL"))
+        return;
+    t = em_collect_etype(self, src);
+    if (!t)
+        return;
+    if (em_iface_of_type(self, t))
+        return;
+    rt = em_resolve_td(self, t);
+    if (rt && rt->kind == AT_PTR)
+        rt = em_resolve_td(self, rt->elem);
+    if (!rt)
+        return;
+    if (rt->kind == AT_NAMED) {
+        if (em_iface_find(self, rt->name))
+            return;
+        st = rt->name;
+    } else if (rt->kind == AT_STRUCT || rt->kind == AT_UNION) {
+        st = rt->name;
+    }
+    if (st.s.len > 0)
+        em_ifvt_add(self, iface->name, st);
+}
+
+static void em_cap_add(EmitC *self, int lit, Str name, AstType *type)
+{
+    EmClosLit *l = 0;
+    int i = 0;
+    int k = 0;
+
+    if (!self || lit < 0 || lit >= self->n_fl)
+        return;
+    l = &self->fl[lit];
+    for (i = 0; i < l->ncap; i++)
+        if (em_str_eq(l->cap[i].name, name))
+            return;
+    if (l->ncap >= EMITC_MAX_CAPS) {
+        l->unsupported = 5;
+        return;
+    }
+    for (i = 0; i < l->ncap; i++) {
+        if (em_str_eq(l->cap[i].name, name))
+            return;
+    }
+    l->cap[l->ncap].name = name;
+    l->cap[l->ncap].type = type;
+    l->cap[l->ncap].is_array = (type && type->kind == AT_ARRAY);
+    l->ncap++;
+    if (type) {
+        k = type->kind;
+        if (k == AT_MANAGED || k == AT_WEAK || k == AT_OWN || k == AT_SHARED)
+            l->unsupported = 1;
+        if (em_closure_resolve(self, type))
+            l->unsupported = 2;
+    }
+}
+
+static void em_collect_expr(EmitC *self, AstExpr *e)
+{
+    AstFStrPart *p = 0;
+
+    for (; e; e = e->next) {
+        if (e->kind == AE_IDENT) {
+            int idx = em_sn_find(self, e->name);
+
+            if (self->cap_mode && idx >= 0 && idx < self->cap_outer)
+                em_cap_add(self, self->cap_lit, e->name, self->sn_type[idx]);
+            continue;
+        }
+        if (e->kind == AE_FN_LIT) {
+            int li = em_fl_find(self, e);
+            EmClosLit *l = 0;
+            AstParam *ap = 0;
+            int outer_n = 0;
+            int old_cap = self->cap_mode;
+            int old_outer = self->cap_outer;
+            int old_lit = self->cap_lit;
+
+            if (self->cap_mode) {
+                if (self->cap_lit >= 0 && self->cap_lit < self->n_fl)
+                    self->fl[self->cap_lit].unsupported = 4;
+                continue;
+            }
+            if (li < 0) {
+                if (self->n_fl >= EMITC_MAX_FNLIT)
+                    continue;
+                li = self->n_fl;
+                self->n_fl++;
+                l = &self->fl[li];
+                l->expr = e;
+                l->sig = em_csig_add(self, e->type, e->params, e->flags);
+                l->line = e->line;
+                l->fallible = (e->flags & AST_TF_FALLIBLE) != 0;
+                l->variadic = em_params_is_variadic(e->params)
+                              || (e->flags & AST_TF_VARIADIC) != 0;
+                if (l->fallible)
+                    l->unsupported = 6;
+                else
+                    l->unsupported = l->variadic ? 3 : 0;
+                l->ncap = 0;
+            }
+            l = &self->fl[li];
+            if (l->unsupported)
+                continue;
+            outer_n = self->sn_n;
+            self->cap_mode = 1;
+            self->cap_outer = outer_n;
+            self->cap_lit = li;
+            for (ap = e->params; ap; ap = ap->next) {
+                if (em_str_is(ap->name, "...") || ap->name.s.len <= 0)
+                    continue;
+                em_sn_add(self, ap->name, ap->type);
+            }
+            em_collect_stmt(self, e->body);
+            self->sn_n = outer_n;
+            self->cap_mode = old_cap;
+            self->cap_outer = old_outer;
+            self->cap_lit = old_lit;
+            continue;
+        }
+        if (e->kind == AE_CATCH) {
+            int save = self->sn_n;
+
+            em_collect_expr(self, e->a);
+            if (e->name.s.len > 0)
+                em_sn_add(self, e->name, e->type);
+            em_collect_stmt(self, e->body);
+            self->sn_n = save;
+            continue;
+        }
+        if (e->kind == AE_ASSIGN) {
+            AstDecl *ifc = em_iface_of_type(self, em_collect_etype(self, e->a));
+
+            if (ifc)
+                em_ifvt_add_src(self, ifc, e->b);
+        }
+        if (e->kind == AE_CAST && e->type) {
+            AstDecl *ifc = em_iface_of_type(self, e->type);
+
+            if (ifc)
+                em_ifvt_add_src(self, ifc, e->a);
+        }
+        if (e->kind == AE_CALL && e->a && e->a->kind == AE_IDENT) {
+            int fi = 0;
+
+            for (fi = 0; fi < self->n_fr; fi++) {
+                AstParam *pp = 0;
+                AstExpr *aa = e->args;
+
+                if (!em_str_eq(self->fr_name[fi], e->a->name))
+                    continue;
+                for (pp = self->fr_params[fi]; pp && aa; pp = pp->next,
+                     aa = aa->next) {
+                    AstDecl *ifc = 0;
+
+                    if (em_str_is(pp->name, "..."))
+                        break;
+                    ifc = em_iface_of_type(self, pp->type);
+                    if (ifc)
+                        em_ifvt_add_src(self, ifc, aa);
+                }
+            }
+        }
+        em_collect_expr(self, e->a);
+        em_collect_expr(self, e->b);
+        em_collect_expr(self, e->c);
+        em_collect_expr(self, e->args);
+        em_collect_stmt(self, e->body);
+        for (p = e->parts; p; p = p->next)
+            em_collect_expr(self, p->expr);
+    }
+}
+
+static void em_collect_decls_locals(EmitC *self, AstDecl *d)
+{
+    for (; d; d = d->next) {
+        if (d->kind != AD_VAR)
+            continue;
+        if (d->init) {
+            AstDecl *ifc = em_iface_of_type(self, d->type);
+
+            if (ifc)
+                em_ifvt_add_src(self, ifc, d->init);
+            em_collect_expr(self, d->init);
+        }
+        if (d->name.s.len > 0)
+            em_sn_add(self, d->name, d->type);
+    }
+}
+
+static void em_collect_stmt(EmitC *self, AstStmt *s)
+{
+    for (; s; s = s->next) {
+        int save = self->sn_n;
+        AstDecl *d = 0;
+
+        if (s->kind == AS_BLOCK) {
+            em_collect_stmt(self, s->body);
+            self->sn_n = save;
+            continue;
+        }
+        if (s->kind == AS_DECL) {
+            em_collect_decls_locals(self, s->decls);
+            continue;
+        }
+        if (s->kind == AS_FOREACH || s->kind == AS_DESTRUCT) {
+            em_collect_expr(self, s->expr);
+            em_collect_expr(self, s->exprs);
+            for (d = s->decls; d; d = d->next) {
+                if (d->kind == AD_VAR) {
+                    em_collect_expr(self, d->init);
+                    if (d->name.s.len > 0)
+                        em_sn_add(self, d->name, d->type);
+                } else if (d->name.s.len > 0) {
+                    em_sn_add(self, d->name, d->type);
+                }
+            }
+            em_collect_stmt(self, s->body);
+            self->sn_n = save;
+            continue;
+        }
+        if (s->kind == AS_FOR) {
+            em_collect_stmt(self, s->init);
+            em_collect_expr(self, s->expr);
+            em_collect_stmt(self, s->body);
+            em_collect_stmt(self, s->step);
+            self->sn_n = save;
+            continue;
+        }
+        if (s->kind == AS_IF) {
+            em_collect_expr(self, s->expr);
+            em_collect_stmt(self, s->body);
+            self->sn_n = save;
+            em_collect_stmt(self, s->els);
+            self->sn_n = save;
+            continue;
+        }
+        if (s->kind == AS_WHILE || s->kind == AS_DO) {
+            em_collect_expr(self, s->expr);
+            em_collect_stmt(self, s->body);
+            self->sn_n = save;
+            continue;
+        }
+        if (s->kind == AS_RETURN && self->collect_ret && s->expr) {
+            AstDecl *ifc = em_iface_of_type(self, self->collect_ret);
+
+            if (ifc)
+                em_ifvt_add_src(self, ifc, s->expr);
+        }
+        if (s->kind == AS_SWITCH) {
+            em_collect_expr(self, s->expr);
+            em_collect_stmt(self, s->body);
+            self->sn_n = save;
+            continue;
+        }
+        em_collect_expr(self, s->expr);
+        em_collect_expr(self, s->expr2);
+        em_collect_expr(self, s->exprs);
+        em_collect_stmt(self, s->body);
+        self->sn_n = save;
+    }
+}
+
+static void em_collect_decl(EmitC *self, AstDecl *d)
+{
+    for (; d; d = d->next) {
+        AstParam *p = 0;
+
+        if (d->kind == AD_FUNC && d->body) {
+            int save = self->sn_n;
+            int old_cap = self->cap_mode;
+            AstType *old_ret = self->collect_ret;
+
+            self->sn_n = 0;
+            self->cap_mode = 0;
+            self->collect_ret = d->type;
+            for (p = d->params; p; p = p->next) {
+                if (em_str_is(p->name, "...") || p->name.s.len <= 0)
+                    continue;
+                em_sn_add(self, p->name, p->type);
+            }
+            em_collect_stmt(self, d->body);
+            self->sn_n = save;
+            self->cap_mode = old_cap;
+            self->collect_ret = old_ret;
+            continue;
+        }
+        if (d->kind == AD_VAR && d->init) {
+            AstDecl *ifc = em_iface_of_type(self, d->type);
+
+            if (ifc)
+                em_ifvt_add_src(self, ifc, d->init);
+            em_collect_expr(self, d->init);
+            continue;
+        }
+        if (d->kind == AD_STRUCT || d->kind == AD_UNION) {
+            em_collect_decl(self, d->members);
+            continue;
+        }
+    }
+}
+
+static void em_collect_unit(EmitC *self, AstUnit *u)
+{
+    if (!self || !u)
+        return;
+    self->sn_n = 0;
+    self->cap_mode = 0;
+    self->cap_outer = 0;
+    self->cap_lit = 0;
+    em_collect_decl(self, u->decls);
+    self->sn_n = 0;
+    self->cap_mode = 0;
 }
 
 static void em_scan_unit(EmitC *self, AstUnit *u)
@@ -1616,6 +2400,7 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
             em_name_add(self, d->name, d->type);
     }
     em_scan_decl(self, u->decls);
+    em_collect_unit(self, u);
     /* 扫描完（n_slices 定型）后再定 runtime 模式 */
     self->rt_mode = self->opts.runtime_mode;
     self->need_slice_rt = (self->n_slices > 0);
@@ -1642,6 +2427,222 @@ static void em_stmt(EmitC *self, AstStmt *s);
 static void em_top_decl(EmitC *self, AstDecl *d);
 static int em_has_try(AstExpr *e);
 static void em_hoist_expr(EmitC *self, AstExpr *e);
+static void em_tuple_compound(EmitC *self, AstType *t, AstExpr *args);
+
+/* ---- 接口转换 / 函数指针→闭包 的表达式降级 ---- */
+
+static void em_vt_sym(EmitC *self, Str iface, Str st)
+{
+    em_str(self, "c6_vt_");
+    em_ident(self, iface);
+    em_ch(self, '_');
+    em_ident(self, st);
+}
+
+static int em_expr_is_fnval(EmitC *self, AstExpr *e)
+{
+    AstType *t = 0;
+    int i = 0;
+
+    if (!self || !e)
+        return 0;
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR)
+        return em_expr_is_fnval(self, e->a);
+    if (e->kind == AE_FN_LIT)
+        return 0;
+    if (e->kind == AE_IDENT) {
+        t = em_name_lookup(self, e->name);
+        if (t && em_closure_resolve(self, t))
+            return 0;
+        t = em_resolve_td(self, t);
+        if (t && t->kind == AT_FUNC)
+            return 1;
+        if (t && t->kind == AT_PTR) {
+            AstType *et = em_resolve_td(self, t->elem);
+            if (et && et->kind == AT_FUNC)
+                return 1;
+        }
+        for (i = 0; i < self->n_fr; i++)
+            if (em_str_eq(self->fr_name[i], e->name))
+                return 1;
+        return 0;
+    }
+    t = em_resolve_td(self, em_expr_type(self, e));
+    if (t && t->kind == AT_FUNC)
+        return 1;
+    if (t && t->kind == AT_PTR) {
+        AstType *et = em_resolve_td(self, t->elem);
+        if (et && et->kind == AT_FUNC)
+            return 1;
+    }
+    return 0;
+}
+
+static int em_iface_needed(EmitC *self, AstDecl *iface, AstExpr *src)
+{
+    AstType *t = 0;
+
+    if (!self || !iface || !src)
+        return 0;
+    if (src->kind == AE_INIT_LIST)
+        return 0;
+    if (src->kind == AE_INT && src->ival == 0)
+        return 0;
+    if (src->kind == AE_IDENT && em_str_is(src->name, "NULL"))
+        return 0;
+    if (src->kind == AE_UNARY && src->op == AST_OP_ADDR) {
+        t = em_expr_type(self, src->a);
+        if (t && em_iface_of_type(self, t))
+            return 0;
+        return 1;
+    }
+    t = em_expr_type(self, src);
+    if (t && em_iface_of_type(self, t))
+        return 0;
+    return 1;
+}
+
+static Str em_iface_src_struct(EmitC *self, AstExpr *src)
+{
+    AstType *t = 0;
+    AstType *rt = 0;
+
+    if (!self || !src)
+        return em_empty();
+    if (src->kind == AE_UNARY && src->op == AST_OP_ADDR)
+        t = em_expr_type(self, src->a);
+    else
+        t = em_expr_type(self, src);
+    rt = em_resolve_td(self, t);
+    if (rt && rt->kind == AT_PTR)
+        rt = em_resolve_td(self, rt->elem);
+    if (!rt)
+        return em_empty();
+    if (rt->kind == AT_NAMED) {
+        if (em_iface_find(self, rt->name))
+            return em_empty();
+        return rt->name;
+    }
+    if (rt->kind == AT_STRUCT || rt->kind == AT_UNION)
+        return rt->name;
+    return em_empty();
+}
+
+static int em_iface_pair_ok(EmitC *self, AstDecl *iface, Str st)
+{
+    AstDecl *m = 0;
+
+    if (!self || !iface || st.s.len <= 0)
+        return 0;
+    for (m = iface->members; m; m = m->next)
+        if (!em_method_decl(self, m->name, st))
+            return 0;
+    return iface->members != 0;
+}
+
+static void em_iface_conv_expr(EmitC *self, AstDecl *iface, AstExpr *src,
+                               int line)
+{
+    Str st = em_empty();
+    int fi = -1;
+    int ptr_expr = 0;
+    AstType *t = 0;
+    AstType *rt = 0;
+
+    if (!self || !iface || !src)
+        return;
+    st = em_iface_src_struct(self, src);
+    fi = st.s.len > 0 ? em_ifvt_find(self, iface->name, st) : -1;
+    if (fi < 0 || !em_iface_pair_ok(self, iface, st)) {
+        em_todo(self, "interface conversion (missing vtable)", line);
+        em_ch(self, ' ');
+        em_ch(self, '(');
+        em_ident(self, iface->name);
+        em_str(self, "){ 0 }");
+        return;
+    }
+    if (src->kind == AE_UNARY && src->op == AST_OP_ADDR) {
+        ptr_expr = 1;
+    } else {
+        t = em_expr_type(self, src);
+        rt = em_resolve_td(self, t);
+        if (rt && rt->kind == AT_PTR)
+            ptr_expr = 1;
+    }
+    em_ch(self, '(');
+    em_ident(self, iface->name);
+    em_str(self, "){ ");
+    if (ptr_expr) {
+        em_str(self, "(void *)(");
+        em_expr(self, src);
+        em_ch(self, ')');
+    } else {
+        em_str(self, "(void *)&(");
+        em_expr(self, src);
+        em_ch(self, ')');
+    }
+    em_str(self, ", &");
+    em_vt_sym(self, iface->name, st);
+    em_str(self, " }");
+}
+
+static void em_closure_wrap_expr(EmitC *self, AstType *dst, AstExpr *src,
+                                 int line)
+{
+    AstType *ct = em_closure_resolve(self, dst);
+    int si = -1;
+
+    if (!self || !ct || !src)
+        return;
+    si = em_csig_of_type(self, ct);
+    if (si >= 0 && self->csig[si].fallible) {
+        em_todo(self, "fallible closure from function pointer", line);
+        em_str(self, " 0");
+        return;
+    }
+    if (si < 0 || self->csig[si].variadic) {
+        em_todo(self, "closure from function pointer (variadic/unknown)", line);
+        em_str(self, " 0");
+        return;
+    }
+    em_str(self, "c6_clos_new(sizeof(struct c6_cwrap_");
+    em_i64(self, si);
+    em_str(self, "), &(struct c6_cwrap_");
+    em_i64(self, si);
+    em_str(self, "){ { c6_fnwrap_");
+    em_i64(self, si);
+    em_str(self, " }, ");
+    em_expr(self, src);
+    em_str(self, " })");
+}
+
+static void em_return_value(EmitC *self, AstType *ret, AstExpr *e)
+{
+    AstDecl *ifc = 0;
+    AstType *ct = 0;
+
+    if (!self || !e) {
+        em_expr(self, e);
+        return;
+    }
+    if (ret) {
+        ifc = em_iface_of_type(self, ret);
+        if (ifc && em_iface_needed(self, ifc, e)) {
+            em_iface_conv_expr(self, ifc, e, e->line);
+            return;
+        }
+        ct = em_closure_resolve(self, ret);
+        if (ct && em_expr_is_fnval(self, e)) {
+            em_closure_wrap_expr(self, ret, e, e->line);
+            return;
+        }
+        if (ret->kind == AT_TUPLE && e->kind == AE_INIT_LIST) {
+            em_tuple_compound(self, ret, e->args);
+            return;
+        }
+    }
+    em_expr(self, e);
+}
 
 /* ---- 类型与声明符 ---- */
 
@@ -1855,7 +2856,7 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
                 em_ident(self, name);
             return;
         }
-        if (cur->kind == AT_FUNC || cur->kind == AT_CLOSURE) {
+        if (cur->kind == AT_FUNC) {
             em_type_decl(self, cur->ret, em_empty());
             em_str(self, " (");
             for (i = 0; i < nstars; i++)
@@ -1934,8 +2935,12 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         em_name_tail(self, name);
         return;
     case AT_CLOSURE:
-        em_todo(self, "AT_CLOSURE", t->line);
-        em_str(self, " void *");
+        if (t->flags & AST_TF_FALLIBLE)
+            em_todo(self, "fallible closure type", t->line);
+        else if ((t->flags & AST_TF_VARIADIC) != 0
+                 || em_params_is_variadic(t->params))
+            em_todo(self, "variadic closure type", t->line);
+        em_str(self, "void *");
         em_name_tail(self, name);
         return;
     case AT_TYPEOF:
@@ -2361,6 +3366,19 @@ static void em_init_list(EmitC *self, AstExpr *args)
 /* 传参：若形参是切片、实参是数组名，退化为切片字面量 { arr, N } */
 static void em_call_arg(EmitC *self, AstExpr *arg, AstParam *param)
 {
+    if (param && param->type) {
+        AstDecl *ifc = em_iface_of_type(self, param->type);
+
+        if (ifc && arg && em_iface_needed(self, ifc, arg)) {
+            em_iface_conv_expr(self, ifc, arg, arg->line);
+            return;
+        }
+        if (em_closure_resolve(self, param->type)
+            && arg && em_expr_is_fnval(self, arg)) {
+            em_closure_wrap_expr(self, param->type, arg, arg->line);
+            return;
+        }
+    }
     if (param && param->type && param->type->kind == AT_SLICE) {
         i64 an = -1;
         AstType *el = em_array_elem(self, arg, &an);
@@ -2808,6 +3826,24 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_str(self, e->ival ? "true" : "false");
         return;
     case AE_IDENT:
+        if (self->in_closure && self->clos_active >= 0
+            && self->clos_active < self->n_fl) {
+            EmClosLit *l = &self->fl[self->clos_active];
+            int i = 0;
+
+            for (i = 0; i < l->ncap; i++) {
+                if (!em_str_eq(l->cap[i].name, e->name))
+                    continue;
+                if (l->cap[i].is_array) {
+                    em_todo(self, "closure array capture (only sizeof)", e->line);
+                    em_str(self, " 0");
+                    return;
+                }
+                em_str(self, "c6_cenv->");
+                em_ident(self, e->name);
+                return;
+            }
+        }
         em_ident(self, e->name);
         return;
     case AE_MEMBER:
@@ -2864,6 +3900,70 @@ static void em_expr(EmitC *self, AstExpr *e)
         return;
     case AE_CALL: {
         AstExpr *cf = e->a;
+        AstType *ct = 0;
+        /* 接口方法调用 s.m(...)：降级为 s.vt->m(s.obj, ...) */
+        if (cf && cf->kind == AE_MEMBER && cf->name.s.len > 0) {
+            AstType *rt = em_expr_type(self, cf->a);
+            AstDecl *iface = em_iface_of_type(self, rt);
+
+            if (iface) {
+                AstDecl *mb = em_iface_member_find(iface, cf->name);
+
+                if (!mb) {
+                    em_todo(self, "interface method (member not found)", e->line);
+                    em_str(self, " 0");
+                    return;
+                }
+                if (!em_simple(cf->a)) {
+                    em_todo(self, "interface call (needs simple receiver)", e->line);
+                    em_str(self, " 0");
+                    return;
+                }
+                em_str(self, "((");
+                em_sub(self, cf->a, EP_POSTFIX);
+                em_str(self, ").vt->");
+                em_ident(self, cf->name);
+                em_str(self, ")((");
+                em_sub(self, cf->a, EP_POSTFIX);
+                em_str(self, ").obj");
+                if (e->args)
+                    em_str(self, ", ");
+                em_args_typed(self, e->args, mb->params);
+                em_ch(self, ')');
+                return;
+            }
+        }
+        /* 闭包调用 f(...)：f 是 closure 类型变量/参数；取对象首字 code 并传 env */
+        if (cf && cf->kind == AE_IDENT && !em_is_top_func_name(self, cf->name))
+            ct = em_closure_resolve(self, em_name_lookup(self, cf->name));
+        else if (cf && cf->kind != AE_MEMBER && cf->kind != AE_IDENT
+                 && !(cf->kind == AE_CALL))
+            ct = em_closure_resolve(self, em_expr_type(self, cf));
+        if (ct) {
+            int si = em_csig_of_type(self, ct);
+
+            if (si >= 0 && self->csig[si].fallible) {
+                em_todo(self, "fallible closure call", e->line);
+                em_str(self, " 0");
+                return;
+            }
+            if (si < 0 || !em_simple(cf)) {
+                em_todo(self, "closure call (needs simple callee)", e->line);
+                em_str(self, " 0");
+                return;
+            }
+            em_str(self, "((struct c6_closig_");
+            em_i64(self, si);
+            em_str(self, " *)(");
+            em_expr(self, cf);
+            em_str(self, "))->code(");
+            em_expr(self, cf);
+            if (e->args)
+                em_str(self, ", ");
+            em_args_typed(self, e->args, self->csig[si].params);
+            em_ch(self, ')');
+            return;
+        }
         /* 方法调用 x.m(...) / p->m(...)：按登记的接收者降级为 S_m(self,...) */
         if (cf && cf->kind == AE_MEMBER && cf->name.s.len > 0) {
             int is_ptr = 0;
@@ -2946,11 +4046,24 @@ static void em_expr(EmitC *self, AstExpr *e)
         return;
     case AE_ASSIGN: {
         AstType *lt = em_expr_type(self, e->a);
+        int plain_assign = (e->op == 0 || e->op == AST_OP_ASSIGN);
 
         em_sub(self, e->a, EP_UNARY);
         em_ch(self, ' ');
         em_op_str(self, e->op ? e->op : AST_OP_ASSIGN);
         em_ch(self, ' ');
+        if (plain_assign && lt) {
+            AstDecl *ifc = em_iface_of_type(self, lt);
+
+            if (ifc && em_iface_needed(self, ifc, e->b)) {
+                em_iface_conv_expr(self, ifc, e->b, e->line);
+                return;
+            }
+            if (em_closure_resolve(self, lt) && em_expr_is_fnval(self, e->b)) {
+                em_closure_wrap_expr(self, lt, e->b, e->line);
+                return;
+            }
+        }
         if (lt && lt->kind == AT_TUPLE && e->b && e->b->kind == AE_INIT_LIST) {
             em_tuple_compound(self, lt, e->b->args);
             return;
@@ -2973,12 +4086,41 @@ static void em_expr(EmitC *self, AstExpr *e)
     case AE_CAST:
         if (!e->type)
             em_todo(self, "AE_CAST without type", e->line);
+        if (e->type && e->a) {
+            AstDecl *ifc = em_iface_of_type(self, e->type);
+
+            if (ifc && em_iface_needed(self, ifc, e->a)) {
+                em_iface_conv_expr(self, ifc, e->a, e->line);
+                return;
+            }
+            if (em_closure_resolve(self, e->type)
+                && em_expr_is_fnval(self, e->a)) {
+                em_closure_wrap_expr(self, e->type, e->a, e->line);
+                return;
+            }
+        }
         em_ch(self, '(');
         em_type_name(self, e->type);
         em_ch(self, ')');
         em_sub(self, e->a, EP_UNARY);
         return;
     case AE_SIZEOF:
+        if (self->in_closure && self->clos_active >= 0
+            && self->clos_active < self->n_fl && !e->type && e->a
+            && e->a->kind == AE_IDENT) {
+            EmClosLit *l = &self->fl[self->clos_active];
+            int i = 0;
+
+            for (i = 0; i < l->ncap; i++) {
+                if (em_str_eq(l->cap[i].name, e->a->name)
+                    && l->cap[i].is_array) {
+                    em_str(self, "sizeof(");
+                    em_type_name(self, l->cap[i].type);
+                    em_ch(self, ')');
+                    return;
+                }
+            }
+        }
         em_str(self, "sizeof(");
         if (e->type) {
             em_type_name(self, e->type);
@@ -3140,10 +4282,54 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_todo(self, "AE_ERR (use return err)", e->line);
         em_str(self, " 0");
         return;
-    case AE_FN_LIT:
-        em_todo(self, "AE_FN_LIT", e->line);
-        em_str(self, " 0");
+    case AE_FN_LIT: {
+        int li = em_fl_find(self, e);
+        EmClosLit *l = 0;
+        int i = 0;
+        int first_cap = 1;
+
+        if (li < 0) {
+            em_todo(self, "AE_FN_LIT (not collected)", e->line);
+            em_str(self, " 0");
+            return;
+        }
+        l = &self->fl[li];
+        if (l->unsupported) {
+            if (l->unsupported == 1)
+                em_todo(self, "closure capture (managed/own/weak/shared)", e->line);
+            else if (l->unsupported == 2)
+                em_todo(self, "closure capture (closure value)", e->line);
+            else if (l->unsupported == 3)
+                em_todo(self, "variadic closure literal", e->line);
+            else if (l->unsupported == 4)
+                em_todo(self, "nested closure literal", e->line);
+            else if (l->unsupported == 5)
+                em_todo(self, "closure capture (too many)", e->line);
+            else if (l->unsupported == 6)
+                em_todo(self, "fallible closure literal", e->line);
+            else
+                em_todo(self, "AE_FN_LIT (unsupported)", e->line);
+            em_str(self, " 0");
+            return;
+        }
+        em_str(self, "c6_clos_new(sizeof(struct c6_cenv_");
+        em_i64(self, li);
+        em_str(self, "), &(struct c6_cenv_");
+        em_i64(self, li);
+        em_str(self, "){ { c6_fn_");
+        em_i64(self, li);
+        em_str(self, " }");
+        for (i = 0; i < l->ncap; i++) {
+            if (l->cap[i].is_array)
+                continue;
+            em_str(self, ", ");
+            em_ident(self, l->cap[i].name);
+            first_cap = 0;
+        }
+        (void)first_cap;
+        em_str(self, " })");
         return;
+    }
     case AE_TUPLE_LIT:
         if (!e->type || e->type->kind != AT_TUPLE) {
             em_todo(self, "AE_TUPLE_LIT without tuple type", e->line);
@@ -3554,8 +4740,15 @@ static void em_var_decl(EmitC *self, AstDecl *d)
             em_expr(self, d->init);
         }
     } else if (d->init) {
+        AstDecl *ifc = d->type ? em_iface_of_type(self, d->type) : 0;
+        AstType *cct = d->type ? em_closure_resolve(self, d->type) : 0;
+
         em_str(self, " = ");
-        if (d->type && d->type->kind == AT_TUPLE
+        if (ifc && em_iface_needed(self, ifc, d->init))
+            em_iface_conv_expr(self, ifc, d->init, d->line);
+        else if (cct && em_expr_is_fnval(self, d->init))
+            em_closure_wrap_expr(self, d->type, d->init, d->line);
+        else if (d->type && d->type->kind == AT_TUPLE
             && d->init->kind == AE_INIT_LIST)
             em_init_braces_typed(self, d->init->args, d->type);
         else
@@ -3620,22 +4813,26 @@ static void em_func_notes(EmitC *self, AstDecl *d)
 
 /* 发射函数名：若该顶层函数是方法（首参具名聚合接收者、且只被点调用过），
  * mangle 成 `<结构名>_<方法名>`，避免同名方法互相覆盖；否则原样。 */
-static void em_func_name(EmitC *self, AstDecl *d)
+static Str em_func_mangle_struct(EmitC *self, AstDecl *d)
 {
     Str sname = em_empty();
     int sp = 0;
-    int is_m = 0;
 
     if (d && d->params && d->name.s.len > 0) {
         Str s0 = em_recv_struct(d->params->type, &sp);
+
         if (s0.s.len > 0 && em_name_in(self->meth, self->n_meth, d->name)
-            && !em_name_in(self->plain, self->n_plain, d->name)) {
-            is_m = 1;
+            && !em_name_in(self->plain, self->n_plain, d->name))
             sname = s0;
-        }
     }
-    (void)is_m;
-    if (is_m) {
+    return sname;
+}
+
+static void em_func_name(EmitC *self, AstDecl *d)
+{
+    Str sname = em_func_mangle_struct(self, d);
+
+    if (sname.s.len > 0) {
         em_sv(self, sname);
         em_ch(self, '_');
     }
@@ -3676,6 +4873,44 @@ static void em_func_scope_pop(EmitC *self)
     self->in_function = 0;
 }
 
+static void em_param_suppress(EmitC *self, AstParam *p)
+{
+    for (; p; p = p->next) {
+        if (p->name.s.len <= 0 || em_str_is(p->name, "...")
+            || em_str_is(p->name, "_"))
+            continue;
+        em_indent(self);
+        em_str(self, "(void)");
+        em_ident(self, p->name);
+        em_str(self, ";\n");
+    }
+}
+
+static void em_func_block_braces(EmitC *self, AstStmt *blk, AstParam *params)
+{
+    AstStmt *s = 0;
+
+    em_str(self, "{\n");
+    self->indent++;
+    em_push_scope(self);
+    em_param_suppress(self, params);
+    if (blk) {
+        if (blk->kind == AS_BLOCK) {
+            for (s = blk->body; s; s = s->next) {
+                self->stmt_direct = 1;
+                em_stmt(self, s);
+                self->stmt_direct = 0;
+            }
+        } else {
+            em_stmt(self, blk);
+        }
+    }
+    em_pop_scope(self);
+    self->indent--;
+    em_indent(self);
+    em_ch(self, '}');
+}
+
 static void em_top_decl(EmitC *self, AstDecl *d)
 {
     if (!self || !d)
@@ -3705,7 +4940,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
             self->n_try = 0;
             em_func_scope_push(self, d->params);
             em_ch(self, '\n');
-            em_block_braces(self, d->body);
+            em_func_block_braces(self, d->body, d->params);
             em_ch(self, '\n');
             em_func_scope_pop(self);
             self->cur_ret = old_ret;
@@ -4170,11 +5405,7 @@ static void em_return_stmt(EmitC *self, AstStmt *s)
         em_str(self, " c6_ret");
         em_i64(self, tid);
         em_str(self, " = ");
-        if (self->cur_ret && self->cur_ret->kind == AT_TUPLE
-            && e->kind == AE_INIT_LIST)
-            em_tuple_compound(self, self->cur_ret, e->args);
-        else
-            em_expr(self, e);
+        em_return_value(self, self->cur_ret, e);
         em_str(self, ";\n");
         em_run_cleanups_all(self, 0, 0);
         em_indent(self);
@@ -4185,11 +5416,7 @@ static void em_return_stmt(EmitC *self, AstStmt *s)
     }
     em_indent(self);
     em_str(self, "return ");
-    if (self->cur_ret && self->cur_ret->kind == AT_TUPLE
-        && e->kind == AE_INIT_LIST)
-        em_tuple_compound(self, self->cur_ret, e->args);
-    else
-        em_expr(self, e);
+    em_return_value(self, self->cur_ret, e);
     em_str(self, ";\n");
 }
 
@@ -4365,6 +5592,35 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         return;
     case AS_EXPR:
         em_hoist_expr(self, s->expr);
+        if (s->expr && s->expr->kind == AE_ASSIGN
+            && (s->expr->op == 0 || s->expr->op == AST_OP_ASSIGN)
+            && s->expr->a && s->expr->a->kind == AE_IDENT
+            && s->expr->b && !em_name_lookup(self, s->expr->a->name)) {
+            AstExpr *lhs = s->expr->a;
+            AstExpr *rhs = s->expr->b;
+            AstType *ct = 0;
+
+            if (rhs->kind == AE_FN_LIT) {
+                int li = em_fl_find(self, rhs);
+
+                if (li >= 0 && self->fl[li].sig >= 0
+                    && self->fl[li].sig < self->n_csig
+                    && !self->fl[li].unsupported)
+                    ct = &self->syn_clos[self->fl[li].sig];
+            } else {
+                ct = em_closure_resolve(self, em_expr_type(self, rhs));
+            }
+            if (ct) {
+                em_indent(self);
+                em_str(self, "void *");
+                em_ident(self, lhs->name);
+                em_str(self, " = ");
+                em_expr(self, rhs);
+                em_str(self, ";\n");
+                em_name_add(self, lhs->name, ct);
+                return;
+            }
+        }
         if (s->expr && (s->expr->kind == AE_TRY || s->expr->kind == AE_CATCH)) {
             int ti = em_try_find(self, s->expr);
 
@@ -5050,15 +6306,564 @@ static void em_rt_source(EmitC *self)
         em_rt_fstr_impl(self, 0);
 }
 
+/* ---- 接口 vtable / 闭包 env、thunk 的类型与函数定义 ---- */
+
+static void em_params_types_void(EmitC *self, AstParam *p, int variadic)
+{
+    int first = 1;
+    int saw_dots = 0;
+
+    em_str(self, "(void *");
+    for (; p; p = p->next) {
+        if (em_str_is(p->name, "...")) {
+            em_str(self, ", ...");
+            saw_dots = 1;
+            break;
+        }
+        em_str(self, ", ");
+        em_type_decl(self, p->type, em_empty());
+        first = 0;
+    }
+    (void)first;
+    if (variadic && !saw_dots)
+        em_str(self, ", ...");
+    em_ch(self, ')');
+}
+
+static void em_params_types_only(EmitC *self, AstParam *p)
+{
+    int first = 1;
+
+    em_ch(self, '(');
+    if (!p) {
+        em_str(self, "void");
+        em_ch(self, ')');
+        return;
+    }
+    for (; p; p = p->next) {
+        if (em_str_is(p->name, "...")) {
+            if (!first)
+                em_str(self, ", ");
+            em_str(self, "...");
+            first = 0;
+            break;
+        }
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        em_type_decl(self, p->type, em_empty());
+    }
+    if (first)
+        em_str(self, "void");
+    em_ch(self, ')');
+}
+
+/* 生成带名字的形参表，命名 `c6_a0, c6_a1, ...`；obj_name 非空时首参为 void *obj_name */
+static void em_params_gen(EmitC *self, AstParam *p, const char *obj_name)
+{
+    int idx = 0;
+    int first = 1;
+
+    em_ch(self, '(');
+    if (obj_name) {
+        em_str(self, "void *");
+        em_str(self, obj_name);
+        first = 0;
+    }
+    for (; p; p = p->next) {
+        if (em_str_is(p->name, "...")) {
+            if (!first)
+                em_str(self, ", ");
+            em_str(self, "...");
+            first = 0;
+            break;
+        }
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        em_type_decl(self, p->type, em_empty());
+        em_str(self, " c6_a");
+        em_i64(self, idx);
+        idx++;
+    }
+    em_ch(self, ')');
+}
+
+static void em_closure_def_params(EmitC *self, AstParam *p)
+{
+    int idx = 0;
+
+    em_str(self, "(void *c6_env");
+    for (; p; p = p->next) {
+        if (em_str_is(p->name, "...")) {
+            em_str(self, ", ...");
+            break;
+        }
+        em_str(self, ", ");
+        if (p->name.s.len > 0 && !em_str_is(p->name, "_")) {
+            em_type_decl(self, p->type, p->name);
+        } else {
+            em_type_decl(self, p->type, em_empty());
+            em_str(self, " c6_p");
+            em_i64(self, idx);
+        }
+        idx++;
+    }
+    em_ch(self, ')');
+}
+
+static void em_iface_wrap_sym(EmitC *self, Str iface, Str st, Str m)
+{
+    em_str(self, "c6_vtw_");
+    em_ident(self, iface);
+    em_ch(self, '_');
+    em_ident(self, st);
+    em_ch(self, '_');
+    em_ident(self, m);
+}
+
+static void em_iface_typedefs(EmitC *self)
+{
+    int i = 0;
+
+    if (!self || self->n_if <= 0)
+        return;
+    for (i = 0; i < self->n_if; i++) {
+        AstDecl *d = self->if_decl[i];
+
+        if (!d || d->name.s.len <= 0)
+            continue;
+        em_str(self, "struct ");
+        em_ident(self, d->name);
+        em_str(self, "_vt;\n");
+        em_str(self, "typedef struct ");
+        em_ident(self, d->name);
+        em_str(self, " {\n    void *obj;\n    const struct ");
+        em_ident(self, d->name);
+        em_str(self, "_vt *vt;\n} ");
+        em_ident(self, d->name);
+        em_str(self, ";\n");
+    }
+    em_ch(self, '\n');
+}
+
+static void em_iface_vt_types(EmitC *self)
+{
+    int i = 0;
+
+    if (!self || self->n_if <= 0)
+        return;
+    for (i = 0; i < self->n_if; i++) {
+        AstDecl *d = self->if_decl[i];
+        AstDecl *m = 0;
+
+        if (!d || d->name.s.len <= 0)
+            continue;
+        em_str(self, "struct ");
+        em_ident(self, d->name);
+        em_str(self, "_vt {\n");
+        self->indent++;
+        for (m = d->members; m; m = m->next) {
+            if (m->kind != AD_FUNC)
+                continue;
+            em_indent(self);
+            em_type_decl(self, m->type, em_empty());
+            em_str(self, " (*");
+            em_ident(self, m->name);
+            em_ch(self, ')');
+            em_params_types_void(self, m->params, 0);
+            em_str(self, ";\n");
+        }
+        self->indent--;
+        em_str(self, "};\n");
+    }
+    em_ch(self, '\n');
+}
+
+static void em_type_def_decl(EmitC *self, AstDecl *d)
+{
+    if (!self || !d)
+        return;
+    switch (d->kind) {
+    case AD_TYPEDEF:
+        em_decl_marker(self, d);
+        em_str(self, "typedef ");
+        em_type_decl(self, d->type, d->name);
+        em_str(self, ";\n");
+        return;
+    case AD_STRUCT:
+    case AD_UNION:
+        em_decl_marker(self, d);
+        if (d->gparams) {
+            em_str(self, "/* generic template ");
+            em_sv(self, d->name);
+            em_str(self, " (monomorphized on demand) */\n");
+            return;
+        }
+        em_struct_decl(self, d);
+        return;
+    case AD_ENUM:
+        em_decl_marker(self, d);
+        em_str(self, "enum ");
+        if (d->name.s.len > 0)
+            em_ident(self, d->name);
+        em_inline_items(self, d->items);
+        em_str(self, ";\n");
+        return;
+    default:
+        return;
+    }
+}
+
+static int em_type_dup_program(AstProgram *p, AstUnit *cu, AstDecl *cd);
+
+static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p)
+{
+    AstDecl *d = 0;
+
+    if (!self || !u)
+        return;
+    if (u->path.s.len > 0)
+        self->file = u->path;
+    for (d = u->decls; d; d = d->next) {
+        if (d->kind != AD_TYPEDEF && d->kind != AD_STRUCT
+            && d->kind != AD_UNION && d->kind != AD_ENUM)
+            continue;
+        if (p && em_type_dup_program(p, u, d))
+            continue;
+        em_type_def_decl(self, d);
+    }
+}
+
+static void em_clos_types(EmitC *self)
+{
+    int i = 0;
+    int j = 0;
+
+    if (!self || (self->n_csig <= 0 && self->n_fl <= 0))
+        return;
+    for (i = 0; i < self->n_csig; i++) {
+        EmClosSig *cs = &self->csig[i];
+
+        if (cs->fallible)
+            continue;
+        em_str(self, "struct c6_closig_");
+        em_i64(self, i);
+        em_str(self, " {\n");
+        self->indent++;
+        em_indent(self);
+        em_type_decl(self, cs->ret, em_empty());
+        em_str(self, " (*code)");
+        em_params_types_void(self, cs->params, cs->variadic);
+        em_str(self, ";\n");
+        self->indent--;
+        em_str(self, "};\n");
+        if (!cs->variadic) {
+            em_str(self, "struct c6_cwrap_");
+            em_i64(self, i);
+            em_str(self, " {\n");
+            self->indent++;
+            em_indent(self);
+            em_str(self, "struct c6_closig_");
+            em_i64(self, i);
+            em_str(self, " head;\n");
+            em_indent(self);
+            em_type_decl(self, cs->ret, em_empty());
+            em_str(self, " (*fn)");
+            em_params_types_only(self, cs->params);
+            em_str(self, ";\n");
+            self->indent--;
+            em_str(self, "};\n");
+        }
+    }
+    for (i = 0; i < self->n_fl; i++) {
+        EmClosLit *l = &self->fl[i];
+
+        if (l->unsupported || l->sig < 0 || l->sig >= self->n_csig)
+            continue;
+        em_str(self, "struct c6_cenv_");
+        em_i64(self, i);
+        em_str(self, " {\n");
+        self->indent++;
+        em_indent(self);
+        em_str(self, "struct c6_closig_");
+        em_i64(self, l->sig);
+        em_str(self, " head;\n");
+        for (j = 0; j < l->ncap; j++) {
+            if (l->cap[j].is_array)
+                continue;
+            em_indent(self);
+            em_type_decl(self, l->cap[j].type, l->cap[j].name);
+            em_str(self, ";\n");
+        }
+        self->indent--;
+        em_str(self, "};\n");
+    }
+    em_ch(self, '\n');
+}
+
+static void em_iface_wrapper_emit(EmitC *self, Str ifname, Str stname,
+                                  AstDecl *m, AstDecl *impl)
+{
+    AstParam *p = 0;
+    AstType *self_t = impl && impl->params ? impl->params->type : 0;
+    int idx = 0;
+
+    em_str(self, "static ");
+    em_type_decl(self, m->type, em_empty());
+    em_ch(self, ' ');
+    em_iface_wrap_sym(self, ifname, stname, m->name);
+    em_params_gen(self, m->params, "c6_obj");
+    em_str(self, "\n{\n");
+    self->indent++;
+    em_indent(self);
+    if (!(m->type && m->type->kind == AT_VOID))
+        em_str(self, "return ");
+    em_func_name(self, impl);
+    em_ch(self, '(');
+    if (self_t && self_t->kind == AT_PTR) {
+        em_ch(self, '(');
+        em_type_decl(self, self_t, em_empty());
+        em_ch(self, ')');
+        em_str(self, "c6_obj");
+    } else {
+        em_str(self, "*(");
+        if (self_t)
+            em_type_decl(self, self_t, em_empty());
+        else
+            em_str(self, "void");
+        em_str(self, " *)c6_obj");
+    }
+    for (p = m->params; p; p = p->next) {
+        if (em_str_is(p->name, "..."))
+            break;
+        em_str(self, ", c6_a");
+        em_i64(self, idx);
+        idx++;
+    }
+    em_str(self, ");\n");
+    self->indent--;
+    em_str(self, "}\n");
+}
+
+static void em_iface_funcs(EmitC *self)
+{
+    int pi = 0;
+
+    if (!self || self->n_ifvt <= 0)
+        return;
+    for (pi = 0; pi < self->n_ifvt; pi++) {
+        Str ifn = self->ifvt_if[pi];
+        Str stn = self->ifvt_st[pi];
+        AstDecl *iface = em_iface_find(self, ifn);
+        AstDecl *m = 0;
+
+        if (!iface || !em_iface_pair_ok(self, iface, stn))
+            continue;
+        for (m = iface->members; m; m = m->next) {
+            AstDecl *impl = em_method_decl(self, m->name, stn);
+
+            if (!impl)
+                continue;
+            em_iface_wrapper_emit(self, ifn, stn, m, impl);
+        }
+        em_str(self, "static const struct ");
+        em_ident(self, ifn);
+        em_str(self, "_vt ");
+        em_vt_sym(self, ifn, stn);
+        em_str(self, " = {\n");
+        self->indent++;
+        for (m = iface->members; m; m = m->next) {
+            em_indent(self);
+            em_iface_wrap_sym(self, ifn, stn, m->name);
+            em_str(self, ",\n");
+        }
+        self->indent--;
+        em_str(self, "};\n");
+    }
+    em_ch(self, '\n');
+}
+
+static void em_wrap_thunk_def(EmitC *self, int si)
+{
+    EmClosSig *cs = &self->csig[si];
+    AstParam *p = 0;
+    int idx = 0;
+
+    if (cs->variadic || cs->fallible)
+        return;
+    em_str(self, "static inline ");
+    em_type_decl(self, cs->ret, em_empty());
+    em_str(self, " c6_fnwrap_");
+    em_i64(self, si);
+    em_params_gen(self, cs->params, "c6_env");
+    em_str(self, "\n{\n");
+    self->indent++;
+    em_indent(self);
+    em_str(self, "struct c6_cwrap_");
+    em_i64(self, si);
+    em_str(self, " *c6_w = (struct c6_cwrap_");
+    em_i64(self, si);
+    em_str(self, " *)c6_env;\n");
+    em_indent(self);
+    if (!(cs->ret && cs->ret->kind == AT_VOID))
+        em_str(self, "return ");
+    em_str(self, "c6_w->fn(");
+    for (p = cs->params; p; p = p->next) {
+        if (em_str_is(p->name, "..."))
+            break;
+        if (idx > 0)
+            em_str(self, ", ");
+        em_str(self, "c6_a");
+        em_i64(self, idx);
+        idx++;
+    }
+    em_str(self, ");\n");
+    self->indent--;
+    em_str(self, "}\n");
+}
+
+static void em_closure_def(EmitC *self, int li)
+{
+    EmClosLit *l = &self->fl[li];
+    AstExpr *e = l->expr;
+    AstParam *p = 0;
+    int i = 0;
+    int has_fields = 0;
+    int old_in_closure = self->in_closure;
+    int old_clos_active = self->clos_active;
+    int old_in_function = self->in_function;
+    int old_scope_mark = self->scope_mark;
+    AstType *old_ret = self->cur_ret;
+    int old_fall = self->cur_fallible;
+    AstStmt *old_body = self->cur_body;
+    int old_ncl = self->n_cl;
+    int old_nsc = self->n_sc;
+    int old_lex = self->lex_depth;
+    int old_loop = self->n_loop;
+    int old_try = self->n_try;
+
+    if (!e || l->unsupported || l->sig < 0 || l->sig >= self->n_csig)
+        return;
+    for (i = 0; i < l->ncap; i++)
+        if (!l->cap[i].is_array)
+            has_fields = 1;
+    em_str(self, "static ");
+    em_type_decl(self, self->csig[l->sig].ret, em_empty());
+    em_str(self, " c6_fn_");
+    em_i64(self, li);
+    em_closure_def_params(self, e->params);
+    em_str(self, "\n{\n");
+    self->indent++;
+    if (has_fields) {
+        em_indent(self);
+        em_str(self, "struct c6_cenv_");
+        em_i64(self, li);
+        em_str(self, " *c6_cenv = (struct c6_cenv_");
+        em_i64(self, li);
+        em_str(self, " *)c6_env;\n");
+    }
+    em_indent(self);
+    em_str(self, "(void)c6_env;\n");
+    em_param_suppress(self, e->params);
+
+    /* 暂存全局/函数名表，压入参数与捕获名 */
+    self->bk_n = self->n_names;
+    for (i = 0; i < self->n_names && i < EMITC_MAX_NAMES; i++) {
+        self->bk_name[i] = self->nm_name[i];
+        self->bk_type[i] = self->nm_type[i];
+    }
+    for (p = e->params; p; p = p->next) {
+        if (em_str_is(p->name, "...") || em_str_is(p->name, "_")
+            || p->name.s.len <= 0)
+            continue;
+        em_name_add(self, p->name, p->type);
+    }
+    for (i = 0; i < l->ncap; i++)
+        em_name_add(self, l->cap[i].name, l->cap[i].type);
+
+    self->in_closure = 1;
+    self->clos_active = li;
+    self->in_function = 1;
+    self->scope_mark = self->n_names;
+    self->cur_ret = self->csig[l->sig].ret;
+    self->cur_fallible = l->fallible
+        || ((e->flags & AST_TF_FALLIBLE) != 0);
+    self->cur_body = e->body;
+    self->n_cl = 0;
+    self->n_sc = 0;
+    self->lex_depth = 0;
+    self->n_loop = 0;
+    self->n_try = 0;
+
+    em_push_scope(self);
+    if (e->body) {
+        if (e->body->kind == AS_BLOCK) {
+            AstStmt *s = 0;
+
+            for (s = e->body->body; s; s = s->next) {
+                self->stmt_direct = 1;
+                em_stmt(self, s);
+                self->stmt_direct = 0;
+            }
+        } else {
+            em_stmt(self, e->body);
+        }
+    }
+    em_pop_scope(self);
+
+    self->in_closure = old_in_closure;
+    self->clos_active = old_clos_active;
+    self->in_function = old_in_function;
+    self->scope_mark = old_scope_mark;
+    self->cur_ret = old_ret;
+    self->cur_fallible = old_fall;
+    self->cur_body = old_body;
+    self->n_cl = old_ncl;
+    self->n_sc = old_nsc;
+    self->lex_depth = old_lex;
+    self->n_loop = old_loop;
+    self->n_try = old_try;
+    self->n_names = self->bk_n;
+    for (i = 0; i < self->bk_n && i < EMITC_MAX_NAMES; i++) {
+        self->nm_name[i] = self->bk_name[i];
+        self->nm_type[i] = self->bk_type[i];
+    }
+    self->indent--;
+    em_str(self, "}\n");
+}
+
+static void em_clos_funcs(EmitC *self)
+{
+    int i = 0;
+
+    if (!self)
+        return;
+    for (i = 0; i < self->n_csig; i++)
+        em_wrap_thunk_def(self, i);
+    for (i = 0; i < self->n_fl; i++)
+        if (!self->fl[i].unsupported)
+            em_closure_def(self, i);
+    if (self->n_csig > 0 || self->n_fl > 0)
+        em_ch(self, '\n');
+}
+
 static void em_preamble(EmitC *self)
 {
     em_str(self, "/* generated by std.analysis.emitc (readable C99) */\n");
     em_str(self, "#include <stdbool.h>\n");
     em_str(self, "#include <stddef.h>\n");
     em_str(self, "#include <stdint.h>\n");
+    if (self->need_closure)
+        em_str(self, "#include <stdlib.h>\n#include <string.h>\n");
     if (self->need_runtime && self->rt_mode == EMIT_RT_SHARED)
         em_str(self, "#include \"c6rt.h\"\n");
     em_ch(self, '\n');
+    if (self->need_closure) {
+        em_str(self, "static inline void *c6_clos_new(size_t n, const void *src)\n");
+        em_str(self, "{\n    void *p = malloc(n);\n    if (p)\n");
+        em_str(self, "        memcpy(p, src, n);\n    return p;\n}\n\n");
+    }
     if (self->need_runtime && self->rt_mode == EMIT_RT_INLINE)
         em_runtime_inline(self);
 }
@@ -5158,20 +6963,38 @@ static void em_gen_defs(EmitC *self)
     em_ch(self, '\n');
 }
 
-static int em_proto_seen_unit(AstUnit *u, AstDecl *stop, Str name)
+static int em_same_emitted_func(EmitC *self, AstDecl *a, AstDecl *b)
+{
+    Str pa = em_empty();
+    Str pb = em_empty();
+
+    if (!a || !b || a->kind != AD_FUNC || b->kind != AD_FUNC)
+        return 0;
+    if (!em_str_eq(a->name, b->name))
+        return 0;
+    pa = em_func_mangle_struct(self, a);
+    pb = em_func_mangle_struct(self, b);
+    if ((pa.s.len > 0) != (pb.s.len > 0))
+        return 0;
+    if (pa.s.len > 0 && !em_str_eq(pa, pb))
+        return 0;
+    return 1;
+}
+
+static int em_proto_seen_unit(EmitC *self, AstUnit *u, AstDecl *stop)
 {
     AstDecl *d = 0;
 
     if (!u)
         return 0;
     for (d = u->decls; d && d != stop; d = d->next)
-        if (d->kind == AD_FUNC && em_str_eq(d->name, name))
+        if (d->kind == AD_FUNC && em_same_emitted_func(self, d, stop))
             return 1;
     return 0;
 }
 
-static int em_proto_seen_program(AstProgram *p, AstUnit *cu, AstDecl *cd,
-                                 Str name)
+static int em_proto_seen_program(EmitC *self, AstProgram *p, AstUnit *cu,
+                                 AstDecl *cd)
 {
     AstUnit *u = 0;
     AstDecl *d = 0;
@@ -5182,7 +7005,7 @@ static int em_proto_seen_program(AstProgram *p, AstUnit *cu, AstDecl *cd,
         for (d = u->decls; d; d = d->next) {
             if (u == cu && d == cd)
                 return 0;
-            if (d->kind == AD_FUNC && em_str_eq(d->name, name))
+            if (d->kind == AD_FUNC && em_same_emitted_func(self, d, cd))
                 return 1;
         }
     }
@@ -5257,7 +7080,7 @@ static void em_protos_unit(EmitC *self, AstUnit *u)
     for (d = u->decls; d; d = d->next) {
         if (d->kind != AD_FUNC || d->name.s.len <= 0)
             continue;
-        if (em_proto_seen_unit(u, d, d->name))
+        if (em_proto_seen_unit(self, u, d))
             continue;
         em_proto_decl(self, d);
         n++;
@@ -5279,7 +7102,7 @@ static void em_protos_program(EmitC *self, AstProgram *p)
         for (d = u->decls; d; d = d->next) {
             if (d->kind != AD_FUNC || d->name.s.len <= 0)
                 continue;
-            if (em_proto_seen_program(p, u, d, d->name))
+            if (em_proto_seen_program(self, p, u, d))
                 continue;
             em_proto_decl(self, d);
             n++;
@@ -5361,6 +7184,10 @@ static void em_unit_body(EmitC *self, AstUnit *u, AstProgram *p, int banner)
     for (d = u->decls; d; d = d->next) {
         if (d->kind == AD_MODULE || d->kind == AD_IMPORT || d->kind == AD_EMPTY)
             continue;
+        if (d->kind == AD_TYPEDEF || d->kind == AD_STRUCT
+            || d->kind == AD_UNION || d->kind == AD_ENUM
+            || d->kind == AD_INTERFACE)
+            continue;
         if (p && em_type_dup_program(p, u, d))
             continue;
         if (d->kind == AD_FUNC && !d->body)
@@ -5382,7 +7209,13 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     em_slice_defs(self);
     em_tuple_defs(self);
     em_gen_defs(self);
+    em_iface_typedefs(self);
+    em_type_defs_unit(self, u, 0);
+    em_iface_vt_types(self);
+    em_clos_types(self);
     em_protos_unit(self, u);
+    em_iface_funcs(self);
+    em_clos_funcs(self);
     em_unit_body(self, u, 0, 0);
 }
 
@@ -5410,7 +7243,14 @@ static void em_program_all(EmitC *self, AstProgram *p)
     em_slice_defs(self);
     em_tuple_defs(self);
     em_gen_defs(self);
+    em_iface_typedefs(self);
+    for (u = p->units; u; u = u->next)
+        em_type_defs_unit(self, u, p);
+    em_iface_vt_types(self);
+    em_clos_types(self);
     em_protos_program(self, p);
+    em_iface_funcs(self);
+    em_clos_funcs(self);
     for (u = p->units; u; u = u->next) {
         if (!first)
             em_ch(self, '\n');
@@ -5445,6 +7285,19 @@ static void em_pass_reset_extra(EmitC *x)
     x->n_gi = 0;
     x->gen_params = 0;
     x->gen_args = 0;
+    x->n_if = 0;
+    x->n_csig = 0;
+    x->n_fl = 0;
+    x->need_closure = 0;
+    x->n_ifvt = 0;
+    x->sn_n = 0;
+    x->cap_mode = 0;
+    x->cap_outer = 0;
+    x->cap_lit = 0;
+    x->collect_ret = 0;
+    x->in_closure = 0;
+    x->clos_active = 0;
+    x->bk_n = 0;
 }
 
 /* ---- 公共 API ---- */

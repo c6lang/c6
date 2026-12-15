@@ -249,6 +249,374 @@ int main(void)
 EOF
 parity cleanup "$W/cleanup.c6"
 
+# ---- 1c. 接口 / 闭包基础语料（三向差分 + 严格 cc） ----
+cat >"$W/iface.c6" <<'EOF'
+#include <string.h>
+
+interface Shape {
+    int area();
+    const char *name();
+}
+
+interface Area { int area(); }
+
+interface Fallible {
+    int!error run(int x);
+}
+
+struct Circle { int r; };
+struct Rect { int w, h; };
+typedef struct Circle Circle;
+typedef struct Rect Rect;
+
+int area(Circle *self) { return 3 * self->r * self->r; }
+const char *name(Circle *self) { return "circle"; }
+int area(Rect *self) { return self->w * self->h; }
+const char *name(Rect *self) { return "rect"; }
+
+struct Square { int a; };
+struct Tri { int b, h; };
+typedef struct Square Square;
+typedef struct Tri Tri;
+int area(struct Square *s) { return s->a * s->a; }
+int area(struct Tri *t) { return t->b * t->h / 2; }
+
+struct Worker { int base; };
+typedef struct Worker Worker;
+int!error run(struct Worker *self, int x)
+{
+    if (x < 0)
+        return err(1, "negative");
+    return self->base + x;
+}
+
+static int area_of(Area a) { return a.area(); }
+static int describe(Shape s) { return s.area(); }
+static const char *name_of(Shape s) { return s.name(); }
+static int twice_area(Shape s)
+{
+    Shape t = s;
+    return t.area();
+}
+static inline int inline_area(Circle c)
+{
+    Shape s = { 0 };
+    s = c;
+    return s.area();
+}
+static Shape shape_of(Circle *c) { return c; }
+
+static int!error check_fallible(void)
+{
+    Worker w = { 0 };
+    Fallible f = { 0 };
+    int v = 0;
+    w.base = 10;
+    f = w;
+    v = try f.run(5);
+    if (v != 15)
+        return err(17, "bad value");
+    f.run(-1) catch e {
+        if (e.id != 1)
+            return err(18, "bad id");
+        return 0;
+    };
+    return err(19, "no error");
+}
+
+int main(void)
+{
+    Circle c = { 0 };
+    Rect r = { 0 };
+    Shape s = { 0 };
+    int rc = 0;
+
+    c.r = 5;
+    r.w = 4;
+    r.h = 6;
+    if (describe(c) != 75)
+        return 1;
+    if (describe(r) != 24)
+        return 2;
+    if (strcmp(name_of(c), "circle"))
+        return 3;
+    if (strcmp(name_of(r), "rect"))
+        return 4;
+    if (twice_area(c) != 75)
+        return 5;
+    s = (Shape)c;
+    if (s.area() != 75)
+        return 6;
+    if ((int)sizeof(Shape) != 2 * (int)sizeof(void *))
+        return 7;
+    if (inline_area(c) != 75)
+        return 8;
+    s = c;
+    if (s.area() != 75)
+        return 9;
+    s = r;
+    if (s.area() != 24)
+        return 10;
+
+    Square sq = { 3 };
+    Tri tr = { 4, 5 };
+    if (area_of(sq) != 9)
+        return 11;
+    if (area_of(tr) != 10)
+        return 12;
+    if ((&sq)->area() != 9)
+        return 13;
+    if ((&tr)->area() != 10)
+        return 14;
+
+    Shape s2 = &c;
+    if (s2.area() != 75)
+        return 15;
+    Shape s3 = shape_of(&c);
+    if (s3.area() != 75)
+        return 16;
+
+    check_fallible() catch e {
+        return 20;
+    };
+    (void)rc;
+    return 0;
+}
+EOF
+parity iface "$W/iface.c6"
+
+cat >"$W/closure.c6" <<'EOF'
+struct Point { int x, y; };
+
+static int bump(int x) { return x + 1; }
+static int call_closure(closure int(int) f, int x) { return f(x); }
+
+static closure int(int) make_adder(int n)
+{
+    return int(int x) { return x + n; };
+}
+
+int main(void)
+{
+    closure int(int) z = 0;
+    if (sizeof(z) != sizeof(void *))
+        return 1;
+    if (z != 0)
+        return 2;
+    typedef closure int(int) F;
+    F g0 = 0;
+    (void)g0;
+
+    int n = 1, m = 10;
+    closure int() f = int() { n = n + 1; m = m + 2; return n + m; };
+    int a = f();
+    int b = f();
+    if (a != 14 || b != 17 || n + m != 11)
+        return 3;
+
+    closure int(int) add5 = make_adder(5);
+    if (add5(1) != 6 || add5(10) != 15)
+        return 4;
+
+    struct Point p = { 3, 4 };
+    closure int() k = int() { p.x++; return p.x + p.y; };
+    if (k() != 8 || k() != 9 || p.x != 3)
+        return 5;
+
+    int arr[2] = { 7, 8 };
+    int[:] sl = arr;
+    int (*fp)(int) = 0;
+    closure int() h = int() { return sl[0] + (fp != 0); };
+    if (h() != 7)
+        return 6;
+
+    int arr4[4] = { 0 };
+    int nn = 1;
+    closure int() sf = int() { return (int)sizeof(arr4) + nn; };
+    if (sf() != (int)sizeof(arr4) + 1)
+        return 7;
+
+    int shn = 1, shm = 5;
+    closure int() sh = int() { int shn = 2; return shn + shm; };
+    if (sh() != 7 || shn != 1)
+        return 8;
+
+    closure int(int) bf = bump;
+    if (bf(4) != 5)
+        return 9;
+    if (call_closure(bf, 9) != 10)
+        return 10;
+
+    struct Point q = { 0 };
+    int base = 10;
+    closure struct Point(int) pf = struct Point(int aa) {
+        struct Point r = { 0 };
+        r.x = aa + base;
+        r.y = aa * 2;
+        return r;
+    };
+    q = pf(4);
+    if (q.x != 14 || q.y != 8)
+        return 11;
+
+    int dn = 1;
+    closure int() df = int() { defer dn = dn + 2; return dn; };
+    if (df() != 1 || df() != 3 || dn != 1)
+        return 12;
+
+    static closure int() stf = 0;
+    int sn = 6;
+    stf = int() { return sn; };
+    if (stf() != 6)
+        return 13;
+
+    int infn = 4;
+    inf = int() { return infn; };
+    if (inf() != 4)
+        return 14;
+    return 0;
+}
+EOF
+parity closure "$W/closure.c6"
+
+# 跨 TU：同一接口/结构体在两个 TU 各自转换，闭包按值跨 TU 传递
+cat >"$W/tu_a.c6" <<'EOF'
+interface Size { int area(); }
+struct Sq { int s; };
+int area(struct Sq *self);
+int area_via_vt(struct Sq *c);
+static closure int(int) make_adder(int n)
+{
+    return int(int x) { return x + n; };
+}
+int closure_tu_call(closure int(int) f, int x);
+
+int main(void)
+{
+    struct Sq q = { 4 };
+    Size z = { 0 };
+    closure int(int) f = 0;
+    z = q;
+    if (z.area() != 16)
+        return 1;
+    if (area_via_vt(&q) != 16)
+        return 2;
+    f = make_adder(7);
+    if (closure_tu_call(f, 5) != 12)
+        return 3;
+    return 0;
+}
+EOF
+cat >"$W/tu_b.c6" <<'EOF'
+interface Size { int area(); }
+struct Sq { int s; };
+int area(struct Sq *self) { return self->s * self->s; }
+int area_via_vt(struct Sq *c)
+{
+    Size z = { 0 };
+    z = *c;
+    return z.area();
+}
+int closure_tu_call(closure int(int) f, int x) { return f(x); }
+EOF
+"$C6C" -o "$W/tu.n" "$W/tu_a.c6" "$W/tu_b.c6" >"$W/tu.nlog" 2>&1 \
+    && (cd "$W" && "./tu.n") >/dev/null 2>&1
+tun=$?
+mkdir -p "$W/tuout"
+"$C6C99" --emit-c99 -o "$W/tuout/" "$W/tu_a.c6" "$W/tu_b.c6" \
+    >"$W/tu.emit" 2>&1
+turc=$?
+if [ "$turc" = 0 ] && [ -f "$W/tuout/tu_a.c" ] && [ -f "$W/tuout/tu_b.c" ] \
+    && strict_cc "$W/tuout/bin" "$W/tuout/tu_a.c" "$W/tuout/tu_b.c"; then
+    ( cd "$W/tuout" && "./bin" ) >/dev/null 2>&1
+    turun=$?
+    if [ "$turun" = "$tun" ]; then
+        ok "接口/闭包跨 TU 逐文件三向一致（rc=$tun）"
+    else
+        bad "接口/闭包跨 TU 运行退出码不一致" "native=$tun c99=$turun"
+    fi
+else
+    bad "接口/闭包跨 TU 逐文件编译失败" \
+        "rc=$turc $(head -1 "$W/cc.err" 2>/dev/null)"
+fi
+
+# 未支持构造必须显式报错（退出非 0、不落错误语义 C）
+for u in fallible variadic nested array managed; do
+    case "$u" in
+    fallible)
+        cat >"$W/u.c6" <<'EOF'
+int main(void)
+{
+    int b = 10;
+    closure int!error(int) f = int!error (int x) {
+        if (x < 0)
+            return err(7, "negative");
+        return x + b;
+    };
+    int v = f(1) catch e { return 1; };
+    return v != 11;
+}
+EOF
+        ;;
+    variadic)
+        cat >"$W/u.c6" <<'EOF'
+int main(void)
+{
+    int b = 100;
+    closure int(int, ...) f = int(int n, ...) { return n + b; };
+    return f(1, 2) != 101;
+}
+EOF
+        ;;
+    nested)
+        cat >"$W/u.c6" <<'EOF'
+int main(void)
+{
+    int n = 1;
+    closure int() f = int() {
+        closure int() g = int() { return n; };
+        return g();
+    };
+    return f() != 1;
+}
+EOF
+        ;;
+    array)
+        cat >"$W/u.c6" <<'EOF'
+int main(void)
+{
+    int a[2] = { 1, 2 };
+    closure int() f = int() { return a[0]; };
+    return f() != 1;
+}
+EOF
+        ;;
+    managed)
+        cat >"$W/u.c6" <<'EOF'
+struct Node { int v; };
+int main(void)
+{
+    @Node p = new Node;
+    p->v = 3;
+    closure int() f = int() { return p->v; };
+    return f() != 3;
+}
+EOF
+        ;;
+    esac
+    rm -f "$W/u.c" "$W/u.emit"
+    "$C6C99" --emit-c99 --single-c -o "$W/u.c" "$W/u.c6" \
+        >"$W/u.out" 2>"$W/u.err"
+    urc=$?
+    if [ "$urc" != 0 ] && [ ! -e "$W/u.c" ] \
+        && grep -q '未支持构造' "$W/u.err"; then
+        ok "闭包未支持构造显式报错（$u）"
+    else
+        bad "闭包未支持构造应报错（$u）" \
+            "rc=$urc out=$([ -e "$W/u.c" ] && echo yes || echo no)"
+    fi
+done
+
 # ---- 2. 切片开边界 s[lo:] / s[:hi] / s[lo:hi] ----
 cat >"$W/rng.c6" <<'EOF'
 int main(void)

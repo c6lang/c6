@@ -290,11 +290,11 @@ C99 源码 ──► 宿主 cc（-std=c99 -pedantic -Wall -Wextra）──► �
 | `extern`/C 互操作 | `extern` 声明、`#include`、系统头原样保留；C 符号不改名；`@c` 在当前 grammar/编译器中未定义（已核对），按 `extern` 处理，若未来引入再映射为 C ABI 标注 | 宿主 libc | D |
 | 切片 `T[:]` | `struct c6_slice_T { T *data; size_t len; }`；数组→切片 `(c6_slice_T){ a, N }`；`s[i]` 带边界检查（`c6_slice_at` 或内联 `if`），`s[lo:hi]` 用 helper | `c6rt.h` 小 helper | D/E |
 | 元组 `(T1,T2)` | `struct c6_tuple_N { T0 __c6_t0; T1 __c6_t1; }`；复合字面量 `(c6_tuple_N){...}`；`t[k]`→字段；解构 → 临时结构体 + 逐字段绑定（`_` 丢弃） | 无 | E |
-| 方法/接口 | `T_f(T *self, ...)`；`p->f(a)`→`T_f(p,a)`；`v.f(a)`→`T_f(&v,a)`；短名弱别名（per-file 用 `weak` 或头里 `static inline` 包装；单文件直接包装）；接口 → `{ const void *self; const c6_vtable_I *vt; }` + 静态 vtable | 无 | D/E |
+| 方法/接口 | `T_f(T *self, ...)`；`p->f(a)`→`T_f(p,a)`；`v.f(a)`→`T_f(&v,a)`；接口 → `struct I { void *obj; const struct I_vt *vt; }`；按用到的 `(接口,结构体)` 对生成 `static const struct I_vt` + `static inline` 包装方法；赋值/实参/返回/`(I)c`/`&c` 插入转换；接口方法调用 `((s).vt->m)((s).obj,...)`；支持 `T!error` 接口方法（复用错误槽 runtime）；暂不做短名弱别名（只用 `T_f` 规范名） | 错误槽（可失败接口方法） | D/E（已落地基础形态） |
 | 泛型单态化 | 语义层按实参实例化，mangle `Vect_int`/`Buf_int_4`；每个实例是普通 struct/函数；跨 TU 同名去重 | 无 | E |
 | `T!error`/`try`/`catch`/`err(id,msg)`/`err()`/`iserr()` | 返回哨兵（整数类 `-1`，聚合/浮点清零，C9）；`try` 检查并传播；`catch e` 取错误槽并执行块；`err()` 存槽；清理体里 `iserr()`/`err()` 展开为帧局部量/只读槽；错误槽 `struct __tcc_error { int id; const char *msg; }` | `c6rt` 错误槽 helper | E |
 | `defer`/`errdefer` | 编译期清理点；直线块尾内联清理，早退/`break`/`goto` 走 `c6_cleanup_N` 标签（或 `switch` 派发）；LIFO、深度过滤、128 点上限（C101）；`iserr()` 尽量折成 0/1 | 与 `try`/GC 共用清理链 | E |
-| 函数字面量/闭包 | V1 无捕获 → `static RET __c6_fn_N(P...)` + 函数指针；V2 捕获 → `struct c6_closure_sig { RET (*code)(void *env,...); struct c6_env_N *env; }`，env 是托管对象，隐藏第一参；函数指针→闭包按签名发跳板 | V2 需 GC/描述符 | E（V1）/ F（V2） |
+| 函数字面量/闭包 | `closure RET(P...)` → `void *`（单指针）；无捕获/捕获字面量 → `struct c6_cenv_N { struct c6_closig_N head; Cap cap; ... }` + `c6_fn_N` + `c6_clos_new` 堆拷贝；调用 `((struct c6_closig_N *)(f))->code(f, args)`；支持标量/结构体/切片捕获与状态副本、返回闭包、`defer`、struct 返回；函数指针→闭包按签名生成 `struct c6_cwrap_N` + `static inline` 跳板；数组捕获只支持 `sizeof(a)`；变参/可失败闭包、托管捕获、嵌套闭包、非 `sizeof` 数组捕获显式 `em_todo` 报未支持 | `stdlib.h`/`string.h`（`malloc`/`memcpy` 的 `c6_clos_new`） | E（已落地基础形态） |
 | `@T` 托管引用/GC | `@T` 就是 `T *`；`new T`→`c6_gc_new(size,1,&desc,0)`；赋值/出作用域→`c6_gc_store`/`c6_gc_release`；`own/weak/shared` 走对应模式；结构体发 `static const c6_type_desc` 字段表；编译期环检查沿用 | `c6rt` GC + 描述符 | F |
 | `f"..."`/`@f"..."` | `f"..."`→借用 `const char *`：按段 `c6_fmt_begin`/`c6_fmt_i64`/`c6_fmt_s`/`c6_fmt_end`，每段求值一次从左到右；`@f"..."`→`@char` 托管对象；非常量初始化式 | `c6rt` 格式化 helper | E/F |
 | `foreach` | 数组/切片：隐藏 `{data,len}` 槽 + `for (size_t i=0; i<len; i++)`；区间：隐藏上下界 + `for (T i=lo; i<hi; i++)`；迭代器：`while (has(&it)) { E v = next(&it); ... }`；`break/continue` 自然映射 | 无（迭代器需方法） | E |
@@ -354,7 +354,7 @@ C99 源码 ──► 宿主 cc（-std=c99 -pedantic -Wall -Wextra）──► �
 ### 阶段 E：c6 扩展与 runtime 共享、体积对比
 
 - 交付：切片、元组、方法/接口、泛型单态化、`foreach`、`f".."`、`defer`/`errdefer`、`T!error`/`try`/`catch`、`test` 块（`-test` 单文件）、`bf16`（可选）；共享 `c6rt.h`/`c6rt.c`；`tests/measure-c99-size.sh`；`c6c99test`（新后端差分/严格编译门禁）。
-- 当前进度：已完成切片、`foreach`、方法（规范形态）、元组（`struct c6_tuple_<tag>` + 字面量/解构/常量下标）、`defer`/`errdefer`（块尾 LIFO 清理，早退/`return`/`break`/`continue`/`goto` 正确执行，`errdefer` 仅错误路径）、`T!error`/`try`/`err`/`catch`/`iserr`（普通返回类型 + 线程局部错误槽）、f-string/`@f-string`（`c6_fmt_*` helper，逐 part 求值，支持格式说明）、简单 `struct Vec@T` 单态化（按需实例化去重，冲突加 `_gN` 后缀）；`c6rt` 按位掩码按需输出 slice/err/fstr 三组，支持 shared/inline/none；`c99-ext.sh` 扩到 17 项，新增 `tuple`/`defer` bench。剩余见 §9 末尾「未落地 / 限制」。
+- 当前进度：已完成切片、`foreach`、方法（规范形态）、元组（`struct c6_tuple_<tag>` + 字面量/解构/常量下标）、`defer`/`errdefer`（块尾 LIFO 清理，早退/`return`/`break`/`continue`/`goto` 正确执行，`errdefer` 仅错误路径）、`T!error`/`try`/`err`/`catch`/`iserr`（普通返回类型 + 线程局部错误槽）、f-string/`@f-string`（`c6_fmt_*` helper，逐 part 求值，支持格式说明）、简单 `struct Vec@T` 单态化（按需实例化去重，冲突加 `_gN` 后缀）、接口（两指针胖指针 + 按需静态 vtable/包装方法 + 结构体→接口转换 + 可失败接口方法）、闭包基础形态（`closure RET(params)` 单指针、env 结构体 + 堆拷贝 + 隐藏 env 首参、标量/结构体/切片捕获、函数指针→闭包跳板、推断闭包声明；未支持形态显式 `em_todo` + `nerr`）；`c6rt` 按位掩码按需输出 slice/err/fstr 三组，支持 shared/inline/none；`c99-ext.sh` 扩到 25 项，新增 `tuple`/`defer`/`iface`/`closure` bench。剩余见 §9 末尾「未落地 / 限制」。
 - 验收命令：
   ```sh
   cmake --build build --target c6c99test
@@ -456,21 +456,45 @@ C99 源码 ──► 宿主 cc（-std=c99 -pedantic -Wall -Wextra）──► �
     发；`--no-bounds` 关闭边界 helper。名字表/作用域在发射两趟内平衡（函数进出入
     push/pop，两趟字节一致）。
 - **实测性能门禁**（`python3 c6c/bench/c99perf.py --assert`，本机 gcc）：
-  arith/array/branch/calls/structs/slice/foreach/methods/tuple/defer 单文件
-  run_ratio 0.05–0.33、emit_ms 1.5–4.7、cc_ms 43–88、size_ratio 1.59–3.99、
-  warn 0、forbidden 0；逐文件 size_ratio 1.40–3.84，全部 PASS。
+  arith/array/branch/calls/structs/slice/foreach/methods/tuple/defer/iface/closure
+  单文件 run_ratio 0.05–0.33、emit_ms 1.6–4.8、cc_ms 40–86、size_ratio 1.59–4.03、
+  warn 0、forbidden 0；逐文件 size_ratio 1.40–3.88，全部 PASS。
 - **门禁（阶段 E 扩展）**：`c6c/tests/c99-ext.sh`（CMake target `c99ext`，已接入
-  `fast` / `check-all-c6c`）扩到 17 项：对 `slice`/`foreach`/`methods`/`tuple`/
-  `defer`/`fstr`/`gen`/`cleanup` 做三向差分（native vs 逐文件 vs 单文件，退出码 +
-  stdout 一致），覆盖 inline runtime 内容、泛型实例命名、共享 runtime 按需裁剪
-  （仅 err/fstr 时不带 slice helper）、`--no-bounds`、`--c99-runtime=none`、非法
-  取值 rc2。
+  `fast` / `check-all-c6c`）扩到 25 项：对 `slice`/`foreach`/`methods`/`tuple`/
+  `defer`/`fstr`/`gen`/`cleanup`/`iface`/`closure` 做三向差分（native vs 逐文件 vs
+  单文件，退出码 + stdout 一致），覆盖接口/闭包跨 TU 逐文件一致、inline
+  runtime 内容、泛型实例命名、共享 runtime 按需裁剪（仅 err/fstr 时不带 slice helper）、`--no-bounds`、
+  `--c99-runtime=none`、非法取值 rc2，以及闭包未支持构造（可失败/变参/嵌套/
+  数组非 sizeof/托管捕获）退出非 0 且不落产物。
+- **接口/闭包实现记录（emitc 内自洽，无 sema）**：
+  - 接口：`AD_INTERFACE` 扫描登记成员方法名（与普通方法共享 `meth` 集合）并记录
+    `AstDecl*`；`em_expr_type`/`em_iface_of_type` 识别接口类型；转换点（变量初始化、
+    普通赋值、函数实参、`return`、`(I)c` 强转、`&c`）通过 AST 上下文收集
+    `(接口, 结构体)` 对并按需发 `static const struct I_vt c6_vt_I_S` 与
+    `static inline` 包装函数；`em_iface_pair_ok` 校验所有接口方法在实现结构体上有
+    对应 `fr_struct` 声明，缺失按 `em_todo("interface conversion (missing vtable)")`
+    报错；接口方法调用降为 `((s).vt->m)((s).obj, args)`；可失败接口方法直接复用
+    `T!error` 错误槽与 `try`/`catch`。
+  - 闭包：`AT_CLOSURE` 发 `void *`；两趟扫描收集 `AE_FN_LIT` 及其捕获（作用域表
+    `sn_*`，捕获跳过体形参/局部声明/`catch` 绑定）；`em_clos_types` 发
+    `struct c6_closig_N`、`struct c6_cwrap_N`（非变参）、`struct c6_cenv_N`；
+    `em_closure_def` 发 `static` thunk（首参 `void *c6_env`），`em_wrap_thunk_def`
+    发 `static inline` 函数指针跳板；`em_preamble` 在用到闭包时加 `<stdlib.h>` /
+    `<string.h>` 与 `c6_clos_new`；`AE_FN_LIT` 发
+    `c6_clos_new(sizeof(env), &(env){ { c6_fn_N }, caps... })`；推断声明
+    `f = int(){...};` 在 `AS_EXPR` 补成 `void *f = ...;` 并登记类型；所有函数定义
+    发 `(void)param;` 抑制严格 `-Wunused-parameter`。
+  - 未支持（各分支 `em_todo` + `nerr`，CLI 不写输出）：变参闭包、可失败闭包（含
+    `closure int!error(...)` 类型与函数指针转换）、托管/`own`/`weak`/`shared`
+    捕获、嵌套闭包、非 `sizeof` 数组捕获、超过 16 个捕获；并在生成 C 前报
+    `emitc_finish = -2`。
 - **未落地 / 限制**：`sema.c6`（符号/类型/常量/接口 vtable/结构体内联方法）仍未
   做——方法仅支持规范形态（顶层函数 + 点调用糖），`x.m()` 的接收者需可静态判定
-  为具名聚合；函数模板 `|T|`（parse 阶段即拒绝）、嵌套/依赖型复杂泛型与泛型函数、
-  闭包、`async`/`await`、接口、`@T`/GC、迭代器 `foreach`、嵌套元组类型
-  `((int,int),int)`、`u[0][1]`/`t.__c6_t0` 直接成员名、`try`/`catch` 在 `for` 头等
-  非表达式位置仍按未支持节点报 `emitc_errors` 并退出 1；数组→切片退化只在
-  「数组名（简单式）」这一形态识别；`-test`（单文件测试运行器）、`--ub` 复用 AST
-  未做；`#define` 展开后不进生成 C（宏已展开）；`pp` 不处理
-  `#include_next`/`__has_include`。
+  为具名聚合；接口转换依赖 AST 能静态判定源结构体（结构体值/指针）；闭包不支持
+  变参、可失败、托管捕获、嵌套闭包与非 `sizeof` 数组捕获；函数
+  模板 `|T|`（parse 阶段即拒绝）、嵌套/依赖型复杂泛型与泛型函数、`async`/`await`、
+  `@T`/GC、迭代器 `foreach`、嵌套元组类型 `((int,int),int)`、`u[0][1]`/
+  `t.__c6_t0` 直接成员名、`try`/`catch` 在 `for` 头等非表达式位置仍按未支持节点报
+  `emitc_errors` 并退出 1；数组→切片退化只在「数组名（简单式）」这一形态识别；
+  `-test`（单文件测试运行器）、`--ub` 复用 AST 未做；`#define` 展开后不进生成 C
+  （宏已展开）；`pp` 不处理 `#include_next`/`__has_include`。
