@@ -39,9 +39,17 @@
  *     AT_VOID -> void；AT_BOOL -> bool（<stdbool.h>）；AT_CHAR -> char；
  *     AT_INT：8/16/32/64 位 -> int8_t/uint8_t、int16_t/uint16_t、
  *             int32_t/uint32_t、int64_t/uint64_t（<stdint.h>），其它位宽 -> int；
- *     AT_FLOAT：32 -> float、64 -> double、16 -> uint16_t（bf16 需运行时，MVP 仅占位）；
+ *     AT_FLOAT：32 -> float、64 -> double、80 -> long double、16 -> uint16_t（bf16 需运行时，MVP 仅占位）；
  *     AT_NAMED（tag_kind）-> struct/union/enum <name>；无关键字 -> <name>；
  *     AT_PTR -> `T *p`；AT_ARRAY -> `T a[N]`（不完整数组 `T a[]`）；
+ *     限定符不丢：const/volatile/restrict 发在所属类型节点前（`const void *a`
+ *       的 const 挂在 AT_VOID 上，指针位自身的限定符跟在 `*` 后）；
+ *     整型常量表达式（数组维/位域宽/枚举值/case 标号）里的
+ *       `__builtin_constant_p` 原样交给宿主编译器——发射期折成 1/0 会让
+ *       未选中支里的函数调用把整个维度判成 VLA（file-scope 直接编不过）；
+ *     printf 族的 `%lld`/`%llu`/`%llx`：AT_INT 只有位宽（`long` 与 `long long`
+ *       同为 64 位，统一发 int64_t/uint64_t = long），按格式串给实参补一个
+ *       宽度不变的 `(long long)`/`(unsigned long long)` 强转保住 -Wformat；
  *     AT_SLICE -> 按用到的元素类型发 `struct c6_slice_<elem> { <elem> *data; size_t len; };`；
  *     AT_TUPLE -> `struct c6_tuple_<tag> { T0 __c6_t0; ... };`；
  *     AT_GENERIC -> 按需单态化实例 `struct <name>_<argtag>`；
@@ -62,6 +70,10 @@
  * - **按需运行时**：纯 C 子集只发标准头；用到切片边界/错误槽/f-string 时按
  *   `emitc_runtime_flags`（1=slice 2=err 4=fstr）在 inline 模式内联 `static inline`
  *   helper，shared 模式发 `#include "c6rt.h"` 由 CLI 另写 c6rt.h/c6rt.c。
+ * - **按需可见性**：语料用到的 POSIX 类型/函数（`ssize_t`、`strnlen` …）由
+ *   `em_vis_tab` 那张「符号 -> feature 宏 + 系统头 + 兜底声明」表驱动，扫描期
+ *   记行、preamble 里只发用到的；feature 宏发在本块系统头之前（源文件自己的
+ *   `#include` 被 CLI 重发在生成体之前，来不及作用，故还需要兜底声明）。
  * - **降级策略**：
  *     `T!error`/`AST_DF_FALLIBLE` -> 普通返回类型 + 线程局部错误槽；
  *       `err(id,msg)`/`try`/`catch`/`iserr()` 用 c6_err_* helper，`try` 提升为
@@ -136,6 +148,8 @@ enum EmitCLimits {
     EMITC_MAX_FNLIT = 32,
     EMITC_MAX_CAPS = 16,
     EMITC_MAX_IFVT = 32,
+    EMITC_MAX_VIS = 32,      /* 按需可见性表 em_vis_tab 的行数上限 */
+    EMITC_FMT_MAX = 16,      /* printf 族一次扫过的格式说明符上限 */
 };
 
 /* 闭包字面量的捕获项与签名（C99 后端：单指针 + 堆 env + 隐藏首参）。 */
@@ -301,6 +315,13 @@ struct EmitC {
     int rt_mode;        /* 解析后的 EMIT_RT_*（AUTO 在扫描末尾定案） */
     int rt_bounds;      /* 1=发边界检查（shared/inline 且未 --no-bounds） */
     int need_foreach;     /* 扫描期发现用了数组/切片 foreach（迭代器暂不支持） */
+    /* 按需头文件可见性：扫描期把真用到的 em_vis_tab 行记下来（去重），
+     * em_preamble 据此只发命中行的 feature 宏 / 系统头 / 兜底声明。两趟都先
+     * 走扫描，所以 preamble 之前就已定型，产物长度一致。 */
+    int vis_row[EMITC_MAX_VIS];
+    int n_vis;
+    int in_ice;           /* 1=正在发整型常量表达式（数组维/case 标号/位域宽） */
+
     int scope_mark;       /* 函数发射前 n_names 的水位线，返回时回退 */
     int in_function;      /* 1=正在发射函数体（局部名表才生效） */
     /* defer/errdefer：活动清理栈与块作用域栈 */
@@ -1036,6 +1057,156 @@ static void em_collect_tuple(EmitC *self, AstType *t)
             return;
     if (self->n_tuples < EMITC_MAX_TUPLES)
         self->tuples[self->n_tuples++] = t;
+}
+
+/* ---- 按需头文件可见性（与 EMIT_RT_* 的按需注入一个路子）----
+ *
+ * 语料是 C90/内核风格的 C，直接用 POSIX 的类型与函数（`ssize_t`、`strnlen`）。
+ * 产物在 `cc -std=c99 -pedantic -Wall -Wextra -Werror` 下编译时，glibc 的
+ * features.h 只在 `_POSIX_C_SOURCE` 之类宏定义过之后才暴露这些名字，于是
+ * `unknown type name 'ssize_t'` / `implicit declaration of 'strnlen'`。
+ * 逐例硬塞 `#include <unistd.h>` 不可维护，所以这里建**一张表**：
+ *   符号 -> 需要的 feature 宏 + 提供它的系统头 + 兜底声明。
+ * 扫描期（em_scan_type/em_scan_expr）只在真用到时记行，发射期按表序发一次；
+ * 两趟都先走扫描，命中行在 preamble 之前定型，产物逐字节一致。
+ *
+ * 为什么还要「兜底声明」：CLI 把源文件里的 `#include` 原样重发在生成体
+ * **之前**（examples/c6c99.c6 的 collect_includes，final = inc + body），那批
+ * 系统头已经把 features.h 跑完，我们后发的 feature 宏来不及影响它们。兜底
+ * 声明在两种情况下都安全：C 允许重复的兼容函数原型；同名同类型的 typedef
+ * 重定义 gcc/clang 在 `-std=c99 -pedantic` 下也不报（host_headers/strnlen
+ * 两条产物由此由脏转净）。
+ *
+ * 加行规矩：一条符号一行，`decl` 必须与系统头**逐字一致**（返回类型、形参）；
+ * 位宽会随 -D_FILE_OFFSET_BITS/-D_TIME_BITS 变的（off_t/time_t）与名字太通用
+ * 的（read/write/open/close/stat/time，源文件自己定义同名函数的概率高）先不
+ * 入表；每加一行都在 c6c/tests/c99-cli.sh 配一条严格编译的语料用例。 */
+
+enum EmVisFeat {
+    EMVIS_F_POSIX = 1,           /* #define _POSIX_C_SOURCE 200809L */
+    EMVIS_F_XOPEN = 2,           /* #define _XOPEN_SOURCE 700 */
+    EMVIS_F_GNU   = 4            /* #define _GNU_SOURCE */
+};
+
+struct EmVis {
+    const char *sym;             /* 源里出现的类型名/函数名 */
+    int feat;                    /* EMVIS_F_* 位 */
+    const char *hdr;             /* 提供该符号的系统头 */
+    const char *decl;            /* 兜底声明，可空 */
+};
+
+static const struct EmVis em_vis_tab[] = {
+    { "ssize_t",  EMVIS_F_POSIX, "<sys/types.h>", "typedef long ssize_t;" },
+    { "pid_t",    EMVIS_F_POSIX, "<sys/types.h>", "typedef int pid_t;" },
+    { "uid_t",    EMVIS_F_POSIX, "<sys/types.h>", "typedef unsigned int uid_t;" },
+    { "gid_t",    EMVIS_F_POSIX, "<sys/types.h>", "typedef unsigned int gid_t;" },
+    { "mode_t",   EMVIS_F_POSIX, "<sys/types.h>", "typedef unsigned int mode_t;" },
+    { "strnlen",  EMVIS_F_POSIX, "<string.h>",
+      "extern size_t strnlen(const char *s, size_t n);" },
+    { "strdup",   EMVIS_F_POSIX, "<string.h>", "extern char *strdup(const char *s);" },
+    { "strndup",  EMVIS_F_POSIX, "<string.h>", "extern char *strndup(const char *s, size_t n);" },
+    { "strtok_r", EMVIS_F_POSIX, "<string.h>",
+      "extern char *strtok_r(char *s, const char *delim, char **saveptr);" },
+    { "strcasecmp", EMVIS_F_POSIX, "<strings.h>",
+      "extern int strcasecmp(const char *s1, const char *s2);" },
+    { 0, 0, 0, 0 }
+};
+
+static AstType *em_name_lookup(EmitC *self, Str name);
+static AstType *em_typedef_find(EmitC *self, Str name);
+static int em_is_top_func_name(EmitC *self, Str name);
+
+/* 名字被本 unit 自己声明过（函数/变量/typedef）就不发兜底：源文件自带一份
+   同名声明时我们再 extern 一次，签名不同就成冲突错误。 */
+static int em_vis_local(EmitC *self, Str name)
+{
+    if (em_is_top_func_name(self, name))
+        return 1;
+    if (em_name_lookup(self, name))
+        return 1;
+    if (em_typedef_find(self, name))
+        return 1;
+    return 0;
+}
+
+static void em_vis_note(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return;
+    for (i = 0; em_vis_tab[i].sym; i++) {
+        int j = 0;
+
+        if (!em_str_is(name, em_vis_tab[i].sym))
+            continue;
+        /* 源文件自己声明过同名符号就不插手 */
+        if (em_vis_local(self, name))
+            return;
+        for (j = 0; j < self->n_vis; j++)
+            if (self->vis_row[j] == i)
+                return;
+        if (self->n_vis < EMITC_MAX_VIS)
+            self->vis_row[self->n_vis++] = i;
+        return;
+    }
+}
+
+static int em_vis_hit(EmitC *self, int row)
+{
+    int i = 0;
+
+    for (i = 0; i < self->n_vis; i++)
+        if (self->vis_row[i] == row)
+            return 1;
+    return 0;
+}
+
+/* 发按需可见性块。feature 宏必须先于本块里发的一切系统头；对源文件自己的
+   #include（在生成体之前）这个次序做不到，那是 CLI 的 fixed 布局，兜底声明
+   就是给这种情形补的。 */
+static void em_vis_emit(EmitC *self)
+{
+    int feat = 0;
+    int i = 0;
+    int n = 0;
+    const char *hdr[EMITC_MAX_VIS] = { 0 };
+
+    if (!self || self->n_vis <= 0)
+        return;
+    for (i = 0; i < self->n_vis; i++)
+        feat |= em_vis_tab[self->vis_row[i]].feat;
+    em_str(self, "/* emitc: 按需可见性（符号->头/feature 宏表见 em_vis_tab） */\n");
+    if (feat & EMVIS_F_POSIX)
+        em_str(self, "#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    if (feat & EMVIS_F_XOPEN)
+        em_str(self, "#ifndef _XOPEN_SOURCE\n#define _XOPEN_SOURCE 700\n#endif\n");
+    if (feat & EMVIS_F_GNU)
+        em_str(self, "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n");
+    for (i = 0; em_vis_tab[i].sym; i++) {
+        const char *h = em_vis_tab[i].hdr;
+        int dup = 0;
+        int j = 0;
+
+        if (!em_vis_hit(self, i))
+            continue;
+        for (j = 0; j < n; j++)
+            if (strcmp(hdr[j], h) == 0)
+                dup = 1;
+        if (dup)
+            continue;
+        hdr[n++] = h;
+        em_str(self, "#include ");
+        em_str(self, h);
+        em_ch(self, '\n');
+    }
+    for (i = 0; em_vis_tab[i].sym; i++) {
+        if (!em_vis_hit(self, i) || !em_vis_tab[i].decl)
+            continue;
+        em_str(self, em_vis_tab[i].decl);
+        em_ch(self, '\n');
+    }
+    em_ch(self, '\n');
 }
 
 /* 声明/语句/表达式里的类型都可能出现 T[:]：预先扫一遍收集 slice 元素类型 */
@@ -1901,6 +2072,8 @@ static void em_scan_type(EmitC *self, AstType *t)
             em_scan_type(self, st);
             return;
         }
+        /* 语料直接用的 POSIX 类型名（ssize_t 等）：记一行按需可见性 */
+        em_vis_note(self, t->name);
         /* 无关键字的 AT_NAMED：源码里把 tag 名当类型名裸用（§3.7），
          * 先记下需求，发射期据此给聚合定义补同名 typedef。 */
         if (t->tag_kind == AST_TAG_NONE)
@@ -2067,8 +2240,13 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
     } else if (e->kind == AE_CALL && e->a) {
         if (e->a->kind == AE_MEMBER)
             em_name_set_add(self->meth, &self->n_meth, e->a->name);
-        else if (e->a->kind == AE_IDENT)
+        else if (e->a->kind == AE_IDENT) {
             em_name_set_add(self->plain, &self->n_plain, e->a->name);
+            /* 被调名字命中按需表（strnlen 之类）时记一行 */
+            em_vis_note(self, e->a->name);
+        }
+    } else if (e->kind == AE_IDENT) {
+        em_vis_note(self, e->name);
     }
     if (e->kind == AE_FN_LIT) {
         self->need_closure = 1;
@@ -2885,6 +3063,12 @@ static void em_float_type(EmitC *self, AstType *t)
         em_str(self, "uint16_t");
         return;
     }
+    if (t->bits == 80) {
+        /* x86 的 long double（80 位）在 AST 里也是 AT_FLOAT；发成 double 会
+         * 把精度与 %Lf 的实参类型一起改掉，所以保留源码的拼写 */
+        em_str(self, "long double");
+        return;
+    }
     em_str(self, "double");
 }
 
@@ -2898,6 +3082,22 @@ static void em_quals(EmitC *self, int flags)
         em_str(self, "restrict ");
 }
 
+/* 指针位上的限定符：必须跟在 `*` 之后（`void *restrict p`）。C99 6.7.3 的
+   例子明确说 `void restrict * p2` **不是**限定指针类型，所以不能借用
+   em_quals 的前缀形态。多于一层时中间层的限定符并到同一处打印（parse 目前
+   不给 AT_PTR 挂 quals，这条是防御性的：真出现时形状对，位置可能偏一层）。 */
+static void em_ptr_quals(EmitC *self, int flags)
+{
+    if (!self || !flags)
+        return;
+    if (flags & AST_TF_RESTRICT)
+        em_str(self, " restrict");
+    if (flags & AST_TF_CONST)
+        em_str(self, " const");
+    if (flags & AST_TF_VOLATILE)
+        em_str(self, " volatile");
+}
+
 static void em_name_tail(EmitC *self, Str name)
 {
     if (!self || name.s.len <= 0 || !name.s.data)
@@ -2909,12 +3109,28 @@ static void em_name_tail(EmitC *self, Str name)
 
 static void em_params(EmitC *self, AstParam *p, int variadic);
 
+/* 整型常量表达式上下文里发子表达式：数组维、位域宽、case 标号、枚举值都属于
+ * 这一类。标记出来是为了让 `__builtin_constant_p` 之类的发射期折叠停下来——
+ * 折叠后的形状会让宿主编译器把常量当成非常量（见 AE_CALL 的注释）。 */
+static void em_ice_expr(EmitC *self, AstExpr *e)
+{
+    int old = 0;
+
+    if (!self)
+        return;
+    old = self->in_ice;
+    self->in_ice = 1;
+    em_expr(self, e);
+    self->in_ice = old;
+}
+
 static void em_array_suffix(EmitC *self, AstType *t)
 {
     em_ch(self, '[');
-    if (t->len_expr)
-        em_expr(self, t->len_expr);
-    else if (t->has_len && t->n_elem >= 0)
+    if (t->len_expr) {
+        /* 数组维是整型常量表达式：标记上下文，让里面能折的折掉 */
+        em_ice_expr(self, t->len_expr);
+    } else if (t->has_len && t->n_elem >= 0)
         em_i64(self, t->n_elem);
     em_ch(self, ']');
 }
@@ -2931,7 +3147,7 @@ static void em_inline_fields(EmitC *self, AstField *f)
             em_ident(self, f->name);
         if (f->width) {
             em_str(self, " : ");
-            em_expr(self, f->width);
+            em_ice_expr(self, f->width);      /* 位域宽是 ICE */
         }
         em_str(self, ";\n");
     }
@@ -2954,7 +3170,7 @@ static void em_inline_items(EmitC *self, AstEnumItem *it)
         em_ident(self, it->name);
         if (it->value) {
             em_str(self, " = ");
-            em_expr(self, it->value);
+            em_ice_expr(self, it->value);      /* 枚举值是 ICE */
         }
     }
     if (!first)
@@ -3110,10 +3326,15 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
     }
     switch (t->kind) {
     case AT_VOID:
+        /* 指针目标类型的限定符在 AST 里挂在 AT_VOID 上（`const void *a`），
+         * 早先这里不调 em_quals，发出来就退化成 `void *a`：qsort 的比较函数
+         * 变成不兼容指针类型，`memcmp(a,b,n)==0` 的语义也跟着变。 */
+        em_quals(self, t->flags);
         em_str(self, "void");
         em_name_tail(self, name);
         return;
     case AT_BOOL:
+        em_quals(self, t->flags);
         em_str(self, "bool");
         em_name_tail(self, name);
         return;
@@ -3157,6 +3378,8 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
     case AT_STRUCT:
     case AT_UNION:
     case AT_ENUM:
+        /* `const struct S *p` 的 const 由 parse 放在这层节点上时同样要打印 */
+        em_quals(self, t->flags);
         em_record_type(self, t);
         em_name_tail(self, name);
         return;
@@ -3167,8 +3390,11 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         em_name_tail(self, name);
         return;
     case AT_PTR: {
+        int pq = 0;
+
         cur = t;
         while (cur && cur->kind == AT_PTR) {
+            pq |= cur->flags & (AST_TF_CONST | AST_TF_VOLATILE | AST_TF_RESTRICT);
             nstars++;
             cur = cur->elem;
         }
@@ -3177,8 +3403,12 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
             em_ch(self, ' ');
             for (i = 0; i < nstars; i++)
                 em_ch(self, '*');
-            if (name.s.len > 0)
+            em_ptr_quals(self, pq);
+            if (name.s.len > 0) {
+                if (pq)
+                    em_ch(self, ' ');
                 em_ident(self, name);
+            }
             return;
         }
         if (cur->kind == AT_FUNC) {
@@ -3186,8 +3416,12 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
             em_str(self, " (");
             for (i = 0; i < nstars; i++)
                 em_ch(self, '*');
-            if (name.s.len > 0)
+            em_ptr_quals(self, pq);
+            if (name.s.len > 0) {
+                if (pq)
+                    em_ch(self, ' ');
                 em_ident(self, name);
+            }
             em_ch(self, ')');
             em_params(self, cur->params, cur->flags & AST_TF_VARIADIC);
             return;
@@ -3197,8 +3431,12 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
             em_str(self, " (");
             for (i = 0; i < nstars; i++)
                 em_ch(self, '*');
-            if (name.s.len > 0)
+            em_ptr_quals(self, pq);
+            if (name.s.len > 0) {
+                if (pq)
+                    em_ch(self, ' ');
                 em_ident(self, name);
+            }
             em_ch(self, ')');
             while (cur && cur->kind == AT_ARRAY) {
                 em_array_suffix(self, cur);
@@ -3210,8 +3448,12 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         em_ch(self, ' ');
         for (i = 0; i < nstars; i++)
             em_ch(self, '*');
-        if (name.s.len > 0)
+        em_ptr_quals(self, pq);
+        if (name.s.len > 0) {
+            if (pq)
+                em_ch(self, ' ');
             em_ident(self, name);
+        }
         return;
     }
     case AT_ARRAY: {
@@ -3764,6 +4006,186 @@ static void em_args_typed(EmitC *self, AstExpr *args, AstParam *param)
     }
 }
 
+/* ---- printf 族的长度类：保住源码写的 `long long` 语义 ----
+ *
+ * AST 的 AT_INT 只记位宽与符号，`long` 与 `long long` 在 LP64 上同形（都是
+ * bits=64），发射时统一发 `int64_t`/`uint64_t`（= `long`/`unsigned long`）。
+ * 而宿主编译器的 `-Wformat` 按**类型名**匹配：语料写 `%lld` 的那些调用
+ * （tests/c/arith_conv.c、realworld.c、regress_all.c…）在产物里就成了
+ * `format ‘%lld’ expects argument of type ‘long long int’, but argument has
+ * type ‘long int’`。这里在实参位置补一个宽度不变的强转（同为 64 位、同表示），
+ * 输出值逐字节不变，`-Wformat` 也就干净了。
+ * 只在「callee 是本 unit 没定义的 printf 族 + 格式串是字面量」时动手；
+ * 遇到 `*` 宽度、`%n`、位置参数（`%1$lld`）一律整条不碰，宁缺毋滥。 */
+
+/* 返回格式串在实参链里的下标，非 printf 族返回 -1。
+ * v* 一族（vprintf/vsnprintf…）不算：格式串后面跟的是 va_list，不是 varargs。 */
+static int em_fmt_arg_index(Str name)
+{
+    if (em_str_is(name, "printf"))
+        return 0;
+    if (em_str_is(name, "fprintf") || em_str_is(name, "sprintf")
+        || em_str_is(name, "dprintf") || em_str_is(name, "syslog")
+        || em_str_is(name, "asprintf"))
+        return 1;
+    if (em_str_is(name, "snprintf") || em_str_is(name, "scnprintf"))
+        return 2;
+    return -1;
+}
+
+/* 扫格式串：cls[i] = 第 i 个 vararg 要补的长度类（0=不补，1=(long long)，
+ * 2=(unsigned long long)）。返回 vararg 个数；看不懂的形式返回 -1。 */
+static int em_fmt_classes(Str f, int *cls, int max)
+{
+    int i = 0;
+    int k = 0;
+    int ll = 0;
+    char c = 0;
+
+    while (i < f.s.len) {
+        while (i < f.s.len && f.s.data[i] != '%')
+            i++;
+        if (i >= f.s.len)
+            break;
+        i++;
+        if (i < f.s.len && f.s.data[i] == '%') {
+            i++;
+            continue;                     /* %% 不消耗实参 */
+        }
+        while (i < f.s.len) {
+            c = f.s.data[i];
+            if (c == '-' || c == '+' || c == ' ' || c == '#' || c == '0' || c == '\'')
+                i++;
+            else
+                break;
+        }
+        while (i < f.s.len && f.s.data[i] >= '0' && f.s.data[i] <= '9')
+            i++;
+        if (i < f.s.len && (f.s.data[i] == '*' || f.s.data[i] == '$'))
+            return -1;
+        if (i < f.s.len && f.s.data[i] == '.') {
+            i++;
+            while (i < f.s.len && f.s.data[i] >= '0' && f.s.data[i] <= '9')
+                i++;
+            if (i < f.s.len && f.s.data[i] == '*')
+                return -1;
+        }
+        ll = 0;
+        if (i < f.s.len && (f.s.data[i] == 'l' || f.s.data[i] == 'h')) {
+            c = f.s.data[i];
+            i++;
+            if (i < f.s.len && f.s.data[i] == c) {
+                i++;
+                ll = c == 'l' ? 2 : -2;
+            } else {
+                ll = c == 'l' ? 1 : -1;
+            }
+        } else if (i < f.s.len && (f.s.data[i] == 'j' || f.s.data[i] == 'z'
+                                   || f.s.data[i] == 't' || f.s.data[i] == 'L')) {
+            i++;
+        }
+        if (i >= f.s.len)
+            break;
+        c = f.s.data[i];
+        i++;
+        if (k >= max)
+            return -1;
+        if (c == 'd' || c == 'i') {
+            cls[k++] = ll == 2 ? 1 : 0;
+        } else if (c == 'o' || c == 'u' || c == 'x' || c == 'X') {
+            cls[k++] = ll == 2 ? 2 : 0;
+        } else if (c == 'e' || c == 'E' || c == 'f' || c == 'F' || c == 'g'
+                   || c == 'G' || c == 'a' || c == 'A' || c == 'c' || c == 's'
+                   || c == 'p') {
+            cls[k++] = 0;
+        } else {
+            return -1;                    /* %n 与未知：整条不碰 */
+        }
+    }
+    return k;
+}
+
+/* 实参是 64 位以内整数才补强转：128 位（u1264 另发）与指针/浮点一律不动。 */
+static int em_fmt_arg_int(EmitC *self, AstExpr *a)
+{
+    AstType *t = 0;
+
+    if (!a)
+        return 0;
+    t = em_expr_type(self, a);
+    t = t ? em_resolve_td(self, t) : 0;
+    if (!t)
+        return 0;
+    return t->kind == AT_INT && t->bits <= 64;
+}
+
+/* 按格式串发实参表（不含左右括号）。返回 0 表示没接管，调用方走原路径。 */
+static int em_args_printable(EmitC *self, AstExpr *callee, AstExpr *args)
+{
+    int cls[EMITC_FMT_MAX] = { 0 };
+    int idx = 0;
+    int n = 0;
+    int k = 0;
+    int after = 0;
+    int want = 0;
+    int any = 0;
+    AstExpr *a = 0;
+    AstExpr *f = 0;
+
+    if (!self || !args || !callee || callee->kind != AE_IDENT)
+        return 0;
+    if (em_is_top_func_name(self, callee->name))
+        return 0;                        /* 语料自己定义了同名的东西 */
+    idx = em_fmt_arg_index(callee->name);
+    if (idx < 0)
+        return 0;
+    for (a = args, n = 0; a; a = a->next, n++) {
+        if (n == idx) {
+            f = a;
+            break;
+        }
+    }
+    if (!f || (f->kind != AE_STR && f->kind != AE_CHAR) || !f->text.s.data)
+        return 0;
+    n = em_fmt_classes(f->text, cls, EMITC_FMT_MAX);
+    if (n <= 0)
+        return 0;
+    for (a = args, k = 0; a; a = a->next) {
+        if (a == f) {
+            k = 0;
+            continue;
+        }
+        if (k < n && cls[k] && em_fmt_arg_int(self, a))
+            any = 1;
+        k++;
+    }
+    if (!any)
+        return 0;
+    for (a = args; a; a = a->next) {
+        if (a != args)
+            em_str(self, ", ");
+        if (a == f) {
+            em_expr(self, a);
+            after = 1;
+            k = 0;
+            continue;
+        }
+        want = 0;
+        if (after) {
+            if (k < n)
+                want = cls[k];
+            k++;
+        }
+        if (want && em_fmt_arg_int(self, a)) {
+            em_str(self, want == 1 ? "(long long)" : "(unsigned long long)");
+            em_sub(self, a, EP_UNARY);
+            continue;
+        }
+        em_expr(self, a);
+    }
+    return 1;
+}
+
 /* 元组初始化列表：按元组元素类型递归发 `{ ... }`（嵌套元组用嵌套花括号） */
 static void em_init_braces_typed(EmitC *self, AstExpr *args, AstType *t)
 {
@@ -4223,9 +4645,14 @@ static void em_expr(EmitC *self, AstExpr *e)
          * tests/c/const_builtin.c:47 的 `if (__builtin_constant_p(v)) return 5;`
          * 于是返回 5 而不是 native 的 42（同一条宏还决定 ilog2 取哪个支）。
          * native 是 c6c 自己按「token 里有没有普通变量」判的
-         * （c6c/src/parse_postfix.c6:2113），这里等价地按 AST 判。 */
+         * （c6c/src/parse_postfix.c6:2113），这里等价地按 AST 判。
+         * 例外：整型常量表达式上下文（数组维/case 标号/位域宽）里**原样发给
+         * 宿主编译器**。GCC 对 `__builtin_constant_p(x) ? A : B` 有特殊处理，
+         * 不会因未选中支里的函数调用把维度判成 VLA；我们替它折成 `1 ? A : B`
+         * 之后，`static int arr[ilog2(16) + 1]`（tests/c/const_builtin.c:33）
+         * 反而变成 file-scope VLA，直接编译不过。 */
         if (cf && cf->kind == AE_IDENT && em_str_is(cf->name, "__builtin_constant_p")
-            && e->args && !e->args->next) {
+            && e->args && !e->args->next && !self->in_ice) {
             /* 实参链的表头就是第一个实参本身（见 em_args_typed） */
             em_ch(self, em_cexpr_const(e->args) ? '1' : '0');
             return;
@@ -4323,6 +4750,11 @@ static void em_expr(EmitC *self, AstExpr *e)
         }
         em_sub(self, e->a, EP_POSTFIX);
         em_ch(self, '(');
+        if (e->a && e->a->kind == AE_IDENT
+            && em_args_printable(self, e->a, e->args)) {
+            em_ch(self, ')');
+            return;
+        }
         if (e->a && e->a->kind == AE_IDENT) {
             AstParam *pp = em_func_params(self, e->a->name);
             em_args_typed(self, e->args, pp);
@@ -4401,6 +4833,16 @@ static void em_expr(EmitC *self, AstExpr *e)
         return;
     }
     case AE_COND:
+        /* 整型常量表达式上下文里条件已是常量：只发被选中的一支。
+         * 内核 `BITS_PER_LONG == 63`、`1 ? n : f(x)` 这类写法，未选中支里
+         * 常带函数调用；照原样发出去，宿主编译器会因为那个调用把整个
+         * 维度判成非常量（数组变成 file-scope VLA，直接编译不过）。
+         * 折叠与 GCC/native 的求值结果一致。 */
+        if (self->in_ice && e->a
+            && (e->a->kind == AE_INT || e->a->kind == AE_CHAR || e->a->kind == AE_BOOL)) {
+            em_sub(self, e->a->ival != 0 ? e->b : e->c, EP_COMMA);
+            return;
+        }
         em_sub(self, e->a, EP_OROR);
         em_str(self, " ? ");
         em_sub(self, e->b, EP_COMMA);
@@ -5105,7 +5547,7 @@ static void em_struct_decl(EmitC *self, AstDecl *d)
             em_ident(self, f->name);
         if (f->width) {
             em_str(self, " : ");
-            em_expr(self, f->width);
+            em_ice_expr(self, f->width);      /* 位域宽是 ICE */
         }
         em_str(self, ";\n");
     }
@@ -6236,7 +6678,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             if (it->kind == AS_CASE) {
                 em_indent(self);
                 em_str(self, "case ");
-                em_expr(self, it->expr);
+                em_ice_expr(self, it->expr);   /* case 标号是 ICE */
                 em_str(self, ":\n");
             } else if (it->kind == AS_DEFAULT) {
                 em_indent(self);
@@ -7637,6 +8079,9 @@ static void em_preamble(EmitC *self)
     em_str(self, "#include <stdbool.h>\n");
     em_str(self, "#include <stddef.h>\n");
     em_str(self, "#include <stdint.h>\n");
+    /* 按需可见性：语料用到的 POSIX 类型/函数（符号->头/feature 宏表见
+     * em_vis_tab）。size_t 由上面的 <stddef.h> 提供，故本块必须在其后。 */
+    em_vis_emit(self);
     if (self->need_closure)
         em_str(self, "#include <stdlib.h>\n#include <string.h>\n");
     if (self->need_runtime && self->rt_mode == EMIT_RT_SHARED)
@@ -8071,6 +8516,8 @@ static void em_pass_reset_extra(EmitC *x)
     x->need_slice_rt = 0;
     x->need_err = 0;
     x->need_fstr = 0;
+    x->n_vis = 0;
+    x->in_ice = 0;
     x->n_cl = 0;
     x->n_sc = 0;
     x->lex_depth = 0;
