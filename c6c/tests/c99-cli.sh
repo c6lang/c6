@@ -1241,6 +1241,184 @@ else
     fi
 fi
 
+# ---- 17. 批次 9：模块名字空间（多 TU 链接）与 -test runner ----
+# 口径见 docs/design/c99-emitc-parity.md 批次 9：模块文件的文件作用域符号按
+# 所属模块加前缀（tu.module -> tu__module__），跨编译单元引用发 extern 原型表；
+# -test 才把 test 块发成可调用函数并合成 runner main。
+mkdir -p "$W/ns9/src/aa" "$W/ns9/src/bb"
+cat >"$W/ns9/src/aa/util.c6" <<'EOF'
+module aa.util;
+
+int shared_name(int x)
+{
+    return x + 1;
+}
+
+int util_only(int x)
+{
+    return x * 3;
+}
+EOF
+cat >"$W/ns9/src/bb/other.c6" <<'EOF'
+module bb.other;
+
+/* 与 aa.util 同名的顶层函数：不加前缀就会在链接期撞车 */
+int shared_name(int x)
+{
+    return x + 2;
+}
+
+int other_only(int x)
+{
+    return x - 7;
+}
+EOF
+cat >"$W/ns9/src/main.c6" <<'EOF'
+import aa.util;
+import bb.other;
+
+/* 运行期只调名字唯一的两个函数：跨模块同名函数的限定解析旧后端本身就会挑错
+ * 实现，那条口径不在这里比；同名只在链接期撞车才是本用例要钉的（改动前：
+ * multiple definition）。 */
+int main(void)
+{
+    int a = aa.util.util_only(4);
+    int b = bb.other.other_only(4);
+
+    if (a != 12 || b != -3)
+        return 1;
+    return 0;
+}
+EOF
+rm -rf "$W/ns9/out"
+"$C6C99" --emit-c99 -o "$W/ns9/out/" "$W/ns9/src/aa/util.c6" \
+    "$W/ns9/src/bb/other.c6" "$W/ns9/src/main.c6" \
+    >"$W/ns9.emit.out" 2>"$W/ns9.emit.err"
+rc=$?
+if [ "$rc" != 0 ]; then
+    bad "批次9 多 TU 发射" "rc=$rc $(head -1 "$W/ns9.emit.err")"
+elif ! grep -q 'int32_t aa__util__shared_name(int32_t x)' "$W/ns9/out/aa/util.c" \
+        || ! grep -q 'int32_t bb__other__shared_name(int32_t x)' "$W/ns9/out/bb/other.c"; then
+    bad "批次9 模块前缀没生效" "产物里没有 aa__util__/bb__other__ 名字"
+elif ! grep -q 'int32_t bb__other__other_only(int32_t x);' "$W/ns9/out/main.c" \
+        || ! grep -q 'int32_t aa__util__util_only(int32_t x);' "$W/ns9/out/main.c"; then
+    bad "批次9 跨 TU 原型表缺失" "main.c 里没有外来模块函数的声明"
+else
+    ok "批次9 模块前缀 + 跨 TU 原型表"
+fi
+# 链接：改动前这里是 `multiple definition of 'shared_name'`
+ns9c=$(find "$W/ns9/out" -name '*.c' ! -name 'c6rt.c' | sort)
+ns9rt="$W/ns9/out/c6rt.c"
+[ -f "$ns9rt" ] || ns9rt=""
+if ! strict_cc "$W/ns9/bin" -I "$W/ns9/out" $ns9c $ns9rt; then
+    bad "批次9 多 TU 严格 cc 链接" "$(head -2 "$W/cc.err")"
+else
+    "$W/ns9/bin" >"$W/ns9.run.out" 2>&1
+    prc=$?
+    "$C6C" -o "$W/ns9/bin.n" -I "$W/ns9/src" "$W/ns9/src/main.c6" \
+        "$W/ns9/src/aa/util.c6" "$W/ns9/src/bb/other.c6" \
+        >"$W/ns9.n.log" 2>&1
+    if [ $? -ne 0 ]; then
+        bad "批次9 native 多 TU 编译" "$(tail -1 "$W/ns9.n.log")"
+    else
+        "$W/ns9/bin.n" >/dev/null 2>&1
+        nrc=$?
+        if [ "$prc" = "$nrc" ] && [ "$prc" = 0 ]; then
+            ok "批次9 多 TU 链接运行与 native 一致（rc=0）"
+        else
+            bad "批次9 多 TU 运行码不一致" "pf=$prc native=$nrc"
+        fi
+    fi
+fi
+
+# 逐文件模式 + -test：显式报错（不静默发没有 runner 的产物）
+rm -rf "$W/ns9/pftest"
+"$C6C99" --emit-c99 -test -o "$W/ns9/pftest/" "$W/ns9/src/main.c6" \
+    >"$W/ns9/pf.out" 2>"$W/ns9/pf.err"
+rc=$?
+if [ "$rc" = 2 ] && grep -q '需要 --single-c' "$W/ns9/pf.err" \
+        && [ ! -d "$W/ns9/pftest" ]; then
+    ok "批次9 逐文件 + -test 显式报错 rc2（且不写产物）"
+else
+    bad "批次9 逐文件 + -test 应 rc2" "rc=$rc $(head -1 "$W/ns9/pf.err")"
+fi
+
+# -test runner：两个过、一个必败；判定与报告口径同 native -test
+cat >"$W/t9.c6" <<'EOF'
+int add(int a, int b)
+{
+    return a + b;
+}
+
+test "t9pass 加法" {
+    if (add(2, 3) != 5)
+        return err(1, "add 不对");
+    return 0;
+}
+
+test "t9fail 减法" {
+    if (add(5, -2) != 99)
+        return err(2, "5 + (-2) 不等于 99");
+    return 0;
+}
+
+test "t9pass 比较" {
+    if (add(1, 1) != 2)
+        return err(3, "不该失败");
+    return 0;
+}
+EOF
+"$C6C" -test -o "$W/t9.n" "$W/t9.c6" >"$W/t9.n.log" 2>&1
+if [ $? -ne 0 ]; then
+    bad "批次9 native -test 编译" "$(tail -1 "$W/t9.n.log")"
+else
+    "$W/t9.n" >"$W/t9.n.out" 2>"$W/t9.n.err"
+    nrc=$?
+    "$C6C99" --emit-c99 --single-c -test -o "$W/t9.c" "$W/t9.c6" \
+        >"$W/t9.em.out" 2>"$W/t9.em.err"
+    rc=$?
+    if [ "$rc" != 0 ] || [ ! -s "$W/t9.c" ]; then
+        bad "批次9 -test 发射" "rc=$rc $(head -1 "$W/t9.em.err")"
+    elif ! grep -q 'void c6test_0(void)' "$W/t9.c"; then
+        bad "批次9 test 函数没发出来" "产物里没有 c6test_0"
+    elif ! strict_cc "$W/t9.b" "$W/t9.c"; then
+        bad "批次9 -test 产物严格 cc 编不过" "$(head -2 "$W/cc.err")"
+    else
+        "$W/t9.b" >"$W/t9.s.out" 2>"$W/t9.s.err"
+        src=$?
+        grep -E '^(PASS|FAIL)' "$W/t9.n.out" "$W/t9.n.err" \
+            | sed 's/^[^:]*://' | sort >"$W/t9.n.set"
+        grep -E '^(PASS|FAIL)' "$W/t9.s.out" "$W/t9.s.err" \
+            | sed 's/^[^:]*://' | sort >"$W/t9.s.set"
+        if ! cmp -s "$W/t9.n.set" "$W/t9.s.set"; then
+            bad "批次9 通过/失败集合与 native 不一致" \
+                "native=$(tr '\n' '|' <"$W/t9.n.out") new=$(tr '\n' '|' <"$W/t9.s.out")"
+        elif [ "$src" = "$nrc" ] && [ "$src" -gt 0 ]; then
+            ok "批次9 runner 与 native 同集合、失败退出非零（rc=$src）"
+        else
+            bad "批次9 退出码不一致" "native=$nrc new=$src"
+        fi
+        # 过滤：只跑描述含 t9pass 的块（同 c6c -test-filter）
+        "$C6C" -test "-test-filter=t9pass" -o "$W/t9f.n" "$W/t9.c6" >/dev/null 2>&1
+        "$W/t9f.n" >"$W/t9f.n.out" 2>&1
+        frc=$?
+        "$C6C99" --emit-c99 --single-c -test "-test-filter=t9pass" \
+            -o "$W/t9f.c" "$W/t9.c6" >/dev/null 2>&1
+        strict_cc "$W/t9f.b" "$W/t9f.c" 2>/dev/null
+        "$W/t9f.b" >"$W/t9f.s.out" 2>&1
+        srcf=$?
+        npass=$(grep -c '^PASS' "$W/t9f.n.out")
+        spass=$(grep -c '^PASS' "$W/t9f.s.out")
+        if [ "$srcf" = "$frc" ] && [ "$srcf" = 0 ] && [ "$npass" = "$spass" ] \
+                && [ "$spass" = 2 ]; then
+            ok "批次9 -test-filter 只跑命中的块（$spass 个，rc=$srcf）"
+        else
+            bad "批次9 -test-filter 不一致" \
+                "native(pass=$npass rc=$frc) new(pass=$spass rc=$srcf)"
+        fi
+    fi
+fi
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0

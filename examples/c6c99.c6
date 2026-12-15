@@ -49,6 +49,8 @@ import std.os.fs;
 #define PATH_CAP 1024
 
 struct Opts {
+    int test_mode;        /* -test：单文件模式合成 test runner */
+    const char *test_filter; /* -test-filter[=子串]：只跑描述含它 test 块 */
     int single_c;
     int line_markers;
     int dump_ast;
@@ -101,6 +103,9 @@ static void usage(FILE *out)
             "  --c99-runtime=MODE    切片 runtime：shared(逐文件默认,落 c6rt.h/.c) |\n"
             "                        inline(单文件默认,内联进 .c) | none(不发,自负边界)\n"
             "  --no-bounds           切片下标/区间不发边界检查（配 shared/inline 才有区间 clamp）\n"
+            "  -test                 发 test 块并合成 runner main（需 --single-c；\n"
+            "                        逐文件模式给 -test 直接报错退出 2）\n"
+            "  -test-filter[=子串]   只跑描述含该子串的 test 块（同 c6c -test-filter）\n"
             "  --dump-ast            打印每个 unit 的 ast_dump 后退出\n"
             "  --check               只解析+语义检查，不写 .c\n"
             "  -h, --help            这份帮助\n"
@@ -109,6 +114,34 @@ static void usage(FILE *out)
             "路径 foo/bar.c6 -> <dir>/foo/bar.c；绝对路径/越出 cwd 用 <dir>/<basename>.c。\n"
             "不给 -o 写当前目录 <basename>.c；单文件模式不给 -o 写 a.c。\n"
             "退出码：0 成功，1 源码/发射/写文件错误，2 用法错误。\n");
+}
+
+/* 发射失败时，光报「有 N 处未支持构造」没法定位——产物又不会落盘。
+ * 这里在退出前多跑一趟到临时缓冲，把里面的 TODO 注释摘出来打 stderr。
+ * 纯诊断路径：不改任何判定，也不影响正常输出的字节。 */
+static void report_todos(char *buf, int need)
+{
+    int i = 0;
+    int n = 0;
+
+    if (!buf || need <= 0)
+        return;
+    for (i = 0; i < need && n < 20; i++) {
+        if (strncmp(buf + i, "/* TODO emitc: ", 15) != 0)
+            continue;
+        {
+            int j = i + 15;
+            int k = j;
+
+            while (k < need && buf[k] != '*')
+                k++;
+            fprintf(stderr, "c6c99:   未支持构造: %.*s\n", k - j, buf + j);
+            n++;
+            i = k;
+        }
+    }
+    if (n >= 20)
+        fprintf(stderr, "c6c99:   （只列前 20 处）\n");
 }
 
 /* ---- 文件读写（stdlib stdio；路径用 C 字符串） ---- */
@@ -944,6 +977,25 @@ int main(int argc, char **argv)
             o.line_markers = 1;
             continue;
         }
+        if (strcmp(z, "-test") == 0) {
+            o.test_mode = 1;
+            continue;
+        }
+        if (strcmp(z, "-test-filter") == 0) {
+            /* 两种写法都收：`-test-filter SUB` 与 `-test-filter=SUB` */
+            if (i + 1 >= argc) {
+                fprintf(stderr, "c6c99: 选项 -test-filter 缺参数\n");
+                return 2;
+            }
+            o.test_filter = argv[++i];
+            o.test_mode = 1;
+            continue;
+        }
+        if (strncmp(z, "-test-filter=", 13) == 0) {
+            o.test_filter = z + 13;
+            o.test_mode = 1;
+            continue;
+        }
         if (strcmp(z, "--dump-ast") == 0) {
             o.dump_ast = 1;
             continue;
@@ -1056,12 +1108,12 @@ int main(int argc, char **argv)
         return 1;
     }
     a = arena_make(arena_buf, (int)cap_l);
-    if (o.single_c) {
-        ap = ast_program(&a);
-        if (!ap) {
-            fprintf(stderr, "c6c99: 内存不够（AstProgram）\n");
-            return 1;
-        }
+    /* 单文件模式用它合并；逐文件模式也建一份，只当「本次一起链接的全部
+     * 编译单元」清单交给 emitc 建跨 TU 原型表（不发别人的函数体）。 */
+    ap = ast_program(&a);
+    if (!ap) {
+        fprintf(stderr, "c6c99: 内存不够（AstProgram）\n");
+        return 1;
     }
 
     /* 3) 预处理 + 解析全部输入；任何一个失败都不写输出 */
@@ -1099,7 +1151,7 @@ int main(int argc, char **argv)
             report_parse_errors(it->input, p, ppr);
             had_err = 1;
         }
-        if (o.single_c && it->unit)
+        if (it->unit)
             program_add_unit(ap, it->unit);
     }
     if (had_err) {
@@ -1140,6 +1192,13 @@ int main(int argc, char **argv)
     }
     if (o.check)
         return 0;
+    if (o.test_mode && !o.single_c) {
+        /* 逐文件模式每个 .c 是独立 TU，runner 只能放一个 main：与其发一份
+         * 「有 test 函数、没 runner」的空转产物，不如显式拒绝。 */
+        fprintf(stderr,
+                "c6c99: error: -test 需要 --single-c（逐文件模式无法合成 test runner）\n");
+        return 2;
+    }
 
     eo.single_file = o.single_c ? 1 : 0;
     eo.line_markers = o.line_markers ? 1 : 0;
@@ -1147,6 +1206,10 @@ int main(int argc, char **argv)
     eo.emit_runtime = 0;
     eo.runtime_mode = o.runtime_mode;
     eo.no_bounds = o.no_bounds ? 1 : 0;
+    eo.test_mode = o.test_mode ? 1 : 0;
+    if (o.test_filter && o.test_filter[0])
+        eo.test_filter.s = (char[:]){ (char *)o.test_filter,
+                                      (int)strlen(o.test_filter) };
 
     if (o.single_c) {
         EmitC e = { 0 };
@@ -1164,8 +1227,19 @@ int main(int argc, char **argv)
         r = emitc_program(&e, ap);
         need = emitc_finish(&e);
         if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
+            EmitC d = { 0 };
+            int dcap = 8 * 1024 * 1024;
+            char *buf = (char *)calloc(1, (size_t)dcap);
+
             fprintf(stderr, "c6c99: error: 发射失败：有 %d 处未支持构造\n",
                     emitc_errors(&e));
+            if (buf) {
+                emitc_open(&d, buf, dcap, eo);
+                emitc_program(&d, ap);
+                emitc_finish(&d);
+                report_todos(buf, dcap - 1);
+                free(buf);
+            }
             return 1;
         }
         body = (char *)malloc((size_t)need + 1);
@@ -1259,6 +1333,7 @@ int main(int argc, char **argv)
 
     /* 先全部发射到内存（任何一处失败都不写文件） */
     eo.single_file = 0;
+    eo.peers = ap;
     for (i = 0; i < o.nfiles; i++) {
         Item *it = &g_items[i];
         EmitC e = { 0 };
@@ -1274,8 +1349,19 @@ int main(int argc, char **argv)
         r = emitc_unit(&e, it->unit);
         need = emitc_finish(&e);
         if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
+            EmitC d = { 0 };
+            int dcap = 8 * 1024 * 1024;
+            char *buf = (char *)calloc(1, (size_t)dcap);
+
             fprintf(stderr, "%s: error: 发射失败：有 %d 处未支持构造\n",
                     it->input, emitc_errors(&e));
+            if (buf) {
+                emitc_open(&d, buf, dcap, eo);
+                emitc_unit(&d, it->unit);
+                emitc_finish(&d);
+                report_todos(buf, dcap - 1);
+                free(buf);
+            }
             return 1;
         }
         body = (char *)malloc((size_t)need + 1);
