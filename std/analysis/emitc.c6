@@ -2077,6 +2077,21 @@ static int em_cexpr_const(AstExpr *e)
     }
 }
 
+/* 「被选中支是 void * / 另一支是具型指针」的形状判定：C99 6.5.15 的空指针
+ * 常量合成——一支是空指针常量、另一支是 `T *` 时，条件表达式的**类型**取
+ * `T *` 那支。ICE 折叠（AE_COND）只留被选中支会把 `void *` 的形状带出去，
+ * sizeof(*void) 与 sizeof(*T) 就分岔了（内核 __is_constexpr() 整条靠这个，
+ * tests/c/is_constexpr.c：arr1/arr4 本该 4，折完变 9）。 */
+static int em_ptr_void(AstType *t)
+{
+    return t && t->kind == AT_PTR && t->elem && t->elem->kind == AT_VOID;
+}
+
+static int em_ptr_typed(AstType *t)
+{
+    return t && t->kind == AT_PTR && t->elem && t->elem->kind != AT_VOID;
+}
+
 /* 表达式若求值为结构体（值或指针），返回其结构名并置 *is_ptr；否则空名 */
 
 /* 方法登记：顶层函数记录返回类型（供 slice 传播）；若首参为具名聚合接收者，
@@ -6082,10 +6097,35 @@ static void em_expr(EmitC *self, AstExpr *e)
          * 内核 `BITS_PER_LONG == 63`、`1 ? n : f(x)` 这类写法，未选中支里
          * 常带函数调用；照原样发出去，宿主编译器会因为那个调用把整个
          * 维度判成非常量（数组变成 file-scope VLA，直接编译不过）。
-         * 折叠与 GCC/native 的求值结果一致。 */
+         * 折叠与 GCC/native 的**求值**结果一致，但**类型**不总是一致：
+         * C99 6.5.15 规定一支是空指针常量、另一支是具型指针时，条件
+         * 表达式的类型取具型指针那支——内核 `__is_constexpr(x)` 正是靠
+         * `sizeof(*(8 ? (void *)((long)x * 0l) : (int *)8))` 里这个类型合成
+         * 区分编译期常量与运行期值。折成 `void *` 那一支后宿主算的是
+         * `sizeof(*(void *))`（GCC 给 1），常量支被判成假 → 维度从 4 变 9
+         * （tests/c/is_constexpr.c，native rc=42 / 发射 rc=9 那条值不符）。
+         * 所以：被选中支是 `void *`、另一支是具型指针，且**两支都是发射期
+         * 可判常量**时，照原样发整个三目——两支都常量化，宿主编译器照样把
+         * 它当 ICE（不会退化成 VLA），空指针常量的类型合成交回给它做。
+         * 被选中支不是常量形状（带调用/变量）时它必然不是空指针常量，
+         * 结果类型本来就是 `void *`，折叠依旧成立。 */
         if (self->in_ice && e->a
             && (e->a->kind == AE_INT || e->a->kind == AE_CHAR || e->a->kind == AE_BOOL)) {
-            em_sub(self, e->a->ival != 0 ? e->b : e->c, EP_COMMA);
+            AstExpr *sel = e->a->ival != 0 ? e->b : e->c;
+            AstExpr *oth = e->a->ival != 0 ? e->c : e->b;
+            AstType *st = em_expr_type(self, sel);
+            AstType *ot = em_expr_type(self, oth);
+
+            if (sel && oth && em_ptr_void(st) && em_ptr_typed(ot)
+                && em_cexpr_const(sel) && em_cexpr_const(oth)) {
+                em_sub(self, e->a, EP_OROR);
+                em_str(self, " ? ");
+                em_sub(self, e->b, EP_COMMA);
+                em_str(self, " : ");
+                em_sub(self, e->c, EP_COND);
+                return;
+            }
+            em_sub(self, sel, EP_COMMA);
             return;
         }
         em_sub(self, e->a, EP_OROR);
