@@ -1,0 +1,7 @@
+module tu.other;
+struct Point { int x; int y; };
+int main(void) {
+    tu.other.Point p = { 4, 6 };
+    tu.other.Point *q = &p;
+    return q->x;
+}

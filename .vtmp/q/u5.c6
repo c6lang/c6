@@ -1,0 +1,6 @@
+import std.text.str;
+struct Point { int x; };
+int main(void) {
+    std.text.str.Point p = { 4 };
+    return p.x;
+}

@@ -1,0 +1,8 @@
+(int, int) pair(void) { return { 1, 2 }; }
+(char *, int) greet(void) { return { "hi", 2 }; }
+int main(void) {
+    ((int, int), int) nested = { { 1, 2 }, 3 };
+    (int a, int b) = pair();
+    (_, int n) = greet();
+    return a + b + n + nested.f1.f0;
+}

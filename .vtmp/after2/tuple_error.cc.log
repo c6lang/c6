@@ -1,0 +1,4 @@
+.vtmp/after2/tuple_error.c: In function ‘point’:
+.vtmp/after2/tuple_error.c:117:12: error: expected expression before ‘{’ token
+  117 |     return { 3, 4 };
+      |            ^

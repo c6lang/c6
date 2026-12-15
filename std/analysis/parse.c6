@@ -357,6 +357,15 @@ static AstExpr *ps_init_args(Parser *self);
 static AstExpr *ps_init_elem(Parser *self);
 static Parser ps_open(Arena *a, Str src);
 static AstDecl *ps_typedef(Parser *self);
+static int ps_known_ident(Parser *self, Str name);
+static int ps_is_placeholder(Parser *self);
+static int ps_tuple_elem_ahead(Parser *self, int depth);
+static Str ps_span_trim(Parser *self, int start, int end);
+static Str ps_qual_typename(Parser *self, int start, int end, int *out_ok);
+static int ps_qual_has_space(Parser *self, int start, int end);
+static int ps_qual_is_typename(Parser *self, Str nm);
+static int ps_qual_decl_ahead(Parser *self);
+static int ps_genapp_decl_ahead(Parser *self);
 
 /* ---- 小工具 ---- */
 
@@ -3121,10 +3130,35 @@ static AstType *ps_type_atom(Parser *self)
     }
     if (self->tok.kind == TK_IDENT) {
         Str nm = self->tok.text;
+        int qs = ps_tok_start(self);
+        int qe = ps_tok_end(self);
 
         ps_adv(self);
         if (ps_at(self, "@"))
             return ps_generic_app(self, nm, l, c);
+        {
+            /* 泛型实参位置同样允许限定名：`f@tu.module.Point` */
+            Parser qsave = *self;
+            int qok = 0;
+            Str qn = ps_qual_typename(self, qs, qe, &qok);
+
+            if (qok && !ps_qual_is_typename(self, qn))
+                qok = 0;
+            if (!qok) {
+                *self = qsave;
+            } else {
+                set_pos(&self->b, l, c);
+                {
+                    AstType *t = self->b.t_named(qn, AST_TAG_NONE);
+
+                    if (t) {
+                        t->line = l;
+                        t->col = c;
+                    }
+                    return t;
+                }
+            }
+        }
         set_pos(&self->b, l, c);
         {
             AstType *t = self->b.t_named(nm, AST_TAG_NONE);
@@ -3143,27 +3177,88 @@ static AstType *ps_type_atom(Parser *self)
 
 /* ---- 元组类型 `(T1, T2, ...)` ---- */
 
+static int ps_tuple_elem_ahead(Parser *self, int depth)
+{
+    int guard = 0;
+
+    if (ps_at(self, "(")) {
+        int n = 0;
+
+        if (depth >= 8)
+            return 0;
+        ps_adv(self);
+        for (guard = 0; guard < 32; guard++) {
+            if (!ps_tuple_elem_ahead(self, depth + 1))
+                return 0;
+            n++;
+            if (!ps_accept(self, ","))
+                break;
+        }
+        if (n < 2 || !ps_at(self, ")"))
+            return 0;
+        ps_adv(self);
+    } else {
+        if (self->tok.kind == TK_IDENT) {
+            Str nm = self->tok.text;
+
+            /* `_` 是解构占位符、已声明的变量名是值：`(a, b)` / `(_, int x)`
+             * 都不是元组**类型**，别让它们走进类型分支（批次 4 第 1 项③④）。 */
+            if (str_is(nm, "_"))
+                return 0;
+            if (!prog_is_typename(self->prog, nm)
+                && !ps_gparam_is_type(self, nm)
+                && ps_known_ident(self, nm))
+                return 0;
+        } else if (self->tok.kind != TK_KEYWORD) {
+            return 0;
+        }
+        ps_typespec(self);
+    }
+    /* 元素后缀：`(char *, int)` 的 `*`、`(Vect@int, int)` 的 `@`、`(int [:], int)` */
+    for (guard = 0; guard < 16; guard++) {
+        Parser s2 = *self;
+
+        if (ps_at(self, "*") || ps_at(self, "@")) {
+            ps_adv(self);
+            continue;
+        }
+        if (ps_at(self, "[") && tok_is(&lx_peek(&self->lx, 0), ":")) {
+            ps_adv(self);
+            ps_adv(self);
+            ps_accept(self, "]");
+            continue;
+        }
+        *self = s2;
+        break;
+    }
+    return 1;
+}
+
 static int ps_tuple_type_ahead(Parser *self)
 {
     Parser save = *self;
     int ok = 0;
+    int n = 0;
+    int guard = 0;
 
     if (!ps_at(self, "("))
         return 0;
     self->quiet = save.quiet + 1;
     ps_adv(self);
-    if (ps_at(self, "(")) {
-        *self = save;
-        return 0;
+    for (guard = 0; guard < 32; guard++) {
+        if (!ps_tuple_elem_ahead(self, 0))
+            break;
+        n++;
+        if (!ps_accept(self, ","))
+            break;
     }
-    ps_typespec(self);
-    if (ps_at(self, ","))
+    if (n >= 2 && ps_at(self, ")"))
         ok = 1;
     *self = save;
     return ok;
 }
 
-static AstType *ps_tuple_type(Parser *self)
+static AstType *ps_tuple_type_at(Parser *self, int depth)
 {
     int l = self->tok.line;
     int c = self->tok.col;
@@ -3174,8 +3269,41 @@ static AstType *ps_tuple_type(Parser *self)
     if (!ps_expect(self, "("))
         return self->b.t_unknown();
     for (guard = 0; guard < 64; guard++) {
-        AstType *e = ps_typespec(self);
+        AstType *e = 0;
+        int post = 0;
 
+        if (ps_at(self, "(") && depth < 8) {
+            e = ps_tuple_type_at(self, depth + 1);
+        } else {
+            e = ps_typespec(self);
+        }
+        /* 元素后缀：`char *` / `int@` / `int [:]`（批次 4 第 1 项②） */
+        for (post = 0; post < 16; post++) {
+            int pl = self->tok.line;
+            int pc = self->tok.col;
+
+            if (ps_at(self, "*")) {
+                ps_adv(self);
+                set_pos(&self->b, pl, pc);
+                e = self->b.t_ptr(e);
+                continue;
+            }
+            if (ps_at(self, "@")) {
+                ps_adv(self);
+                set_pos(&self->b, pl, pc);
+                e = self->b.t_managed(e);
+                continue;
+            }
+            if (ps_at(self, "[") && tok_is(&lx_peek(&self->lx, 0), ":")) {
+                ps_adv(self);
+                ps_adv(self);
+                ps_accept(self, "]");
+                set_pos(&self->b, pl, pc);
+                e = self->b.t_slice(e);
+                continue;
+            }
+            break;
+        }
         if (e) {
             e->next = 0;
             *tail = e;
@@ -3195,6 +3323,11 @@ static AstType *ps_tuple_type(Parser *self)
         }
         return t;
     }
+}
+
+static AstType *ps_tuple_type(Parser *self)
+{
+    return ps_tuple_type_at(self, 0);
 }
 
 /* ---- 结构体 / 联合体 / 枚举 ---- */
@@ -3890,6 +4023,8 @@ static AstType *ps_typespec_raw(Parser *self)
         return ps_post_type(self, ps_tuple_type(self));
     if (self->tok.kind == TK_IDENT) {
         Str name = self->tok.text;
+        int qs = ps_tok_start(self);
+        int qe = ps_tok_end(self);
 
         if ((str_is(name, "typeof") || str_is(name, "__typeof__")
              || str_is(name, "__typeof")) && tok_is(&lx_peek(&self->lx, 0), "(")) {
@@ -3940,6 +4075,29 @@ static AstType *ps_typespec_raw(Parser *self)
         ps_adv(self);
         if (ps_at(self, "@"))
             return ps_post_type(self, ps_generic_app(self, name, l, c));
+        {
+            /* 多段限定类型名 `tu.module.Point`（批次 4 第 3 项）：段间紧挨着、
+             * 至少两段，且整名或末段是登记过的类型名/类型形参才吃；否则整段
+             * 退回，让 `p.x` 这类写法在类型位置仍按单段名字处理。 */
+            Parser qsave = *self;
+            int qok = 0;
+            Str qn = ps_qual_typename(self, qs, qe, &qok);
+
+            if (qok && !ps_qual_is_typename(self, qn))
+                qok = 0;
+            if (!qok) {
+                *self = qsave;
+            } else {
+                set_pos(&self->b, l, c);
+                t = self->b.t_named(qn, AST_TAG_NONE);
+                if (t) {
+                    t->line = l;
+                    t->col = c;
+                    t->flags |= qflags;
+                }
+                return ps_post_type(self, t);
+            }
+        }
         set_pos(&self->b, l, c);
         t = self->b.t_named(name, AST_TAG_NONE);
         if (t) {
@@ -5172,6 +5330,38 @@ static AstExpr *ps_postfix_rest(Parser *self, AstExpr *n, int l, int start)
             n = ps_expr_fin(self, e, pl, pc, start);
             continue;
         }
+        if (ps_at(self, "@") && n && n->name.s.len
+            && (n->kind == AE_IDENT || n->kind == AE_MEMBER)) {
+            /* 表达式位置的泛型应用 `vat@int(&v, 0)` / `total@(4)(raw)`
+             * （批次 4 第 2 项）。判定复用 ps_generic_app：`@` 后面要么是
+             * `(实参表)`，要么是单个类型原子。产出的节点是
+             * AE_UNARY(op=AST_OP_NONE, name="@app", a=被应用的模板,
+             * type=AT_GENERIC)——名字与实参都挂在 type 上，后面的 `(...)`
+             * 由本循环的调用分支包成 AE_CALL。
+             * emitc 侧现在没有函数模板单态化路径，会落到
+             * em_todo("AE_UNARY op")，这正是本轮要的：错误从「解析器没认出」
+             * 变成发射期显式 todo。 */
+            int gl = self->tok.line;
+            int gc = self->tok.col;
+            Parser gsave = *self;
+            AstType *g = ps_generic_app(self, n->name, gl, gc);
+            AstExpr *e = 0;
+
+            if (!g || g->kind != AT_GENERIC || !g->args) {
+                *self = gsave;
+                break;
+            }
+            set_pos(&self->b, gl, gc);
+            e = self->b.e_unary(AST_OP_NONE, n);
+            if (e) {
+                e->line = gl;
+                e->col = gc;
+                e->name = ps_lit("@app");
+                e->type = g;
+            }
+            n = ps_expr_fin(self, e, gl, gc, start);
+            continue;
+        }
         if (ps_at_kw(self, KW_CATCH) || ps_is_ident(self, "catch")) {
             int cl = self->tok.line;
             int cc = self->tok.col;
@@ -5183,6 +5373,22 @@ static AstExpr *ps_postfix_rest(Parser *self, AstExpr *n, int l, int start)
             if (self->tok.kind == TK_IDENT) {
                 cname = self->tok.text;
                 ps_adv(self);
+            } else if (ps_at(self, "(")) {
+                /* `f() catch (e) { ... }`：括号包着的绑定名，与 tcc
+                 * （tccgen.c:17449 c6_catch_parse）和旧解析器
+                 * （c6c/src/parse_arith.c6:673）同一口径；`catch ()` 也吃，
+                 * 等于不带绑定。 */
+                Token b0 = lx_peek(&self->lx, 0);
+                Token b1 = lx_peek(&self->lx, 1);
+
+                if (tok_is(&b1, ")") || tok_is(&b0, ")")) {
+                    if (b0.kind == TK_IDENT)
+                        cname = b0.text;
+                    ps_adv(self);
+                    if (self->tok.kind == TK_IDENT)
+                        ps_adv(self);
+                    ps_adv(self);            /* ')' */
+                }
             }
             if (ps_at(self, "{"))
                 body = ps_block(self);
@@ -5565,6 +5771,206 @@ static int ps_is_placeholder(Parser *self)
     return tok_is(&lx_peek(&self->lx, 0), ",") || tok_is(&lx_peek(&self->lx, 0), ")");
 }
 
+/* 多段限定类型名 `a.b.C`（批次 4 第 3 项）：`start`/`end` 是第一段的源码
+ * 区间。当前 token 是紧跟第一段之后的东西；连续吃 `. IDENT`，**段间不许有
+ * 空白**（`p . x` 仍是成员表达式，不能当类型名）。吃了就返回整段名字并置
+ * *out_ok，没吃就原样退回（token 不动）。 */
+static Str ps_qual_typename(Parser *self, int start, int end, int *out_ok)
+{
+    int prev_end = end;
+    int guard = 0;
+
+    *out_ok = 0;
+    while (guard < 16 && ps_at(self, ".")) {
+        Token nx = lx_peek(&self->lx, 0);
+        int ds = ps_tok_start(self);
+
+        guard++;
+        /* 段名允许关键字：`import tu.module;` 里的 `module` 是 KW_MODULE，
+         * 但作为模块名的一段必须能吃下（成员访问分支 5310 同一口径） */
+        if (nx.kind != TK_IDENT && nx.kind != TK_KEYWORD)
+            break;
+        if (ds != prev_end)
+            break;
+        ps_adv(self);                        /* '.' */
+        prev_end = ps_tok_end(self);         /* 末段的结束位置 */
+        ps_adv(self);                        /* IDENT */
+        *out_ok = 1;
+    }
+    if (!*out_ok)
+        return ps_empty();
+    return ps_span_trim(self, start, prev_end);
+}
+
+/* 限定名里有没有空白（有就不算 `a.b.C`，交回成员表达式分支） */
+static int ps_qual_has_space(Parser *self, int start, int end)
+{
+    int i = 0;
+
+    if (!self->lx.src.s.data || start < 0 || end <= start)
+        return 1;
+    for (i = start; i < end && i < self->lx.src.s.len; i++) {
+        char ch = self->lx.src.s.data[i];
+
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')
+            return 1;
+    }
+    return 0;
+}
+
+/* 限定名的前缀（最后一个 `.` 之前）是不是一个已 import 的模块名、或本文件
+ * 自己的 module 名 —— 这是新前端目前唯一的「模块表」（ps_import_decl 填的
+ * prog->imports）。`tu.module.Point` 配 `import tu.module;` 走这里。 */
+static int ps_qual_module_prefix(Parser *self, Str nm)
+{
+    int lastdot = -1;
+    int i = 0;
+    Str pre = { (char[:]){ 0, 0 } };
+    Program *p = self->prog;
+
+    for (i = 0; i < nm.s.len; i++)
+        if (nm.s.data[i] == '.')
+            lastdot = i;
+    if (lastdot <= 0)
+        return 0;
+    pre.s = (char[:]){ nm.s.data, lastdot };
+    for (i = 0; i < p->nimports; i++)
+        if (p->imports[i].s.len == pre.s.len && str_eq(p->imports[i], pre))
+            return 1;
+    if (p->unit && p->unit->module.s.len && str_eq(p->unit->module, pre))
+        return 1;
+    return 0;
+}
+
+/* 限定名（可能带 `.`）在语义上算不算一个类型名：整名登记过、或末段登记过
+ * （import 只按短名登记符号，`tu.module.Point` 的 `Point` 才是符号表里的键）、
+ * 或前缀命中模块表 */
+static int ps_qual_is_typename(Parser *self, Str nm)
+{
+    Str last = nm;
+    int i = 0;
+
+    if (!nm.s.len)
+        return 0;
+    if (prog_is_typename(self->prog, nm) || ps_gparam_is_type(self, nm))
+        return 1;
+    if (ps_qual_module_prefix(self, nm))
+        return 1;
+    for (i = 0; i < nm.s.len; i++)
+        if (nm.s.data[i] == '.')
+            last.s = (char[:]){ nm.s.data + i + 1, nm.s.len - i - 1 };
+    if (last.s.data == nm.s.data)
+        return 0;                    /* 没有 `.`：整名已经查过，别再查一遍 */
+    return prog_is_typename(self->prog, last) || ps_gparam_is_type(self, last);
+}
+
+/* 当前 `IDENT . IDENT ...` 是不是一个限定类型名的开头（用于语句分派）：
+ * 要求至少两段、段间无空白、末段是登记过的类型名，且后面紧跟声明符
+ * （IDENT / `*` / `@` / `[`）——`tu.module.area(q);` 后面是 `(`，不算。 */
+static int ps_qual_decl_ahead(Parser *self)
+{
+    Parser save = *self;
+    int ok = 0;
+    int start = 0;
+    int end = 0;
+    int nseg = 0;
+    int ate = 0;
+    Str nm = ps_empty();
+    int guard = 0;
+
+    if (self->tok.kind != TK_IDENT)
+        return 0;
+    self->quiet = save.quiet + 1;
+    start = ps_tok_start(self);
+    end = ps_tok_end(self);
+    nseg = 1;
+    ps_adv(self);
+    for (guard = 0; guard < 16; guard++) {
+        Token nx = lx_peek(&self->lx, 0);
+        int ds = ps_tok_start(self);
+
+        if (!ps_at(self, ".") || (nx.kind != TK_IDENT && nx.kind != TK_KEYWORD))
+            break;
+        if (ds != end)
+            break;
+        ps_adv(self);                        /* '.' */
+        end = ps_tok_end(self);
+        ps_adv(self);                        /* IDENT */
+        nseg++;
+        ate = 1;
+    }
+    if (nseg < 2)
+        ate = 0;
+    if (ate) {
+        if (ps_qual_has_space(self, start, end))
+            ate = 0;
+    }
+    if (ate) {
+        nm = ps_span_trim(self, start, end);
+        ok = ps_qual_is_typename(self, nm);
+    }
+    if (ok) {
+        Token nx = self->tok;
+
+        if (!(nx.kind == TK_IDENT || tok_is(&nx, "*") || tok_is(&nx, "@")
+              || tok_is(&nx, "[")))
+            ok = 0;
+    }
+    *self = save;
+    return ok;
+}
+
+/* `IDENT @ ...` 开头的是声明还是「表达式位置的泛型应用」？纯按 token 走，不
+ * 建 AST 节点：吃完 `@` 的实参（`( ... )` 或单个原子）之后——
+ *   紧跟 IDENT / `*` / `@` / `[`  → 声明符，是声明（`Vect@int v = {…};`）
+ *   紧跟 `(`                     → 调用，是表达式（`push@int(&v, 9);`）
+ * 批次 4 第 2 项要的正是后半条：以前一律当声明，`vat@T(self, i)` 就崩在 `(`。 */
+static int ps_genapp_decl_ahead(Parser *self)
+{
+    Parser save = *self;
+    int depth = 0;
+    int guard = 0;
+    int ok = 0;
+    Token nx = self->tok;
+
+    if (nx.kind == TK_IDENT && (prog_is_typename(self->prog, nx.text)
+        || ps_gparam_is_type(self, nx.text))) {
+        *self = save;
+        return 1;
+    }
+    self->quiet = save.quiet + 1;
+    ps_adv(self);                        /* 模板名 */
+    ps_adv(self);                        /* '@' */
+    if (ps_at(self, "(")) {
+        while (!(self->tok.kind == TK_EOF) && guard < 256) {
+            guard++;
+            if (ps_at(self, "(")) {
+                depth++;
+                ps_adv(self);
+                continue;
+            }
+            if (ps_at(self, ")")) {
+                depth--;
+                ps_adv(self);
+                if (depth <= 0)
+                    break;
+                continue;
+            }
+            ps_adv(self);
+        }
+    } else if (self->tok.kind == TK_IDENT || self->tok.kind == TK_KEYWORD) {
+        ps_adv(self);                    /* 单个类型原子 */
+    } else {
+        *self = save;
+        return 0;
+    }
+    nx = self->tok;
+    ok = nx.kind == TK_IDENT || tok_is(&nx, "*") || tok_is(&nx, "@")
+         || tok_is(&nx, "[");
+    *self = save;
+    return ok;
+}
+
 /* 当前 token 是不是一条声明的开头？ */
 static int ps_is_decl(Parser *self)
 {
@@ -5598,11 +6004,14 @@ static int ps_is_decl(Parser *self)
         return 1;
     if (ps_gparam_is_type(self, self->tok.text))
         return 1;
+    /* 多段限定类型名 `tu.module.Point p`（批次 4 第 3 项） */
+    if (ps_qual_decl_ahead(self))
+        return 1;
     n1 = lx_peek(&self->lx, 0);
     if (n1.kind == TK_IDENT)
         return 1;
     if (tok_is(&n1, "@"))
-        return 1;
+        return ps_genapp_decl_ahead(self);
     if (tok_is(&n1, "*")) {
         n2 = lx_peek(&self->lx, 1);
         if (n2.kind == TK_IDENT)
@@ -5611,19 +6020,38 @@ static int ps_is_decl(Parser *self)
     return 0;
 }
 
-/* 当前 '(' 是元组解构声明 `(int q, int r) = f()` 的开头吗？ */
+/* 当前 '(' 是元组解构声明 `(int q, int r) = f()` / `(int a, _) = f()` 的开头吗？
+ * 要求整组元素都是「类型 [+ 名字]」或占位符 `_`，且组后紧跟 `=`。 */
 static int ps_tuple_start(Parser *self)
 {
     Parser save = *self;
     int ok = 0;
+    int n = 0;
+    int guard = 0;
 
     if (!ps_at(self, "("))
         return 0;
     self->quiet = save.quiet + 1;
     ps_adv(self);
-    ps_typespec(self);
-    if (self->tok.kind == TK_IDENT)
-        ok = 1;
+    for (guard = 0; guard < 32 && !(self->tok.kind == TK_EOF); guard++) {
+        if (ps_is_placeholder(self)) {
+            ps_adv(self);
+            n++;
+        } else if (ps_tuple_elem_ahead(self, 0)) {
+            if (self->tok.kind != TK_IDENT)
+                break;
+            ps_adv(self);
+            n++;
+        } else {
+            break;
+        }
+        if (ps_accept(self, ","))
+            continue;
+        ok = n >= 2 && ps_at(self, ")");
+        break;
+    }
+    if (ok)
+        ok = tok_is(&lx_peek(&self->lx, 0), "=");
     *self = save;
     return ok;
 }
@@ -5660,7 +6088,7 @@ static int ps_paren_then_eq(Parser *self)
     return ok;
 }
 
-/* 当前 '(' 是元组类型声明 `(int, int) t = ...` 的开头吗？ */
+/* 当前 '(' 是元组类型声明 `(int, int) t = ...` / `(char *, int) g = ...` 的开头吗？ */
 static int ps_tuple_is_type(Parser *self)
 {
     Parser save = *self;
@@ -5669,9 +6097,18 @@ static int ps_tuple_is_type(Parser *self)
     if (!ps_at(self, "("))
         return 0;
     self->quiet = save.quiet + 1;
-    ps_typespec(self);
-    if (self->tok.kind == TK_IDENT)
-        ok = 1;
+    if (ps_tuple_type_ahead(self)) {
+        ps_adv(self);                /* '(' */
+        while (!(self->tok.kind == TK_EOF) && !ps_at(self, ")")) {
+            if (!ps_tuple_elem_ahead(self, 0))
+                break;
+            if (!ps_accept(self, ","))
+                break;
+        }
+        ps_accept(self, ")");
+        if (self->tok.kind == TK_IDENT)
+            ok = 1;
+    }
     *self = save;
     return ok;
 }
@@ -5714,6 +6151,17 @@ static AstStmt *ps_decl_stmt(Parser *self)
             ps_adv(self);
             if (self->tok.kind == TK_IDENT)
                 ps_adv(self);
+            else if (ps_at(self, "(")) {
+                Token b0 = lx_peek(&self->lx, 0);
+                Token b1 = lx_peek(&self->lx, 1);
+
+                if (tok_is(&b1, ")") || tok_is(&b0, ")")) {
+                    ps_adv(self);
+                    if (self->tok.kind == TK_IDENT)
+                        ps_adv(self);
+                    ps_adv(self);
+                }
+            }
             if (ps_at(self, "{"))
                 ps_skip_braces(self);
         }
@@ -6192,6 +6640,17 @@ static AstStmt *ps_stmt(Parser *self)
             ps_adv(self);
             if (self->tok.kind == TK_IDENT)
                 ps_adv(self);
+            else if (ps_at(self, "(")) {
+                Token b0 = lx_peek(&self->lx, 0);
+                Token b1 = lx_peek(&self->lx, 1);
+
+                if (tok_is(&b1, ")") || tok_is(&b0, ")")) {
+                    ps_adv(self);
+                    if (self->tok.kind == TK_IDENT)
+                        ps_adv(self);
+                    ps_adv(self);
+                }
+            }
             if (ps_at(self, "{"))
                 body = ps_block(self);
         }
@@ -6865,6 +7324,14 @@ static int ps_struct_def_ahead(Parser *self)
                 ok = 1;
                 break;
             }
+            /* `struct X!error f(...)`：`!` 是返回类型的 fallible 后缀，不是
+             * 聚合体，也不是声明符的一部分。在此停手，让 ps_toplevel 走
+             * ps_typespec 那条路（ps_typespec_raw 里 struct 分支出来后紧跟
+             * ps_post_type，能吃掉 `!error` 并置 fallible_seen），和
+             * `static struct X!error f(...)` / `X!error f(...)` 同一个口径。
+             * 不停手的话：后面的函数体 `{` 会被误判成聚合体（旧 bug 的成因）。 */
+            if (ps_at(self, "!"))
+                break;
             if (ps_at(self, ";") || ps_at(self, ",") || ps_at(self, "="))
                 break;
         }

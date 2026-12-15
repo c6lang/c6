@@ -1,0 +1,5 @@
+import zz.yyy;
+int main(void) {
+    zz.yyy.Point p;
+    return 0;
+}

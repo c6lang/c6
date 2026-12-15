@@ -1,0 +1,5 @@
+c6c: tests/generic.c6:122: 未声明的标识符 '__c6_gc_refcount'
+c6c: tests/generic.c6:122: 这里要 ';'（当前是 '('）
+c6c: tests/generic.c6:414: `new` 需要运行时提供 __c6_gc_new
+c6c: tests/generic.c6:417: `new` 需要运行时提供 __c6_gc_new
+c6c: 4 个错误，不写输出
