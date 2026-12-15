@@ -309,6 +309,14 @@ c6c_target(c99cli ENV C6C=${C6C_BIN} C6C99=${C6C_C99} DEPENDS c6c99
   COMMAND ./tests/c99-cli.sh
   COMMENT "c6c: c99cli（c6c99 新 C99 后端 CLI：路径映射/-o 规则/严格编译运行/--dump-ast/--check）")
 
+# c6 一期扩展回归：切片 T[:]、foreach（数组/切片）、方法 mangle，以及 c6 共享
+# runtime（逐文件写 c6rt.h/c6rt.c，单文件内联）与 --no-bounds/--c99-runtime 开关。
+# 三向差分（native vs 逐文件 vs 单文件）退出码 + stdout 一致。c6c99 已由上面编出。
+c6c_target(c99ext ENV C6C=${C6C_BIN} C6C99=${C6C_C99} CC=${CMAKE_C_COMPILER}
+  DEPENDS c6c99
+  COMMAND ./tests/c99-ext.sh
+  COMMENT "c6c: c99ext（c6c99 切片/foreach/方法 + c6rt 共享/内联三向差分回归）")
+
 # 新 C99 后端（c6 -> AST -> 可读 C99）性能门禁：语料在 c6c/bench/c99/，
 # 阈值在 c6c/bench/c99-thresholds.json。c6c99 已由上面的 target 编出，
 # 这里显式挂 DEPENDS c6c99；c99perf 只进 check-all-perf / CTest perf。

@@ -1,0 +1,24 @@
+/* 切片下标热循环：数组退化为切片，逐元素带边界检查累加。
+ * 覆盖 slice 扩展：int[:] 形参、隐式退化、s[i] 边界检查、(int)s.len。
+ * 返回值是确定性校验和（0-255）；与原生 c6c 退出码一致。 */
+static int csum(int[:] s)
+{
+    int total = 0;
+    int i = 0;
+    for (i = 0; i < (int)s.len; i++)
+        total += s[i];
+    return total;
+}
+
+int main(void)
+{
+    int a[4096] = { 0 };
+    int i = 0;
+    int acc = 0;
+    int r = 0;
+    for (i = 0; i < 4096; i++)
+        a[i] = (i * 7 + 3) & 255;
+    for (r = 0; r < 2000; r++)
+        acc += csum(a);
+    return acc & 255;
+}

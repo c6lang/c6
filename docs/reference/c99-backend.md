@@ -155,8 +155,11 @@ cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -o /tmp/one /tmp/one.c && /tmp/o
 选项：`--emit-c99`（可省略，默认就是新后端）、`--single-c`（别名
 `--emit-c99-single`）、`-o FILE|DIR`、`-I DIR`（可重复，传给预处理/头搜索）、
 `--line-markers`（`EmitOpts.line_markers=1`，额外发 `#line N "path"`）、
+`--c99-runtime=shared|inline|none`（切片 c6 运行时的落法，缺省 AUTO：单文件内联、
+逐文件共享，纯 C 子集不发）、`--no-bounds`（切片下标/区间不发边界检查 helper）、
 `--dump-ast`（打印每个 unit 的 `ast_dump` 后退出 0）、`--check`（只解析+语义
-检查，不写 `.c`）、`-h/--help`。未知选项 / 缺参数 / 无输入退出 2。
+检查，不写 `.c`）、`-h/--help`。未知选项 / 缺参数 / 无输入 / `--c99-runtime` 非法取值
+退出 2。
 
 逐文件输出布局（设计 §6.1）：
 
@@ -179,17 +182,29 @@ cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -o /tmp/one /tmp/one.c && /tmp/o
 解析并发射到内存，任何解析/发射错误都退出 1 且**一个输出文件都不写**；写文件
 失败退出 1。不产生 `.o` 或临时文件。
 
-已知限制（MVP）：AST/emitc 只覆盖纯 C 子集与部分 c6 构造（切片、元组、闭包、
-`async`、接口、泛型等按未支持节点报 `emitc_errors` 并退出 1）；不生成
-`c6rt.h`/`c6rt.c` 或每模块 `.h`；`test` 块默认不输出；`-test`、`--c99-runtime`
-尚未实现；`#define` 由预处理展开后不进生成 C（宏已展开），c6 角色宏按 pp 口径
-展开。
+已知限制：一期已落地常见 c6 扩展——切片 `T[:]`（数组隐式退化、`s.data`/`s.len`、
+下标/区间 `s[i]`/`s[lo:hi]`、作形参/返回值）、`foreach` 数组/切片迭代（区间
+`foreach` 本已降级为 C `for`）、以及规范形态的方法（顶层函数首参为接收者，点调用
+`x.m()`/`p->m()` mangle 成 `T_m`）。仍未支持：元组（`AT_TUPLE`）、闭包、`async`、
+接口、泛型、迭代器 `foreach`、结构体内联方法——按未支持节点报 `emitc_errors`
+并退出 1。`test` 块默认不输出；`#define` 由预处理展开后不进生成 C；不生成每模块
+`.h`。
+
+切片边界检查与 `c6rt` 运行时：默认对 `s[i]` 发 `c6_slice_at(len, i)`、对区间
+`s[lo:hi]` 发 `c6_slice_span(len, lo, hi)`（越界打印并 `abort`）。运行时随
+`--c99-runtime=MODE` 决定落法：`shared`（逐文件默认）生成 `.c` 里 `#include
+"c6rt.h"`，CLI 另把 `c6rt.h` + `c6rt.c` 写到输出根目录一次；`inline`（单文件默认）
+把用到的 `static inline` helper 直接内联进同一个自包含 `.c`；`none` 不发运行时
+（自负边界）。`--no-bounds` 让下标/区间都不发边界 helper（此时 `none` 与 `shared`
+产物等价）。纯 C 子集语料（无切片）不触发运行时，`--c99-runtime` 保持 `none`。
 
 ### 语料与 CLI 约定
 
-- 语料在 `c6c/bench/c99/*.c6`：`arith` / `array` / `calls` / `structs` / `branch`，
-  纯 C 子集、无 c6 扩展、所有局部变量带初始化器（C19），`int main(void)` 返回
-  确定性校验和（0-255）；每个 native 实测约 70–230 ms。
+- 语料在 `c6c/bench/c99/*.c6`：纯 C 子集的 `arith` / `array` / `calls` / `structs` /
+  `branch`，加上一期扩展的 `slice`（切片退化 + 边界检查下标）、`foreach`（数组/切片
+  迭代）、`methods`（值/指针接收者方法）；所有局部变量带初始化器（C19），
+  `int main(void)` 返回确定性校验和（0-255）。扩展语料单文件模式内联 runtime（自包含），
+  逐文件模式额外发 `c6rt.c`（作为其中一个 `.c` 一起严格 `-c` 编译）。
 - 单文件模式：`c6c99 --emit-c99 --single-c -o out.c bench.c6`，生成 C 经宿主
   `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror` 编译+链接后运行。
 - 逐文件模式：`c6c99 --emit-c99 -o outdir/ bench.c6`，检查生成的 `.c` 存在、

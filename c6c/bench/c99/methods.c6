@@ -1,0 +1,33 @@
+/* 方法调用热循环：值/指针接收者两种形态，点调用降级为 mangle 后的自由函数。
+ * 覆盖 slice 扩展之外的方法糖：p.f() -> Point_f(&p)、pp->f() -> Point_f(pp)。
+ * 返回值是确定性校验和（0-255）；与原生 c6c 退出码一致。 */
+struct Point {
+    int x;
+    int y;
+};
+
+static int psum(struct Point *self)
+{
+    return self->x + self->y;
+}
+
+static int pmul(struct Point p)
+{
+    return p.x * p.y;
+}
+
+int main(void)
+{
+    struct Point p = { 0 };
+    struct Point *pp = 0;
+    int acc = 0;
+    int r = 0;
+    p.x = 7;
+    p.y = 9;
+    pp = &p;
+    for (r = 0; r < 400000; r++) {
+        acc += p.psum();
+        acc += pp->pmul();
+    }
+    return acc & 255;
+}
