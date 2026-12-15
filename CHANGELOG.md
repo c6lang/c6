@@ -247,6 +247,36 @@
   `c6c/docs/wasm32-locals.md` 完整记录 wasm 局部数量治理（对照表、V8 上限、fail-closed
   取舍）。
 
+### 发版前修掉的四条门禁红（补齐「两边落点」）
+
+发版前在批次顶端跑完整门禁是红的，四处都属于同一类：**语言面只落在 c6c，tcc 形态没跟上**，
+或跨模块依赖了不该依赖的私有件。逐条改成两边一致：
+
+- **tcc 形态的接口转换接受 `*T`**。`tests/interface.c6` 的
+  `static Shape shape_of(Circle *c) { return c; }` 与 `Shape s = &c;` 在 tcc 报
+  `cannot convert 'struct Circle *' to 'struct Shape'`，一次红掉 `c6-selftest` /
+  `c6-c99-selftest` / `c6-c99tcc-selftest` 三条 daily。按 c6c `store_conv()` 与返回路径的
+  同一口径放宽到指针源（数组除外）：`*T` 时 `self` 直接用该指针值、不再取地址，
+  否则存成 `T **`，一分派就跳野指针。
+- **tcc 形态：`import` 不再覆盖导入方自己的宏**。tcc 把被导入模块的声明重放进导入方的宏
+  环境，且重放发生在导入文件读完自己的 `#define` 之后——`std/text/str.c6` 的 `S()`
+  （`char[:]` 版）静默顶掉 `std/analysis/ast.c6` 自己的 `S()`（`(Str)` 版），于是
+  `run-errbase` 在 `std/analysis/ast.c6:3060` 报
+  `cannot convert 'char[:]' to 'struct std__text__str__Str'`，`c6-errcheck` 红。改成
+  「重放期间不替换重放前已有的宏定义」，与 c6c 的 `macro_snapshot`/`macro_restore` 同口径
+  （取最小充分：不做完整的每 TU 清表，那会连带破坏 `std/core/err.c6` 的 `NO_DATA` 防御）。
+- **`std/analysis/emitc.c6` 删掉被粘贴重复的 `em_esc_byte`**。一份形参 `unsigned char`、
+  一份 `int`，两个编译器都拒绝该文件（`redefinition of 'em_esc_byte'`）。
+- **`examples/stdub.c6` 不再跨模块调用 `std/analysis/ub.c6` 的 `static str_has`**。
+  `import` 只重放声明、`static` 正文不重放，tcc 形态链接期报
+  `unresolved reference to 'str_has'`，把 `-L regression` 的 `std-ub` 与 `-L aux` 的
+  `ubcheck` 两条一起拖红。按 `std/AGENTS.md` 硬规则 12「只导出公开 API」改用
+  `std.text.str` 的公开方法 `contains`，顺带把 `check_name.s.data` 换成带长度的
+  `check_name.s`（不再依赖结尾 NUL）。
+
+另有一处口径统一：`c6c/README.md` 与 `cmake/C6CCheck.cmake` 里残留的「16 类 UB 检查」改成
+实际的 **27 类**（`std/analysis/ub.c6` 的 `enum UbCheck` 与 `docs/ubcheck.md` §3 早就是 27 类）。
+
 ### 验证
 
 - 门禁口径：`ctest -L daily`；`ctest -L c6c -LE perf`（除既有自举 fixpoint、native / C99 /
