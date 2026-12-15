@@ -474,7 +474,318 @@ else
     fi
 fi
 
-# ---- 11. 不产生 .o / 临时文件残留 ----
+# ---- 11. 自动 helper 与用户声明的次序（批次 2 / slice）----
+# 发射次序必须是「接口值类型 → 裸 tag 自动 typedef → 用户 typedef → 自动
+# helper（c6_slice_* / c6_tuple_* / c6_gen_*）→ struct/union/enum 定义」：
+# helper 的体裸用用户别名（`struct c6_slice_Row { Row *data; }`），别名没先
+# 成型就是 unknown type name；反过来用户结构体可能按值内嵌 helper
+# （`struct Holder { int[:] s; }`），helper 排在后面又成 incomplete type。
+# 两头都要卡住，否则 tests/slice.c6 这类语料在 strict cc 下必挂。
+cat >"$W/sliceord.c6" <<'EOF'
+#include <stdio.h>
+
+struct Pair { int a, b; };
+typedef int Row[3];                 /* 数组作元素类型需要先起名字 */
+
+int row_sum(Row[:] rs)
+{
+    int i = 0, total = 0;
+    for (i = 0; i < (int)rs.len; i++)
+        total += rs.data[i][0] + rs.data[i][1] + rs.data[i][2];
+    return total;
+}
+
+int pair_sum(struct Pair[:] ps)
+{
+    int i = 0, total = 0;
+    for (i = 0; i < (int)ps.len; i++)
+        total += ps[i].a + ps[i].b;
+    return total;
+}
+
+/* 结构体按值内嵌自动 helper：helper 定义必须先于结构体定义 */
+struct Holder { int[:] s; Row[:] r; };
+
+int slice_total(int[:] s)
+{
+    int total = 0;
+    foreach (int v = s) {
+        total += v;
+    }
+    return total;
+}
+
+int main(void)
+{
+    Row rows[2] = { { 1, 2, 3 }, { 4, 5, 6 } };
+    struct Pair ps[2] = { { 1, 2 }, { 3, 4 } };
+    int a[4] = { 10, 20, 30, 40 };
+    Row[:] rs = rows;
+    struct Pair[:] pvs = ps;
+    int[:] av = a;
+    struct Holder h = { 0 };
+
+    h.s.data = a;
+    h.s.len = 4;
+    h.r.data = rows;
+    h.r.len = 2;
+    printf("%d %d %d %d\n", row_sum(rs), pair_sum(pvs), slice_total(av),
+           (int)h.s.len + (int)h.r.len);
+    return 0;
+}
+EOF
+"$C6C99" --emit-c99 --single-c -o "$W/sliceord.c" "$W/sliceord.c6" \
+    >"$W/so.emit.out" 2>"$W/so.emit.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -f "$W/sliceord.c" ]; then
+    ok "别名元素切片（Row[:] / struct Pair[:]）单文件发射"
+else
+    bad "别名元素切片发射" "rc=$rc $(head -1 "$W/so.emit.err")"
+fi
+td_line=$(grep -n '^typedef int32_t Row\[3\];' "$W/sliceord.c" | head -1 | cut -d: -f1)
+sr_line=$(grep -n '^struct c6_slice_Row {' "$W/sliceord.c" | head -1 | cut -d: -f1)
+si_line=$(grep -n '^struct c6_slice_i32 {' "$W/sliceord.c" | head -1 | cut -d: -f1)
+hd_line=$(grep -n '^struct Holder {' "$W/sliceord.c" | head -1 | cut -d: -f1)
+if [ -n "$td_line" ] && [ -n "$sr_line" ] && [ -n "$si_line" ] && [ -n "$hd_line" ] \
+    && [ "$td_line" -lt "$sr_line" ] && [ "$si_line" -lt "$hd_line" ]; then
+    ok "helper 夹在用户 typedef 与聚合定义之间（Row=$td_line < c6_slice_Row=$sr_line; c6_slice_i32=$si_line < Holder=$hd_line）"
+else
+    bad "helper 发射次序" "typedef=$td_line slice_Row=$sr_line slice_i32=$si_line Holder=$hd_line"
+fi
+if strict_cc "$W/bin/sliceord_c99" "$W/sliceord.c"; then
+    ok "别名元素切片产物严格 cc 编译+链接"
+else
+    bad "别名元素切片严格 cc" "$(head -2 "$W/cc.err")"
+fi
+"$W/bin/sliceord_c99" >"$W/so.c99.out" 2>&1
+crc=$?
+"$C6C" -o "$W/bin/sliceord_native" "$W/sliceord.c6" \
+    >"$W/so.nat.out" 2>"$W/so.nat.err"
+if [ $? != 0 ]; then
+    bad "native 别名元素切片编译" "$(head -1 "$W/so.nat.err")"
+else
+    "$W/bin/sliceord_native" >"$W/so.native.out" 2>&1
+    nrc=$?
+    if [ "$crc" = "$nrc" ] && cmp -s "$W/so.c99.out" "$W/so.native.out"; then
+        ok "别名元素切片运行输出+退出码与 native 一致（$crc）"
+    else
+        bad "别名元素切片运行" "c99=$crc:$(head -1 "$W/so.c99.out") native=$nrc:$(head -1 "$W/so.native.out")"
+    fi
+fi
+
+# ---- 12. 逐文件模式的类型定义去重（批次 2 / iface_agg）----
+# 顶层 `struct P mk(...)` 会让 parse 额外登记一条空的 AD_STRUCT（接口签名重放
+# 的副产物）。单文件模式靠跨 unit 集合去重，逐文件模式以前漏了这一步，同一个
+# .c 里发两遍 `struct P`（第二遍还是空体）→ redefinition of 'struct P'。
+cat >"$W/typdup.c6" <<'EOF'
+#include <stdio.h>
+
+struct P { int x, y; };
+
+interface Box {
+    struct P mk(int x);
+    int total(struct P p);
+}
+
+struct P mk(struct P *self, int x)
+{
+    struct P r = { 0 };
+    r.x = self->x + x;
+    r.y = self->y + x;
+    return r;
+}
+
+int total(struct P *self, struct P p)
+{
+    return self->x + self->y + p.x + p.y;
+}
+
+int main(void)
+{
+    struct P a = { 1, 2 };
+    struct P b = a.mk(10);
+    printf("%d %d %d\n", b.x, b.y, a.total(b));
+    return 0;
+}
+EOF
+mkdir -p "$W/td"
+"$C6C99" --emit-c99 -o "$W/td/" "$W/typdup.c6" \
+    >"$W/td.emit.out" 2>"$W/td.emit.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -f "$W/td/typdup.c" ]; then
+    ok "接口聚合签名逐文件发射"
+else
+    bad "接口聚合签名逐文件发射" "rc=$rc $(head -1 "$W/td.emit.err")"
+fi
+"$C6C99" --emit-c99 --single-c -o "$W/typdup_1c.c" "$W/typdup.c6" \
+    >>"$W/td.emit.out" 2>>"$W/td.emit.err"
+n_sp=$(grep -c '^struct P {' "$W/td/typdup.c")
+n_sp1=$(grep -c '^struct P {' "$W/typdup_1c.c")
+if [ "$n_sp" = 1 ] && [ "$n_sp1" = 1 ]; then
+    ok "同一 typedef 逐文件/单文件都只发一份（struct P=1）"
+else
+    bad "类型定义去重" "perfile=$n_sp single=$n_sp1"
+fi
+if strict_cc "$W/bin/typdup_c99" "$W/td/typdup.c"; then
+    ok "去重后逐文件产物严格 cc 编译+链接"
+else
+    bad "去重后逐文件产物严格 cc" "$(head -3 "$W/cc.err")"
+fi
+"$W/bin/typdup_c99" >"$W/td.c99.out" 2>&1
+crc=$?
+"$C6C" -o "$W/bin/typdup_native" "$W/typdup.c6" \
+    >"$W/td.nat.out" 2>"$W/td.nat.err"
+if [ $? != 0 ]; then
+    bad "native 接口聚合签名编译" "$(head -1 "$W/td.nat.err")"
+else
+    "$W/bin/typdup_native" >"$W/td.native.out" 2>&1
+    nrc=$?
+    if [ "$crc" = "$nrc" ] && cmp -s "$W/td.c99.out" "$W/td.native.out"; then
+        ok "接口聚合签名运行输出+退出码与 native 一致（$crc）"
+    else
+        bad "接口聚合签名运行" "c99=$crc:$(head -1 "$W/td.c99.out") native=$nrc:$(head -1 "$W/td.native.out")"
+    fi
+fi
+
+# ---- 13. foreach 的迭代器协议形式（批次 7）----
+# `foreach (T v = it)` 里 it 既不是切片也不是定长数组时，按 has()/next() 降级成
+# `while (S_has(&槽)) { T v = S_next(&槽); body }`（同旧后端 parse_gen.c6 的
+# is_iter 分支）。要点：可迭代表达式只求值一次；值形态推进隐藏槽副本、原对象
+# 不动；指针形态直接持有指针、推进原对象；接口形态走 vtable；`_` 绑定照样
+# 推进；数组的元素类型是迭代器时仍按下标迭代。
+cat >"$W/iterform.c6" <<'EOF'
+#include <stdio.h>
+
+struct Countdown { int n; };
+
+int has(struct Countdown *s) { return s->n > 0; }
+int next(struct Countdown *s) { return s->n--; }
+
+interface IntIter {
+    int has();
+    int next();
+}
+
+int bind(struct Countdown *s) { return (int)(size_t)s; }
+
+static int sum_val(int n)
+{
+    struct Countdown c = { n };
+    int total = 0;
+    foreach (int v = c) {
+        total += v;
+    }
+    printf("val rest=%d total=%d\n", c.n, total);
+    return total;
+}
+
+static int sum_ptr(int n)
+{
+    struct Countdown c = { n };
+    int total = 0;
+    foreach (int v = &c) {
+        total += v;
+    }
+    printf("ptr rest=%d total=%d\n", c.n, total);
+    return total;
+}
+
+static int sum_iface(IntIter it)
+{
+    int total = 0;
+    foreach (int v = it) {
+        total += v;
+    }
+    printf("iface=%d\n", total);
+    return total;
+}
+
+static int drop(int n)
+{
+    struct Countdown c = { n };
+    int k = 0;
+    foreach (int _ = c) {
+        k++;
+    }
+    return k;
+}
+
+static int brk(int n)
+{
+    struct Countdown c = { n };
+    int total = 0;
+    foreach (int v = c) {
+        if (v == 3)
+            continue;
+        if (v == 1)
+            break;
+        total += v;
+    }
+    return total;
+}
+
+static int arr_cnt(void)
+{
+    struct Countdown cs[2] = { { 2 }, { 3 } };
+    int k = 0;
+    foreach ((size_t i, struct Countdown v) = cs) {
+        (void)i;
+        if (v.n > 0)
+            k++;
+    }
+    return k;
+}
+
+int main(void)
+{
+    struct Countdown d = { 4 };
+    sum_val(4);
+    sum_ptr(4);
+    printf("%d %d\n", drop(4), brk(4));
+    sum_iface(d);
+    printf("%d\n", arr_cnt());
+    return 0;
+}
+EOF
+"$C6C99" --emit-c99 --single-c -o "$W/iterform.c" "$W/iterform.c6" \
+    >"$W/it.emit.out" 2>"$W/it.emit.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -f "$W/iterform.c" ]; then
+    ok "迭代器协议 foreach 发射（不再报 iterator unsupported）"
+else
+    bad "迭代器协议 foreach 发射" "rc=$rc $(head -1 "$W/it.emit.err")"
+fi
+if grep -q 'unsupported' "$W/it.emit.err" 2>/dev/null; then
+    bad "迭代器协议不应有未支持构造" "$(grep -m1 unsupported "$W/it.emit.err")"
+elif grep -q 'while (Countdown_has(&c6it' "$W/iterform.c" \
+    && grep -q 'while (Countdown_has(c6it' "$W/iterform.c" \
+    && grep -q 'while (((c6it2).vt->has)((c6it2).obj)' "$W/iterform.c"; then
+    ok "降级形态为 while(has)/next（值形态带 &、指针形态不带、接口形态走 vtable）"
+else
+    bad "迭代器降级形态" "$(grep -n 'while (' "$W/iterform.c" | head -3 | tr '\n' ' ')"
+fi
+if strict_cc "$W/bin/iterform_c99" "$W/iterform.c"; then
+    ok "迭代器协议产物严格 cc 编译+链接"
+else
+    bad "迭代器协议产物严格 cc" "$(head -3 "$W/cc.err")"
+fi
+"$W/bin/iterform_c99" >"$W/it.c99.out" 2>&1
+crc=$?
+"$C6C" -o "$W/bin/iterform_native" "$W/iterform.c6" \
+    >"$W/it.nat.out" 2>"$W/it.nat.err"
+if [ $? != 0 ]; then
+    bad "native 迭代器协议编译" "$(head -1 "$W/it.nat.err")"
+else
+    "$W/bin/iterform_native" >"$W/it.native.out" 2>&1
+    nrc=$?
+    if [ "$crc" = "$nrc" ] && cmp -s "$W/it.c99.out" "$W/it.native.out"; then
+        ok "迭代器协议运行语义与 native 一致（$crc：$(tr '\n' '|' < "$W/it.c99.out")）"
+    else
+        bad "迭代器协议运行" "c99=$crc:$(head -1 "$W/it.c99.out") native=$nrc:$(head -1 "$W/it.native.out")"
+    fi
+fi
+
+# ---- 14. 不产生 .o / 临时文件残留 ----
 (
     cd "$W/noobj" || exit 1
     "$C6C99" --single-c -o one.c "$BENCH/arith.c6" >/dev/null 2>&1

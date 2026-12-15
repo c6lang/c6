@@ -5735,6 +5735,195 @@ static void em_for_part(EmitC *self, AstStmt *s)
     em_todo(self, ast_stmt_kind_name(s->kind), s->line);
 }
 
+/* ---- foreach 的迭代器协议形式 ---- */
+
+/* 隐藏槽名：同一个函数里可以有多个 foreach，用全局 seq 区分 */
+static void em_iter_slot(EmitC *self, int k)
+{
+    em_str(self, "c6it");
+    em_i64(self, k);
+}
+
+/* 迭代器方法调用。iface 非空 = 接口值，走 vtable 分派（写法同接口方法调用的
+ * 降级：`((s).vt->m)((s).obj)`）；否则是聚合，调登记的自由函数，符号名走
+ * em_func_name 的同一套 mangle 口径（`<结构名>_<方法名>`，方法名不在 meth
+ * 集合里就发裸名）——与定义处必然一致。sp=1 表示该方法自参是指针。 */
+static void em_iter_call(EmitC *self, AstDecl *md, AstDecl *iface, int k, int sp, int is_ptr)
+{
+    if (iface) {
+        em_str(self, "((");
+        em_iter_slot(self, k);
+        em_str(self, ").vt->");
+        em_ident(self, md->name);
+        em_str(self, ")((");
+        em_iter_slot(self, k);
+        em_str(self, ").obj)");
+        return;
+    }
+    em_func_name(self, md);
+    em_ch(self, '(');
+    if (sp && !is_ptr)
+        em_ch(self, '&');          /* 值形态：把隐藏槽的地址交出去 */
+    else if (!sp && is_ptr)
+        em_str(self, "*");         /* 方法按值收、槽里却是指针 */
+    em_iter_slot(self, k);
+    em_ch(self, ')');
+}
+
+/* fr 表里按「方法名 + 接收者结构名」找登记，顺带带出自参是否指针
+ * （同 em_method_decl，方法名直接用 C 字面量，免造 Str）。 */
+static AstDecl *em_iter_fn(EmitC *self, const char *fname, Str rs, int *sp)
+{
+    int i = 0;
+
+    if (sp)
+        *sp = 0;
+    for (i = 0; i < self->n_fr; i++) {
+        if (!em_str_is(self->fr_name[i], fname)
+            || !em_str_eq(self->fr_struct[i], rs))
+            continue;
+        if (sp)
+            *sp = self->fr_self_ptr[i];
+        return self->fr_decl[i];
+    }
+    return 0;
+}
+
+/* 接口成员按名字找（同 em_iface_member_find，名字是 C 字面量） */
+static AstDecl *em_iter_member(EmitC *self, AstDecl *iface, const char *mname)
+{
+    AstDecl *m = 0;
+
+    (void)self;
+    for (m = iface ? iface->members : 0; m; m = m->next)
+        if (em_str_is(m->name, mname))
+            return m;
+    return 0;
+}
+
+/* `foreach (T v = it)` 的迭代器协议降级，与旧后端同形
+ * （c6c/src/parse_gen.c6:1063 的 is_iter 分支 `while (has(&it)) { v = next(&it); body }`）：
+ *
+ *     { struct Countdown c6it0 = it;               // 值形态：状态拷进隐藏槽
+ *       while (Countdown_has(&c6it0)) {            // 每轮先 has()
+ *           int32_t v = Countdown_next(&c6it0);    // 再 next()
+ *           ...body...
+ *       } }
+ *
+ * 语义要点（对着 tests/foreach_iter.c6 的断言）：
+ *   - 可迭代表达式只出现在槽的初始化里 → 只求值一次；
+ *   - 值形态推进的是副本、原对象不动；指针形态（`foreach (int v = &c)` 或
+ *     指针变量）槽里就是那个指针 → 推进原对象；
+ *   - `continue` 回到 has()、`break` 出循环 → 与 while 完全一致；
+ *   - 元素类型用绑定自己的声明类型，缺省时取 next() 的返回类型；
+ *   - `_` 绑定仍要调一次 next()（要推进），只是丢弃值。
+ * 认不出来（不是聚合也不是接口、没有 has/next、自参数目不对、元素/绑定是
+ * 托管类型——托管要 GC 收尾插桩，属批次 5）就返回 0，由调用方 em_todo，
+ * 绝不静默发坏 C。 */
+static int em_foreach_iter(EmitC *self, AstStmt *s)
+{
+    AstDecl *bd = 0;
+    AstDecl *hd = 0;
+    AstDecl *nd = 0;
+    AstDecl *iface = 0;
+    AstType *t = 0;
+    Str rs = em_empty();
+    int is_ptr = 0;
+    int star = 0;
+    int hsp = 0;
+    int nsp = 0;
+    int k = 0;
+
+    if (!self || !s || !s->expr)
+        return 0;
+    bd = s->decls;
+    if (!bd || bd->name.s.len <= 0 || bd->next)   /* 迭代器每步只产一个值：双绑定不支持 */
+        return 0;
+    t = em_expr_type(self, s->expr);
+    if (!t)
+        return 0;
+    iface = em_iface_of_type(self, t);
+    if (iface) {
+        hd = em_iter_member(self, iface, "has");
+        nd = em_iter_member(self, iface, "next");
+    } else {
+        rs = em_expr_struct(self, s->expr, &is_ptr);
+        if (rs.s.len <= 0)
+            return 0;
+        hd = em_iter_fn(self, "has", rs, &hsp);
+        nd = em_iter_fn(self, "next", rs, &nsp);
+        /* 协议口径同旧后端：两个方法都只收接收者 */
+        if (hd && em_params_count(hd->params) != 1)
+            hd = 0;
+        if (nd && em_params_count(nd->params) != 1)
+            nd = 0;
+    }
+    if (!hd || !nd || !nd->type)
+        return 0;
+    if (nd->type->kind == AT_VOID)
+        return 0;
+    /* 托管的绑定/元素要 GC 收尾（批次 5），这里不接 */
+    if (bd->type && (bd->type->kind == AT_MANAGED || bd->type->kind == AT_OWN
+                     || bd->type->kind == AT_WEAK))
+        return 0;
+    if (nd->type->kind == AT_MANAGED || nd->type->kind == AT_OWN
+        || nd->type->kind == AT_WEAK)
+        return 0;
+    /* `&c` 时 em_expr_type 给的是被指类型，槽声明要自己补一个 *；
+     * t 本身就是指针（指针变量/返回指针的调用）则直接发。 */
+    if (t->kind == AT_PTR)
+        is_ptr = 1;
+    else if (is_ptr)
+        star = 1;
+    k = self->seq++;
+    self->need_foreach = 1;
+    em_indent(self);
+    em_str(self, "{\n");
+    self->indent++;
+    em_indent(self);
+    em_type_name(self, t);
+    if (star)
+        em_ch(self, '*');
+    em_ch(self, ' ');
+    em_iter_slot(self, k);
+    em_str(self, " = ");
+    em_expr(self, s->expr);
+    em_str(self, ";\n");
+    em_indent(self);
+    em_str(self, "while (");
+    em_iter_call(self, hd, iface, k, hsp, is_ptr);
+    em_str(self, ") {\n");
+    self->indent++;
+    if (!em_str_is(bd->name, "_")) {
+        AstType *ve = bd->type ? bd->type : nd->type;
+
+        em_indent(self);
+        em_type_decl(self, ve, bd->name);
+        em_str(self, " = ");
+        em_iter_call(self, nd, iface, k, nsp, is_ptr);
+        em_str(self, ";\n");
+        em_name_add(self, bd->name, ve);
+    } else {
+        em_indent(self);
+        em_str(self, "(void)");
+        em_iter_call(self, nd, iface, k, nsp, is_ptr);
+        em_str(self, ";\n");
+    }
+    if (self->n_loop < EMITC_MAX_SCOPES)
+        self->loop_mark[self->n_loop++] = self->n_sc;
+    if (s->body)
+        em_stmt(self, s->body);
+    if (self->n_loop > 0)
+        self->n_loop--;
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+    return 1;
+}
+
 static void em_stmt_core(EmitC *self, AstStmt *s)
 {
     AstStmt *b = 0;
@@ -5959,9 +6148,18 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
                 cel = em_array_elem(self, s->expr, &an);
                 arr = (cel != 0);
             }
-            if (!cel || !em_simple(s->expr)) {
+            if (!cel) {
+                /* 既不是切片也不是定长数组：试迭代器协议 has()/next() */
+                if (em_foreach_iter(self, s))
+                    return;
                 em_indent(self);
                 em_todo(self, "AS_FOREACH (iterator unsupported)", s->line);
+                em_str(self, ";\n");
+                return;
+            }
+            if (!em_simple(s->expr)) {
+                em_indent(self);
+                em_todo(self, "AS_FOREACH (needs simple iterable)", s->line);
                 em_str(self, ";\n");
                 return;
             }
@@ -6724,7 +6922,39 @@ static void em_type_def_decl(EmitC *self, AstDecl *d)
 
 static int em_type_dup_program(AstProgram *p, AstUnit *cu, AstDecl *cd);
 
-static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p)
+/* 逐文件模式没有 AstProgram 可扫（p=0），退化成「同一 unit 内先到先得」的去重，
+ * 判定口径与 em_type_dup_program 完全一致：同 kind + 同名，后出现的那条丢掉。
+ * 需要它的真实场景：parse 会把顶层 `struct P mk(struct P *self, int x)` 的返回
+ * 类型额外登记成一条空的 AD_STRUCT（tests/iface_agg.c6 的 :25/:35），不去重就在
+ * 同一个 .c 里发两遍 `struct P`（第二遍还是空体）→ `redefinition of 'struct P'`。
+ * 单文件模式一直有这层去重，所以只有逐文件模式编不过（见
+ * docs/design/c99-emitc-parity.md §2）。 */
+static int em_type_dup_unit(AstUnit *cu, AstDecl *cd)
+{
+    AstDecl *d = 0;
+
+    if (!cu || !cd || cd->name.s.len <= 0)
+        return 0;
+    if (cd->kind != AD_STRUCT && cd->kind != AD_UNION && cd->kind != AD_ENUM
+        && cd->kind != AD_TYPEDEF)
+        return 0;
+    for (d = cu->decls; d && d != cd; d = d->next) {
+        if (d->kind == cd->kind && em_str_eq(d->name, cd->name))
+            return 1;
+    }
+    return 0;
+}
+
+/* 类型定义发射，分两趟：
+ *   phase 0 = 只发用户 typedef。自动生成的 `struct c6_slice_<T> { T *data; }`
+ *             / 元组 helper 的体里要裸用这些别名（`typedef int32_t Row[3];` →
+ *             `Row *data;`），别名没先成型就是 `unknown type name`。
+ *   phase 1 = 只发 struct/union/enum 定义。它们的成员可能**按值**内嵌 helper
+ *             结构体（`struct Holder { int[:] s; };` → `struct c6_slice_i32 s;`），
+ *             所以必须排在 helper 之后。
+ *   phase 2 = 两趟合一起发（保持原顺序，给不需要拆分的调用方）。
+ * 去重：传 p 走跨 unit 集合（单文件模式），p=0 走同 unit 集合（逐文件模式）。 */
+static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p, int phase)
 {
     AstDecl *d = 0;
 
@@ -6736,7 +6966,11 @@ static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p)
         if (d->kind != AD_TYPEDEF && d->kind != AD_STRUCT
             && d->kind != AD_UNION && d->kind != AD_ENUM)
             continue;
-        if (p && em_type_dup_program(p, u, d))
+        if (phase == 0 && d->kind != AD_TYPEDEF)
+            continue;
+        if (phase == 1 && d->kind == AD_TYPEDEF)
+            continue;
+        if (p ? em_type_dup_program(p, u, d) : em_type_dup_unit(u, d))
             continue;
         em_type_def_decl(self, d);
     }
@@ -7413,12 +7647,18 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
         self->file = u->path;
     em_scan_unit(self, u);
     em_preamble(self);
+    /* 次序：接口值类型 → 裸 tag 自动 typedef → 用户 typedef → 自动 helper
+     * （slice/tuple/generic）→ struct/union/enum 定义。helper 的体引用用户
+     * 别名（`struct c6_slice_Row { Row *data; }`），别名必须先成型；而用户
+     * 结构体可能按值内嵌 helper（`struct Holder { int[:] s; }`），所以结构体
+     * 定义必须排在 helper 之后。逐文件模式也要去重（p=0 → 同 unit 集合）。 */
+    em_iface_typedefs(self);
+    em_tag_typedefs(self, u->decls);
+    em_type_defs_unit(self, u, 0, 0);
     em_slice_defs(self);
     em_tuple_defs(self);
     em_gen_defs(self);
-    em_iface_typedefs(self);
-    em_tag_typedefs(self, u->decls);
-    em_type_defs_unit(self, u, 0);
+    em_type_defs_unit(self, u, 0, 1);
     em_iface_vt_types(self);
     em_clos_types(self);
     em_protos_unit(self, u);
@@ -7448,14 +7688,18 @@ static void em_program_all(EmitC *self, AstProgram *p)
         return;
     em_scan_program(self, p);
     em_preamble(self);
-    em_slice_defs(self);
-    em_tuple_defs(self);
-    em_gen_defs(self);
+    /* 次序同 em_unit_all：helper 结构体夹在「用户 typedef」与「聚合定义」之间
+     * ——前者给它提供裸用的别名，后者按值内嵌它。 */
     em_iface_typedefs(self);
     for (u = p->units; u; u = u->next)
         em_tag_typedefs(self, u->decls);
     for (u = p->units; u; u = u->next)
-        em_type_defs_unit(self, u, p);
+        em_type_defs_unit(self, u, p, 0);
+    em_slice_defs(self);
+    em_tuple_defs(self);
+    em_gen_defs(self);
+    for (u = p->units; u; u = u->next)
+        em_type_defs_unit(self, u, p, 1);
     em_iface_vt_types(self);
     em_clos_types(self);
     em_protos_program(self, p);
