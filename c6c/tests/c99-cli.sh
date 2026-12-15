@@ -1081,6 +1081,11 @@ EOF
 # 样本里不写 `const struct mt *p = &g[1]`：发射器现在会丢指针目标的 const
 # （语料那条在 -w 口径下看不出来），严格编译会撞 -Wdiscarded-qualifiers，
 # 那是另一批要还的债，不该混进这条次序用例里。
+# 2025-12 更新：这条债还掉了一半——发射器侧不再丢限定符（`const void *` 的
+# const 挂在 AT_VOID 上，以前 void 分支不调 em_quals；见 gate_constvoid）。
+# 剩下的 `const struct mt *` 仍是 parse 侧丢的：ps_typespec 的 KW_STRUCT/
+# KW_UNION/KW_ENUM 分支没把 qflags 施加到类型节点上，AST 里根本没有 const，
+# 发射器无从打印，所以本条样本继续避开这个写法。
 gate_case gate_arrtag <<'EOF'
 #include <stdio.h>
 struct mt {
@@ -1099,6 +1104,142 @@ int main(void)
     return 0;
 }
 EOF
+
+# ---- 16. 类型保真 / 按需头文件可见性（严格口径 cc -std=c99 -pedantic
+# -Wall -Wextra -Werror）----
+# 这批钉的是「发射器不许把类型发糊」：指针目标类型的 const、64 位整数的
+# printf 长度类、整型常量表达式里的 __builtin_constant_p、POSIX 符号的
+# 可见性。样本自足，不依赖语料。
+
+# host_headers / strnlen 类：语料直接用 ssize_t 与 strnlen。源里的
+# `#include` 被 CLI 重发在生成体之前，我们的 feature 宏来不及作用到它们，
+# 靠发射器 preamble 里的「按需可见性块」（em_vis_tab）补上。
+gate_case gate_vis <<'EOF'
+#include <string.h>
+#include <stdio.h>
+static ssize_t my_nlen(const char *s, size_t cap)
+{
+    return (ssize_t)strnlen(s, cap);
+}
+int main(void)
+{
+    ssize_t a = my_nlen("hello", 8);
+    ssize_t b = my_nlen("hello", 3);
+    printf("vis=%d %d\n", (int)a, (int)b);
+    return 0;
+}
+EOF
+
+# arith_conv / signed_load / realworld 类：AST 的 AT_INT 只有位宽，`long` 与
+# `long long` 同形，64 位一律发 int64_t（= long），而宿主编译器的 -Wformat 按
+# 类型名匹配 `%lld`。发射器按格式串给实参补宽度不变的强转。
+gate_case gate_llfmt <<'EOF'
+#include <stdio.h>
+static long gl;
+static long long gll;
+static unsigned long long gull;
+int main(void)
+{
+    char buf[64];
+    gl = 1234567890123L;
+    gll = -9876543210123LL;
+    gull = 18446744073709551615ULL;
+    printf("ll=%lld %llu %llx l=%ld u=%lu\n", gll, gull, gull, gl, (unsigned long)gl);
+    snprintf(buf, sizeof buf, "n=%lld", gll);
+    printf("sn=%s\n", buf);
+    return (int)(gll != 0);
+}
+EOF
+
+# addr_of_global 类：`const void *` 参数的 const 挂在 AT_VOID 上，以前
+# em_type_decl 的 void 分支不调 em_quals，发成 `void *a` 之后把它当比较函数
+# 交给 qsort 就是 -Wincompatible-pointer-types（半条语义都变了）。
+gate_case gate_constvoid <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+static int cmpi(const void *a, const void *b)
+{
+    int x = *(const int *)a;
+    int y = *(const int *)b;
+    return x - y;
+}
+int main(void)
+{
+    int v[3];
+    v[0] = 3;
+    v[1] = 1;
+    v[2] = 2;
+    qsort(v, 3, sizeof v[0], cmpi);
+    printf("cv=%d %d %d\n", v[0], v[1], v[2]);
+    return 0;
+}
+EOF
+
+# const_builtin 类：数组维是整型常量表达式。发射器平时会把
+# `__builtin_constant_p(x)` 折成 1/0（statement 里必须折，否则 -O1 的 GCC
+# 自己折出别的值，见 tests/c/const_builtin.c:47），但在 ICE 上下文里折完
+# 剩下的 `1 ? A : B` 会让 GCC 因为未选中支的函数调用把维度判成 VLA，
+# `static int arr[ilog2(16) + 1]` 直接编不过——所以 ICE 里原样发给宿主。
+gate_case gate_ice <<'EOF'
+#include <stdio.h>
+static int __ilog2_u64(unsigned long n)
+{
+    return n < 1 ? 0 : 8 * (int)sizeof(long) - (int)__builtin_clzll(n) - 1;
+}
+#define ilog2(n) \
+    (__builtin_constant_p(n) ? ((n) < 2 ? 0 : 63 - (int)__builtin_clzll(n)) : __ilog2_u64(n))
+static int arr[ilog2(16) + 1];
+int main(void)
+{
+    printf("ice=%d %d\n", (int)(sizeof arr / sizeof arr[0]), ilog2(1024));
+    return 0;
+}
+EOF
+
+# is_constexpr 类（sizeof 的目标类型）：`long double` 以前发成 double，
+# sizeof 与 varargs 的实参类型一起退化。这条的比较基准是**宿主 cc 编译原
+# 文件**，不是 native——旧后端同样把 long double 降级成 double（sizeof 8 vs
+# 16），拿 native 当基准会把这个缺陷钉成期望值，所以单独一条。
+name=ldbl
+f="$W/g_$name.c"
+cat >"$f" <<'EOF'
+#include <stdio.h>
+static long double gl;
+static void show(long double x, double y)
+{
+    printf("ld=%.4Lf d=%.4f sz=%d\n", x, y, (int)sizeof gl);
+}
+int main(void)
+{
+    long double v = 1.0L / 3.0L;
+    show(v, 2.5);
+    return 0;
+}
+EOF
+"$CC" -std=c99 -O1 -o "$W/bin/${name}_host" "$f" >"$W/g_$name.host.err" 2>&1
+if [ $? != 0 ]; then
+    bad "类型保真 $name 宿主 cc 编不过原文件" "$(head -1 "$W/g_$name.host.err")"
+else
+    "$W/bin/${name}_host" >"$W/g_$name.host.out" 2>&1
+    "$C6C99" --emit-c99 --single-c --c99-runtime=inline -o "$W/g_$name.99.c" "$f" \
+        >"$W/g_$name.em.out" 2>"$W/g_$name.em.err"
+    rc=$?
+    if [ "$rc" != 0 ] || [ ! -s "$W/g_$name.99.c" ]; then
+        bad "类型保真 $name 发射" "rc=$rc $(head -1 "$W/g_$name.em.err")"
+    elif ! grep -q 'long double' "$W/g_$name.99.c"; then
+        bad "类型保真 $name long double 退化" "产物里没有 long double"
+    elif ! strict_cc "$W/bin/${name}_99" "$W/g_$name.99.c"; then
+        bad "类型保真 $name 产物严格 cc 编不过" "$(head -2 "$W/cc.err")"
+    else
+        "$W/bin/${name}_99" >"$W/g_$name.99.out" 2>&1
+        if cmp -s "$W/g_$name.99.out" "$W/g_$name.host.out"; then
+            ok "类型保真 $name 产物=宿主 cc（$(tr '\n' '|' < "$W/g_$name.99.out")）"
+        else
+            bad "类型保真 $name 与宿主 cc 不一致" \
+                "c99=$(head -1 "$W/g_$name.99.out") host=$(head -1 "$W/g_$name.host.out")"
+        fi
+    fi
+fi
 
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
