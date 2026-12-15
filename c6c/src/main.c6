@@ -1464,7 +1464,7 @@ for (i = 1; i < argc; i++) {
             diag_error_plain("-run 不能和 --scan/-fsyntax-only/-E/-c 一起用");
             return -1;
         }
-        if (c99_mode() || llvm_mode()) {
+        if (emit_mode() & (EM_C99 | EM_LLVM)) {
             diag_error_plain("-run 只支持 native 后端（--emit-c / --emit-llvm 要先落盘）");
             return -1;
         }
@@ -1482,7 +1482,7 @@ for (i = 1; i < argc; i++) {
             diag_error_plain("-test 不能和 --scan/-fsyntax-only/-E/-c 一起用");
             return -1;
         }
-        if (c99_mode() || llvm_mode()) {
+        if (emit_mode() & (EM_C99 | EM_LLVM)) {
             diag_error_plain("-test 只支持 native 后端（--emit-c / --emit-llvm 要先落盘）");
             return -1;
         }
@@ -1518,7 +1518,7 @@ for (i = 1; i < argc; i++) {
                          "（多文件请分别 -c 各自出头）");
         return -1;
     }
-    if (O.emit_header && (c99_mode() || llvm_mode() || ctu_mode())) {
+    if (O.emit_header && (emit_mode() & (EM_C99 | EM_LLVM | EM_CTU))) {
         /* 头的名字要按 .o 里的实际符号写：C99/LLVM/CTU 后端的符号规则不同
          * （c6_ 前缀、per-TU 改名），混用会生成一个链接不上的头。 */
         diag_error_plain("-emit-header 只支持 native 目标文件"
@@ -1541,7 +1541,7 @@ for (i = 1; i < argc; i++) {
      * 在 wasm 宿主里跑，所以这几种组合直接拒绝，别静默产出半成品。
      * 例外是 `-test`：它退化成"只写模块"（见下），报告由模块自己打。 */
     if (O.target_wasm) {
-        if (c99_mode() || llvm_mode() || ctu_mode()) {
+        if (emit_mode() & (EM_C99 | EM_LLVM | EM_CTU)) {
             diag_error_plain("--target=wasm32 不能和 --emit-c/--emit-llvm/"
                              "--emit-ctu 一起用（wasm32 自己编码二进制）");
             return -1;
@@ -2216,17 +2216,19 @@ int main(int argc, char **argv)
         if (O.out && O.out[0]
             && (c6c_has_trailing_dirsep(O.out) || c6c_is_dir_path(O.out))) {
             const char *ext = NULL;
+            u32 em = 0;
 
             if (c6c_has_trailing_dirsep(O.out) && !c6c_is_dir_path(O.out)) {
                 diag_error_plain("输出目录 '%s' 不存在", O.out);
                 return 2;
             }
             out_is_dir = 1;
-            if (c99_mode())
+            em = emit_mode();
+            if (em & EM_C99)
                 ext = ".c";
-            else if (llvm_mode())
+            else if (em & EM_LLVM)
                 ext = ".ll";
-            else if (wasm_mode())
+            else if (em & EM_WASM)
                 ext = ".c6wasm";
             else if (O.mode == M_OBJ)
                 ext = ".o";
@@ -2327,8 +2329,7 @@ int main(int argc, char **argv)
          * 产出可执行文件的形态开：tcc 的口径是 EXE/DLL/MEMORY，c6c 对应
          * M_EXE / M_RUN / -test（tmp_out）。-c / -S / --emit-c 不建表。 */
         MOD_ERRBASE_CREATE_OK = ((O.mode == M_EXE || O.mode == M_RUN || tmp_out)
-                                 && !c99_mode() && !llvm_mode()
-                                 && !wasm_mode()) ? 1 : 0;
+                                 && !(emit_mode() & (EM_C99 | EM_LLVM | EM_WASM))) ? 1 : 0;
         if (O.nfiles > 1) {
             /* 多 TU：一个源文件 = 一个翻译单元。符号表 / 数据段 / 代码段
              * 整份镜像一份（外部符号按名字互认），文件作用域的 static 按

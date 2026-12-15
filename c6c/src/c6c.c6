@@ -51,6 +51,10 @@ typedef int64_t i64;
  * 的重定位回填），所以两者都必须排在 c99.c6、parse.c6、llvm.c6、obj.c6
  * 之前。 */
 #include "env.c6"
+/* emitmode.c6：唯一的发射模式查询口（emit_mode() 的 EM_* 位）。排在 c99.c6
+ * 之前——c99.c6 的 c99_set_mode()/c99_mode() 是它的写入方与视图；也排在
+ * parse.c6 / llvm.c6 / main.c6 这些消费方之前。 */
+#include "emitmode.c6"
 #include "datareloc.c6"
 #include "c99.c6"
 #include "lex.c6"

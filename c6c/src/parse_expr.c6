@@ -2922,7 +2922,7 @@ static u32 sret_slot(u32 ret_ty)
     if (!ret_ty || (!ty_is_agg(ret_ty) && !ty_is_wide(ret_ty))
         || ty_size(ret_ty) == 0)
         return 0;
-    if (!C99_MODE)
+    if (!(emit_mode() & EM_C99))
         return 0;
     addr = irfn_vreg(&FN);
     irfn_push(&FN, IR_ADDR, IRT_PTR, addr, 0, 0, 0,
@@ -2993,7 +2993,7 @@ static u32 call_emit_sym(Sym *fs)
  * 拿到聚合返回值的每个调用点都立刻搬进调用方自己的临时量。 */
 static u32 keep_agg_ret(u32 dst)
 {
-    if (!C99_MODE && ty_is_agg(GEN_TY) && ty_size(GEN_TY) > 0) {
+    if (!(emit_mode() & EM_C99) && ty_is_agg(GEN_TY) && ty_size(GEN_TY) > 0) {
         u32 tv = irfn_vreg(&FN);
 
         irfn_push(&FN, IR_ADDR, IRT_PTR, tv, 0, 0, 0,

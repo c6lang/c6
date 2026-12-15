@@ -2516,7 +2516,7 @@ static int pa_rt_ondemand_on(void)
         return 0;
     if (PA_RT_OVERRIDE)                         /* embed 库形态：符号按名字探 */
         return 0;
-    if (C99_MODE || llvm_mode() || wasm_mode() || aso_on())
+    if (emit_mode() & (EM_C99 | EM_LLVM | EM_WASM | EM_ASM))
         return 0;
     return 1;
 }
@@ -2856,7 +2856,7 @@ static int pa_setup(const char *out)
     PA_MAIN = NULL;
     scope_enter();
     PP_SKIP_NL = 1;
-    if (c99_mode()) {
+    if (emit_mode() & EM_C99) {
         C99_OUT = fopen(out, "w");
 
         if (!C99_OUT) {
@@ -3097,7 +3097,7 @@ static int pa_finish(const char *out)
     }
     if (PA_SYNTAX_ONLY)
         return 0;               /* -fsyntax-only：前端跑完就算过 */
-    if (c99_mode()) {
+    if (emit_mode() & EM_C99) {
         FILE *cf = C99_OUT;
         char mn[256] = {0};
         u32 i = 0;
