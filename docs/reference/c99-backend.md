@@ -124,3 +124,190 @@ cmp stage3.o stage4.o                    # 自举不动点
 
 导入的 libc 名字靠「私有标识符 + `__asm__` 标签」绕开宿主头文件；tcc 也支持 asm 标签，
 所以只有 `alias` 属性需要额外那条路。
+
+## 新 C99 后端（c6c99：c6 -> AST -> 可读 C99）
+
+`docs/design/c6-ast-c99-design.md` 的新 AST → 可读 C99 路径由独立工具 `c6c99`
+实现（二进制约定 `c6c/build/c6c99`）。它的人类可读性、体积与运行性能由
+`c6c/bench/c99perf.py` + `c6c/bench/c99-thresholds.json` 守住；旧 `--emit-c`
+（内联运行时、字节数组、1.2 MB C）是这条门禁明确要挡住的回退形态。
+
+### CLI 与输出布局（`c6c99` / `c6c --emit-c99`）
+
+新后端的 CLI 是 `c6c99`（`examples/c6c99.c6`，二进制约定 `c6c/build/c6c99`，
+由 CMake target `c6c99` 构建）。`c6c --emit-c99 ...` 只是把参数原样 `fork/exec`
+转交给 `c6c99`（查找顺序 `C6_C99`（设了只用它）→ `<c6c 同目录>/c6c99` →
+`build/c6c99` → `c6c99`），不编译、不产 `.o`，退出码透传；找不到时退出 2 并给
+安装提示。
+
+```sh
+# 单文件合并
+./c6c/build/c6c99 --emit-c99 --single-c -o /tmp/one.c c6c/bench/c99/arith.c6
+cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -o /tmp/one /tmp/one.c && /tmp/one
+
+# 逐文件（默认；一个源文件一个 .c）
+./c6c/build/c6c99 --emit-c99 -o /tmp/c99out/ c6c/bench/c99/arith.c6 c6c/bench/c99/array.c6
+
+# c6c 入口等价
+./c6c/build/c6c --emit-c99 --single-c -o /tmp/one.c c6c/bench/c99/arith.c6
+```
+
+选项：`--emit-c99`（可省略，默认就是新后端）、`--single-c`（别名
+`--emit-c99-single`）、`-o FILE|DIR`、`-I DIR`（可重复，传给预处理/头搜索）、
+`--line-markers`（`EmitOpts.line_markers=1`，额外发 `#line N "path"`）、
+`--c99-runtime=shared|inline|none`（c6 运行时按需落法：切片边界、错误槽
+`c6_err_*`、格式化 `c6_fmt_*`；缺省 AUTO：单文件内联、逐文件共享，纯 C 子集不发）、`--no-bounds`（切片下标/区间不发边界检查 helper）、
+`--dump-ast`（打印每个 unit 的 `ast_dump` 后退出 0）、`--check`（只解析+语义
+检查，不写 `.c`）、`-h/--help`。未知选项 / 缺参数 / 无输入 / `--c99-runtime` 非法取值
+退出 2。
+
+逐文件输出布局（设计 §6.1）：
+
+- 有 `module a.b;` → `<dir>/a/b.c`；
+- 无 `module` → 保留输入相对路径 `foo/bar.c6 -> <dir>/foo/bar.c`；
+- 绝对路径 / 越出 cwd → `<dir>/<basename>.c`；
+- 映射出的子目录自动 `mkdir -p`；`-o` 根目录不存在时也会按 `mkdir -p` 创建，
+  创建失败退出 2；
+- 不给 `-o` → 当前目录 `<basename>.c`；单文件模式不给 `-o` 写 `a.c`；
+- 单输入 + `-o out.c`（逐文件模式）写该文件；多输入 + `-o out.c` 且没有
+  `--single-c` 退出 2（提示用 `-o <dir>/` 或 `--single-c`）；`--single-c` +
+  `-o <dir>/` 退出 2；两个输入映射同一输出路径退出 2 并报出两个输入；
+- 单文件模式所有输入中至多一个 `main`，多个退出 1。
+
+流程与错误口径：读源文件 → 若含预处理行则调用 `std.analysis.pp`（引号 include
+按当前目录/`-I` 预读进虚拟文件表，系统头 opaque，解析诊断用 `pp_locate` 反查
+原文件行号；展开后仍保留的系统 `#include` 行会原样放到生成 `.c` 顶部）→
+`parse_program_file(&a, path, src)` → `Program.ast/unit` → 逐文件
+`emitc_open/emitc_unit/emitc_finish` 或单文件 `emitc_program`。所有输入先全部
+解析并发射到内存，任何解析/发射错误都退出 1 且**一个输出文件都不写**；写文件
+失败退出 1。不产生 `.o` 或临时文件。
+
+已知限制：阶段 E 当前已落地常见 c6 扩展——切片 `T[:]`（数组隐式退化、
+`s.data`/`s.len`、下标/区间 `s[i]`/`s[lo:hi]`、作形参/返回值）、`foreach`
+数组/切片迭代（区间 `foreach` 本已降级为 C `for`）、规范形态的方法（顶层函数
+首参为接收者，点调用 `x.m()`/`p->m()` mangle 成 `T_m`）；元组 `(T1,T2)` 落成
+`struct c6_tuple_<tag> { T0 __c6_t0; ... }`，支持元组字面量 `(T1,T2){...}`、
+`return {a,b}`、`(int q,int r)=f()` 解构（`_` 丢弃、已有变量赋值）、常量下标
+`t[0]`；`defer`/`errdefer` 降级为块尾 LIFO 清理，直线路径、早退、`return`、
+`break`/`continue`/`goto` 都执行对应清理，`errdefer` 只在错误路径执行，清理体内
+`iserr()`/`err()` 折成当前路径；`T!error` 返回普通类型 + 线程局部错误槽，
+`return err(id,msg)` 设槽并执行清理，`try` 提升为 clear + 调用 + iserr 检查并
+传播，`catch e { ... }` 读槽并运行处理块，`iserr()` 查槽；f-string/`@f-string`
+逐 part 求值并调用 `c6_fmt_*`（`c6_fmt_begin/text/str/slice/int/uint/bool/char/
+ptr/dbl/end[_dup]`），支持 `{expr}` 与宽度/对齐/精度/进制格式说明；简单泛型
+struct 单态化 `struct Vec@T` → `struct Vec_int`/`Vec_char`/`Vec_double`，实例
+按需生成并去重（与已有类型名冲突时加 `_gN` 后缀）。
+
+接口与闭包：接口 `interface I { ... }` 落成两指针值
+`typedef struct I { void *obj; const struct I_vt *vt; } I;`，对用到的
+`(接口, 结构体)` 对生成静态 vtable（`c6_vt_<I>_<S>`）与 `static inline` 包装
+方法（按实现函数首参绑定接收者，支持指针/值接收者与同名方法）；在变量初始化、
+赋值、函数实参、`return`、`(I)c` 强转与 `&c` 处插入结构体→接口转换，方法调用
+`s.m(args)` 降为 `((s).vt->m)((s).obj, args)`；接口方法可返回 `T!error`
+（`try`/`catch` 与错误槽 runtime 复用普通可失败函数路径）。闭包
+`closure RET(params)` 映射为单指针 `void *`（`sizeof` 与 `void *` 相同）；
+无捕获/捕获字面量 `AE_FN_LIT` 生成 `struct c6_cenv_N`（`struct c6_closig_N head`
+加捕获字段）、`c6_fn_N` 与 `c6_cenv_N` 堆拷贝，调用发
+`((struct c6_closig_N *)(f))->code(f, args)`；支持标量/结构体/切片捕获（含每个
+闭包实例的状态副本、返回闭包、`defer` 清理、struct 返回值闭包、推断声明
+`f = int(){...};`），函数指针转闭包生成 `struct c6_cwrap_N` + 跳板 thunk +
+`c6_clos_new` 包装；数组捕获只允许 `sizeof(a)`（按数组类型发 `sizeof`，不落
+env 字段）。闭包变参、可失败闭包、托管 `@T`/`own`/`weak`/`shared` 捕获、嵌套
+闭包、非 `sizeof` 的数组捕获以及超过 16 个捕获按 `em_todo` 显式报未支持并计入
+`emitc_errors`，不输出错误语义 C。
+
+仍未支持（按未支持节点报 `emitc_errors` 并退出 1）：函数模板 `|T|`（当前
+parse 阶段即拒绝）、嵌套/依赖型复杂泛型与泛型函数、`async`/`await`、迭代器
+`foreach`、结构体内联方法、`@T`/GC（含托管捕获闭包）、变参/可失败/嵌套闭包、
+嵌套元组类型 `((int,int),int)`、`u[0][1]` 与 `t.__c6_t0` 直接成员名、
+`try`/`catch` 出现在 `for` 头等非表达式位置。`test` 块默认不输出；`#define` 由
+预处理展开后不进生成 C；不生成每模块 `.h`。
+
+切片边界检查与 `c6rt` 运行时：默认对 `s[i]` 发 `c6_slice_at(len, i)`、对区间
+`s[lo:hi]` 发 `c6_slice_span(len, lo, hi)`（越界打印并 `abort`）。错误槽
+（`c6_err_set/iserr/clear/take/peek/catch_fallthrough`）和 f-string 构造器
+（`c6_fmt_*`）同样按需进入运行时；`emitc_runtime_flags` 以位掩码 1=slice、
+2=err、4=fstr 告知 CLI，`c6rt.h`/`c6rt.c` 只声明/实现实际用到的组。运行时随
+`--c99-runtime=MODE` 决定落法：`shared`（逐文件默认）生成 `.c` 里 `#include
+"c6rt.h"`，CLI 另把 `c6rt.h` + `c6rt.c` 写到输出根目录一次；`inline`（单文件默认）
+把用到的 `static inline` helper 直接内联进同一个自包含 `.c`；`none` 不发任何
+helper（使用切片边界/错误槽/f-string 的代码需自带实现）。`--no-bounds` 只让
+下标/区间不发边界 helper（纯 C 子集与只含 err/fstr 的语料同样不触发 slice 组）。
+
+### 语料与 CLI 约定
+
+- 语料在 `c6c/bench/c99/*.c6`：纯 C 子集的 `arith` / `array` / `calls` / `structs` /
+  `branch`，加上扩展语料 `slice`（切片退化 + 边界检查下标）、`foreach`（数组/切片
+  迭代）、`methods`（值/指针接收者方法）、`tuple`（元组返回/解构/字面量/下标）、
+  `defer`（defer/errdefer/err/try/catch 热循环）、`iface`（接口转换 + vtable 分派
+  热循环）、`closure`（捕获式/无捕获闭包调用热循环）；所有局部变量带初始化器
+  （C19），`int main(void)` 返回确定性校验和（0-255）。扩展语料单文件模式内联
+  runtime（自包含），逐文件模式额外发 `c6rt.c`（作为其中一个 `.c` 一起严格 `-c`
+  编译）。
+- `c6c/tests/c99-ext.sh`（CMake target `c99ext`）现有 25 项：`slice`/`foreach`/
+  `methods`/`tuple`/`defer`/`fstr`/`gen`/`cleanup`/`iface`/`closure` 等语料三向
+  差分、接口/闭包跨 TU 逐文件三向一致、闭包未支持构造（可失败/变参/嵌套/数组非 sizeof/托管捕获）显式报错且不落
+  产物、inline runtime 内容、泛型实例命名、共享 runtime 按需裁剪（err/fstr 不含
+  slice helper）、`--no-bounds`、`--c99-runtime=none` 与非法取值。
+- 单文件模式：`c6c99 --emit-c99 --single-c -o out.c bench.c6`，生成 C 经宿主
+  `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror` 编译+链接后运行。
+- 逐文件模式：`c6c99 --emit-c99 -o outdir/ bench.c6`，检查生成的 `.c` 存在、
+  总字节数与可读性禁忌，并逐个严格 `-c` 编译一次（不计时，单文件模式已测
+  `cc_ms`）。
+
+### 指标与口径
+
+- `native_build_ms` / `native_run_ms`：`c6c -o native bench.c6` 的编译耗时，
+  以及原生可执行文件跑 `--runs` 次取最快（先 warmup 一次，不计时）。
+- `emit_ms` / `emit_rss_mb`：`c6c99` 发射耗时与峰值 RSS（best-of-N，`os.wait4`
+  的 `ru_maxrss`，每个子进程独立）。
+- `cc_ms`：宿主 cc 严格编译+链接单文件生成 C 的耗时（best-of-N）。
+- `c99_run_ms`：生成的可执行文件跑 `--runs` 次取最快；与原生比较退出码和 stdout。
+- `run_ratio = c99_run_ms / max(native_run_ms, 1)`；`native_run_ms < min_abs_ms`
+  时改用绝对差 `c99_run_ms <= native_run_ms + min_abs_ms`，避免毫秒噪声放大比值。
+- `size_ratio = 生成单文件 C 字节 / 源字节`；逐文件模式另有 `perfile_size_ratio`。
+- `forbidden_hits`：生成 C 中 `R(`、`FR[`、`__c99_`、`__asm__`、`D[`、`c6_ld`/
+  `c6_st`、`c6c_init_data`、`__c6_co_` 的命中数（纯 C 子集应为 0）。
+- `strict_warnings`：宿主 cc 严格编译的告警数（`-Werror` 默认开启，`--allow-warnings`
+  仅供自测）；`total_ms = emit_ms + cc_ms + c99_run_ms`。
+
+### 阈值与命令
+
+阈值文件：`c6c/bench/c99-thresholds.json`（带 note 说明）。默认门槛：
+`run_ratio_max=1.5`、`min_abs_ms=5`、`cc_ms_max=2000`、`emit_ms_max=1000`、
+`emit_rss_mb_max=256`、`size_ratio_max=8`、`perfile_size_ratio_max=8`、
+`forbidden_hits_max=0`、`strict_warnings_max=0`。
+
+```sh
+# 直接跑（默认 both 模式；缺工具/门槛超限的退出码见下）
+python3 c6c/bench/c99perf.py --assert
+python3 c6c/bench/c99perf.py --mode single --filter arith --json /tmp/c99perf.json --assert
+
+# 薄封装（自动定位仓库根，默认 C6C99=c6c/build/c6c99、C6C=c6c/build/c6c）
+c6c/tests/c99-perf.sh
+
+# CMake / CTest
+cmake --build build --target c99perf
+cmake --build build --target check-all-perf     # 全量验收 + 性能门禁
+ctest --test-dir build -L perf                  # c6c-bench + c6c-c99perf
+ctest --test-dir build -LE perf                 # 常规回归排除性能门禁
+```
+
+退出码：0 通过；1 `--assert` 下任一门槛超限或行为不一致；2 用法错误或工具
+（`c6c99` / `c6c` / `cc`）缺失。`c99perf` 不在 `fast` / `check-all-c6c` 里，
+只进 `check-all-perf` 与 CTest `perf` 标签；CMake target `c99perf` 已挂
+`DEPENDS c6c99`（`c6c99` 随默认构建编到 `c6c/build/c6c99`，安装时与 c6c 同目录）。
+CLI 回归是 `cmake --build build --target c99cli`（`c6c/tests/c99-cli.sh`，36 项），
+已接入 `fast` / `check-all-c6c`。
+
+### 加 bench / 调阈值
+
+- 加 bench：在 `c6c/bench/c99/` 放一个纯 C 子集 `.c6`（15–40 行，所有局部变量
+  必须带初始化器，避免有符号溢出等 UB，`int main(void)` 返回 0–255 校验和或
+  固定输出；native 耗时做到 ≥30 ms，最好 50–300 ms）。脚本按文件名自动发现，
+  不需要改 CMake。
+- 调阈值：只改 `c6c/bench/c99-thresholds.json` 的数值，并在对应 `*_note` 写明
+  实测基线与放宽/收紧理由；不要把 `forbidden_hits_max` / `strict_warnings_max`
+  当成临时放水口，它们对应设计文档 §4.2 的 R1/R5。
+- 自测脚本本身：可写临时 shim 模拟 `c6c99`（把纯 C 子集原样 `cat` 成 `.c`），
+  用 `--allow-warnings` 与临时阈值文件验证超限判定；不要改正式阈值。

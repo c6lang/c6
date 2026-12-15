@@ -79,16 +79,26 @@ c6c 的类型系统只把 `const` 记在**对象**上（`int *const p`），基�
 | `-errbase-file=FILE` | 指定别的钉号表（必须存在，否则报 C128） |
 | `-no-errbase` | 完全不读钉号表（自动号段照旧） |
 | `-Wgeneric-depth` / `-Wno-generic-depth` | 泛型实例嵌套深度告警（默认开） |
-| `--ub FILE|DIR...`（别名 `-fub`） | 不编译，直接把源码交给 UB 检查器 `stdub`（第八十四批）；给目录会递归扫里面所有 `*.c6`：`--ub -W` 走安全门模式、`--ub -S` 走健全模式；找不到 `stdub` 时用 `C6_STDUB=/path` 指定。详见 [ubcheck.md](../ubcheck.md) |
+| `--ub FILE|DIR...`（别名 `-fub`） | 不编译、不产 `.o` 的 UB 检查：把参数原样转交随 c6c 构建/安装的完整 `stdub`（16 类检查：`UB-DIV0`/`UB-INTMIN`/`UB-OVFL`/`UB-SHIFT`/`UB-OOB`/`UB-NULL`/`UB-UAF`/`UB-DFREE`/`UB-ESCAPE`/`UB-UNINIT`/`UB-VLA`/`UB-OVERLAP`/`UB-NULLARG`/`UB-BADFREE`/`UB-RACE`/`UB-UNAUDITED`），目录递归扫 `*.c6`；`-W` 安全门（「可能」与「没看懂」算失败）、`-S` 健全模式（逐条报 `UB-UNAUDITED`，`/// c6ub-proven` 可压）、`-q` 只留「一定」、`-n N` 限条数、`-h` 帮助，支持 `/// c6ub-ignore [UB-XXX]`。查找顺序 `C6_STDUB`（设了只用它）→ `./build/stdub` → `./stdub` → `<c6c 同目录>/stdub`；默认构建/安装都带 stdub，退出码 0/1/2 原样返回。详见 [ubcheck.md](../ubcheck.md) |
 
 ### 后端选择
 
 | 选项 | 作用 |
 |---|---|
 | `--emit-c` | c6c：选 C99 输出后端，写 `.c` 源文件（[c99-backend.md](c99-backend.md)） |
+| `--emit-c99` | c6c：转交新 C99 后端 `c6c99`（c6 -> AST -> 可读 C99；默认逐文件，`--single-c` 合并，`-o`/`-I`/`--line-markers`/`--c99-runtime`/`--no-bounds`/`--dump-ast`/`--check`）；不编译、不产 `.o`；查找 `C6_C99`（设了只用它）→ `<c6c 同目录>/c6c99` → `build/c6c99` → `c6c99`，退出码透传；找不到退出 2。选项与输出布局见 [c99-backend.md](c99-backend.md) |
 | `-c99` / `-o *.c` / `-o <目录>` / `-o <路径>/` | tcc 形态：选 C 后端；`-o <目录>` 给每个输入 TU 一个 `<目录>/<输入>.c` |
 | `--emit-llvm` | 两边都有：输出 LLVM IR（c6c 见 [c6c/README.md](../../c6c/README.md)，tcc 见 [llvm-backend.md](llvm-backend.md)） |
 | `--target=TRIPLE`（或 `-target=`）/ `-cc <编译器>` / `--print-targets` | tcc 形态：交叉目标，IR 交给 `clang`（[llvm-backend.md](llvm-backend.md)）；c6c 只有 `--target=aarch64 -S`（aarch64 汇编文本） |
+
+`c6c99` 直接调用时的选项与 `c6c --emit-c99` 透传后一致：`--emit-c99`（可省略）、
+`--single-c`（别名 `--emit-c99-single`）、`-o FILE|DIR`、`-I DIR`（可重复）、
+`--line-markers`、`--c99-runtime=shared|inline|none`（切片 c6 运行时落法，缺省单文件
+内联/逐文件共享）、`--no-bounds`（切片下标/区间不发边界检查）、`--dump-ast`、
+`--check`、`-h/--help`；退出码 0 成功 / 1 源码或
+发射或写文件错误 / 2 用法错误（含 `--c99-runtime` 非法取值）。逐文件布局：`module a.b` -> `<dir>/a/b.c`，无
+module 保留输入相对路径，绝对路径或越出 cwd 用 `<dir>/<basename>.c`；不给 `-o`
+写当前目录 `<basename>.c`（单文件模式 `a.c`）。
 
 ### 常用选项（默认 c6c；部分仅 tcc 形态）
 

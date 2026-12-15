@@ -1,0 +1,3809 @@
+/* std/analysis/pp：c6 预处理器与宏展开器（零堆分配，纯 Arena）。
+ *
+ *     import std.analysis.pp;
+ *
+ *     u8 buf[1 << 18] = { 0 };
+ *     Arena a = arena_make(buf, sizeof buf);
+ *     PpOpts o = pp_opts_default();
+ *     PpResult *r = pp_expand(&a, S("main.c6"), S("#define N 3\nint x = N;"),
+ *                              &o, 0);
+ *     if (!r || r->nerr > 0) ...          // 错误位置在 errl/errc
+ *     Str out = r->text;                  // 展开后的源码（Arena 分配）
+ *
+ * 定位：`PpResult.map` 记录输出片段到原始位置的映射，
+ * `pp_locate(r, out_line, out_col, &loc)` 对输出任意行列给出 `PpLoc`：
+ *   file/line/col —— 展开点（宏调用点）所在文件与行列；
+ *   macro         —— 生成该 token 的宏名（非宏展开为空）；
+ *   macro_line    —— 宏定义所在行（非宏展开为 0）；
+ *   def_file      —— 宏定义所在文件（非宏展开为空）。
+ * 宏展开链里取**最内层**产出该 token 的宏；调用点行列始终是最初的调用点。
+ *
+ * 覆盖：
+ * - 预处理指令：`#include "x"` / `#include <x>`、`#define`（对象宏 / 函数宏 /
+ *   变参 `...` 与 `__VA_ARGS__`）、`#undef`、`#if`/`#ifdef`/`#ifndef`/`#elif`/
+ *   `#else`/`#endif`、`#line`（含 GNU `# 123 "file"` 行标记）、`#error`、
+ *   `#pragma once`；行尾 `\` 续行与注释在词法层处理（字符串/字符字面量里的
+ *   `//`/`/*` 不会被当成注释）。
+ * - 宏展开：参数替换、`#` 字符串化、`##` 拼接、`__LINE__`/`__FILE__`、隐藏集
+ *   防环（蓝漆）、函数宏调用跨行、替换结果再扫描、展开次数与输出长度上限。
+ * - c6 角色宏（grammar §6）：`expr`/`stmt`/`ident`/`type`，定义写在文件作用域，
+ *   展开点按角色重放；`expr` 实参自动加括号，宏体局部变量按
+ *   `<宏名>__<变量名>__h<展开号>` 做卫生重命名（`int __local x` 保留原名）。
+ * - `#include <x>` 系统头默认 **opaque**：不展开、不记错，原样保留
+ *   `#include <x>` 一行供 parser/UB 按外部 ABI 建模（`opts.expand_system=1`
+ *   时改为在虚拟文件表里查找）；引号 include 在“当前文件目录 → incdirs →
+ *   虚拟表原名”里查找，找不到按 `opts.missing_include_opaque` 记 nerr 或 opaque。
+ *
+ * 文件表与真实文件系统解耦：测试用 `PpFiles` 虚拟文件表（`pp_files_init` +
+ * `pp_add_file`），核心展开不依赖 fs；真实文件由调用方（如 stdub）预加载或
+ * 后续适配层提供。`#pragma once` 按文件 id 记账；include guard 靠宏状态自然
+ * 生效；include 环由深度上限兜住并记 nerr。
+ *
+ * 设计：
+ * - **两阶段**：阶段一按物理行处理指令/条件编译/角色宏定义，产出扁平 token
+ *   流（保留 NEWLINE 占位与行号）；阶段二用显式 token 栈做宏展开并直接写输出
+ *   文本 + 源码映射。两阶段都不调用 malloc，所有对象从调用方给的 Arena 上
+ *   bump 分配，失败只置 `oom` 并记 nerr，不崩。
+ * - **无全局可变状态**：全部状态在栈上的 `Pp` 里，多个展开互不干扰。
+ * - **只依赖** `std.core.types` / `std.core.mem` / `std.text.str`，不依赖
+ *   lex/parse/ast，因此 parse/ub/stdub 可以反过来依赖本模块而不成环。
+ * - **与 parse·ub 的衔接**：`pp_expand` 的输出就是一份可直接喂给
+ *   `std.analysis.lex` / `parse_program` / `ub` 的源码文本；`pp_locate` 把
+ *   报告里的输出行列反查回原文件（含宏调用点、多文件 include、`#line`）。
+ *   本模块补上 `docs/ubcheck.md` §9 诚实清单第 5 条（不展开宏、预处理和
+ *   `#include`），并用源码映射支撑第 8 条（跨文件/宏展开后的位置归因）。
+ *
+ * 边界与限制：
+ * - 文件注册表上限 `PP_MAX_FILES`（主文件 + 虚拟文件 + `#line` 新名字）；
+ *   函数宏最多 `PP_MAX_PARAMS` 个具名形参（超出记 nerr 并截断）；角色宏局部
+ *   变量最多 `PP_MAX_LOCALS` 个；条件嵌套上限 `PP_MAX_COND`。
+ * - `max_expansions` 超限后停止继续展开宏（记 nerr，其余 token 原样输出）；
+ *   `max_output` 超限后停止写输出（记 nerr，`result->text` 为已写部分）。
+ * - 错误只记行/列（`errl`/`errc` 前 32 条，`nerr` 是总数，`nerrl` 是已记录条数）。
+ * - 不处理 `#include_next`、`__has_include`、`_Pragma` 等扩展；未知指令记 nerr。
+ * - 宏重定义一律记 nerr（新定义生效）；`#undef` 未定义名字不算错。
+ * - 输出保留原始换行与 token 间空白（多余空白压成一个空格），字符串/字符字面量
+ *   原样输出；`keep_line=0` 时被跳过/指令行不再补空行。
+ */
+#include <string.h>
+
+module std.analysis.pp;
+import std.core.types;
+import std.core.mem;
+import std.text.str;
+
+#define S(lit) ((Str){ (char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) } })
+
+enum PpLimits {
+    PP_MAX_FILES = 64,
+    PP_MAX_PARAMS = 16,
+    PP_MAX_LOCALS = 16,
+    PP_MAX_COND = 32,
+    PP_ERR_CAP = 32,
+    PP_MAX_HIDE = 128,
+};
+
+enum PpTokKind {
+    PT_EOF = 0,
+    PT_IDENT,
+    PT_NUM,
+    PT_STR,
+    PT_CHAR,
+    PT_PUNCT,
+    PT_NEWLINE,
+};
+
+enum PpTokFlag {
+    PP_TF_SPACE = 1,
+    PP_TF_BOL = 2,
+    PP_TF_OPAQUE = 4,            /* 原样保留，不再参与宏展开 */
+};
+
+enum PpMacroKind {
+    PP_M_OBJECT = 0,
+    PP_M_FUNC = 1,
+    PP_M_ROLE = 2,
+};
+
+enum PpRole {
+    PP_ROLE_EXPR = 0,
+    PP_ROLE_STMT = 1,
+    PP_ROLE_IDENT = 2,
+    PP_ROLE_TYPE = 3,
+};
+
+struct PpOpts {
+    Str *incdirs;                /* include 搜索目录（可为 0） */
+    int n_incdirs;
+    int max_include_depth;       /* 默认 16 */
+    int max_expansions;          /* 默认 20000 */
+    int max_output;              /* 默认 1 << 20 */
+    int keep_line;               /* 1=保留被跳过/指令行的空行（默认 1） */
+    int expand_system;           /* 1=<x> 也查虚拟表；默认 0（opaque） */
+    int missing_include_opaque;  /* 1=引号 include 找不到保留标记不记错 */
+};
+
+struct PpFile {
+    Str name;
+    Str content;
+};
+
+struct PpFiles {
+    PpFile *v;
+    int n;
+    int cap;
+};
+
+struct PpMacro;
+
+struct PpHide {
+    PpHide *up;
+    PpMacro *m;
+};
+
+struct PpTok {
+    int kind;
+    int flags;                   /* bit0: 前面有空白；bit1: 物理行首 token */
+    int file;                    /* 文件 id（map 用） */
+    int line;                    /* 行号（1 基，已含 #line 调整） */
+    int col;                     /* 列号（1 基，按字节） */
+    PpMacro *macro;              /* 产出该 token 的宏；0=源码原样 */
+    PpHide *hide;                /* 隐藏集（防递归） */
+    Str text;
+};
+
+struct PpMacro {
+    PpMacro *next;
+    Str name;
+    int kind;                    /* PP_M_* */
+    int role;                    /* PP_ROLE_*（PM_ROLE 用） */
+    int variadic;                /* 1=末尾有 ... */
+    int nparams;
+    Str pname[PP_MAX_PARAMS];
+    int prole[PP_MAX_PARAMS];
+    Str vname;                   /* GNU 具名变参 `name...`（可空） */
+    PpTok *body;
+    int nbody;
+    int def_file;
+    int def_line;
+    int def_col;
+    int nloc;
+    Str loc[PP_MAX_LOCALS];
+    int defined;                 /* 0=已 #undef 或旧定义 */
+};
+
+struct PpMap {
+    PpMap *next;
+    int out_off;                 /* 输出字节偏移 */
+    int out_len;
+    int file;                    /* 文件 id */
+    int line;
+    int col;
+    PpMacro *macro;
+};
+
+struct PpLoc {
+    Str file;                    /* 展开点（宏调用点）文件 */
+    int line;
+    int col;
+    int macro_line;              /* 宏定义行（非宏展开 0） */
+    Str macro;                   /* 宏名（非宏展开为空） */
+    Str def_file;                /* 宏定义文件（非宏展开为空） */
+};
+
+struct PpResult {
+    Str text;                    /* 展开后的源码（Arena 分配） */
+    PpMap *map;                  /* 输出 → 原始位置映射链 */
+    int nerr;                    /* 错误总数 */
+    int errl[PP_ERR_CAP];        /* 前 32 处错误行号 */
+    int errc[PP_ERR_CAP];        /* 前 32 处错误列号 */
+    int nerrl;                   /* 已记录的错误条数（<= 32） */
+    int nfiles;                  /* 处理过的文件数（含主文件与 include） */
+    int nexpr;                   /* 求值过的 #if 表达式个数 */
+    int nexpan;                  /* 宏展开次数 */
+    int oom;                     /* Arena 分配失败标志 */
+    PpFile *reg;                 /* 文件注册表副本（pp_locate 用） */
+    int nreg;
+};
+
+struct PpOut {
+    char *buf;
+    int len;
+    int cap;
+};
+
+struct PpCond {
+    int parent;                  /* 外层是否激活 */
+    int active;                  /* 本分支是否激活 */
+    int taken;                   /* 本组条件是否已经命中过 */
+    int has_else;
+    int line;                    /* 起始行（未闭合诊断用） */
+};
+
+struct PpTokBuf {
+    PpTok *v;
+    int n;
+    int cap;
+};
+
+struct PpStack {
+    PpTok *v;
+    int n;
+    int cap;
+};
+
+struct Pp {
+    Arena *a;
+    PpOpts opts;
+    PpFile reg[PP_MAX_FILES];
+    int nreg;
+    int file_once[PP_MAX_FILES];
+    PpMacro *macros;
+    int nmacros;
+    int nerr;
+    int errl[PP_ERR_CAP];
+    int errc[PP_ERR_CAP];
+    int nerrl;
+    int oom;
+    int overflow;
+    int depth;
+    int nfiles;
+    int nexpr;
+    int nexpan;
+    int role_seq;
+    int expand_stopped;
+    PpOut out;
+    PpMap *map;
+    PpMap *map_tail;
+    int out_line;
+    int out_col;
+    int last_kind;
+    int last_char;
+};
+
+/* ---- 前向声明 ---- */
+static void pp_run_stack(Pp *pp, PpStack *st, PpTokBuf *out, int emit);
+static void pp_process_file(Pp *pp, int file_id, PpTokBuf *out);
+static int pp_expand_list(Pp *pp, PpTok *in, int n, PpTok **outv, int *outn);
+static int pp_lex(Str src, int file_id, PpTok *out, int cap);
+static void pp_expand_macro(Pp *pp, PpMacro *m, PpTok *call_tok, PpStack *st,
+                            PpTokBuf *raw, int *aoff, int *alen, int nargs,
+                            PpTok **eargs, int *neargs, int nl);
+
+/* ================= 小工具 ================= */
+
+static Str pp_empty(void)
+{
+    Str s = { (char[:]){ 0, 0 } };
+
+    return s;
+}
+
+static int pp_streq(Str a, Str b)
+{
+    int i = 0;
+
+    if (a.s.len != b.s.len)
+        return 0;
+    for (i = 0; i < a.s.len; i++)
+        if (a.s.data[i] != b.s.data[i])
+            return 0;
+    return 1;
+}
+
+static int pp_streq_c(Str a, const char *z)
+{
+    int n = (int)strlen(z);
+    int i = 0;
+
+    if (a.s.len != n)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (a.s.data[i] != z[i])
+            return 0;
+    return 1;
+}
+
+static int pp_starts_c(Str a, const char *z)
+{
+    int n = (int)strlen(z);
+    int i = 0;
+
+    if (a.s.len < n)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (a.s.data[i] != z[i])
+            return 0;
+    return 1;
+}
+
+static Str pp_slice(Str a, int off, int n)
+{
+    Str r = { (char[:]){ 0, 0 } };
+
+    if (off < 0)
+        off = 0;
+    if (n < 0)
+        n = 0;
+    if (off > a.s.len)
+        off = a.s.len;
+    if (off + n > a.s.len)
+        n = a.s.len - off;
+    r.s = (char[:]){ a.s.data + off, n };
+    return r;
+}
+
+static int pp_is_ident_start(int c)
+{
+    return c == '_' || c == '$' || (c >= 'a' && c <= 'z')
+           || (c >= 'A' && c <= 'Z');
+}
+
+static int pp_is_ident_char(int c)
+{
+    return pp_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static int pp_is_space_char(int c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
+}
+
+/* 把整数写成十进制（不含 NUL），返回写入长度 */
+static int pp_itoa(int v, char *buf, int cap)
+{
+    char tmp[24] = { 0 };
+    int n = 0;
+    int i = 0;
+    u32 u = 0;
+
+    if (cap <= 0)
+        return 0;
+    if (v < 0) {
+        if (cap < 2)
+            return 0;
+        buf[0] = '-';
+        u = (u32)(-(i64)v);
+        n = 1;
+    } else {
+        u = (u32)v;
+    }
+    i = 0;
+    do {
+        tmp[i++] = (char)('0' + (int)(u % 10u));
+        u /= 10u;
+    } while (u > 0u && i < (int)sizeof tmp);
+    while (i > 0 && n < cap - 1)
+        buf[n++] = tmp[--i];
+    return n;
+}
+
+static void *pp_alloc(Pp *pp, int n, int align)
+{
+    void *p = 0;
+
+    if (pp->oom)
+        return 0;
+    if (n <= 0)
+        n = 1;
+    p = pp->a->alloc(n, align);
+    if (!p) {
+        pp->oom = 1;
+        pp->nerr++;
+    }
+    return p;
+}
+
+static void pp_err(Pp *pp, int line, int col)
+{
+    if (pp->nerrl < PP_ERR_CAP) {
+        pp->errl[pp->nerrl] = line;
+        pp->errc[pp->nerrl] = col;
+        pp->nerrl++;
+    }
+    pp->nerr++;
+}
+
+/* 从 Arena 复制一段字节并补 NUL（返回 Str 视图） */
+static Str pp_copy_str(Pp *pp, Str s)
+{
+    char *p = 0;
+    Str r = { (char[:]){ 0, 0 } };
+
+    p = (char *)pp_alloc(pp, s.s.len + 1, 1);
+    if (!p)
+        return r;
+    if (s.s.len > 0)
+        memcpy(p, s.s.data, (usize)s.s.len);
+    p[s.s.len] = 0;
+    r.s = (char[:]){ p, s.s.len };
+    return r;
+}
+
+/* 拼接两个 Str 到 Arena */
+static Str pp_concat2(Pp *pp, Str a, Str b)
+{
+    char *p = 0;
+    Str r = { (char[:]){ 0, 0 } };
+
+    p = (char *)pp_alloc(pp, a.s.len + b.s.len + 1, 1);
+    if (!p)
+        return r;
+    if (a.s.len > 0)
+        memcpy(p, a.s.data, (usize)a.s.len);
+    if (b.s.len > 0)
+        memcpy(p + a.s.len, b.s.data, (usize)b.s.len);
+    p[a.s.len + b.s.len] = 0;
+    r.s = (char[:]){ p, a.s.len + b.s.len };
+    return r;
+}
+
+static int pp_tok_is(PpTok *t, const char *z)
+{
+    return t->kind != PT_NEWLINE && pp_streq_c(t->text, z);
+}
+
+static int pp_tok_space(PpTok *t) { return t->flags & 1; }
+static int pp_tok_bol(PpTok *t) { return (t->flags >> 1) & 1; }
+
+static PpTok pp_tok_make(Pp *pp, int kind, Str text, int file, int line,
+                         int col, int space)
+{
+    PpTok t = { kind, space ? 1 : 0, file, line, col, 0, 0, text };
+
+    (void)pp;
+    return t;
+}
+
+static PpTok pp_tok_syn(Pp *pp, int kind, Str text, PpTok *at)
+{
+    PpTok t = { kind, 0, at ? at->file : 0, at ? at->line : 0,
+                at ? at->col : 0, at ? at->macro : 0, at ? at->hide : 0, text };
+
+    (void)pp;
+    return t;
+}
+
+/* 字符串字面量：把原文包上引号并转义（# 用） */
+static Str pp_quote_tok_text(Pp *pp, Str raw)
+{
+    char *p = 0;
+    int i = 0;
+    int n = 2;
+    int w = 0;
+    Str r = { (char[:]){ 0, 0 } };
+
+    for (i = 0; i < raw.s.len; i++) {
+        char c = raw.s.data[i];
+        n += (c == '"' || c == '\\') ? 2 : 1;
+    }
+    p = (char *)pp_alloc(pp, n + 1, 1);
+    if (!p)
+        return r;
+    p[w++] = '"';
+    for (i = 0; i < raw.s.len; i++) {
+        char c = raw.s.data[i];
+        if (c == '"' || c == '\\')
+            p[w++] = '\\';
+        p[w++] = c;
+    }
+    p[w++] = '"';
+    p[w] = 0;
+    r.s = (char[:]){ p, w };
+    return r;
+}
+
+/* ================= 输出缓冲与源码映射 ================= */
+
+static int pp_out_need(Pp *pp, int n)
+{
+    int need = 0;
+    int ncap = 0;
+    char *nb = 0;
+
+    if (pp->overflow || pp->oom)
+        return 0;
+    if (n < 0)
+        return 0;
+    need = pp->out.len + n;
+    if (pp->opts.max_output > 0 && need > pp->opts.max_output) {
+        pp->overflow = 1;
+        pp_err(pp, pp->out_line, pp->out_col);
+        return 0;
+    }
+    if (need <= pp->out.cap)
+        return 1;
+    ncap = pp->out.cap > 0 ? pp->out.cap : 256;
+    while (ncap < need)
+        ncap *= 2;
+    nb = (char *)pp_alloc(pp, ncap, 1);
+    if (!nb)
+        return 0;
+    if (pp->out.len > 0 && pp->out.buf)
+        memcpy(nb, pp->out.buf, (usize)pp->out.len);
+    pp->out.buf = nb;
+    pp->out.cap = ncap;
+    return 1;
+}
+
+static void pp_out_byte(Pp *pp, char c)
+{
+    if (!pp_out_need(pp, 1))
+        return;
+    pp->out.buf[pp->out.len++] = c;
+}
+
+static void pp_map_add(Pp *pp, int off, int len, PpTok *t)
+{
+    PpMap *m = 0;
+    PpMap *tail = pp->map_tail;
+
+    if (len <= 0)
+        return;
+    /* 合并同源且列号连续的片段，普通源码一行一条映射 */
+    if (tail && tail->macro == t->macro && tail->file == t->file
+        && tail->line == t->line && tail->col + (off - tail->out_off) == t->col) {
+        tail->out_len = (off + len) - tail->out_off;
+        return;
+    }
+    m = (PpMap *)pp_alloc(pp, (int)sizeof(PpMap), 8);
+    if (!m)
+        return;
+    m->next = 0;
+    m->out_off = off;
+    m->out_len = len;
+    m->file = t->file;
+    m->line = t->line;
+    m->col = t->col;
+    m->macro = t->macro;
+    if (tail)
+        tail->next = m;
+    else
+        pp->map = m;
+    pp->map_tail = m;
+}
+
+static const char *pp_punct3[] = { "<<=", ">>=", "...", 0 };
+static const char *pp_punct2[] = {
+    "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::", "##", 0
+};
+static const char *pp_punct1 = "+-*/%&|^~!<>=?:;,.()[]{}#@";
+
+/* 两个标点字符相连会不会拼成更长的标点 token？ */
+static int pp_pair_is_punct(int a, int b)
+{
+    int i = 0;
+
+    for (i = 0; pp_punct3[i]; i++) {
+        const char *z = pp_punct3[i];
+
+        if ((u8)z[0] == a && (u8)z[1] == b)
+            return 1;
+    }
+    for (i = 0; pp_punct2[i]; i++) {
+        const char *z = pp_punct2[i];
+
+        if ((u8)z[0] == a && (u8)z[1] == b)
+            return 1;
+    }
+    return 0;
+}
+
+/* 两个相邻 token 会不会粘成一个新 token？会就补一个空格。 */
+static int pp_merge_risk(int prev_kind, int prev_ch, PpTok *t)
+{
+    int c = 0;
+
+    if (t->text.s.len <= 0)
+        return 0;
+    c = (u8)t->text.s.data[0];
+    if (prev_kind == PT_IDENT || prev_kind == PT_NUM) {
+        if (t->kind == PT_IDENT || t->kind == PT_NUM || t->kind == PT_STR)
+            return 1;
+        if (prev_kind == PT_NUM && t->kind == PT_PUNCT && c == '.')
+            return 1;
+        if (pp_is_ident_char(prev_ch) && pp_is_ident_char(c))
+            return 1;
+    }
+    if (prev_kind == PT_PUNCT && t->kind == PT_PUNCT) {
+        if (pp_pair_is_punct(prev_ch, c))
+            return 1;
+        if (prev_ch == '/' && (c == '/' || c == '*'))
+            return 1;
+        if (prev_ch == '.' && (c == '.' || (c >= '0' && c <= '9')))
+            return 1;
+    }
+    if (pp_is_ident_char(prev_ch) && pp_is_ident_char(c))
+        return 1;
+    return 0;
+}
+
+static void pp_emit_newline(Pp *pp)
+{
+    pp_out_byte(pp, '\n');
+    pp->out_line++;
+    pp->out_col = 1;
+    pp->last_kind = 0;
+    pp->last_char = 0;
+}
+
+static void pp_emit_tok(Pp *pp, PpTok *t)
+{
+    int off = 0;
+    int i = 0;
+    int need_space = 0;
+
+    if (pp->overflow || pp->oom)
+        return;
+    if (t->kind == PT_NEWLINE) {
+        pp_emit_newline(pp);
+        return;
+    }
+    if (t->text.s.len <= 0)
+        return;
+    if (pp_tok_space(t) && pp->out.len > 0 && pp->out.buf[pp->out.len - 1] != '\n'
+        && pp->out.buf[pp->out.len - 1] != ' ')
+        need_space = 1;
+    if (pp->last_kind != 0 && pp_merge_risk(pp->last_kind, pp->last_char, t))
+        need_space = 1;
+    if (need_space) {
+        pp_out_byte(pp, ' ');
+        pp->out_col++;
+    }
+    if (!pp_out_need(pp, t->text.s.len))
+        return;
+    off = pp->out.len;
+    memcpy(pp->out.buf + off, t->text.s.data, (usize)t->text.s.len);
+    pp->out.len += t->text.s.len;
+    pp_map_add(pp, off, t->text.s.len, t);
+    for (i = 0; i < t->text.s.len; i++) {
+        if (t->text.s.data[i] == '\n') {
+            pp->out_line++;
+            pp->out_col = 1;
+        } else {
+            pp->out_col++;
+        }
+    }
+    pp->last_kind = t->kind;
+    pp->last_char = (u8)t->text.s.data[t->text.s.len - 1];
+}
+
+/* ================= token 缓冲与栈 ================= */
+
+static void pp_tb_init(PpTokBuf *b)
+{
+    b->v = 0;
+    b->n = 0;
+    b->cap = 0;
+}
+
+static int pp_tb_push(Pp *pp, PpTokBuf *b, PpTok t)
+{
+    int ncap = 0;
+    PpTok *nv = 0;
+
+    if (b->n >= b->cap) {
+        ncap = b->cap > 0 ? b->cap * 2 : 16;
+        nv = (PpTok *)pp_alloc(pp, ncap * (int)sizeof(PpTok), 8);
+        if (!nv)
+            return 0;
+        if (b->n > 0)
+            memcpy(nv, b->v, (usize)b->n * sizeof(PpTok));
+        b->v = nv;
+        b->cap = ncap;
+    }
+    b->v[b->n++] = t;
+    return 1;
+}
+
+static void pp_stk_init(PpStack *s)
+{
+    s->v = 0;
+    s->n = 0;
+    s->cap = 0;
+}
+
+static int pp_stk_push(Pp *pp, PpStack *s, PpTok t)
+{
+    int ncap = 0;
+    PpTok *nv = 0;
+
+    if (s->n >= s->cap) {
+        ncap = s->cap > 0 ? s->cap * 2 : 32;
+        nv = (PpTok *)pp_alloc(pp, ncap * (int)sizeof(PpTok), 8);
+        if (!nv)
+            return 0;
+        if (s->n > 0)
+            memcpy(nv, s->v, (usize)s->n * sizeof(PpTok));
+        s->v = nv;
+        s->cap = ncap;
+    }
+    s->v[s->n++] = t;
+    return 1;
+}
+
+static int pp_stk_pop(PpStack *s, PpTok *out)
+{
+    if (s->n <= 0)
+        return 0;
+    s->n--;
+    *out = s->v[s->n];
+    return 1;
+}
+
+/* 把 toks[0..n) 逆序压栈，保证第一个 token 先弹出 */
+static void pp_stk_push_rev(Pp *pp, PpStack *s, PpTok *toks, int n)
+{
+    int i = 0;
+
+    for (i = n - 1; i >= 0; i--)
+        pp_stk_push(pp, s, toks[i]);
+}
+
+/* ================= 隐藏集与宏表 ================= */
+
+static int pp_hide_has(PpHide *h, PpMacro *m)
+{
+    int guard = 0;
+
+    while (h && guard < PP_MAX_HIDE) {
+        if (h->m == m)
+            return 1;
+        h = h->up;
+        guard++;
+    }
+    return 0;
+}
+
+static PpHide *pp_hide_add(Pp *pp, PpHide *up, PpMacro *m)
+{
+    PpHide *h = 0;
+
+    if (pp_hide_has(up, m))
+        return up;
+    h = (PpHide *)pp_alloc(pp, (int)sizeof(PpHide), 8);
+    if (!h)
+        return up;
+    h->up = up;
+    h->m = m;
+    return h;
+}
+
+static PpMacro *pp_macro_find(Pp *pp, Str name)
+{
+    PpMacro *m = pp->macros;
+
+    while (m) {
+        if (m->defined && pp_streq(m->name, name))
+            return m;
+        m = m->next;
+    }
+    return 0;
+}
+
+static PpMacro *pp_macro_alloc(Pp *pp, Str name, int kind)
+{
+    PpMacro *m = 0;
+
+    m = (PpMacro *)pp_alloc(pp, (int)sizeof(PpMacro), 8);
+    if (!m)
+        return 0;
+    memset(m, 0, sizeof(PpMacro));
+    m->name = pp_copy_str(pp, name);
+    m->kind = kind;
+    m->def_file = 0;
+    m->def_line = 0;
+    m->def_col = 0;
+    m->defined = 1;
+    m->next = pp->macros;
+    pp->macros = m;
+    pp->nmacros++;
+    return m;
+}
+
+/* 注册/重定义宏：同名已定义则记 nerr（新定义生效） */
+static PpMacro *pp_macro_define(Pp *pp, Str name, int kind, int def_file,
+                                int def_line, int def_col)
+{
+    PpMacro *old = pp_macro_find(pp, name);
+    PpMacro *m = 0;
+
+    if (old) {
+        pp_err(pp, def_line, def_col);
+        old->defined = 0;
+    }
+    m = pp_macro_alloc(pp, name, kind);
+    if (!m)
+        return 0;
+    m->def_file = def_file;
+    m->def_line = def_line;
+    m->def_col = def_col;
+    return m;
+}
+
+/* ================= 虚拟文件表 ================= */
+
+void pp_files_init(PpFiles *self, PpFile *buf, int cap)
+{
+    if (!self)
+        return;
+    self->v = buf;
+    self->n = 0;
+    self->cap = buf && cap > 0 ? cap : 0;
+}
+
+int pp_add_file(PpFiles *self, Str name, Str content)
+{
+    if (!self || !self->v || self->n >= self->cap)
+        return -1;
+    self->v[self->n].name = name;
+    self->v[self->n].content = content;
+    self->n++;
+    return self->n - 1;
+}
+
+static int pp_reg_find(Pp *pp, Str name)
+{
+    int i = 0;
+
+    for (i = 0; i < pp->nreg; i++)
+        if (pp_streq(pp->reg[i].name, name))
+            return i;
+    return -1;
+}
+
+static int pp_reg_add(Pp *pp, Str name, Str content)
+{
+    int id = 0;
+
+    id = pp_reg_find(pp, name);
+    if (id >= 0)
+        return id;
+    if (pp->nreg >= PP_MAX_FILES)
+        return -1;
+    id = pp->nreg++;
+    pp->reg[id].name = pp_copy_str(pp, name);
+    pp->reg[id].content = content;
+    pp->file_once[id] = 0;
+    return id;
+}
+
+/* ================= 词法器 ================= */
+
+
+static int pp_match_at(Str src, int pos, const char *z)
+{
+    int i = 0;
+    int n = (int)strlen(z);
+
+    if (pos + n > src.s.len)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (src.s.data[pos + i] != z[i])
+            return 0;
+    return 1;
+}
+
+/* 扫字符串/字符字面量；pos 指向开引号，返回后停在闭引号之后 */
+static int pp_lex_quoted(Str src, int pos, int *line, int *col, int quote)
+{
+    int len = src.s.len;
+    char *d = src.s.data;
+
+    pos++;
+    (*col)++;
+    while (pos < len) {
+        int c = (u8)d[pos];
+
+        if (c == '\\') {
+            if (pos + 1 < len && d[pos + 1] == '\n') {
+                pos += 2;
+                (*line)++;
+                *col = 1;
+                continue;
+            }
+            if (pos + 1 < len && d[pos + 1] == '\r' && pos + 2 < len
+                && d[pos + 2] == '\n') {
+                pos += 3;
+                (*line)++;
+                *col = 1;
+                continue;
+            }
+            pos++;
+            (*col)++;
+            if (pos < len) {
+                if (d[pos] == '\n') {
+                    (*line)++;
+                    *col = 1;
+                } else {
+                    (*col)++;
+                }
+                pos++;
+            }
+            continue;
+        }
+        if (c == quote) {
+            pos++;
+            (*col)++;
+            return pos;
+        }
+        if (c == '\n')
+            return pos;
+        pos++;
+        (*col)++;
+    }
+    return pos;
+}
+
+static int pp_lex(Str src, int file_id, PpTok *out, int cap)
+{
+    int pos = 0;
+    int line = 1;
+    int col = 1;
+    int n = 0;
+    int space = 0;
+    int bol = 1;
+    int len = src.s.len;
+    char *d = src.s.data;
+
+    while (pos < len) {
+        int c = (u8)d[pos];
+        int start = 0;
+        int sline = 0;
+        int scol = 0;
+        int kind = 0;
+
+        if (c == '\r' && pos + 1 < len && d[pos + 1] == '\n') {
+            pos++;
+            col++;
+            space = 1;
+            continue;
+        }
+        if (c == '\r' || c == '\n') {
+            if (out && n < cap) {
+                PpTok t = { PT_NEWLINE, 0, file_id, line, col, 0, 0,
+                            { (char[:]){ 0, 0 } } };
+
+                t.flags = (space ? 1 : 0) | (bol ? 2 : 0);
+                out[n] = t;
+            }
+            n++;
+            pos++;
+            line++;
+            col = 1;
+            space = 0;
+            bol = 1;
+            continue;
+        }
+        if (pp_is_space_char(c)) {
+            pos++;
+            col++;
+            space = 1;
+            continue;
+        }
+        if (c == '\\' && pos + 1 < len
+            && (d[pos + 1] == '\n'
+                || (d[pos + 1] == '\r' && pos + 2 < len && d[pos + 2] == '\n'))) {
+            if (d[pos + 1] == '\n') {
+                pos += 2;
+                line++;
+                col = 1;
+            } else {
+                pos += 3;
+                line++;
+                col = 1;
+            }
+            space = 1;
+            continue;
+        }
+        if (c == '/' && pos + 1 < len && d[pos + 1] == '/') {
+            pos += 2;
+            col += 2;
+            while (pos < len && d[pos] != '\n' && d[pos] != '\r') {
+                pos++;
+                col++;
+            }
+            space = 1;
+            continue;
+        }
+        if (c == '/' && pos + 1 < len && d[pos + 1] == '*') {
+            int saw_nl = 0;
+
+            pos += 2;
+            col += 2;
+            while (pos < len) {
+                if (d[pos] == '*' && pos + 1 < len && d[pos + 1] == '/') {
+                    pos += 2;
+                    col += 2;
+                    break;
+                }
+                if (d[pos] == '\n') {
+                    pos++;
+                    line++;
+                    col = 1;
+                    saw_nl = 1;
+                    continue;
+                }
+                if (d[pos] == '\r' && pos + 1 < len && d[pos + 1] == '\n') {
+                    pos++;
+                    col++;
+                    continue;
+                }
+                pos++;
+                col++;
+            }
+            space = 1;
+            if (saw_nl)
+                bol = 1;
+            continue;
+        }
+        start = pos;
+        sline = line;
+        scol = col;
+        if (c == '"') {
+            pos = pp_lex_quoted(src, pos, &line, &col, '"');
+            kind = PT_STR;
+        } else if (c == '\'') {
+            pos = pp_lex_quoted(src, pos, &line, &col, '\'');
+            kind = PT_CHAR;
+        } else if (pp_is_ident_start(c)) {
+            pos++;
+            col++;
+            while (pos < len && pp_is_ident_char((u8)d[pos])) {
+                pos++;
+                col++;
+            }
+            if (pos - start == 1 && d[start] == 'f' && pos < len
+                && d[pos] == '"') {
+                pos = pp_lex_quoted(src, pos, &line, &col, '"');
+                kind = PT_STR;
+            } else {
+                kind = PT_IDENT;
+            }
+        } else if ((c >= '0' && c <= '9')
+                   || (c == '.' && pos + 1 < len && d[pos + 1] >= '0'
+                       && d[pos + 1] <= '9')) {
+            pos++;
+            col++;
+            while (pos < len) {
+                int ch = (u8)d[pos];
+
+                if (pp_is_ident_char(ch) || ch == '.') {
+                    pos++;
+                    col++;
+                    continue;
+                }
+                if ((ch == '+' || ch == '-') && pos > start
+                    && (d[pos - 1] == 'e' || d[pos - 1] == 'E'
+                        || d[pos - 1] == 'p' || d[pos - 1] == 'P')) {
+                    pos++;
+                    col++;
+                    continue;
+                }
+                break;
+            }
+            kind = PT_NUM;
+        } else {
+            int plen = 0;
+            int i = 0;
+
+            for (i = 0; pp_punct3[i]; i++) {
+                if (pp_match_at(src, pos, pp_punct3[i])) {
+                    plen = 3;
+                    break;
+                }
+            }
+            if (plen == 0) {
+                for (i = 0; pp_punct2[i]; i++) {
+                    if (pp_match_at(src, pos, pp_punct2[i])) {
+                        plen = 2;
+                        break;
+                    }
+                }
+            }
+            if (plen == 0) {
+                if (strchr(pp_punct1, c))
+                    plen = 1;
+                else
+                    plen = 1;        /* 坏字节：单字符 token，交给分析器 */
+            }
+            pos += plen;
+            col += plen;
+            kind = PT_PUNCT;
+        }
+        if (out && n < cap) {
+            PpTok t = { kind, 0, file_id, sline, scol, 0, 0,
+                        { (char[:]){ d + start, pos - start } } };
+
+            t.flags = (space ? 1 : 0) | (bol ? 2 : 0);
+            out[n] = t;
+        }
+        n++;
+        space = 0;
+        bol = 0;
+    }
+    return n;
+}
+
+/* ================= 合成 token 与 #if 表达式求值 ================= */
+
+static PpTok pp_mk_punct(Pp *pp, const char *z, PpTok *at)
+{
+    Str s = { (char[:]){ (char *)z, (int)strlen(z) } };
+
+    (void)pp;
+    return pp_tok_syn(pp, PT_PUNCT, s, at);
+}
+
+static PpTok pp_mk_ident(Pp *pp, Str name, PpTok *at)
+{
+    return pp_tok_syn(pp, PT_IDENT, name, at);
+}
+
+static PpTok pp_mk_str(Pp *pp, Str text, PpTok *at)
+{
+    return pp_tok_syn(pp, PT_STR, text, at);
+}
+
+static PpTok pp_mk_num_i64(Pp *pp, i64 v, PpTok *at)
+{
+    char buf[32] = { 0 };
+    char tmp[24] = { 0 };
+    int n = 0;
+    int i = 0;
+    u64 u = 0;
+    char *p = 0;
+    Str s = { (char[:]){ 0, 0 } };
+
+    if (v < 0) {
+        buf[n++] = '-';
+        u = (u64)(-(i64)v);
+    } else {
+        u = (u64)v;
+    }
+    i = 0;
+    do {
+        tmp[i++] = (char)('0' + (int)(u % 10u));
+        u /= 10u;
+    } while (u > 0u && i < 24);
+    while (i > 0)
+        buf[n++] = tmp[--i];
+    p = (char *)pp_alloc(pp, n + 1, 1);
+    if (!p)
+        return pp_tok_syn(pp, PT_NUM, pp_empty(), at);
+    memcpy(p, buf, (usize)n);
+    p[n] = 0;
+    s.s = (char[:]){ p, n };
+    return pp_tok_syn(pp, PT_NUM, s, at);
+}
+
+static int pp_num_digit(int c, int base)
+{
+    int d = -1;
+
+    if (c >= '0' && c <= '9')
+        d = c - '0';
+    else if (c >= 'a' && c <= 'f')
+        d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F')
+        d = c - 'A' + 10;
+    if (d < 0 || d >= base)
+        return -1;
+    return d;
+}
+
+/* 解析整数 token（十进制 / 0x / 0b / 前导 0 八进制；忽略 u/U/l/L 后缀） */
+static i64 pp_parse_int(Str s, int *ok)
+{
+    int i = 0;
+    int base = 10;
+    int digits = 0;
+    u64 v = 0;
+
+    if (ok)
+        *ok = 1;
+    if (s.s.len <= 0) {
+        if (ok)
+            *ok = 0;
+        return 0;
+    }
+    if (s.s.len >= 2 && s.s.data[0] == '0'
+        && (s.s.data[1] == 'x' || s.s.data[1] == 'X')) {
+        base = 16;
+        i = 2;
+    } else if (s.s.len >= 2 && s.s.data[0] == '0'
+               && (s.s.data[1] == 'b' || s.s.data[1] == 'B')) {
+        base = 2;
+        i = 2;
+    } else if (s.s.data[0] == '0') {
+        base = 8;
+        i = 1;
+    }
+    for (; i < s.s.len; i++) {
+        int c = (u8)s.s.data[i];
+        int d = 0;
+
+        if (c == 'u' || c == 'U' || c == 'l' || c == 'L')
+            break;
+        d = pp_num_digit(c, base);
+        if (d < 0) {
+            if (ok)
+                *ok = 0;
+            break;
+        }
+        v = v * (u64)base + (u64)d;
+        digits++;
+    }
+    if (digits == 0 && base != 8) {
+        if (ok)
+            *ok = 0;
+    }
+    return (i64)v;
+}
+
+/* 字符字面量（含引号）解出码点 */
+static i64 pp_parse_char(Str s, int *ok)
+{
+    int i = 1;
+    int c = 0;
+    i64 v = 0;
+
+    if (ok)
+        *ok = 1;
+    if (s.s.len < 2) {
+        if (ok)
+            *ok = 0;
+        return 0;
+    }
+    c = (u8)s.s.data[i];
+    if (c == '\\') {
+        i++;
+        if (i >= s.s.len) {
+            if (ok)
+                *ok = 0;
+            return 0;
+        }
+        c = (u8)s.s.data[i];
+        if (c == 'n')
+            return '\n';
+        if (c == 't')
+            return '\t';
+        if (c == 'r')
+            return '\r';
+        if (c == 'a')
+            return 7;
+        if (c == 'b')
+            return 8;
+        if (c == 'f')
+            return 12;
+        if (c == 'v')
+            return 11;
+        if (c == '\\' || c == '\'' || c == '"' || c == '?')
+            return c;
+        if (c == 'x') {
+            i++;
+            v = 0;
+            while (i < s.s.len) {
+                int d = pp_num_digit((u8)s.s.data[i], 16);
+
+                if (d < 0)
+                    break;
+                v = v * 16 + (i64)d;
+                i++;
+            }
+            return v;
+        }
+        if (c >= '0' && c <= '7') {
+            v = 0;
+            while (i < s.s.len && s.s.data[i] >= '0'
+                   && s.s.data[i] <= '7') {
+                v = v * 8 + (i64)(s.s.data[i] - '0');
+                i++;
+            }
+            return v;
+        }
+        return c;
+    }
+    return c;
+}
+
+struct PpEv {
+    Pp *pp;
+    PpTok *t;
+    int n;
+    int pos;
+    int ok;
+    int live;
+    int line;
+    int col;
+};
+
+static PpTok *pp_ev_peek(PpEv *self)
+{
+    if (self->pos < 0 || self->pos >= self->n)
+        return 0;
+    return &self->t[self->pos];
+}
+
+static int pp_ev_at(PpEv *self, const char *z)
+{
+    PpTok *t = pp_ev_peek(self);
+
+    return t && t->kind != PT_NEWLINE && pp_streq_c(t->text, z);
+}
+
+static PpTok pp_ev_take(PpEv *self)
+{
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    if (self->pos < self->n)
+        z = self->t[self->pos++];
+    return z;
+}
+
+static i64 pp_ev_ternary(PpEv *self);
+
+static i64 pp_ev_primary(PpEv *self)
+{
+    PpTok *t = pp_ev_peek(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+    int ok = 1;
+
+    if (!t) {
+        self->ok = 0;
+        return 0;
+    }
+    if (pp_ev_at(self, "(")) {
+        i64 v = 0;
+
+        z = pp_ev_take(self);
+        v = pp_ev_ternary(self);
+        if (!pp_ev_at(self, ")")) {
+            self->ok = 0;
+            return 0;
+        }
+        z = pp_ev_take(self);
+        return v;
+    }
+    if (t->kind == PT_NUM) {
+        z = pp_ev_take(self);
+        return pp_parse_int(z.text, &ok);
+    }
+    if (t->kind == PT_CHAR) {
+        z = pp_ev_take(self);
+        return pp_parse_char(z.text, &ok);
+    }
+    if (t->kind == PT_IDENT) {
+        z = pp_ev_take(self);
+        return 0;                /* 未知标识符按 0 */
+    }
+    self->ok = 0;
+    return 0;
+}
+
+static i64 pp_ev_unary(PpEv *self)
+{
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    if (pp_ev_at(self, "+")) {
+        z = pp_ev_take(self);
+        return pp_ev_unary(self);
+    }
+    if (pp_ev_at(self, "-")) {
+        z = pp_ev_take(self);
+        return -pp_ev_unary(self);
+    }
+    if (pp_ev_at(self, "!")) {
+        z = pp_ev_take(self);
+        return pp_ev_unary(self) == 0 ? 1 : 0;
+    }
+    if (pp_ev_at(self, "~")) {
+        z = pp_ev_take(self);
+        return ~pp_ev_unary(self);
+    }
+    return pp_ev_primary(self);
+}
+
+static i64 pp_ev_mul(PpEv *self)
+{
+    i64 v = pp_ev_unary(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    while (pp_ev_at(self, "*") || pp_ev_at(self, "/")
+           || pp_ev_at(self, "%")) {
+        char op = 0;
+        i64 r = 0;
+
+        z = pp_ev_take(self);
+        op = z.text.s.data[0];
+        r = pp_ev_unary(self);
+        if (op == '*') {
+            if (self->live)
+                v = v * r;
+        } else {
+            if (self->live && r == 0) {
+                self->ok = 0;
+                v = 0;
+            } else if (self->live) {
+                v = op == '/' ? v / r : v % r;
+            }
+        }
+    }
+    return v;
+}
+
+static i64 pp_ev_add(PpEv *self)
+{
+    i64 v = pp_ev_mul(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    while (pp_ev_at(self, "+") || pp_ev_at(self, "-")) {
+        char op = 0;
+        i64 r = 0;
+
+        z = pp_ev_take(self);
+        op = z.text.s.data[0];
+        r = pp_ev_mul(self);
+        if (self->live)
+            v = op == '+' ? v + r : v - r;
+    }
+    return v;
+}
+
+static i64 pp_ev_shift(PpEv *self)
+{
+    i64 v = pp_ev_add(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    while (pp_ev_at(self, "<<") || pp_ev_at(self, ">>")) {
+        int left = 0;
+        i64 r = 0;
+
+        z = pp_ev_take(self);
+        left = pp_streq_c(z.text, "<<");
+        r = pp_ev_add(self);
+        if (self->live) {
+            if (r < 0 || r >= 64) {
+                self->ok = 0;
+                v = 0;
+            } else if (left) {
+                v = (i64)((u64)v << (u64)r);
+            } else {
+                v = v >> (int)r;
+            }
+        }
+    }
+    return v;
+}
+
+static i64 pp_ev_rel(PpEv *self)
+{
+    i64 v = pp_ev_shift(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    while (pp_ev_at(self, "<") || pp_ev_at(self, "<=")
+           || pp_ev_at(self, ">") || pp_ev_at(self, ">=")) {
+        int op = 0;
+        i64 r = 0;
+
+        z = pp_ev_take(self);
+        if (pp_streq_c(z.text, "<"))
+            op = 0;
+        else if (pp_streq_c(z.text, "<="))
+            op = 1;
+        else if (pp_streq_c(z.text, ">"))
+            op = 2;
+        else
+            op = 3;
+        r = pp_ev_shift(self);
+        if (self->live) {
+            if (op == 0)
+                v = v < r;
+            else if (op == 1)
+                v = v <= r;
+            else if (op == 2)
+                v = v > r;
+            else
+                v = v >= r;
+        }
+    }
+    return v;
+}
+
+static i64 pp_ev_eq(PpEv *self)
+{
+    i64 v = pp_ev_rel(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    while (pp_ev_at(self, "==") || pp_ev_at(self, "!=")) {
+        int eq = 0;
+        i64 r = 0;
+
+        z = pp_ev_take(self);
+        eq = pp_streq_c(z.text, "==");
+        r = pp_ev_rel(self);
+        if (self->live)
+            v = eq ? v == r : v != r;
+    }
+    return v;
+}
+
+static i64 pp_ev_band(PpEv *self)
+{
+    i64 v = pp_ev_eq(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    while (pp_ev_at(self, "&")) {
+        z = pp_ev_take(self);
+        v = v & pp_ev_eq(self);
+    }
+    return v;
+}
+
+static i64 pp_ev_bxor(PpEv *self)
+{
+    i64 v = pp_ev_band(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    while (pp_ev_at(self, "^")) {
+        z = pp_ev_take(self);
+        v = v ^ pp_ev_band(self);
+    }
+    return v;
+}
+
+static i64 pp_ev_bor(PpEv *self)
+{
+    i64 v = pp_ev_bxor(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    while (pp_ev_at(self, "|")) {
+        z = pp_ev_take(self);
+        v = v | pp_ev_bxor(self);
+    }
+    return v;
+}
+
+static i64 pp_ev_land(PpEv *self)
+{
+    i64 v = pp_ev_bor(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+    int save = 0;
+
+    while (pp_ev_at(self, "&&")) {
+        i64 r = 0;
+
+        z = pp_ev_take(self);
+        save = self->live;
+        if (v == 0)
+            self->live = 0;
+        r = pp_ev_bor(self);
+        self->live = save;
+        if (self->live)
+            v = (v != 0 && r != 0) ? 1 : 0;
+    }
+    return v;
+}
+
+static i64 pp_ev_lor(PpEv *self)
+{
+    i64 v = pp_ev_land(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+    int save = 0;
+
+    while (pp_ev_at(self, "||")) {
+        i64 r = 0;
+
+        z = pp_ev_take(self);
+        save = self->live;
+        if (v != 0)
+            self->live = 0;
+        r = pp_ev_land(self);
+        self->live = save;
+        if (self->live)
+            v = (v != 0 || r != 0) ? 1 : 0;
+    }
+    return v;
+}
+
+static i64 pp_ev_ternary(PpEv *self)
+{
+    i64 c = pp_ev_lor(self);
+    PpTok z = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+    int save = 0;
+    i64 tv = 0;
+    i64 fv = 0;
+
+    if (!pp_ev_at(self, "?"))
+        return c;
+    z = pp_ev_take(self);
+    save = self->live;
+    if (c == 0)
+        self->live = 0;
+    tv = pp_ev_ternary(self);
+    self->live = save;
+    if (!pp_ev_at(self, ":")) {
+        self->ok = 0;
+        return 0;
+    }
+    z = pp_ev_take(self);
+    save = self->live;
+    if (c != 0)
+        self->live = 0;
+    fv = pp_ev_ternary(self);
+    self->live = save;
+    return c != 0 ? tv : fv;
+}
+
+/* 求值一条 #if/#elif 表达式（toks 已去掉指令名与换行） */
+static int pp_eval_if(Pp *pp, PpTok *toks, int n, PpTok *at)
+{
+    PpTokBuf defs = { 0, 0, 0 };
+    PpTok *ex = 0;
+    int exn = 0;
+    int i = 0;
+    PpEv ev = { 0, 0, 0, 0, 1, 1, 0, 0 };
+    i64 v = 0;
+
+    pp_tb_init(&defs);
+    i = 0;
+    while (i < n) {
+        if (toks[i].kind == PT_IDENT && pp_streq_c(toks[i].text, "defined")) {
+            int have = 0;
+            Str name = pp_empty();
+            PpTok val = { 0, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+            PpMacro *m = 0;
+
+            i++;
+            if (i < n && pp_tok_is(&toks[i], "(")) {
+                i++;
+                if (i < n && toks[i].kind == PT_IDENT) {
+                    name = toks[i].text;
+                    have = 1;
+                    i++;
+                }
+                if (i < n && pp_tok_is(&toks[i], ")"))
+                    i++;
+                else
+                    pp_err(pp, at->line, at->col);
+            } else if (i < n && toks[i].kind == PT_IDENT) {
+                name = toks[i].text;
+                have = 1;
+                i++;
+            } else {
+                pp_err(pp, at->line, at->col);
+            }
+            m = have ? pp_macro_find(pp, name) : 0;
+            val = pp_mk_num_i64(pp, m ? 1 : 0, at);
+            pp_tb_push(pp, &defs, val);
+            continue;
+        }
+        pp_tb_push(pp, &defs, toks[i]);
+        i++;
+    }
+    pp_expand_list(pp, defs.v, defs.n, &ex, &exn);
+    pp->nexpr++;
+    ev.pp = pp;
+    ev.t = ex;
+    ev.n = exn;
+    ev.pos = 0;
+    ev.ok = 1;
+    ev.live = 1;
+    ev.line = at->line;
+    ev.col = at->col;
+    v = pp_ev_ternary(&ev);
+    if (!ev.ok || ev.pos != ev.n) {
+        pp_err(pp, at->line, at->col);
+        return 0;
+    }
+    return v != 0;
+}
+
+/* ================= 角色宏与展开辅助 ================= */
+
+static int pp_role_of(Str s)
+{
+    if (pp_streq_c(s, "expr"))
+        return PP_ROLE_EXPR;
+    if (pp_streq_c(s, "stmt"))
+        return PP_ROLE_STMT;
+    if (pp_streq_c(s, "ident"))
+        return PP_ROLE_IDENT;
+    if (pp_streq_c(s, "type"))
+        return PP_ROLE_TYPE;
+    return -1;
+}
+
+/* 形参下标；变参槽（__VA_ARGS__ / GNU 具名变参）返回 nparams */
+static int pp_param_index(PpMacro *m, Str name)
+{
+    int i = 0;
+
+    if (!m)
+        return -1;
+    for (i = 0; i < m->nparams && i < PP_MAX_PARAMS; i++)
+        if (pp_streq(m->pname[i], name))
+            return i;
+    if (m->variadic) {
+        if (pp_streq_c(name, "__VA_ARGS__"))
+            return m->nparams;
+        if (m->vname.s.len > 0 && pp_streq(m->vname, name))
+            return m->nparams;
+    }
+    return -1;
+}
+
+static int pp_is_typename_tok(PpMacro *m, Str s)
+{
+    static const char *names[] = {
+        "void", "char", "short", "long", "int", "float", "double",
+        "signed", "unsigned", "bool", "_Bool", "byte", "size_t", "ssize_t",
+        "ptrdiff_t", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64",
+        "usize", "isize", "Str", "uint8_t", "uint16_t", "uint32_t",
+        "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", 0
+    };
+    int i = 0;
+    int p = 0;
+
+    for (i = 0; names[i]; i++)
+        if (pp_streq_c(s, names[i]))
+            return 1;
+    if (m && m->kind == PP_M_ROLE) {
+        p = pp_param_index(m, s);
+        if (p >= 0 && p < m->nparams
+            && (m->prole[p] == PP_ROLE_TYPE || m->prole[p] == PP_ROLE_IDENT))
+            return 1;
+    }
+    return 0;
+}
+
+/* 找宏体里自己声明的局部变量（typename 名字 / typeof(…) 名字） */
+static void pp_scan_locals(Pp *pp, PpMacro *m)
+{
+    int i = 0;
+
+    if (!m)
+        return;
+    m->nloc = 0;
+    for (i = 0; i + 1 < m->nbody; i++) {
+        int decl = 0;
+        int j = i + 1;
+        int k = 0;
+        int isparam = 0;
+        int dup = 0;
+
+        if (m->body[i].kind != PT_IDENT)
+            continue;
+        if (pp_streq_c(m->body[i].text, "__local"))
+            continue;
+        if (pp_streq_c(m->body[i].text, "typeof")
+            || pp_streq_c(m->body[i].text, "__typeof__")
+            || pp_streq_c(m->body[i].text, "__typeof")) {
+            int d = 0;
+
+            j = i + 1;
+            while (j < m->nbody) {
+                if (pp_tok_is(&m->body[j], "("))
+                    d++;
+                else if (pp_tok_is(&m->body[j], ")")) {
+                    d--;
+                    if (d == 0) {
+                        j++;
+                        break;
+                    }
+                }
+                j++;
+            }
+            decl = 1;
+        } else if (pp_is_typename_tok(m, m->body[i].text)) {
+            decl = 1;
+        }
+        if (!decl)
+            continue;
+        while (j < m->nbody
+               && (pp_tok_is(&m->body[j], "*")
+                   || pp_streq_c(m->body[j].text, "const")))
+            j++;
+        if (j >= m->nbody || m->body[j].kind != PT_IDENT)
+            continue;
+        if (pp_streq_c(m->body[j].text, "__local"))
+            continue;
+        if (pp_param_index(m, m->body[j].text) >= 0)
+            continue;
+        for (k = 0; k < m->nloc; k++)
+            if (pp_streq(m->loc[k], m->body[j].text))
+                dup = 1;
+        if (!dup && m->nloc < PP_MAX_LOCALS) {
+            m->loc[m->nloc] = m->body[j].text;
+            m->nloc++;
+        }
+    }
+    (void)pp;
+}
+
+/* 文件作用域尝试解析 `role name(role p, ...) { body }`；成功返回消耗 token 数 */
+static int pp_try_role(Pp *pp, PpTok *toks, int n, int i, int def_file,
+                       int line_adj, int *used)
+{
+    int role = -1;
+    int j = 0;
+    int k = 0;
+    int m = 0;
+    int depth = 0;
+    int bdepth = 0;
+    int pi = 0;
+    PpMacro *mac = 0;
+    PpTok *body = 0;
+    int nbody = 0;
+    int w = 0;
+
+    *used = 0;
+    if (i + 2 >= n)
+        return 0;
+    if (toks[i].kind != PT_IDENT || toks[i + 1].kind != PT_IDENT)
+        return 0;
+    if (!pp_tok_is(&toks[i + 2], "("))
+        return 0;
+    role = pp_role_of(toks[i].text);
+    if (role < 0)
+        return 0;
+    depth = 1;
+    j = i + 3;
+    while (j < n && depth > 0) {
+        if (toks[j].kind == PT_NEWLINE) {
+            j++;
+            continue;
+        }
+        if (pp_tok_is(&toks[j], "("))
+            depth++;
+        else if (pp_tok_is(&toks[j], ")"))
+            depth--;
+        if (depth > 0)
+            j++;
+    }
+    if (depth != 0 || j >= n)
+        return 0;
+    k = j + 1;
+    while (k < n && toks[k].kind == PT_NEWLINE)
+        k++;
+    if (k >= n || !pp_tok_is(&toks[k], "{"))
+        return 0;
+    bdepth = 1;
+    m = k + 1;
+    while (m < n && bdepth > 0) {
+        if (toks[m].kind == PT_NEWLINE) {
+            m++;
+            continue;
+        }
+        if (pp_tok_is(&toks[m], "{"))
+            bdepth++;
+        else if (pp_tok_is(&toks[m], "}"))
+            bdepth--;
+        if (bdepth > 0)
+            m++;
+    }
+    if (bdepth != 0 || m >= n)
+        return 0;
+
+    mac = pp_macro_define(pp, toks[i + 1].text, PP_M_ROLE, def_file,
+                          toks[i].line + line_adj, toks[i].col);
+    if (!mac)
+        return 0;
+    mac->role = role;
+
+    /* 解析形参：每项 `role name` */
+    pi = i + 3;
+    while (pi < j) {
+        int pr = -1;
+
+        while (pi < j && toks[pi].kind == PT_NEWLINE)
+            pi++;
+        if (pi >= j)
+            break;
+        if (toks[pi].kind != PT_IDENT) {
+            pp_err(pp, toks[pi].line + line_adj, toks[pi].col);
+            while (pi < j && !pp_tok_is(&toks[pi], ","))
+                pi++;
+            if (pi < j)
+                pi++;
+            continue;
+        }
+        pr = pp_role_of(toks[pi].text);
+        if (pr < 0) {
+            pp_err(pp, toks[pi].line + line_adj, toks[pi].col);
+            while (pi < j && !pp_tok_is(&toks[pi], ","))
+                pi++;
+            if (pi < j)
+                pi++;
+            continue;
+        }
+        pi++;
+        while (pi < j && toks[pi].kind == PT_NEWLINE)
+            pi++;
+        if (pi >= j || toks[pi].kind != PT_IDENT) {
+            pp_err(pp, toks[pi < j ? pi : j - 1].line + line_adj,
+                   toks[pi < j ? pi : j - 1].col);
+            break;
+        }
+        if (mac->nparams < PP_MAX_PARAMS) {
+            mac->prole[mac->nparams] = pr;
+            mac->pname[mac->nparams] = toks[pi].text;
+            mac->nparams++;
+        } else {
+            pp_err(pp, toks[pi].line + line_adj, toks[pi].col);
+        }
+        pi++;
+        while (pi < j && toks[pi].kind == PT_NEWLINE)
+            pi++;
+        if (pi < j && pp_tok_is(&toks[pi], ",")) {
+            pi++;
+            continue;
+        }
+        if (pi < j && !pp_tok_is(&toks[pi], ")")) {
+            pp_err(pp, toks[pi].line + line_adj, toks[pi].col);
+            while (pi < j && !pp_tok_is(&toks[pi], ","))
+                pi++;
+            if (pi < j)
+                pi++;
+        }
+    }
+
+    /* 捕获宏体（去掉 NEWLINE，空格标记保留） */
+    for (j = k + 1; j < m; j++)
+        if (toks[j].kind != PT_NEWLINE)
+            nbody++;
+    body = (PpTok *)pp_alloc(pp, (nbody > 0 ? nbody : 1) * (int)sizeof(PpTok),
+                             8);
+    if (!body) {
+        *used = m + 1 - i;
+        return 1;
+    }
+    w = 0;
+    for (j = k + 1; j < m; j++) {
+        if (toks[j].kind == PT_NEWLINE)
+            continue;
+        body[w] = toks[j];
+        body[w].flags = body[w].flags & ~2;
+        w++;
+    }
+    mac->body = body;
+    mac->nbody = nbody;
+    if (nbody > 0)
+        mac->body[0].flags = mac->body[0].flags & ~1;
+
+    /* 非 stmt 角色吃掉结尾的 ';'（expr 的结尾分号可有可无） */
+    if (mac->role != PP_ROLE_STMT) {
+        while (mac->nbody > 0 && pp_tok_is(&mac->body[mac->nbody - 1], ";"))
+            mac->nbody--;
+    }
+    /* expr 体必须是一个表达式：非空且顶层没有 ';' */
+    if (mac->role == PP_ROLE_EXPR) {
+        int d = 0;
+        int q = 0;
+
+        if (mac->nbody <= 0)
+            pp_err(pp, toks[i].line + line_adj, toks[i].col);
+        for (q = 0; q < mac->nbody; q++) {
+            if (pp_tok_is(&mac->body[q], "(") || pp_tok_is(&mac->body[q], "[")
+                || pp_tok_is(&mac->body[q], "{"))
+                d++;
+            else if (pp_tok_is(&mac->body[q], ")")
+                     || pp_tok_is(&mac->body[q], "]")
+                     || pp_tok_is(&mac->body[q], "}"))
+                d--;
+            else if (pp_tok_is(&mac->body[q], ";") && d == 0) {
+                pp_err(pp, mac->body[q].line + line_adj, mac->body[q].col);
+                break;
+            }
+        }
+    }
+    /* '#' / '##' 的操作数必须是 ident 角色；'##' 不能落在两端 */
+    for (j = 0; j < mac->nbody; j++) {
+        int is_hash = 0;
+        int is_join = 0;
+
+        if (!pp_tok_is(&mac->body[j], "#") && !pp_tok_is(&mac->body[j], "##"))
+            continue;
+        is_hash = pp_tok_is(&mac->body[j], "#");
+        is_join = pp_tok_is(&mac->body[j], "##");
+        if (is_join && (j == 0 || j + 1 >= mac->nbody))
+            pp_err(pp, mac->body[j].line + line_adj, mac->body[j].col);
+        if (is_hash) {
+            if (j + 1 >= mac->nbody) {
+                pp_err(pp, mac->body[j].line + line_adj, mac->body[j].col);
+            } else if (mac->body[j + 1].kind != PT_IDENT
+                       || pp_param_index(mac, mac->body[j + 1].text) < 0
+                       || pp_streq_c(mac->body[j + 1].text, "__local")) {
+                pp_err(pp, mac->body[j].line + line_adj, mac->body[j].col);
+            }
+        }
+        if (is_join && j > 0 && mac->body[j - 1].kind == PT_IDENT
+            && pp_streq_c(mac->body[j - 1].text, "__local"))
+            pp_err(pp, mac->body[j].line + line_adj, mac->body[j].col);
+        if (is_join && j + 1 < mac->nbody
+            && mac->body[j + 1].kind == PT_IDENT
+            && pp_streq_c(mac->body[j + 1].text, "__local"))
+            pp_err(pp, mac->body[j].line + line_adj, mac->body[j].col);
+        if (j > 0 && mac->body[j - 1].kind == PT_IDENT) {
+            int pidx = pp_param_index(mac, mac->body[j - 1].text);
+
+            if (pidx >= 0 && pidx < mac->nparams
+                && mac->prole[pidx] != PP_ROLE_IDENT)
+                pp_err(pp, mac->body[j].line + line_adj, mac->body[j].col);
+        }
+        if (j + 1 < mac->nbody && mac->body[j + 1].kind == PT_IDENT) {
+            int pidx = pp_param_index(mac, mac->body[j + 1].text);
+
+            if (pidx >= 0 && pidx < mac->nparams
+                && mac->prole[pidx] != PP_ROLE_IDENT)
+                pp_err(pp, mac->body[j].line + line_adj, mac->body[j].col);
+        }
+    }
+    pp_scan_locals(pp, mac);
+    *used = m + 1 - i;
+    return 1;
+}
+
+/* ================= 宏展开：字符串化 / 拼接 / 卫生 / 替换表 ================= */
+
+static int pp_is_local(PpMacro *m, Str name)
+{
+    int i = 0;
+
+    if (!m || m->kind != PP_M_ROLE)
+        return 0;
+    for (i = 0; i < m->nloc; i++)
+        if (pp_streq(m->loc[i], name))
+            return 1;
+    return 0;
+}
+
+/* # 参数：拼成字符串字面量（实参不展开） */
+static PpTok pp_stringize(Pp *pp, PpTok *toks, int n, PpTok *at, PpHide *hide,
+                          PpMacro *m)
+{
+    int i = 0;
+    int len = 2;
+    int w = 0;
+    int prev_kind = 0;
+    int prev_ch = 0;
+    char *p = 0;
+    Str s = { (char[:]){ 0, 0 } };
+    PpTok z = { PT_STR, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    for (i = 0; i < n; i++) {
+        int k = 0;
+
+        if (i > 0 && (pp_tok_space(&toks[i])
+                      || pp_merge_risk(prev_kind, prev_ch, &toks[i])))
+            len++;
+        for (k = 0; k < toks[i].text.s.len; k++) {
+            char c = toks[i].text.s.data[k];
+
+            len += (c == '"' || c == '\\') ? 2 : 1;
+        }
+        prev_kind = toks[i].kind;
+        prev_ch = toks[i].text.s.len > 0
+                      ? (u8)toks[i].text.s.data[toks[i].text.s.len - 1]
+                      : 0;
+    }
+    p = (char *)pp_alloc(pp, len + 1, 1);
+    if (!p)
+        return pp_tok_syn(pp, PT_STR, pp_empty(), at);
+    p[w++] = '"';
+    prev_kind = 0;
+    prev_ch = 0;
+    for (i = 0; i < n; i++) {
+        int k = 0;
+
+        if (i > 0 && (pp_tok_space(&toks[i])
+                      || pp_merge_risk(prev_kind, prev_ch, &toks[i])))
+            p[w++] = ' ';
+        for (k = 0; k < toks[i].text.s.len; k++) {
+            char c = toks[i].text.s.data[k];
+
+            if (c == '"' || c == '\\')
+                p[w++] = '\\';
+            p[w++] = c;
+        }
+        prev_kind = toks[i].kind;
+        prev_ch = toks[i].text.s.len > 0
+                      ? (u8)toks[i].text.s.data[toks[i].text.s.len - 1]
+                      : 0;
+    }
+    p[w++] = '"';
+    p[w] = 0;
+    s.s = (char[:]){ p, w };
+    z = pp_tok_syn(pp, PT_STR, s, at);
+    z.macro = m;
+    z.hide = hide;
+    return z;
+}
+
+static int pp_classify_punct(Str s)
+{
+    int i = 0;
+
+    for (i = 0; pp_punct3[i]; i++)
+        if (pp_streq_c(s, pp_punct3[i]))
+            return PT_PUNCT;
+    for (i = 0; pp_punct2[i]; i++)
+        if (pp_streq_c(s, pp_punct2[i]))
+            return PT_PUNCT;
+    if (s.s.len == 1 && strchr(pp_punct1, s.s.data[0]))
+        return PT_PUNCT;
+    return 0;
+}
+
+/* ## 拼接：文本直接相接，类型按首字符定 */
+static PpTok pp_paste_tok(Pp *pp, PpTok *a, PpTok *b, PpTok *at, PpHide *hide,
+                          PpMacro *m)
+{
+    char *p = 0;
+    int n = 0;
+    int i = 0;
+    int kind = PT_PUNCT;
+    Str s = { (char[:]){ 0, 0 } };
+    PpTok z = { PT_PUNCT, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    if (a->kind == PT_STR || b->kind == PT_STR) {
+        pp_err(pp, at->line, at->col);
+        return *a;
+    }
+    n = a->text.s.len + b->text.s.len;
+    p = (char *)pp_alloc(pp, n + 1, 1);
+    if (!p)
+        return *a;
+    if (a->text.s.len > 0)
+        memcpy(p, a->text.s.data, (usize)a->text.s.len);
+    if (b->text.s.len > 0)
+        memcpy(p + a->text.s.len, b->text.s.data, (usize)b->text.s.len);
+    p[n] = 0;
+    if (n == 0) {
+        pp_err(pp, at->line, at->col);
+        return *a;
+    }
+    for (i = 0; i < n; i++) {
+        if (pp_is_space_char((u8)p[i])) {
+            pp_err(pp, at->line, at->col);
+            break;
+        }
+    }
+    s.s = (char[:]){ p, n };
+    if (pp_is_ident_start((u8)p[0]))
+        kind = PT_IDENT;
+    else if (p[0] >= '0' && p[0] <= '9')
+        kind = PT_NUM;
+    else if (p[0] == '.' && n > 1 && p[1] >= '0' && p[1] <= '9')
+        kind = PT_NUM;
+    else if (pp_classify_punct(s))
+        kind = PT_PUNCT;
+    else
+        kind = PT_PUNCT;
+    z = pp_tok_syn(pp, kind, s, at);
+    z.flags = a->flags & 1;
+    z.macro = m;
+    z.hide = hide;
+    return z;
+}
+
+static PpTok pp_hygiene_name(Pp *pp, PpMacro *m, Str name, int seq, PpTok *at,
+                             PpHide *hide)
+{
+    char num[24] = { 0 };
+    int nn = 0;
+    int n = m->name.s.len + 2 + name.s.len + 3 + 24;
+    char *p = 0;
+    int w = 0;
+    Str s = { (char[:]){ 0, 0 } };
+    PpTok z = { PT_IDENT, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    nn = pp_itoa(seq, num, (int)sizeof num);
+    p = (char *)pp_alloc(pp, n + 1, 1);
+    if (!p)
+        return pp_tok_syn(pp, PT_IDENT, pp_empty(), at);
+    if (m->name.s.len > 0)
+        memcpy(p + w, m->name.s.data, (usize)m->name.s.len);
+    w += m->name.s.len;
+    p[w++] = '_';
+    p[w++] = '_';
+    if (name.s.len > 0)
+        memcpy(p + w, name.s.data, (usize)name.s.len);
+    w += name.s.len;
+    p[w++] = '_';
+    p[w++] = '_';
+    p[w++] = 'h';
+    if (nn > 0)
+        memcpy(p + w, num, (usize)nn);
+    w += nn;
+    p[w] = 0;
+    s.s = (char[:]){ p, w };
+    z = pp_tok_syn(pp, PT_IDENT, s, at);
+    z.macro = m;
+    z.hide = hide;
+    return z;
+}
+
+/* 往替换表追加一个 token，处理 ## 粘接与空左操作数 */
+static void pp_rep_add(Pp *pp, PpTokBuf *rep, PpTok t, int *paste,
+                       int *empty_lhs, PpTok *at, PpMacro *m, PpHide *h)
+{
+    if (*paste) {
+        *paste = 0;
+        if (*empty_lhs) {
+            *empty_lhs = 0;
+            pp_tb_push(pp, rep, t);
+            return;
+        }
+        if (rep->n > 0) {
+            rep->v[rep->n - 1] = pp_paste_tok(pp, &rep->v[rep->n - 1], &t, at,
+                                              h, m);
+            return;
+        }
+        pp_tb_push(pp, rep, t);
+        return;
+    }
+    *empty_lhs = 0;
+    pp_tb_push(pp, rep, t);
+}
+
+static PpTok pp_wrap_tok(Pp *pp, const char *z, PpTok *at, PpMacro *m,
+                         PpHide *h)
+{
+    PpTok t = pp_mk_punct(pp, z, at);
+
+    t.macro = m;
+    t.hide = h;
+    return t;
+}
+
+static void pp_expand_macro(Pp *pp, PpMacro *m, PpTok *call_tok, PpStack *st,
+                            PpTokBuf *raw, int *aoff, int *alen, int nargs,
+                            PpTok **eargs, int *neargs, int nl)
+{
+    PpTokBuf rep = { 0, 0, 0 };
+    PpHide *h = pp_hide_add(pp, call_tok->hide, m);
+    int paste = 0;
+    int empty_lhs = 0;
+    int j = 0;
+    int k = 0;
+    int seq = 0;
+
+    pp_tb_init(&rep);
+    if (m->kind == PP_M_ROLE) {
+        pp->role_seq++;
+        seq = pp->role_seq;
+        if (m->role == PP_ROLE_EXPR)
+            pp_tb_push(pp, &rep, pp_wrap_tok(pp, "(", call_tok, m, h));
+        else if (m->role == PP_ROLE_STMT)
+            pp_tb_push(pp, &rep, pp_wrap_tok(pp, "{", call_tok, m, h));
+    }
+    while (j < m->nbody) {
+        PpTok *b = &m->body[j];
+        int pi = -1;
+        int raw_use = 0;
+        int adj_right = 0;
+        int adj_left = 0;
+        PpTok *use = 0;
+        int un = 0;
+        int wrap = 0;
+        int z = 0;
+        int lead_space = 0;
+
+        if (b->kind == PT_IDENT && pp_streq_c(b->text, "__local")) {
+            j++;
+            continue;
+        }
+        /* # 字符串化（函数宏 / 角色宏） */
+        if (pp_tok_is(b, "#")
+            && (m->kind == PP_M_FUNC || m->kind == PP_M_ROLE)) {
+            if (j + 1 < m->nbody && m->body[j + 1].kind == PT_IDENT)
+                pi = pp_param_index(m, m->body[j + 1].text);
+            if (pi >= 0 && pi <= PP_MAX_PARAMS) {
+                PpTok *ap = raw->v ? raw->v + aoff[pi] : 0;
+                PpTok s = pp_stringize(pp, ap, alen[pi], call_tok, h, m);
+
+                pp_rep_add(pp, &rep, s, &paste, &empty_lhs, call_tok, m, h);
+                j += 2;
+                continue;
+            }
+            if (m->kind != PP_M_OBJECT)
+                pp_err(pp, b->line, b->col);
+        }
+        /* ## 拼接 */
+        if (pp_tok_is(b, "##")
+            && (m->kind == PP_M_FUNC || m->kind == PP_M_ROLE)) {
+            /* `, ## __VA_ARGS__`：空变参吃掉前面的逗号 */
+            if (j + 1 < m->nbody && m->body[j + 1].kind == PT_IDENT) {
+                int vp = pp_param_index(m, m->body[j + 1].text);
+
+                if (vp == m->nparams && m->variadic && rep.n > 0
+                    && pp_tok_is(&rep.v[rep.n - 1], ",")) {
+                    if (alen[vp] == 0) {
+                        rep.n--;
+                        j += 2;
+                        continue;
+                    }
+                    j++;
+                    continue;
+                }
+            }
+            paste = 1;
+            j++;
+            continue;
+        }
+        if (b->kind == PT_IDENT)
+            pi = pp_param_index(m, b->text);
+        if (pi >= 0) {
+            adj_right = (j + 1 < m->nbody
+                         && pp_tok_is(&m->body[j + 1], "##"));
+            adj_left = paste;
+            raw_use = adj_right || adj_left;
+            if (pi <= PP_MAX_PARAMS) {
+                if (raw_use) {
+                    use = raw->v ? raw->v + aoff[pi] : 0;
+                    un = alen[pi];
+                } else {
+                    use = eargs[pi];
+                    un = neargs[pi];
+                }
+            }
+            if (un == 0) {
+                if (adj_right)
+                    empty_lhs = 1;
+                if (paste)
+                    paste = 0;
+                j++;
+                continue;
+            }
+            wrap = (m->kind == PP_M_ROLE && pi < m->nparams
+                    && m->prole[pi] == PP_ROLE_EXPR && !raw_use);
+            lead_space = b->flags & 1;
+            if (wrap) {
+                PpTok open = pp_wrap_tok(pp, "(", call_tok, m, h);
+
+                open.flags = open.flags | lead_space;
+                pp_rep_add(pp, &rep, open, &paste, &empty_lhs, call_tok, m, h);
+            }
+            for (z = 0; z < un; z++) {
+                PpTok t = use[z];
+
+                t.flags = t.flags & ~2;
+                if (z == 0) {
+                    if (wrap)
+                        t.flags = t.flags & ~1;
+                    else
+                        t.flags = (t.flags & ~1) | lead_space;
+                }
+                pp_rep_add(pp, &rep, t, &paste, &empty_lhs, call_tok, m, h);
+            }
+            if (wrap) {
+                PpTok close = pp_wrap_tok(pp, ")", call_tok, m, h);
+
+                pp_rep_add(pp, &rep, close, &paste, &empty_lhs, call_tok, m, h);
+            }
+            if (paste)
+                paste = 0;
+            j++;
+            continue;
+        }
+        if (b->kind == PT_IDENT && pp_is_local(m, b->text)) {
+            PpTok t = pp_hygiene_name(pp, m, b->text, seq, call_tok, h);
+
+            pp_rep_add(pp, &rep, t, &paste, &empty_lhs, call_tok, m, h);
+            j++;
+            continue;
+        }
+        {
+            PpTok t = *b;
+
+            t.file = call_tok->file;
+            t.line = call_tok->line;
+            t.col = call_tok->col;
+            t.macro = m;
+            t.hide = h;
+            t.flags = t.flags & ~2;
+            pp_rep_add(pp, &rep, t, &paste, &empty_lhs, call_tok, m, h);
+        }
+        j++;
+    }
+    if (paste)
+        pp_err(pp, call_tok->line, call_tok->col);
+    if (m->kind == PP_M_ROLE) {
+        if (m->role == PP_ROLE_EXPR)
+            pp_tb_push(pp, &rep, pp_wrap_tok(pp, ")", call_tok, m, h));
+        else if (m->role == PP_ROLE_STMT)
+            pp_tb_push(pp, &rep, pp_wrap_tok(pp, "}", call_tok, m, h));
+    }
+    /* 把调用里跨行的换行补回展开结果后面 */
+    if (rep.n > 0 && (call_tok->flags & 1))
+        rep.v[0].flags = rep.v[0].flags | 1;
+    for (k = 0; k < nl; k++) {
+        PpTok nlt = { PT_NEWLINE, 0, call_tok->file, call_tok->line,
+                      call_tok->col, 0, 0, { (char[:]){ 0, 0 } } };
+
+        pp_stk_push(pp, st, nlt);
+    }
+    pp_stk_push_rev(pp, st, rep.v, rep.n);
+    (void)nargs;
+    (void)seq;
+}
+
+/* ================= 宏展开：实参收集与主循环 ================= */
+
+/* 栈顶（跳过换行）是不是一个括号配平的宏调用？1=是，0=不是，-1=有 '(' 没 ')' */
+static int pp_stack_call_state(PpStack *st)
+{
+    int i = st->n - 1;
+    int depth = 0;
+
+    while (i >= 0 && st->v[i].kind == PT_NEWLINE)
+        i--;
+    if (i < 0)
+        return 0;
+    if (!pp_tok_is(&st->v[i], "("))
+        return 0;
+    for (; i >= 0; i--) {
+        if (st->v[i].kind == PT_NEWLINE)
+            continue;
+        if (pp_tok_is(&st->v[i], "("))
+            depth++;
+        else if (pp_tok_is(&st->v[i], ")")) {
+            depth--;
+            if (depth == 0)
+                return 1;
+        }
+    }
+    return -1;
+}
+
+static void pp_collect_args(Pp *pp, PpStack *st, PpMacro *m, PpTokBuf *raw,
+                            int *aoff, int *alen, int *pnargs, int *pnl,
+                            PpTok *at)
+{
+    int nl = 0;
+    int slot = 0;
+    int cur_start = 0;
+    int nargs = 0;
+    int depth = 0;
+    int vslot = m->variadic ? m->nparams : -1;
+    int slots = m->nparams + (m->variadic ? 1 : 0);
+    int done = 0;
+    int any_tok = 0;
+    PpTok t = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+    pp_tb_init(raw);
+    /* 吃掉 '('（中间允许换行） */
+    for (;;) {
+        if (!pp_stk_pop(st, &t)) {
+            pp_err(pp, at->line, at->col);
+            *pnargs = 0;
+            *pnl = nl;
+            return;
+        }
+        if (t.kind == PT_NEWLINE) {
+            nl++;
+            continue;
+        }
+        break;
+    }
+    cur_start = raw->n;
+    while (!done) {
+        if (!pp_stk_pop(st, &t)) {
+            pp_err(pp, at->line, at->col);
+            break;
+        }
+        if (t.kind == PT_NEWLINE) {
+            nl++;
+            continue;
+        }
+        if (depth == 0 && pp_tok_is(&t, ")")) {
+            if (slots > 0) {
+                if (slot <= PP_MAX_PARAMS) {
+                    aoff[slot] = cur_start;
+                    alen[slot] = raw->n - cur_start;
+                }
+                if (nargs < slot + 1)
+                    nargs = slot + 1;
+            }
+            done = 1;
+            break;
+        }
+        if (depth == 0 && pp_tok_is(&t, ",")) {
+            if (m->variadic && slot == vslot) {
+                pp_tb_push(pp, raw, t);
+                continue;
+            }
+            if (slot <= PP_MAX_PARAMS) {
+                aoff[slot] = cur_start;
+                alen[slot] = raw->n - cur_start;
+            }
+            if (nargs < slot + 1)
+                nargs = slot + 1;
+            if (slot < PP_MAX_PARAMS)
+                slot++;
+            else
+                pp_err(pp, at->line, at->col);
+            cur_start = raw->n;
+            continue;
+        }
+        if (pp_tok_is(&t, "(") || pp_tok_is(&t, "[") || pp_tok_is(&t, "{"))
+            depth++;
+        else if ((pp_tok_is(&t, ")") || pp_tok_is(&t, "]")
+                  || pp_tok_is(&t, "}")) && depth > 0)
+            depth--;
+        if (slot < PP_MAX_PARAMS
+            || (m->variadic && slot == vslot && slot <= PP_MAX_PARAMS)) {
+            pp_tb_push(pp, raw, t);
+            any_tok = 1;
+        }
+    }
+    if (slots == 0) {
+        if (any_tok)
+            pp_err(pp, at->line, at->col);
+        nargs = 0;
+    } else if (!m->variadic && nargs > slots) {
+        pp_err(pp, at->line, at->col);
+    }
+    *pnargs = nargs;
+    *pnl = nl;
+}
+
+static void pp_out_tok(Pp *pp, PpTokBuf *out, int emit, PpTok *t)
+{
+    if (emit)
+        pp_emit_tok(pp, t);
+    else
+        pp_tb_push(pp, out, *t);
+}
+
+static void pp_run_stack(Pp *pp, PpStack *st, PpTokBuf *out, int emit)
+{
+    while (st->n > 0) {
+        PpTok t = { PT_EOF, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } } };
+
+        if (!pp_stk_pop(st, &t))
+            break;
+        if (t.kind == PT_NEWLINE) {
+            if (emit)
+                pp_emit_newline(pp);
+            continue;
+        }
+        if (t.flags & PP_TF_OPAQUE) {
+            pp_out_tok(pp, out, emit, &t);
+            continue;
+        }
+        if (t.kind == PT_IDENT && !pp->expand_stopped) {
+            PpMacro *m = 0;
+
+            if (pp_streq_c(t.text, "__LINE__")) {
+                PpTok z = pp_mk_num_i64(pp, t.line, &t);
+
+                z.flags = t.flags & ~2;
+                z.macro = t.macro;
+                z.hide = t.hide;
+                pp_out_tok(pp, out, emit, &z);
+                continue;
+            }
+            if (pp_streq_c(t.text, "__FILE__")) {
+                Str fn = t.file >= 0 && t.file < pp->nreg
+                             ? pp->reg[t.file].name
+                             : pp_empty();
+                Str q = pp_quote_tok_text(pp, fn);
+                PpTok z = pp_mk_str(pp, q, &t);
+
+                z.flags = t.flags & ~2;
+                z.macro = t.macro;
+                z.hide = t.hide;
+                pp_out_tok(pp, out, emit, &z);
+                continue;
+            }
+            m = pp_macro_find(pp, t.text);
+            if (m && !pp_hide_has(t.hide, m)) {
+                int maxexp = pp->opts.max_expansions > 0
+                                 ? pp->opts.max_expansions
+                                 : 20000;
+                int cs = 1;
+
+                if (m->kind != PP_M_OBJECT) {
+                    cs = pp_stack_call_state(st);
+                    if (cs == 0) {
+                        pp_out_tok(pp, out, emit, &t);
+                        continue;
+                    }
+                    if (cs < 0) {
+                        pp_err(pp, t.line, t.col);
+                        pp_out_tok(pp, out, emit, &t);
+                        continue;
+                    }
+                }
+                if (pp->nexpan >= maxexp) {
+                    pp_err(pp, t.line, t.col);
+                    pp->expand_stopped = 1;
+                    pp_out_tok(pp, out, emit, &t);
+                    continue;
+                }
+                if (m->kind == PP_M_OBJECT) {
+                    PpTokBuf raw = { 0, 0, 0 };
+                    int aoff[PP_MAX_PARAMS + 1] = { 0 };
+                    int alen[PP_MAX_PARAMS + 1] = { 0 };
+                    PpTok *eargs[PP_MAX_PARAMS + 1] = { 0 };
+                    int neargs[PP_MAX_PARAMS + 1] = { 0 };
+
+                    pp_tb_init(&raw);
+                    pp->nexpan++;
+                    pp_expand_macro(pp, m, &t, st, &raw, aoff, alen, 0,
+                                    eargs, neargs, 0);
+                    continue;
+                } else {
+                    PpTokBuf raw = { 0, 0, 0 };
+                    int aoff[PP_MAX_PARAMS + 1] = { 0 };
+                    int alen[PP_MAX_PARAMS + 1] = { 0 };
+                    PpTok *eargs[PP_MAX_PARAMS + 1] = { 0 };
+                    int neargs[PP_MAX_PARAMS + 1] = { 0 };
+                    int nargs = 0;
+                    int nl = 0;
+                    int i = 0;
+
+                    pp_tb_init(&raw);
+                    pp_collect_args(pp, st, m, &raw, aoff, alen, &nargs, &nl,
+                                    &t);
+                    for (i = 0; i < nargs && i <= PP_MAX_PARAMS; i++) {
+                        if (alen[i] > 0 && raw.v) {
+                            pp_expand_list(pp, raw.v + aoff[i], alen[i],
+                                           &eargs[i], &neargs[i]);
+                        }
+                    }
+                    pp->nexpan++;
+                    pp_expand_macro(pp, m, &t, st, &raw, aoff, alen, nargs,
+                                    eargs, neargs, nl);
+                    continue;
+                }
+            }
+        }
+        pp_out_tok(pp, out, emit, &t);
+    }
+}
+
+static int pp_expand_list(Pp *pp, PpTok *in, int n, PpTok **outv, int *outn)
+{
+    PpStack st = { 0, 0, 0 };
+    PpTokBuf ob = { 0, 0, 0 };
+
+    pp_stk_init(&st);
+    pp_tb_init(&ob);
+    pp_stk_push_rev(pp, &st, in, n);
+    pp_run_stack(pp, &st, &ob, 0);
+    if (outv)
+        *outv = ob.v;
+    if (outn)
+        *outn = ob.n;
+    return ob.n;
+}
+
+/* ================= 阶段一：指令处理 ================= */
+
+static int pp_cond_active(PpCond *c, int n)
+{
+    return n <= 0 ? 1 : c[n - 1].active;
+}
+
+static Str pp_strip_quotes(Str s)
+{
+    if (s.s.len >= 2 && s.s.data[0] == '"'
+        && s.s.data[s.s.len - 1] == '"')
+        return pp_slice(s, 1, s.s.len - 2);
+    return s;
+}
+
+static Str pp_join_path(Pp *pp, Str dir, Str name)
+{
+    int need = 0;
+    char *p = 0;
+    int w = 0;
+    Str r = { (char[:]){ 0, 0 } };
+
+    if (dir.s.len == 0)
+        return pp_copy_str(pp, name);
+    need = dir.s.len + 1 + name.s.len;
+    p = (char *)pp_alloc(pp, need + 1, 1);
+    if (!p)
+        return r;
+    memcpy(p, dir.s.data, (usize)dir.s.len);
+    w = dir.s.len;
+    if (p[w - 1] != '/')
+        p[w++] = '/';
+    memcpy(p + w, name.s.data, (usize)name.s.len);
+    w += name.s.len;
+    p[w] = 0;
+    r.s = (char[:]){ p, w };
+    return r;
+}
+
+/* 在当前文件目录、incdirs、虚拟表原名里找 include 目标 */
+static int pp_resolve_include(Pp *pp, int cur_fid, Str name, int is_system)
+{
+    int i = 0;
+    Str dir = pp_empty();
+    Str cur = pp_empty();
+
+    if (cur_fid >= 0 && cur_fid < pp->nreg)
+        cur = pp->reg[cur_fid].name;
+    if (!is_system) {
+        Str cand = pp_empty();
+        int id = 0;
+
+        for (i = cur.s.len - 1; i >= 0; i--)
+            if (cur.s.data[i] == '/')
+                break;
+        if (i >= 0) {
+            dir = pp_slice(cur, 0, i + 1);
+            cand = pp_join_path(pp, dir, name);
+        } else {
+            cand = name;
+        }
+        id = pp_reg_find(pp, cand);
+        if (id >= 0)
+            return id;
+    }
+    if (pp->opts.incdirs) {
+        for (i = 0; i < pp->opts.n_incdirs; i++) {
+            Str cand = pp_join_path(pp, pp->opts.incdirs[i], name);
+            int id = pp_reg_find(pp, cand);
+
+            if (id >= 0)
+                return id;
+        }
+    }
+    return pp_reg_find(pp, name);
+}
+
+static void pp_push_adjusted(Pp *pp, PpTokBuf *out, PpTok *t, int file,
+                             int adj)
+{
+    PpTok c = *t;
+
+    c.file = file;
+    c.line = t->line + adj;
+    c.flags = (c.flags & ~PP_TF_BOL) | PP_TF_OPAQUE;
+    pp_tb_push(pp, out, c);
+}
+
+/* 把 `#include ...` 原样保留成 opaque 行（parser/lex 会跳过预处理行） */
+static void pp_emit_opaque(Pp *pp, PpTok *hash_tok, PpTok *d, int dn,
+                           PpTokBuf *out, int cur_fid, int line_adj)
+{
+    int i = 0;
+
+    pp_push_adjusted(pp, out, hash_tok, cur_fid, line_adj);
+    for (i = 0; i < dn; i++)
+        pp_push_adjusted(pp, out, &d[i], cur_fid, line_adj);
+}
+
+static void pp_do_define(Pp *pp, PpTok *d, int dn, int mapped_line,
+                         int cur_fid)
+{
+    int i = 1;
+    Str name = pp_empty();
+    int kind = PP_M_OBJECT;
+    int variadic = 0;
+    Str vname = pp_empty();
+    Str pname[PP_MAX_PARAMS] = { { (char[:]){ 0, 0 } } };
+    int nparams = 0;
+    PpTok *body = 0;
+    int nbody = 0;
+    PpMacro *m = 0;
+    int k = 0;
+
+    if (i >= dn || d[i].kind != PT_IDENT) {
+        pp_err(pp, mapped_line, dn > 0 ? d[0].col : 1);
+        return;
+    }
+    name = d[i].text;
+    i++;
+    if (i < dn && pp_tok_is(&d[i], "(") && !pp_tok_space(&d[i])) {
+        kind = PP_M_FUNC;
+        i++;
+        if (i < dn && pp_tok_is(&d[i], ")")) {
+            i++;
+        } else {
+            for (;;) {
+                if (i >= dn) {
+                    pp_err(pp, mapped_line, d[0].col);
+                    break;
+                }
+                if (pp_tok_is(&d[i], "...")) {
+                    variadic = 1;
+                    i++;
+                    if (i < dn && pp_tok_is(&d[i], ")"))
+                        i++;
+                    break;
+                }
+                if (d[i].kind != PT_IDENT) {
+                    pp_err(pp, mapped_line, d[i].col);
+                    break;
+                }
+                if (i + 1 < dn && pp_tok_is(&d[i + 1], "...")) {
+                    variadic = 1;
+                    vname = d[i].text;
+                    i += 2;
+                    if (i < dn && pp_tok_is(&d[i], ")"))
+                        i++;
+                    break;
+                }
+                if (nparams < PP_MAX_PARAMS) {
+                    pname[nparams] = d[i].text;
+                    nparams++;
+                } else {
+                    pp_err(pp, mapped_line, d[i].col);
+                }
+                i++;
+                if (i < dn && pp_tok_is(&d[i], ",")) {
+                    i++;
+                    continue;
+                }
+                if (i < dn && pp_tok_is(&d[i], ")")) {
+                    i++;
+                    break;
+                }
+                pp_err(pp, mapped_line, d[i < dn ? i : dn - 1].col);
+                break;
+            }
+        }
+    }
+    if (i > dn)
+        i = dn;
+    nbody = dn - i;
+    body = (PpTok *)pp_alloc(pp, (nbody > 0 ? nbody : 1) * (int)sizeof(PpTok),
+                             8);
+    if (!body)
+        return;
+    for (k = 0; k < nbody; k++) {
+        body[k] = d[i + k];
+        body[k].flags = body[k].flags & ~2;
+    }
+    if (nbody > 0)
+        body[0].flags = body[0].flags & ~1;
+    m = pp_macro_define(pp, name, kind, cur_fid, mapped_line, d[0].col);
+    if (!m)
+        return;
+    m->variadic = variadic;
+    m->vname = vname;
+    m->nparams = nparams;
+    for (k = 0; k < nparams; k++)
+        m->pname[k] = pname[k];
+    m->body = body;
+    m->nbody = nbody;
+    /* 坏的 ## / # 位置记 nerr */
+    for (k = 0; k < nbody; k++) {
+        if (pp_tok_is(&body[k], "##")
+            && (k == 0 || k + 1 >= nbody))
+            pp_err(pp, mapped_line, body[k].col);
+        if (pp_tok_is(&body[k], "#") && k + 1 >= nbody
+            && kind == PP_M_FUNC)
+            pp_err(pp, mapped_line, body[k].col);
+    }
+}
+
+static void pp_do_include(Pp *pp, PpTok *hash_tok, PpTok *d, int dn,
+                          int mapped_line, int cur_fid, int line_adj,
+                          PpTokBuf *out)
+{
+    int is_system = 0;
+    Str name = pp_empty();
+    int id = -1;
+    int i = 0;
+
+    if (dn < 2) {
+        pp_err(pp, mapped_line, dn > 0 ? d[0].col : 1);
+        return;
+    }
+    if (d[1].kind == PT_STR) {
+        name = pp_strip_quotes(d[1].text);
+    } else if (pp_tok_is(&d[1], "<")) {
+        int total = 0;
+        int w = 0;
+        int close = -1;
+        char *p = 0;
+        Str s = { (char[:]){ 0, 0 } };
+
+        is_system = 1;
+        for (i = 2; i < dn; i++) {
+            if (pp_tok_is(&d[i], ">")) {
+                close = i;
+                break;
+            }
+            total += d[i].text.s.len;
+        }
+        if (close < 0) {
+            pp_err(pp, mapped_line, d[1].col);
+            return;
+        }
+        p = (char *)pp_alloc(pp, total + 1, 1);
+        if (!p)
+            return;
+        for (i = 2; i < close; i++) {
+            if (d[i].text.s.len > 0)
+                memcpy(p + w, d[i].text.s.data, (usize)d[i].text.s.len);
+            w += d[i].text.s.len;
+        }
+        p[w] = 0;
+        s.s = (char[:]){ p, w };
+        name = s;
+    } else {
+        pp_err(pp, mapped_line, d[1].col);
+        return;
+    }
+    if (is_system && !pp->opts.expand_system) {
+        pp_emit_opaque(pp, hash_tok, d, dn, out, cur_fid, line_adj);
+        return;
+    }
+    id = pp_resolve_include(pp, cur_fid, name, is_system);
+    if (id < 0) {
+        if (pp->opts.missing_include_opaque) {
+            pp_emit_opaque(pp, hash_tok, d, dn, out, cur_fid, line_adj);
+            return;
+        }
+        pp_err(pp, mapped_line, d[0].col);
+        return;
+    }
+    if (pp->file_once[id])
+        return;
+    {
+        int maxd = pp->opts.max_include_depth > 0
+                       ? pp->opts.max_include_depth
+                       : 16;
+
+        if (pp->depth >= maxd) {
+            pp_err(pp, mapped_line, d[0].col);
+            return;
+        }
+    }
+    pp_process_file(pp, id, out);
+}
+
+static void pp_do_line(Pp *pp, PpTok *d, int dn, int at, int phys_line,
+                       int mapped_line, int *line_adj, int *cur_fid)
+{
+    int ok = 1;
+    i64 v = 0;
+
+    if (at >= dn || d[at].kind != PT_NUM) {
+        pp_err(pp, mapped_line, dn > 0 ? d[at < dn ? at : dn - 1].col : 1);
+        return;
+    }
+    v = pp_parse_int(d[at].text, &ok);
+    if (!ok) {
+        pp_err(pp, mapped_line, d[at].col);
+        return;
+    }
+    *line_adj = (int)v - (phys_line + 1);
+    if (at + 1 < dn && d[at + 1].kind == PT_STR) {
+        Str nm = pp_strip_quotes(d[at + 1].text);
+        int id = pp_reg_add(pp, nm, pp_empty());
+
+        if (id < 0)
+            pp_err(pp, mapped_line, d[at + 1].col);
+        else
+            *cur_fid = id;
+    }
+}
+
+static void pp_do_directive(Pp *pp, PpTok *hash_tok, PpTok *d, int dn,
+                            int phys_line, int mapped_line, int *line_adj,
+                            int *cur_fid, PpCond *conds, int *pncond,
+                            int file_id, PpTokBuf *out)
+{
+    int active = pp_cond_active(conds, *pncond);
+    int col = dn > 0 ? d[0].col : hash_tok->col;
+
+    if (dn <= 0)
+        return;
+    if (d[0].kind == PT_NUM) {
+        if (active)
+            pp_do_line(pp, d, dn, 0, phys_line, mapped_line, line_adj,
+                       cur_fid);
+        return;
+    }
+    if (d[0].kind != PT_IDENT) {
+        if (active)
+            pp_err(pp, mapped_line, col);
+        return;
+    }
+    if (pp_streq_c(d[0].text, "define")) {
+        if (active)
+            pp_do_define(pp, d, dn, mapped_line, *cur_fid);
+        return;
+    }
+    if (pp_streq_c(d[0].text, "undef")) {
+        if (active) {
+            if (dn < 2 || d[1].kind != PT_IDENT) {
+                pp_err(pp, mapped_line, col);
+            } else {
+                PpMacro *m = pp_macro_find(pp, d[1].text);
+
+                if (m)
+                    m->defined = 0;
+            }
+        }
+        return;
+    }
+    if (pp_streq_c(d[0].text, "include")) {
+        if (active)
+            pp_do_include(pp, hash_tok, d, dn, mapped_line, *cur_fid,
+                          *line_adj, out);
+        return;
+    }
+    if (pp_streq_c(d[0].text, "if")) {
+        int parent = active;
+        int val = 0;
+
+        if (*pncond >= PP_MAX_COND) {
+            pp_err(pp, mapped_line, col);
+            return;
+        }
+        if (parent)
+            val = pp_eval_if(pp, d + 1, dn - 1, &d[0]);
+        conds[*pncond].parent = parent;
+        conds[*pncond].active = parent && val;
+        conds[*pncond].taken = parent && val;
+        conds[*pncond].has_else = 0;
+        conds[*pncond].line = mapped_line;
+        (*pncond)++;
+        return;
+    }
+    if (pp_streq_c(d[0].text, "ifdef")
+        || pp_streq_c(d[0].text, "ifndef")) {
+        int parent = active;
+        int val = 0;
+        int isdef = 0;
+
+        if (*pncond >= PP_MAX_COND) {
+            pp_err(pp, mapped_line, col);
+            return;
+        }
+        if (dn < 2 || d[1].kind != PT_IDENT) {
+            pp_err(pp, mapped_line, col);
+            return;
+        }
+        isdef = pp_macro_find(pp, d[1].text) != 0;
+        val = pp_streq_c(d[0].text, "ifdef") ? isdef : !isdef;
+        conds[*pncond].parent = parent;
+        conds[*pncond].active = parent && val;
+        conds[*pncond].taken = parent && val;
+        conds[*pncond].has_else = 0;
+        conds[*pncond].line = mapped_line;
+        (*pncond)++;
+        return;
+    }
+    if (pp_streq_c(d[0].text, "elif")) {
+        if (*pncond <= 0) {
+            pp_err(pp, mapped_line, col);
+            return;
+        }
+        if (conds[*pncond - 1].has_else) {
+            pp_err(pp, mapped_line, col);
+            return;
+        }
+        if (!conds[*pncond - 1].parent || conds[*pncond - 1].taken) {
+            conds[*pncond - 1].active = 0;
+        } else {
+            int val = pp_eval_if(pp, d + 1, dn - 1, &d[0]);
+
+            conds[*pncond - 1].active = val;
+            if (val)
+                conds[*pncond - 1].taken = 1;
+        }
+        return;
+    }
+    if (pp_streq_c(d[0].text, "else")) {
+        if (*pncond <= 0) {
+            pp_err(pp, mapped_line, col);
+            return;
+        }
+        if (conds[*pncond - 1].has_else) {
+            pp_err(pp, mapped_line, col);
+            return;
+        }
+        conds[*pncond - 1].active = conds[*pncond - 1].parent
+                                   && !conds[*pncond - 1].taken;
+        conds[*pncond - 1].taken = 1;
+        conds[*pncond - 1].has_else = 1;
+        return;
+    }
+    if (pp_streq_c(d[0].text, "endif")) {
+        if (*pncond <= 0)
+            pp_err(pp, mapped_line, col);
+        else
+            (*pncond)--;
+        return;
+    }
+    if (pp_streq_c(d[0].text, "line")) {
+        if (active)
+            pp_do_line(pp, d, dn, 1, phys_line, mapped_line, line_adj,
+                       cur_fid);
+        return;
+    }
+    if (pp_streq_c(d[0].text, "error")) {
+        if (active)
+            pp_err(pp, mapped_line, col);
+        return;
+    }
+    if (pp_streq_c(d[0].text, "pragma")) {
+        if (active && dn >= 2 && d[1].kind == PT_IDENT
+            && pp_streq_c(d[1].text, "once") && file_id >= 0
+            && file_id < PP_MAX_FILES)
+            pp->file_once[file_id] = 1;
+        return;
+    }
+    if (active)
+        pp_err(pp, mapped_line, col);
+}
+
+static void pp_process_file(Pp *pp, int file_id, PpTokBuf *out)
+{
+    Str src = pp->reg[file_id].content;
+    int count = 0;
+    PpTok *toks = 0;
+    int n = 0;
+    PpCond conds[PP_MAX_COND] = { 0 };
+    int ncond = 0;
+    int line_adj = 0;
+    int cur_fid = file_id;
+    int brace_depth = 0;
+    int i = 0;
+    int maxd = pp->opts.max_include_depth > 0 ? pp->opts.max_include_depth
+                                               : 16;
+
+    if (pp->oom)
+        return;
+    pp->nfiles++;
+    if (pp->depth >= maxd) {
+        pp_err(pp, 1, 1);
+        return;
+    }
+    pp->depth++;
+    memset(conds, 0, sizeof conds);
+    count = pp_lex(src, file_id, 0, 0);
+    toks = (PpTok *)pp_alloc(pp, (count + 1) * (int)sizeof(PpTok), 8);
+    if (!toks) {
+        pp->depth--;
+        return;
+    }
+    n = pp_lex(src, file_id, toks, count + 1);
+    while (i < n) {
+        PpTok *t = &toks[i];
+        int active = pp_cond_active(conds, ncond);
+
+        if (t->kind == PT_NEWLINE) {
+            if (pp->opts.keep_line || active) {
+                PpTok nl = *t;
+
+                nl.file = cur_fid;
+                nl.line = t->line + line_adj;
+                pp_tb_push(pp, out, nl);
+            }
+            i++;
+            continue;
+        }
+        if (pp_tok_bol(t) && pp_tok_is(t, "#")) {
+            int j = i + 1;
+            int dn = 0;
+            int mapped = t->line + line_adj;
+
+            while (j < n && toks[j].kind != PT_NEWLINE)
+                j++;
+            dn = j - (i + 1);
+            pp_do_directive(pp, t, &toks[i + 1], dn, t->line, mapped,
+                            &line_adj, &cur_fid, conds, &ncond, file_id, out);
+            if (j < n) {
+                if (pp->opts.keep_line
+                    || pp_cond_active(conds, ncond)) {
+                    PpTok nl = toks[j];
+
+                    nl.file = cur_fid;
+                    nl.line = toks[j].line + line_adj;
+                    pp_tb_push(pp, out, nl);
+                }
+                i = j + 1;
+            } else {
+                i = j;
+            }
+            continue;
+        }
+        if (!active) {
+            i++;
+            continue;
+        }
+        if (brace_depth == 0 && t->kind == PT_IDENT) {
+            int used = 0;
+
+            if (pp_try_role(pp, toks, n, i, cur_fid, line_adj, &used)) {
+                int q = 0;
+
+                for (q = i; q < i + used && q < n; q++) {
+                    if (toks[q].kind == PT_NEWLINE && pp->opts.keep_line) {
+                        PpTok nl = toks[q];
+
+                        nl.file = cur_fid;
+                        nl.line = toks[q].line + line_adj;
+                        pp_tb_push(pp, out, nl);
+                    }
+                }
+                i += used;
+                continue;
+            }
+        }
+        {
+            PpTok c = *t;
+
+            c.file = cur_fid;
+            c.line = t->line + line_adj;
+            if (pp_tok_is(t, "{"))
+                brace_depth++;
+            else if (pp_tok_is(t, "}") && brace_depth > 0)
+                brace_depth--;
+            pp_tb_push(pp, out, c);
+        }
+        i++;
+    }
+    if (ncond > 0)
+        pp_err(pp, conds[0].line, 1);
+    pp->depth--;
+}
+
+/* ================= 对外入口 ================= */
+
+PpOpts pp_opts_default(void)
+{
+    PpOpts o = { 0, 0, 16, 20000, 1 << 20, 1, 0, 0 };
+
+    return o;
+}
+
+PpResult *pp_expand(Arena *a, Str path, Str src, PpOpts *opts, PpFiles *files)
+{
+    Pp pp = { 0 };
+    PpTokBuf flat = { 0, 0, 0 };
+    PpStack st = { 0, 0, 0 };
+    PpResult *r = 0;
+    PpFile *reg = 0;
+    int i = 0;
+
+    if (!a)
+        return 0;
+    memset(&pp, 0, sizeof pp);
+    pp.a = a;
+    if (opts)
+        pp.opts = *opts;
+    else
+        pp.opts = pp_opts_default();
+    if (pp.opts.max_include_depth <= 0)
+        pp.opts.max_include_depth = 16;
+    if (pp.opts.max_expansions <= 0)
+        pp.opts.max_expansions = 20000;
+    if (pp.opts.max_output <= 0)
+        pp.opts.max_output = 1 << 20;
+    if (pp.opts.n_incdirs < 0)
+        pp.opts.n_incdirs = 0;
+    pp.out_line = 1;
+    pp.out_col = 1;
+    pp_reg_add(&pp, path, src);
+    if (files && files->v) {
+        for (i = 0; i < files->n; i++) {
+            if (pp_reg_find(&pp, files->v[i].name) < 0)
+                pp_reg_add(&pp, files->v[i].name, files->v[i].content);
+        }
+    }
+    pp_tb_init(&flat);
+    pp_process_file(&pp, 0, &flat);
+    pp_stk_init(&st);
+    pp_stk_push_rev(&pp, &st, flat.v, flat.n);
+    pp_run_stack(&pp, &st, 0, 1);
+    reg = (PpFile *)pp_alloc(&pp, (pp.nreg > 0 ? pp.nreg : 1)
+                                      * (int)sizeof(PpFile), 8);
+    if (reg && pp.nreg > 0)
+        memcpy(reg, pp.reg, (usize)pp.nreg * sizeof(PpFile));
+    r = (PpResult *)a->alloc((int)sizeof(PpResult), 8);
+    if (!r)
+        return 0;
+    memset(r, 0, sizeof(PpResult));
+    if (pp.out.buf && pp.out.len > 0)
+        r->text.s = (char[:]){ pp.out.buf, pp.out.len };
+    else
+        r->text = pp_empty();
+    r->map = pp.map;
+    r->nerr = pp.nerr;
+    r->nerrl = pp.nerrl;
+    for (i = 0; i < pp.nerrl && i < PP_ERR_CAP; i++) {
+        r->errl[i] = pp.errl[i];
+        r->errc[i] = pp.errc[i];
+    }
+    r->nfiles = pp.nfiles;
+    r->nexpr = pp.nexpr;
+    r->nexpan = pp.nexpan;
+    r->oom = pp.oom;
+    r->reg = reg;
+    r->nreg = pp.nreg;
+    return r;
+}
+
+int pp_locate(PpResult *self, int out_line, int out_col, PpLoc *out)
+{
+    int off = 0;
+    int line = 1;
+    int col = 1;
+    int i = 0;
+    int delta = 0;
+    PpMap *m = 0;
+    PpMap *best = 0;
+    PpLoc r = { { (char[:]){ 0, 0 } }, 0, 0, 0, { (char[:]){ 0, 0 } },
+                { (char[:]){ 0, 0 } } };
+
+    if (!self || !out || out_line < 1 || out_col < 1)
+        return 0;
+    r.file = pp_empty();
+    r.line = 0;
+    r.col = 0;
+    r.macro = pp_empty();
+    r.macro_line = 0;
+    r.def_file = pp_empty();
+    off = -1;
+    for (i = 0; i < self->text.s.len; i++) {
+        if (line == out_line && col == out_col) {
+            off = i;
+            break;
+        }
+        if (self->text.s.data[i] == '\n') {
+            line++;
+            col = 1;
+        } else {
+            col++;
+        }
+    }
+    if (off < 0) {
+        if (line == out_line && col == out_col)
+            off = self->text.s.len;
+        else
+            return 0;
+    }
+    m = self->map;
+    while (m) {
+        if (m->out_off > off)
+            break;
+        best = m;
+        if (off < m->out_off + m->out_len)
+            break;
+        m = m->next;
+    }
+    if (!best)
+        return 0;
+    delta = off - best->out_off;
+    if (delta < 0)
+        delta = 0;
+    if (delta > best->out_len)
+        delta = best->out_len;
+    if (self->reg && best->file >= 0 && best->file < self->nreg)
+        r.file = self->reg[best->file].name;
+    r.line = best->line;
+    r.col = best->col + delta;
+    if (best->macro) {
+        r.macro = best->macro->name;
+        r.macro_line = best->macro->def_line;
+        if (self->reg && best->macro->def_file >= 0
+            && best->macro->def_file < self->nreg)
+            r.def_file = self->reg[best->macro->def_file].name;
+    }
+    *out = r;
+    return 1;
+}
+
+/* ================= 自测辅助 ================= */
+
+static int pp_test_find(Str hay, const char *needle, int from)
+{
+    int n = 0;
+    int i = 0;
+
+    if (!needle)
+        return -1;
+    n = (int)strlen(needle);
+    if (n == 0)
+        return from;
+    for (i = from; i + n <= hay.s.len; i++)
+        if (memcmp(hay.s.data + i, needle, (usize)n) == 0)
+            return i;
+    return -1;
+}
+
+static int pp_test_has(Str hay, const char *needle)
+{
+    return pp_test_find(hay, needle, 0) >= 0;
+}
+
+static int pp_test_str_eq(Str a, const char *z)
+{
+    int n = z ? (int)strlen(z) : 0;
+
+    if (a.s.len != n)
+        return 0;
+    if (n == 0)
+        return 1;
+    return memcmp(a.s.data, z, (usize)n) == 0;
+}
+
+static int pp_test_count(Str hay, const char *needle)
+{
+    int c = 0;
+    int at = 0;
+    int n = needle ? (int)strlen(needle) : 0;
+
+    if (n <= 0)
+        return 0;
+    for (;;) {
+        at = pp_test_find(hay, needle, at);
+
+        if (at < 0)
+            break;
+        c++;
+        at += n;
+    }
+    return c;
+}
+
+static void pp_test_off_lc(Str text, int off, int *line, int *col)
+{
+    int i = 0;
+    int l = 1;
+    int c = 1;
+
+    for (i = 0; i < off && i < text.s.len; i++) {
+        if (text.s.data[i] == '\n') {
+            l++;
+            c = 1;
+        } else {
+            c++;
+        }
+    }
+    if (line)
+        *line = l;
+    if (col)
+        *col = c;
+}
+
+static int pp_test_locate_sub(PpResult *r, const char *needle, PpLoc *loc)
+{
+    int off = 0;
+    int l = 1;
+    int c = 1;
+
+    if (!r || !loc)
+        return 0;
+    off = pp_test_find(r->text, needle, 0);
+    if (off < 0)
+        return 0;
+    pp_test_off_lc(r->text, off, &l, &c);
+    return pp_locate(r, l, c, loc);
+}
+
+/* ================= 自测 ================= */
+
+test "对象/函数宏、#、##、__LINE__/__FILE__" {
+    u8 buf[1 << 17] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    PpOpts o = pp_opts_default();
+    PpResult *r = pp_expand(
+        &a, S("t.c6"),
+        S("#define N 3\n"
+          "#define ADD(a, b) ((a) + (b))\n"
+          "#define STR(x) #x\n"
+          "#define CAT(a, b) a ## b\n"
+          "#define V(...) sum(__VA_ARGS__)\n"
+          "#define R R\n"
+          "int CAT(var, 1) = ADD(N, 2);\n"
+          "const char *s = STR(hello world);\n"
+          "int line = __LINE__;\n"
+          "const char *file = __FILE__;\n"
+          "int v = V(1, 2, 3);\n"
+          "int r = R;\n"),
+        &o, 0);
+
+    if (!r)
+        return err(1, "pp_expand 返回 0");
+    if (r->nerr != 0)
+        return err(2, "正常宏展开不应报错");
+    if (!pp_test_has(r->text, "int var1 = ((3) + (2));"))
+        return err(3, "对象/函数宏或 ## 拼接结果不对");
+    if (!pp_test_has(r->text, "\"hello world\""))
+        return err(4, "# 字符串化结果不对");
+    if (!pp_test_has(r->text, "int line = 9;"))
+        return err(5, "__LINE__ 没有取到调用点行号");
+    if (!pp_test_has(r->text, "\"t.c6\""))
+        return err(6, "__FILE__ 没有取到当前文件名");
+    if (!pp_test_has(r->text, "int v = sum(1, 2, 3);"))
+        return err(7, "变参宏 __VA_ARGS__ 展开不对");
+    if (!pp_test_has(r->text, "int r = R;"))
+        return err(8, "自引用宏没有靠 hideset 停下");
+    if (r->nexpan <= 0 || r->nexpr != 0)
+        return err(9, "展开计数/表达式计数不对");
+}
+
+test "条件编译：#if/#ifdef/#ifndef/#elif/#else 与跳过分支" {
+    u8 buf[1 << 17] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    PpOpts o = pp_opts_default();
+    PpResult *r = pp_expand(
+        &a, S("c.c6"),
+        S("#define X 2\n#if defined(X) && X == 2 && (1 << 4) == 16 && (3 ? 2 : 0) == 2\nint yes = 1;\n#elif X == 3\nint no = 1;\n#else\nint no2 = 1;\n#endif\n#ifndef Y\n#define Y 7\n#endif\n#if UNKNOWN_IDENT\nint bad = 1;\n#else\nint ok = 1;\n#endif\n#ifdef Y\nint y = Y;\n#else\nint z = 0;\n#endif\n#if 0\nint skipped = 1;\n#if 1\nint nested = 1;\n#endif\n#endif\n"),
+        &o, 0);
+
+    if (!r)
+        return err(1, "pp_expand 返回 0");
+    if (r->nerr != 0)
+        return err(2, "条件编译正常输入不应报错");
+    if (!pp_test_has(r->text, "int yes = 1;"))
+        return err(3, "#if 真分支没有保留");
+    if (pp_test_has(r->text, "int no2 = 1;")
+        || pp_test_has(r->text, "int bad = 1;"))
+        return err(4, "不该保留的分支被输出了");
+    if (!pp_test_has(r->text, "int ok = 1;"))
+        return err(5, "未知标识符应当按 0 处理");
+    if (!pp_test_has(r->text, "int y = 7;"))
+        return err(6, "#ifndef 里定义的宏没有生效");
+    if (pp_test_has(r->text, "int skipped = 1;")
+        || pp_test_has(r->text, "int nested = 1;"))
+        return err(7, "#if 0 跳过区里的内容被展开了");
+    if (r->nexpr < 3)
+        return err(8, "#if 表达式计数不对");
+}
+
+test "虚拟 include、include guard、#pragma once、系统头 opaque" {
+    u8 buf[1 << 17] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    PpFile fv[4] = { { { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } } },
+                     { { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } } },
+                     { { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } } },
+                     { { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } } } };
+    PpFiles fs = { 0, 0, 0 };
+    Str dirs[1] = { S("dir") };
+    PpOpts o = pp_opts_default();
+    PpResult *r = 0;
+
+    pp_files_init(&fs, fv, 4);
+    if (pp_add_file(&fs, S("a.h"),
+                    S("#ifndef A_H\n#define A_H\nint a = 1;\n#endif\n"))
+        != 0)
+        return err(1, "pp_add_file(a.h) 失败");
+    if (pp_add_file(&fs, S("b.h"), S("#pragma once\nint b = 2;\n")) != 1)
+        return err(2, "pp_add_file(b.h) 失败");
+    if (pp_add_file(&fs, S("dir/c.h"), S("int c = 3;\n")) != 2)
+        return err(3, "pp_add_file(dir/c.h) 失败");
+    o.incdirs = dirs;
+    o.n_incdirs = 1;
+    r = pp_expand(
+        &a, S("src/main.c6"),
+        S("#define stdio BAD\n#include \"a.h\"\n#include \"a.h\"\n#include \"b.h\"\n#include \"b.h\"\n#include \"c.h\"\n#include <stdio.h>\nint mainv = a + b + c;\n"),
+        &o, &fs);
+    if (!r)
+        return err(4, "pp_expand 返回 0");
+    if (r->nerr != 0)
+        return err(5, "正常 include 不应报错");
+    if (pp_test_count(r->text, "int a = 1;") != 1)
+        return err(6, "include guard 没有阻止重复包含");
+    if (pp_test_count(r->text, "int b = 2;") != 1)
+        return err(7, "#pragma once 没有阻止重复包含");
+    if (!pp_test_has(r->text, "int c = 3;"))
+        return err(8, "incdirs 搜索没有找到 c.h");
+    if (!pp_test_has(r->text, "#include <stdio.h>"))
+        return err(9, "系统头没有按 opaque 行保留");
+    if (r->nfiles < 4)
+        return err(10, "include 文件计数不对");
+}
+
+test "角色宏：expr/stmt/ident/type、嵌套与卫生名" {
+    u8 buf[1 << 18] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    PpOpts o = pp_opts_default();
+    PpResult *r = pp_expand(
+        &a, S("role.c6"),
+        S("stmt swap(expr a, expr b) {\n    typeof(a) tmp = (a);\n    (a) = (b);\n    (b) = tmp;\n}\nexpr imax(expr a, expr b) { a > b ? a : b; }\nexpr sq(expr a) { a * a; }\nident cat(ident a, ident b) { a ## b }\ntype ptr(type T) { T * }\nstmt twice(stmt s) { s; s; }\nstmt outer(expr a, expr b) {\n    typeof(a) t = (a);\n    swap(t, b);\n    (a) = t;\n}\nstmt dbl(expr v) {\n    int __local tmp = (v);\n    tmp = tmp * 2;\n    (v) = tmp;\n}\nint cat(x, y) = 0;\nptr(int) p = 0;\nint v = sq(imax(2, 3));\nvoid f(void) { int a = 1; int b = 2; swap(a, b); twice(a++); outer(a, b); dbl(a); }\n"),
+        &o, 0);
+
+    if (!r)
+        return err(1, "pp_expand 返回 0");
+    if (r->nerr != 0)
+        return err(2, "角色宏正常输入不应报错");
+    if (!pp_test_has(r->text, "int xy = 0;"))
+        return err(3, "ident 角色 + ## 拼接不对");
+    if (!pp_test_has(r->text, "int *"))
+        return err(4, "type 角色展开不对");
+    if (!pp_test_has(r->text, "((2) > (3) ? (2) : (3))"))
+        return err(5, "expr 角色嵌套与实参加括号不对");
+    if (pp_test_count(r->text, "a++;") < 2)
+        return err(6, "stmt 角色没有把实参重放两次");
+    if (!pp_test_has(r->text, "swap__tmp__h"))
+        return err(7, "stmt 局部变量没有卫生重命名");
+    if (!pp_test_has(r->text, "outer__t__h"))
+        return err(8, "嵌套角色宏外层局部变量没有卫生重命名");
+    if (pp_test_has(r->text, "dbl__tmp"))
+        return err(9, "__local 变量不应被重命名");
+    if (!pp_test_has(r->text, "int tmp ="))
+        return err(10, "__local 标记本身没有被丢掉");
+}
+
+test "源码映射：宏、include、#line" {
+    u8 buf[1 << 18] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    PpFile fv[1] = { { { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } } } };
+    PpFiles fs = { 0, 0, 0 };
+    PpOpts o = pp_opts_default();
+    PpResult *r = 0;
+    PpLoc loc = { { (char[:]){ 0, 0 } }, 0, 0, 0, { (char[:]){ 0, 0 } },
+                  { (char[:]){ 0, 0 } } };
+
+    pp_files_init(&fs, fv, 1);
+    if (pp_add_file(&fs, S("inc.h"), S("int z = 9;\n")) != 0)
+        return err(1, "pp_add_file(inc.h) 失败");
+    r = pp_expand(
+        &a, S("main.c6"),
+        S("#include \"inc.h\"\n#define M 42\nint x = M;\n#line 100 \"virt.c6\"\nint y = 7;\n"),
+        &o, &fs);
+    if (!r)
+        return err(2, "pp_expand 返回 0");
+    if (r->nerr != 0)
+        return err(3, "映射测试的正常输入不应报错");
+    if (!pp_test_locate_sub(r, "int z = 9;", &loc))
+        return err(4, "定位不到 include 文件里的 token");
+    if (!pp_test_str_eq(loc.file, "inc.h") || loc.line != 1)
+        return err(5, "include 文件里的 token 没有映射回 inc.h:1");
+    if (!pp_test_locate_sub(r, "42", &loc))
+        return err(6, "定位不到宏展开结果");
+    if (!pp_test_str_eq(loc.file, "main.c6") || loc.line != 3)
+        return err(7, "宏展开结果没有映射回调用点 main.c6:3");
+    if (!pp_test_str_eq(loc.macro, "M") || loc.macro_line != 2
+        || !pp_test_str_eq(loc.def_file, "main.c6"))
+        return err(8, "宏名/定义行/定义文件没有记到 PpLoc 里");
+    if (!pp_test_locate_sub(r, "int y", &loc))
+        return err(9, "定位不到 #line 之后的 token");
+    if (!pp_test_str_eq(loc.file, "virt.c6") || loc.line != 100)
+        return err(10, "#line 没有改写后续行号/文件名");
+    if (!pp_test_locate_sub(r, "7", &loc) || loc.line != 100
+        || !pp_test_str_eq(loc.file, "virt.c6"))
+        return err(11, "#line 没有覆盖同一行的其它 token");
+    if (pp_locate(r, 0, 1, &loc) || pp_locate(r, 99999, 1, &loc))
+        return err(12, "越界坐标不应定位成功");
+}
+
+test "边界：空输入、注释/字符串、CRLF、无结尾换行、空实参、跳过指令" {
+    u8 buf[1 << 18] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    PpOpts o = pp_opts_default();
+    PpResult *r = pp_expand(&a, S("empty.c6"), S(""), &o, 0);
+
+    if (!r || r->nerr != 0 || r->text.s.len != 0)
+        return err(1, "空输入应当成功且输出为空");
+    if (r->nfiles != 1)
+        return err(2, "空输入的文件计数不对");
+
+    r = pp_expand(
+        &a, S("edge.c6"),
+        S("/* #define BAD 1 */\n// #include \"nope.h\"\nconst char *s = \"// not comment /* still string */ #define X 1\";\nchar c = '/'; int a = 1; // #endif\r\n#define A 5\r\nint x = A;\n#define ADD(a,b) ((a)+(b))\n#define EMPTY(a) x a y\nint m = ADD(\n 1,\n 2);\nint e = EMPTY();\n#if 0\n#bogus\nint skipped;\n#endif\nint ok = 1;"),
+        &o, 0);
+    if (!r)
+        return err(3, "pp_expand 返回 0");
+    if (r->nerr != 0)
+        return err(4, "边界正常输入不应报错");
+    if (!pp_test_has(r->text,
+                     "\"// not comment /* still string */ #define X 1\""))
+        return err(5, "字符串里的注释/指令标记被误伤");
+    if (pp_test_has(r->text, "BAD") || pp_test_has(r->text, "nope.h"))
+        return err(6, "注释里的指令被当成真指令了");
+    if (!pp_test_has(r->text, "int x = 5;"))
+        return err(7, "CRLF 或无结尾换行处理不对");
+    if (!pp_test_has(r->text, "((1)+(2))"))
+        return err(8, "跨行函数宏调用展开不对");
+    if (!pp_test_has(r->text, "int e = x y;"))
+        return err(9, "空实参替换不对");
+    if (pp_test_has(r->text, "int skipped;")
+        || !pp_test_has(r->text, "int ok = 1;"))
+        return err(10, "#if 0 跳过区里的未知指令不应报错或输出");
+}
+
+test "变参宏：__VA_ARGS__ 与空变参吞逗号" {
+    u8 buf[1 << 17] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    PpOpts o = pp_opts_default();
+    PpResult *r = pp_expand(
+        &a, S("va.c6"),
+        S("#define P(a, ...) g(a, ## __VA_ARGS__)\n#define V(...) f(__VA_ARGS__)\n#define EMPTY(a) x a y\nint a = P(1);\nint b = P(1, 2, 3);\nint c = V();\nint d = V(4, 5);\nint e = EMPTY();\n"),
+        &o, 0);
+
+    if (!r)
+        return err(1, "pp_expand 返回 0");
+    if (r->nerr != 0)
+        return err(2, "变参宏正常输入不应报错");
+    if (!pp_test_has(r->text, "g(1)"))
+        return err(3, "空变参没有吃掉前面的逗号");
+    if (!pp_test_has(r->text, "g(1, 2, 3)"))
+        return err(4, "非空变参被逗号吞掉或展开不对");
+    if (!pp_test_has(r->text, "f()"))
+        return err(5, "空 __VA_ARGS__ 展开不对");
+    if (!pp_test_has(r->text, "f(4, 5)"))
+        return err(6, "多实参 __VA_ARGS__ 展开不对");
+    if (!pp_test_has(r->text, "int e = x y;"))
+        return err(7, "空普通实参替换不对");
+}
+
+test "错误边界：未闭合 #if、未知指令、重定义、include 环、展开超限、坏 #/##" {
+    u8 buf[1 << 20] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    PpOpts o = pp_opts_default();
+    PpResult *r = 0;
+    PpFile fv[1] = { { { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } } } };
+    PpFiles fs = { 0, 0, 0 };
+    PpOpts oc = pp_opts_default();
+
+    r = pp_expand(&a, S("e1.c6"), S("#if 1\nint x;\n"), &o, 0);
+    if (!r || r->nerr <= 0 || !pp_test_has(r->text, "int x;"))
+        return err(1, "未闭合 #if 没有记 nerr 或丢了活动分支");
+    r = pp_expand(&a, S("e2.c6"), S("#endif\n"), &o, 0);
+    if (!r || r->nerr <= 0)
+        return err(2, "孤立 #endif 没有记 nerr");
+    r = pp_expand(&a, S("e3.c6"), S("#bogus\nint x;\n"), &o, 0);
+    if (!r || r->nerr <= 0)
+        return err(3, "未知指令没有记 nerr");
+    r = pp_expand(&a, S("e4.c6"),
+                  S("#define A 1\n#define A 2\nint x = A;\n"), &o, 0);
+    if (!r || r->nerr <= 0 || !pp_test_has(r->text, "int x = 2;"))
+        return err(4, "宏重定义没有记 nerr 或新定义未生效");
+    r = pp_expand(&a, S("e5.c6"), S("#include \"nope.h\"\nint x;\n"), &o, 0);
+    if (!r || r->nerr <= 0)
+        return err(5, "缺失 include 默认没有记 nerr");
+    {
+        PpOpts oo = pp_opts_default();
+
+        oo.missing_include_opaque = 1;
+        r = pp_expand(&a, S("e6.c6"),
+                      S("#include \"nope.h\"\nint x;\n"), &oo, 0);
+        if (!r || r->nerr != 0
+            || !pp_test_has(r->text, "#include \"nope.h\""))
+            return err(6, "缺失 include 的 opaque 选项不对");
+    }
+    pp_files_init(&fs, fv, 1);
+    if (pp_add_file(&fs, S("cyc.h"),
+                    S("#include \"cyc.h\"\nint c;\n")) != 0)
+        return err(7, "pp_add_file(cyc.h) 失败");
+    oc.max_include_depth = 4;
+    r = pp_expand(&a, S("e7.c6"), S("#include \"cyc.h\"\nint m;\n"), &oc,
+                  &fs);
+    if (!r || r->nerr <= 0 || !pp_test_has(r->text, "int m;"))
+        return err(8, "include 环/深度超限没有记 nerr");
+    {
+        PpOpts ol = pp_opts_default();
+
+        ol.max_expansions = 1;
+        r = pp_expand(&a, S("e8.c6"),
+                      S("#define A B\n#define B 1\nint x = A;\n"), &ol, 0);
+        if (!r || r->nerr <= 0)
+            return err(9, "展开超限没有记 nerr");
+    }
+    r = pp_expand(&a, S("e9.c6"),
+                  S("#define H(x) # y\nint z = H(1);\n"), &o, 0);
+    if (!r || r->nerr <= 0)
+        return err(10, "坏字符串化没有记 nerr");
+    r = pp_expand(&a, S("e10.c6"),
+                  S("#define J(a) a ##\nint z = J(1);\n"), &o, 0);
+    if (!r || r->nerr <= 0)
+        return err(11, "结尾的 ## 没有记 nerr");
+    r = pp_expand(&a, S("e11.c6"),
+                  S("#define B(a) a ## \"q\"\nint z = B(x);\n"), &o, 0);
+    if (!r || r->nerr <= 0)
+        return err(12, "非法 ## 拼接没有记 nerr");
+    r = pp_expand(&a, S("e12.c6"), S("#error boom\n"), &o, 0);
+    if (!r || r->nerr <= 0)
+        return err(13, "#error 没有记 nerr");
+    r = pp_expand(&a, S("e13.c6"), S("#else\n"), &o, 0);
+    if (!r || r->nerr <= 0)
+        return err(14, "孤立 #else 没有记 nerr");
+}

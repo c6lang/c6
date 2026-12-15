@@ -1,0 +1,74 @@
+/* defer / errdefer / err() / try / catch 热循环。
+ * 正常路径执行 defer、跳过 errdefer；错误路径逆序执行清理并把错误交给 catch。
+ * 返回值是确定性校验和（0-255）；与原生 c6c 退出码一致。 */
+static int g_acc = 0;
+
+static int!error inner(int x)
+{
+    defer { g_acc += 1; }
+    errdefer { g_acc += 2; }
+    if ((x & 7) == 3)
+        return err(x & 15, "inner");
+    return x + 1;
+}
+
+static int!error middle(int x)
+{
+    int v = 0;
+
+    defer { g_acc += 4; }
+    errdefer { g_acc += 8; }
+    v = (try inner(x));
+    if ((x & 31) == 17)
+        return err(9, "middle");
+    return v * 2;
+}
+
+static int run_one(int x)
+{
+    int v = middle(x) catch e {
+        g_acc += e.id;
+        return -1;
+    };
+    return v;
+}
+
+static int!error with_block(int x)
+{
+    int i = 0;
+    int s = 0;
+
+    for (i = 0; i < 4; i++) {
+        defer { g_acc += i + 1; }
+        if (i == (x & 3))
+            continue;
+        s += i;
+        if (i == 3)
+            break;
+    }
+    if ((x & 15) == 7)
+        return err(5, "block");
+    return s;
+}
+
+static int run_block(int x)
+{
+    int v = with_block(x) catch e {
+        g_acc += e.id * 3;
+        return -1;
+    };
+    return v;
+}
+
+int main(void)
+{
+    int i = 0;
+    int acc = 0;
+
+    for (i = 0; i < 12000; i++) {
+        int a = run_one(i);
+        int b = run_block(i);
+        acc += a + b;
+    }
+    return (acc + g_acc) & 255;
+}

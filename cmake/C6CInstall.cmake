@@ -42,6 +42,16 @@ if(C6_INSTALL_C6C OR NOT C6_ENABLE_TCC)
   set(_c6c_installed TRUE)
 endif()
 
+if(_c6c_installed)
+  # 完整 UB 检查器 stdub 与 c6c 同目录安装：c6c --ub 按 argv[0] 找
+  # <bin>/stdub，装完不设 C6_STDUB 也能直接用。
+  install(PROGRAMS "${C6C_BUILD}/stdub"
+          DESTINATION "${C6_BINDIR_REL}")
+  # 新 C99 后端 CLI 与 c6c 同目录安装：c6c --emit-c99 按 argv[0] 同目录找 c6c99。
+  install(PROGRAMS "${C6C_BUILD}/c6c99"
+          DESTINATION "${C6_BINDIR_REL}")
+endif()
+
 if(_c6c_installed AND C6_INSTALL_CMAKE_PACKAGE)
   set(C6C_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}")
   # 安装树收敛到 <prefix>/c6/；@PACKAGE_*@ 的重定位基准仍是安装前缀，

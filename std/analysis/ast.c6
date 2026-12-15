@@ -1,0 +1,3523 @@
+/* std/analysis/ast：可复用的 c6 AST（C99 子集 + c6 全部扩展）。
+ *
+ * 后续的 c6 -> AST -> C99 转换器与 UB 分析器共用这一份语法树：类型、表达式、
+ * 语句、声明、辅助节点、文件/程序级容器，外加一个零分配的 `AstBuilder`。
+ *
+ * 用法：
+ *     import std.analysis.ast;
+ *     import std.core.mem;
+ *     import std.text.str;
+ *
+ *     u8 buf[1 << 16] = { 0 };
+ *     Arena a = arena_make(buf, sizeof buf);
+ *     AstBuilder b = ast_builder(&a, S("demo.c6"));
+ *     AstType *i32 = b.t_int(32, 0);
+ *     AstDecl *fn = b.d_func(S("add"), i32, 0, 0);
+ *     func_add_param(fn, b.param_new());          // 形参链 O(1) 追加
+ *     fn->params->name = S("x");
+ *     fn->params->type = i32;
+ *     AstProgram *p = ast_program(&a);
+ *     AstUnit *u = ast_unit(&a, S("demo.c6"));
+ *     unit_add_decl(u, fn);
+ *     program_add_unit(p, u);
+ *     if (b.oom) ...                              // 分配失败只置位，不崩
+ *
+ * 设计：
+ * - **零堆分配**：所有节点从调用方给的 `Arena` 上 bump 出来，不调 malloc、不含
+ *   托管引用；`Arena` 一 reset，整棵树一起作废。
+ * - **无全局可变状态**：模块里没有静态变量，多个 builder、多棵树互不干扰。
+ * - **不依赖 lex/parse**：只 import std.core.types、std.core.mem、std.text.str，
+ *   所以 parse/ub 可以反过来依赖本模块而不会成环。
+ * - **兄弟链表 + tail 指针**：声明/语句/参数/字段/实参都用 `next` 串，父节点带
+ *   `*_tail`，`unit_add_decl`/`block_add`/`call_add_arg` 这些追加是 O(1)。
+ * - **每个节点带 `line`/`col`（1 基，0=未知）与 `text`（源码原文切片，可空）**：
+ *   builder 有当前位置 `set_pos()`，`*_new` 建节点时自动取，之后可单点改。
+ * - **`AstBuilder` 是纯值**（Arena 指针 + 位置 + oom 标志，没有托管字段），
+ *   可按值声明/传参；要共享游标与 oom 就传 `AstBuilder *`（方法就是这个形态）。
+ * - **命名**：跨模块自由函数带 `ast_` 前缀（`ast_program`/`ast_unit`/`ast_dump`
+ *   等），builder 上的方法用 `t_*`/`e_*`/`s_*`/`d_*` 区分四类构造，其余助手
+ *   都是「首参是节点指针」的方法（`unit_add_decl`/`block_add`/...）。
+ *
+ * 边界：
+ * - 分配失败不崩：`*_new` 返回 0，同时把 `AstBuilder.oom` 置 1；批量构造完查
+ *   一次 `oom` 即可。
+ * - 所有追加助手对 NULL 安全（空指针 / 空节点一律 no-op）。
+ * - `ast_dump` 先量长度再写：`cap` 放不下（含结尾 NUL）返回 -1 且**一个字节都
+ *   不写**；递归深度上限 `AST_DUMP_MAX_DEPTH`，超了打 `...` 防爆栈。
+ * - `flags` 是位掩码（`AST_TF_*` / `AST_DF_*` / `AST_SF_*`），不是互斥枚举值。
+ * - `AstType.size` 未知为 -1；`AT_ARRAY.n_elem` 不完整数组为 -1。
+ * - 节点只描述语法，不做名字解析与类型推导：`AT_NAMED` 与 `AE_IDENT` 原样保留。
+ */
+#include <string.h>
+
+module std.analysis.ast;
+import std.core.types;
+import std.core.mem;
+import std.text.str;
+
+/* 字面量 -> Str 视图（宏不随 import 传递，用到就自己定义一次；这里的 S()
+   直接给 Str，省掉每处 `(Str){ ... }`） */
+#define S(lit) ((Str){ (char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) } })
+
+/* ---- 类型 ---- */
+
+enum AstTypeKind {
+    AT_UNKNOWN = 0,
+    AT_VOID,
+    AT_BOOL,
+    AT_INT,                  /* bits=8/16/32/64/128，flags 含 AST_TF_UNSIGNED */
+    AT_CHAR,
+    AT_FLOAT,                /* bits=16/32/64/80 */
+    AT_NAMED,                /* name + tag_kind + has_keyword */
+    AT_STRUCT,               /* 内联定义：name 可空、fields */
+    AT_UNION,                /* 内联定义：name 可空、fields */
+    AT_ENUM,                 /* name 可空、items */
+    AT_PTR,                  /* elem */
+    AT_ARRAY,                /* elem + n_elem/has_len/len_expr */
+    AT_SLICE,                /* elem（T[:]） */
+    AT_FUNC,                 /* ret + params + VARIADIC/FALLIBLE */
+    AT_TUPLE,                /* elems 用 next 串 */
+    AT_MANAGED,              /* @T */
+    AT_WEAK,
+    AT_OWN,
+    AT_SHARED,
+    AT_CLOSURE,              /* ret + params */
+    AT_GENERIC,              /* name + args */
+    AT_TYPEOF,               /* expr 或 of_type */
+    AT_AUTO,
+    AT_VALUE,
+};
+
+enum AstTypeFlag {
+    AST_TF_CONST = 1,
+    AST_TF_VOLATILE = 2,
+    AST_TF_RESTRICT = 4,
+    AST_TF_ATOMIC = 8,
+    AST_TF_UNSIGNED = 16,
+    AST_TF_VARIADIC = 32,
+    AST_TF_FALLIBLE = 64,
+    AST_TF_INCOMPLETE = 128,
+};
+
+/* AT_NAMED 的 tag_kind：0=typedef/无关键字，1=struct，2=union，3=enum */
+enum AstTagKind {
+    AST_TAG_NONE = 0,
+    AST_TAG_STRUCT = 1,
+    AST_TAG_UNION = 2,
+    AST_TAG_ENUM = 3,
+};
+
+/* ---- 表达式 ---- */
+
+enum AstExprKind {
+    AE_UNKNOWN = 0,
+    AE_INT, AE_FLOAT, AE_CHAR, AE_STR, AE_BOOL,
+    AE_FSTRING,              /* parts */
+    AE_IDENT,                /* name */
+    AE_MEMBER,               /* a.name（AST_OP_DOT）/ a->name（AST_OP_ARROW） */
+    AE_INDEX,                /* a[b] */
+    AE_SLICE,                /* a[lo:hi]：a 基、b lo、c hi，可空 */
+    AE_CALL,                 /* a(args...) */
+    AE_UNARY,                /* op a */
+    AE_BINARY,               /* a op b */
+    AE_ASSIGN,               /* a = b 与复合赋值用 op 区分 */
+    AE_COND,                 /* a ? b : c */
+    AE_COMMA,                /* a, b */
+    AE_CAST,                 /* (type)a */
+    AE_SIZEOF,               /* sizeof(type) 用 type；sizeof expr 用 a */
+    AE_ALIGNOF,              /* 同 AE_SIZEOF */
+    AE_COMPOUND_LIT,         /* (type){ args... } */
+    AE_INIT_LIST,            /* { args... } */
+    AE_DESIGNATED,           /* .field = v（name）/ [idx] = v（b），值在 a */
+    AE_POSTFIX,              /* a++ / a-- */
+    AE_TRY,                  /* try a */
+    AE_CATCH,                /* a catch name { body } */
+    AE_AWAIT,                /* await a */
+    AE_ISERR,                /* a? / iserr(a) */
+    AE_ERR,                  /* err(...) */
+    AE_FN_LIT,               /* type=返回类型、params、body */
+    AE_TUPLE_LIT,            /* args */
+    AE_STMT_EXPR,            /* ({ body }) */
+};
+
+enum AstOp {
+    AST_OP_NONE = 0,
+    AST_OP_ADD, AST_OP_SUB, AST_OP_MUL, AST_OP_DIV, AST_OP_MOD,
+    AST_OP_SHL, AST_OP_SHR, AST_OP_BAND, AST_OP_BOR, AST_OP_BXOR,
+    AST_OP_LT, AST_OP_GT, AST_OP_LE, AST_OP_GE, AST_OP_EQ, AST_OP_NE,
+    AST_OP_ANDAND, AST_OP_OROR,
+    AST_OP_POS, AST_OP_NEG, AST_OP_NOT, AST_OP_BNOT,
+    AST_OP_ADDR, AST_OP_DEREF,
+    AST_OP_INC, AST_OP_DEC,
+    AST_OP_ASSIGN, AST_OP_ADD_ASSIGN, AST_OP_SUB_ASSIGN, AST_OP_MUL_ASSIGN,
+    AST_OP_DIV_ASSIGN, AST_OP_MOD_ASSIGN, AST_OP_SHL_ASSIGN,
+    AST_OP_SHR_ASSIGN, AST_OP_AND_ASSIGN, AST_OP_OR_ASSIGN,
+    AST_OP_XOR_ASSIGN,
+    AST_OP_DOT, AST_OP_ARROW,
+};
+
+/* ---- 语句 ---- */
+
+enum AstStmtKind {
+    AS_UNKNOWN = 0,
+    AS_BLOCK, AS_DECL, AS_EXPR, AS_EMPTY,
+    AS_IF, AS_WHILE, AS_DO, AS_FOR,
+    AS_SWITCH, AS_CASE, AS_DEFAULT,
+    AS_RETURN, AS_BREAK, AS_CONTINUE, AS_GOTO, AS_LABEL,
+    AS_DEFER, AS_ERRDEFER, AS_TRY, AS_ERR,
+    AS_FOREACH,              /* decls 放 1 或 2 个绑定 AstDecl */
+    AS_CO, AS_SPAWN, AS_TASK, AS_THREAD,
+    AS_DESTRUCT,             /* (T a, T b) = expr */
+    AS_ASM,                  /* text 是汇编原文 */
+};
+
+enum AstStmtFlag {
+    AST_SF_RANGE = 1,        /* AS_FOREACH 走区间：expr=lo、expr2=hi */
+};
+
+/* ---- 声明 ---- */
+
+enum AstDeclKind {
+    AD_UNKNOWN = 0,
+    AD_MODULE, AD_IMPORT,
+    AD_FUNC,                 /* name、type=返回类型、params、body、gparams */
+    AD_VAR,                  /* type、init */
+    AD_TYPEDEF,              /* name、type、gparams */
+    AD_STRUCT, AD_UNION,     /* name 可空、fields、members=内联方法、gparams */
+    AD_ENUM,                 /* name、items */
+    AD_INTERFACE,            /* name、members=方法链 */
+    AD_TEST,                 /* name=描述、body */
+    AD_MACRO,                /* name、role、mparams、text=宏体原文 */
+    AD_EMPTY,
+};
+
+enum AstDeclFlag {
+    AST_DF_STATIC = 1,
+    AST_DF_EXTERN = 2,
+    AST_DF_INLINE = 4,
+    AST_DF_ASYNC = 8,
+    AST_DF_FALLIBLE = 16,
+    AST_DF_CONST = 32,
+    AST_DF_THREAD_LOCAL = 64,
+    AST_DF_REGISTER = 128,
+    AST_DF_AUTO = 256,
+};
+
+enum AstMacroRole {
+    AST_MROLE_EXPR = 0,
+    AST_MROLE_STMT = 1,
+    AST_MROLE_IDENT = 2,
+    AST_MROLE_TYPE = 3,
+};
+
+/* f-string 片段种类：纯文本 / 插值表达式 */
+enum AstFStrKind {
+    AST_FS_TEXT = 0,
+    AST_FS_EXPR = 1,
+};
+
+enum AstLimits {
+    AST_MAX_IMPORTS = 64,
+    AST_MAX_ERRS = 32,
+    AST_DUMP_MAX_DEPTH = 256,
+};
+
+/* ---- 节点（互相引用，先做前向声明） ---- */
+
+struct AstType;
+struct AstExpr;
+struct AstStmt;
+struct AstDecl;
+
+/* ---- 辅助节点 ---- */
+
+struct AstParam {
+    Str name;
+    AstType *type;
+    int line, col;
+    AstParam *next;
+};
+
+struct AstField {
+    Str name;
+    AstType *type;
+    AstExpr *width;          /* 位域宽度（`int a : 3`），可空 */
+    int line, col;
+    AstField *next;
+};
+
+struct AstEnumItem {
+    Str name;
+    Str tag;                 /* 带前缀的枚举成员（`Color.RED` 里的 `Color`） */
+    AstExpr *value;          /* 显式初值，可空 */
+    int line, col;
+    AstEnumItem *next;
+};
+
+struct AstGenParam {
+    Str name;
+    int is_value;            /* 1=值形参（`@(int N)`），0=类型形参（`@T`） */
+    AstType *type;           /* 值形参的类型，可空 */
+    int line, col;
+    AstGenParam *next;
+};
+
+struct AstGenArg {
+    int is_type;             /* 1=type 是类型实参，0=expr 是值实参 */
+    AstType *type;
+    AstExpr *expr;
+    AstGenArg *next;
+};
+
+struct AstMacroParam {
+    int role;                /* AST_MROLE_*：该形参的词角色 */
+    Str name;
+    int line, col;
+    AstMacroParam *next;
+};
+
+struct AstFStrPart {
+    int kind;                /* AST_FS_TEXT / AST_FS_EXPR */
+    Str text;                /* 纯文本片段 */
+    Str spec;                /* 格式说明（`f"{x;8}"` 里的 `8`），可空 */
+    AstExpr *expr;           /* 插值表达式 */
+    int line, col;
+    AstFStrPart *next;
+};
+
+/* ---- 类型 ---- */
+
+struct AstType {
+    int kind;                /* AstTypeKind */
+    int flags;               /* AST_TF_* 位掩码 */
+    int size;                /* 字节；未知 -1 */
+    int bits;                /* AT_INT/AT_FLOAT 的位宽 */
+    int tag_kind;            /* AT_NAMED：AST_TAG_* */
+    int has_keyword;         /* AT_NAMED：源码里写了 struct/union/enum */
+    int has_len;             /* AT_ARRAY：n_elem 是折出来的常量长度 */
+    i64 n_elem;              /* AT_ARRAY：元素个数；不完整数组 -1 */
+    int line, col;
+    Str name;
+    Str text;
+    AstType *elem;           /* PTR/ARRAY/SLICE/MANAGED/WEAK/OWN/SHARED 的元素 */
+    AstType *ret;            /* AT_FUNC/AT_CLOSURE 的返回类型 */
+    AstType *next;           /* AT_TUPLE 的兄弟链 */
+    AstType *elems;          /* AT_TUPLE 的第一个元素 */
+    AstType *elems_tail;
+    AstField *fields;        /* AT_STRUCT/AT_UNION */
+    AstField *fields_tail;
+    AstEnumItem *items;      /* AT_ENUM */
+    AstEnumItem *items_tail;
+    AstParam *params;        /* AT_FUNC/AT_CLOSURE 的形参链 */
+    AstParam *params_tail;
+    AstExpr *len_expr;       /* AT_ARRAY：长度表达式（`int a[N]`） */
+    AstExpr *expr;           /* AT_TYPEOF 的表达式 */
+    AstType *of_type;        /* AT_TYPEOF 的类型 */
+    AstGenArg *args;         /* AT_GENERIC 的实参链 */
+    AstGenArg *args_tail;
+};
+
+/* ---- 表达式 ---- */
+
+struct AstExpr {
+    int kind;                /* AstExprKind */
+    int op;                  /* AstOp */
+    int flags;
+    int line, col;
+    Str name;                /* 标识符 / 成员名 / catch 绑定名 / 指定成员名 */
+    Str text;                /* 源码原文切片（AE_STR 是字面量内容，不含引号） */
+    i64 ival;                /* AE_INT / AE_CHAR / AE_BOOL */
+    f64 fval;                /* AE_FLOAT */
+    int base;                /* AE_INT 的进制 */
+    int bits;                /* 字面量位宽 */
+    AstType *type;           /* 强转/复合字面量/sizeof；FN_LIT 是返回类型 */
+    AstExpr *a;              /* 基 / 左操作数 / 被调 / 被保护 / 条件 */
+    AstExpr *b;              /* 右操作数 / 下标 / lo / 真分支 */
+    AstExpr *c;              /* hi / 假分支 */
+    AstExpr *args;           /* 实参 / 初始化元素 / 元组元素链 */
+    AstExpr *args_tail;
+    AstExpr *next;           /* 兄弟链 */
+    AstStmt *body;           /* 函数字面量体 / catch 处理块 / 语句表达式 */
+    AstParam *params;        /* 函数字面量形参链 */
+    AstParam *params_tail;
+    AstFStrPart *parts;      /* AE_FSTRING 的片段链 */
+    AstFStrPart *parts_tail;
+};
+
+/* ---- 语句 ---- */
+
+struct AstStmt {
+    int kind;                /* AstStmtKind */
+    int flags;               /* AST_SF_* 位掩码 */
+    int line, col;
+    Str name;                /* goto/label 的名字 */
+    Str text;                /* AS_ASM 的汇编原文 */
+    AstStmt *next;
+    AstStmt *body;           /* 块的第一条 / 循环体 / then 分支 / case 体 */
+    AstStmt *body_tail;      /* 块语句链的尾指针（O(1) 追加） */
+    AstStmt *els;            /* if 的 else 分支 */
+    AstStmt *init;           /* for 的初始化语句 */
+    AstStmt *step;           /* for 的步进语句 */
+    AstExpr *expr;           /* 条件 / 返回值 / 迭代对象 / 区间 lo */
+    AstExpr *expr2;          /* 区间 hi */
+    AstExpr *exprs;          /* 解构的右值表达式链 */
+    AstDecl *decls;          /* 声明语句 / foreach 绑定 / 解构绑定 */
+    AstType *type;
+};
+
+/* ---- 声明 ---- */
+
+struct AstDecl {
+    int kind;                /* AstDeclKind */
+    int flags;               /* AST_DF_* 位掩码 */
+    int role;                /* AD_MACRO：AST_MROLE_* */
+    int line, col;
+    Str name;
+    Str text;                /* 宏体原文 / 声明原文 */
+    AstType *type;           /* 函数返回类型 / 变量类型 / typedef 目标类型 */
+    AstExpr *init;
+    AstStmt *body;
+    AstParam *params;
+    AstParam *params_tail;
+    AstField *fields;
+    AstField *fields_tail;
+    AstEnumItem *items;
+    AstEnumItem *items_tail;
+    AstDecl *members;        /* interface 成员链 / struct 内联方法链 */
+    AstDecl *members_tail;
+    AstDecl *next;
+    AstGenParam *gparams;
+    AstGenParam *gparams_tail;
+    AstMacroParam *mparams;
+    AstMacroParam *mparams_tail;
+};
+
+/* ---- 文件 / 程序级 ---- */
+
+struct AstUnit {
+    Str path;
+    Str module;
+    AstDecl *decls;
+    AstDecl *decls_tail;
+    int n_decls;
+    Str imports[AST_MAX_IMPORTS];
+    int nimports;
+    int nerr;                /* 没认出来的构造个数 */
+    int errl[AST_MAX_ERRS];  /* 前 AST_MAX_ERRS 处没看懂的行号 */
+    int errc[AST_MAX_ERRS];
+    int nerrl;
+    AstUnit *next;
+};
+
+struct AstProgram {
+    AstUnit *units;
+    AstUnit *units_tail;
+    int n_units;
+};
+
+/* 纯值：只有 Arena 指针、当前位置与 oom 标志，可按值传 */
+struct AstBuilder {
+    Arena *arena;
+    Str file;
+    int line;
+    int col;
+    int oom;                 /* 只要有一次 Arena 分配失败就置 1，之后一直为 1 */
+};
+
+/* ---- 工厂 ---- */
+
+AstProgram *ast_program(Arena *a)
+{
+    AstProgram *p = 0;
+
+    if (!a)
+        return 0;
+    p = (AstProgram *)a->alloc(sizeof(AstProgram), 8);
+    if (!p)
+        return 0;
+    memset(p, 0, sizeof(AstProgram));
+    return p;
+}
+
+AstUnit *ast_unit(Arena *a, Str path)
+{
+    AstUnit *u = 0;
+
+    if (!a)
+        return 0;
+    u = (AstUnit *)a->alloc(sizeof(AstUnit), 8);
+    if (!u)
+        return 0;
+    memset(u, 0, sizeof(AstUnit));
+    u->path = path;
+    return u;
+}
+
+AstBuilder ast_builder(Arena *a, Str file)
+{
+    AstBuilder b = { a, file, 1, 1, 0 };
+
+    return b;
+}
+
+/* ---- 分配内核 ---- */
+
+/* 从 Arena 拿一块清零的节点；失败置 oom 并返回 0（不崩） */
+static void *ab_new(AstBuilder *self, int size)
+{
+    void *p = 0;
+
+    if (!self || !self->arena || size <= 0)
+        return 0;
+    p = self->arena->alloc(size, 8);
+    if (!p) {
+        self->oom = 1;
+        return 0;
+    }
+    memset(p, 0, (usize)size);
+    return p;
+}
+
+/* ---- Builder：位置与通用构造 ---- */
+
+void set_pos(AstBuilder *self, int line, int col)
+{
+    if (!self)
+        return;
+    self->line = line;
+    self->col = col;
+}
+
+AstType *type_new(AstBuilder *self, int kind)
+{
+    AstType *t = (AstType *)ab_new(self, sizeof(AstType));
+
+    if (!t)
+        return 0;
+    t->kind = kind;
+    t->size = -1;
+    t->n_elem = -1;
+    t->line = self->line;
+    t->col = self->col;
+    return t;
+}
+
+AstExpr *expr_new(AstBuilder *self, int kind)
+{
+    AstExpr *e = (AstExpr *)ab_new(self, sizeof(AstExpr));
+
+    if (!e)
+        return 0;
+    e->kind = kind;
+    e->line = self->line;
+    e->col = self->col;
+    return e;
+}
+
+AstStmt *stmt_new(AstBuilder *self, int kind)
+{
+    AstStmt *s = (AstStmt *)ab_new(self, sizeof(AstStmt));
+
+    if (!s)
+        return 0;
+    s->kind = kind;
+    s->line = self->line;
+    s->col = self->col;
+    return s;
+}
+
+AstDecl *decl_new(AstBuilder *self, int kind)
+{
+    AstDecl *d = (AstDecl *)ab_new(self, sizeof(AstDecl));
+
+    if (!d)
+        return 0;
+    d->kind = kind;
+    d->line = self->line;
+    d->col = self->col;
+    return d;
+}
+
+AstParam *param_new(AstBuilder *self)
+{
+    AstParam *p = (AstParam *)ab_new(self, sizeof(AstParam));
+
+    if (!p)
+        return 0;
+    p->line = self->line;
+    p->col = self->col;
+    return p;
+}
+
+AstField *field_new(AstBuilder *self)
+{
+    AstField *f = (AstField *)ab_new(self, sizeof(AstField));
+
+    if (!f)
+        return 0;
+    f->line = self->line;
+    f->col = self->col;
+    return f;
+}
+
+AstEnumItem *enum_item_new(AstBuilder *self)
+{
+    AstEnumItem *it = (AstEnumItem *)ab_new(self, sizeof(AstEnumItem));
+
+    if (!it)
+        return 0;
+    it->line = self->line;
+    it->col = self->col;
+    return it;
+}
+
+AstGenParam *gen_param_new(AstBuilder *self)
+{
+    AstGenParam *g = (AstGenParam *)ab_new(self, sizeof(AstGenParam));
+
+    if (!g)
+        return 0;
+    g->line = self->line;
+    g->col = self->col;
+    return g;
+}
+
+AstGenArg *gen_arg_new(AstBuilder *self)
+{
+    AstGenArg *g = (AstGenArg *)ab_new(self, sizeof(AstGenArg));
+
+    if (!g)
+        return 0;
+    return g;
+}
+
+AstMacroParam *macro_param_new(AstBuilder *self)
+{
+    AstMacroParam *m = (AstMacroParam *)ab_new(self, sizeof(AstMacroParam));
+
+    if (!m)
+        return 0;
+    m->line = self->line;
+    m->col = self->col;
+    return m;
+}
+
+AstFStrPart *fstr_part_new(AstBuilder *self)
+{
+    AstFStrPart *p = (AstFStrPart *)ab_new(self, sizeof(AstFStrPart));
+
+    if (!p)
+        return 0;
+    p->line = self->line;
+    p->col = self->col;
+    return p;
+}
+
+/* ---- 链表尾指针助手（构造器传进来一条链时用它们补 tail，保持 O(1) 追加） ---- */
+
+static AstType *type_last(AstType *t)
+{
+    if (!t)
+        return 0;
+    while (t->next)
+        t = t->next;
+    return t;
+}
+
+static AstExpr *expr_last(AstExpr *e)
+{
+    if (!e)
+        return 0;
+    while (e->next)
+        e = e->next;
+    return e;
+}
+
+static AstStmt *stmt_last(AstStmt *s)
+{
+    if (!s)
+        return 0;
+    while (s->next)
+        s = s->next;
+    return s;
+}
+
+static AstDecl *decl_last(AstDecl *d)
+{
+    if (!d)
+        return 0;
+    while (d->next)
+        d = d->next;
+    return d;
+}
+
+static AstParam *param_last(AstParam *p)
+{
+    if (!p)
+        return 0;
+    while (p->next)
+        p = p->next;
+    return p;
+}
+
+static AstField *field_last(AstField *f)
+{
+    if (!f)
+        return 0;
+    while (f->next)
+        f = f->next;
+    return f;
+}
+
+static AstEnumItem *enum_item_last(AstEnumItem *it)
+{
+    if (!it)
+        return 0;
+    while (it->next)
+        it = it->next;
+    return it;
+}
+
+static AstGenArg *gen_arg_last(AstGenArg *g)
+{
+    if (!g)
+        return 0;
+    while (g->next)
+        g = g->next;
+    return g;
+}
+
+static AstMacroParam *macro_param_last(AstMacroParam *m)
+{
+    if (!m)
+        return 0;
+    while (m->next)
+        m = m->next;
+    return m;
+}
+
+static AstFStrPart *fstr_part_last(AstFStrPart *p)
+{
+    if (!p)
+        return 0;
+    while (p->next)
+        p = p->next;
+    return p;
+}
+
+/* ---- Builder：类型构造 ---- */
+
+AstType *t_unknown(AstBuilder *self) { return type_new(self, AT_UNKNOWN); }
+
+AstType *t_void(AstBuilder *self)
+{
+    AstType *t = type_new(self, AT_VOID);
+
+    if (t)
+        t->size = 0;
+    return t;
+}
+
+AstType *t_bool(AstBuilder *self)
+{
+    AstType *t = type_new(self, AT_BOOL);
+
+    if (t)
+        t->size = 1;
+    return t;
+}
+
+AstType *t_char(AstBuilder *self)
+{
+    AstType *t = type_new(self, AT_CHAR);
+
+    if (t)
+        t->size = 1;
+    return t;
+}
+
+AstType *t_int(AstBuilder *self, int bits, int uns)
+{
+    AstType *t = type_new(self, AT_INT);
+
+    if (!t)
+        return 0;
+    t->bits = bits;
+    t->size = bits > 0 ? bits / 8 : -1;
+    if (uns)
+        t->flags |= AST_TF_UNSIGNED;
+    return t;
+}
+
+AstType *t_float(AstBuilder *self, int bits)
+{
+    AstType *t = type_new(self, AT_FLOAT);
+
+    if (!t)
+        return 0;
+    t->bits = bits;
+    t->size = bits > 0 ? bits / 8 : -1;
+    return t;
+}
+
+AstType *t_named(AstBuilder *self, Str name, int tag_kind)
+{
+    AstType *t = type_new(self, AT_NAMED);
+
+    if (!t)
+        return 0;
+    t->name = name;
+    t->text = name;
+    t->tag_kind = tag_kind;
+    t->has_keyword = tag_kind != AST_TAG_NONE;
+    return t;
+}
+
+AstType *t_ptr(AstBuilder *self, AstType *elem)
+{
+    AstType *t = type_new(self, AT_PTR);
+
+    if (!t)
+        return 0;
+    t->elem = elem;
+    t->size = 8;
+    return t;
+}
+
+/* 定长数组；n < 0 表示不完整数组（`int a[]`），has_len 置 0 */
+AstType *t_array(AstBuilder *self, AstType *elem, i64 n)
+{
+    AstType *t = type_new(self, AT_ARRAY);
+
+    if (!t)
+        return 0;
+    t->elem = elem;
+    t->n_elem = n;
+    t->has_len = n >= 0;
+    if (elem && elem->size >= 0 && n > 0 && n <= 0x7fffffff)
+        t->size = elem->size * (int)n;
+    return t;
+}
+
+/* 长度写在表达式里的数组（`int a[N]`）：长度没折出来，n_elem 留 -1 */
+AstType *t_array_expr(AstBuilder *self, AstType *elem, AstExpr *len_expr)
+{
+    AstType *t = type_new(self, AT_ARRAY);
+
+    if (!t)
+        return 0;
+    t->elem = elem;
+    t->len_expr = len_expr;
+    t->n_elem = -1;
+    t->has_len = 0;
+    return t;
+}
+
+AstType *t_slice(AstBuilder *self, AstType *elem)
+{
+    AstType *t = type_new(self, AT_SLICE);
+
+    if (!t)
+        return 0;
+    t->elem = elem;
+    t->size = 16;
+    return t;
+}
+
+AstType *t_func(AstBuilder *self, AstType *ret, AstParam *params, int variadic,
+                int fallible)
+{
+    AstType *t = type_new(self, AT_FUNC);
+
+    if (!t)
+        return 0;
+    t->ret = ret;
+    t->params = params;
+    t->params_tail = param_last(params);
+    if (variadic)
+        t->flags |= AST_TF_VARIADIC;
+    if (fallible)
+        t->flags |= AST_TF_FALLIBLE;
+    return t;
+}
+
+AstType *t_closure(AstBuilder *self, AstType *ret, AstParam *params)
+{
+    AstType *t = type_new(self, AT_CLOSURE);
+
+    if (!t)
+        return 0;
+    t->ret = ret;
+    t->params = params;
+    t->params_tail = param_last(params);
+    return t;
+}
+
+AstType *t_tuple(AstBuilder *self, AstType *elems)
+{
+    AstType *t = type_new(self, AT_TUPLE);
+
+    if (!t)
+        return 0;
+    t->elems = elems;
+    t->elems_tail = type_last(elems);
+    return t;
+}
+
+AstType *t_managed(AstBuilder *self, AstType *elem)
+{
+    AstType *t = type_new(self, AT_MANAGED);
+
+    if (!t)
+        return 0;
+    t->elem = elem;
+    t->size = 8;
+    return t;
+}
+
+AstType *t_weak(AstBuilder *self, AstType *elem)
+{
+    AstType *t = type_new(self, AT_WEAK);
+
+    if (!t)
+        return 0;
+    t->elem = elem;
+    t->size = 8;
+    return t;
+}
+
+AstType *t_own(AstBuilder *self, AstType *elem)
+{
+    AstType *t = type_new(self, AT_OWN);
+
+    if (!t)
+        return 0;
+    t->elem = elem;
+    t->size = 8;
+    return t;
+}
+
+AstType *t_shared(AstBuilder *self, AstType *elem)
+{
+    AstType *t = type_new(self, AT_SHARED);
+
+    if (!t)
+        return 0;
+    t->elem = elem;
+    t->size = 8;
+    return t;
+}
+
+AstType *t_generic(AstBuilder *self, Str name, AstGenArg *args)
+{
+    AstType *t = type_new(self, AT_GENERIC);
+
+    if (!t)
+        return 0;
+    t->name = name;
+    t->args = args;
+    t->args_tail = gen_arg_last(args);
+    return t;
+}
+
+/* ---- Builder：表达式构造 ---- */
+
+AstExpr *e_unknown(AstBuilder *self) { return expr_new(self, AE_UNKNOWN); }
+
+AstExpr *e_int(AstBuilder *self, i64 ival, int base, int uns)
+{
+    AstExpr *e = expr_new(self, AE_INT);
+
+    if (!e)
+        return 0;
+    e->ival = ival;
+    e->base = base > 0 ? base : 10;
+    e->bits = 32;
+    if (uns)
+        e->flags |= AST_TF_UNSIGNED;
+    return e;
+}
+
+AstExpr *e_float(AstBuilder *self, f64 fval, int bits)
+{
+    AstExpr *e = expr_new(self, AE_FLOAT);
+
+    if (!e)
+        return 0;
+    e->fval = fval;
+    e->bits = bits > 0 ? bits : 64;
+    return e;
+}
+
+AstExpr *e_char(AstBuilder *self, int code)
+{
+    AstExpr *e = expr_new(self, AE_CHAR);
+
+    if (!e)
+        return 0;
+    e->ival = code;
+    e->bits = 8;
+    return e;
+}
+
+/* 字符串字面量：内容（不含引号）放 text */
+AstExpr *e_str(AstBuilder *self, Str body)
+{
+    AstExpr *e = expr_new(self, AE_STR);
+
+    if (!e)
+        return 0;
+    e->text = body;
+    return e;
+}
+
+AstExpr *e_bool(AstBuilder *self, int v)
+{
+    AstExpr *e = expr_new(self, AE_BOOL);
+
+    if (!e)
+        return 0;
+    e->ival = v != 0;
+    e->bits = 32;
+    return e;
+}
+
+AstExpr *e_fstring(AstBuilder *self, AstFStrPart *parts)
+{
+    AstExpr *e = expr_new(self, AE_FSTRING);
+
+    if (!e)
+        return 0;
+    e->parts = parts;
+    e->parts_tail = fstr_part_last(parts);
+    return e;
+}
+
+AstExpr *e_ident(AstBuilder *self, Str name)
+{
+    AstExpr *e = expr_new(self, AE_IDENT);
+
+    if (!e)
+        return 0;
+    e->name = name;
+    e->text = name;
+    return e;
+}
+
+AstExpr *e_member(AstBuilder *self, AstExpr *base, Str name, int arrow)
+{
+    AstExpr *e = expr_new(self, AE_MEMBER);
+
+    if (!e)
+        return 0;
+    e->a = base;
+    e->name = name;
+    e->op = arrow ? AST_OP_ARROW : AST_OP_DOT;
+    return e;
+}
+
+AstExpr *e_index(AstBuilder *self, AstExpr *base, AstExpr *idx)
+{
+    AstExpr *e = expr_new(self, AE_INDEX);
+
+    if (!e)
+        return 0;
+    e->a = base;
+    e->b = idx;
+    return e;
+}
+
+AstExpr *e_slice(AstBuilder *self, AstExpr *base, AstExpr *lo, AstExpr *hi)
+{
+    AstExpr *e = expr_new(self, AE_SLICE);
+
+    if (!e)
+        return 0;
+    e->a = base;
+    e->b = lo;
+    e->c = hi;
+    return e;
+}
+
+AstExpr *e_call(AstBuilder *self, AstExpr *fn, AstExpr *args)
+{
+    AstExpr *e = expr_new(self, AE_CALL);
+
+    if (!e)
+        return 0;
+    e->a = fn;
+    e->args = args;
+    e->args_tail = expr_last(args);
+    return e;
+}
+
+AstExpr *e_unary(AstBuilder *self, int op, AstExpr *a)
+{
+    AstExpr *e = expr_new(self, AE_UNARY);
+
+    if (!e)
+        return 0;
+    e->op = op;
+    e->a = a;
+    return e;
+}
+
+AstExpr *e_binary(AstBuilder *self, int op, AstExpr *a, AstExpr *b)
+{
+    AstExpr *e = expr_new(self, AE_BINARY);
+
+    if (!e)
+        return 0;
+    e->op = op;
+    e->a = a;
+    e->b = b;
+    return e;
+}
+
+/* 赋值：op 传 0/AST_OP_ASSIGN 是 `=`，其余是复合赋值 */
+AstExpr *e_assign(AstBuilder *self, int op, AstExpr *a, AstExpr *b)
+{
+    AstExpr *e = expr_new(self, AE_ASSIGN);
+
+    if (!e)
+        return 0;
+    e->op = op ? op : AST_OP_ASSIGN;
+    e->a = a;
+    e->b = b;
+    return e;
+}
+
+AstExpr *e_cond(AstBuilder *self, AstExpr *cond, AstExpr *th, AstExpr *el)
+{
+    AstExpr *e = expr_new(self, AE_COND);
+
+    if (!e)
+        return 0;
+    e->a = cond;
+    e->b = th;
+    e->c = el;
+    return e;
+}
+
+AstExpr *e_comma(AstBuilder *self, AstExpr *a, AstExpr *b)
+{
+    AstExpr *e = expr_new(self, AE_COMMA);
+
+    if (!e)
+        return 0;
+    e->a = a;
+    e->b = b;
+    return e;
+}
+
+AstExpr *e_cast(AstBuilder *self, AstType *type, AstExpr *a)
+{
+    AstExpr *e = expr_new(self, AE_CAST);
+
+    if (!e)
+        return 0;
+    e->type = type;
+    e->a = a;
+    return e;
+}
+
+AstExpr *e_sizeof_type(AstBuilder *self, AstType *type)
+{
+    AstExpr *e = expr_new(self, AE_SIZEOF);
+
+    if (!e)
+        return 0;
+    e->type = type;
+    return e;
+}
+
+AstExpr *e_sizeof_expr(AstBuilder *self, AstExpr *a)
+{
+    AstExpr *e = expr_new(self, AE_SIZEOF);
+
+    if (!e)
+        return 0;
+    e->a = a;
+    return e;
+}
+
+AstExpr *e_compound_lit(AstBuilder *self, AstType *type, AstExpr *args)
+{
+    AstExpr *e = expr_new(self, AE_COMPOUND_LIT);
+
+    if (!e)
+        return 0;
+    e->type = type;
+    e->args = args;
+    e->args_tail = expr_last(args);
+    return e;
+}
+
+AstExpr *e_init(AstBuilder *self, AstExpr *args)
+{
+    AstExpr *e = expr_new(self, AE_INIT_LIST);
+
+    if (!e)
+        return 0;
+    e->args = args;
+    e->args_tail = expr_last(args);
+    return e;
+}
+
+/* 指定初始化：`.field = val`（name）与 `[idx] = val`（b）都用 AE_DESIGNATED */
+AstExpr *e_designated_field(AstBuilder *self, Str name, AstExpr *val)
+{
+    AstExpr *e = expr_new(self, AE_DESIGNATED);
+
+    if (!e)
+        return 0;
+    e->name = name;
+    e->a = val;
+    return e;
+}
+
+AstExpr *e_designated_index(AstBuilder *self, AstExpr *idx, AstExpr *val)
+{
+    AstExpr *e = expr_new(self, AE_DESIGNATED);
+
+    if (!e)
+        return 0;
+    e->b = idx;
+    e->a = val;
+    return e;
+}
+
+AstExpr *e_postfix(AstBuilder *self, AstExpr *a, int op)
+{
+    AstExpr *e = expr_new(self, AE_POSTFIX);
+
+    if (!e)
+        return 0;
+    e->a = a;
+    e->op = op;
+    return e;
+}
+
+AstExpr *e_try(AstBuilder *self, AstExpr *a)
+{
+    AstExpr *e = expr_new(self, AE_TRY);
+
+    if (!e)
+        return 0;
+    e->a = a;
+    return e;
+}
+
+AstExpr *e_catch(AstBuilder *self, AstExpr *a, Str name, AstStmt *body)
+{
+    AstExpr *e = expr_new(self, AE_CATCH);
+
+    if (!e)
+        return 0;
+    e->a = a;
+    e->name = name;
+    e->body = body;
+    return e;
+}
+
+AstExpr *e_await(AstBuilder *self, AstExpr *a)
+{
+    AstExpr *e = expr_new(self, AE_AWAIT);
+
+    if (!e)
+        return 0;
+    e->a = a;
+    return e;
+}
+
+AstExpr *e_iserr(AstBuilder *self, AstExpr *a)
+{
+    AstExpr *e = expr_new(self, AE_ISERR);
+
+    if (!e)
+        return 0;
+    e->a = a;
+    return e;
+}
+
+AstExpr *e_err(AstBuilder *self, AstExpr *a)
+{
+    AstExpr *e = expr_new(self, AE_ERR);
+
+    if (!e)
+        return 0;
+    e->a = a;
+    return e;
+}
+
+/* 函数字面量：type 是返回类型，params 是形参链，body 是函数体 */
+AstExpr *e_fn_lit(AstBuilder *self, AstType *ret, AstParam *params,
+                  AstStmt *body)
+{
+    AstExpr *e = expr_new(self, AE_FN_LIT);
+
+    if (!e)
+        return 0;
+    e->type = ret;
+    e->params = params;
+    e->params_tail = param_last(params);
+    e->body = body;
+    return e;
+}
+
+AstExpr *e_tuple_lit(AstBuilder *self, AstExpr *args)
+{
+    AstExpr *e = expr_new(self, AE_TUPLE_LIT);
+
+    if (!e)
+        return 0;
+    e->args = args;
+    e->args_tail = expr_last(args);
+    return e;
+}
+
+AstExpr *e_stmt_expr(AstBuilder *self, AstStmt *body)
+{
+    AstExpr *e = expr_new(self, AE_STMT_EXPR);
+
+    if (!e)
+        return 0;
+    e->body = body;
+    return e;
+}
+
+/* ---- Builder：语句构造 ---- */
+
+AstStmt *s_block(AstBuilder *self) { return stmt_new(self, AS_BLOCK); }
+
+AstStmt *s_empty(AstBuilder *self) { return stmt_new(self, AS_EMPTY); }
+
+AstStmt *s_expr(AstBuilder *self, AstExpr *expr)
+{
+    AstStmt *s = stmt_new(self, AS_EXPR);
+
+    if (!s)
+        return 0;
+    s->expr = expr;
+    return s;
+}
+
+AstStmt *s_decl(AstBuilder *self, AstDecl *decls)
+{
+    AstStmt *s = stmt_new(self, AS_DECL);
+
+    if (!s)
+        return 0;
+    s->decls = decls;
+    return s;
+}
+
+AstStmt *s_if(AstBuilder *self, AstExpr *cond, AstStmt *th, AstStmt *els)
+{
+    AstStmt *s = stmt_new(self, AS_IF);
+
+    if (!s)
+        return 0;
+    s->expr = cond;
+    s->body = th;
+    s->els = els;
+    return s;
+}
+
+AstStmt *s_while(AstBuilder *self, AstExpr *cond, AstStmt *body)
+{
+    AstStmt *s = stmt_new(self, AS_WHILE);
+
+    if (!s)
+        return 0;
+    s->expr = cond;
+    s->body = body;
+    return s;
+}
+
+AstStmt *s_do(AstBuilder *self, AstStmt *body, AstExpr *cond)
+{
+    AstStmt *s = stmt_new(self, AS_DO);
+
+    if (!s)
+        return 0;
+    s->body = body;
+    s->expr = cond;
+    return s;
+}
+
+AstStmt *s_for(AstBuilder *self, AstStmt *init, AstExpr *cond, AstStmt *step,
+               AstStmt *body)
+{
+    AstStmt *s = stmt_new(self, AS_FOR);
+
+    if (!s)
+        return 0;
+    s->init = init;
+    s->expr = cond;
+    s->step = step;
+    s->body = body;
+    return s;
+}
+
+AstStmt *s_switch(AstBuilder *self, AstExpr *expr, AstStmt *body)
+{
+    AstStmt *s = stmt_new(self, AS_SWITCH);
+
+    if (!s)
+        return 0;
+    s->expr = expr;
+    s->body = body;
+    return s;
+}
+
+AstStmt *s_case(AstBuilder *self, AstExpr *expr)
+{
+    AstStmt *s = stmt_new(self, AS_CASE);
+
+    if (!s)
+        return 0;
+    s->expr = expr;
+    return s;
+}
+
+AstStmt *s_default(AstBuilder *self) { return stmt_new(self, AS_DEFAULT); }
+
+AstStmt *s_return(AstBuilder *self, AstExpr *expr)
+{
+    AstStmt *s = stmt_new(self, AS_RETURN);
+
+    if (!s)
+        return 0;
+    s->expr = expr;
+    return s;
+}
+
+AstStmt *s_break(AstBuilder *self) { return stmt_new(self, AS_BREAK); }
+
+AstStmt *s_continue(AstBuilder *self) { return stmt_new(self, AS_CONTINUE); }
+
+AstStmt *s_goto(AstBuilder *self, Str name)
+{
+    AstStmt *s = stmt_new(self, AS_GOTO);
+
+    if (!s)
+        return 0;
+    s->name = name;
+    return s;
+}
+
+AstStmt *s_label(AstBuilder *self, Str name, AstStmt *body)
+{
+    AstStmt *s = stmt_new(self, AS_LABEL);
+
+    if (!s)
+        return 0;
+    s->name = name;
+    s->body = body;
+    return s;
+}
+
+/* is_errdefer 为真时是 errdefer，否则是 defer */
+AstStmt *s_defer(AstBuilder *self, AstStmt *body, int is_errdefer)
+{
+    AstStmt *s = stmt_new(self, is_errdefer ? AS_ERRDEFER : AS_DEFER);
+
+    if (!s)
+        return 0;
+    s->body = body;
+    return s;
+}
+
+/* decls 放 1 或 2 个绑定声明，iter 是可迭代对象 */
+AstStmt *s_foreach(AstBuilder *self, AstDecl *decls, AstExpr *iter,
+                   AstStmt *body)
+{
+    AstStmt *s = stmt_new(self, AS_FOREACH);
+
+    if (!s)
+        return 0;
+    s->decls = decls;
+    s->expr = iter;
+    s->body = body;
+    return s;
+}
+
+/* 区间 foreach：lo/hi 是闭开区间的两端，flags 置 AST_SF_RANGE */
+AstStmt *s_foreach_range(AstBuilder *self, AstDecl *decls, AstExpr *lo,
+                         AstExpr *hi, AstStmt *body)
+{
+    AstStmt *s = stmt_new(self, AS_FOREACH);
+
+    if (!s)
+        return 0;
+    s->decls = decls;
+    s->expr = lo;
+    s->expr2 = hi;
+    s->body = body;
+    s->flags |= AST_SF_RANGE;
+    return s;
+}
+
+AstStmt *s_try(AstBuilder *self, AstExpr *expr)
+{
+    AstStmt *s = stmt_new(self, AS_TRY);
+
+    if (!s)
+        return 0;
+    s->expr = expr;
+    return s;
+}
+
+AstStmt *s_err(AstBuilder *self, AstExpr *expr)
+{
+    AstStmt *s = stmt_new(self, AS_ERR);
+
+    if (!s)
+        return 0;
+    s->expr = expr;
+    return s;
+}
+
+AstStmt *s_co(AstBuilder *self, AstExpr *expr)
+{
+    AstStmt *s = stmt_new(self, AS_CO);
+
+    if (!s)
+        return 0;
+    s->expr = expr;
+    return s;
+}
+
+AstStmt *s_spawn(AstBuilder *self, AstExpr *expr)
+{
+    AstStmt *s = stmt_new(self, AS_SPAWN);
+
+    if (!s)
+        return 0;
+    s->expr = expr;
+    return s;
+}
+
+AstStmt *s_task(AstBuilder *self, AstDecl *decls)
+{
+    AstStmt *s = stmt_new(self, AS_TASK);
+
+    if (!s)
+        return 0;
+    s->decls = decls;
+    return s;
+}
+
+AstStmt *s_thread(AstBuilder *self, AstExpr *expr)
+{
+    AstStmt *s = stmt_new(self, AS_THREAD);
+
+    if (!s)
+        return 0;
+    s->expr = expr;
+    return s;
+}
+
+AstStmt *s_destruct(AstBuilder *self, AstDecl *decls, AstExpr *rhs)
+{
+    AstStmt *s = stmt_new(self, AS_DESTRUCT);
+
+    if (!s)
+        return 0;
+    s->decls = decls;
+    s->expr = rhs;
+    return s;
+}
+
+AstStmt *s_asm(AstBuilder *self, Str text)
+{
+    AstStmt *s = stmt_new(self, AS_ASM);
+
+    if (!s)
+        return 0;
+    s->text = text;
+    return s;
+}
+
+/* ---- Builder：声明构造 ---- */
+
+AstDecl *d_empty(AstBuilder *self) { return decl_new(self, AD_EMPTY); }
+
+AstDecl *d_module(AstBuilder *self, Str name)
+{
+    AstDecl *d = decl_new(self, AD_MODULE);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->text = name;
+    return d;
+}
+
+AstDecl *d_import(AstBuilder *self, Str name)
+{
+    AstDecl *d = decl_new(self, AD_IMPORT);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->text = name;
+    return d;
+}
+
+AstDecl *d_func(AstBuilder *self, Str name, AstType *ret, AstParam *params,
+                AstStmt *body)
+{
+    AstDecl *d = decl_new(self, AD_FUNC);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->type = ret;
+    d->params = params;
+    d->params_tail = param_last(params);
+    d->body = body;
+    return d;
+}
+
+AstDecl *d_var(AstBuilder *self, Str name, AstType *type, AstExpr *init)
+{
+    AstDecl *d = decl_new(self, AD_VAR);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->type = type;
+    d->init = init;
+    return d;
+}
+
+AstDecl *d_typedef(AstBuilder *self, Str name, AstType *type)
+{
+    AstDecl *d = decl_new(self, AD_TYPEDEF);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->type = type;
+    return d;
+}
+
+AstDecl *d_struct(AstBuilder *self, Str name, AstField *fields)
+{
+    AstDecl *d = decl_new(self, AD_STRUCT);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->fields = fields;
+    d->fields_tail = field_last(fields);
+    return d;
+}
+
+AstDecl *d_union(AstBuilder *self, Str name, AstField *fields)
+{
+    AstDecl *d = decl_new(self, AD_UNION);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->fields = fields;
+    d->fields_tail = field_last(fields);
+    return d;
+}
+
+AstDecl *d_enum(AstBuilder *self, Str name, AstEnumItem *items)
+{
+    AstDecl *d = decl_new(self, AD_ENUM);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->items = items;
+    d->items_tail = enum_item_last(items);
+    return d;
+}
+
+AstDecl *d_interface(AstBuilder *self, Str name, AstDecl *members)
+{
+    AstDecl *d = decl_new(self, AD_INTERFACE);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->members = members;
+    d->members_tail = decl_last(members);
+    return d;
+}
+
+AstDecl *d_test(AstBuilder *self, Str desc, AstStmt *body)
+{
+    AstDecl *d = decl_new(self, AD_TEST);
+
+    if (!d)
+        return 0;
+    d->name = desc;
+    d->body = body;
+    return d;
+}
+
+AstDecl *d_macro(AstBuilder *self, Str name, int role, AstMacroParam *mparams,
+                 Str text)
+{
+    AstDecl *d = decl_new(self, AD_MACRO);
+
+    if (!d)
+        return 0;
+    d->name = name;
+    d->role = role;
+    d->mparams = mparams;
+    d->mparams_tail = macro_param_last(mparams);
+    d->text = text;
+    return d;
+}
+
+/* ---- O(1) 追加助手（NULL 安全；链尾指针缺失时先补一次） ---- */
+
+void program_add_unit(AstProgram *self, AstUnit *u)
+{
+    AstUnit *t = 0;
+
+    if (!self || !u)
+        return;
+    t = self->units_tail;
+    if (!t && self->units) {
+        t = self->units;
+        while (t->next)
+            t = t->next;
+    }
+    u->next = 0;
+    if (t)
+        t->next = u;
+    else
+        self->units = u;
+    self->units_tail = u;
+    self->n_units++;
+}
+
+void unit_add_decl(AstUnit *self, AstDecl *d)
+{
+    if (!self || !d)
+        return;
+    if (self->decls && !self->decls_tail)
+        self->decls_tail = decl_last(self->decls);
+    d->next = 0;
+    if (self->decls_tail)
+        self->decls_tail->next = d;
+    else
+        self->decls = d;
+    self->decls_tail = d;
+    self->n_decls++;
+}
+
+/* 往块的语句链尾加一条语句（`self->body` 是链头） */
+void block_add(AstStmt *self, AstStmt *s)
+{
+    if (!self || !s)
+        return;
+    if (self->body && !self->body_tail)
+        self->body_tail = stmt_last(self->body);
+    s->next = 0;
+    if (self->body_tail)
+        self->body_tail->next = s;
+    else
+        self->body = s;
+    self->body_tail = s;
+}
+
+void func_add_param(AstDecl *self, AstParam *p)
+{
+    if (!self || !p)
+        return;
+    if (self->params && !self->params_tail)
+        self->params_tail = param_last(self->params);
+    p->next = 0;
+    if (self->params_tail)
+        self->params_tail->next = p;
+    else
+        self->params = p;
+    self->params_tail = p;
+}
+
+void struct_add_field(AstDecl *self, AstField *f)
+{
+    if (!self || !f)
+        return;
+    if (self->fields && !self->fields_tail)
+        self->fields_tail = field_last(self->fields);
+    f->next = 0;
+    if (self->fields_tail)
+        self->fields_tail->next = f;
+    else
+        self->fields = f;
+    self->fields_tail = f;
+}
+
+/* struct 的内联方法与 interface 的成员共用 `members` 链 */
+void struct_add_method(AstDecl *self, AstDecl *m)
+{
+    if (!self || !m)
+        return;
+    if (self->members && !self->members_tail)
+        self->members_tail = decl_last(self->members);
+    m->next = 0;
+    if (self->members_tail)
+        self->members_tail->next = m;
+    else
+        self->members = m;
+    self->members_tail = m;
+}
+
+void enum_add_item(AstDecl *self, AstEnumItem *it)
+{
+    if (!self || !it)
+        return;
+    if (self->items && !self->items_tail)
+        self->items_tail = enum_item_last(self->items);
+    it->next = 0;
+    if (self->items_tail)
+        self->items_tail->next = it;
+    else
+        self->items = it;
+    self->items_tail = it;
+}
+
+void call_add_arg(AstExpr *self, AstExpr *arg)
+{
+    if (!self || !arg)
+        return;
+    if (self->args && !self->args_tail)
+        self->args_tail = expr_last(self->args);
+    arg->next = 0;
+    if (self->args_tail)
+        self->args_tail->next = arg;
+    else
+        self->args = arg;
+    self->args_tail = arg;
+}
+
+void init_add_elem(AstExpr *self, AstExpr *e)
+{
+    if (!self || !e)
+        return;
+    if (self->args && !self->args_tail)
+        self->args_tail = expr_last(self->args);
+    e->next = 0;
+    if (self->args_tail)
+        self->args_tail->next = e;
+    else
+        self->args = e;
+    self->args_tail = e;
+}
+
+void fstring_add_part(AstExpr *self, AstFStrPart *p)
+{
+    if (!self || !p)
+        return;
+    if (self->parts && !self->parts_tail)
+        self->parts_tail = fstr_part_last(self->parts);
+    p->next = 0;
+    if (self->parts_tail)
+        self->parts_tail->next = p;
+    else
+        self->parts = p;
+    self->parts_tail = p;
+}
+
+void tuple_add_elem(AstType *self, AstType *e)
+{
+    if (!self || !e)
+        return;
+    if (self->elems && !self->elems_tail)
+        self->elems_tail = type_last(self->elems);
+    e->next = 0;
+    if (self->elems_tail)
+        self->elems_tail->next = e;
+    else
+        self->elems = e;
+    self->elems_tail = e;
+}
+
+void generic_add_arg(AstType *self, AstGenArg *a)
+{
+    if (!self || !a)
+        return;
+    if (self->args && !self->args_tail)
+        self->args_tail = gen_arg_last(self->args);
+    a->next = 0;
+    if (self->args_tail)
+        self->args_tail->next = a;
+    else
+        self->args = a;
+    self->args_tail = a;
+}
+
+/* 记一个 import 名字：成功 1，满了或参数无效 0（不写） */
+int unit_add_import(AstUnit *self, Str name)
+{
+    if (!self || self->nimports < 0 || self->nimports >= AST_MAX_IMPORTS)
+        return 0;
+    self->imports[self->nimports] = name;
+    self->nimports++;
+    return 1;
+}
+
+/* ---- 名字表（未知一律返回 "?"） ---- */
+
+const char *ast_type_kind_name(int kind)
+{
+    switch (kind) {
+    case AT_UNKNOWN: return "AT_UNKNOWN";
+    case AT_VOID: return "AT_VOID";
+    case AT_BOOL: return "AT_BOOL";
+    case AT_INT: return "AT_INT";
+    case AT_CHAR: return "AT_CHAR";
+    case AT_FLOAT: return "AT_FLOAT";
+    case AT_NAMED: return "AT_NAMED";
+    case AT_STRUCT: return "AT_STRUCT";
+    case AT_UNION: return "AT_UNION";
+    case AT_ENUM: return "AT_ENUM";
+    case AT_PTR: return "AT_PTR";
+    case AT_ARRAY: return "AT_ARRAY";
+    case AT_SLICE: return "AT_SLICE";
+    case AT_FUNC: return "AT_FUNC";
+    case AT_TUPLE: return "AT_TUPLE";
+    case AT_MANAGED: return "AT_MANAGED";
+    case AT_WEAK: return "AT_WEAK";
+    case AT_OWN: return "AT_OWN";
+    case AT_SHARED: return "AT_SHARED";
+    case AT_CLOSURE: return "AT_CLOSURE";
+    case AT_GENERIC: return "AT_GENERIC";
+    case AT_TYPEOF: return "AT_TYPEOF";
+    case AT_AUTO: return "AT_AUTO";
+    case AT_VALUE: return "AT_VALUE";
+    default: return "?";
+    }
+}
+
+const char *ast_expr_kind_name(int kind)
+{
+    switch (kind) {
+    case AE_UNKNOWN: return "AE_UNKNOWN";
+    case AE_INT: return "AE_INT";
+    case AE_FLOAT: return "AE_FLOAT";
+    case AE_CHAR: return "AE_CHAR";
+    case AE_STR: return "AE_STR";
+    case AE_BOOL: return "AE_BOOL";
+    case AE_FSTRING: return "AE_FSTRING";
+    case AE_IDENT: return "AE_IDENT";
+    case AE_MEMBER: return "AE_MEMBER";
+    case AE_INDEX: return "AE_INDEX";
+    case AE_SLICE: return "AE_SLICE";
+    case AE_CALL: return "AE_CALL";
+    case AE_UNARY: return "AE_UNARY";
+    case AE_BINARY: return "AE_BINARY";
+    case AE_ASSIGN: return "AE_ASSIGN";
+    case AE_COND: return "AE_COND";
+    case AE_COMMA: return "AE_COMMA";
+    case AE_CAST: return "AE_CAST";
+    case AE_SIZEOF: return "AE_SIZEOF";
+    case AE_ALIGNOF: return "AE_ALIGNOF";
+    case AE_COMPOUND_LIT: return "AE_COMPOUND_LIT";
+    case AE_INIT_LIST: return "AE_INIT_LIST";
+    case AE_DESIGNATED: return "AE_DESIGNATED";
+    case AE_POSTFIX: return "AE_POSTFIX";
+    case AE_TRY: return "AE_TRY";
+    case AE_CATCH: return "AE_CATCH";
+    case AE_AWAIT: return "AE_AWAIT";
+    case AE_ISERR: return "AE_ISERR";
+    case AE_ERR: return "AE_ERR";
+    case AE_FN_LIT: return "AE_FN_LIT";
+    case AE_TUPLE_LIT: return "AE_TUPLE_LIT";
+    case AE_STMT_EXPR: return "AE_STMT_EXPR";
+    default: return "?";
+    }
+}
+
+const char *ast_stmt_kind_name(int kind)
+{
+    switch (kind) {
+    case AS_UNKNOWN: return "AS_UNKNOWN";
+    case AS_BLOCK: return "AS_BLOCK";
+    case AS_DECL: return "AS_DECL";
+    case AS_EXPR: return "AS_EXPR";
+    case AS_EMPTY: return "AS_EMPTY";
+    case AS_IF: return "AS_IF";
+    case AS_WHILE: return "AS_WHILE";
+    case AS_DO: return "AS_DO";
+    case AS_FOR: return "AS_FOR";
+    case AS_SWITCH: return "AS_SWITCH";
+    case AS_CASE: return "AS_CASE";
+    case AS_DEFAULT: return "AS_DEFAULT";
+    case AS_RETURN: return "AS_RETURN";
+    case AS_BREAK: return "AS_BREAK";
+    case AS_CONTINUE: return "AS_CONTINUE";
+    case AS_GOTO: return "AS_GOTO";
+    case AS_LABEL: return "AS_LABEL";
+    case AS_DEFER: return "AS_DEFER";
+    case AS_ERRDEFER: return "AS_ERRDEFER";
+    case AS_TRY: return "AS_TRY";
+    case AS_ERR: return "AS_ERR";
+    case AS_FOREACH: return "AS_FOREACH";
+    case AS_CO: return "AS_CO";
+    case AS_SPAWN: return "AS_SPAWN";
+    case AS_TASK: return "AS_TASK";
+    case AS_THREAD: return "AS_THREAD";
+    case AS_DESTRUCT: return "AS_DESTRUCT";
+    case AS_ASM: return "AS_ASM";
+    default: return "?";
+    }
+}
+
+const char *ast_decl_kind_name(int kind)
+{
+    switch (kind) {
+    case AD_UNKNOWN: return "AD_UNKNOWN";
+    case AD_MODULE: return "AD_MODULE";
+    case AD_IMPORT: return "AD_IMPORT";
+    case AD_FUNC: return "AD_FUNC";
+    case AD_VAR: return "AD_VAR";
+    case AD_TYPEDEF: return "AD_TYPEDEF";
+    case AD_STRUCT: return "AD_STRUCT";
+    case AD_UNION: return "AD_UNION";
+    case AD_ENUM: return "AD_ENUM";
+    case AD_INTERFACE: return "AD_INTERFACE";
+    case AD_TEST: return "AD_TEST";
+    case AD_MACRO: return "AD_MACRO";
+    case AD_EMPTY: return "AD_EMPTY";
+    default: return "?";
+    }
+}
+
+const char *ast_op_name(int op)
+{
+    switch (op) {
+    case AST_OP_NONE: return "AST_OP_NONE";
+    case AST_OP_ADD: return "AST_OP_ADD";
+    case AST_OP_SUB: return "AST_OP_SUB";
+    case AST_OP_MUL: return "AST_OP_MUL";
+    case AST_OP_DIV: return "AST_OP_DIV";
+    case AST_OP_MOD: return "AST_OP_MOD";
+    case AST_OP_SHL: return "AST_OP_SHL";
+    case AST_OP_SHR: return "AST_OP_SHR";
+    case AST_OP_BAND: return "AST_OP_BAND";
+    case AST_OP_BOR: return "AST_OP_BOR";
+    case AST_OP_BXOR: return "AST_OP_BXOR";
+    case AST_OP_LT: return "AST_OP_LT";
+    case AST_OP_GT: return "AST_OP_GT";
+    case AST_OP_LE: return "AST_OP_LE";
+    case AST_OP_GE: return "AST_OP_GE";
+    case AST_OP_EQ: return "AST_OP_EQ";
+    case AST_OP_NE: return "AST_OP_NE";
+    case AST_OP_ANDAND: return "AST_OP_ANDAND";
+    case AST_OP_OROR: return "AST_OP_OROR";
+    case AST_OP_POS: return "AST_OP_POS";
+    case AST_OP_NEG: return "AST_OP_NEG";
+    case AST_OP_NOT: return "AST_OP_NOT";
+    case AST_OP_BNOT: return "AST_OP_BNOT";
+    case AST_OP_ADDR: return "AST_OP_ADDR";
+    case AST_OP_DEREF: return "AST_OP_DEREF";
+    case AST_OP_INC: return "AST_OP_INC";
+    case AST_OP_DEC: return "AST_OP_DEC";
+    case AST_OP_ASSIGN: return "AST_OP_ASSIGN";
+    case AST_OP_ADD_ASSIGN: return "AST_OP_ADD_ASSIGN";
+    case AST_OP_SUB_ASSIGN: return "AST_OP_SUB_ASSIGN";
+    case AST_OP_MUL_ASSIGN: return "AST_OP_MUL_ASSIGN";
+    case AST_OP_DIV_ASSIGN: return "AST_OP_DIV_ASSIGN";
+    case AST_OP_MOD_ASSIGN: return "AST_OP_MOD_ASSIGN";
+    case AST_OP_SHL_ASSIGN: return "AST_OP_SHL_ASSIGN";
+    case AST_OP_SHR_ASSIGN: return "AST_OP_SHR_ASSIGN";
+    case AST_OP_AND_ASSIGN: return "AST_OP_AND_ASSIGN";
+    case AST_OP_OR_ASSIGN: return "AST_OP_OR_ASSIGN";
+    case AST_OP_XOR_ASSIGN: return "AST_OP_XOR_ASSIGN";
+    case AST_OP_DOT: return "AST_OP_DOT";
+    case AST_OP_ARROW: return "AST_OP_ARROW";
+    default: return "?";
+    }
+}
+
+/* ---- dump：S 表达式文本 ---- */
+
+struct AstDump {
+    char *buf;               /* 0 表示只量长度 */
+    int cap;
+    int len;
+};
+
+static void dw_ch(AstDump *d, char c)
+{
+    if (d->buf && d->len >= 0 && d->len + 1 < d->cap)
+        d->buf[d->len] = c;
+    d->len++;
+}
+
+static void dw_s(AstDump *d, const char *s)
+{
+    int i = 0;
+
+    if (!s)
+        s = "?";
+    for (i = 0; s[i]; i++)
+        dw_ch(d, s[i]);
+}
+
+static void dw_head(AstDump *d, const char *tag)
+{
+    dw_ch(d, '(');
+    dw_s(d, tag);
+}
+
+static void dw_sp(AstDump *d) { dw_ch(d, ' '); }
+
+static void dw_end(AstDump *d) { dw_ch(d, ')'); }
+
+static void dw_i64(AstDump *d, i64 v)
+{
+    char tmp[24] = { 0 };
+    int n = 0;
+    int neg = 0;
+    u64 u = 0;
+
+    if (v < 0) {
+        neg = 1;
+        u = (u64)(-(v + 1)) + 1u;
+    } else {
+        u = (u64)v;
+    }
+    if (u == 0u)
+        tmp[n++] = '0';
+    while (u > 0u && n < 20) {
+        tmp[n++] = (char)('0' + (int)(u % 10u));
+        u /= 10u;
+    }
+    if (neg)
+        dw_ch(d, '-');
+    while (n > 0)
+        dw_ch(d, tmp[--n]);
+}
+
+/* 浮点只打到小数点后 6 位（诊断够用），不引 stdio */
+static void dw_f64(AstDump *d, f64 v)
+{
+    i64 ip = 0;
+    i64 fp = 0;
+    int i = 0;
+    int neg = 0;
+
+    if (v < 0.0) {
+        neg = 1;
+        v = -v;
+    }
+    if (v > 1.0e15) {
+        dw_s(d, "big");
+        return;
+    }
+    ip = (i64)v;
+    fp = (i64)((v - (f64)ip) * 1000000.0 + 0.5);
+    if (fp >= 1000000) {
+        ip++;
+        fp -= 1000000;
+    }
+    if (neg)
+        dw_ch(d, '-');
+    dw_i64(d, ip);
+    dw_ch(d, '.');
+    for (i = 100000; i > 0; i /= 10)
+        dw_ch(d, (char)('0' + (int)((fp / i) % 10)));
+}
+
+static void dw_qstr(AstDump *d, Str s)
+{
+    int i = 0;
+
+    dw_ch(d, '"');
+    for (i = 0; i < s.s.len; i++) {
+        char c = s.s.data[i];
+
+        if (c == '"' || c == '\\') {
+            dw_ch(d, '\\');
+            dw_ch(d, c);
+        } else if (c == '\n') {
+            dw_ch(d, '\\');
+            dw_ch(d, 'n');
+        } else if (c == '\t') {
+            dw_ch(d, '\\');
+            dw_ch(d, 't');
+        } else {
+            dw_ch(d, c);
+        }
+    }
+    dw_ch(d, '"');
+}
+
+/* 名字：空名字打 `_`（匿名） */
+static void dw_sym(AstDump *d, Str s)
+{
+    int i = 0;
+
+    if (s.s.len <= 0) {
+        dw_ch(d, '_');
+        return;
+    }
+    for (i = 0; i < s.s.len; i++)
+        dw_ch(d, s.s.data[i]);
+}
+
+static void du_type(AstDump *d, AstType *t, int depth);
+static void du_expr(AstDump *d, AstExpr *e, int depth);
+static void du_stmt(AstDump *d, AstStmt *s, int depth);
+static void du_decl(AstDump *d, AstDecl *x, int depth);
+
+/* 语句链（块的 body 用 next 串） */
+static void du_stmt_list(AstDump *d, AstStmt *s, int depth)
+{
+    for (; s; s = s->next) {
+        dw_sp(d);
+        du_stmt(d, s, depth);
+    }
+}
+
+static void du_param(AstDump *d, AstParam *p, int depth)
+{
+    dw_head(d, "param");
+    dw_sp(d);
+    dw_sym(d, p->name);
+    dw_sp(d);
+    du_type(d, p->type, depth + 1);
+    dw_end(d);
+}
+
+static void du_type(AstDump *d, AstType *t, int depth)
+{
+    if (!t) {
+        dw_s(d, "_");
+        return;
+    }
+    if (depth > AST_DUMP_MAX_DEPTH) {
+        dw_s(d, "...");
+        return;
+    }
+    switch (t->kind) {
+    case AT_UNKNOWN: dw_s(d, "unknown"); return;
+    case AT_VOID: dw_s(d, "void"); return;
+    case AT_BOOL: dw_s(d, "bool"); return;
+    case AT_CHAR: dw_s(d, "char"); return;
+    case AT_AUTO: dw_s(d, "auto"); return;
+    case AT_VALUE: dw_s(d, "value"); return;
+    case AT_INT:
+        dw_head(d, (t->flags & AST_TF_UNSIGNED) ? "uint" : "int");
+        dw_sp(d);
+        dw_i64(d, t->bits);
+        dw_end(d);
+        return;
+    case AT_FLOAT:
+        dw_head(d, "float");
+        dw_sp(d);
+        dw_i64(d, t->bits);
+        dw_end(d);
+        return;
+    case AT_NAMED:
+        dw_head(d, "named");
+        dw_sp(d);
+        if (t->tag_kind == AST_TAG_STRUCT)
+            dw_s(d, "struct ");
+        else if (t->tag_kind == AST_TAG_UNION)
+            dw_s(d, "union ");
+        else if (t->tag_kind == AST_TAG_ENUM)
+            dw_s(d, "enum ");
+        dw_sym(d, t->name);
+        dw_end(d);
+        return;
+    case AT_STRUCT:
+    case AT_UNION: {
+        AstField *f = t->fields;
+
+        dw_head(d, t->kind == AT_STRUCT ? "struct" : "union");
+        dw_sp(d);
+        dw_sym(d, t->name);
+        for (; f; f = f->next) {
+            dw_sp(d);
+            dw_head(d, "field");
+            dw_sp(d);
+            dw_sym(d, f->name);
+            dw_sp(d);
+            du_type(d, f->type, depth + 1);
+            if (f->width) {
+                dw_sp(d);
+                du_expr(d, f->width, depth + 1);
+            }
+            dw_end(d);
+        }
+        dw_end(d);
+        return;
+    }
+    case AT_ENUM: {
+        AstEnumItem *it = t->items;
+
+        dw_head(d, "enum");
+        dw_sp(d);
+        dw_sym(d, t->name);
+        for (; it; it = it->next) {
+            dw_sp(d);
+            dw_head(d, "item");
+            dw_sp(d);
+            dw_sym(d, it->name);
+            if (it->value) {
+                dw_sp(d);
+                du_expr(d, it->value, depth + 1);
+            }
+            dw_end(d);
+        }
+        dw_end(d);
+        return;
+    }
+    case AT_PTR:
+        dw_head(d, "ptr");
+        dw_sp(d);
+        du_type(d, t->elem, depth + 1);
+        dw_end(d);
+        return;
+    case AT_ARRAY:
+        dw_head(d, "array");
+        dw_sp(d);
+        du_type(d, t->elem, depth + 1);
+        dw_sp(d);
+        if (t->len_expr)
+            du_expr(d, t->len_expr, depth + 1);
+        else if (t->has_len)
+            dw_i64(d, t->n_elem);
+        else
+            dw_ch(d, '_');
+        dw_end(d);
+        return;
+    case AT_SLICE:
+        dw_head(d, "slice");
+        dw_sp(d);
+        du_type(d, t->elem, depth + 1);
+        dw_end(d);
+        return;
+    case AT_MANAGED:
+    case AT_WEAK:
+    case AT_OWN:
+    case AT_SHARED:
+        dw_head(d, t->kind == AT_MANAGED ? "managed"
+                  : t->kind == AT_WEAK ? "weak"
+                  : t->kind == AT_OWN ? "own" : "shared");
+        dw_sp(d);
+        du_type(d, t->elem, depth + 1);
+        dw_end(d);
+        return;
+    case AT_FUNC:
+    case AT_CLOSURE: {
+        AstParam *p = t->params;
+
+        dw_head(d, t->kind == AT_FUNC ? "func" : "closure");
+        for (; p; p = p->next) {
+            dw_sp(d);
+            du_param(d, p, depth + 1);
+        }
+        if (t->kind == AT_FUNC && (t->flags & AST_TF_VARIADIC)) {
+            dw_sp(d);
+            dw_s(d, "...");
+        }
+        dw_sp(d);
+        if (t->kind == AT_FUNC && (t->flags & AST_TF_FALLIBLE)) {
+            dw_head(d, "fallible");
+            dw_sp(d);
+            du_type(d, t->ret, depth + 1);
+            dw_end(d);
+        } else {
+            du_type(d, t->ret, depth + 1);
+        }
+        dw_end(d);
+        return;
+    }
+    case AT_TUPLE: {
+        AstType *e = t->elems;
+
+        dw_head(d, "tuple");
+        for (; e; e = e->next) {
+            dw_sp(d);
+            du_type(d, e, depth + 1);
+        }
+        dw_end(d);
+        return;
+    }
+    case AT_GENERIC: {
+        AstGenArg *g = t->args;
+
+        dw_head(d, "generic");
+        dw_sp(d);
+        dw_sym(d, t->name);
+        for (; g; g = g->next) {
+            dw_sp(d);
+            dw_head(d, g->is_type ? "type" : "value");
+            dw_sp(d);
+            if (g->is_type)
+                du_type(d, g->type, depth + 1);
+            else
+                du_expr(d, g->expr, depth + 1);
+            dw_end(d);
+        }
+        dw_end(d);
+        return;
+    }
+    case AT_TYPEOF:
+        dw_head(d, "typeof");
+        dw_sp(d);
+        if (t->expr)
+            du_expr(d, t->expr, depth + 1);
+        else
+            du_type(d, t->of_type, depth + 1);
+        dw_end(d);
+        return;
+    default:
+        dw_ch(d, '?');
+        return;
+    }
+}
+
+static void du_expr_list(AstDump *d, AstExpr *e, int depth)
+{
+    for (; e; e = e->next) {
+        dw_sp(d);
+        du_expr(d, e, depth);
+    }
+}
+
+static void du_expr(AstDump *d, AstExpr *e, int depth)
+{
+    if (!e) {
+        dw_s(d, "_");
+        return;
+    }
+    if (depth > AST_DUMP_MAX_DEPTH) {
+        dw_s(d, "...");
+        return;
+    }
+    switch (e->kind) {
+    case AE_UNKNOWN: dw_ch(d, '?'); return;
+    case AE_INT:
+        dw_head(d, (e->flags & AST_TF_UNSIGNED) ? "uint" : "int");
+        dw_sp(d);
+        dw_i64(d, e->ival);
+        dw_end(d);
+        return;
+    case AE_FLOAT:
+        dw_head(d, "float");
+        dw_sp(d);
+        dw_f64(d, e->fval);
+        dw_end(d);
+        return;
+    case AE_CHAR:
+        dw_head(d, "char");
+        dw_sp(d);
+        dw_i64(d, e->ival);
+        dw_end(d);
+        return;
+    case AE_BOOL:
+        dw_head(d, "bool");
+        dw_sp(d);
+        dw_i64(d, e->ival ? 1 : 0);
+        dw_end(d);
+        return;
+    case AE_STR:
+        dw_head(d, "str");
+        dw_sp(d);
+        dw_qstr(d, e->text);
+        dw_end(d);
+        return;
+    case AE_IDENT:
+        dw_sym(d, e->name);
+        return;
+    case AE_MEMBER:
+        dw_head(d, e->op == AST_OP_ARROW ? "arrow" : "member");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_sp(d);
+        dw_sym(d, e->name);
+        dw_end(d);
+        return;
+    case AE_INDEX:
+        dw_head(d, "index");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->b, depth + 1);
+        dw_end(d);
+        return;
+    case AE_SLICE:
+        dw_head(d, "slice");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->b, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->c, depth + 1);
+        dw_end(d);
+        return;
+    case AE_CALL:
+        dw_head(d, "call");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        du_expr_list(d, e->args, depth + 1);
+        dw_end(d);
+        return;
+    case AE_UNARY:
+        dw_head(d, "unary");
+        dw_sp(d);
+        dw_s(d, ast_op_name(e->op));
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_end(d);
+        return;
+    case AE_BINARY:
+        dw_head(d, "binary");
+        dw_sp(d);
+        dw_s(d, ast_op_name(e->op));
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->b, depth + 1);
+        dw_end(d);
+        return;
+    case AE_ASSIGN:
+        dw_head(d, "assign");
+        dw_sp(d);
+        dw_s(d, ast_op_name(e->op));
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->b, depth + 1);
+        dw_end(d);
+        return;
+    case AE_COND:
+        dw_head(d, "cond");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->b, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->c, depth + 1);
+        dw_end(d);
+        return;
+    case AE_COMMA:
+        dw_head(d, "comma");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->b, depth + 1);
+        dw_end(d);
+        return;
+    case AE_CAST:
+        dw_head(d, "cast");
+        dw_sp(d);
+        du_type(d, e->type, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_end(d);
+        return;
+    case AE_SIZEOF:
+    case AE_ALIGNOF:
+        dw_head(d, e->kind == AE_SIZEOF ? "sizeof" : "alignof");
+        dw_sp(d);
+        if (e->type)
+            du_type(d, e->type, depth + 1);
+        else
+            du_expr(d, e->a, depth + 1);
+        dw_end(d);
+        return;
+    case AE_COMPOUND_LIT:
+        dw_head(d, "compound");
+        dw_sp(d);
+        du_type(d, e->type, depth + 1);
+        du_expr_list(d, e->args, depth + 1);
+        dw_end(d);
+        return;
+    case AE_INIT_LIST:
+        dw_head(d, "init");
+        du_expr_list(d, e->args, depth + 1);
+        dw_end(d);
+        return;
+    case AE_DESIGNATED:
+        dw_head(d, "designated");
+        dw_sp(d);
+        if (e->name.s.len > 0)
+            dw_sym(d, e->name);
+        else
+            du_expr(d, e->b, depth + 1);
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_end(d);
+        return;
+    case AE_POSTFIX:
+        dw_head(d, "postfix");
+        dw_sp(d);
+        dw_s(d, ast_op_name(e->op));
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_end(d);
+        return;
+    case AE_TRY:
+        dw_head(d, "try");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_end(d);
+        return;
+    case AE_CATCH:
+        dw_head(d, "catch");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_sp(d);
+        dw_sym(d, e->name);
+        dw_sp(d);
+        du_stmt(d, e->body, depth + 1);
+        dw_end(d);
+        return;
+    case AE_AWAIT:
+        dw_head(d, "await");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_end(d);
+        return;
+    case AE_ISERR:
+        dw_head(d, "iserr");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_end(d);
+        return;
+    case AE_ERR:
+        dw_head(d, "err");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        dw_end(d);
+        return;
+    case AE_FSTRING: {
+        AstFStrPart *p = e->parts;
+
+        dw_head(d, "fstr");
+        for (; p; p = p->next) {
+            dw_sp(d);
+            if (p->kind == AST_FS_EXPR) {
+                dw_head(d, "fmt");
+                if (p->spec.s.len > 0) {
+                    dw_sp(d);
+                    dw_qstr(d, p->spec);
+                }
+                dw_sp(d);
+                du_expr(d, p->expr, depth + 1);
+                dw_end(d);
+            } else {
+                dw_qstr(d, p->text);
+            }
+        }
+        dw_end(d);
+        return;
+    }
+    case AE_FN_LIT: {
+        AstParam *p = e->params;
+
+        dw_head(d, "fn");
+        for (; p; p = p->next) {
+            dw_sp(d);
+            du_param(d, p, depth + 1);
+        }
+        dw_sp(d);
+        du_type(d, e->type, depth + 1);
+        dw_sp(d);
+        du_stmt(d, e->body, depth + 1);
+        dw_end(d);
+        return;
+    }
+    case AE_TUPLE_LIT:
+        dw_head(d, "tuple");
+        du_expr_list(d, e->args, depth + 1);
+        dw_end(d);
+        return;
+    case AE_STMT_EXPR:
+        dw_head(d, "stmt-expr");
+        dw_sp(d);
+        du_stmt(d, e->body, depth + 1);
+        dw_end(d);
+        return;
+    default:
+        dw_ch(d, '?');
+        return;
+    }
+}
+
+static void du_decl_list(AstDump *d, AstDecl *x, int depth)
+{
+    for (; x; x = x->next) {
+        dw_sp(d);
+        du_decl(d, x, depth);
+    }
+}
+
+static void du_field(AstDump *d, AstField *f, int depth)
+{
+    dw_head(d, "field");
+    dw_sp(d);
+    dw_sym(d, f->name);
+    dw_sp(d);
+    du_type(d, f->type, depth + 1);
+    if (f->width) {
+        dw_sp(d);
+        du_expr(d, f->width, depth + 1);
+    }
+    dw_end(d);
+}
+
+static void du_stmt(AstDump *d, AstStmt *s, int depth)
+{
+    if (!s) {
+        dw_s(d, "_");
+        return;
+    }
+    if (depth > AST_DUMP_MAX_DEPTH) {
+        dw_s(d, "...");
+        return;
+    }
+    switch (s->kind) {
+    case AS_UNKNOWN: dw_ch(d, '?'); return;
+    case AS_BLOCK:
+        dw_head(d, "block");
+        du_stmt_list(d, s->body, depth + 1);
+        dw_end(d);
+        return;
+    case AS_DECL:
+        dw_head(d, "decl");
+        du_decl_list(d, s->decls, depth + 1);
+        dw_end(d);
+        return;
+    case AS_EXPR:
+        dw_head(d, "expr");
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_end(d);
+        return;
+    case AS_EMPTY: dw_s(d, "(empty)"); return;
+    case AS_IF:
+        dw_head(d, "if");
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_sp(d);
+        du_stmt(d, s->body, depth + 1);
+        dw_sp(d);
+        du_stmt(d, s->els, depth + 1);
+        dw_end(d);
+        return;
+    case AS_WHILE:
+        dw_head(d, "while");
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_sp(d);
+        du_stmt(d, s->body, depth + 1);
+        dw_end(d);
+        return;
+    case AS_DO:
+        dw_head(d, "do");
+        dw_sp(d);
+        du_stmt(d, s->body, depth + 1);
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_end(d);
+        return;
+    case AS_FOR:
+        dw_head(d, "for");
+        dw_sp(d);
+        du_stmt(d, s->init, depth + 1);
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_sp(d);
+        du_stmt(d, s->step, depth + 1);
+        dw_sp(d);
+        du_stmt(d, s->body, depth + 1);
+        dw_end(d);
+        return;
+    case AS_SWITCH:
+        dw_head(d, "switch");
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_sp(d);
+        du_stmt(d, s->body, depth + 1);
+        dw_end(d);
+        return;
+    case AS_CASE:
+        dw_head(d, "case");
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        if (s->body) {
+            dw_sp(d);
+            du_stmt(d, s->body, depth + 1);
+        }
+        dw_end(d);
+        return;
+    case AS_DEFAULT: dw_s(d, "(default)"); return;
+    case AS_RETURN:
+        dw_head(d, "return");
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_end(d);
+        return;
+    case AS_BREAK: dw_s(d, "(break)"); return;
+    case AS_CONTINUE: dw_s(d, "(continue)"); return;
+    case AS_GOTO:
+        dw_head(d, "goto");
+        dw_sp(d);
+        dw_sym(d, s->name);
+        dw_end(d);
+        return;
+    case AS_LABEL:
+        dw_head(d, "label");
+        dw_sp(d);
+        dw_sym(d, s->name);
+        dw_sp(d);
+        du_stmt(d, s->body, depth + 1);
+        dw_end(d);
+        return;
+    case AS_DEFER:
+    case AS_ERRDEFER:
+        dw_head(d, s->kind == AS_DEFER ? "defer" : "errdefer");
+        dw_sp(d);
+        du_stmt(d, s->body, depth + 1);
+        dw_end(d);
+        return;
+    case AS_TRY:
+        dw_head(d, "try");
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_end(d);
+        return;
+    case AS_ERR:
+        dw_head(d, "err");
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_end(d);
+        return;
+    case AS_FOREACH:
+        dw_head(d, (s->flags & AST_SF_RANGE) ? "foreach-range" : "foreach");
+        du_decl_list(d, s->decls, depth + 1);
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        if (s->flags & AST_SF_RANGE) {
+            dw_sp(d);
+            du_expr(d, s->expr2, depth + 1);
+        }
+        dw_sp(d);
+        du_stmt(d, s->body, depth + 1);
+        dw_end(d);
+        return;
+    case AS_CO:
+    case AS_SPAWN:
+    case AS_THREAD:
+        dw_head(d, s->kind == AS_CO ? "co" : s->kind == AS_SPAWN ? "spawn"
+                  : "thread");
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_end(d);
+        return;
+    case AS_TASK:
+        dw_head(d, "task");
+        du_decl_list(d, s->decls, depth + 1);
+        dw_end(d);
+        return;
+    case AS_DESTRUCT:
+        dw_head(d, "destruct");
+        du_decl_list(d, s->decls, depth + 1);
+        dw_sp(d);
+        du_expr(d, s->expr, depth + 1);
+        dw_end(d);
+        return;
+    case AS_ASM:
+        dw_head(d, "asm");
+        dw_sp(d);
+        dw_qstr(d, s->text);
+        dw_end(d);
+        return;
+    default:
+        dw_ch(d, '?');
+        return;
+    }
+}
+
+static void du_decl(AstDump *d, AstDecl *x, int depth)
+{
+    if (!x) {
+        dw_s(d, "_");
+        return;
+    }
+    if (depth > AST_DUMP_MAX_DEPTH) {
+        dw_s(d, "...");
+        return;
+    }
+    switch (x->kind) {
+    case AD_UNKNOWN: dw_ch(d, '?'); return;
+    case AD_MODULE:
+        dw_head(d, "module");
+        dw_sp(d);
+        dw_sym(d, x->name);
+        dw_end(d);
+        return;
+    case AD_IMPORT:
+        dw_head(d, "import");
+        dw_sp(d);
+        dw_sym(d, x->name);
+        dw_end(d);
+        return;
+    case AD_FUNC: {
+        AstParam *p = x->params;
+
+        dw_head(d, "func");
+        dw_sp(d);
+        dw_sym(d, x->name);
+        for (; p; p = p->next) {
+            dw_sp(d);
+            du_param(d, p, depth + 1);
+        }
+        dw_sp(d);
+        du_type(d, x->type, depth + 1);
+        dw_sp(d);
+        du_stmt(d, x->body, depth + 1);
+        dw_end(d);
+        return;
+    }
+    case AD_VAR:
+        dw_head(d, "var");
+        dw_sp(d);
+        dw_sym(d, x->name);
+        dw_sp(d);
+        du_type(d, x->type, depth + 1);
+        dw_sp(d);
+        du_expr(d, x->init, depth + 1);
+        dw_end(d);
+        return;
+    case AD_TYPEDEF:
+        dw_head(d, "typedef");
+        dw_sp(d);
+        dw_sym(d, x->name);
+        dw_sp(d);
+        du_type(d, x->type, depth + 1);
+        dw_end(d);
+        return;
+    case AD_STRUCT:
+    case AD_UNION: {
+        AstField *f = x->fields;
+        AstDecl *m = x->members;
+
+        dw_head(d, x->kind == AD_STRUCT ? "struct" : "union");
+        dw_sp(d);
+        dw_sym(d, x->name);
+        for (; f; f = f->next) {
+            dw_sp(d);
+            du_field(d, f, depth + 1);
+        }
+        for (; m; m = m->next) {
+            dw_sp(d);
+            du_decl(d, m, depth + 1);
+        }
+        dw_end(d);
+        return;
+    }
+    case AD_ENUM: {
+        AstEnumItem *it = x->items;
+
+        dw_head(d, "enum");
+        dw_sp(d);
+        dw_sym(d, x->name);
+        for (; it; it = it->next) {
+            dw_sp(d);
+            dw_head(d, "item");
+            dw_sp(d);
+            dw_sym(d, it->name);
+            if (it->value) {
+                dw_sp(d);
+                du_expr(d, it->value, depth + 1);
+            }
+            dw_end(d);
+        }
+        dw_end(d);
+        return;
+    }
+    case AD_INTERFACE:
+        dw_head(d, "interface");
+        dw_sp(d);
+        dw_sym(d, x->name);
+        du_decl_list(d, x->members, depth + 1);
+        dw_end(d);
+        return;
+    case AD_TEST:
+        dw_head(d, "test");
+        dw_sp(d);
+        dw_qstr(d, x->name);
+        dw_sp(d);
+        du_stmt(d, x->body, depth + 1);
+        dw_end(d);
+        return;
+    case AD_MACRO: {
+        AstMacroParam *m = x->mparams;
+
+        dw_head(d, "macro");
+        dw_sp(d);
+        dw_sym(d, x->name);
+        dw_sp(d);
+        dw_s(d, x->role == AST_MROLE_STMT ? "stmt"
+                  : x->role == AST_MROLE_IDENT ? "ident"
+                  : x->role == AST_MROLE_TYPE ? "type" : "expr");
+        for (; m; m = m->next) {
+            dw_sp(d);
+            dw_sym(d, m->name);
+        }
+        dw_sp(d);
+        dw_qstr(d, x->text);
+        dw_end(d);
+        return;
+    }
+    case AD_EMPTY: dw_s(d, "(empty)"); return;
+    default:
+        dw_ch(d, '?');
+        return;
+    }
+}
+
+static void du_unit(AstDump *d, AstUnit *u, int depth)
+{
+    AstDecl *x = u->decls;
+    int i = 0;
+
+    dw_head(d, "unit");
+    dw_sp(d);
+    dw_qstr(d, u->path);
+    dw_sp(d);
+    dw_head(d, "module");
+    dw_sp(d);
+    dw_sym(d, u->module);
+    dw_end(d);
+    for (i = 0; i < u->nimports && i < AST_MAX_IMPORTS; i++) {
+        dw_sp(d);
+        dw_head(d, "import");
+        dw_sp(d);
+        dw_sym(d, u->imports[i]);
+        dw_end(d);
+    }
+    for (; x; x = x->next) {
+        dw_sp(d);
+        du_decl(d, x, depth + 1);
+    }
+    dw_end(d);
+}
+
+/* 把一个 unit 打成稳定的 S 表达式文本写进 buf：先量长度，放得下（cap 要
+   容得下结尾 NUL，即 cap > 长度）才写并返回长度；放不下返回 -1 且不写。 */
+int ast_dump(AstUnit *u, char *buf, int cap)
+{
+    AstDump d = { 0, 0, 0 };
+    int n = 0;
+
+    if (!u)
+        return -1;
+    d.buf = 0;
+    d.cap = 0;
+    d.len = 0;
+    du_unit(&d, u, 0);
+    n = d.len;
+    if (n < 0 || cap <= n)
+        return -1;
+    d.buf = buf;
+    d.cap = cap;
+    d.len = 0;
+    du_unit(&d, u, 0);
+    if (buf)
+        buf[n] = 0;
+    return n;
+}
+
+/* ---- 自测 ---- */
+
+static int ast_str_is(Str a, const char *z)
+{
+    int n = 0;
+
+    if (!z)
+        return 0;
+    n = (int)strlen(z);
+    if (a.s.len != n)
+        return 0;
+    if (n == 0)
+        return 1;
+    return strncmp(a.s.data, z, (usize)n) == 0;
+}
+
+test "正常向量：module/struct/enum/泛型/函数/语句/表达式" {
+    u8 buf[1 << 16] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    AstBuilder b = ast_builder(&a, S("demo.c6"));
+    AstUnit *u = ast_unit(&a, S("demo.c6"));
+    AstProgram *p = ast_program(&a);
+    AstUnit *u2 = 0;
+    AstDecl *st = 0;
+    AstDecl *en = 0;
+    AstDecl *fn = 0;
+    AstDecl *tb = 0;
+    AstDecl *mc = 0;
+    AstDecl *d = 0;
+    AstField *f = 0;
+    AstEnumItem *it = 0;
+    AstParam *pa = 0;
+    AstParam *lp = 0;
+    AstStmt *blk = 0;
+    AstStmt *cb = 0;
+    AstStmt *s1 = 0;
+    AstExpr *e = 0;
+    AstExpr *call = 0;
+    AstExpr *lit = 0;
+    AstType *g = 0;
+    AstType *tup = 0;
+    AstType *managed = 0;
+    AstGenArg *ga = 0;
+    AstMacroParam *mp = 0;
+    AstFStrPart *fp = 0;
+    AstFStrPart *fp1 = 0;
+    int want[7] = { AD_MODULE, AD_STRUCT, AD_ENUM, AD_FUNC, AD_FUNC, AD_TEST,
+                    AD_MACRO };
+    int i = 0;
+
+    if (!u || !p || b.oom)
+        return err(1, "工厂返回 0 或 oom 置位");
+    b.set_pos(1, 1);
+    unit_add_decl(u, b.d_module(S("demo")));
+    if (!unit_add_import(u, S("std.core.mem"))
+        || !unit_add_import(u, S("std.text.str")))
+        return err(2, "import 记账失败");
+    if (u->nimports != 2 || !ast_str_is(u->imports[1], "std.text.str"))
+        return err(3, "import 顺序不对");
+
+    /* struct Point { int x; int y; int sum(void); } */
+    b.set_pos(3, 1);
+    st = b.d_struct(S("Point"), 0);
+    unit_add_decl(u, st);
+    b.set_pos(3, 15);
+    f = b.field_new();
+    f->name = S("x");
+    f->type = b.t_int(32, 0);
+    struct_add_field(st, f);
+    f = b.field_new();
+    f->name = S("y");
+    f->type = b.t_int(32, 0);
+    struct_add_field(st, f);
+    if (!st->fields || !ast_str_is(st->fields->name, "x") || !st->fields->next
+        || !ast_str_is(st->fields->next->name, "y") || st->fields->next->next)
+        return err(4, "struct 字段链顺序不对");
+    if (st->fields->line != 3 || st->fields->col != 15)
+        return err(5, "字段的 line/col 没取 builder 位置");
+    b.set_pos(4, 5);
+    fn = b.d_func(S("sum"), b.t_int(32, 0), 0, 0);
+    struct_add_method(st, fn);
+    if (!st->members || !ast_str_is(st->members->name, "sum")
+        || st->members->next)
+        return err(6, "内联方法链不对");
+    if (strcmp(ast_decl_kind_name(st->kind), "AD_STRUCT") != 0
+        || strcmp(ast_type_kind_name(AT_STRUCT), "AT_STRUCT") != 0
+        || strcmp(ast_stmt_kind_name(AS_FOREACH), "AS_FOREACH") != 0)
+        return err(7, "kind 名字不对");
+
+    /* enum Color { RED = 1, GREEN } */
+    b.set_pos(7, 1);
+    en = b.d_enum(S("Color"), 0);
+    unit_add_decl(u, en);
+    it = b.enum_item_new();
+    it->name = S("RED");
+    it->value = b.e_int(1, 10, 0);
+    enum_add_item(en, it);
+    it = b.enum_item_new();
+    it->name = S("GREEN");
+    enum_add_item(en, it);
+    if (!en->items || !ast_str_is(en->items->name, "RED") || !en->items->value
+        || en->items->value->kind != AE_INT || en->items->value->ival != 1)
+        return err(8, "enum 初值不对");
+    if (!en->items->next || !ast_str_is(en->items->next->name, "GREEN")
+        || en->items->next->value)
+        return err(9, "enum 第二项不对");
+
+    /* 泛型实例 Vect@int */
+    g = b.t_generic(S("Vect"), 0);
+    ga = b.gen_arg_new();
+    ga->is_type = 1;
+    ga->type = b.t_int(32, 0);
+    generic_add_arg(g, ga);
+    if (g->kind != AT_GENERIC || !ast_str_is(g->name, "Vect") || !g->args
+        || !g->args->is_type || !g->args->type
+        || g->args->type->kind != AT_INT || g->args->next)
+        return err(10, "泛型实参不对");
+
+    /* static int add(int x, int y) { ... } */
+    b.set_pos(10, 1);
+    fn = b.d_func(S("add"), b.t_int(32, 0), 0, 0);
+    fn->flags |= AST_DF_STATIC;
+    unit_add_decl(u, fn);
+    b.set_pos(10, 20);
+    pa = b.param_new();
+    pa->name = S("x");
+    pa->type = b.t_int(32, 0);
+    func_add_param(fn, pa);
+    pa = b.param_new();
+    pa->name = S("y");
+    pa->type = b.t_int(32, 0);
+    func_add_param(fn, pa);
+    if (!fn->params || !ast_str_is(fn->params->name, "x") || !fn->params->next
+        || !ast_str_is(fn->params->next->name, "y")
+        || fn->params->next->next)
+        return err(11, "形参链不对");
+    if (fn->params->line != 10 || fn->params->col != 20)
+        return err(12, "形参 line/col 不对");
+    if (fn->line != 10 || fn->col != 1)
+        return err(13, "函数 line/col 不对");
+    if (!(fn->flags & AST_DF_STATIC))
+        return err(14, "static 标志没置上");
+
+    blk = b.s_block();
+    fn->body = blk;
+    block_add(blk, b.s_if(
+        b.e_binary(AST_OP_GT, b.e_ident(S("x")), b.e_int(0, 10, 0)),
+        b.s_return(b.e_int(1, 10, 0)),
+        b.s_return(b.e_int(2, 10, 0))));
+    block_add(blk, b.s_while(b.e_ident(S("x")), b.s_block()));
+    block_add(blk, b.s_for(
+        b.s_decl(b.d_var(S("i"), b.t_int(32, 0), b.e_int(0, 10, 0))),
+        b.e_binary(AST_OP_LT, b.e_ident(S("i")), b.e_int(3, 10, 0)),
+        b.s_expr(b.e_postfix(b.e_ident(S("i")), AST_OP_INC)),
+        b.s_block()));
+    block_add(blk, b.s_foreach(
+        b.d_var(S("v"), b.t_int(32, 0), 0), b.e_ident(S("xs")), b.s_block()));
+    block_add(blk, b.s_defer(
+        b.s_expr(b.e_call(b.e_ident(S("free")), b.e_ident(S("p")))), 0));
+    block_add(blk, b.s_defer(
+        b.s_expr(b.e_call(b.e_ident(S("close")), b.e_ident(S("fd")))), 1));
+    block_add(blk, b.s_try(b.e_call(b.e_ident(S("f")), 0)));
+    block_add(blk, b.s_expr(
+        b.e_slice(b.e_ident(S("a")), b.e_int(1, 10, 0), b.e_int(2, 10, 0))));
+    block_add(blk, b.s_co(b.e_call(b.e_ident(S("worker")), 0)));
+    block_add(blk, b.s_spawn(b.e_call(b.e_ident(S("worker")), 0)));
+    block_add(blk, b.s_return(b.e_int(0, 10, 0)));
+    if (!blk->body || blk->body->kind != AS_IF)
+        return err(15, "第一条语句不是 if");
+    s1 = blk->body;
+    if (!s1->expr || s1->expr->kind != AE_BINARY || s1->expr->op != AST_OP_GT
+        || !s1->expr->a || !s1->expr->b)
+        return err(16, "if 条件不对");
+    if (!s1->body || s1->body->kind != AS_RETURN || !s1->els
+        || s1->els->kind != AS_RETURN)
+        return err(17, "if 的 then/else 不对");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_WHILE)
+        return err(18, "第二条语句不是 while");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_FOR || !s1->init || s1->init->kind != AS_DECL
+        || !s1->init->decls || !ast_str_is(s1->init->decls->name, "i")
+        || !s1->step || s1->step->kind != AS_EXPR || !s1->step->expr
+        || s1->step->expr->kind != AE_POSTFIX
+        || s1->step->expr->op != AST_OP_INC)
+        return err(19, "for 的三段不对");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_FOREACH || !s1->decls
+        || !ast_str_is(s1->decls->name, "v") || !s1->expr
+        || s1->expr->kind != AE_IDENT || (s1->flags & AST_SF_RANGE))
+        return err(20, "foreach 绑定不对");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_DEFER)
+        return err(21, "defer 不对");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_ERRDEFER)
+        return err(22, "errdefer 不对");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_TRY || !s1->expr || s1->expr->kind != AE_CALL)
+        return err(23, "try 语句不对");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_EXPR || !s1->expr || s1->expr->kind != AE_SLICE
+        || !s1->expr->a || !s1->expr->b || !s1->expr->c)
+        return err(24, "切片表达式不对");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_CO)
+        return err(25, "co 不对");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_SPAWN)
+        return err(26, "spawn 不对");
+    s1 = s1->next;
+    if (!s1 || s1->kind != AS_RETURN || !s1->expr || s1->expr->ival != 0
+        || s1->next)
+        return err(27, "最后一条不是 return 或链尾不对");
+
+    /* async int run(void)：@T、await、catch、f-string、函数字面量 */
+    b.set_pos(30, 1);
+    fn = b.d_func(S("run"), b.t_void(), 0, 0);
+    fn->flags |= AST_DF_ASYNC;
+    unit_add_decl(u, fn);
+    blk = b.s_block();
+    fn->body = blk;
+    managed = b.t_managed(b.t_named(S("Node"), AST_TAG_STRUCT));
+    if (managed->kind != AT_MANAGED || !managed->elem
+        || managed->elem->kind != AT_NAMED
+        || managed->elem->tag_kind != AST_TAG_STRUCT
+        || !managed->elem->has_keyword)
+        return err(28, "@T 托管类型不对");
+    block_add(blk, b.s_decl(b.d_var(S("n"), managed, 0)));
+    block_add(blk, b.s_expr(b.e_await(b.e_call(b.e_ident(S("f")), 0))));
+    cb = b.s_block();
+    block_add(cb, b.s_return(0));
+    block_add(blk, b.s_expr(
+        b.e_catch(b.e_call(b.e_ident(S("g")), 0), S("e"), cb)));
+    fp1 = b.fstr_part_new();
+    fp1->kind = AST_FS_TEXT;
+    fp1->text = S("count=");
+    fp = b.fstr_part_new();
+    fp->kind = AST_FS_EXPR;
+    fp->spec = S("3");
+    fp->expr = b.e_ident(S("n"));
+    e = b.e_fstring(0);
+    fstring_add_part(e, fp1);
+    fstring_add_part(e, fp);
+    block_add(blk, b.s_expr(e));
+    if (!e->parts || e->parts->kind != AST_FS_TEXT
+        || !ast_str_is(e->parts->text, "count=") || !e->parts->next
+        || e->parts->next->kind != AST_FS_EXPR
+        || !e->parts->next->expr || !ast_str_is(e->parts->next->spec, "3"))
+        return err(29, "f-string 片段链不对");
+    lp = b.param_new();
+    lp->name = S("k");
+    lp->type = b.t_int(32, 0);
+    lit = b.e_fn_lit(b.t_int(32, 0), lp, b.s_block());
+    block_add(blk, b.s_expr(lit));
+    if (!lit->type || lit->type->kind != AT_INT || !lit->params
+        || !ast_str_is(lit->params->name, "k") || !lit->body)
+        return err(30, "函数字面量不对");
+    if (fn->body->body->next->next->next->kind != AS_EXPR)
+        return err(31, "run 的语句链断在 catch 之后");
+
+    /* 实参链、初始化列表、元组元素链 */
+    call = b.e_call(b.e_ident(S("f")), 0);
+    call_add_arg(call, b.e_int(1, 10, 0));
+    call_add_arg(call, b.e_int(2, 10, 0));
+    if (!call->args || !call->args->next || call->args->next->ival != 2
+        || call->args->next->next)
+        return err(32, "实参链不对");
+    e = b.e_init(0);
+    init_add_elem(e, b.e_int(1, 10, 0));
+    init_add_elem(e, b.e_int(2, 10, 0));
+    if (!e->args || !e->args->next || e->args->next->next
+        || e->args->next->ival != 2)
+        return err(33, "初始化列表链不对");
+    tup = b.t_tuple(0);
+    tuple_add_elem(tup, b.t_int(32, 0));
+    tuple_add_elem(tup, b.t_float(64));
+    if (!tup->elems || !tup->elems->next || tup->elems->next->next
+        || tup->elems_tail != tup->elems->next
+        || tup->elems->next->kind != AT_FLOAT)
+        return err(34, "元组元素链不对");
+
+    /* test 块与宏 */
+    tb = b.d_test(S("样例"), b.s_block());
+    unit_add_decl(u, tb);
+    mp = b.macro_param_new();
+    mp->role = AST_MROLE_EXPR;
+    mp->name = S("a");
+    mc = b.d_macro(S("imax"), AST_MROLE_EXPR, mp, S("a > b ? a : b"));
+    unit_add_decl(u, mc);
+    if (tb->kind != AD_TEST || !ast_str_is(tb->name, "样例") || !tb->body)
+        return err(35, "test 块不对");
+    if (mc->kind != AD_MACRO || mc->role != AST_MROLE_EXPR || !mc->mparams
+        || !ast_str_is(mc->mparams->name, "a")
+        || !ast_str_is(mc->text, "a > b ? a : b"))
+        return err(36, "宏声明不对");
+
+    if (u->n_decls != 7)
+        return err(37, "decl 计数不对");
+    d = u->decls;
+    for (i = 0; i < 7; i++) {
+        if (!d || d->kind != want[i])
+            return err(38, "声明链顺序不对");
+        d = d->next;
+    }
+    if (d)
+        return err(39, "声明链多出节点");
+    if (!ast_str_is(u->decls->name, "demo"))
+        return err(40, "module 声明名字不对");
+
+    u2 = ast_unit(&a, S("other.c6"));
+    program_add_unit(p, u);
+    program_add_unit(p, u2);
+    if (p->n_units != 2 || p->units != u || u->next != u2 || u2->next)
+        return err(41, "program 的 unit 链不对");
+    if (b.oom)
+        return err(42, "整个用例不该 oom");
+}
+
+test "dump：S 表达式稳定，cap 不足返回 -1 且不写半截" {
+    u8 buf[1 << 16] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    AstBuilder b = ast_builder(&a, S("t.c6"));
+    AstUnit *u = ast_unit(&a, S("t.c6"));
+    AstUnit *u2 = ast_unit(&a, S("m.c6"));
+    AstDecl *fn = 0;
+    AstParam *pa = 0;
+    AstStmt *blk = 0;
+    AstExpr *e = 0;
+    AstFStrPart *fp = 0;
+    const char *want = "(unit \"t.c6\" (module demo) (import std.text.str) "
+                       "(func add (param a (int 32)) (int 32) "
+                       "(block (return (binary AST_OP_ADD a (int 1))))))";
+    char out[1024] = { 0 };
+    char out2[256] = { 0 };
+    char out3[1024] = { 0 };
+    char small[16] = { 0 };
+    int n = 0;
+    int i = 0;
+
+    u->module = S("demo");
+    unit_add_import(u, S("std.text.str"));
+    fn = b.d_func(S("add"), b.t_int(32, 0), 0, 0);
+    pa = b.param_new();
+    pa->name = S("a");
+    pa->type = b.t_int(32, 0);
+    func_add_param(fn, pa);
+    blk = b.s_block();
+    fn->body = blk;
+    block_add(blk, b.s_return(
+        b.e_binary(AST_OP_ADD, b.e_ident(S("a")), b.e_int(1, 10, 0))));
+    unit_add_decl(u, fn);
+    n = ast_dump(u, out, sizeof out);
+    if (n <= 0)
+        return err(1, "ast_dump 失败");
+    if (strcmp(out, want) != 0)
+        return err(2, "dump 文本不对");
+    if (n != (int)strlen(want))
+        return err(3, "dump 返回长度不对");
+
+    for (i = 0; i < 16; i++)
+        small[i] = 'Z';
+    if (ast_dump(u, small, 16) != -1)
+        return err(4, "cap 不足应当返回 -1");
+    for (i = 0; i < 16; i++) {
+        if (small[i] != 'Z')
+            return err(5, "cap 不足时写了半截");
+    }
+    for (i = 0; i < 256; i++)
+        out2[i] = 'Z';
+    if (ast_dump(u, out2, n) != -1)
+        return err(6, "cap 等于长度（没给 NUL 留位）应当返回 -1");
+    if (out2[0] != 'Z')
+        return err(7, "cap 等于长度时也写了字节");
+    if (ast_dump(u, out2, n + 1) != n || out2[n] != 0)
+        return err(8, "cap 等于长度 + 1 应当刚好成功");
+
+    /* 宏、区间 foreach、f-string 的 dump 形态 */
+    unit_add_decl(u2, b.d_macro(S("imax"), AST_MROLE_EXPR, 0, S("a > b ? a : b")));
+    blk = b.s_block();
+    block_add(blk, b.s_foreach_range(
+        b.d_var(S("i"), b.t_int(32, 0), 0), b.e_int(0, 10, 0), b.e_ident(S("n")),
+        b.s_block()));
+    fp = b.fstr_part_new();
+    fp->kind = AST_FS_TEXT;
+    fp->text = S("v=");
+    e = b.e_fstring(0);
+    fstring_add_part(e, fp);
+    fp = b.fstr_part_new();
+    fp->kind = AST_FS_EXPR;
+    fp->spec = S("3");
+    fp->expr = b.e_ident(S("n"));
+    fstring_add_part(e, fp);
+    block_add(blk, b.s_expr(e));
+    block_add(blk, b.s_empty());
+    unit_add_decl(u2, b.d_func(S("f"), b.t_void(), 0, blk));
+    if (ast_dump(u2, out3, sizeof out3) <= 0)
+        return err(9, "第二个 unit 的 dump 失败");
+    if (!strstr(out3, "(macro imax expr \"a > b ? a : b\")"))
+        return err(10, "宏的 dump 不对");
+    if (!strstr(out3, "(foreach-range (var i (int 32) _) (int 0) n (block))"))
+        return err(11, "区间 foreach 的 dump 不对");
+    if (!strstr(out3, "(fstr \"v=\" (fmt \"3\" n))"))
+        return err(12, "f-string 的 dump 不对");
+    if (!strstr(out3, "(empty)"))
+        return err(13, "空语句的 dump 不对");
+}
+
+test "边界：未知名字、空 unit、极小 Arena 分配失败、空指针安全" {
+    u8 buf[1 << 16] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    AstBuilder b = ast_builder(&a, S("x.c6"));
+    Str empty = { (char[:]){ 0, 0 } };
+    AstUnit *u = ast_unit(&a, empty);
+    AstUnit *u2 = 0;
+    AstProgram *p = ast_program(&a);
+    u8 tiny[8] = { 0 };
+    Arena ta = arena_make(tiny, sizeof tiny);
+    AstBuilder tb = ast_builder(&ta, S("tiny.c6"));
+    AstType *t = 0;
+    AstExpr *e = 0;
+    char out[128] = { 0 };
+    int i = 0;
+
+    if (strcmp(ast_type_kind_name(999), "?") != 0
+        || strcmp(ast_expr_kind_name(-1), "?") != 0
+        || strcmp(ast_stmt_kind_name(777), "?") != 0
+        || strcmp(ast_decl_kind_name(555), "?") != 0
+        || strcmp(ast_op_name(4242), "?") != 0)
+        return err(1, "未知 kind/op 的名字不是 ?");
+    if (!u || u->n_decls != 0 || u->nimports != 0 || u->nerr != 0)
+        return err(2, "空 unit 不对");
+    if (ast_dump(u, out, sizeof out) < 0)
+        return err(3, "空 unit 的 dump 失败");
+    if (strcmp(out, "(unit \"\" (module _))") != 0)
+        return err(4, "空 unit 的 dump 不是稳定形态");
+    if (!p || p->units || p->n_units != 0)
+        return err(5, "空 program 不对");
+
+    t = tb.t_int(32, 0);
+    if (t != 0 || !tb.oom)
+        return err(6, "极小 Arena 分配失败没有返回 0 或没置 oom");
+    e = tb.e_int(1, 10, 0);
+    if (e != 0 || !tb.oom)
+        return err(7, "分配失败后构造器没有返回 0");
+    if (tb.param_new() != 0 || tb.s_block() != 0 || tb.d_var(S("v"), 0, 0) != 0)
+        return err(8, "分配失败后其它构造器没有返回 0");
+    if (ast_program(0) != 0 || ast_unit(0, empty) != 0)
+        return err(9, "空 Arena 工厂应当返回 0");
+    if (type_new(0, AT_INT) != 0 || expr_new(0, AE_INT) != 0
+        || stmt_new(0, AS_BLOCK) != 0 || decl_new(0, AD_VAR) != 0)
+        return err(10, "空 builder 构造应当返回 0");
+
+    unit_add_decl(0, 0);
+    block_add(0, 0);
+    call_add_arg(0, 0);
+    func_add_param(0, 0);
+    struct_add_field(0, 0);
+    struct_add_method(0, 0);
+    enum_add_item(0, 0);
+    init_add_elem(0, 0);
+    fstring_add_part(0, 0);
+    tuple_add_elem(0, 0);
+    generic_add_arg(0, 0);
+    program_add_unit(0, 0);
+    set_pos(0, 1, 1);
+    if (unit_add_import(0, S("x")) != 0)
+        return err(11, "空 unit 加 import 应当返回 0");
+    if (ast_dump(0, out, sizeof out) != -1)
+        return err(12, "空 unit 的 dump 应当返回 -1");
+
+    u2 = ast_unit(&a, empty);
+    if (!u2)
+        return err(13, "ast_unit 失败");
+    for (i = 0; i < AST_MAX_IMPORTS; i++) {
+        if (!unit_add_import(u2, S("m")))
+            return err(14, "import 记账提前满了");
+    }
+    if (unit_add_import(u2, S("m")) != 0 || u2->nimports != AST_MAX_IMPORTS)
+        return err(15, "import 满了应当返回 0 且不写");
+    if (b.oom)
+        return err(16, "正常 Arena 不该 oom");
+}

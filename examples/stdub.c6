@@ -3,6 +3,7 @@
  *     cmake --build build && ./tcc/c6 -B tcc -run examples/stdub.c6 文件.c6
  *     ./tcc/c6 -B tcc -run examples/stdub.c6 std               # 目录递归扫 *.c6
  *     ./tcc/c6 -B tcc -run examples/stdub.c6 -q 文件.c6      # 只报「一定」
+ *     ./tcc/c6 -B tcc -run examples/stdub.c6 -I include 文件.c6  # 本地 #include 搜索路径
  *     ./tcc/c6 -B tcc -run examples/stdub.c6                 # 自带的演示样例
  *
  * 每条发现都是这个形状——问题、原文、**怎么改**、可直接粘回去的代码：
@@ -13,14 +14,28 @@
  *        修法 | 把下标 4 改成 3 以内；……
  *        代码 | if (4 >= 4) { /* 越界：报错或夹回 0..上限 *\/ }
  *
+ * 带宏的文件多一行「经宏」，说明这行代码是宏生成的、以及宏定义在哪：
+ *
+ *     t.c6:2:15: 一定 [UB-OOB] 常量下标越界
+ *         2 | int f(void) { int a[4] = { 0 }; return a[N]; }
+ *        经宏 | N 定义于 t.c6:1
+ *
  * 退出码：0 = 没发现问题，1 = 有发现，2 = 用法 / 读文件出错。
- * 检查不到的区域（解析器没看懂的构造）会单独提示，**不算干净**。
+ * 检查不到的区域（解析器没看懂的构造）会单独提示，**不算干净**；
+ * 预处理报错（`#include` 找不到、`#if` 不闭合、宏语法坏）同样单独计数，
+ * `--strict` 下和「没看懂」一样不让通过。
+ *
+ * 预处理：文件里只要有 `#` 指令行（`#include` / `#define` / `#if` / 角色宏…），
+ * 就先走 `std.analysis.pp` 展开，再交给 ub —— 宏生成的代码因此**也在视野里**。
+ * 展开结果通过源码映射（`pp_locate`）折回原始文件与行列，报告的始终是原始位置。
+ * 系统头 `<...>` 保持 opaque（原样保留一行，不展开、不误报）；本地引号 include
+ * 由 stdub 自己从「当前文件目录 → `-I` 目录 → 当前工作目录」读进虚拟文件表。
  *
  * 编译（import 只带声明，模块正文要一起列出来）：
  *
  *     ./tcc/c6 -B tcc -I . -o build/stdub examples/stdub.c6 \
- *         std/analysis/ub.c6 std/analysis/parse.c6 std/analysis/lex.c6 \
- *         std/core/mem.c6 std/core/types.c6 std/text/str.c6
+ *         std/analysis/ub.c6 std/analysis/pp.c6 std/analysis/parse.c6 \
+ *         std/analysis/lex.c6 std/core/mem.c6 std/core/types.c6 std/text/str.c6
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +47,7 @@ import std.os.walk;
 
 import std.core.types;
 import std.analysis.ub;
+import std.analysis.pp;
 import std.analysis.parse;
 import std.analysis.lex;
 import std.core.mem;
@@ -62,8 +78,41 @@ struct Stats {
     int possible;
     int suppressed;
     int not_analyzed;
+    int pp_error;
     int unproven;
     int oom;
+};
+
+/* ---- 预处理接入的容量上限 ---- */
+
+#define UB_MAX_INCDIRS 64
+#define UB_MAX_SRC 64
+#define UB_PATH_CAP 1024
+#define UB_MAX_MACRO_NAME 192
+
+/* -I 目录（可重复），既给 pp 的 incdirs，也给 stdub 预读 include 用 */
+static const char *g_incdirs[UB_MAX_INCDIRS];
+static int g_nincdirs = 0;
+
+/* 一份原文：主文件 + 预加载进来的本地 include。
+ * 展开后的位置折回这里，才能打印原始源码行、认原始文件里的抑制注释。
+ * owned=0 的那条（主文件）不归这里释放——它由调用方（main 的 read_file）管。 */
+struct SrcBuf {
+    char *name;
+    char *data;
+    int len;
+    int owned;
+};
+
+/* 每个待分析文件用一遍；分析完 pctx_free 会把条目清干净（含借用的主文件那条）。
+ * pp 的虚拟文件表另有计数器（PpFiles.n），两边按同一顺序登记。 */
+static PpFile g_pp_files[UB_MAX_SRC] = { { (char[:]){ 0, 0 } },
+                                         { (char[:]){ 0, 0 } } };
+static struct SrcBuf g_src_bufs[UB_MAX_SRC] = { 0 };
+
+struct PpCtx {
+    struct SrcBuf *sb;
+    int n;
 };
 
 static void usage(FILE *out)
@@ -73,9 +122,10 @@ static void usage(FILE *out)
             "\n"
             "  -q, --quiet-uncertain   只报「一定」的发现\n"
             "  -W, --strict            安全门模式：「可能」也算失败，\n"
-            "                          「没看懂」的构造也算失败（不给通过）\n"
+            "                          「没看懂」的构造和预处理错误也算失败（不给通过）\n"
             "  -S, --sound             健全模式：连「说不准的访问」都逐条报出并算失败\n"
             "                          （每一处要么被证明、要么标 /// c6ub-proven）\n"
+            "  -I DIR                  本地 #include \"...\" 的搜索目录（可重复给多个）\n"
             "  -n N                    最多报 N 条（0 = 不限）\n"
             "  -h, --help              这份帮助\n"
             "\n"
@@ -85,7 +135,8 @@ static void usage(FILE *out)
             "  UB-BADFREE\n"
             "\n"
             "在某一行（或上一行）写 `/// c6ub-ignore` 可以跳过该行的发现，\n"
-            "写 `/// c6ub-ignore UB-OOB` 只跳过这一个检查。\n");
+            "写 `/// c6ub-ignore UB-OOB` 只跳过这一个检查。\n"
+            "带宏/#include 的文件会先展开再检查，报告的位置是**原始**文件与行列。\n");
 }
 
 /* 打印一个 Str（不带结尾 NUL） */
@@ -211,53 +262,553 @@ static int push_dir(const char *dir)
     return 1;
 }
 
+/* ---- 预处理：把宏展开、把本地 #include 读进来 ---- */
+
+static int ub_join_path(const char *a, const char *b, char *out, int cap)
+{
+    int al = (int)strlen(a);
+    int bl = (int)strlen(b);
+    int o = 0;
+
+    if (al == 0) {
+        if (bl + 1 > cap)
+            return -1;
+        memcpy(out, b, (size_t)bl + 1);
+        return 0;
+    }
+    if (al + 1 + bl + 1 > cap)
+        return -1;
+    memcpy(out, a, (size_t)al);
+    o = al;
+    if (out[o - 1] != '/')
+        out[o++] = '/';
+    memcpy(out + o, b, (size_t)bl + 1);
+    return 0;
+}
+
+/* 行首（允许前导空白）有 '#' 就算这份源码需要预处理 */
+static int has_directive(const char *src, int len)
+{
+    int i = 0;
+
+    while (i < len) {
+        int q = i;
+        int le = 0;
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        if (i < len)
+            i++;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q < le && src[q] == '#')
+            return 1;
+    }
+    return 0;
+}
+
+static Str empty_str(void)
+{
+    Str s = { (char[:]){ 0, 0 } };
+
+    return s;
+}
+
+static Str cstr(const char *z)
+{
+    Str s = { (char[:]){ 0, 0 } };
+
+    if (!z)
+        return s;
+    s.s = (char[:]){ (char *)z, (int)strlen(z) };
+    return s;
+}
+
+/* 行首（允许前导空白）是角色宏定义：`expr NAME(...) { ... }` / stmt / ident / type。
+ * 角色宏不是 `#` 指令，只按 '#' 判断会整个漏掉（docs/ubcheck.md §9 第 5 条）。 */
+static int has_role_def(const char *src, int len)
+{
+    static const char *kw[4] = { "expr", "stmt", "ident", "type" };
+    int i = 0;
+
+    while (i < len) {
+        int q = i;
+        int le = 0;
+        int k = 0;
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        if (i < len)
+            i++;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        for (k = 0; k < 4; k++) {
+            int kl = (int)strlen(kw[k]);
+
+            if (q + kl >= le)
+                continue;
+            if (memcmp(src + q, kw[k], (size_t)kl) != 0)
+                continue;
+            if (src[q + kl] != ' ' && src[q + kl] != '\t')
+                continue;
+            {
+                int p = q + kl;
+
+                while (p < le && (src[p] == ' ' || src[p] == '\t'))
+                    p++;
+                if (p < le && (src[p] == '_' || (src[p] >= 'a' && src[p] <= 'z')
+                    || (src[p] >= 'A' && src[p] <= 'Z')))
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int needs_pp(const char *src, int len)
+{
+    return has_directive(src, len) || has_role_def(src, len);
+}
+
+static int pctx_find(PpCtx *cx, const char *name)
+{
+    int i = 0;
+
+    for (i = 0; i < cx->n; i++)
+        if (cx->sb[i].name && strcmp(cx->sb[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+/* 登记一份原文；files 非空时同时进 pp 的虚拟文件表（pp_add_file 自己计数）。
+ * owned=1：data 交给 cx，收尾时 free；owned=0：只是借来看（主文件，不进表）。 */
+static int pctx_add2(PpCtx *cx, PpFiles *files, const char *name, char *data,
+                     int len, int owned)
+{
+    int n = 0;
+
+    if (!cx)
+        return -1;
+    if (pctx_find(cx, name) >= 0)
+        return -1;
+    if (cx->n >= UB_MAX_SRC)
+        return -1;
+    n = (int)strlen(name);
+    cx->sb[cx->n].name = (char *)malloc((size_t)n + 1);
+    if (!cx->sb[cx->n].name)
+        return -1;
+    memcpy(cx->sb[cx->n].name, name, (size_t)n + 1);
+    cx->sb[cx->n].data = data;
+    cx->sb[cx->n].len = data ? len : 0;
+    cx->sb[cx->n].owned = owned;
+    if (data && files) {
+        /* 名字必须活到 pp_expand 之后：用 cx 自己那份堆副本，不能用调用方的栈缓冲 */
+        Str nm = { (char[:]){ cx->sb[cx->n].name, n } };
+        Str ct = { (char[:]){ data, len } };
+
+        if (pp_add_file(files, nm, ct) < 0) {
+            free(cx->sb[cx->n].name);
+            cx->sb[cx->n].name = 0;
+            return -1;
+        }
+    }
+    cx->n++;
+    return 0;
+}
+
+static int pctx_add(PpCtx *cx, PpFiles *files, const char *name, char *data,
+                    int len)
+{
+    return pctx_add2(cx, files, name, data, len, 1);
+}
+
+/* 按名字取回原文（用于打印原始源码行、查抑制注释） */
+static int pctx_lookup(PpCtx *cx, Str name)
+{
+    int i = 0;
+    int n = name.s.len;
+
+    if (n <= 0 || !name.s.data)
+        return -1;
+    for (i = 0; i < cx->n; i++) {
+        if (!cx->sb[i].name)
+            continue;
+        if ((int)strlen(cx->sb[i].name) == n
+            && memcmp(cx->sb[i].name, name.s.data, (size_t)n) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static void pctx_free(PpCtx *cx)
+{
+    int i = 0;
+
+    for (i = 0; i < cx->n; i++) {
+        free(cx->sb[i].name);
+        if (cx->sb[i].owned)
+            free(cx->sb[i].data);
+        cx->sb[i].name = 0;
+        cx->sb[i].data = 0;
+        cx->sb[i].len = 0;
+        cx->sb[i].owned = 0;
+    }
+    cx->n = 0;
+}
+
+/* 预读本地引号 include：pp 的 include 解析只查虚拟文件表，真实文件由这里读进来。
+ * 登记的**名字**必须是 pp_resolve_include 会构造的候选名（当前文件目录 → -I 目录 →
+ * 原名），否则它对不上号。系统头 `<...>` 不预读：pp 原样保留那一行（opaque）。
+ * include guard / `#pragma once` 由 pp 按文件 id 记账；这里只按候选名去重。 */
+static void preload_includes(PpCtx *cx, PpFiles *files, const char *file_name,
+                             const char *src, int len, int depth)
+{
+    int i = 0;
+
+    if (depth > 16 || cx->n >= UB_MAX_SRC)
+        return;
+    while (i < len) {
+        int ls = i;
+        int le = 0;
+        int q = 0;
+        int s = 0;
+        int found = 0;
+        int k = 0;
+        int dir_at = -1;
+        char name[UB_PATH_CAP] = { 0 };
+        char cand[UB_PATH_CAP] = { 0 };
+        char dir[UB_PATH_CAP] = { 0 };
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        if (i < len)
+            i++;
+        q = ls;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q >= le || src[q] != '#')
+            continue;
+        q++;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q + 7 > le || memcmp(src + q, "include", 7) != 0)
+            continue;
+        q += 7;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q >= le || src[q] != '"')
+            continue;            /* <...> 保持 opaque，不读 */
+        q++;
+        s = q;
+        while (q < le && src[q] != '"')
+            q++;
+        if (q >= le || q - s <= 0 || q - s >= (int)sizeof name)
+            continue;
+        memcpy(name, src + s, (size_t)(q - s));
+        name[q - s] = 0;
+        for (dir_at = (int)strlen(file_name) - 1; dir_at >= 0; dir_at--)
+            if (file_name[dir_at] == '/')
+                break;
+
+        /* 1) 当前文件所在目录 */
+        if (dir_at >= 0) {
+            int rl = 0;
+            char *rd = 0;
+
+            if (dir_at + 1 < (int)sizeof dir) {
+                memcpy(dir, file_name, (size_t)(dir_at + 1));
+                dir[dir_at + 1] = 0;
+                if (ub_join_path(dir, name, cand, (int)sizeof cand) == 0
+                    && pctx_find(cx, cand) < 0) {
+                    rd = read_file(cand, &rl);
+                    if (rd) {
+                        if (pctx_add(cx, files, cand, rd, rl) == 0) {
+                            found = 1;
+                            preload_includes(cx, files, cand, rd, rl,
+                                             depth + 1);
+                        } else {
+                            free(rd);
+                        }
+                    }
+                }
+            }
+        }
+        /* 2) -I 目录 */
+        for (k = 0; !found && k < g_nincdirs; k++) {
+            int rl = 0;
+            char *rd = 0;
+
+            if (ub_join_path(g_incdirs[k], name, cand, (int)sizeof cand) != 0)
+                continue;
+            if (pctx_find(cx, cand) >= 0) {
+                found = 1;
+                break;
+            }
+            rd = read_file(cand, &rl);
+            if (rd) {
+                if (pctx_add(cx, files, cand, rd, rl) == 0) {
+                    found = 1;
+                    preload_includes(cx, files, cand, rd, rl, depth + 1);
+                } else {
+                    free(rd);
+                }
+            }
+        }
+        /* 3) 原名（相对当前工作目录）——pp 也会按原名找虚拟表 */
+        if (!found && strlen(name) < (int)sizeof cand && pctx_find(cx, name) < 0) {
+            int rl = 0;
+            char *rd = read_file(name, &rl);
+
+            if (rd) {
+                strcpy(cand, name);
+                if (pctx_add(cx, files, cand, rd, rl) == 0)
+                    preload_includes(cx, files, cand, rd, rl, depth + 1);
+                else
+                    free(rd);
+            }
+        }
+    }
+}
+
+/* 展开一份源码：返回 1 = 用展开文本；0 = 原样（没有预处理行）。
+ * 出错时把 *pp_err 置 1 并把原因写到 stderr。 */
+static int preprocess_source(const char *name, char *raw, int raw_len,
+                             Arena *pa, PpCtx *cx, PpFiles *files,
+                             PpResult **out_r, char **out_text, int *out_len,
+                             int *pp_err)
+{
+    Str incs[UB_MAX_INCDIRS] = { { (char[:]){ 0, 0 } } };
+    PpOpts o = pp_opts_default();
+    PpResult *r = 0;
+    Str pstr = { (char[:]){ (char *)name, (int)strlen(name) } };
+    Str sstr = { (char[:]){ raw, raw_len } };
+    int i = 0;
+
+    *out_r = 0;
+    *out_text = raw;
+    *out_len = raw_len;
+    *pp_err = 0;
+    if (!needs_pp(raw, raw_len))
+        return 0;
+    for (i = 0; i < g_nincdirs; i++)
+        incs[i] = (Str){ (char[:]){ (char *)g_incdirs[i],
+                                    (int)strlen(g_incdirs[i]) } };
+    o.incdirs = incs;
+    o.n_incdirs = g_nincdirs;
+    o.keep_line = 1;             /* 行号对齐原文，映射失败时也不至于指错行 */
+    o.expand_system = 0;         /* <...> opaque：不展开、不记错 */
+    o.missing_include_opaque = 0;/* 本地 include 找不到 = 预处理错误，别静默 */
+    o.max_output = raw_len * 16 + (1 << 20);
+    if (o.max_output > (1 << 26))
+        o.max_output = 1 << 26;
+    preload_includes(cx, files, name, raw, raw_len, 0);
+    r = pp_expand(pa, pstr, sstr, &o, files);
+    if (!r) {
+        fprintf(stderr, "stdub: %s: 预处理失败（内存不够？）\n", name);
+        *pp_err = 1;
+        return 0;
+    }
+    if (r->oom) {
+        fprintf(stderr, "stdub: %s: 预处理内存不够，宏没有完全展开\n", name);
+        *pp_err = 1;
+    }
+    if (r->nerr > 0) {
+        int show = r->nerrl < 4 ? r->nerrl : 4;
+
+        fprintf(stderr, "stdub: %s: 预处理有 %d 处错误", name, r->nerr);
+        for (i = 0; i < show; i++)
+            fprintf(stderr, "%s%d:%d", i == 0 ? "（" : "、", r->errl[i],
+                    r->errc[i]);
+        fprintf(stderr, "%s）：这些区域没被展开，**不算干净**\n",
+                show > 0 ? " 等" : "");
+        *pp_err = 1;
+    }
+    *out_r = r;
+    *out_text = r->text.s.data;
+    *out_len = r->text.s.len;
+    return 1;
+}
+
+/* 把展开文本里的行列折回原始位置；映射不到就退回展开文本的坐标 */
+static void locate_orig(PpResult *r, int out_line, int out_col,
+                        const char *name, PpLoc *loc)
+{
+    loc->file = (Str){ (char[:]){ 0, 0 } };
+    loc->line = 0;
+    loc->col = 0;
+    loc->macro = (Str){ (char[:]){ 0, 0 } };
+    loc->macro_line = 0;
+    loc->def_file = (Str){ (char[:]){ 0, 0 } };
+    if (!r || out_line < 1 || out_col < 1)
+        return;
+    if (!pp_locate(r, out_line, out_col, loc) || loc->line < 1) {
+        loc->line = 0;
+        return;
+    }
+    if (loc->file.s.len <= 0 || !loc->file.s.data) {
+        loc->file.s = (char[:]){ (char *)name, (int)strlen(name) };
+    }
+}
+
+/* 这一行（或上一行）有没有 /// c6ub-ignore / c6ub-proven。
+ * 展开后的文本里没有注释，ub 自己那一套在预处理过的文件上认不出来，
+ * 所以 stdub 按**原始**行再判一次（口径与 ub_ignored 一致）。 */
+static int ignore_at_orig(PpCtx *cx, int sb_at, int line, Str check_name,
+                          int is_unaudited)
+{
+    Str src = { (char[:]){ cx->sb[sb_at].data, cx->sb[sb_at].len } };
+    int k = 0;
+
+    if (line < 1)
+        return 0;
+    for (k = line - 1; k <= line; k++) {
+        Str t = line_at(src, k);
+
+        if (t.s.len <= 0)
+            continue;
+        if (is_unaudited && str_has(t, "c6ub-proven"))
+            return 1;
+        if (!str_has(t, "c6ub-ignore"))
+            continue;
+        if (check_name.s.len > 0 && str_has(t, check_name.s.data))
+            return 1;
+        if (!str_has(t, "UB-"))
+            return 1;
+    }
+    return 0;
+}
+
 /* 分析一份源码，打印所有发现，计数累加到 ST */
-static void analyze(const char *name, char *src_text, int len, UbOpts opts, Stats *st)
+static void analyze(const char *name, char *raw_text, int raw_len, UbOpts opts,
+                    Stats *st)
 {
     const char *env_cap = getenv("C6_STDUB_ARENA");
+    PpCtx cx = { g_src_bufs, 0 };
+    PpFiles files = { 0, 0, 0 };
+    PpResult *pr = 0;
+    char *text = raw_text;
+    int len = raw_len;
+    int pp_err = 0;
+    int used_pp = 0;
+    long pl = 0;
+    int pcap = 0;
+    u8 *pbuf = 0;
+    Arena pa = { 0, 0, 0 };
     /* arena 按源码大小估：AST + 跨函数内联 + 分支快照大约每字节源码要几百字节，
      * 再留 4 MB 底。C6_STDUB_ARENA 可以往上调。 */
-    long cap_l = (long)len * 512 + (1 << 22);
+    long cap_l = (long)raw_len * 4096 + (1 << 25);
     int cap = 0;
-
-    if (cap_l > (1 << 29))
-        cap_l = 1 << 29;             /* 512 MB 封顶 */
-    if (env_cap && atoi(env_cap) > 65536 && (long)atoi(env_cap) > cap_l)
-        cap_l = atoi(env_cap);
-    cap = (int)cap_l;
-    u8 *arena_buf = (u8 *)malloc((size_t)cap);
+    u8 *arena_buf = 0;
     Str file = { (char[:]){ (char *)name, (int)strlen(name) } };
-    Str src = { (char[:]){ src_text, len } };
+    Str src = { (char[:]){ 0, 0 } };
     Arena a = { 0, 0, 0 };
     Ub *u = 0;
     Finding *f = 0;
 
+    /* 主文件原文先登记为第 0 条（不接管所有权）：位置映射回来时要从这里取源码行 */
+    pctx_add2(&cx, 0, name, raw_text, raw_len, 0);
+    pp_files_init(&files, g_pp_files, UB_MAX_SRC);
+    /* pp 的 arena：token 流 + 输出 + 映射，按原始大小估（宏体会放大）。
+     * pp 的 token 缓冲按几何增长且 arena 不回收，密集源码实测每字节源码
+     * 会占 ~100 字节以上，留 256 倍 + 8 MB 底才不会被大文件撑爆。 */
+    pl = (long)raw_len * 256 + (1 << 23);
+    if (pl > (1 << 30))
+        pl = 1 << 30;
+    pcap = (int)pl;
+    pbuf = (u8 *)malloc((size_t)pcap);
+    if (pbuf) {
+        pa = arena_make(pbuf, pcap);
+        used_pp = preprocess_source(name, raw_text, raw_len, &pa, &cx, &files,
+                                    &pr, &text, &len, &pp_err);
+    } else {
+        fprintf(stderr, "stdub: %s: 预处理内存不够，跳过宏展开\n", name);
+        pp_err = 1;
+    }
+    if (pp_err)
+        st->pp_error++;
+    if (len > raw_len)
+        cap_l = (long)len * 4096 + (1 << 25);   /* 展开后变长：跟着放大 */
+    if (cap_l > (1 << 30))
+        cap_l = 1 << 30;
+    if (env_cap && atoi(env_cap) > 65536 && (long)atoi(env_cap) > cap_l)
+        cap_l = atoi(env_cap);
+    cap = (int)cap_l;
+    arena_buf = (u8 *)malloc((size_t)cap);
     if (!arena_buf) {
         fprintf(stderr, "stdub: 内存不够\n");
+        free(pbuf);
+        pctx_free(&cx);
         return;
     }
+    src.s = (char[:]){ text, len };
     a = arena_make(arena_buf, cap);
     u = ub_open(&a, file, src, opts);
     ub_run(u);
     for (f = ub_findings(u); f; f = f->next) {
-        Str line = line_at(src, f->line);
+        PpLoc loc = { { (char[:]){ 0, 0 } }, 0, 0, 0, { (char[:]){ 0, 0 } },
+                      { (char[:]){ 0, 0 } } };
+        const char *cname = ub_check_name(f->check);
+        Str check_name = { (char[:]){ (char *)cname, (int)strlen(cname) } };
+        int dline = f->line;
+        int dcol = f->col;
+        Str dfile = file;
+        int sb_at = -1;
+        Str line = { (char[:]){ 0, 0 } };
 
+        if (used_pp) {
+            locate_orig(pr, f->line, f->col, name, &loc);
+            if (loc.line > 0) {
+                dline = loc.line;
+                dcol = loc.col;
+                if (loc.file.s.len > 0 && loc.file.s.data)
+                    dfile = loc.file;
+                sb_at = pctx_lookup(&cx, dfile);
+                if (sb_at < 0)
+                    sb_at = pctx_find(&cx, name);
+                /* 展开文本里没有注释，ub 自己那一套认不出抑制标记：按原始行补判 */
+                if (sb_at >= 0
+                    && ignore_at_orig(&cx, sb_at, dline, check_name,
+                                      f->check == UB_UNAUDITED)) {
+                    st->suppressed++;
+                    continue;
+                }
+            }
+        }
+        if (sb_at >= 0) {
+            Str otext = { (char[:]){ cx.sb[sb_at].data, cx.sb[sb_at].len } };
+
+            line = line_at(otext, dline);
+        }
+        if (line.s.len <= 0)
+            line = line_at(src, f->line);
         st->total++;
         if (f->conf == CONF_CERTAIN)
             st->certain++;
         else
             st->possible++;
-        printf("%s:%d:%d: %s [%s] %s\n", name, f->line, f->col,
-               ub_conf_name(f->conf), ub_check_name(f->check),
+        printf("%.*s:%d:%d: %s [%s] %s\n", dfile.s.len, dfile.s.data, dline,
+               dcol, ub_conf_name(f->conf), ub_check_name(f->check),
                ub_check_title(f->check));
-        printf("%5d | ", f->line);
+        printf("%5d | ", dline);
         put_str(line.s.len > 0 ? line : f->snippet);
-        printf("\n        | ");
+        printf("\n");
+        if (used_pp && loc.line > 0 && loc.macro.s.len > 0 && loc.macro.s.data) {
+            printf("   经宏 | ");
+            put_str(loc.macro);
+            if (loc.def_file.s.len > 0 && loc.def_file.s.data)
+                printf(" 定义于 %.*s", loc.def_file.s.len, loc.def_file.s.data);
+            if (loc.macro_line > 0)
+                printf(":%d", loc.macro_line);
+            printf("\n");
+        }
+        printf("        | ");
         put_str(f->msg);
         printf("\n   修法 | ");
         put_str(f->fix.text);
-        printf("\n");
-        printf("   代码 | ");
+        printf("\n   代码 | ");
         put_block(f->fix.code, "", "        | ");
         printf("\n");
     }
@@ -275,15 +826,27 @@ static void analyze(const char *name, char *src_text, int len, UbOpts opts, Stat
         if (p) {
             int show = p->nerrl < 8 ? p->nerrl : 8;
 
-            for (k = 0; k < show; k++)
-                fprintf(stderr, "%s%d:%d", k == 0 ? "：" : "、", p->errl[k],
-                        p->errc[k]);
+            for (k = 0; k < show; k++) {
+                PpLoc loc = { { (char[:]){ 0, 0 } }, 0, 0, 0,
+                              { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } } };
+                int l = p->errl[k];
+                int c = p->errc[k];
+
+                if (used_pp) {
+                    locate_orig(pr, l < 1 ? 1 : l, c < 1 ? 1 : c, name, &loc);
+                    if (loc.line > 0)
+                        l = loc.line;
+                }
+                fprintf(stderr, "%s%d:%d", k == 0 ? "：" : "、", l, c);
+            }
             if (p->nerrl < ub_not_analyzed(u))
                 fprintf(stderr, " 等");
         }
         fprintf(stderr, "\n");
     }
     free(arena_buf);
+    free(pbuf);
+    pctx_free(&cx);
 }
 
 int main(int argc, char **argv)
@@ -294,7 +857,7 @@ int main(int argc, char **argv)
     int i = 0;
     int bad = 0;
     int strict = 0;
-    Stats st = { 0, 0, 0, 0, 0, 0, 0 };
+    Stats st = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
     for (i = 1; i < argc; i++) {
         const char *z = argv[i];
@@ -308,7 +871,7 @@ int main(int argc, char **argv)
             continue;
         }
         if (strcmp(z, "-W") == 0 || strcmp(z, "--strict") == 0) {
-            strict = 1;              /* 「可能」也算失败，没看懂的构造也算失败 */
+            strict = 1;              /* 「可能」也算失败，没看懂/预处理错误也算失败 */
             continue;
         }
         if (strcmp(z, "-S") == 0 || strcmp(z, "--sound") == 0) {
@@ -316,6 +879,28 @@ int main(int argc, char **argv)
                「没证明过」不许当成「没问题」，这就是安全子集的边界 */
             strict = 1;
             opts.audit_unproven = 1;
+            continue;
+        }
+        if (strcmp(z, "-I") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "stdub: -I 需要一个目录\n");
+                return 2;
+            }
+            if (g_nincdirs >= UB_MAX_INCDIRS) {
+                fprintf(stderr, "stdub: -I 太多（最多 %d 个）\n",
+                        UB_MAX_INCDIRS);
+                return 2;
+            }
+            g_incdirs[g_nincdirs++] = argv[++i];
+            continue;
+        }
+        if (z[0] == '-' && z[1] == 'I' && z[2] != 0) {
+            if (g_nincdirs >= UB_MAX_INCDIRS) {
+                fprintf(stderr, "stdub: -I 太多（最多 %d 个）\n",
+                        UB_MAX_INCDIRS);
+                return 2;
+            }
+            g_incdirs[g_nincdirs++] = z + 2;
             continue;
         }
         if (strcmp(z, "-n") == 0) {
@@ -367,7 +952,7 @@ int main(int argc, char **argv)
         analyze(files[i], src, len, opts, &st);
         free(src);
     }
-    if (bad && st.total == 0) {
+    if (bad && st.total == 0 && st.pp_error == 0) {
         fprintf(stderr, "stdub: 没有可分析的文件\n");
         return 2;
     }
@@ -376,12 +961,19 @@ int main(int argc, char **argv)
         printf("，压掉 %d 条", st.suppressed);
     if (st.not_analyzed > 0)
         printf("，%d 处没看懂（未检查）", st.not_analyzed);
+    if (st.pp_error > 0)
+        printf("，%d 个文件有预处理错误（未展开）", st.pp_error);
     if (st.unproven > 0)
         printf("，另有 %d 处访问说不准（靠 c6 -b 运行时兜）", st.unproven);
     printf("\n");
     if (strict && st.not_analyzed > 0) {
         fprintf(stderr, "stdub: --strict 下不接受「没看懂」：有 %d 处构造没认出来，"
                         "这些区域没有被检查过，不能算通过\n", st.not_analyzed);
+        return 2;
+    }
+    if (strict && st.pp_error > 0) {
+        fprintf(stderr, "stdub: --strict 下不接受预处理错误：%d 个文件没能干净展开，"
+                        "宏生成的代码没有被完整检查，不能算通过\n", st.pp_error);
         return 2;
     }
     if (strict && st.possible > 0) {

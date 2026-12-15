@@ -10,11 +10,27 @@
 set -u
 
 C6C=${C6C:-./build/c6c}
-STDUB=${STDUB:-/home/winger/c6/out/tests/std-ub/stdub}
+if [ ! -x "$C6C" ] && [ -x ./c6c/build/c6c ]; then
+    C6C=./c6c/build/c6c
+fi
+# 默认用随 c6c 构建的 stdub（c6c/build/stdub），退回到回归产物 out/tests/std-ub；
+# 不再写死某台开发机的绝对路径。CMake 的 ubcli target 会显式传 STDUB。
+HERE=$(cd "$(dirname "$0")" && pwd)
+if [ -z "${STDUB:-}" ]; then
+    STDUB="$HERE/../build/stdub"
+    if [ ! -x "$STDUB" ]; then
+        STDUB="$HERE/../../out/tests/std-ub/stdub"
+    fi
+fi
 if [ ! -x "$STDUB" ]; then
     echo "需要 std-ub（或 STDUB=/path/to/stdub）：$STDUB 不可执行" >&2
     exit 1
 fi
+# 相对路径（如 STDUB=./build/stdub）要绝对化：测试会在临时 cwd 子 shell 里调 c6c。
+case "$STDUB" in
+/*) ;;
+*) STDUB="$(cd "$(dirname "$STDUB")" && pwd)/$(basename "$STDUB")" ;;
+esac
 export C6_STDUB="$STDUB"
 
 case "$C6C" in

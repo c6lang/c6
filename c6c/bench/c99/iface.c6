@@ -1,0 +1,35 @@
+/* 接口热循环：两个结构体实现同一个 interface，经胖指针 vtable 分派。
+ * 覆盖接口转换（隐式赋值）与接口方法调用降级。
+ * 返回值是确定性校验和（0-255）；与原生 c6c 退出码一致。 */
+interface Op {
+    int apply(int x);
+}
+
+struct Add { int k; };
+struct Mul { int k; };
+
+int apply(struct Add *self, int x)
+{
+    return (x + self->k) & 255;
+}
+
+int apply(struct Mul *self, int x)
+{
+    return (x * self->k) & 255;
+}
+
+int main(void)
+{
+    struct Add a = { 7 };
+    struct Mul m = { 3 };
+    Op oa = a;
+    Op om = m;
+    int acc = 1;
+    int i = 0;
+
+    for (i = 0; i < 20000000; i++) {
+        acc = oa.apply(acc);
+        acc = om.apply(acc);
+    }
+    return acc & 255;
+}

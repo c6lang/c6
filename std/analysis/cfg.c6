@@ -1,0 +1,2799 @@
+/* std/analysis/cfg：从 AstStmt 函数体构建精确控制流图（CFG）。
+ *
+ * 用法：
+ *     import std.analysis.ast;
+ *     import std.analysis.cfg;
+ *     import std.core.mem;
+ *
+ *     u8 buf[1 << 16] = { 0 };
+ *     Arena a = arena_make(buf, sizeof buf);
+ *     Cfg *g = cfg_build(&a, fn->body);       // fn->body 是 AS_BLOCK 或任意语句
+ *     CfgBlock *b = cfg_find_block(g, some_stmt);
+ *     for (CfgEdge *e = b->succ; e; e = e->next_from)
+ *         printf("%s -> #%d\n", cfg_edge_kind_name(e->kind), e->to->id);
+ *
+ * 定位：补齐 docs/ubcheck.md 诚实清单 L7（`switch` 穿透、无限循环、`goto` 跨作用域
+ * 按直线代码近似）的基础设施缺口。本模块只建图，不做数据流、不报 UB；后续 UB 引擎
+ * 可以在 `CfgBlock` / `CfgEdge` 上跑前向数据流、支配树与不可达代码检查。
+ *
+ * 数据模型：
+ * - `CfgEdgeKind`：普通/条件真/条件假/case/default/break/continue/goto/return/
+ *   error/正常清理/错误清理/switch 穿透/entry/exit。每条边带 `cond` 表达式（条件、
+ *   case 值、try/err 的错误条件）与 `is_err`（清理边是不是错误出口）。
+ * - `CfgBlock`：基本块。`first`/`last` 是块内 AST 语句链的起止（含标签/case 标记），
+ *   `stmts` 是按追加顺序串起来的 `CfgStmt` 链（精确到每条语句）；`succ`/`pred` 是
+ *   出/入边链；`reachable` 由 entry 做可达性标记；`is_entry`/`is_exit`/`is_cleanup`
+ *   区分入口/函数出口/defer 清理块。
+ * - `Cfg`：一张图。`entry` 指向入口块（就是函数体第一个基本块），`exit` 指向
+ *   合成出口块；`blocks` 是创建顺序的块链，`nblocks`/`nedges` 是计数。
+ *
+ * API（跨模块自由函数带 `cfg_` 前缀，与 ast/emitc 同风格）：
+ * - `cfg_build(a, body)`：从 Arena 分配并构建整张图；`body` 为空/空块也建
+ *   entry/exit 并连一条 `CFG_E_EXIT` 边。分配失败返回 0（不崩）。
+ * - `cfg_block_count` / `cfg_edge_count` / `cfg_reachable_count`：计数。
+ * - `cfg_find_block(c, s)`：语句 `s` 所在块（找不到返回 0）。
+ * - `cfg_block_at(c, i)`：按创建顺序取第 i 块（0 基，越界返回 0）。
+ * - `cfg_succ_count` / `cfg_pred_count` / `cfg_succ_at` / `cfg_pred_at`：遍历边。
+ * - `cfg_find_edge(from, to, kind)`：找一条边；`kind < 0` 表示不限种类。
+ * - `cfg_dominates(c, a, b)`：`a` 是否支配 `b`（用块上的 `mark` 做临时标记，调用
+ *   返回前恢复为 0）。
+ * - `cfg_edge_kind_name(k)`：边种类名字（未知返回 `?`）。
+ *
+ * 精确处理的构造：
+ * - `if/else`：无 else 时 false 边直达汇合块；then/else 正常结束连到汇合块。
+ * - `while`/`for`/`do`/`foreach`：条件块切在循环头（回边不会重跑前面的语句）；
+ *   真→体、假→循环后；`break`→最近循环/switch 之后；`continue`→循环头/for 的
+ *   step 块（再回条件）；`for` 的 init/step 各自成块，条件省略=无限循环。
+ * - `switch`：case/default 按 AST 顺序建块并从 switch 头挂 `CFG_E_CASE` /
+ *   `CFG_E_DEFAULT` 边；case 体末尾落到下一个 case 标签挂显式 `CFG_E_FALLTHROUGH`
+ *   边；`break`→switch 后；无 default 时补一条隐式 default 边（`implicit=1`）。
+ *   `case` 写在嵌套块里也归最近 switch。case 多值用 `AE_COMMA` 链或
+ *   `AE_INIT_LIST`（每个值一条 CASE 边）；case 范围用 `AE_BINARY` 且
+ *   `op == AST_OP_NONE`、`a`/`b` 是两端（一条 CASE 边，`cond` 指向该范围表达式）。
+ * - `goto`/label：前向/后向/跨块/跨循环/跨作用域都按标签名解析；多个 label 同块
+ *   合并；label 在语句前；重复 label 不崩（查找取最新记录）；未定义 label 记到
+ *   `n_unresolved_goto` 且不建边。
+ * - `defer`/`errdefer`：维护词法作用域清理栈（每层作用域 LIFO）。任何离开作用域
+ *   的边（顺序落出、return、break、continue、goto、err 传播）都按 LIFO 经过活跃
+ *   清理链：正常退出走 `CFG_E_CLEANUP_NORMAL`（跳过 errdefer），错误退出走
+ *   `CFG_E_CLEANUP_ERR`（defer + errdefer 都跑）。清理体在每条出口路径上展开成
+ *   独立 `is_cleanup=1` 的块并挂 AST 语句（与 c6c 的编译期展开一致）。
+ * - `return`：正常 `return` 走正常清理链，最后 `CFG_E_RETURN` 进 exit；
+ *   `return err(...)` 走错误清理链，最后 `CFG_E_ERROR` 进 exit。
+ * - `AS_TRY`/`AS_ERR`/`AE_TRY`：正常继续；错误边从当前块经错误清理链到 exit
+ *   （`CFG_E_ERROR`，`cond` 指向 try/err 表达式）。`AE_CATCH`：错误边指向 catch
+ *   处理块（不经过函数清理），正常边与 catch 结束都汇合到后续块。
+ * - `AE_COND`（`?:`）：条件真/假边（`cond` 指向条件表达式），两分支汇合。
+ * - 无限循环：条件为常量真（`while (1)`、`do … while (true)`、`for (;;)`）时不建
+ *   假边，循环后的代码从 entry 不可达；常量假时不建真边。
+ * - 其余 `AS_CO`/`AS_SPAWN`/`AS_TASK`/`AS_THREAD`/`AS_DESTRUCT`/`AS_ASM`/
+ *   `AS_EXPR`/`AS_DECL`/`AS_EMPTY` 作为普通语句进块；`AS_LABEL`/`AS_CASE`/
+ *   `AS_DEFAULT` 是切块点。
+ *
+ * 设计：
+ * - **零堆分配**：所有节点从调用方 `Arena` bump 出来，不调 malloc、不含托管引用。
+ * - **无全局可变状态**：状态全在 `cfg_build` 栈上的 `CfgBuild` 里，多张图互不干扰。
+ * - **只依赖 types/mem/str/ast**：不依赖 lex/parse/ub，测试用 `AstBuilder` 手工建树。
+ * - **边挂 AST 表达式**：`cond` 指向原始 `AstExpr`，数据流细化可以直接拿条件做
+ *   区间/空指针/别名判断；`CfgEdge.from`/`to` 双链表 O(1) 追加。
+ *
+ * 边界与已知简化：
+ * - 清理体里的 `return`/`err` 只走清理体自身作用域的清理，不再重复外层清理（c6
+ *   本身禁止 `return err` 写进 defer 体；普通 `return` 写进清理体是罕见写法）。
+ * - `goto` 跳进一个带 `defer` 的内层作用域时，按 C 语义那些 defer 没有注册；本图
+ *   只保证跳出/跨层跳转按源作用域清理链走，跳入后的内层清理仍按静态作用域列出
+ *   （保守近似，调用方按需标注）。
+ * - 表达式级只细分 `try`/`catch`/`?:`；`&&`/`||` 的短路分支不切块（条件表达式本身
+ *   仍挂在 `cond` 上，数据流可自行按短路语义处理）。
+ * - `break`/`continue` 出现在没有对应循环/switch 的位置时只记 `n_unresolved_*`，
+ *   不建边、不崩；未定义 goto 同理。
+ * - 不解析 `case` 常量值、不折叠条件里的变量；常量真假只认字面量与 `!字面量`。
+ */
+#include <string.h>
+
+module std.analysis.cfg;
+import std.core.types;
+import std.core.mem;
+import std.text.str;
+import std.analysis.ast;
+
+#define S(lit) ((Str){ (char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) } })
+
+/* ---- 边种类 ---- */
+
+enum CfgEdgeKind {
+    CFG_E_NORMAL = 0,        /* 顺序 / 无条件 */
+    CFG_E_TRUE,              /* 条件分支：真 */
+    CFG_E_FALSE,             /* 条件分支：假 */
+    CFG_E_CASE,              /* switch -> case（cond 为 case 值/范围） */
+    CFG_E_DEFAULT,           /* switch -> default（implicit=1 表示无匹配兜底） */
+    CFG_E_BREAK,
+    CFG_E_CONTINUE,
+    CFG_E_GOTO,
+    CFG_E_RETURN,
+    CFG_E_ERROR,             /* try/err 错误传播，或指向 catch 处理块 */
+    CFG_E_CLEANUP_NORMAL,    /* 正常出口上的 defer 清理边（不跑 errdefer） */
+    CFG_E_CLEANUP_ERR,       /* 错误出口上的 defer+errdefer 清理边 */
+    CFG_E_FALLTHROUGH,       /* switch case 穿透 */
+    CFG_E_ENTRY,
+    CFG_E_EXIT,
+};
+
+/* ---- 图节点（互相引用，先做前向声明） ---- */
+
+struct CfgEdge;
+struct CfgBlock;
+struct CfgStmt;
+struct Cfg;
+struct CfgScope;
+struct CfgCleanup;
+struct CfgLoop;
+struct CfgGoto;
+struct CfgLabel;
+struct CfgBuild;
+
+/* 块内语句节点：按追加顺序串成链，和 `first`/`last` 的范围互为补充 */
+struct CfgStmt {
+    AstStmt *stmt;
+    CfgStmt *next;
+};
+
+struct CfgEdge {
+    int id;
+    int kind;                /* CfgEdgeKind */
+    int is_err;              /* 清理边：1=错误出口（iserr() 为真） */
+    int implicit;            /* 1=编译器补的隐式边（如无 default 的兜底） */
+    AstExpr *cond;           /* 条件 / case 值 / try·err 条件；可空 */
+    CfgBlock *from;
+    CfgBlock *to;
+    CfgEdge *next_from;      /* from->succ 链 */
+    CfgEdge *next_to;        /* to->pred 链 */
+};
+
+struct CfgBlock {
+    int id;                  /* 创建顺序，0 基 */
+    AstStmt *first;          /* 块内第一条 AST 语句（含 label/case 标记） */
+    AstStmt *last;           /* 块内最后一条 AST 语句 */
+    CfgStmt *stmts;          /* 块内语句链（按追加顺序） */
+    CfgStmt *stmts_tail;
+    CfgEdge *succ;
+    CfgEdge *succ_tail;
+    CfgEdge *pred;
+    CfgEdge *pred_tail;
+    int reachable;           /* 1=从 entry 可达 */
+    int is_entry;
+    int is_exit;
+    int is_cleanup;          /* 1=defer/errdefer 清理块 */
+    int code_count;          /* 真正会执行的语句条数（label/case 标记不算） */
+    int mark;                /* cfg_dominates 的临时标记，返回前清 0 */
+    CfgBlock *next;          /* 创建顺序链 */
+};
+
+struct Cfg {
+    Arena *arena;
+    CfgBlock *entry;
+    CfgBlock *exit;
+    CfgBlock *blocks;
+    CfgBlock *blocks_tail;
+    int nblocks;
+    int nedges;
+    int ncleanups;           /* 展开出来的清理块个数 */
+    int n_unresolved_goto;
+    int n_unresolved_break;
+    int n_unresolved_continue;
+    int oom;                 /* Arena 分配失败置 1 */
+};
+
+/* ---- 构建期内部状态（只在 cfg_build 的栈上，不导出） ---- */
+
+struct CfgCleanup {
+    AstStmt *stmt;           /* AS_DEFER / AS_ERRDEFER 节点 */
+    AstStmt *body;           /* 清理体语句/块 */
+    int is_errdefer;
+    int id;
+    CfgCleanup *next;        /* 同一作用域里后注册的在前（LIFO） */
+};
+
+struct CfgScope {
+    CfgScope *parent;
+    CfgCleanup *cleanups;
+    int depth;
+};
+
+struct CfgLoop {
+    CfgLoop *prev;
+    int is_switch;           /* 1=switch 上下文，0=循环 */
+    CfgBlock *break_target;
+    CfgBlock *continue_target;
+    CfgScope *break_scope;   /* 跳出循环/switch 体后所在的作用域 */
+    CfgScope *continue_scope;
+    CfgBlock *head;          /* switch：分发边所在的头块 */
+    int has_case;            /* switch：是否已经见过 case/default */
+    int has_default;
+};
+
+struct CfgGoto {
+    AstStmt *stmt;           /* AS_GOTO 节点（名字在 stmt->name） */
+    CfgBlock *from;
+    CfgScope *scope;
+    CfgGoto *next;
+};
+
+struct CfgLabel {
+    Str name;
+    CfgBlock *block;
+    CfgScope *scope;
+    AstStmt *stmt;
+    CfgLabel *next;
+};
+
+struct CfgBuild {
+    Arena *arena;
+    Cfg *cfg;
+    CfgScope *scope;         /* 当前词法作用域（清理栈） */
+    CfgLoop *loops;          /* 当前循环/switch 栈顶 */
+    CfgGoto *gotos;
+    CfgLabel *labels;
+    int oom;
+    int ncleanup_sites;
+};
+
+/* ---- 递归构建函数的前向声明 ---- */
+
+static void cfg_build_stmt(CfgBuild *b, AstStmt *s, CfgBlock **cur);
+static void cfg_build_stmt_chain(CfgBuild *b, AstStmt *s, CfgBlock **cur);
+static void cfg_build_scoped_body(CfgBuild *b, AstStmt *body, CfgBlock **cur);
+static void cfg_scan_expr(CfgBuild *b, AstExpr *e, CfgBlock **cur);
+static void cfg_scan_stmt_exprs(CfgBuild *b, AstStmt *s, CfgBlock **cur);
+static void cfg_emit_exit_path(CfgBuild *b, CfgBlock *from, int is_err,
+                               CfgBlock *target, CfgScope *target_scope,
+                               int final_kind, AstExpr *final_cond);
+static CfgBlock *cfg_build_cleanup_body(CfgBuild *b, CfgBlock *entry,
+                                        AstStmt *body);
+static void cfg_handle_case(CfgBuild *b, AstStmt *s, CfgBlock **cur);
+
+/* ---- 小工具 ---- */
+
+static void *cfg_alloc(CfgBuild *b, int size)
+{
+    void *p = 0;
+
+    if (!b || !b->arena || size <= 0)
+        return 0;
+    p = b->arena->alloc(size, 8);
+    if (!p) {
+        b->oom = 1;
+        if (b->cfg)
+            b->cfg->oom = 1;
+        return 0;
+    }
+    memset(p, 0, (usize)size);
+    return p;
+}
+
+static int cfg_str_eq(Str a, Str b)
+{
+    int i = 0;
+
+    if (a.s.len != b.s.len)
+        return 0;
+    for (i = 0; i < a.s.len; i++) {
+        if (a.s.data[i] != b.s.data[i])
+            return 0;
+    }
+    return 1;
+}
+
+/* 新建块并挂到 c->blocks 链尾；失败返回 0 */
+static CfgBlock *cfg_block_new(CfgBuild *b, int is_cleanup)
+{
+    CfgBlock *blk = 0;
+
+    if (!b || !b->cfg)
+        return 0;
+    blk = (CfgBlock *)cfg_alloc(b, (int)sizeof(CfgBlock));
+    if (!blk)
+        return 0;
+    blk->id = b->cfg->nblocks;
+    blk->is_cleanup = is_cleanup ? 1 : 0;
+    blk->next = 0;
+    if (b->cfg->blocks_tail)
+        b->cfg->blocks_tail->next = blk;
+    else
+        b->cfg->blocks = blk;
+    b->cfg->blocks_tail = blk;
+    b->cfg->nblocks++;
+    if (is_cleanup)
+        b->cfg->ncleanups++;
+    return blk;
+}
+
+/* 往块里追加一条 AST 语句；is_code 为 0 表示标签/case/块标记（不算执行语句） */
+static void cfg_stmt_append(CfgBuild *b, CfgBlock *blk, AstStmt *s, int is_code)
+{
+    CfgStmt *n = 0;
+
+    if (!b || !blk || !s)
+        return;
+    n = (CfgStmt *)cfg_alloc(b, (int)sizeof(CfgStmt));
+    if (!n)
+        return;
+    n->stmt = s;
+    n->next = 0;
+    if (blk->stmts_tail)
+        blk->stmts_tail->next = n;
+    else
+        blk->stmts = n;
+    blk->stmts_tail = n;
+    if (!blk->first)
+        blk->first = s;
+    blk->last = s;
+    if (is_code)
+        blk->code_count++;
+}
+
+/* 加一条边 from -> to；from/to 任一为空时不建边 */
+static CfgEdge *cfg_edge_add(CfgBuild *b, CfgBlock *from, CfgBlock *to,
+                             int kind, AstExpr *cond)
+{
+    CfgEdge *e = 0;
+
+    if (!b || !b->cfg || !from || !to)
+        return 0;
+    e = (CfgEdge *)cfg_alloc(b, (int)sizeof(CfgEdge));
+    if (!e)
+        return 0;
+    e->id = b->cfg->nedges;
+    e->kind = kind;
+    e->is_err = (kind == CFG_E_CLEANUP_ERR || kind == CFG_E_ERROR) ? 1 : 0;
+    e->cond = cond;
+    e->from = from;
+    e->to = to;
+    e->next_from = 0;
+    e->next_to = 0;
+    if (from->succ_tail)
+        from->succ_tail->next_from = e;
+    else
+        from->succ = e;
+    from->succ_tail = e;
+    if (to->pred_tail)
+        to->pred_tail->next_to = e;
+    else
+        to->pred = e;
+    to->pred_tail = e;
+    b->cfg->nedges++;
+    return e;
+}
+
+/* 当前块为空指针（不可达/已终止）时补一个死块，保证后续语句有归属块 */
+static void cfg_ensure_cur(CfgBuild *b, CfgBlock **cur)
+{
+    if (!b || !cur)
+        return;
+    if (!*cur)
+        *cur = cfg_block_new(b, 0);
+}
+
+/* 循环头/条件块切分：当前块没有执行语句就复用，否则新建并连一条 NORMAL 边 */
+static CfgBlock *cfg_head_block(CfgBuild *b, CfgBlock **cur)
+{
+    CfgBlock *nb = 0;
+
+    if (!b || !cur)
+        return 0;
+    if (*cur && (*cur)->code_count == 0)
+        return *cur;
+    nb = cfg_block_new(b, 0);
+    if (*cur && nb)
+        cfg_edge_add(b, *cur, nb, CFG_E_NORMAL, 0);
+    *cur = nb;
+    return nb;
+}
+
+static CfgScope *cfg_scope_new(CfgBuild *b, CfgScope *parent)
+{
+    CfgScope *sc = 0;
+
+    sc = (CfgScope *)cfg_alloc(b, (int)sizeof(CfgScope));
+    if (!sc)
+        return 0;
+    sc->parent = parent;
+    sc->cleanups = 0;
+    sc->depth = parent ? parent->depth + 1 : 0;
+    return sc;
+}
+
+/* 登记一条 defer/errdefer：挂到当前作用域清理链头（后注册的先跑） */
+static void cfg_cleanup_add(CfgBuild *b, AstStmt *s)
+{
+    CfgCleanup *cl = 0;
+
+    if (!b || !b->scope || !s)
+        return;
+    cl = (CfgCleanup *)cfg_alloc(b, (int)sizeof(CfgCleanup));
+    if (!cl)
+        return;
+    cl->stmt = s;
+    cl->body = s->body;
+    cl->is_errdefer = (s->kind == AS_ERRDEFER) ? 1 : 0;
+    cl->id = b->ncleanup_sites;
+    b->ncleanup_sites++;
+    cl->next = b->scope->cleanups;
+    b->scope->cleanups = cl;
+}
+
+static int cfg_scope_is_ancestor(CfgScope *cand, CfgScope *node)
+{
+    CfgScope *s = node;
+
+    while (s) {
+        if (s == cand)
+            return 1;
+        s = s->parent;
+    }
+    return 0;
+}
+
+static int cfg_has_normal_cleanup(CfgScope *sc)
+{
+    CfgCleanup *cl = 0;
+
+    if (!sc)
+        return 0;
+    for (cl = sc->cleanups; cl; cl = cl->next) {
+        if (!cl->is_errdefer)
+            return 1;
+    }
+    return 0;
+}
+
+static CfgLoop *cfg_loop_push(CfgBuild *b, int is_switch, CfgBlock *brk,
+                              CfgBlock *cont, CfgScope *brk_scope,
+                              CfgScope *cont_scope)
+{
+    CfgLoop *lp = 0;
+
+    if (!b)
+        return 0;
+    lp = (CfgLoop *)cfg_alloc(b, (int)sizeof(CfgLoop));
+    if (!lp)
+        return 0;
+    lp->prev = b->loops;
+    lp->is_switch = is_switch ? 1 : 0;
+    lp->break_target = brk;
+    lp->continue_target = cont;
+    lp->break_scope = brk_scope;
+    lp->continue_scope = cont_scope;
+    lp->head = 0;
+    lp->has_case = 0;
+    lp->has_default = 0;
+    b->loops = lp;
+    return lp;
+}
+
+static void cfg_loop_pop(CfgBuild *b)
+{
+    if (!b || !b->loops)
+        return;
+    b->loops = b->loops->prev;
+}
+
+static CfgLoop *cfg_find_break(CfgBuild *b)
+{
+    if (!b)
+        return 0;
+    return b->loops;
+}
+
+static CfgLoop *cfg_find_continue(CfgBuild *b)
+{
+    CfgLoop *lp = 0;
+
+    if (!b)
+        return 0;
+    lp = b->loops;
+    while (lp && lp->is_switch)
+        lp = lp->prev;
+    return lp;
+}
+
+/* 最近 switch（case 标签归最近 switch，哪怕中间隔着循环） */
+static CfgLoop *cfg_find_switch(CfgBuild *b)
+{
+    CfgLoop *lp = 0;
+
+    if (!b)
+        return 0;
+    lp = b->loops;
+    while (lp) {
+        if (lp->is_switch)
+            return lp;
+        lp = lp->prev;
+    }
+    return 0;
+}
+
+static void cfg_goto_add(CfgBuild *b, AstStmt *s, CfgBlock *from, CfgScope *sc)
+{
+    CfgGoto *g = 0;
+
+    if (!b || !s || !from)
+        return;
+    g = (CfgGoto *)cfg_alloc(b, (int)sizeof(CfgGoto));
+    if (!g)
+        return;
+    g->stmt = s;
+    g->from = from;
+    g->scope = sc;
+    g->next = b->gotos;
+    b->gotos = g;
+}
+
+static void cfg_label_add(CfgBuild *b, Str name, CfgBlock *blk, CfgScope *sc,
+                          AstStmt *stmt)
+{
+    CfgLabel *l = 0;
+
+    if (!b || !blk)
+        return;
+    l = (CfgLabel *)cfg_alloc(b, (int)sizeof(CfgLabel));
+    if (!l)
+        return;
+    l->name = name;
+    l->block = blk;
+    l->scope = sc;
+    l->stmt = stmt;
+    l->next = b->labels;
+    b->labels = l;
+}
+
+static CfgLabel *cfg_find_label(CfgBuild *b, Str name)
+{
+    CfgLabel *l = 0;
+
+    if (!b)
+        return 0;
+    l = b->labels;
+    while (l) {
+        if (cfg_str_eq(l->name, name))
+            return l;
+        l = l->next;
+    }
+    return 0;
+}
+
+/* `return err(...)` 判定：剥掉强转/括号（AST 里括号通常不建节点） */
+static int cfg_expr_is_err(AstExpr *e)
+{
+    if (!e)
+        return 0;
+    if (e->kind == AE_ERR)
+        return 1;
+    if (e->kind == AE_CAST)
+        return cfg_expr_is_err(e->a);
+    return 0;
+}
+
+/* 常量真假：1=恒真、0=恒假、-1=未知；空表达式按恒真（for(;;) 用） */
+static int cfg_const_truth(AstExpr *e)
+{
+    if (!e)
+        return 1;
+    if (e->kind == AE_INT || e->kind == AE_CHAR || e->kind == AE_BOOL)
+        return e->ival != 0 ? 1 : 0;
+    if (e->kind == AE_UNARY && e->op == AST_OP_NOT) {
+        int t = cfg_const_truth(e->a);
+        if (t == 0)
+            return 1;
+        if (t == 1)
+            return 0;
+        return -1;
+    }
+    if (e->kind == AE_CAST)
+        return cfg_const_truth(e->a);
+    return -1;
+}
+
+/* ---- 清理链与作用域退出 ---- */
+
+static void cfg_scope_leave_normal(CfgBuild *b, CfgBlock **cur);
+
+/* 把一条清理体（语句或块）展开进独立 cleanup 块，返回正常完成后的续块 */
+static CfgBlock *cfg_build_cleanup_body(CfgBuild *b, CfgBlock *entry,
+                                        AstStmt *body)
+{
+    CfgScope *old_scope = 0;
+    CfgLoop *old_loops = 0;
+    CfgBlock *cur = entry;
+
+    if (!b || !entry)
+        return 0;
+    old_scope = b->scope;
+    old_loops = b->loops;
+    b->scope = cfg_scope_new(b, 0);
+    b->loops = 0;
+    if (body) {
+        if (body->kind == AS_BLOCK) {
+            cfg_stmt_append(b, cur, body, 0);
+            cfg_build_stmt_chain(b, body->body, &cur);
+        } else {
+            cfg_build_stmt(b, body, &cur);
+        }
+    }
+    if (cur && b->scope && cfg_has_normal_cleanup(b->scope)) {
+        CfgBlock *after = cfg_block_new(b, 0);
+
+        if (after) {
+            cfg_emit_exit_path(b, cur, 0, after, 0, CFG_E_NORMAL, 0);
+            cur = after;
+        }
+    }
+    if (!cur)
+        cur = cfg_block_new(b, 0);
+    b->scope = old_scope;
+    b->loops = old_loops;
+    return cur;
+}
+
+/* 从 from 出发，按当前作用域链 LIFO 走清理块，最后以 final_kind 连到 target。
+ * is_err=1 时 defer 与 errdefer 都跑（CLEANUP_ERR），否则只跑 defer
+ * （CLEANUP_NORMAL）。target_scope 为 0 表示退到函数帧（全跑）。 */
+static void cfg_emit_exit_path(CfgBuild *b, CfgBlock *from, int is_err,
+                               CfgBlock *target, CfgScope *target_scope,
+                               int final_kind, AstExpr *final_cond)
+{
+    CfgScope *s = 0;
+    CfgScope *t = 0;
+    CfgScope *lca = 0;
+    CfgCleanup *cl = 0;
+    CfgBlock *prev = from;
+    CfgBlock *cb = 0;
+    CfgBlock *out = 0;
+    int ek = 0;
+
+    if (!b || !from || !target)
+        return;
+    s = b->scope;
+    if (target_scope) {
+        t = s;
+        while (t) {
+            if (cfg_scope_is_ancestor(t, target_scope)) {
+                lca = t;
+                break;
+            }
+            t = t->parent;
+        }
+    }
+    s = b->scope;
+    while (s && s != lca) {
+        for (cl = s->cleanups; cl; cl = cl->next) {
+            if (!is_err && cl->is_errdefer)
+                continue;
+            cb = cfg_block_new(b, 1);
+            if (!cb)
+                break;
+            out = cfg_build_cleanup_body(b, cb, cl->body);
+            ek = is_err ? CFG_E_CLEANUP_ERR : CFG_E_CLEANUP_NORMAL;
+            cfg_edge_add(b, prev, cb, ek, 0);
+            if (out)
+                prev = out;
+            else
+                prev = cb;
+        }
+        s = s->parent;
+    }
+    cfg_edge_add(b, prev, target, final_kind, final_cond);
+}
+
+/* 正常离开当前作用域：只在本作用域有 defer 时切一个续块并把清理链接进去 */
+static void cfg_scope_leave_normal(CfgBuild *b, CfgBlock **cur)
+{
+    CfgBlock *after = 0;
+
+    if (!b || !cur || !*cur || !b->scope)
+        return;
+    if (!cfg_has_normal_cleanup(b->scope))
+        return;
+    after = cfg_block_new(b, 0);
+    if (!after)
+        return;
+    cfg_emit_exit_path(b, *cur, 0, after, b->scope->parent, CFG_E_NORMAL, 0);
+    *cur = after;
+}
+
+/* if/while/for/do/foreach 的单条语句体也包一层作用域，defer 才不会漏到外层 */
+static void cfg_build_scoped_body(CfgBuild *b, AstStmt *body, CfgBlock **cur)
+{
+    CfgScope *parent = 0;
+
+    if (!b || !body)
+        return;
+    if (body->kind == AS_BLOCK) {
+        cfg_build_stmt(b, body, cur);
+        return;
+    }
+    parent = b->scope;
+    b->scope = cfg_scope_new(b, parent);
+    cfg_build_stmt(b, body, cur);
+    cfg_scope_leave_normal(b, cur);
+    b->scope = parent;
+}
+
+/* ---- switch case 分发 ---- */
+
+/* case 多值：AE_COMMA 链或 AE_INIT_LIST 每个值一条 CASE 边；
+ * case 范围：AE_BINARY(op=AST_OP_NONE) 的 a/b 为两端，一条 CASE 边。 */
+static void cfg_case_edges(CfgBuild *b, CfgBlock *head, CfgBlock *cb,
+                           AstExpr *e)
+{
+    AstExpr *it = 0;
+
+    if (!b || !head || !cb)
+        return;
+    if (!e) {
+        cfg_edge_add(b, head, cb, CFG_E_CASE, 0);
+        return;
+    }
+    if (e->kind == AE_COMMA) {
+        cfg_case_edges(b, head, cb, e->a);
+        cfg_case_edges(b, head, cb, e->b);
+        return;
+    }
+    if (e->kind == AE_INIT_LIST) {
+        it = e->args;
+        if (!it) {
+            cfg_edge_add(b, head, cb, CFG_E_CASE, e);
+            return;
+        }
+        while (it) {
+            cfg_case_edges(b, head, cb, it);
+            it = it->next;
+        }
+        return;
+    }
+    cfg_edge_add(b, head, cb, CFG_E_CASE, e);
+}
+
+static void cfg_handle_case(CfgBuild *b, AstStmt *s, CfgBlock **cur)
+{
+    CfgLoop *sw = 0;
+    CfgBlock *cb = 0;
+    CfgBlock *prev = 0;
+    CfgBlock *bc = 0;
+    CfgEdge *e = 0;
+
+    if (!b || !s || !cur)
+        return;
+    sw = cfg_find_switch(b);
+    if (!sw) {
+        CfgBlock *c = *cur;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 0);
+        *cur = c;
+        return;
+    }
+    cb = cfg_block_new(b, 0);
+    if (!cb)
+        return;
+    prev = *cur;
+    if (sw->has_case && prev)
+        cfg_edge_add(b, prev, cb, CFG_E_FALLTHROUGH, 0);
+    cfg_stmt_append(b, cb, s, 0);
+    if (s->kind == AS_DEFAULT) {
+        e = cfg_edge_add(b, sw->head, cb, CFG_E_DEFAULT, 0);
+        sw->has_default = 1;
+        (void)e;
+    } else {
+        cfg_case_edges(b, sw->head, cb, s->expr);
+    }
+    sw->has_case = 1;
+    *cur = cb;
+    if (s->body) {
+        bc = cb;
+        cfg_build_scoped_body(b, s->body, &bc);
+        *cur = bc;
+    }
+}
+
+/* ---- 表达式级控制流：try / catch / ?: ---- */
+
+static void cfg_scan_expr(CfgBuild *b, AstExpr *e, CfgBlock **cur)
+{
+    CfgBlock *c = 0;
+    CfgBlock *cb = 0;
+    CfgBlock *jb = 0;
+    CfgBlock *tb = 0;
+    CfgBlock *fb = 0;
+    CfgBlock *ccur = 0;
+    CfgBlock *tc = 0;
+    CfgBlock *fc = 0;
+    AstExpr *it = 0;
+    AstFStrPart *p = 0;
+
+    if (!b || !e || !cur)
+        return;
+    switch (e->kind) {
+    case AE_TRY:
+        c = *cur;
+        cfg_ensure_cur(b, &c);
+        if (e->a)
+            cfg_scan_expr(b, e->a, &c);
+        cfg_emit_exit_path(b, c, 1, b->cfg->exit, 0, CFG_E_ERROR, e);
+        *cur = c;
+        return;
+    case AE_CATCH:
+        c = *cur;
+        cfg_ensure_cur(b, &c);
+        cb = cfg_block_new(b, 0);
+        jb = cfg_block_new(b, 0);
+        if (cb && jb) {
+            cfg_edge_add(b, c, cb, CFG_E_ERROR, e->a ? e->a : e);
+            cfg_edge_add(b, c, jb, CFG_E_NORMAL, 0);
+            ccur = cb;
+            if (e->body)
+                cfg_build_scoped_body(b, e->body, &ccur);
+            if (ccur)
+                cfg_edge_add(b, ccur, jb, CFG_E_NORMAL, 0);
+            *cur = jb;
+        } else {
+            *cur = c;
+        }
+        return;
+    case AE_COND:
+        c = *cur;
+        cfg_ensure_cur(b, &c);
+        if (e->a)
+            cfg_scan_expr(b, e->a, &c);
+        tb = cfg_block_new(b, 0);
+        fb = cfg_block_new(b, 0);
+        jb = cfg_block_new(b, 0);
+        if (tb && fb && jb) {
+            cfg_edge_add(b, c, tb, CFG_E_TRUE, e->a);
+            cfg_edge_add(b, c, fb, CFG_E_FALSE, e->a);
+            tc = tb;
+            fc = fb;
+            if (e->b)
+                cfg_scan_expr(b, e->b, &tc);
+            if (e->c)
+                cfg_scan_expr(b, e->c, &fc);
+            if (tc)
+                cfg_edge_add(b, tc, jb, CFG_E_NORMAL, 0);
+            if (fc)
+                cfg_edge_add(b, fc, jb, CFG_E_NORMAL, 0);
+            *cur = jb;
+        } else {
+            *cur = c;
+        }
+        return;
+    case AE_FN_LIT:
+    case AE_STMT_EXPR:
+        return; /* 嵌套函数体/语句表达式是另一张图，不在这里展开 */
+    default:
+        break;
+    }
+    if (e->a)
+        cfg_scan_expr(b, e->a, cur);
+    if (e->b)
+        cfg_scan_expr(b, e->b, cur);
+    if (e->c)
+        cfg_scan_expr(b, e->c, cur);
+    it = e->args;
+    while (it) {
+        cfg_scan_expr(b, it, cur);
+        it = it->next;
+    }
+    if (e->kind == AE_FSTRING) {
+        p = e->parts;
+        while (p) {
+            if (p->kind == AST_FS_EXPR && p->expr)
+                cfg_scan_expr(b, p->expr, cur);
+            p = p->next;
+        }
+    }
+}
+
+static void cfg_scan_stmt_exprs(CfgBuild *b, AstStmt *s, CfgBlock **cur)
+{
+    AstDecl *d = 0;
+    AstExpr *e = 0;
+
+    if (!b || !s || !cur)
+        return;
+    switch (s->kind) {
+    case AS_EXPR:
+    case AS_CO:
+    case AS_SPAWN:
+    case AS_THREAD:
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, cur);
+        return;
+    case AS_DECL:
+        for (d = s->decls; d; d = d->next) {
+            if (d->init)
+                cfg_scan_expr(b, d->init, cur);
+        }
+        return;
+    case AS_TASK:
+        for (d = s->decls; d; d = d->next) {
+            if (d->init)
+                cfg_scan_expr(b, d->init, cur);
+        }
+        return;
+    case AS_DESTRUCT:
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, cur);
+        for (e = s->exprs; e; e = e->next)
+            cfg_scan_expr(b, e, cur);
+        return;
+    default:
+        return;
+    }
+}
+
+/* ---- 语句构建 ---- */
+
+static void cfg_build_stmt_chain(CfgBuild *b, AstStmt *s, CfgBlock **cur)
+{
+    AstStmt *it = s;
+    AstStmt *nx = 0;
+
+    while (it) {
+        nx = it->next;
+        cfg_build_stmt(b, it, cur);
+        it = nx;
+    }
+}
+
+static void cfg_build_stmt(CfgBuild *b, AstStmt *s, CfgBlock **cur)
+{
+    if (!b || !s || !cur)
+        return;
+    switch (s->kind) {
+    case AS_BLOCK: {
+        CfgBlock *c = *cur;
+        CfgScope *saved = b->scope;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 0);
+        b->scope = cfg_scope_new(b, saved);
+        cfg_build_stmt_chain(b, s->body, &c);
+        cfg_scope_leave_normal(b, &c);
+        b->scope = saved;
+        *cur = c;
+        return;
+    }
+    case AS_DEFER:
+    case AS_ERRDEFER: {
+        CfgBlock *c = *cur;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        cfg_cleanup_add(b, s);
+        *cur = c;
+        return;
+    }
+    case AS_IF: {
+        CfgBlock *c = *cur;
+        CfgBlock *then_b = 0;
+        CfgBlock *else_b = 0;
+        CfgBlock *merge_b = 0;
+        CfgBlock *tc = 0;
+        CfgBlock *ec = 0;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, &c);
+        then_b = cfg_block_new(b, 0);
+        else_b = s->els ? cfg_block_new(b, 0) : 0;
+        merge_b = cfg_block_new(b, 0);
+        if (!then_b || !merge_b)
+            return;
+        cfg_edge_add(b, c, then_b, CFG_E_TRUE, s->expr);
+        if (else_b)
+            cfg_edge_add(b, c, else_b, CFG_E_FALSE, s->expr);
+        else
+            cfg_edge_add(b, c, merge_b, CFG_E_FALSE, s->expr);
+        tc = then_b;
+        if (s->body)
+            cfg_build_scoped_body(b, s->body, &tc);
+        if (tc)
+            cfg_edge_add(b, tc, merge_b, CFG_E_NORMAL, 0);
+        if (else_b) {
+            ec = else_b;
+            if (s->els)
+                cfg_build_scoped_body(b, s->els, &ec);
+            if (ec)
+                cfg_edge_add(b, ec, merge_b, CFG_E_NORMAL, 0);
+        }
+        *cur = merge_b;
+        return;
+    }
+    case AS_WHILE: {
+        CfgBlock *c = *cur;
+        CfgBlock *head = 0;
+        CfgBlock *cond_eval = 0;
+        CfgBlock *body_b = 0;
+        CfgBlock *after_b = 0;
+        CfgBlock *bc = 0;
+        CfgLoop *lp = 0;
+        int t = -1;
+
+        head = cfg_head_block(b, &c);
+        if (!head)
+            return;
+        cfg_stmt_append(b, head, s, 1);
+        cond_eval = head;
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, &cond_eval);
+        body_b = cfg_block_new(b, 0);
+        after_b = cfg_block_new(b, 0);
+        if (!body_b || !after_b)
+            return;
+        lp = cfg_loop_push(b, 0, after_b, head, b->scope, b->scope);
+        t = cfg_const_truth(s->expr);
+        if (t != 0)
+            cfg_edge_add(b, cond_eval, body_b, CFG_E_TRUE, s->expr);
+        if (t != 1)
+            cfg_edge_add(b, cond_eval, after_b, CFG_E_FALSE, s->expr);
+        bc = body_b;
+        if (s->body)
+            cfg_build_scoped_body(b, s->body, &bc);
+        if (bc)
+            cfg_edge_add(b, bc, head, CFG_E_NORMAL, 0);
+        cfg_loop_pop(b);
+        *cur = after_b;
+        (void)lp;
+        return;
+    }
+    case AS_DO: {
+        CfgBlock *c = *cur;
+        CfgBlock *body_b = 0;
+        CfgBlock *cond_b = 0;
+        CfgBlock *after_b = 0;
+        CfgBlock *bc = 0;
+        CfgBlock *cond_eval = 0;
+        CfgLoop *lp = 0;
+        int t = -1;
+
+        body_b = cfg_head_block(b, &c);
+        if (!body_b)
+            return;
+        cond_b = cfg_block_new(b, 0);
+        after_b = cfg_block_new(b, 0);
+        if (!cond_b || !after_b)
+            return;
+        lp = cfg_loop_push(b, 0, after_b, cond_b, b->scope, b->scope);
+        bc = body_b;
+        if (s->body)
+            cfg_build_scoped_body(b, s->body, &bc);
+        if (bc)
+            cfg_edge_add(b, bc, cond_b, CFG_E_NORMAL, 0);
+        cfg_stmt_append(b, cond_b, s, 1);
+        cond_eval = cond_b;
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, &cond_eval);
+        t = cfg_const_truth(s->expr);
+        if (t != 0)
+            cfg_edge_add(b, cond_eval, body_b, CFG_E_TRUE, s->expr);
+        if (t != 1)
+            cfg_edge_add(b, cond_eval, after_b, CFG_E_FALSE, s->expr);
+        cfg_loop_pop(b);
+        *cur = after_b;
+        (void)lp;
+        return;
+    }
+    case AS_FOR: {
+        CfgBlock *c = *cur;
+        CfgBlock *head = 0;
+        CfgBlock *cond_eval = 0;
+        CfgBlock *body_b = 0;
+        CfgBlock *after_b = 0;
+        CfgBlock *step_b = 0;
+        CfgBlock *bc = 0;
+        CfgBlock *sc = 0;
+        CfgLoop *lp = 0;
+        int has_step = 0;
+        int t = -1;
+
+        cfg_ensure_cur(b, &c);
+        if (s->init && s->init->kind != AS_EMPTY)
+            cfg_build_stmt(b, s->init, &c);
+        head = cfg_head_block(b, &c);
+        if (!head)
+            return;
+        cfg_stmt_append(b, head, s, 1);
+        cond_eval = head;
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, &cond_eval);
+        body_b = cfg_block_new(b, 0);
+        after_b = cfg_block_new(b, 0);
+        if (!body_b || !after_b)
+            return;
+        has_step = (s->step && s->step->kind != AS_EMPTY) ? 1 : 0;
+        if (has_step) {
+            step_b = cfg_block_new(b, 0);
+            if (step_b) {
+                sc = step_b;
+                cfg_build_stmt(b, s->step, &sc);
+                if (sc)
+                    cfg_edge_add(b, sc, head, CFG_E_NORMAL, 0);
+            } else {
+                has_step = 0;
+            }
+        }
+        lp = cfg_loop_push(b, 0, after_b, has_step ? step_b : head,
+                           b->scope, b->scope);
+        t = s->expr ? cfg_const_truth(s->expr) : 1;
+        if (t != 0)
+            cfg_edge_add(b, cond_eval, body_b, CFG_E_TRUE, s->expr);
+        if (t != 1)
+            cfg_edge_add(b, cond_eval, after_b, CFG_E_FALSE, s->expr);
+        bc = body_b;
+        if (s->body)
+            cfg_build_scoped_body(b, s->body, &bc);
+        if (bc) {
+            if (has_step && step_b)
+                cfg_edge_add(b, bc, step_b, CFG_E_NORMAL, 0);
+            else
+                cfg_edge_add(b, bc, head, CFG_E_NORMAL, 0);
+        }
+        cfg_loop_pop(b);
+        *cur = after_b;
+        (void)lp;
+        return;
+    }
+    case AS_SWITCH: {
+        CfgBlock *c = *cur;
+        CfgBlock *head = 0;
+        CfgBlock *after_b = 0;
+        CfgBlock *bc = 0;
+        CfgLoop *sw = 0;
+        CfgScope *saved = 0;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, &c);
+        head = c;
+        after_b = cfg_block_new(b, 0);
+        if (!after_b)
+            return;
+        sw = cfg_loop_push(b, 1, after_b, 0, b->scope, b->scope);
+        if (sw)
+            sw->head = head;
+        saved = b->scope;
+        b->scope = cfg_scope_new(b, saved);
+        if (s->body && s->body->kind == AS_BLOCK) {
+            cfg_stmt_append(b, head, s->body, 0);
+            cfg_build_stmt_chain(b, s->body->body, &bc);
+        } else if (s->body) {
+            cfg_build_stmt(b, s->body, &bc);
+        }
+        if (bc)
+            cfg_emit_exit_path(b, bc, 0, after_b, saved, CFG_E_NORMAL, 0);
+        b->scope = saved;
+        if (sw && !sw->has_default) {
+            CfgEdge *e = cfg_edge_add(b, head, after_b, CFG_E_DEFAULT, 0);
+
+            if (e)
+                e->implicit = 1;
+        }
+        cfg_loop_pop(b);
+        *cur = after_b;
+        return;
+    }
+    case AS_FOREACH: {
+        CfgBlock *c = *cur;
+        CfgBlock *head = 0;
+        CfgBlock *cond_eval = 0;
+        CfgBlock *body_b = 0;
+        CfgBlock *after_b = 0;
+        CfgBlock *bc = 0;
+        CfgLoop *lp = 0;
+
+        head = cfg_head_block(b, &c);
+        if (!head)
+            return;
+        cfg_stmt_append(b, head, s, 1);
+        cond_eval = head;
+        if (s->flags & AST_SF_RANGE) {
+            if (s->expr)
+                cfg_scan_expr(b, s->expr, &cond_eval);
+            if (s->expr2)
+                cfg_scan_expr(b, s->expr2, &cond_eval);
+        } else if (s->expr) {
+            cfg_scan_expr(b, s->expr, &cond_eval);
+        }
+        body_b = cfg_block_new(b, 0);
+        after_b = cfg_block_new(b, 0);
+        if (!body_b || !after_b)
+            return;
+        lp = cfg_loop_push(b, 0, after_b, head, b->scope, b->scope);
+        cfg_edge_add(b, cond_eval, body_b, CFG_E_TRUE, s->expr);
+        cfg_edge_add(b, cond_eval, after_b, CFG_E_FALSE, s->expr);
+        bc = body_b;
+        if (s->body)
+            cfg_build_scoped_body(b, s->body, &bc);
+        if (bc)
+            cfg_edge_add(b, bc, head, CFG_E_NORMAL, 0);
+        cfg_loop_pop(b);
+        *cur = after_b;
+        (void)lp;
+        return;
+    }
+    case AS_CASE:
+    case AS_DEFAULT:
+        cfg_handle_case(b, s, cur);
+        return;
+    case AS_RETURN: {
+        CfgBlock *c = *cur;
+        int is_err = 0;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, &c);
+        is_err = cfg_expr_is_err(s->expr);
+        cfg_emit_exit_path(b, c, is_err, b->cfg->exit, 0,
+                           is_err ? CFG_E_ERROR : CFG_E_RETURN, s->expr);
+        *cur = 0;
+        return;
+    }
+    case AS_BREAK: {
+        CfgBlock *c = *cur;
+        CfgLoop *lp = 0;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        lp = cfg_find_break(b);
+        if (lp)
+            cfg_emit_exit_path(b, c, 0, lp->break_target, lp->break_scope,
+                               CFG_E_BREAK, 0);
+        else
+            b->cfg->n_unresolved_break++;
+        *cur = 0;
+        return;
+    }
+    case AS_CONTINUE: {
+        CfgBlock *c = *cur;
+        CfgLoop *lp = 0;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        lp = cfg_find_continue(b);
+        if (lp)
+            cfg_emit_exit_path(b, c, 0, lp->continue_target,
+                               lp->continue_scope, CFG_E_CONTINUE, 0);
+        else
+            b->cfg->n_unresolved_continue++;
+        *cur = 0;
+        return;
+    }
+    case AS_GOTO: {
+        CfgBlock *c = *cur;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        cfg_goto_add(b, s, c, b->scope);
+        *cur = 0;
+        return;
+    }
+    case AS_LABEL: {
+        CfgBlock *c = *cur;
+        CfgBlock *nb = 0;
+
+        if (c && c->code_count == 0 && !c->is_exit) {
+            /* 空块/纯标签块：多个 label 合并到同一块 */
+        } else if (c) {
+            nb = cfg_block_new(b, 0);
+            if (nb) {
+                cfg_edge_add(b, c, nb, CFG_E_NORMAL, 0);
+                c = nb;
+            }
+        } else {
+            c = cfg_block_new(b, 0);
+        }
+        if (!c)
+            return;
+        cfg_stmt_append(b, c, s, 0);
+        cfg_label_add(b, s->name, c, b->scope, s);
+        *cur = c;
+        if (s->body)
+            cfg_build_stmt(b, s->body, cur);
+        return;
+    }
+    case AS_TRY: {
+        CfgBlock *c = *cur;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, &c);
+        cfg_emit_exit_path(b, c, 1, b->cfg->exit, 0, CFG_E_ERROR, s->expr);
+        *cur = c;
+        return;
+    }
+    case AS_ERR: {
+        CfgBlock *c = *cur;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        if (s->expr)
+            cfg_scan_expr(b, s->expr, &c);
+        cfg_emit_exit_path(b, c, 1, b->cfg->exit, 0, CFG_E_ERROR, s->expr);
+        *cur = 0;
+        return;
+    }
+    case AS_EXPR:
+    case AS_DECL:
+    case AS_EMPTY:
+    case AS_CO:
+    case AS_SPAWN:
+    case AS_TASK:
+    case AS_THREAD:
+    case AS_DESTRUCT:
+    case AS_ASM:
+    default: {
+        CfgBlock *c = *cur;
+
+        cfg_ensure_cur(b, &c);
+        cfg_stmt_append(b, c, s, 1);
+        cfg_scan_stmt_exprs(b, s, &c);
+        *cur = c;
+        return;
+    }
+    }
+}
+
+/* ---- goto 解析与可达性 ---- */
+
+static void cfg_resolve_gotos(CfgBuild *b)
+{
+    CfgGoto *g = 0;
+    CfgLabel *l = 0;
+    CfgScope *saved = 0;
+
+    if (!b)
+        return;
+    for (g = b->gotos; g; g = g->next) {
+        l = cfg_find_label(b, g->stmt->name);
+        if (!l) {
+            b->cfg->n_unresolved_goto++;
+            continue;
+        }
+        saved = b->scope;
+        b->scope = g->scope;
+        cfg_emit_exit_path(b, g->from, 0, l->block, l->scope, CFG_E_GOTO, 0);
+        b->scope = saved;
+    }
+}
+
+static void cfg_compute_reachable(Cfg *c)
+{
+    CfgBlock *blk = 0;
+    CfgEdge *e = 0;
+    int changed = 1;
+
+    if (!c)
+        return;
+    for (blk = c->blocks; blk; blk = blk->next)
+        blk->reachable = 0;
+    if (c->entry)
+        c->entry->reachable = 1;
+    while (changed) {
+        changed = 0;
+        for (blk = c->blocks; blk; blk = blk->next) {
+            if (!blk->reachable)
+                continue;
+            for (e = blk->succ; e; e = e->next_from) {
+                if (e->to && !e->to->reachable) {
+                    e->to->reachable = 1;
+                    changed = 1;
+                }
+            }
+        }
+    }
+}
+
+/* ---- 对外 API ---- */
+
+Cfg *cfg_build(Arena *a, AstStmt *body)
+{
+    Cfg *c = 0;
+    CfgBuild b = { 0 };
+    CfgBlock *cur = 0;
+    CfgBlock *ent = 0;
+    CfgBlock *ex = 0;
+    CfgScope *root = 0;
+
+    if (!a)
+        return 0;
+    c = (Cfg *)a->alloc((int)sizeof(Cfg), 8);
+    if (!c)
+        return 0;
+    memset(c, 0, (usize)sizeof(Cfg));
+    c->arena = a;
+    b.arena = a;
+    b.cfg = c;
+    ent = cfg_block_new(&b, 0);
+    ex = cfg_block_new(&b, 0);
+    if (!ent || !ex) {
+        c->oom = 1;
+        return c;
+    }
+    ent->is_entry = 1;
+    ex->is_exit = 1;
+    c->entry = ent;
+    c->exit = ex;
+    root = cfg_scope_new(&b, 0);
+    b.scope = root;
+    cur = ent;
+    if (body) {
+        if (body->kind == AS_BLOCK) {
+            cfg_stmt_append(&b, cur, body, 0);
+            cfg_build_stmt_chain(&b, body->body, &cur);
+        } else {
+            cfg_build_stmt(&b, body, &cur);
+        }
+    }
+    if (cur)
+        cfg_emit_exit_path(&b, cur, 0, ex, 0, CFG_E_EXIT, 0);
+    cfg_resolve_gotos(&b);
+    cfg_compute_reachable(c);
+    if (b.oom)
+        c->oom = 1;
+    return c;
+}
+
+int cfg_block_count(Cfg *self)
+{
+    if (!self)
+        return 0;
+    return self->nblocks;
+}
+
+int cfg_edge_count(Cfg *self)
+{
+    if (!self)
+        return 0;
+    return self->nedges;
+}
+
+int cfg_reachable_count(Cfg *self)
+{
+    int n = 0;
+    CfgBlock *blk = 0;
+
+    if (!self)
+        return 0;
+    for (blk = self->blocks; blk; blk = blk->next) {
+        if (blk->reachable)
+            n++;
+    }
+    return n;
+}
+
+CfgBlock *cfg_block_at(Cfg *self, int index)
+{
+    CfgBlock *blk = 0;
+    int i = 0;
+
+    if (!self || index < 0)
+        return 0;
+    blk = self->blocks;
+    while (blk && i < index) {
+        blk = blk->next;
+        i++;
+    }
+    return blk;
+}
+
+CfgBlock *cfg_find_block(Cfg *self, AstStmt *s)
+{
+    CfgBlock *blk = 0;
+    CfgStmt *st = 0;
+
+    if (!self || !s)
+        return 0;
+    for (blk = self->blocks; blk; blk = blk->next) {
+        for (st = blk->stmts; st; st = st->next) {
+            if (st->stmt == s)
+                return blk;
+        }
+    }
+    return 0;
+}
+
+int cfg_succ_count(CfgBlock *self)
+{
+    CfgEdge *e = 0;
+    int n = 0;
+
+    if (!self)
+        return 0;
+    for (e = self->succ; e; e = e->next_from)
+        n++;
+    return n;
+}
+
+int cfg_pred_count(CfgBlock *self)
+{
+    CfgEdge *e = 0;
+    int n = 0;
+
+    if (!self)
+        return 0;
+    for (e = self->pred; e; e = e->next_to)
+        n++;
+    return n;
+}
+
+CfgEdge *cfg_succ_at(CfgBlock *self, int index)
+{
+    CfgEdge *e = 0;
+    int i = 0;
+
+    if (!self || index < 0)
+        return 0;
+    e = self->succ;
+    while (e && i < index) {
+        e = e->next_from;
+        i++;
+    }
+    return e;
+}
+
+CfgEdge *cfg_pred_at(CfgBlock *self, int index)
+{
+    CfgEdge *e = 0;
+    int i = 0;
+
+    if (!self || index < 0)
+        return 0;
+    e = self->pred;
+    while (e && i < index) {
+        e = e->next_to;
+        i++;
+    }
+    return e;
+}
+
+CfgEdge *cfg_find_edge(CfgBlock *from, CfgBlock *to, int kind)
+{
+    CfgEdge *e = 0;
+
+    if (!from || !to)
+        return 0;
+    for (e = from->succ; e; e = e->next_from) {
+        if (e->to != to)
+            continue;
+        if (kind < 0 || e->kind == kind)
+            return e;
+    }
+    return 0;
+}
+
+int cfg_dominates(Cfg *self, CfgBlock *a, CfgBlock *b)
+{
+    CfgBlock *blk = 0;
+    CfgEdge *e = 0;
+    int changed = 1;
+    int dom = 0;
+
+    if (!self || !a || !b)
+        return 0;
+    if (a == b)
+        return 1;
+    if (!b->reachable)
+        return 0;
+    for (blk = self->blocks; blk; blk = blk->next)
+        blk->mark = 0;
+    if (self->entry && self->entry != a)
+        self->entry->mark = 1;
+    while (changed) {
+        changed = 0;
+        for (blk = self->blocks; blk; blk = blk->next) {
+            if (!blk->mark)
+                continue;
+            for (e = blk->succ; e; e = e->next_from) {
+                if (e->to && e->to != a && !e->to->mark) {
+                    e->to->mark = 1;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    dom = b->mark ? 0 : 1;
+    for (blk = self->blocks; blk; blk = blk->next)
+        blk->mark = 0;
+    return dom;
+}
+
+const char *cfg_edge_kind_name(int kind)
+{
+    switch (kind) {
+    case CFG_E_NORMAL: return "normal";
+    case CFG_E_TRUE: return "true";
+    case CFG_E_FALSE: return "false";
+    case CFG_E_CASE: return "case";
+    case CFG_E_DEFAULT: return "default";
+    case CFG_E_BREAK: return "break";
+    case CFG_E_CONTINUE: return "continue";
+    case CFG_E_GOTO: return "goto";
+    case CFG_E_RETURN: return "return";
+    case CFG_E_ERROR: return "error";
+    case CFG_E_CLEANUP_NORMAL: return "cleanup_normal";
+    case CFG_E_CLEANUP_ERR: return "cleanup_err";
+    case CFG_E_FALLTHROUGH: return "fallthrough";
+    case CFG_E_ENTRY: return "entry";
+    case CFG_E_EXIT: return "exit";
+    default: return "?";
+    }
+}
+
+/* ---- 自测辅助 ---- */
+
+static int cfg_t_str_is(Str a, const char *z)
+{
+    int n = 0;
+
+    if (!z)
+        return 0;
+    n = (int)strlen(z);
+    if (a.s.len != n)
+        return 0;
+    if (n == 0)
+        return 1;
+    return strncmp(a.s.data, z, (usize)n) == 0;
+}
+
+static int cfg_t_count_kind(CfgBlock *from, int kind)
+{
+    CfgEdge *e = 0;
+    int n = 0;
+
+    if (!from)
+        return 0;
+    for (e = from->succ; e; e = e->next_from) {
+        if (e->kind == kind)
+            n++;
+    }
+    return n;
+}
+
+/* ---- 自测 1：if/else、while、do、for 与嵌套 break/continue ---- */
+
+test "if/while/do/for 与嵌套 break/continue 的 CFG 边" {
+    u8 buf[1 << 18] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    AstBuilder b = ast_builder(&a, S("t1.c6"));
+
+    /* if (c) { a(); } else { b(); } z(); */
+    AstStmt *fn = b.s_block();
+    AstExpr *cond = b.e_ident(S("c"));
+    AstStmt *then_s = b.s_expr(b.e_ident(S("a")));
+    AstStmt *then_b = b.s_block();
+    AstStmt *else_s = b.s_expr(b.e_ident(S("b")));
+    AstStmt *else_b = b.s_block();
+    AstStmt *if_s = 0;
+    AstStmt *after_s = 0;
+    Cfg *g = 0;
+    CfgBlock *ib = 0;
+    CfgBlock *tb = 0;
+    CfgBlock *eb = 0;
+    CfgBlock *mb = 0;
+    CfgEdge *te = 0;
+    CfgEdge *fe = 0;
+
+    block_add(then_b, then_s);
+    block_add(else_b, else_s);
+    if_s = b.s_if(cond, then_b, else_b);
+    after_s = b.s_expr(b.e_ident(S("z")));
+    block_add(fn, if_s);
+    block_add(fn, after_s);
+    g = cfg_build(&a, fn);
+    if (!g || g->oom)
+        return err(1, "if/else 建图失败");
+    ib = cfg_find_block(g, if_s);
+    tb = cfg_find_block(g, then_s);
+    eb = cfg_find_block(g, else_s);
+    mb = cfg_find_block(g, after_s);
+    if (!ib || !tb || !eb || !mb)
+        return err(2, "if/else 语句块归属不对");
+    te = cfg_find_edge(ib, tb, CFG_E_TRUE);
+    fe = cfg_find_edge(ib, eb, CFG_E_FALSE);
+    if (!te || te->cond != cond)
+        return err(3, "if 真边或 cond 不对");
+    if (!fe || fe->cond != cond)
+        return err(4, "if 假边或 cond 不对");
+    if (!cfg_find_edge(tb, mb, CFG_E_NORMAL)
+        || !cfg_find_edge(eb, mb, CFG_E_NORMAL))
+        return err(5, "then/else 没有汇合到 merge");
+    if (!g->entry->reachable || !mb->reachable || !tb->reachable
+        || !eb->reachable)
+        return err(6, "if/else 可达性不对");
+
+    /* if (c2) { a2(); } z2(); —— 无 else，假边直达汇合 */
+    AstStmt *fn2 = b.s_block();
+    AstExpr *cond2 = b.e_ident(S("c2"));
+    AstStmt *then2_s = b.s_expr(b.e_ident(S("a2")));
+    AstStmt *then2_b = b.s_block();
+    AstStmt *if2 = 0;
+    AstStmt *after2 = 0;
+    Cfg *g2 = 0;
+    CfgBlock *i2 = 0;
+    CfgBlock *m2 = 0;
+    CfgBlock *t2 = 0;
+
+    block_add(then2_b, then2_s);
+    if2 = b.s_if(cond2, then2_b, 0);
+    after2 = b.s_expr(b.e_ident(S("z2")));
+    block_add(fn2, if2);
+    block_add(fn2, after2);
+    g2 = cfg_build(&a, fn2);
+    if (!g2 || g2->oom)
+        return err(7, "无 else 的 if 建图失败");
+    i2 = cfg_find_block(g2, if2);
+    m2 = cfg_find_block(g2, after2);
+    t2 = cfg_find_block(g2, then2_s);
+    if (!i2 || !m2 || !t2)
+        return err(8, "无 else 的语句块归属不对");
+    if (!cfg_find_edge(i2, m2, CFG_E_FALSE))
+        return err(9, "无 else 时假边没有直达汇合");
+    if (!cfg_find_edge(t2, m2, CFG_E_NORMAL))
+        return err(10, "无 else 时真分支没有汇合");
+
+    /* while (w) { if (y) break; while (v) { if (z) continue; break; }
+                  if (q) continue; body(); } after3(); */
+    AstStmt *fn3 = b.s_block();
+    AstStmt *after3 = b.s_expr(b.e_ident(S("after3")));
+    AstStmt *outer_body = b.s_block();
+    AstStmt *break_s = b.s_break();
+    AstStmt *if_break_then = b.s_block();
+    AstStmt *if_break = 0;
+    AstStmt *cont_inner_s = b.s_continue();
+    AstStmt *if_cont_inner_then = b.s_block();
+    AstStmt *if_cont_inner = 0;
+    AstStmt *break_inner_s = b.s_break();
+    AstStmt *inner_body = b.s_block();
+    AstExpr *inner_cond = b.e_ident(S("v"));
+    AstStmt *inner_while = 0;
+    AstStmt *cont_outer_s = b.s_continue();
+    AstStmt *if_cont_outer_then = b.s_block();
+    AstStmt *if_cont_outer = 0;
+    AstStmt *body_stmt = b.s_expr(b.e_ident(S("body")));
+    AstExpr *outer_cond = b.e_ident(S("w"));
+    AstStmt *outer_while = 0;
+    Cfg *g3 = 0;
+    CfgBlock *oh = 0;
+    CfgBlock *oa = 0;
+    CfgBlock *ob = 0;
+    CfgBlock *brk = 0;
+    CfgBlock *ih = 0;
+    CfgBlock *ibody = 0;
+    CfgBlock *iafter = 0;
+    CfgBlock *icont = 0;
+    CfgBlock *ibrk = 0;
+    CfgBlock *ocont = 0;
+
+    block_add(if_break_then, break_s);
+    if_break = b.s_if(b.e_ident(S("y")), if_break_then, 0);
+    block_add(if_cont_inner_then, cont_inner_s);
+    if_cont_inner = b.s_if(b.e_ident(S("z")), if_cont_inner_then, 0);
+    block_add(inner_body, if_cont_inner);
+    block_add(inner_body, break_inner_s);
+    inner_while = b.s_while(inner_cond, inner_body);
+    block_add(if_cont_outer_then, cont_outer_s);
+    if_cont_outer = b.s_if(b.e_ident(S("q")), if_cont_outer_then, 0);
+    block_add(outer_body, if_break);
+    block_add(outer_body, inner_while);
+    block_add(outer_body, if_cont_outer);
+    block_add(outer_body, body_stmt);
+    outer_while = b.s_while(outer_cond, outer_body);
+    block_add(fn3, outer_while);
+    block_add(fn3, after3);
+    g3 = cfg_build(&a, fn3);
+    if (!g3 || g3->oom)
+        return err(11, "嵌套 while 建图失败");
+    oh = cfg_find_block(g3, outer_while);
+    oa = cfg_find_block(g3, after3);
+    ob = cfg_find_block(g3, if_break);
+    brk = cfg_find_block(g3, break_s);
+    ih = cfg_find_block(g3, inner_while);
+    ibody = cfg_find_block(g3, if_cont_inner);
+    iafter = cfg_find_block(g3, if_cont_outer);
+    icont = cfg_find_block(g3, cont_inner_s);
+    ibrk = cfg_find_block(g3, break_inner_s);
+    ocont = cfg_find_block(g3, cont_outer_s);
+    if (!oh || !oa || !ob || !brk || !ih || !ibody || !iafter || !icont
+        || !ibrk || !ocont)
+        return err(12, "嵌套 while 语句块归属不对");
+    te = cfg_find_edge(oh, ob, CFG_E_TRUE);
+    fe = cfg_find_edge(oh, oa, CFG_E_FALSE);
+    if (!te || te->cond != outer_cond || !fe || fe->cond != outer_cond)
+        return err(13, "外层 while 条件边不对");
+    if (!cfg_find_edge(brk, oa, CFG_E_BREAK))
+        return err(14, "外层 break 没有跳到循环后");
+    te = cfg_find_edge(ih, ibody, CFG_E_TRUE);
+    fe = cfg_find_edge(ih, iafter, CFG_E_FALSE);
+    if (!te || te->cond != inner_cond || !fe || fe->cond != inner_cond)
+        return err(15, "内层 while 条件边不对");
+    if (!cfg_find_edge(ibrk, iafter, CFG_E_BREAK))
+        return err(16, "内层 break 没有绑到内层循环");
+    if (!cfg_find_edge(icont, ih, CFG_E_CONTINUE))
+        return err(17, "内层 continue 没有回到内层循环头");
+    if (!cfg_find_edge(ocont, oh, CFG_E_CONTINUE))
+        return err(18, "外层 continue 没有绑到外层循环");
+
+    /* do { d(); } while (q); ad(); */
+    AstStmt *fn4 = b.s_block();
+    AstStmt *d_s = b.s_expr(b.e_ident(S("d")));
+    AstStmt *do_body = b.s_block();
+    AstExpr *do_cond = b.e_ident(S("q"));
+    AstStmt *do_s = 0;
+    AstStmt *after_do = b.s_expr(b.e_ident(S("ad")));
+    Cfg *g4 = 0;
+    CfgBlock *dcond = 0;
+    CfgBlock *dbody = 0;
+    CfgBlock *dafter = 0;
+
+    block_add(do_body, d_s);
+    do_s = b.s_do(do_body, do_cond);
+    block_add(fn4, do_s);
+    block_add(fn4, after_do);
+    g4 = cfg_build(&a, fn4);
+    if (!g4 || g4->oom)
+        return err(19, "do-while 建图失败");
+    dcond = cfg_find_block(g4, do_s);
+    dbody = cfg_find_block(g4, d_s);
+    dafter = cfg_find_block(g4, after_do);
+    if (!dcond || !dbody || !dafter)
+        return err(20, "do-while 语句块归属不对");
+    te = cfg_find_edge(dcond, dbody, CFG_E_TRUE);
+    fe = cfg_find_edge(dcond, dafter, CFG_E_FALSE);
+    if (!te || te->cond != do_cond || !fe || fe->cond != do_cond)
+        return err(21, "do-while 条件边不对");
+    if (!cfg_find_edge(dbody, dcond, CFG_E_NORMAL))
+        return err(22, "do-while 体没有回到条件块");
+
+    /* for (i = 0; p; i++) { if (b) break; if (c) continue; f(); } af(); */
+    AstStmt *fn5 = b.s_block();
+    AstStmt *init_s = b.s_decl(b.d_var(S("i"), b.t_int(32, 0),
+                                       b.e_int(0, 10, 0)));
+    AstExpr *for_cond = b.e_ident(S("p"));
+    AstStmt *step_s = b.s_expr(b.e_postfix(b.e_ident(S("i")), AST_OP_INC));
+    AstStmt *break_f = b.s_break();
+    AstStmt *break_f_then = b.s_block();
+    AstStmt *if_break_f = 0;
+    AstStmt *cont_f = b.s_continue();
+    AstStmt *cont_f_then = b.s_block();
+    AstStmt *if_cont_f = 0;
+    AstStmt *f_s = b.s_expr(b.e_ident(S("f")));
+    AstStmt *for_body = b.s_block();
+    AstStmt *for_s = 0;
+    AstStmt *after_for = b.s_expr(b.e_ident(S("af")));
+    Cfg *g5 = 0;
+    CfgBlock *fb = 0;
+    CfgBlock *finit = 0;
+    CfgBlock *fstep = 0;
+    CfgBlock *fafter = 0;
+    CfgBlock *fbody = 0;
+    CfgBlock *fbrk = 0;
+    CfgBlock *fcont = 0;
+    CfgBlock *ff = 0;
+
+    block_add(break_f_then, break_f);
+    if_break_f = b.s_if(b.e_ident(S("b")), break_f_then, 0);
+    block_add(cont_f_then, cont_f);
+    if_cont_f = b.s_if(b.e_ident(S("c")), cont_f_then, 0);
+    block_add(for_body, if_break_f);
+    block_add(for_body, if_cont_f);
+    block_add(for_body, f_s);
+    for_s = b.s_for(init_s, for_cond, step_s, for_body);
+    block_add(fn5, for_s);
+    block_add(fn5, after_for);
+    g5 = cfg_build(&a, fn5);
+    if (!g5 || g5->oom)
+        return err(23, "for 建图失败");
+    fb = cfg_find_block(g5, for_s);
+    finit = cfg_find_block(g5, init_s);
+    fstep = cfg_find_block(g5, step_s);
+    fafter = cfg_find_block(g5, after_for);
+    fbody = cfg_find_block(g5, if_break_f);
+    fbrk = cfg_find_block(g5, break_f);
+    fcont = cfg_find_block(g5, cont_f);
+    ff = cfg_find_block(g5, f_s);
+    if (!fb || !finit || !fstep || !fafter || !fbody || !fbrk || !fcont
+        || !ff)
+        return err(24, "for 语句块归属不对");
+    te = cfg_find_edge(fb, fbody, CFG_E_TRUE);
+    fe = cfg_find_edge(fb, fafter, CFG_E_FALSE);
+    if (!te || te->cond != for_cond || !fe || fe->cond != for_cond)
+        return err(25, "for 条件边不对");
+    if (!cfg_find_edge(finit, fb, CFG_E_NORMAL))
+        return err(26, "for init 块没有连到条件块");
+    if (!cfg_find_edge(ff, fstep, CFG_E_NORMAL))
+        return err(27, "for 体末尾没有落到 step 块");
+    if (!cfg_find_edge(fstep, fb, CFG_E_NORMAL))
+        return err(28, "for step 块没有回到条件块");
+    if (!cfg_find_edge(fbrk, fafter, CFG_E_BREAK))
+        return err(29, "for 里的 break 没有跳到循环后");
+    if (!cfg_find_edge(fcont, fstep, CFG_E_CONTINUE))
+        return err(30, "for 里的 continue 没有跳到 step 块");
+}
+
+/* ---- 自测 2：switch 分发、fallthrough、break、无 default、多值与范围 ---- */
+
+test "switch：case/default/fallthrough/break/无 default/多值与范围" {
+    u8 buf[1 << 18] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    AstBuilder b = ast_builder(&a, S("t2.c6"));
+
+    AstStmt *fn = b.s_block();
+    AstStmt *sw_body = b.s_block();
+    AstExpr *x_e = b.e_ident(S("x"));
+    AstExpr *c1_e = b.e_int(1, 10, 0);
+    AstStmt *case1 = b.s_case(c1_e);
+    AstStmt *a_s = b.s_expr(b.e_ident(S("a")));
+    AstExpr *c2_e = b.e_int(2, 10, 0);
+    AstStmt *case2 = b.s_case(c2_e);
+    AstStmt *b_s = b.s_expr(b.e_ident(S("b")));
+    AstStmt *brk1 = b.s_break();
+    AstExpr *c3_e = b.e_comma(b.e_int(3, 10, 0), b.e_int(4, 10, 0));
+    AstStmt *case3 = b.s_case(c3_e);
+    AstStmt *c_s = b.s_expr(b.e_ident(S("c")));
+    AstStmt *brk2 = b.s_break();
+    AstExpr *cr_e = b.e_binary(AST_OP_NONE, b.e_int(10, 10, 0),
+                               b.e_int(20, 10, 0));
+    AstStmt *case4 = b.s_case(cr_e);
+    AstStmt *r_s = b.s_expr(b.e_ident(S("r")));
+    AstStmt *brk3 = b.s_break();
+    AstStmt *def_s = b.s_default();
+    AstStmt *d_s = b.s_expr(b.e_ident(S("d")));
+    AstStmt *sw_s = 0;
+    AstStmt *after_s = b.s_expr(b.e_ident(S("after")));
+    Cfg *g = 0;
+    CfgBlock *head = 0;
+    CfgBlock *after = 0;
+    CfgBlock *cb1 = 0;
+    CfgBlock *cb2 = 0;
+    CfgBlock *cb3 = 0;
+    CfgBlock *cb4 = 0;
+    CfgBlock *cbd = 0;
+    CfgEdge *e = 0;
+    int n3a = 0;
+    int n3b = 0;
+
+    block_add(sw_body, case1);
+    block_add(sw_body, a_s);
+    block_add(sw_body, case2);
+    block_add(sw_body, b_s);
+    block_add(sw_body, brk1);
+    block_add(sw_body, case3);
+    block_add(sw_body, c_s);
+    block_add(sw_body, brk2);
+    block_add(sw_body, case4);
+    block_add(sw_body, r_s);
+    block_add(sw_body, brk3);
+    block_add(sw_body, def_s);
+    block_add(sw_body, d_s);
+    sw_s = b.s_switch(x_e, sw_body);
+    block_add(fn, sw_s);
+    block_add(fn, after_s);
+    g = cfg_build(&a, fn);
+    if (!g || g->oom)
+        return err(31, "switch 建图失败");
+    head = cfg_find_block(g, sw_s);
+    after = cfg_find_block(g, after_s);
+    cb1 = cfg_find_block(g, a_s);
+    cb2 = cfg_find_block(g, b_s);
+    cb3 = cfg_find_block(g, c_s);
+    cb4 = cfg_find_block(g, r_s);
+    cbd = cfg_find_block(g, d_s);
+    if (!head || !after || !cb1 || !cb2 || !cb3 || !cb4 || !cbd)
+        return err(32, "switch 语句块归属不对");
+    if (cfg_t_count_kind(head, CFG_E_CASE) != 5)
+        return err(33, "case 边数不对（1/2/多值 3,4/范围）");
+    if (cfg_t_count_kind(head, CFG_E_DEFAULT) != 1)
+        return err(34, "显式 default 边数不对");
+    e = cfg_find_edge(head, cbd, CFG_E_DEFAULT);
+    if (!e || e->implicit || e->cond)
+        return err(35, "显式 default 边标记不对");
+    e = cfg_find_edge(head, cb1, CFG_E_CASE);
+    if (!e || e->cond != c1_e)
+        return err(36, "case 1 分发边不对");
+    e = cfg_find_edge(head, cb2, CFG_E_CASE);
+    if (!e || e->cond != c2_e)
+        return err(37, "case 2 分发边不对");
+    for (e = head->succ; e; e = e->next_from) {
+        if (e->kind != CFG_E_CASE || e->to != cb3)
+            continue;
+        if (e->cond == c3_e->a)
+            n3a++;
+        if (e->cond == c3_e->b)
+            n3b++;
+    }
+    if (n3a != 1 || n3b != 1)
+        return err(38, "多值 case (3,4) 没有各生成一条 CASE 边");
+    e = cfg_find_edge(head, cb4, CFG_E_CASE);
+    if (!e || e->cond != cr_e)
+        return err(39, "case 范围边不对");
+    if (!cfg_find_edge(cb1, cb2, CFG_E_FALLTHROUGH))
+        return err(40, "case 1 末尾没有显式 fallthrough 边到 case 2");
+    if (!cfg_find_edge(cb2, after, CFG_E_BREAK)
+        || !cfg_find_edge(cb3, after, CFG_E_BREAK)
+        || !cfg_find_edge(cb4, after, CFG_E_BREAK))
+        return err(41, "case 里的 break 没有跳到 switch 后");
+    if (!cfg_find_edge(cbd, after, CFG_E_NORMAL))
+        return err(42, "default 末尾没有落到 switch 后");
+    if (!cb1->reachable || !cb2->reachable || !cb3->reachable || !cb4->reachable
+        || !cbd->reachable || !after->reachable)
+        return err(43, "switch 各分支可达性不对");
+
+    /* switch (x2) { case 7: a2(); } after2(); —— 无 default 补隐式边 */
+    AstStmt *fn2 = b.s_block();
+    AstStmt *sw2_body = b.s_block();
+    AstExpr *x2_e = b.e_ident(S("x2"));
+    AstExpr *c7_e = b.e_int(7, 10, 0);
+    AstStmt *case7 = b.s_case(c7_e);
+    AstStmt *a2_s = b.s_expr(b.e_ident(S("a2")));
+    AstStmt *sw2_s = 0;
+    AstStmt *after2 = b.s_expr(b.e_ident(S("after2")));
+    Cfg *g2 = 0;
+    CfgBlock *h2 = 0;
+    CfgBlock *c7b = 0;
+    CfgBlock *af2 = 0;
+    CfgEdge *imp = 0;
+
+    block_add(sw2_body, case7);
+    block_add(sw2_body, a2_s);
+    sw2_s = b.s_switch(x2_e, sw2_body);
+    block_add(fn2, sw2_s);
+    block_add(fn2, after2);
+    g2 = cfg_build(&a, fn2);
+    if (!g2 || g2->oom)
+        return err(44, "无 default 的 switch 建图失败");
+    h2 = cfg_find_block(g2, sw2_s);
+    c7b = cfg_find_block(g2, a2_s);
+    af2 = cfg_find_block(g2, after2);
+    if (!h2 || !c7b || !af2)
+        return err(45, "无 default 的 switch 语句块归属不对");
+    imp = cfg_find_edge(h2, af2, CFG_E_DEFAULT);
+    if (!imp || !imp->implicit || imp->cond)
+        return err(46, "无 default 时没有补隐式 default 边");
+    if (!cfg_find_edge(h2, c7b, CFG_E_CASE))
+        return err(47, "无 default 的 case 分发边丢了");
+    if (!cfg_find_edge(c7b, af2, CFG_E_NORMAL))
+        return err(48, "无 default 时 case 末尾没有落到 switch 后");
+
+    /* switch (x3) { case 1: { a3(); case 2: b3(); } } after3(); */
+    AstStmt *fn3 = b.s_block();
+    AstStmt *sw3_body = b.s_block();
+    AstExpr *x3_e = b.e_ident(S("x3"));
+    AstStmt *case_n1 = b.s_case(b.e_int(1, 10, 0));
+    AstStmt *inner_blk = b.s_block();
+    AstStmt *a3_s = b.s_expr(b.e_ident(S("a3")));
+    AstStmt *case_n2 = b.s_case(b.e_int(2, 10, 0));
+    AstStmt *b3_s = b.s_expr(b.e_ident(S("b3")));
+    AstStmt *sw3_s = 0;
+    AstStmt *after3 = b.s_expr(b.e_ident(S("after3")));
+    Cfg *g3 = 0;
+    CfgBlock *h3 = 0;
+    CfgBlock *c31 = 0;
+    CfgBlock *c32 = 0;
+    CfgBlock *af3 = 0;
+
+    block_add(inner_blk, a3_s);
+    block_add(inner_blk, case_n2);
+    block_add(inner_blk, b3_s);
+    block_add(sw3_body, case_n1);
+    block_add(sw3_body, inner_blk);
+    sw3_s = b.s_switch(x3_e, sw3_body);
+    block_add(fn3, sw3_s);
+    block_add(fn3, after3);
+    g3 = cfg_build(&a, fn3);
+    if (!g3 || g3->oom)
+        return err(49, "嵌套块里的 case 建图失败");
+    h3 = cfg_find_block(g3, sw3_s);
+    c31 = cfg_find_block(g3, a3_s);
+    c32 = cfg_find_block(g3, b3_s);
+    af3 = cfg_find_block(g3, after3);
+    if (!h3 || !c31 || !c32 || !af3)
+        return err(50, "嵌套块里的 case 语句块归属不对");
+    if (!cfg_find_edge(h3, c31, CFG_E_CASE))
+        return err(51, "外层 case 1 分发边丢了");
+    if (!cfg_find_edge(h3, c32, CFG_E_CASE))
+        return err(52, "嵌套块里的 case 2 没有归到最近 switch");
+    if (!cfg_find_edge(c31, c32, CFG_E_FALLTHROUGH))
+        return err(53, "嵌套块里的 case 2 前没有 fallthrough 边");
+    if (!cfg_find_edge(c32, af3, CFG_E_NORMAL))
+        return err(54, "嵌套 case 体末尾没有落到 switch 后");
+}
+
+/* ---- 自测 3：goto/label、return、无限循环与不可达代码 ---- */
+
+test "goto/label 前向/后向/跨作用域、return 与无限循环不可达" {
+    u8 buf[1 << 18] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    AstBuilder b = ast_builder(&a, S("t3.c6"));
+
+    /* goto L; x(); L: y(); return 0; */
+    AstStmt *fn = b.s_block();
+    AstStmt *goto_s = b.s_goto(S("L"));
+    AstStmt *x_s = b.s_expr(b.e_ident(S("x")));
+    AstStmt *lab_s = b.s_label(S("L"), 0);
+    AstStmt *y_s = b.s_expr(b.e_ident(S("y")));
+    AstStmt *ret_s = b.s_return(b.e_int(0, 10, 0));
+    Cfg *g = 0;
+    CfgBlock *gb = 0;
+    CfgBlock *xb = 0;
+    CfgBlock *lb = 0;
+    CfgBlock *lb2 = 0;
+
+    block_add(fn, goto_s);
+    block_add(fn, x_s);
+    block_add(fn, lab_s);
+    block_add(fn, y_s);
+    block_add(fn, ret_s);
+    g = cfg_build(&a, fn);
+    if (!g || g->oom)
+        return err(55, "前向 goto 建图失败");
+    gb = cfg_find_block(g, goto_s);
+    xb = cfg_find_block(g, x_s);
+    lb = cfg_find_block(g, y_s);
+    lb2 = cfg_find_block(g, lab_s);
+    if (!gb || !xb || !lb || lb2 != lb)
+        return err(56, "前向 goto 语句块归属不对");
+    if (!cfg_find_edge(gb, lb, CFG_E_GOTO))
+        return err(57, "前向 goto 没有连到标签块");
+    if (xb->reachable)
+        return err(58, "goto 跳过的代码不该可达");
+    if (!lb->reachable || !g->exit->reachable)
+        return err(59, "标签块或 return 后的 exit 不可达");
+    if (g->n_unresolved_goto != 0)
+        return err(60, "前向 goto 不该记未解析");
+
+    /* L2: x2(); if (c2) goto L2; return 0; */
+    AstStmt *fn2 = b.s_block();
+    AstStmt *lab2 = b.s_label(S("L2"), 0);
+    AstStmt *x2 = b.s_expr(b.e_ident(S("x2")));
+    AstStmt *then2 = b.s_block();
+    AstStmt *goto2 = b.s_goto(S("L2"));
+    AstStmt *if2 = 0;
+    AstStmt *ret2 = b.s_return(b.e_int(0, 10, 0));
+    Cfg *g2 = 0;
+    CfgBlock *lb2a = 0;
+    CfgBlock *gb2 = 0;
+
+    block_add(then2, goto2);
+    if2 = b.s_if(b.e_ident(S("c2")), then2, 0);
+    block_add(fn2, lab2);
+    block_add(fn2, x2);
+    block_add(fn2, if2);
+    block_add(fn2, ret2);
+    g2 = cfg_build(&a, fn2);
+    if (!g2 || g2->oom)
+        return err(61, "后向 goto 建图失败");
+    lb2a = cfg_find_block(g2, x2);
+    gb2 = cfg_find_block(g2, goto2);
+    if (!lb2a || !gb2)
+        return err(62, "后向 goto 语句块归属不对");
+    if (!cfg_find_edge(gb2, lb2a, CFG_E_GOTO))
+        return err(63, "后向 goto 没有连回标签块");
+    if (!lb2a->reachable || !g2->exit->reachable)
+        return err(64, "后向 goto 的可达性不对");
+
+    /* A: B: x3(); D: D: y3(); —— 多 label 合并、重复 label 不崩 */
+    AstStmt *fn3 = b.s_block();
+    AstStmt *la = b.s_label(S("A"), 0);
+    AstStmt *lb3 = b.s_label(S("B"), 0);
+    AstStmt *x3 = b.s_expr(b.e_ident(S("x3")));
+    AstStmt *dup1 = b.s_label(S("D"), 0);
+    AstStmt *dup2 = b.s_label(S("D"), 0);
+    AstStmt *y3 = b.s_expr(b.e_ident(S("y3")));
+    Cfg *g3 = 0;
+    CfgBlock *ba = 0;
+    CfgBlock *bb = 0;
+    CfgBlock *bx = 0;
+    CfgBlock *bd1 = 0;
+    CfgBlock *bd2 = 0;
+    CfgBlock *by = 0;
+
+    block_add(fn3, la);
+    block_add(fn3, lb3);
+    block_add(fn3, x3);
+    block_add(fn3, dup1);
+    block_add(fn3, dup2);
+    block_add(fn3, y3);
+    g3 = cfg_build(&a, fn3);
+    if (!g3 || g3->oom)
+        return err(65, "多标签/重复标签建图失败");
+    ba = cfg_find_block(g3, la);
+    bb = cfg_find_block(g3, lb3);
+    bx = cfg_find_block(g3, x3);
+    bd1 = cfg_find_block(g3, dup1);
+    bd2 = cfg_find_block(g3, dup2);
+    by = cfg_find_block(g3, y3);
+    if (!ba || !bb || !bx || ba != bb || ba != bx)
+        return err(66, "同一块的多个 label 没有合并");
+    if (!bd1 || !bd2 || !by || bd1 != bd2 || bd1 != by)
+        return err(67, "重复 label 或后续语句块归属不对");
+
+    /* { goto L4; } L4: x4(); —— 跨块 goto */
+    AstStmt *fn4 = b.s_block();
+    AstStmt *inner4 = b.s_block();
+    AstStmt *goto4 = b.s_goto(S("L4"));
+    AstStmt *lab4 = b.s_label(S("L4"), 0);
+    AstStmt *x4 = b.s_expr(b.e_ident(S("x4")));
+    Cfg *g4 = 0;
+    CfgBlock *gb4 = 0;
+    CfgBlock *lb4 = 0;
+
+    block_add(inner4, goto4);
+    block_add(fn4, inner4);
+    block_add(fn4, lab4);
+    block_add(fn4, x4);
+    g4 = cfg_build(&a, fn4);
+    if (!g4 || g4->oom)
+        return err(68, "跨块 goto 建图失败");
+    gb4 = cfg_find_block(g4, goto4);
+    lb4 = cfg_find_block(g4, x4);
+    if (!gb4 || !lb4)
+        return err(69, "跨块 goto 语句块归属不对");
+    if (!cfg_find_edge(gb4, lb4, CFG_E_GOTO))
+        return err(70, "跨块 goto 没有连到标签块");
+    if (!lb4->reachable)
+        return err(71, "跨块 goto 的目标标签不可达");
+
+    /* while (1) { goto L5; } L5: x5(); return 0; —— goto 救活无限循环后的块 */
+    AstStmt *fn5 = b.s_block();
+    AstStmt *loop_body5 = b.s_block();
+    AstStmt *goto5 = b.s_goto(S("L5"));
+    AstStmt *while5 = 0;
+    AstStmt *lab5 = b.s_label(S("L5"), 0);
+    AstStmt *x5 = b.s_expr(b.e_ident(S("x5")));
+    AstStmt *ret5 = b.s_return(b.e_int(0, 10, 0));
+    Cfg *g5 = 0;
+    CfgBlock *wh5 = 0;
+    CfgBlock *wb5 = 0;
+    CfgBlock *after5 = 0;
+
+    block_add(loop_body5, goto5);
+    while5 = b.s_while(b.e_int(1, 10, 0), loop_body5);
+    block_add(fn5, while5);
+    block_add(fn5, lab5);
+    block_add(fn5, x5);
+    block_add(fn5, ret5);
+    g5 = cfg_build(&a, fn5);
+    if (!g5 || g5->oom)
+        return err(72, "无限循环加 goto 建图失败");
+    wh5 = cfg_find_block(g5, while5);
+    wb5 = cfg_find_block(g5, goto5);
+    after5 = cfg_find_block(g5, x5);
+    if (!wh5 || !wb5 || !after5)
+        return err(73, "无限循环加 goto 语句块归属不对");
+    if (cfg_find_edge(wh5, after5, CFG_E_FALSE))
+        return err(74, "while (1) 不该有假边到循环后");
+    if (!cfg_find_edge(wb5, after5, CFG_E_GOTO))
+        return err(75, "循环里的 goto 没有连到标签块");
+    if (!after5->reachable || !g5->exit->reachable)
+        return err(76, "goto 跳出的块应可达");
+
+    /* while (1) { x6(); } after6(); return 0; —— 循环后的代码不可达 */
+    AstStmt *fn6 = b.s_block();
+    AstStmt *loop_body6 = b.s_block();
+    AstStmt *x6 = b.s_expr(b.e_ident(S("x6")));
+    AstStmt *while6 = 0;
+    AstStmt *after6 = b.s_expr(b.e_ident(S("after6")));
+    AstStmt *ret6 = b.s_return(b.e_int(0, 10, 0));
+    Cfg *g6 = 0;
+    CfgBlock *af6 = 0;
+    CfgBlock *rt6 = 0;
+
+    block_add(loop_body6, x6);
+    while6 = b.s_while(b.e_int(1, 10, 0), loop_body6);
+    block_add(fn6, while6);
+    block_add(fn6, after6);
+    block_add(fn6, ret6);
+    g6 = cfg_build(&a, fn6);
+    if (!g6 || g6->oom)
+        return err(77, "无限循环建图失败");
+    af6 = cfg_find_block(g6, after6);
+    rt6 = cfg_find_block(g6, ret6);
+    if (!af6 || !rt6)
+        return err(78, "无限循环后的语句块归属不对");
+    if (af6->reachable || rt6->reachable)
+        return err(79, "无限循环后的代码不该可达");
+    if (g6->exit->reachable)
+        return err(80, "没有出口路径时 exit 不该可达");
+
+    /* for (;;) { } after7(); —— 条件省略=无限循环，真边 cond 为空 */
+    AstStmt *fn7 = b.s_block();
+    AstStmt *for7_body = b.s_block();
+    AstStmt *for7 = 0;
+    AstStmt *after7 = b.s_expr(b.e_ident(S("after7")));
+    Cfg *g7 = 0;
+    CfgBlock *h7 = 0;
+    CfgBlock *b7 = 0;
+    CfgBlock *af7 = 0;
+    CfgEdge *te7 = 0;
+
+    for7 = b.s_for(0, 0, 0, for7_body);
+    block_add(fn7, for7);
+    block_add(fn7, after7);
+    g7 = cfg_build(&a, fn7);
+    if (!g7 || g7->oom)
+        return err(81, "for(;;) 建图失败");
+    h7 = cfg_find_block(g7, for7);
+    b7 = cfg_find_block(g7, for7_body);
+    af7 = cfg_find_block(g7, after7);
+    if (!h7 || !b7 || !af7)
+        return err(82, "for(;;) 语句块归属不对");
+    te7 = cfg_find_edge(h7, b7, CFG_E_TRUE);
+    if (!te7 || te7->cond)
+        return err(83, "for(;;) 真边或空 cond 不对");
+    if (cfg_find_edge(h7, af7, CFG_E_FALSE) || af7->reachable)
+        return err(84, "for(;;) 不该有假边或让循环后可达");
+
+    /* if (c8) return 1; return; —— 有值/无值 return 都进 exit */
+    AstStmt *fn8 = b.s_block();
+    AstStmt *then8 = b.s_block();
+    AstStmt *ret8a = b.s_return(b.e_int(1, 10, 0));
+    AstStmt *if8 = 0;
+    AstStmt *ret8b = b.s_return(0);
+    Cfg *g8 = 0;
+    CfgBlock *rb8a = 0;
+    CfgBlock *rb8b = 0;
+
+    block_add(then8, ret8a);
+    if8 = b.s_if(b.e_ident(S("c8")), then8, 0);
+    block_add(fn8, if8);
+    block_add(fn8, ret8b);
+    g8 = cfg_build(&a, fn8);
+    if (!g8 || g8->oom)
+        return err(85, "return 建图失败");
+    rb8a = cfg_find_block(g8, ret8a);
+    rb8b = cfg_find_block(g8, ret8b);
+    if (!rb8a || !rb8b)
+        return err(86, "return 语句块归属不对");
+    if (!cfg_find_edge(rb8a, g8->exit, CFG_E_RETURN))
+        return err(87, "有值 return 没有 RETURN 边到 exit");
+    if (!cfg_find_edge(rb8b, g8->exit, CFG_E_RETURN))
+        return err(88, "无值 return 没有 RETURN 边到 exit");
+    if (!g8->exit->reachable)
+        return err(89, "return 后 exit 应可达");
+}
+
+/* ---- 自测 4：defer/errdefer 清理链与 try/err/catch 错误边 ---- */
+
+test "defer/errdefer LIFO 清理边与 try/err/catch 错误传播" {
+    u8 buf[1 << 18] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    AstBuilder b = ast_builder(&a, S("t4.c6"));
+
+    /* defer a(); { defer b(); return 1; } —— LIFO：b 再 a */
+    AstStmt *fn = b.s_block();
+    AstStmt *a_body = b.s_expr(b.e_ident(S("a")));
+    AstStmt *defer_a = b.s_defer(a_body, 0);
+    AstStmt *inner = b.s_block();
+    AstStmt *b_body = b.s_expr(b.e_ident(S("b")));
+    AstStmt *defer_b = b.s_defer(b_body, 0);
+    AstStmt *ret = b.s_return(b.e_int(1, 10, 0));
+    Cfg *g = 0;
+    CfgBlock *retb = 0;
+    CfgBlock *cbb = 0;
+    CfgBlock *cba = 0;
+
+    block_add(inner, defer_b);
+    block_add(inner, ret);
+    block_add(fn, defer_a);
+    block_add(fn, inner);
+    g = cfg_build(&a, fn);
+    if (!g || g->oom)
+        return err(90, "嵌套 defer 建图失败");
+    retb = cfg_find_block(g, ret);
+    cbb = cfg_find_block(g, b_body);
+    cba = cfg_find_block(g, a_body);
+    if (!retb || !cbb || !cba)
+        return err(91, "defer 清理块没有挂上清理体语句");
+    if (!cbb->is_cleanup || !cba->is_cleanup)
+        return err(92, "清理块没有标 is_cleanup");
+    if (!cfg_find_edge(retb, cbb, CFG_E_CLEANUP_NORMAL))
+        return err(93, "return 没有先走内层 defer b 的清理边");
+    if (!cfg_find_edge(cbb, cba, CFG_E_CLEANUP_NORMAL))
+        return err(94, "内层清理后没有走外层 defer a 的清理边");
+    if (!cfg_find_edge(cba, g->exit, CFG_E_RETURN))
+        return err(95, "清理链末尾没有 RETURN 边到 exit");
+    if (cfg_t_count_kind(retb, CFG_E_CLEANUP_ERR) != 0)
+        return err(96, "正常 return 不该出现 CLEANUP_ERR 边");
+
+    /* defer a2(); errdefer b2(); return 1; —— 正常路径只跑 a2 */
+    AstStmt *fn2 = b.s_block();
+    AstStmt *a2_body = b.s_expr(b.e_ident(S("a2")));
+    AstStmt *defer_a2 = b.s_defer(a2_body, 0);
+    AstStmt *b2_body = b.s_expr(b.e_ident(S("b2")));
+    AstStmt *errdefer_b2 = b.s_defer(b2_body, 1);
+    AstStmt *ret2 = b.s_return(b.e_int(1, 10, 0));
+    Cfg *g2 = 0;
+    CfgBlock *rb2 = 0;
+    CfgBlock *ca2 = 0;
+
+    block_add(fn2, defer_a2);
+    block_add(fn2, errdefer_b2);
+    block_add(fn2, ret2);
+    g2 = cfg_build(&a, fn2);
+    if (!g2 || g2->oom)
+        return err(97, "errdefer 正常路径建图失败");
+    rb2 = cfg_find_block(g2, ret2);
+    ca2 = cfg_find_block(g2, a2_body);
+    if (!rb2 || !ca2)
+        return err(98, "errdefer 正常路径语句块归属不对");
+    if (cfg_find_block(g2, b2_body))
+        return err(99, "正常路径不该展开 errdefer 清理体");
+    if (!cfg_find_edge(rb2, ca2, CFG_E_CLEANUP_NORMAL))
+        return err(100, "正常路径没有走 defer a2 的清理边");
+    if (!cfg_find_edge(ca2, g2->exit, CFG_E_RETURN))
+        return err(101, "正常路径清理后没有 RETURN 边");
+    if (cfg_t_count_kind(rb2, CFG_E_CLEANUP_ERR) != 0)
+        return err(102, "正常路径不该有 CLEANUP_ERR 边");
+
+    /* defer a3(); errdefer b3(); return err(...); —— 错误路径 b3 再 a3 */
+    AstStmt *fn3 = b.s_block();
+    AstStmt *a3_body = b.s_expr(b.e_ident(S("a3")));
+    AstStmt *defer_a3 = b.s_defer(a3_body, 0);
+    AstStmt *b3_body = b.s_expr(b.e_ident(S("b3")));
+    AstStmt *errdefer_b3 = b.s_defer(b3_body, 1);
+    AstExpr *err_e = b.e_err(b.e_call(b.e_ident(S("err")), 0));
+    AstStmt *ret3 = b.s_return(err_e);
+    Cfg *g3 = 0;
+    CfgBlock *rb3 = 0;
+    CfgBlock *cb3b = 0;
+    CfgBlock *cb3a = 0;
+    CfgEdge *e3 = 0;
+
+    block_add(fn3, defer_a3);
+    block_add(fn3, errdefer_b3);
+    block_add(fn3, ret3);
+    g3 = cfg_build(&a, fn3);
+    if (!g3 || g3->oom)
+        return err(103, "errdefer 错误路径建图失败");
+    rb3 = cfg_find_block(g3, ret3);
+    cb3b = cfg_find_block(g3, b3_body);
+    cb3a = cfg_find_block(g3, a3_body);
+    if (!rb3 || !cb3b || !cb3a)
+        return err(104, "错误路径 errdefer/defer 清理块缺失");
+    if (!cfg_find_edge(rb3, cb3b, CFG_E_CLEANUP_ERR))
+        return err(105, "错误路径没有先走 errdefer b3 的清理边");
+    if (!cfg_find_edge(cb3b, cb3a, CFG_E_CLEANUP_ERR))
+        return err(106, "errdefer 后没有继续走 defer a3 的清理边");
+    e3 = cfg_find_edge(cb3a, g3->exit, CFG_E_ERROR);
+    if (!e3 || e3->cond != err_e)
+        return err(107, "错误清理链末尾没有 ERROR 边或 cond 不对");
+    if (cfg_t_count_kind(rb3, CFG_E_CLEANUP_NORMAL) != 0)
+        return err(108, "return err 不该走 CLEANUP_NORMAL 边");
+
+    /* while (1) { defer f(); if (x) break; } after4(); */
+    AstStmt *fn4 = b.s_block();
+    AstStmt *loop_body = b.s_block();
+    AstStmt *f_body = b.s_expr(b.e_ident(S("f")));
+    AstStmt *defer_f = b.s_defer(f_body, 0);
+    AstStmt *brk_then = b.s_block();
+    AstStmt *brk_s = b.s_break();
+    AstStmt *if_brk = 0;
+    AstStmt *while_s = 0;
+    AstStmt *after_s = b.s_expr(b.e_ident(S("after4")));
+    Cfg *g4 = 0;
+    CfgBlock *brkb = 0;
+    CfgBlock *cbf = 0;
+    CfgBlock *af4 = 0;
+
+    block_add(brk_then, brk_s);
+    if_brk = b.s_if(b.e_ident(S("x")), brk_then, 0);
+    block_add(loop_body, defer_f);
+    block_add(loop_body, if_brk);
+    while_s = b.s_while(b.e_int(1, 10, 0), loop_body);
+    block_add(fn4, while_s);
+    block_add(fn4, after_s);
+    g4 = cfg_build(&a, fn4);
+    if (!g4 || g4->oom)
+        return err(109, "break 清理建图失败");
+    brkb = cfg_find_block(g4, brk_s);
+    cbf = cfg_find_block(g4, f_body);
+    af4 = cfg_find_block(g4, after_s);
+    if (!brkb || !cbf || !af4)
+        return err(110, "break 清理语句块归属不对");
+    if (!cfg_find_edge(brkb, cbf, CFG_E_CLEANUP_NORMAL))
+        return err(111, "break 没有先走 defer 清理边");
+    if (!cfg_find_edge(cbf, af4, CFG_E_BREAK))
+        return err(112, "清理后没有 BREAK 边到循环后");
+    if (cfg_find_edge(brkb, af4, CFG_E_BREAK))
+        return err(113, "break 绕过 defer 直接连到了循环后");
+    if (!af4->reachable)
+        return err(114, "经清理链的 break 目标不可达");
+
+    /* { defer g5(); goto L5; } L5: return 0; */
+    AstStmt *fn5 = b.s_block();
+    AstStmt *inner5 = b.s_block();
+    AstStmt *g5_body = b.s_expr(b.e_ident(S("g5")));
+    AstStmt *defer_g = b.s_defer(g5_body, 0);
+    AstStmt *goto5 = b.s_goto(S("L5"));
+    AstStmt *lab5 = b.s_label(S("L5"), 0);
+    AstStmt *ret5 = b.s_return(b.e_int(0, 10, 0));
+    Cfg *g5 = 0;
+    CfgBlock *gb5 = 0;
+    CfgBlock *cbg = 0;
+    CfgBlock *lb5 = 0;
+
+    block_add(inner5, defer_g);
+    block_add(inner5, goto5);
+    block_add(fn5, inner5);
+    block_add(fn5, lab5);
+    block_add(fn5, ret5);
+    g5 = cfg_build(&a, fn5);
+    if (!g5 || g5->oom)
+        return err(115, "goto 清理建图失败");
+    gb5 = cfg_find_block(g5, goto5);
+    cbg = cfg_find_block(g5, g5_body);
+    lb5 = cfg_find_block(g5, ret5);
+    if (!gb5 || !cbg || !lb5)
+        return err(116, "goto 清理语句块归属不对");
+    if (!cfg_find_edge(gb5, cbg, CFG_E_CLEANUP_NORMAL))
+        return err(117, "跨作用域 goto 没有先走 defer 清理边");
+    if (!cfg_find_edge(cbg, lb5, CFG_E_GOTO))
+        return err(118, "清理后没有 GOTO 边到标签块");
+    if (cfg_find_edge(gb5, lb5, CFG_E_GOTO))
+        return err(119, "goto 绕过 defer 直接连到了标签块");
+    if (!lb5->reachable || !g5->exit->reachable)
+        return err(120, "经清理链的 goto 可达性不对");
+
+    /* errdefer cleanup6(); try f6(); g6(); —— try 错误传播经错误清理 */
+    AstStmt *fn6 = b.s_block();
+    AstStmt *cl_body = b.s_expr(b.e_ident(S("cleanup6")));
+    AstStmt *errdefer6 = b.s_defer(cl_body, 1);
+    AstExpr *try_e = b.e_ident(S("f6"));
+    AstStmt *try_s = b.s_try(try_e);
+    AstStmt *g6_s = b.s_expr(b.e_ident(S("g6")));
+    Cfg *g6 = 0;
+    CfgBlock *tb6 = 0;
+    CfgBlock *cb6 = 0;
+    CfgEdge *e6 = 0;
+
+    block_add(fn6, errdefer6);
+    block_add(fn6, try_s);
+    block_add(fn6, g6_s);
+    g6 = cfg_build(&a, fn6);
+    if (!g6 || g6->oom)
+        return err(121, "try 语句建图失败");
+    tb6 = cfg_find_block(g6, try_s);
+    cb6 = cfg_find_block(g6, cl_body);
+    if (!tb6 || !cb6)
+        return err(122, "try 错误清理块缺失");
+    if (!cfg_find_edge(tb6, cb6, CFG_E_CLEANUP_ERR))
+        return err(123, "try 错误边没有先走 errdefer 清理");
+    e6 = cfg_find_edge(cb6, g6->exit, CFG_E_ERROR);
+    if (!e6 || e6->cond != try_e)
+        return err(124, "try 错误传播末尾没有 ERROR 边或 cond 不对");
+    if (!cfg_find_edge(tb6, g6->exit, CFG_E_EXIT))
+        return err(125, "try 正常路径没有走到函数末尾");
+    if (!g6->exit->reachable)
+        return err(126, "try 后 exit 应可达");
+
+    /* int x7 = try f7(); —— try 表达式错误边 */
+    AstStmt *fn7 = b.s_block();
+    AstExpr *try_e7 = b.e_try(b.e_ident(S("f7")));
+    AstStmt *decl7 = b.s_decl(b.d_var(S("x7"), b.t_int(32, 0), try_e7));
+    Cfg *g7 = 0;
+    CfgBlock *db7 = 0;
+    CfgEdge *e7 = 0;
+
+    block_add(fn7, decl7);
+    g7 = cfg_build(&a, fn7);
+    if (!g7 || g7->oom)
+        return err(127, "try 表达式建图失败");
+    db7 = cfg_find_block(g7, decl7);
+    if (!db7)
+        return err(128, "try 表达式语句块归属不对");
+    e7 = cfg_find_edge(db7, g7->exit, CFG_E_ERROR);
+    if (!e7 || e7->cond != try_e7)
+        return err(129, "try 表达式没有 ERROR 边或 cond 不对");
+    if (!cfg_find_edge(db7, g7->exit, CFG_E_EXIT))
+        return err(130, "try 表达式正常路径没有继续");
+
+    /* err(1, "x"); —— AS_ERR 错误边 */
+    AstStmt *fn8 = b.s_block();
+    AstExpr *err_e8 = b.e_err(b.e_call(b.e_ident(S("err")), 0));
+    AstStmt *err_s8 = b.s_err(err_e8);
+    Cfg *g8 = 0;
+    CfgBlock *eb8 = 0;
+    CfgEdge *e8 = 0;
+
+    block_add(fn8, err_s8);
+    g8 = cfg_build(&a, fn8);
+    if (!g8 || g8->oom)
+        return err(131, "AS_ERR 建图失败");
+    eb8 = cfg_find_block(g8, err_s8);
+    if (!eb8)
+        return err(132, "AS_ERR 语句块归属不对");
+    e8 = cfg_find_edge(eb8, g8->exit, CFG_E_ERROR);
+    if (!e8 || e8->cond != err_e8)
+        return err(133, "AS_ERR 没有 ERROR 边或 cond 不对");
+    if (cfg_find_edge(eb8, g8->exit, CFG_E_EXIT))
+        return err(134, "AS_ERR 后不该再走正常 EXIT 边");
+
+    /* int x9 = f9() catch e9 { return e9; }; g9(); —— catch 汇合 */
+    AstStmt *fn9 = b.s_block();
+    AstExpr *call9 = b.e_call(b.e_ident(S("f9")), 0);
+    AstStmt *catch_ret = b.s_return(b.e_ident(S("e9")));
+    AstStmt *catch_body = b.s_block();
+    AstExpr *catch_e = 0;
+    AstStmt *decl9 = 0;
+    AstStmt *g9_s = b.s_expr(b.e_ident(S("g9")));
+    Cfg *g9 = 0;
+    CfgBlock *db9 = 0;
+    CfgBlock *cb9 = 0;
+    CfgBlock *jb9 = 0;
+    CfgEdge *e9 = 0;
+
+    block_add(catch_body, catch_ret);
+    catch_e = b.e_catch(call9, S("e9"), catch_body);
+    decl9 = b.s_decl(b.d_var(S("x9"), b.t_int(32, 0), catch_e));
+    block_add(fn9, decl9);
+    block_add(fn9, g9_s);
+    g9 = cfg_build(&a, fn9);
+    if (!g9 || g9->oom)
+        return err(135, "catch 建图失败");
+    db9 = cfg_find_block(g9, decl9);
+    cb9 = cfg_find_block(g9, catch_ret);
+    jb9 = cfg_find_block(g9, g9_s);
+    if (!db9 || !cb9 || !jb9)
+        return err(136, "catch 语句块归属不对");
+    e9 = cfg_find_edge(db9, cb9, CFG_E_ERROR);
+    if (!e9 || e9->cond != call9)
+        return err(137, "catch 错误边或 cond 不对");
+    if (!cfg_find_edge(db9, jb9, CFG_E_NORMAL))
+        return err(138, "catch 正常路径没有汇合到后续块");
+    if (!cfg_find_edge(cb9, g9->exit, CFG_E_RETURN))
+        return err(139, "catch 体里的 return 没有连到 exit");
+    if (!cb9->reachable || !jb9->reachable || !g9->exit->reachable)
+        return err(140, "catch 相关块可达性不对");
+}
+
+/* ---- 自测 5：空体/空块、未解析跳转、支配关系与遍历助手 ---- */
+
+test "边界：空体/空块、未解析跳转、支配关系与遍历助手" {
+    u8 buf[1 << 18] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    AstBuilder b = ast_builder(&a, S("t5.c6"));
+    u8 tiny[16] = { 0 };
+    Arena ta = arena_make(tiny, sizeof tiny);
+    Cfg *g0 = 0;
+    Cfg *g1 = 0;
+    Cfg *g2 = 0;
+    AstStmt *eblk = 0;
+    AstStmt *empty_s = 0;
+    AstStmt *fn3 = 0;
+    AstStmt *g3_s = 0;
+    AstStmt *brk3 = 0;
+    AstStmt *cont3 = 0;
+    Cfg *g3 = 0;
+    AstStmt *fn4 = 0;
+    AstStmt *then4 = 0;
+    AstStmt *else4 = 0;
+    AstStmt *ts4 = 0;
+    AstStmt *es4 = 0;
+    AstStmt *if4 = 0;
+    AstStmt *after4 = 0;
+    Cfg *g4 = 0;
+    CfgBlock *ent4 = 0;
+    CfgBlock *tb4 = 0;
+    CfgBlock *eb4 = 0;
+    CfgBlock *mb4 = 0;
+
+    g0 = cfg_build(&a, 0);
+    if (!g0 || g0->oom)
+        return err(141, "空体建图失败");
+    if (cfg_block_count(g0) != 2 || cfg_edge_count(g0) != 1)
+        return err(142, "空体块数/边数不对");
+    if (!g0->entry || !g0->exit || !g0->entry->is_entry
+        || !g0->exit->is_exit)
+        return err(143, "空体 entry/exit 标记不对");
+    if (!cfg_find_edge(g0->entry, g0->exit, CFG_E_EXIT))
+        return err(144, "空体没有 entry->exit 的 EXIT 边");
+    if (!g0->entry->reachable || !g0->exit->reachable)
+        return err(145, "空体 entry/exit 应可达");
+    if (cfg_reachable_count(g0) != 2)
+        return err(146, "空体可达块数不对");
+    if (cfg_block_at(g0, 0) != g0->entry || cfg_block_at(g0, 1) != g0->exit
+        || cfg_block_at(g0, 2) != 0)
+        return err(147, "cfg_block_at 越界或顺序不对");
+    if (cfg_succ_count(g0->entry) != 1 || cfg_pred_count(g0->exit) != 1)
+        return err(148, "cfg_succ_count/cfg_pred_count 不对");
+    if (!cfg_succ_at(g0->entry, 0) || !cfg_pred_at(g0->exit, 0))
+        return err(149, "cfg_succ_at/cfg_pred_at 取不到边");
+    if (cfg_succ_at(g0->entry, 1) != 0 || cfg_pred_at(g0->exit, 1) != 0)
+        return err(150, "cfg_succ_at/cfg_pred_at 越界应返回 0");
+    if (!cfg_find_edge(g0->entry, g0->exit, -1))
+        return err(151, "cfg_find_edge 通配 kind 没命中");
+
+    eblk = b.s_block();
+    g1 = cfg_build(&a, eblk);
+    if (!g1 || g1->oom)
+        return err(152, "空块建图失败");
+    if (cfg_block_count(g1) != 2 || cfg_edge_count(g1) != 1)
+        return err(153, "空块块数/边数不对");
+    if (cfg_find_block(g1, eblk) != g1->entry)
+        return err(154, "空块语句没有归属到 entry");
+    if (!cfg_find_edge(g1->entry, g1->exit, CFG_E_EXIT))
+        return err(155, "空块没有 EXIT 边");
+
+    empty_s = b.s_empty();
+    g2 = cfg_build(&a, empty_s);
+    if (!g2 || g2->oom)
+        return err(156, "空语句体建图失败");
+    if (cfg_block_count(g2) != 2 || cfg_edge_count(g2) != 1)
+        return err(157, "空语句体块数/边数不对");
+    if (cfg_find_block(g2, empty_s) != g2->entry)
+        return err(158, "空语句没有归属到 entry");
+
+    fn3 = b.s_block();
+    g3_s = b.s_goto(S("Missing"));
+    brk3 = b.s_break();
+    cont3 = b.s_continue();
+    block_add(fn3, g3_s);
+    block_add(fn3, brk3);
+    block_add(fn3, cont3);
+    g3 = cfg_build(&a, fn3);
+    if (!g3 || g3->oom)
+        return err(159, "未解析跳转建图失败");
+    if (g3->n_unresolved_goto != 1 || g3->n_unresolved_break != 1
+        || g3->n_unresolved_continue != 1)
+        return err(160, "未解析 goto/break/continue 计数不对");
+
+    fn4 = b.s_block();
+    then4 = b.s_block();
+    ts4 = b.s_expr(b.e_ident(S("t")));
+    block_add(then4, ts4);
+    else4 = b.s_block();
+    es4 = b.s_expr(b.e_ident(S("e")));
+    block_add(else4, es4);
+    if4 = b.s_if(b.e_ident(S("c")), then4, else4);
+    after4 = b.s_expr(b.e_ident(S("z")));
+    block_add(fn4, if4);
+    block_add(fn4, after4);
+    g4 = cfg_build(&a, fn4);
+    if (!g4 || g4->oom)
+        return err(161, "支配关系用例建图失败");
+    ent4 = g4->entry;
+    tb4 = cfg_find_block(g4, ts4);
+    eb4 = cfg_find_block(g4, es4);
+    mb4 = cfg_find_block(g4, after4);
+    if (!ent4 || !tb4 || !eb4 || !mb4)
+        return err(162, "支配关系用例语句块归属不对");
+    if (!cfg_dominates(g4, ent4, mb4))
+        return err(163, "entry 应支配汇合块");
+    if (!cfg_dominates(g4, ent4, tb4))
+        return err(164, "entry 应支配 then 块");
+    if (cfg_dominates(g4, eb4, tb4))
+        return err(165, "else 不该支配 then 块");
+    if (cfg_dominates(g4, tb4, mb4))
+        return err(166, "then 不该支配汇合块");
+    if (!cfg_dominates(g4, ent4, ent4))
+        return err(167, "块应支配自身");
+    if (cfg_dominates(g4, tb4, eb4))
+        return err(168, "then 不该支配 else 块");
+
+    if (strcmp(cfg_edge_kind_name(CFG_E_CLEANUP_ERR), "cleanup_err") != 0
+        || strcmp(cfg_edge_kind_name(CFG_E_FALLTHROUGH), "fallthrough") != 0
+        || strcmp(cfg_edge_kind_name(9999), "?") != 0)
+        return err(169, "cfg_edge_kind_name 名字表不对");
+    if (cfg_block_count(0) != 0 || cfg_edge_count(0) != 0
+        || cfg_find_block(0, 0) != 0 || cfg_succ_count(0) != 0
+        || cfg_pred_count(0) != 0 || cfg_dominates(0, 0, 0) != 0)
+        return err(170, "NULL 参数不安全的返回值不对");
+    if (cfg_build(0, 0) != 0)
+        return err(171, "Arena 为空时 cfg_build 应返回 0");
+    if (cfg_build(&ta, 0) != 0)
+        return err(172, "极小 Arena 分配失败时 cfg_build 应返回 0");
+}
