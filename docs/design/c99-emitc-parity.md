@@ -307,6 +307,19 @@
 
 计算 goto（`&&label` / `goto *p`）、bf16 RNE helper：`tests/*.c6` 无用例，等有用例再排。
 
+### 批次 11 —— 用户 `__asm__` 发射（2 文件，中）⚠ emitc.c6 + parse.c6
+
+**2026-12-15 新增本批**：门槛 3 的登记表落地时，`c6c/tests/c/invlpg.c` 与 `ltr_clflush.c` 一度被写成「旧后端同样做不到 ⇒ 设计上不支持」的生效行。我实测三向对拍后撤销了这个定性：
+
+| 用例 | native | 旧后端 `--emit-c` 产物 | 新后端 `--emit-c99` |
+|---|---|---|---|
+| `invlpg` | `rc=0`，stdout `ok=7` | **`rc=0`，`ok=7`（行为一致）** | 发射 `rc=1`（`em_todo("AS_ASM")`） |
+| `ltr_clflush` | `rc=0`，`ok=9` | **`rc=0`，`ok=9`（行为一致）** | 发射 `rc=1`（两个 asm 块皆 `em_todo`） |
+
+旧后端「过」的方式是**把用户 `__asm__` 整段丢弃**（语料里 asm 不影响 stdout，于是行为尺子量不出来）；新后端是显式报错。按删除门槛的登记口径「旧后端在同一把尺子上能过 ⇒ 新后端真缺口」，这两条**不许进 out-of-scope**，只能靠本批结掉——它们同时是「旧后端静默错编」的又一个实证：丢弃 asm 在内核线之外同样是坑，只是语料没照到。
+
+要做的：AST 侧已有 `AS_ASM` 节点（`parse.c6` 解析 gcc 扩展 asm 模板 + 约束串 + 输出/输入/clobber 列表），发射侧在 `emitc.c6` 原样透传 `__asm__ __volatile__(...)` 到产物即可（宿主 `cc` 原生支持，不需要我们编码指令）。验收样本就是 `invlpg`、`ltr_clflush` 两条 + `native-only.txt` 里那 5 条内核线汇编（`btc_bitops`、`cmpxchg16b`、`mmio_readasm`、`xadd_btsimm`、`xchg_matching`）——**本批做完，这 7 条应与 native 同值，且 `native-only.txt` 的 asm 行可整段删除**（`tls_atomic` 那条属 `%fs`/TLS，另计）。
+
 ### 冲突面小结
 
 | 批次 | 触碰文件 | 与并行任务的冲突 |
@@ -314,6 +327,7 @@
 | 1 | emitc.c6 | **⚠ 重合**（并行任务正在做） |
 | 2, 5, 6, 7, 9 | emitc.c6 / c6rt / parse.c6 | ⚠ emitc.c6 部分需等并行任务合入 |
 | 3, 4, 8 | parse.c6（+emitc.c6 少量） | 无冲突（emitc.c6 侧改动很小） |
+| 11 | emitc.c6 + parse.c6 | ⚠ 与移植通道的 emitc.c6 一刀重合，须串行 |
 
 批次 1-4 合计救活 **18/35**（51%，其中 generic_fn 只改善报错、不算救活）且几乎不动 ABI；批次 5-7 才进入运行时 ABI 区，是「替换能否交付」的真正门槛。
 
