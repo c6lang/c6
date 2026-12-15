@@ -70,6 +70,10 @@ tests2 / c-testsuite 的**编译语料**，以及 c6c 的**差分 oracle**（`bu
 | [design/generics-design.md](design/generics-design.md) | 泛型设计 | 已落地 | 动模板 |
 | [design/c6-ast-c99-design.md](design/c6-ast-c99-design.md) | c6 → AST → 人类可读 C99：AST 模块、发射器、体积目标 | 已落地（CLI/发射器/性能门禁） | 做可读 C99 输出 / 动 `std/analysis` |
 | [design/c99-stage-f-plan.md](design/c99-stage-f-plan.md) | 阶段 F：`--emit-c` 换可读 C99、删旧后端与 `c6c99`：实测基线、门槛、提交切分 | 进行中 | 删 `c6c/src/c99.c6` / 动 `--emit-c` 消费方 |
+| [design/c99-emitc-parity.md](design/c99-emitc-parity.md) | 新发射器与旧后端的逐 op / 逐文件差分归因与批次切分（批次 1–10） | 进行中 | 补 `std/analysis/emitc.c6` 的语言面缺口 |
+| [design/c99-parity-baseline.md](design/c99-parity-baseline.md) | 四把尺子的同刻基线（发射 / 严格编译 / `cc -w -O1` 行为 / 产物体量）+ `em_todo` 命中逐条归属 | 有效（数字随分支推进需复测） | 判断「能不能删旧后端」、引用 parity 数字 |
+| [design/c99-runtime-contract.md](design/c99-runtime-contract.md) | 新后端要复刻的运行时契约：协程任务帧 / GC 描述符 / 线程与原子跳板，含必发清单与不该复刻项 | 有效 | 动批次 5（new/GC）或批次 6（async/spawn） |
+| [design/c99-legacy-removal.md](design/c99-legacy-removal.md) | 删旧 C99 后端的工程面：构建图、消费方清单、三条落地路线的实测判定、回滚方案 | 判定已更新（A/C 不可行，只剩 B） | 执行删除与切默认 |
 | [design/ub-complete-design.md](design/ub-complete-design.md) | 完整 UB 检查：诚实清单 8 项 + 全 UB 分类无静默跳过 | 实施中 | 动 UB 检查器 |
 | [design/tests2-boot-tests-migration-feasibility.md](design/tests2-boot-tests-migration-feasibility.md) | tests2 与裸机测试收拢到 `tests/` 的可行性 | 调研（结论已定，未执行） | 排期迁移前 |
 | [design/dynamic-library-completion.md](design/dynamic-library-completion.md) | c6c 动态库补齐：`.so` 产出端 GOT + 消费端链接 `.so` | 已落地（第 310 轮） | 动 `-fPIC` / `-shared` / `.so` 输入 |
