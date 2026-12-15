@@ -23,6 +23,11 @@ if [ ! -x "$STDUB" ]; then
     echo "需要 std-ub（或 STDUB=/path/to/stdub）：$STDUB 不可执行" >&2
     exit 1
 fi
+# 相对路径（如 STDUB=./build/stdub）要绝对化：测试会在临时 cwd 子 shell 里调 c6c。
+case "$STDUB" in
+/*) ;;
+*) STDUB="$(cd "$(dirname "$STDUB")" && pwd)/$(basename "$STDUB")" ;;
+esac
 export C6_STDUB="$STDUB"
 
 case "$C6C" in

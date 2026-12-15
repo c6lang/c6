@@ -29,6 +29,15 @@ if [ ! -x "$C6C" ]; then
     echo "c99-cli: 找不到可执行的 c6c：$C6C" >&2
     exit 1
 fi
+# 相对路径要绝对化：测试会在临时 cwd 子 shell 里调 c6c99 / c6c。
+case "$C6C99" in
+/*) ;;
+*) C6C99="$(cd "$(dirname "$C6C99")" && pwd)/$(basename "$C6C99")" ;;
+esac
+case "$C6C" in
+/*) ;;
+*) C6C="$(cd "$(dirname "$C6C")" && pwd)/$(basename "$C6C")" ;;
+esac
 
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
