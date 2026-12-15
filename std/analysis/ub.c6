@@ -151,7 +151,7 @@ struct Rng {
     Sx hi;
 };
 
-/* 变量的堆状态（只在一个函数体内直线追踪） */
+/* 变量的堆状态（一个分析上下文里的抽象格元素） */
 enum VarState {
     VS_UNKNOWN = 0,
     VS_HEAP,                 /* malloc/realloc：有内容但没初始化 */
@@ -161,6 +161,7 @@ enum VarState {
     VS_FREED_DEFER,          /* defer free：作用域末尾释放 */
     VS_NULL,                 /* 显式赋成 0 / NULL */
     VS_REALLOC,              /* 被 realloc 接手：旧指针失效 */
+    VS_NSTATE
 };
 
 /* 抽象槽：一个 Var 条目对应一个「槽」——局部/参数/全局变量、结构体字段
@@ -189,6 +190,8 @@ struct Var {
     int ral_state;           /* p 在 realloc 之前的状态 */
     Sx ral_size;             /* p 在 realloc 之前的大小 */
     int ral_line;            /* p 在 realloc 之前的行号 */
+    int tainted;             /* 被「说不准」的跨函数作用污染：这一处不能算已证明 */
+    int rebound;             /* 本槽被重新指向新对象：它对「原对象」的作用不算数 */
     Var *next;
 };
 
@@ -197,6 +200,86 @@ struct FreeSum {
     Str fn;
     int mask;                /* 第 i 位 = 第 i 个参数被无条件释放 */
     FreeSum *next;
+};
+
+/* ---- 全程序（L1）参数：都是「保守降级」的阈值，不是「不分析」的阈值 ----
+ *
+ * 超过 IPA_DEPTH / IPA_WORK 的调用点不再展开正文，而是套用**已经算到不动点的
+ * 函数摘要**（摘要本身是全程序、跨任意层数与递归的），并把这次调用涉及的槽记为
+ * 「说不准」（tainted → UB-UNAUDITED 计数）。因此这里没有「深度不够就直接放弃、
+ * 当作安全」这条路。 */
+enum IpaLim {
+    IPA_ROUNDS = 6,          /* 单个 SCC 的摘要不动点轮数上限 */
+    IPA_DEPTH = 2,           /* 调用点正文展开深度（更深的链走摘要） */
+    IPA_WORK = 400000,       /* 一次 ub_run 允许展开执行的语句数 */
+    IPA_TARGETS = 16,        /* 一次间接调用最多合并的目标函数数 */
+    IPA_BINDS = 32,          /* 一次调用最多绑定的形参个数 */
+    IPA_KEYS = 128           /* 一个函数摘要最多保留的路径条数 */
+};
+
+/* 摘要里的一条「路径 → 出口状态」。
+ * 键在被调函数里写成槽键（`p` / `p.f` / `a[0]` / `*slot` / 全局名）：
+ *   - rooti >= 0：根是第 rooti 个形参，tail 是根之后的路径（`.f`、`[0]`）；
+ *   - rooti <  0：根是全局/静态变量（整个键就是全局路径）；
+ *   - star = 1：键形如 `*p`，指「p 指向的那个槽」——传 `&x` 时对应调用方的 x；
+ *   - uncertain = 1：只能得出「可能」的结论（分支没合拢 / 槽被重新指向新对象），
+ *     应用时只把调用方对应的槽记成「说不准」，不拿它下「一定」的判断。 */
+struct SumVar {
+    Var v;                   /* 出口状态快照（v.name = 被调函数里的槽键） */
+    int rooti;
+    Str tail;
+    int star;
+    int uncertain;
+    SumVar *next;
+};
+
+/* 一个函数的可组合摘要：由 sum_mode pass 反复计算到不动点（见 ipa_build） */
+struct FnSum {
+    Func *f;
+    int idx;                 /* 函数序号（调用图数组下标） */
+    SumVar *vars;            /* 路径作用表 */
+    int nvars;
+    int ret_state;           /* 返回指针的出口状态（只保留 FREED / NULL 两类） */
+    int ret_conf;
+    int ret_has;
+    int rounds;              /* 已经算过几轮 */
+    int partial;             /* 没收敛：结论一律按「说不准」处理 */
+    int opaque;              /* 里面有查不清的被调（间接目标缺失） */
+    int thread_esc;          /* 把参数/全局的地址交给过线程入口 */
+    int called;              /* 被本程序里的某个调用点调用过（要算摘要） */
+    int ready;
+    FnSum *next;
+};
+
+/* 调用图的一条边（函数序号 → 函数序号） */
+struct CEdge {
+    int from;
+    int to;
+    CEdge *next;
+};
+
+/* 函数指针指向：owner（所在函数名，空 = 文件作用域）+ slot（槽键）→ 目标函数 */
+struct FpPt {
+    Str owner;
+    Str slot;
+    Str fn;
+    FpPt *next;
+};
+
+/* 摘要作用落到调用方时的「身份」：决定哪些作用允许（见 ipa_merge_slot） */
+enum IpaMode {
+    IPAM_OBJ = 0,            /* 按值传进去的指针副本：只有「对象没了」算数 */
+    IPAM_SLOT,               /* 传的是 &x：只有「x 的内容被写过」算数 */
+    IPAM_IND,               /* 经出参 / 解引用落到调用方的槽（`*slot`） */
+    IPAM_PATH,               /* 对象内部的字段 / 元素路径：状态整体有效 */
+    IPAM_GLOBAL              /* 全局 / 静态变量：状态整体有效 */
+};
+
+/* 调用点上「形参 → 调用方槽」的绑定：kind 0 = 按值传路径，1 = 传的是 &槽 */
+struct IpaBind {
+    int ok;
+    int kind;
+    Str key;
 };
 
 struct Ub {
@@ -220,6 +303,19 @@ struct Ub {
     int no_emit;             /* CFG 不动点迭代期间不落 Finding，收敛后统一报 */
     u8 *df_buf;              /* CFG 数据流的临时快照池（跨函数复用，不落堆） */
     int df_cap;
+    /* ---- 全程序分析（L1）---- */
+    Func **fnvec;            /* 函数序号表：序号 → Func * */
+    int nfnvec;
+    FnSum **sumvec;          /* 序号 → 该函数的摘要（与 fnvec 同长） */
+    FnSum *sums;             /* 摘要链（顺序遍历用） */
+    CEdge *edges;            /* 调用图边 */
+    FpPt *fpts;              /* 函数指针指向表 */
+    int ipawork;             /* 已经展开执行过的语句数（调用点正文展开） */
+    int ipa_cap;             /* 展开工作量上限；超限退回摘要 + 记说不准 */
+    int nipaskip;            /* 因预算/深度/递归退回摘要的调用点个数 */
+    int nopaque;             /* 效果查不清的被调个数（间接目标缺失） */
+    int nsumround;           /* 摘要不动点累计轮数 */
+    int nsumpartial;         /* 没收敛的摘要个数 */
 };
 
 /* CFG 数据流临时分配池：块内状态快照用完即弃，不占 Arena */
@@ -242,6 +338,12 @@ struct Ctx {
     int cfg_mode;            /* 1=CFG 块遍历：控制流子块由 CFG 驱动，不重复递归 */
     int in_cleanup;          /* 1=正在执行 defer/errdefer 清理块 */
     DfPool *pool;            /* 非空时状态快照从临时池分配（用完即弃） */
+    int sum_mode;            /* 1=摘要计算：不落 Finding、不展开正文、只推状态 */
+    Var *exitv;              /* 摘要模式：所有退出边的状态 join（摘要求来源） */
+    int cfg_partial;         /* 本次 CFG 没迭代到不动点（轮数/步数超限） */
+    int ret_state;           /* 摘要模式：返回指针的出口状态 */
+    int ret_conf;            /* 上者的置信度（join 降级） */
+    int ret_has;             /* 摘要模式：确实看到过返回指针的 return */
 };
 
 /* ---- 前向声明 ---- */
@@ -255,6 +357,18 @@ static Str ptr_key(Ctx *c, AstExpr *e, int allow_weak);
 static Var *pointee_root(Ctx *c, AstExpr *e);
 static Sx sx_of_expr(Ctx *c, AstExpr *e);
 static Rng rng_of_expr(Ctx *c, AstExpr *e);
+static int join_var_fields(Var *t, Var *s);
+static int ctx_param_idx(Ctx *c, Str name);
+static void taint_slot(Ctx *c, Str key, Type *t);
+static FnSum *sum_find(Ub *u, Func *f);
+static int apply_summary(Ctx *c, Func *callee, AstExpr *call, int skip_root);
+static void ipa_build(Ub *u);
+static void note_ret(Ctx *c, AstExpr *e);
+static void fp_note(Ctx *c, Str slot, Str target);
+static void ipa_opaque(Ctx *c, AstExpr *call, int taint);
+static int try_inline(Ctx *c, AstExpr *n, Str name);
+static int ub_cfg_func(Ctx *c, Func *f);
+static void join_state_val(int sa, int ca, int sb, int cb, int *so, int *co);
 
 /* ---- 字符串小工具（全部落在 Arena 上，不释放） ---- */
 
@@ -795,7 +909,8 @@ const char *ub_fix_name(int shape)
 
 /* ---- 变量表 ---- */
 
-/* 小块分配：arena 满了就退回兜底缓冲，并置 oom（结果不完整但不会崩） */
+/* 小块分配：arena 满了就退回兜底缓冲，并置 oom（结果不完整但不会崩）。
+ * 一律清零：借用方常常只填几个字段（摘要条目、调用图边都是这样）。 */
 static void *ub_alloc(Ub *u, int size)
 {
     void *p = 0;
@@ -804,12 +919,15 @@ static void *ub_alloc(Ub *u, int size)
     if (size <= 0)
         return 0;
     p = u->a->alloc(size, 8);
-    if (p)
+    if (p) {
+        memset(p, 0, (usize)size);
         return p;
+    }
     u->oom = 1;
     if (u->fb && need > 0 && u->fbp + need <= u->fbn) {
         p = u->fb + u->fbp;
         u->fbp = u->fbp + need;
+        memset(p, 0, (usize)size);
         return p;
     }
     return 0;
@@ -1102,6 +1220,9 @@ static Str slot_key(Ctx *c, AstExpr *e, int allow_weak)
 
             if (k2.s.len > 1 && k2.s.data[0] == '&')
                 return str_tail(k2, 1);      /* `*pp`：pp 指向槽 p 时，槽键是 p */
+            if (c->sum_mode && e->a && e->a->kind == AE_IDENT
+                && ctx_param_idx(c, e->a->name) >= 0)
+                return ub_cat(c->u->a, ub_s(c->u->a, "*"), e->a->name);
             return key;
         }
         return key;
@@ -1625,6 +1746,8 @@ static int deref_check(Ctx *c, AstExpr *target, AstExpr *site, int wr)
 
     if (!target)
         return 0;
+    if (c->sum_mode)
+        return 0;                    /* 摘要阶段只推状态，不判定也不记账 */
     line = site && site->line > 0 ? site->line : target->line;
     col = site && site->col > 0 ? site->col : target->col;
     snip = ub_snip(u, site, line);
@@ -1641,11 +1764,11 @@ static int deref_check(Ctx *c, AstExpr *target, AstExpr *site, int wr)
     root = pointee_root(c, target);
     if (c->no_audit == 0) {          /* 下标那条路径自己记账，别重复数 */
         u->naccess++;
-        if (root && root->state != VS_UNKNOWN)
-            u->nproven++;            /* 状态已知：这一处说得清 */
+        if (root && root->state != VS_UNKNOWN && !root->tainted)
+            u->nproven++;            /* 状态已知、且没被跨函数的「说不准」污染 */
     }
     if (u->opts.audit_unproven && c->no_audit == 0
-        && (!root || root->state == VS_UNKNOWN))
+        && (!root || root->state == VS_UNKNOWN || root->tainted))
         emit_unproven(c, site ? site : target, name, 2);
     if (root && root->state == VS_REALLOC) {
         Str msg = { (char[:]){ 0, 0 } };
@@ -2255,6 +2378,46 @@ static void ret_contract_true(Ctx *c, AstExpr *cond)
         mark_pred_nonnull(c, tv->ret_call);
 }
 
+/* 短路右式的「左式已定」前提里一定非空的变量：
+ * `a && b` 求 b 时 a 为真、`a || b` 求 b 时 a 为假（`!p` 为假就是 p 非空）。
+ * 只收非空这一侧——为空的结论留给真正的条件细化，免得把守卫冤枉成解引用。 */
+static int nonnull_chain(AstExpr *a, int truth, Str *out, int max)
+{
+    Str g = { (char[:]){ 0, 0 } };
+    int n = 0;
+
+    if (!a || max <= 0)
+        return 0;
+    if (a->kind == AE_BINARY && a->op == AST_OP_ANDAND) {
+        if (!truth)
+            return 0;                  /* 整支为真，各子式才都为真 */
+        n += nonnull_chain(a->a, 1, out + n, max - n);
+        n += nonnull_chain(a->b, 1, out + n, max - n);
+        return n;
+    }
+    if (a->kind == AE_BINARY && a->op == AST_OP_OROR) {
+        if (truth)
+            return 0;                  /* 整支为真，说不清哪边真 */
+        n += nonnull_chain(a->a, 0, out + n, max - n);
+        n += nonnull_chain(a->b, 0, out + n, max - n);
+        return n;
+    }
+    if (a->kind == AE_UNARY && a->op == AST_OP_NOT)
+        return nonnull_chain(a->a, !truth, out, max);
+    if (truth) {
+        if (nonnull_test(a, &g)) {
+            out[0] = g;
+            return 1;
+        }
+        return 0;
+    }
+    if (null_test(a, &g)) {            /* 左式为假 ⇒ 这一支非空 */
+        out[0] = g;
+        return 1;
+    }
+    return 0;
+}
+
 /* 条件为假时也成立的非 0 契约：`if (r == 0) return;`、`if (!r) return;` */
 static void ret_contract_false(Ctx *c, AstExpr *cond)
 {
@@ -2509,6 +2672,8 @@ static void chk_bin(Ctx *c, AstExpr *n)
     int hy = 0;
     Str snip = ub_snip(u, n, n->line);
 
+    if (c->sum_mode)
+        return;                        /* 摘要阶段：除零 / 溢出 / 移位都不查 */
     hx = node_const_int(u->prog, n->a, &x);
     hy = node_const_int(u->prog, n->b, &y);
     if (n->op == AST_OP_DIV || n->op == AST_OP_MOD) {
@@ -2814,6 +2979,10 @@ static void chk_index(Ctx *c, AstExpr *site, AstExpr *base, AstExpr *idx, int wr
     i64 offk = 0;
 
     c->no_audit++;
+    if (c->sum_mode) {
+        c->no_audit--;
+        return;                        /* 摘要阶段：越界与记账都不做 */
+    }
     if (deref_check(c, base, site, wr)) {
         c->no_audit--;
         return;
@@ -2888,6 +3057,12 @@ static void chk_index(Ctx *c, AstExpr *site, AstExpr *base, AstExpr *idx, int wr
                      && sx_cmp(hi, n) == -1)
                 decided = 1;
         }
+    }
+    if (!oob && root && root->tainted) {
+        /* 对象身份来自说不准的跨函数作用：这一处不能算已证明安全 */
+        if (u->opts.audit_unproven)
+            emit_unproven(c, site, bname, 1);
+        return;
     }
     if (!oob && !decided) {
         if (u->opts.audit_unproven)
@@ -3033,6 +3208,9 @@ static void chk_member(Ctx *c, AstExpr *n, int wr)
 {
     Ub *u = c->u;
 
+    if (c->sum_mode)
+        return;                        /* 摘要阶段：成员访问只推状态 */
+
     if (n->op == AST_OP_ARROW) {
         if (cast_null_ptr(n->a))
             return;                  /* `((T *)0)->m()`：self 就是 0，交给方法自己判 */
@@ -3075,6 +3253,9 @@ static int chk_ptr_arith(Ctx *c, AstExpr *n, int wr)
 
 static void chk_un(Ctx *c, AstExpr *n, int wr)
 {
+    if (c->sum_mode) {
+        return;
+    }
     if (n->op != AST_OP_DEREF) {
         return;
     }
@@ -3098,6 +3279,8 @@ static void chk_strcpy_lit(Ctx *c, AstExpr *n, const char *fn)
     Type *t = 0;
     int need = 0;
 
+    if (c->sum_mode)
+        return;                        /* 摘要阶段：字面量拷进定长数组不查 */
     if (!dst || !src || !ident_of(dst, &name) || src->kind != AE_STR)
         return;
     t = ident_type(c, name);
@@ -3149,6 +3332,8 @@ static void chk_null_args(Ctx *c, AstExpr *n, const char *fname, int mask,
     int k = 0;
     Str snip = ub_snip(u, n, n->line);
 
+    if (c->sum_mode)
+        return;                        /* 摘要阶段：参数空判都不查 */
     for (k = 0; arg; arg = arg->next) {
         if (k >= 3)
             break;
@@ -3286,6 +3471,564 @@ static void apply_free_sum(Ctx *c, AstExpr *n, Str name)
     }
 }
 
+/* ---- 全程序分析（L1）：摘要应用 ----
+ *
+ * 摘要条目在被调函数里写成槽键，调用点按「形参绑定」重命名回调用方的键：
+ *   - 形参路径 `p` / `p.f` / `p[0]`：按值传路径时，根换成实参的路径键；
+ *   - 出参 `*slot`：传 `&x` 时对应调用方的槽 x；按值传指针时对应它指向的根对象；
+ *   - 全局 / 静态路径（`g`、`g.buf`）：键原样。
+ * 作用能不能落到调用方，取决于「对象身份」是否同一个：按值传进去的指针副本被
+ * 重新赋值、置空，都不影响调用方那个变量；但 `free(副本)` 释放的是同一个对象，
+ * 所以「对象没了」这类作用（FREED / REALLOC）可以透过副本成立。
+ */
+
+/* 槽键的根与尾：`p.f[0]` → 根 `p`、尾 `.f[0]` */
+static Str path_root(Str key, Str *tail)
+{
+    int i = 0;
+    int cut = key.s.len;
+
+    *tail = sx_empty();
+    for (i = 0; i < key.s.len; i++) {
+        if (key.s.data[i] == '.' || key.s.data[i] == '[') {
+            cut = i;
+            break;
+        }
+    }
+    if (cut < key.s.len)
+        *tail = (Str){ (char[:]){ key.s.data + cut, key.s.len - cut } };
+    return (Str){ (char[:]){ key.s.data, cut } };
+}
+
+/* 在给定条目链里按名字找 */
+static Var *var_find_in(Var *list, Str name)
+{
+    Var *v = 0;
+
+    for (v = list; v; v = v->next)
+        if (str_eq(v->name, name))
+            return v;
+    return 0;
+}
+
+/* 名字是不是当前函数的形参（返回下标；-1 = 不是） */
+static int ctx_param_idx(Ctx *c, Str name)
+{
+    Sym *p = 0;
+    int i = 0;
+
+    if (!c->fn || name.s.len == 0)
+        return -1;
+    for (p = c->fn->params; p && i < IPA_BINDS; p = p->next, i++)
+        if (p->name.s.len > 0 && str_eq(p->name, name))
+            return i;
+    return -1;
+}
+
+/* 记「这一处说不准」：不改状态、不下结论，但也不许当成已证明安全 */
+static void taint_slot(Ctx *c, Str key, Type *t)
+{
+    Var *v = 0;
+
+    if (key.s.len == 0 || key.s.data[0] == '&' || key.s.data[0] == '*')
+        return;
+    v = var_get(c, key, t);
+    v->tainted = 1;
+}
+
+/* 实参 → 调用方槽的绑定（认不出形状就不绑，宁可少说不可多说） */
+static void ipa_bind(Ctx *c, AstExpr *arg, IpaBind *b)
+{
+    Str sk = sx_empty();
+
+    b->ok = 0;
+    b->kind = 0;
+    b->key = sk;
+    if (!arg)
+        return;
+    if (arg->kind == AE_UNARY && arg->op == AST_OP_ADDR && arg->a) {
+        sk = slot_key(c, arg->a, 0);
+        if (sk.s.len == 0 || sk.s.data[0] == '&' || sk.s.data[0] == '*')
+            return;
+        b->ok = 1;
+        b->kind = 1;
+        b->key = sk;
+        return;
+    }
+    sk = slot_key(c, arg, 0);
+    if (sk.s.len == 0 || sk.s.data[0] == '&' || sk.s.data[0] == '*') {
+        sk = ptr_key(c, arg, 0);      /* `p + 1` / `*pp`：退到指针值指向的键 */
+        if (sk.s.len == 0 || sk.s.data[0] == '&' || sk.s.data[0] == '*')
+            return;
+    }
+    b->ok = 1;
+    b->kind = 0;
+    b->key = sk;
+}
+
+/* 摘要条目映射到调用方的槽键；返回 0 = 套不上 */
+static int sum_key_of(Ctx *c, SumVar *e, IpaBind *b, Str *out)
+{
+    Sb *sb = 0;
+    Var *av = 0;
+
+    *out = sx_empty();
+    if (e->rooti < 0) {
+        *out = e->v.name;              /* 全局 / 静态：键原样 */
+        return 1;
+    }
+    if (!b || !b->ok || b->key.s.len == 0)
+        return 0;
+    if (e->star) {
+        if (b->kind == 1) {
+            *out = b->key;             /* 传的是 &x：`*p` 就是 x */
+            return 1;
+        }
+        av = var_resolve(c, var_find(c, b->key));
+        if (!av || av->alias.s.len > 0)
+            return 0;                  /* 说不准它指向哪个槽 */
+        *out = av->name;
+        return 1;
+    }
+    if (e->tail.s.len == 0) {
+        *out = b->key;
+        return 1;
+    }
+    sb = sb_open(c->u->a, b->key.s.len + e->tail.s.len + 8);
+    sb_s(sb, b->key);
+    sb_s(sb, e->tail);
+    *out = sb_close(sb);
+    if (key_too_deep(*out))
+        return 0;
+    return 1;
+}
+
+/* 把一条出口作用套到调用方的槽上（mode 决定哪些作用允许） */
+static void ipa_merge_slot(Ctx *c, AstExpr *site, Str key, Var *ev, int uncertain,
+                           int mode)
+{
+    Ub *u = c->u;
+    Var *av = 0;
+    int line = site ? site->line : 0;
+    int state = ev->state;
+
+    if (key.s.len == 0 || key.s.data[0] == '&' || key.s.data[0] == '*')
+        return;
+    av = var_resolve(c, var_find(c, key));
+    if (!av)
+        av = var_get(c, key, ev->type);
+    if (ev->wrote_target) {
+        if (mode == IPAM_OBJ) {
+            if (!uncertain && av->state == VS_HEAP)
+                av->state = VS_HEAP_INIT;  /* 被调写过内容：不再算「没写就读」 */
+        } else if (uncertain) {
+            taint_slot(c, av->name, av->type);
+        } else {
+            var_forget(c, av->name, av->type);
+        }
+    }
+    if (state == VS_FREED_DEFER && mode != IPAM_OBJ)
+        state = VS_FREED;              /* 出参 / 路径上的 defer：返回时就释放了 */
+    switch (state) {
+    case VS_FREED:
+    case VS_REALLOC:
+        if (uncertain) {
+            taint_slot(c, av->name, av->type);
+            return;
+        }
+        if (av->state == VS_FREED || av->state == VS_FREED_DEFER
+            || av->state == VS_REALLOC) {
+            Sb *b = sb_open(u->a, 200);
+            Str msg = sx_empty();
+            Str text = sx_empty();
+            Str code = sx_empty();
+
+            sb_s(b, av->name);
+            sb_cs(b, " 在第 ");
+            sb_i(b, av->line);
+            sb_cs(b, " 行已经释放，被调函数里还会再释放一次");
+            msg = sb_close(b);
+            text = ub_cat3(u->a, ub_s(u->a, "别把已经释放的 "), av->name,
+                           ub_s(u->a, " 再传进会释放它的函数；释放之后立刻置空"));
+            code = ub_cat3(u->a, ub_s(u->a, ""), av->name,
+                           ub_s(u->a, " = NULL;   // 释放后置空，重复释放就变成 free(NULL)"));
+            ub_emit(u, UB_DOUBLE_FREE,
+                    av->state_conf ? CONF_POSSIBLE : CONF_CERTAIN,
+                    line > 0 ? line : av->line, site ? site->col : 0,
+                    site ? ub_snip(u, site, line) : sx_empty(), msg,
+                    ub_fix(FIX_REPLACE, av->line, text, code));
+            return;
+        }
+        if (av->state == VS_NULL)
+            return;                    /* free(NULL) / realloc(NULL,n) 都合法 */
+        if (av->state == VS_UNKNOWN && !c->sum_mode) {
+            taint_slot(c, av->name, av->type);   /* 不知道它原来是不是活对象 */
+            return;
+        }
+        var_set(c, av->name, av->type, state, sx_unk(), line);
+        return;
+    case VS_NULL:
+        /* 置空不跨函数断言：调用方常靠别的字段（如 n > 0）判断这支指针
+         * 是否有效，硬说「它就是 0」会冤枉合法代码。只记一笔说不准。 */
+        if (mode == IPAM_OBJ || mode == IPAM_SLOT || mode == IPAM_IND)
+            return;                    /* 副本 / 出参副本：影响不到调用方 */
+        taint_slot(c, av->name, av->type);
+        return;
+    case VS_HEAP:
+    case VS_HEAP_ZERO:
+    case VS_HEAP_INIT:
+        if (mode != IPAM_PATH && mode != IPAM_GLOBAL)
+            return;                    /* 新块只挂在副本上：调用方的对象没变 */
+        if (uncertain) {
+            taint_slot(c, av->name, av->type);
+            return;
+        }
+        var_set(c, av->name, av->type, state, ev->size, line);
+        return;
+    default:
+        return;                        /* 出口状态未知：没有可传递的作用 */
+    }
+}
+
+/* 候选摘要之间求交集：间接调用只有「所有目标都会释放」才敢说一定 */
+static int sum_match(FnSum *s, SumVar *e)
+{
+    SumVar *x = 0;
+
+    for (x = s->vars; x; x = x->next) {
+        if (x->rooti != e->rooti || x->star != e->star || x->uncertain)
+            continue;
+        if (!str_eq(x->tail, e->tail))
+            continue;
+        if (x->v.state == VS_FREED_DEFER
+            && (e->v.state == VS_FREED || e->v.state == VS_FREED_DEFER))
+            return 1;
+        if (x->v.state == e->v.state
+            && (e->v.state == VS_FREED || e->v.state == VS_REALLOC))
+            return 1;
+    }
+    return 0;
+}
+
+/* 一个函数的摘要查表 */
+static FnSum *sum_find(Ub *u, Func *f)
+{
+    FnSum *s = 0;
+
+    for (s = u->sums; s; s = s->next)
+        if (s->f == f)
+            return s;
+    return 0;
+}
+
+/* 调用点套用一组候选摘要（nf > 1 时只保留所有目标都有的作用）。
+ * skip_root = 1：只套路径 / 全局 / 出参作用，根作用交给正文展开的回写。 */
+static int apply_summaries(Ctx *c, FnSum **fs, int nf, AstExpr *call,
+                           int skip_root)
+{
+    IpaBind bd[IPA_BINDS] = { 0 };
+    SumVar *e = 0;
+    Sym *p = 0;
+    AstExpr *arg = 0;
+    Str key = sx_empty();
+    int nb = 0;
+    int i = 0;
+    int j = 0;
+    int mode = IPAM_GLOBAL;
+    int uncertain = 0;
+    int all = 1;
+
+    if (!fs || nf <= 0 || !call || !fs[0])
+        return 0;
+    for (i = 0; i < IPA_BINDS; i++) {
+        bd[i].ok = 0;
+        bd[i].kind = 0;
+        bd[i].key = sx_empty();
+    }
+    for (p = fs[0]->f ? fs[0]->f->params : 0, arg = call->args;
+         p && arg && nb < IPA_BINDS; p = p->next, arg = arg->next, nb++)
+        ipa_bind(c, arg, &bd[nb]);
+    if (fs[0]->partial || fs[0]->opaque) {
+        for (i = 0; i < nb; i++)
+            if (bd[i].ok)
+                taint_slot(c, bd[i].key, 0);
+        return 1;
+    }
+    for (e = fs[0]->vars; e; e = e->next) {
+        if (!sum_key_of(c, e, e->rooti >= 0 && e->rooti < nb ? &bd[e->rooti] : 0,
+                        &key))
+            continue;
+        mode = IPAM_GLOBAL;
+        if (e->rooti >= 0) {
+            if (e->star)
+                mode = IPAM_IND;
+            else if (e->tail.s.len == 0) {
+                if (skip_root)
+                    continue;
+                mode = bd[e->rooti].kind == 1 ? IPAM_SLOT : IPAM_OBJ;
+            } else {
+                mode = IPAM_PATH;
+            }
+        }
+        uncertain = e->uncertain;
+        all = 1;
+        for (j = 1; j < nf; j++)
+            if (!fs[j] || !fs[j]->ready || !sum_match(fs[j], e)) {
+                all = 0;
+                break;
+            }
+        if (nf > 1 && !all)
+            uncertain = 1;                  /* 只有部分目标会释放：最多算「说不准」 */
+        ipa_merge_slot(c, call, key, &e->v, uncertain, mode);
+    }
+    /* 其它目标独有的作用：交集里没有，就把调用方对应的槽记成说不准 */
+    for (j = 1; j < nf; j++) {
+        if (!fs[j] || !fs[j]->ready)
+            continue;
+        for (e = fs[j]->vars; e; e = e->next) {
+            if (sum_match(fs[0], e))
+                continue;
+            if (!sum_key_of(c, e, e->rooti >= 0 && e->rooti < nb ? &bd[e->rooti] : 0,
+                            &key))
+                continue;
+            taint_slot(c, key, 0);
+        }
+    }
+    return 1;
+}
+
+static int apply_summary(Ctx *c, Func *callee, AstExpr *call, int skip_root)
+{
+    FnSum *one[1] = { 0 };
+
+    one[0] = sum_find(c->u, callee);
+    if (!one[0] || !one[0]->ready)
+        return 0;
+    return apply_summaries(c, one, 1, call, skip_root);
+}
+
+/* 记「这个槽里存的是函数 fn 的地址」（间接调用靠它找目标） */
+static void fp_note_at(Ub *u, Str owner, Str slot, Str target)
+{
+    FpPt *f = 0;
+
+    if (slot.s.len == 0 || target.s.len == 0)
+        return;
+    for (f = u->fpts; f; f = f->next)
+        if (str_eq(f->slot, slot) && str_eq(f->fn, target)
+            && str_eq(f->owner, owner))
+            return;
+    f = (FpPt *)ub_alloc(u, sizeof(FpPt));
+    if (!f)
+        return;
+    f->owner = owner;
+    f->slot = slot;
+    f->fn = target;
+    f->next = u->fpts;
+    u->fpts = f;
+}
+
+static void fp_note(Ctx *c, Str slot, Str target)
+{
+    fp_note_at(c->u, c->fn ? c->fn->name : sx_empty(), slot, target);
+}
+
+/* 剥掉强转 / 取地址后，这个表达式是不是某个已定义函数的名字 */
+static int func_designator(Ctx *c, AstExpr *e, Str *out)
+{
+    Func *f = 0;
+
+    while (e && e->kind == AE_CAST)
+        e = e->a;
+    if (!e)
+        return 0;
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR && e->a)
+        e = e->a;
+    if (e->kind != AE_IDENT)
+        return 0;
+    f = find_func(c->u, e->name);
+    if (!f)
+        return 0;
+    *out = f->name;
+    return 1;
+}
+
+/* 间接调用的目标集合：按函数指针槽查 fp 表（含拷贝链） */
+static int ipa_targets(Ctx *c, AstExpr *callee, Func **out, int max)
+{
+    Ub *u = c->u;
+    AstExpr *e = callee;
+    Str slot = sx_empty();
+    FpPt *f = 0;
+    Func *g = 0;
+    int n = 0;
+    int j = 0;
+
+    while (e && e->kind == AE_CAST)
+        e = e->a;
+    if (!e)
+        return 0;
+    if (e->kind == AE_UNARY && e->op == AST_OP_DEREF)
+        e = e->a;
+    slot = slot_key(c, e, 0);
+    if (slot.s.len == 0)
+        slot = ptr_key(c, e, 0);
+    if (slot.s.len > 1 && (slot.s.data[0] == '&' || slot.s.data[0] == '*'))
+        slot = str_tail(slot, 1);
+    if (slot.s.len == 0 || slot.s.data[0] == '*' || slot.s.data[0] == '&')
+        return 0;
+    for (f = u->fpts; f; f = f->next) {
+        if (!str_eq(f->slot, slot))
+            continue;
+        if (f->owner.s.len > 0 && (!c->fn || !str_eq(f->owner, c->fn->name)))
+            continue;
+        g = find_func(u, f->fn);
+        if (!g)
+            continue;
+        j = 0;
+        for (j = 0; j < n; j++)
+            if (out[j] == g)
+                break;
+        if (j < n)
+            continue;
+        if (n >= max)
+            break;
+        if (!g->body) {
+            u->nopaque++;              /* 目标只有声明：效果未建模 */
+            continue;
+        }
+        out[n++] = g;
+    }
+    return n;
+}
+
+/* 被调效果查不清：记一笔。taint=1 时还把实参标成说不准（用在裸函数指针变量
+ * 调用上）；方法糖 `s.m(x)` 只计数不污染，否则整个标准库的统计都会被冲花。 */
+static void ipa_opaque(Ctx *c, AstExpr *call, int taint)
+{
+    Ub *u = c->u;
+    AstExpr *a = 0;
+    int i = 0;
+
+    u->nopaque++;
+    if (!call || !taint)
+        return;
+    for (a = call->args; a && i < IPA_BINDS; a = a->next, i++) {
+        Str sk = slot_key(c, a, 0);
+
+        if (sk.s.len > 1 && sk.s.data[0] == '&')
+            sk = str_tail(sk, 1);
+        taint_slot(c, sk, 0);
+    }
+}
+
+/* 函数指针调用：目标按 fp 表取并集套摘要；一个都认不出来就记「查不清」 */
+static void ipa_indirect(Ctx *c, AstExpr *n)
+{
+    FnSum *fs[IPA_TARGETS] = { 0 };
+    Func *ts[IPA_TARGETS] = { 0 };
+    AstExpr *ce = n ? n->a : 0;
+    int bare = 0;
+    int nt = 0;
+    int i = 0;
+    int expanded = 0;
+
+    if (!ce)
+        return;
+    nt = ipa_targets(c, ce, ts, IPA_TARGETS);
+    while (ce && ce->kind == AE_CAST)
+        ce = ce->a;
+    if (ce->kind == AE_UNARY && ce->op == AST_OP_DEREF && ce->a)
+        ce = ce->a;
+    while (ce && ce->kind == AE_CAST)
+        ce = ce->a;
+    /* 被调是个变量 / 字段而不是成员调用糖：这一处确实说不准，实参要标记 */
+    bare = ce->kind == AE_IDENT || (ce->kind == AE_UNARY && ce->op == AST_OP_DEREF);
+    if (nt <= 0) {
+        ipa_opaque(c, n, bare ? 1 : 0);
+        return;
+    }
+    for (i = 0; i < nt; i++) {
+        if (!c->sum_mode && try_inline(c, n, ts[i]->name))
+            expanded = 1;
+        fs[i] = sum_find(c->u, ts[i]);
+        if (!fs[i]) {
+            ipa_opaque(c, n, bare ? 1 : 0);
+            return;
+        }
+    }
+    apply_summaries(c, fs, nt, n, expanded ? 1 : 0);
+}
+
+/* 摘要模式：记下 return 出来的指针状态（只保留「已释放 / 恒为空」两类结论） */
+static void note_ret(Ctx *c, AstExpr *e)
+{
+    Ub *u = c->u;
+    Var *r = 0;
+    int st = VS_UNKNOWN;
+    int conf = 0;
+    int ns = 0;
+    int nc = 0;
+
+    if (!e || !u || !c->sum_mode)
+        return;
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR)
+        return;                        /* 返回栈地址：UB-ESCAPE 那条已经管 */
+    if (is_nullish(c, e)) {
+        st = VS_NULL;
+    } else {
+        r = pointee_root(c, e);
+        if (!r)
+            return;
+        if (r->state == VS_FREED || r->state == VS_FREED_DEFER)
+            st = VS_FREED;
+        else if (r->state == VS_REALLOC)
+            st = VS_REALLOC;
+        else if (r->state == VS_NULL)
+            st = VS_NULL;
+        else
+            return;                    /* 活着 / 不知道：不下结论 */
+        conf = r->state_conf;
+    }
+    if (!c->ret_has) {
+        c->ret_state = st;
+        c->ret_conf = conf;
+        c->ret_has = 1;
+        return;
+    }
+    join_state_val(c->ret_state, c->ret_conf, st, conf, &ns, &nc);
+    c->ret_state = ns;
+    c->ret_conf = nc;
+}
+
+/* `r = f(...)`：被调返回的是已释放 / 恒空的指针，接住它的那一格要记下来 */
+static void ipa_ret_apply(Ctx *c, AstExpr *call, Str key)
+{
+    Ub *u = c->u;
+    Func *f = 0;
+    FnSum *s = 0;
+    Type *t = 0;
+
+    if (!call || call->kind != AE_CALL || !call->a || call->a->kind != AE_IDENT
+        || key.s.len == 0 || key.s.data[0] == '&')
+        return;
+    f = find_func(u, call->a->name);
+    if (!f || !f->body)
+        return;
+    s = sum_find(u, f);
+    if (!s || !s->ready || !s->ret_has)
+        return;
+    t = ident_type(c, key);
+    if (s->partial || s->ret_conf) {
+        taint_slot(c, key, t);
+        return;
+    }
+    if (s->ret_state == VS_FREED || s->ret_state == VS_REALLOC)
+        var_set(c, key, t, VS_FREED, sx_unk(), call->line);
+    else if (s->ret_state == VS_NULL)
+        taint_slot(c, key, t);         /* 「恒返回空」也只记说不准，不硬断言 */
+}
+
 static Func *find_func(Ub *u, Str name)
 {
     Func *f = 0;
@@ -3344,27 +4087,56 @@ static int body_size(AstStmt *s, int limit)
 }
 
 /* 跨函数分析：把被调函数的函数体放到**当前上下文**里再走一遍（带实参状态），
- * 然后把「哪些实参被释放」写回调用方。变量表是新建的，父子各一份，互不污染；
- * 深度 4、递归直接停（on_stack）。这样两层以上的传递也能追：drop2 → drop1。 */
+ * 然后把「哪些实参被释放」写回调用方。变量表是新建的，父子各一份，互不污染。
+ * 这里的限制只有两条，都是「工作量」而不是「深度 / 语句数」：
+ *   - 递归 / 互递归不展开正文（展开下去不收敛），改由摘要的不动点处理；
+ *   - 累计展开的语句数超过 IPA_WORK 就停止展开，调用点退回摘要 + 记说不准。
+ * 深度 IPA_DEPTH 只是防止嵌套展开把状态表撑得太深；正文展开只负责「根」作用，
+ * 字段 / 元素 / 出参 / 全局这些跨函数作用由摘要补齐（见 apply_summary）。 */
 static int try_inline(Ctx *c, AstExpr *n, Str name)
 {
     Ub *u = c->u;
-    Func *callee = find_func(u, name);
-    Ctx sub = (Ctx){ u, callee, 0, 0, 0, c->depth + 1, c->inline_budget, c,
-                     0, 0, 0 };
+    Func *callee = 0;
+    Ctx sub = { 0 };
     Sym *p = 0;
-    AstExpr *arg = n->args;
+    AstExpr *arg = 0;
+    Var *gv = 0;
+    int nst = 0;
 
+    if (!n->a || n->a->kind != AE_IDENT || c->sum_mode)
+        return 0;
+    callee = find_func(u, name);
     if (!callee || !callee->body)
         return 0;
-    if (c->depth >= 3)
+    /* 递归 / 互递归：摘要里已经算过它的出口作用，正文不再展开 */
+    if (on_stack(c, callee)) {
+        u->nipaskip++;
         return 0;
-    if (c->inline_budget <= 0)
-        return 0;                    /* 防组合爆炸：一次函数分析里展开次数有上限 */
-    if (on_stack(c, callee))
-        return 0;                    /* 递归：不再展开 */
-    if (body_size(callee->body, 48) >= 48)
-        return 0;                    /* 大函数不展开：调用点太多会指数爆炸 */
+    }
+    {
+        FnSum *cs = sum_find(u, callee);
+        SumVar *ce = 0;
+
+        /* 释放作用挂在参数路径（`s.p` / `*slot`）上时，内联的逐参数回写覆盖不到，
+         * 交给摘要去套——摘要是按「实参形状」落的，位置和名字都对得上 */
+        for (ce = cs ? cs->vars : 0; ce; ce = ce->next)
+            if (ce->rooti >= 0 && (ce->star || ce->tail.s.len > 0)
+                && (ce->v.state == VS_FREED || ce->v.state == VS_REALLOC)) {
+                u->nipaskip++;
+                return 0;
+            }
+    }
+    nst = body_size(callee->body, IPA_WORK);
+    if (c->depth >= IPA_DEPTH || nst >= c->inline_budget
+        || u->ipawork + nst > u->ipa_cap) {
+        u->nipaskip++;                 /* 预算用尽：这一处只能靠摘要 */
+        return 0;
+    }
+    /* 展开出来的状态（子 ctx 的 Var）挂在同一个临时池上：展开完就用不着了，
+     * 池一旦回卷就回收，不占 Arena——大函数里调用点多的时候这点很关键 */
+    sub = (Ctx){ u, callee, 0, 0, 0, c->depth + 1, c->inline_budget - nst, c,
+                 0, 0, c->pool, 0, 0, 0, 0, 0, 0 };
+    arg = n->args;
     for (p = callee->params; p && arg; p = p->next, arg = arg->next) {
         Var *sp = var_get(&sub, p->name, p->type);
         Str an = { (char[:]){ 0, 0 } };
@@ -3382,6 +4154,7 @@ static int try_inline(Ctx *c, AstExpr *n, Str name)
                 sp->state = av->state;
                 sp->size = av->size;
                 sp->line = av->line;
+                sp->tainted = av->tainted;   /* 调用方已经说不准：别假装知道 */
                 if (!sp->type)
                     sp->type = av->type;
             }
@@ -3394,8 +4167,8 @@ static int try_inline(Ctx *c, AstExpr *n, Str name)
             sp->state = VS_NULL;
         }
     }
-    c->inline_budget--;
-    sub.inline_budget = c->inline_budget;
+    u->ipawork += nst;
+    c->inline_budget -= nst;
     ub_stmt(&sub, callee->body);
     /* 回写 2：`f(&x)` 里被调函数写过 `*p` ⇒ x 的内容变了，状态作废 */
     for (p = callee->params, arg = n->args; p && arg; p = p->next, arg = arg->next) {
@@ -3413,8 +4186,35 @@ static int try_inline(Ctx *c, AstExpr *n, Str name)
         if (!ident_of(arg, &an))
             continue;
         sv = var_find(&sub, p->name);
-        if (sv && sv->state == VS_FREED)
-            var_set(c, an, ident_type(c, an), VS_FREED, sx_unk(), n->line);
+        if (!sv)
+            continue;
+        if (sv->rebound) {
+            /* 副本被重新指向过：它对「原对象」做了什么说不准，只能记一笔 */
+            taint_slot(c, an, ident_type(c, an));
+            continue;
+        }
+        if (sv->tainted)
+            taint_slot(c, an, ident_type(c, an));
+        if (sv->state == VS_FREED || sv->state == VS_REALLOC)
+            var_set(c, an, ident_type(c, an), sv->state, sx_unk(), n->line);
+    }
+    /* 回写 3：被调函数动过的全局 / 静态（父子共用同一份存储，作用直接并回来） */
+    for (gv = sub.vars; gv; gv = gv->next) {
+        Str root = sx_empty();
+        Str tail = sx_empty();
+        int mode = IPAM_GLOBAL;
+
+        if (gv->name.s.len == 0 || gv->name.s.data[0] == '&'
+            || gv->name.s.data[0] == '*')
+            continue;
+        root = path_root(gv->name, &tail);
+        if (root.s.len == 0 || !prog_find(u->prog, root, SYM_GLOBAL))
+            continue;
+        if (parse_local_find(u->prog, callee, root))
+            continue;                /* 同名局部变量遮蔽了全局：不算 */
+        (void)tail;
+        mode = gv->name.s.len > root.s.len ? IPAM_PATH : IPAM_GLOBAL;
+        ipa_merge_slot(c, n, gv->name, gv, gv->tainted || gv->state_conf, mode);
     }
     return 1;
 }
@@ -3431,6 +4231,8 @@ static void chk_buf_len(Ctx *c, AstExpr *call, AstExpr *dst, AstExpr *len,
     Str name = sx_empty();
     Str snip = ub_snip(u, call, call->line);
 
+    if (c->sum_mode)
+        return;                        /* 摘要阶段：拷贝长度越界不查 */
     if (!dst || !len)
         return;
     t = expr_type(c, dst);
@@ -3484,6 +4286,14 @@ static void chk_buf_len(Ctx *c, AstExpr *call, AstExpr *dst, AstExpr *len,
     }
 }
 
+/* chk_call 里手写建模的库函数：别当「说不清的函数指针」去污染实参 */
+static int chk_builtin_name(Str n)
+{
+    return str_is(n, "free") || str_is(n, "memcpy") || str_is(n, "memmove")
+        || str_is(n, "memset") || str_is(n, "strcpy") || str_is(n, "strcat")
+        || str_is(n, "strncpy") || is_thread_entry_api(n);
+}
+
 static void chk_call(Ctx *c, AstExpr *n)
 {
     Ub *u = c->u;
@@ -3491,12 +4301,33 @@ static void chk_call(Ctx *c, AstExpr *n)
     Str name = { (char[:]){ 0, 0 } };
     Str snip = ub_snip(u, n, n->line);
 
-    if (!n->a || n->a->kind != AE_IDENT)
+    if (!n->a)
         return;
+    if (n->a->kind != AE_IDENT) {
+        ipa_indirect(c, n);            /* `(*fp)(x)` / `t->cb(x)`：按目标集合套摘要 */
+        return;
+    }
     name = n->a->name;
-    /* 能展开就精确地走一遍函数体；展开不了才退回「释放了哪几个参数」的摘要 */
-    if (!try_inline(c, n, name))
-        apply_free_sum(c, n, name);
+    if (!chk_builtin_name(name)) {
+        Func *cf = find_func(u, name);
+
+        if (cf && cf->body) {
+            /* 有正文：能展开就精确走一遍（根作用靠回写），走不了就套摘要。
+             * 展开成功时也套一次摘要，但只补路径 / 全局 / 出参这些正文没覆盖的。 */
+            int inlined = c->sum_mode ? 0 : try_inline(c, n, name);
+
+            /* 展开成功时正文 + 回写已经把所有作用都落回了调用方，再套一遍摘要
+             * 会把「已经释放」当成「又要释放」，凭空多报一条重复释放 */
+            if (!inlined) {
+                if (!apply_summary(c, cf, n, 0))
+                    apply_free_sum(c, n, name); /* 没摘要可套：退回「释放了哪几个参数」 */
+            }
+        } else if (cf) {
+            u->nopaque++;              /* 只有声明（库函数 / 跨模块）：效果未建模 */
+        } else {
+            ipa_indirect(c, n);        /* 名字其实是函数指针变量：查目标表 */
+        }
+    }
     if (str_is(name, "free")) {
         Var *v = 0;
 
@@ -3530,7 +4361,9 @@ static void chk_call(Ctx *c, AstExpr *n)
                 return;              /* 说不清释放的是哪个对象：不记 */
             name = key;
         }
-        v = pointee_root(c, arg);
+        v = var_find(c, name);
+        if (!v && !str_has(name, ".") && !str_has(name, "["))
+            v = pointee_root(c, arg);
         if (v && v->state == VS_FREED_DEFER && c->in_cleanup) {
             /* 清理块里执行的就是排队的那次 free：真正释放掉，不再报重复 */
             var_set(c, v->name, v->type, VS_FREED, sx_unk(), n->line);
@@ -3602,8 +4435,14 @@ static void chk_call(Ctx *c, AstExpr *n)
             if (inner->kind != AE_IDENT || !ident_of(inner, &gname))
                 continue;
             if (!prog_find(u->prog, gname, SYM_GLOBAL)) {
+                /* 线程入口函数本身就是拿来传的（`pthread_create(&t, 0, worker, …)`）：
+                 * 它是代码不是共享可写数据，别当竞争报 */
+                Var *lv = 0;
+
+                if (find_func(u, gname))
+                    continue;
                 /* 局部变量：地址交给两个线程就是共享可写状态（堆块同理） */
-                Var *lv = var_resolve(c, var_find(c, gname));
+                lv = var_resolve(c, var_find(c, gname));
 
                 if (lv) {
                     lv->thread_uses++;
@@ -3849,12 +4688,20 @@ static int is_alias_rhs(Ctx *c, AstExpr *e)
 /* `槽 = 指针`：记下这个槽指向哪块（别名 + 偏移 + 继承状态） */
 static void slot_alias(Ctx *c, Str key, AstExpr *rhs, Type *type)
 {
-    Var *d = var_get(c, key, type);
+    Var *d = 0;
     Str pk = ptr_key(c, rhs, 0);
     Sx off = ptr_off(c, rhs);
     Var *s = 0;
     i64 offk = 0;
 
+    /* 出参 / 解引用出来的槽（`*slot = …`）：内容没法用别名链表示。
+     * 若在这里挂别名，`var_resolve` 会顺链追到源对象上，连「这一格被写过」
+     * 都记到源对象去，摘要里就漏掉这一格（跨函数出参写回会失效）。 */
+    if (key.s.len > 0 && key.s.data[0] == '*') {
+        var_forget(c, key, type);
+        return;
+    }
+    d = var_get(c, key, type);
     d->has_val = 0;
     d->rng = rng_none();
     if (pk.s.len == 0) {
@@ -3918,6 +4765,7 @@ static void ub_assign(Ctx *c, AstExpr *n)
             v->state_conf = 0;
             v->has_val = 0;
             v->rng = rng_none();
+            ipa_ret_apply(c, call_of(n->b), key);   /* 返回已释放/恒空的指针：接住就记 */
         } else if (n->op == AST_OP_ASSIGN && is_alias_rhs(c, n->b)) {
             if (n->b->kind == AE_MEMBER || n->b->kind == AE_INDEX) {
                 /* `q = obj.f` / `q = a[i]`：这是「读出一个值」，要做快照，
@@ -3996,6 +4844,24 @@ static void ub_assign(Ctx *c, AstExpr *n)
                 obj->state = VS_HEAP_INIT;
         }
     }
+    /* 形参这一格被重新指向别的对象（含置空）：摘要里它对「原对象」的作用要
+     * 降级成说不准 —— 不然 `free(p); p = 0;` 之后调用方会被当成安全。
+     * 只对「根就是形参」的槽（p）做；字段 / 元素路径（p.f、p[i]）的清空写
+     * 不算重新指向，NULL/堆状态照样能带回调用方。 */
+    if (key.s.len > 0 && key.s.data[0] != '*' && key.s.data[0] != '&'
+        && !str_has(key, ".") && !str_has(key, "[")
+        && ctx_param_idx(c, key) >= 0) {
+        Var *rv = var_get(c, key, lt);
+
+        rv->rebound = 1;
+    }
+    /* `fn = d1;`：函数指针赋值，记「槽 → 目标」，间接调用按目标集合套摘要 */
+    {
+        Str tgt = sx_empty();
+
+        if (key.s.len > 0 && key.s.data[0] != '&' && func_designator(c, n->b, &tgt))
+            fp_note(c, key, tgt);
+    }
     ub_expr(c, lhs, 1);
     ub_expr(c, n->b, 0);
 }
@@ -4071,10 +4937,17 @@ static void ub_expr(Ctx *c, AstExpr *n, int wr)
 
         chk_bin(c, n);
         ub_expr(c, n->a, 0);
-        if (n->op == AST_OP_OROR && null_test(n->a, &guard))
-            mark_nonnull(c, guard);  /* `!p || p->f`：右边 p 一定非空 */
-        else if (n->op == AST_OP_ANDAND && nonnull_test(n->a, &guard))
-            mark_nonnull(c, guard);  /* `p && p->f`：右边 p 一定非空 */
+        if (n->op == AST_OP_OROR || n->op == AST_OP_ANDAND) {
+            Str gn[8] = { 0 };
+            int ng = nonnull_chain(n->a, n->op == AST_OP_ANDAND ? 1 : 0, gn, 8);
+            int gi = 0;
+
+            /* `!p || p->f` / `p && p->f`（含 `!a || !b || b->f` 这类链）：
+             * 右式只在左式已定的时候求值，把「一定非空」先记上 */
+            for (gi = 0; gi < ng; gi++)
+                mark_nonnull(c, gn[gi]);
+        }
+        (void)guard;
         ub_expr(c, n->b, 0);
         break;
     }
@@ -4171,6 +5044,8 @@ static void chk_string_init(Ctx *c, Sym *y, AstExpr *in)
     Ub *u = c->u;
     Type *t = y->type;
 
+    if (c->sum_mode)
+        return;                        /* 摘要阶段：字符串初始化越界不查 */
     if (!t || t->kind != TY_ARRAY || !t->n_known || t->n_elem < 0 || !in)
         return;
     if (in->kind != AE_STR)
@@ -4253,7 +5128,7 @@ static void ub_decl_chain(Ctx *c, AstDecl *d)
                 v->state = zeroed ? VS_HEAP_ZERO : VS_HEAP;
                 v->size = size;
                 v->line = y->line;
-            } else if (is_nullish(c, init)) {
+            } else if (is_nullish(c, init) && y->type && y->type->kind == TY_PTR) {
                 v->state = VS_NULL;
                 v->size = sx_unk();
                 v->line = y->line;
@@ -4262,6 +5137,7 @@ static void ub_decl_chain(Ctx *c, AstDecl *d)
                 v->state = VS_UNKNOWN;
                 v->size = sx_unk();
                 v->line = y->line;
+                ipa_ret_apply(c, call_of(init), y->name);  /* 返回已释放/恒空的指针 */
             } else if (is_alias_rhs(c, init)) {
                 slot_alias(c, y->name, init, y->type);   /* `q = p` / `q = p+1` / `q = &x` */
             } else {
@@ -4294,6 +5170,10 @@ static void chk_return(Ctx *c, AstStmt *s)
 
     if (!e)
         return;
+    if (c->sum_mode) {
+        note_ret(c, e);                /* 摘要阶段：只记返回指针的状态，不查逃逸 */
+        return;
+    }
     if (e->kind == AE_UNARY && e->op == AST_OP_ADDR && ident_of(e->a, &name)) {
         escape = 1;
     } else if (e->kind == AE_IDENT && ident_of(e, &name)) {
@@ -4682,6 +5562,15 @@ static int join_var_fields(Var *t, Var *s)
         t->type = s->type;
         chg = 1;
     }
+    /* 这两条只会单向变脏：任何一条入边说不准 / 被重新指向，合起来就说不准 */
+    if (s->tainted && !t->tainted) {
+        t->tainted = 1;
+        chg = 1;
+    }
+    if (s->rebound && !t->rebound) {
+        t->rebound = 1;
+        chg = 1;
+    }
     return chg;
 }
 
@@ -5044,8 +5933,14 @@ static int ub_cfg_func(Ctx *c, Func *f)
                 Var *es = out;
                 int mark = 0;
 
-                if (!to || to->is_exit || !to->reachable)
+                if (!to || !to->reachable)
                     continue;
+                if (to->is_exit) {
+                    /* 摘要模式：退出边的状态合起来就是摘要的求值来源 */
+                    if (c->sum_mode)
+                        join_state_into(u, &c->exitv, es);
+                    continue;
+                }
                 if (!seen[to->id]) {
                     seen[to->id] = 1;
                     dirty[to->id] = 1;
@@ -5077,6 +5972,7 @@ static int ub_cfg_func(Ctx *c, Func *f)
     if (steps >= 12000 || rounds >= 64) {
         int k = 0;
 
+        c->cfg_partial = 1;            /* 摘要阶段：这一份摘要不能当已证明用 */
         for (k = 0; k < nb; k++) {
             Var *v = 0;
 
@@ -5097,6 +5993,14 @@ static int ub_cfg_func(Ctx *c, Func *f)
     u->no_emit = 0;
     u->naccess = saved_access;
     u->nproven = saved_proven;
+    if (c->sum_mode) {
+        /* 摘要只求状态：收尾那遍（落 Finding + 记访问账）跳过 */
+        c->pool = 0;
+        c->cfg_mode = 0;
+        c->in_cleanup = 0;
+        c->vars = 0;
+        return 1;
+    }
     for (i = 0; i < nb; i++) {
         CfgBlock *b = cfg_block_at(g, i);
 
@@ -5118,7 +6022,7 @@ static int ub_cfg_func(Ctx *c, Func *f)
 
 static void ub_func(Ub *u, Func *f)
 {
-    Ctx ctx = { u, f, 0, 0, 0, 0, 200, 0, 0, 0, 0 };
+    Ctx ctx = { u, f, 0, 0, 0, 0, IPA_WORK, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     Ctx *c = &ctx;
     Sym *p = f->params;
     Var *v = 0;
@@ -5129,6 +6033,418 @@ static void ub_func(Ub *u, Func *f)
     }
     if (!ub_cfg_func(c, f))
         ub_stmt(c, f->body);
+}
+
+/* ---- 全程序分析（L1）：摘要计算与不动点 ----
+ *
+ * 三步：
+ *   1) 建调用图。直接调用按名字连边；函数指针按「槽 → 目标」表补边（建图阶段
+ *      认 `fn = d1;` 与全局初始化这类静态形状，分析阶段再动态记赋值），
+ *      目标集合在调用点求并集。
+ *   2) Tarjan 按 SCC 逆拓扑迭代摘要：出边指向的函数一定已经算完，所以无环
+ *      函数一遍就收敛；只有环（自递归 / 互递归）成员反复算，最多 IPA_ROUNDS
+ *      轮，没收敛的整环标 partial —— 调用点套用时一律按「说不准」处理。
+ *   3) 摘要 = sum_mode 跑一遍 CFG 数据流（只推状态、不落 Finding、嵌套调用
+ *      不展开正文），把**所有退出边** join 出来的状态按「根是形参 / 根是全局 /
+ *      出参 `*slot` / 字段与元素路径」收进路径表，另记返回指针的状态。
+ * 边界：只给「本文件里有正文、且确实被调用过」的函数算摘要；只有声明的外部
+ *      函数与认不出目标的间接调用记入 nopaque，相关实参标成说不准。
+ */
+
+/* Tarjan 的临时状态（只活在这次建图里） */
+struct Tj {
+    int *idx;
+    int *low;
+    int *on;
+    int *stk;
+    int sp;
+    int counter;
+};
+
+/* 把出口状态里「调用方看得见」的槽收进摘要；返回 1 = 摘要有变化 */
+static int sum_harvest(Ub *u, Ctx *c, Func *f, FnSum *s)
+{
+    Var *ex = c->exitv ? c->exitv : c->vars;
+    Var *pv = 0;
+    Var *v = 0;
+    Var *nv = 0;
+    Sym *pp = 0;
+    SumVar *e = 0;
+    int rebind[IPA_BINDS] = { 0 };
+    Str root = sx_empty();
+    Str tail = sx_empty();
+    int nbind = 0;
+    int chg = 0;
+    int star = 0;
+    int rooti = 0;
+    int uncertain = 0;
+    int i = 0;
+
+    if (!ex)
+        return 0;
+    for (i = 0; i < IPA_BINDS; i++)
+        rebind[i] = 0;
+    for (pp = f->params; pp && nbind < IPA_BINDS; pp = pp->next, nbind++) {
+        pv = var_find_in(ex, pp->name);
+        rebind[nbind] = (pv && pv->rebound) ? 1 : 0;
+    }
+    for (v = ex; v; v = v->next) {
+        Str key = v->name;
+
+        star = 0;
+        uncertain = 0;
+        if (key.s.len == 0 || key.s.data[0] == '&')
+            continue;
+        if (key.s.data[0] == '*') {
+            star = 1;
+            key = str_tail(key, 1);
+        }
+        root = path_root(key, &tail);
+        if (root.s.len == 0)
+            continue;
+        rooti = ctx_param_idx(c, root);
+        if (rooti < 0) {
+            if (star || tail.s.len > 0)
+                continue;              /* 局部的内部路径与调用方无关 */
+            if (!prog_find(u->prog, root, SYM_GLOBAL)
+                || parse_local_find(u->prog, f, root))
+                continue;              /* 不是全局，或被局部遮蔽 */
+        } else if (rebind[rooti] || v->rebound) {
+            uncertain = 1;                  /* 副本被重新指向：对原对象的作用不算数 */
+        }
+        if (v->state_conf || v->tainted)
+            uncertain = 1;                  /* 出口只有「可能」：降级为说不准 */
+        if (v->state == VS_UNKNOWN && !v->wrote_target)
+            continue;                  /* 什么都没做：不占摘要的位置 */
+        for (e = s->vars; e; e = e->next)
+            if (e->rooti == rooti && e->star == star && str_eq(e->v.name, v->name))
+                break;
+        if (!e) {
+            if (s->nvars >= IPA_KEYS || u->oom)
+                continue;
+            e = (SumVar *)ub_alloc(u, sizeof(SumVar));
+            if (!e)
+                continue;
+            e->v = *v;
+            e->v.next = 0;
+            e->rooti = rooti;
+            e->tail = tail;
+            e->star = star;
+            e->uncertain = uncertain;
+            e->next = s->vars;
+            s->vars = e;
+            s->nvars++;
+            chg = 1;
+            continue;
+        }
+        if (join_var_fields(&e->v, v))
+            chg = 1;
+        if (uncertain && !e->uncertain) {
+            e->uncertain = 1;
+            chg = 1;
+        }
+    }
+    if (c->ret_has) {
+        int ns = 0;
+        int nc = 0;
+
+        join_state_val(s->ret_state, s->ret_conf, c->ret_state, c->ret_conf,
+                       &ns, &nc);
+        if (ns != s->ret_state || nc != s->ret_conf || !s->ret_has)
+            chg = 1;
+        s->ret_state = ns;
+        s->ret_conf = nc;
+        if (!s->ret_has) {
+            s->ret_has = 1;
+            chg = 1;
+        }
+    }
+    (void)nv;
+    return chg;
+}
+
+/* 算一遍某个函数的摘要（sum_mode：只求状态，不落 Finding）；返回 1 = 有变化 */
+static int compute_summary(Ub *u, Func *f, FnSum *s)
+{
+    Ctx ctx = { 0 };
+    Ctx *c = &ctx;
+    Sym *p = 0;
+    Var *v = 0;
+    int saved_access = 0;
+    int saved_proven = 0;
+    int saved_noemit = 0;
+
+    if (!f || !f->body || !s)
+        return 0;
+    if (u->oom) {
+        s->partial = 1;
+        return 0;
+    }
+    ctx = (Ctx){ u, f, 0, 0, 0, 0, IPA_WORK, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 };
+    for (p = f->params; p; p = p->next) {
+        v = var_get(c, p->name, p->type);
+        v->is_static = 0;
+        v->state = VS_UNKNOWN;
+        v->state_conf = 0;
+    }
+    saved_access = u->naccess;
+    saved_proven = u->nproven;
+    saved_noemit = u->no_emit;
+    u->no_emit = 1;                    /* 摘要阶段一条 Finding 都不落 */
+    if (!ub_cfg_func(c, f))
+        ub_stmt(c, f->body);           /* 建图失败：退回顺序遍历，出口状态取末尾 */
+    u->no_emit = saved_noemit;
+    u->naccess = saved_access;
+    u->nproven = saved_proven;
+    if (c->cfg_partial)
+        s->partial = 1;
+    s->ready = 1;
+    s->rounds++;
+    return sum_harvest(u, c, f, s);
+}
+
+static int fn_index(Ub *u, Func *f)
+{
+    int i = 0;
+
+    for (i = 0; i < u->nfnvec; i++)
+        if (u->fnvec[i] == f)
+            return i;
+    return -1;
+}
+
+static void mark_called(Ub *u, int to)
+{
+    if (to >= 0 && to < u->nfnvec && u->sumvec[to])
+        u->sumvec[to]->called = 1;
+}
+
+static void cg_edge(Ub *u, int from, int to)
+{
+    CEdge *e = 0;
+
+    if (from < 0 || from >= u->nfnvec || to < 0 || to >= u->nfnvec)
+        return;
+    e = (CEdge *)ub_alloc(u, sizeof(CEdge));
+    if (!e)
+        return;
+    e->from = from;
+    e->to = to;
+    e->next = u->edges;
+    u->edges = e;
+}
+
+/* `void (*h)(char *) = d1;` 这类静态可定的函数指针赋值 */
+static void cg_fp_init(Ub *u, Str owner, Str slot, AstExpr *rhs)
+{
+    AstExpr *e = rhs;
+
+    if (slot.s.len == 0)
+        return;
+    while (e && e->kind == AE_CAST)
+        e = e->a;
+    if (e && e->kind == AE_UNARY && e->op == AST_OP_ADDR && e->a)
+        e = e->a;
+    if (!e || e->kind != AE_IDENT)
+        return;
+    if (!find_func(u, e->name))
+        return;
+    fp_note_at(u, owner, slot, e->name);
+    mark_called(u, fn_index(u, find_func(u, e->name)));
+}
+
+static void cg_fp_edge(Ub *u, int from, AstExpr *lhs, AstExpr *rhs)
+{
+    Str owner = sx_empty();
+
+    if (!lhs || lhs->kind != AE_IDENT)
+        return;                        /* 只认「裸变量名 = 函数名」 */
+    if (from >= 0 && from < u->nfnvec && u->fnvec[from])
+        owner = u->fnvec[from]->name;
+    cg_fp_init(u, owner, lhs->name, rhs);
+}
+
+static void cg_expr(Ub *u, int from, AstExpr *n)
+{
+    AstExpr *p = 0;
+    Func *g = 0;
+
+    for (p = n; p; p = p->next) {
+        if (p->kind == AE_CALL && p->a && p->a->kind == AE_IDENT) {
+            g = find_func(u, p->a->name);
+            if (g && g->body)
+                cg_edge(u, from, fn_index(u, g));
+            if (g)
+                mark_called(u, fn_index(u, g));
+        }
+        if (p->kind == AE_ASSIGN)
+            cg_fp_edge(u, from, p->a, p->b);
+        cg_expr(u, from, p->a);
+        cg_expr(u, from, p->b);
+        cg_expr(u, from, p->c);
+        cg_expr(u, from, p->args);
+    }
+}
+
+static void cg_stmt(Ub *u, int from, AstStmt *s)
+{
+    AstStmt *p = 0;
+    AstDecl *d = 0;
+
+    for (p = s; p; p = p->next) {
+        cg_expr(u, from, p->expr);
+        cg_expr(u, from, p->expr2);
+        cg_expr(u, from, p->exprs);
+        cg_stmt(u, from, p->body);
+        cg_stmt(u, from, p->els);
+        cg_stmt(u, from, p->init);
+        cg_stmt(u, from, p->step);
+        for (d = p->decls; d; d = d->next)
+            cg_expr(u, from, d->init);
+    }
+}
+
+static int has_self(Ub *u, int v)
+{
+    CEdge *e = 0;
+
+    for (e = u->edges; e; e = e->next)
+        if (e->from == v && e->to == v)
+            return 1;
+    return 0;
+}
+
+/* 把一个 SCC 的摘要迭代到不动点；收敛不了就整环标 partial（保守） */
+static void sum_scc(Ub *u, Tj *t, int beg)
+{
+    FnSum *s = 0;
+    int chg = 1;
+    int k = 0;
+    int rounds = 0;
+
+    if (t->sp - beg == 1) {
+        s = u->sumvec[t->stk[beg]];
+        /* 无环：出边指向的函数已经算完，自身 CFG 也已经收敛，一遍就够 */
+        if (s && s->called && s->f && s->f->body && !has_self(u, t->stk[beg])) {
+            compute_summary(u, s->f, s);
+            return;
+        }
+    }
+    for (rounds = 0; rounds < IPA_ROUNDS; rounds++) {
+        chg = 0;
+        for (k = beg; k < t->sp; k++) {
+            s = u->sumvec[t->stk[k]];
+            if (s && s->called && s->f && s->f->body)
+                chg |= compute_summary(u, s->f, s);
+        }
+        u->nsumround++;
+        if (!chg || u->oom)
+            break;
+    }
+    /* 环上的函数：就算这一轮「没变化」，也可能是互递归从空摘要收敛出来的假稳定
+     * （两边都还没学到东西）。对环外调用一律只当「说不准」，绝不当作已证明。 */
+    for (k = beg; k < t->sp; k++) {
+        s = u->sumvec[t->stk[k]];
+        if (s && s->called) {
+            if (!s->partial)
+                u->nsumpartial++;
+            s->partial = 1;
+        }
+    }
+}
+
+static void tj_visit(Ub *u, Tj *t, int v)
+{
+    CEdge *e = 0;
+    FnSum *s = 0;
+    int beg = 0;
+    int k = 0;
+
+    t->idx[v] = t->counter;
+    t->low[v] = t->counter;
+    t->counter++;
+    if (t->sp < u->nfnvec) {
+        t->stk[t->sp] = v;
+        t->sp++;
+    }
+    t->on[v] = 1;
+    for (e = u->edges; e; e = e->next) {
+        int w = e->to;
+
+        if (e->from != v || w < 0 || w >= u->nfnvec)
+            continue;
+        if (t->idx[w] < 0) {
+            tj_visit(u, t, w);
+            if (t->low[w] < t->low[v])
+                t->low[v] = t->low[w];
+        } else if (t->on[w] && t->idx[w] < t->low[v]) {
+            t->low[v] = t->idx[w];
+        }
+    }
+    if (t->low[v] != t->idx[v])
+        return;
+    beg = t->sp;
+    while (beg > 0 && t->stk[beg - 1] != v)
+        beg--;
+    if (beg > 0)
+        beg--;
+    s = u->sumvec[v];
+    if (s && s->called)
+        sum_scc(u, t, beg);
+    for (k = beg; k < t->sp; k++)
+        t->on[t->stk[k]] = 0;
+    t->sp = beg;
+}
+
+/* 全程序分析入口：建序号表 + 调用图，按 SCC 逆拓扑把摘要算到不动点 */
+static void ipa_build(Ub *u)
+{
+    Func *f = 0;
+    FnSum *s = 0;
+    Sym *g = 0;
+    Tj t = { 0 };
+    int n = 0;
+    int i = 0;
+
+    if (!u->prog || !u->prog->funcs || u->nfnvec > 0)
+        return;
+    for (f = u->prog->funcs; f; f = f->next)
+        n++;
+    if (n <= 0)
+        return;
+    u->fnvec = (Func **)ub_alloc(u, (int)sizeof(Func *) * n);
+    u->sumvec = (FnSum **)ub_alloc(u, (int)sizeof(FnSum *) * n);
+    t.idx = (int *)ub_alloc(u, (int)sizeof(int) * n);
+    t.low = (int *)ub_alloc(u, (int)sizeof(int) * n);
+    t.on = (int *)ub_alloc(u, (int)sizeof(int) * n);
+    t.stk = (int *)ub_alloc(u, (int)sizeof(int) * n);
+    if (!u->fnvec || !u->sumvec || !t.idx || !t.low || !t.on || !t.stk)
+        return;
+    for (f = u->prog->funcs; f; f = f->next, i++) {
+        u->fnvec[i] = f;
+        t.idx[i] = -1;
+        t.low[i] = 0;
+        t.on[i] = 0;
+        s = (FnSum *)ub_alloc(u, sizeof(FnSum));
+        u->sumvec[i] = s;
+        if (!s)
+            continue;
+        s->f = f;
+        s->idx = i;
+        s->next = u->sums;             /* 逆序挂链，顺序遍历用 */
+        u->sums = s;
+    }
+    u->nfnvec = i;
+    for (i = 0; i < u->nfnvec; i++)
+        cg_stmt(u, i, u->fnvec[i]->body);
+    for (g = u->prog->syms; g; g = g->next) {
+        if (g->kind == SYM_GLOBAL && g->init)
+            cg_fp_init(u, sx_empty(), g->name, g->init);
+    }
+    for (i = 0; i < u->nfnvec; i++)
+        if (t.idx[i] < 0)
+            tj_visit(u, &t, i);
+    u->ipawork = 0;                    /* 展开预算从报告阶段重新算 */
 }
 
 /* ---- 对外接口 ---- */
@@ -5159,6 +6475,18 @@ Ub *ub_open(Arena *a, Str file, Str src, UbOpts opts)
     u->no_emit = 0;
     u->df_buf = 0;
     u->df_cap = 0;
+    u->fnvec = 0;
+    u->nfnvec = 0;
+    u->sumvec = 0;
+    u->sums = 0;
+    u->edges = 0;
+    u->fpts = 0;
+    u->ipawork = 0;
+    u->ipa_cap = IPA_WORK;             /* 正文展开的语句预算（超限退回摘要） */
+    u->nipaskip = 0;
+    u->nopaque = 0;
+    u->nsumround = 0;
+    u->nsumpartial = 0;
     u->oom = 0;
     u->fb = (u8 *)a->alloc(4096, 8);
     u->fbn = u->fb ? 4096 : 0;
@@ -5197,10 +6525,13 @@ int ub_run(Ub *u)
     if (!u->prog)
         u->prog = parse_program(u->a, u->src);
     if (!u->df_buf) {
-        u->df_buf = (u8 *)u->a->alloc(65536, 8);
-        u->df_cap = u->df_buf ? 65536 : 0;
+        /* 临时池给足：数据流快照 / 内联状态都从这里拿，池一小就会不停退回
+         * Arena，几十个大函数叠起来能把 1 GB 预算吃光（实测过） */
+        u->df_buf = (u8 *)u->a->alloc(1 << 23, 8);
+        u->df_cap = u->df_buf ? (1 << 23) : 0;
     }
     build_free_sums(u);
+    ipa_build(u);                      /* 调用图 + 全程序摘要（L1） */
     for (f = u->prog->funcs; f; f = f->next)
         if (f->body)
             ub_func(u, f);
@@ -6534,4 +7865,267 @@ test "内存函数：memcpy 长度超过目标大小报 OOB，长度相等不报
              "}", UB_ARRAY_OOB);
     if (first(u, UB_ARRAY_OOB))
         return err(2, "长度 n 与目标 n 字节相等，不该误报");
+}
+
+/* ---- L1 全程序 / 上下文敏感分析的回归测试 ---- */
+
+test "跨函数 L1：三层传递（drop3 → drop2 → drop1 → free）报 UAF" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void drop1(char *p) { free(p); }\n"
+                 "void drop2(char *p) { drop1(p); }\n"
+                 "void drop3(char *p) { drop2(p); }\n"
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    p[0] = 1;\n"
+                 "    drop3(p);\n"
+                 "    p[1] = 2;\n"
+                 "}", UB_USE_AFTER_FREE);
+    Finding *f = first(u, UB_USE_AFTER_FREE);
+
+    if (!f)
+        return err(1, "三层传递的释放必须追得到（不能只认 1~2 层）");
+    if (f->line != 8)
+        return err(2, "应该报在最后再用它的那一行");
+}
+
+test "跨函数 L1：四层传递（drop4 → … → free）报 UAF" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void drop1(char *p) { free(p); }\n"
+                 "void drop2(char *p) { drop1(p); }\n"
+                 "void drop3(char *p) { drop2(p); }\n"
+                 "void drop4(char *p) { drop3(p); }\n"
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    p[0] = 1;\n"
+                 "    drop4(p);\n"
+                 "    p[1] = 2;\n"
+                 "}", UB_USE_AFTER_FREE);
+    Finding *f = first(u, UB_USE_AFTER_FREE);
+
+    if (!f || f->line != 9)
+        return err(1, "四层传递的释放也要追得到，报在最后再用那一行");
+}
+
+test "跨函数 L1：被调函数超过 48 条语句，释放照样追得到" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void big(char *p) {\n"
+                 "    int v0 = 0;\n"
+                 "    int v1 = 1;\n"
+                 "    int v2 = 2;\n"
+                 "    int v3 = 3;\n"
+                 "    int v4 = 4;\n"
+                 "    int v5 = 5;\n"
+                 "    int v6 = 6;\n"
+                 "    int v7 = 7;\n"
+                 "    int v8 = 8;\n"
+                 "    int v9 = 9;\n"
+                 "    int v10 = 10;\n"
+                 "    int v11 = 11;\n"
+                 "    int v12 = 12;\n"
+                 "    int v13 = 13;\n"
+                 "    int v14 = 14;\n"
+                 "    int v15 = 15;\n"
+                 "    int v16 = 16;\n"
+                 "    int v17 = 17;\n"
+                 "    int v18 = 18;\n"
+                 "    int v19 = 19;\n"
+                 "    int v20 = 20;\n"
+                 "    int v21 = 21;\n"
+                 "    int v22 = 22;\n"
+                 "    int v23 = 23;\n"
+                 "    int v24 = 24;\n"
+                 "    int v25 = 25;\n"
+                 "    int v26 = 26;\n"
+                 "    int v27 = 27;\n"
+                 "    int v28 = 28;\n"
+                 "    int v29 = 29;\n"
+                 "    int v30 = 30;\n"
+                 "    int v31 = 31;\n"
+                 "    int v32 = 32;\n"
+                 "    int v33 = 33;\n"
+                 "    int v34 = 34;\n"
+                 "    int v35 = 35;\n"
+                 "    int v36 = 36;\n"
+                 "    int v37 = 37;\n"
+                 "    int v38 = 38;\n"
+                 "    int v39 = 39;\n"
+                 "    int v40 = 40;\n"
+                 "    int v41 = 41;\n"
+                 "    int v42 = 42;\n"
+                 "    int v43 = 43;\n"
+                 "    int v44 = 44;\n"
+                 "    int v45 = 45;\n"
+                 "    int v46 = 46;\n"
+                 "    int v47 = 47;\n"
+                 "    int v48 = 48;\n"
+                 "    int v49 = 49;\n"
+                 "    int v50 = 50;\n"
+                 "    int v51 = 51;\n"
+                 "    free(p);\n"
+                 "}\n"
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    p[0] = 1;\n"
+                 "    big(p);\n"
+                 "    p[1] = 2;\n"
+                 "}\n"
+                 "}", UB_USE_AFTER_FREE);
+    Finding *f = first(u, UB_USE_AFTER_FREE);
+
+    if (!f)
+        return err(1, "大函数（>48 条语句）里的释放不能被跳过，不该退化成摘要");
+    if (f->line != 60)
+        return err(2, "应该报在调用之后再用它的那一行");
+}
+
+test "跨函数 L1：全局指针被别的函数释放，回来再用报 UAF" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "static char *g = 0;\n"
+                 "void dropg(void) { free(g); }\n"
+                 "void f(void) {\n"
+                 "    g = malloc(8);\n"
+                 "    g[0] = 1;\n"
+                 "    dropg();\n"
+                 "    g[1] = 2;\n"
+                 "}", UB_USE_AFTER_FREE);
+    Finding *f = first(u, UB_USE_AFTER_FREE);
+
+    if (!f || f->line != 7)
+        return err(1, "全局指针在别的函数里被释放，回来再用要报");
+    if (ub_count(u) != 1)
+        return err(2, "只释放了一次，不该再多报重复释放");
+}
+
+test "跨函数 L1：结构体字段指针被 drop_field 释放，s.p 再用报 UAF" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "struct S { char *p; int n; };\n"
+                 "void drop_field(struct S *s) { free(s->p); }\n"
+                 "void f(void) {\n"
+                 "    struct S s;\n"
+                 "    s.p = malloc(8);\n"
+                 "    s.p[0] = 1;\n"
+                 "    drop_field(&s);\n"
+                 "    s.p[1] = 2;\n"
+                 "}", UB_USE_AFTER_FREE);
+    Finding *f = first(u, UB_USE_AFTER_FREE);
+
+    if (!f)
+        return err(1, "字段指针被释放后 s.p 再用要报");
+    if (f->line != 8)
+        return err(2, "应该报在 s.p 再用那一行，而不是字段被 free 的那一行");
+}
+
+test "跨函数 L1：函数指针的目标函数摘要生效，free 之后再用报 UAF" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void drop(char *p) { free(p); }\n"
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    void (*fp)(char *q) = 0;\n"
+                 "    p[0] = 1;\n"
+                 "    fp = drop;\n"
+                 "    fp(p);\n"
+                 "    p[1] = 2;\n"
+                 "}", UB_USE_AFTER_FREE);
+    Finding *f = first(u, UB_USE_AFTER_FREE);
+
+    if (!f || f->line != 8)
+        return err(1, "经函数指针调用的释放，摘要要能套到调用方");
+}
+
+test "跨函数 L1：递归释放参数后再用，审计模式必须报说不准（不得静默安全）" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Str src = { (char[:]){ "void rel(char *p, int n) {\n"
+                           "    if (n <= 0) {\n"
+                           "        free(p);\n"
+                           "        return;\n"
+                           "    }\n"
+                           "    rel(p, n - 1);\n"
+                           "}\n"
+                           "void f(void) {\n"
+                           "    char *p = malloc(8);\n"
+                           "    p[0] = 1;\n"
+                           "    rel(p, 3);\n"
+                           "    p[1] = 2;\n"
+                           "}\n",
+                           (int)strlen("void rel(char *p, int n) {\n"
+                                       "    if (n <= 0) {\n"
+                                       "        free(p);\n"
+                                       "        return;\n"
+                                       "    }\n"
+                                       "    rel(p, n - 1);\n"
+                                       "}\n"
+                                       "void f(void) {\n"
+                                       "    char *p = malloc(8);\n"
+                                       "    p[0] = 1;\n"
+                                       "    rel(p, 3);\n"
+                                       "    p[1] = 2;\n"
+                                       "}\n") } };
+    UbOpts o = ub_opts_default();
+    Ub *u = 0;
+
+    o.audit_unproven = 1;
+    u = ub_open(&a, ub_lit("t.c6"), src, o);
+    ub_run(u);
+    if (!first(u, UB_UNAUDITED))
+        return err(1, "递归里的释放证明不了，也必须记成说不准并在审计模式下报出来");
+    if (first(u, UB_USE_AFTER_FREE) && first(u, UB_USE_AFTER_FREE)->conf == CONF_CERTAIN)
+        return err(2, "递归只能算「可能」，不许当成「一定」");
+}
+
+test "跨函数 L1：互递归释放参数后再用，审计模式必须报说不准" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Str src = { (char[:]){ "void mb(char *p, int n);\n"
+                           "void ma(char *p, int n) { mb(p, n - 1); }\n"
+                           "void mb(char *p, int n) {\n"
+                           "    if (n <= 0) {\n"
+                           "        free(p);\n"
+                           "        return;\n"
+                           "    }\n"
+                           "    ma(p, n - 1);\n"
+                           "}\n"
+                           "void f(void) {\n"
+                           "    char *p = malloc(8);\n"
+                           "    p[0] = 1;\n"
+                           "    ma(p, 3);\n"
+                           "    p[1] = 2;\n"
+                           "}\n",
+                           (int)strlen("void mb(char *p, int n);\n"
+                                       "void ma(char *p, int n) { mb(p, n - 1); }\n"
+                                       "void mb(char *p, int n) {\n"
+                                       "    if (n <= 0) {\n"
+                                       "        free(p);\n"
+                                       "        return;\n"
+                                       "    }\n"
+                                       "    ma(p, n - 1);\n"
+                                       "}\n"
+                                       "void f(void) {\n"
+                                       "    char *p = malloc(8);\n"
+                                       "    p[0] = 1;\n"
+                                       "    ma(p, 3);\n"
+                                       "    p[1] = 2;\n"
+                                       "}\n") } };
+    UbOpts o = ub_opts_default();
+    Ub *u = 0;
+
+    o.audit_unproven = 1;
+    u = ub_open(&a, ub_lit("t.c6"), src, o);
+    ub_run(u);
+    if (!first(u, UB_UNAUDITED))
+        return err(1, "互递归的释放证明不了，必须记说不准并报出来，不能静默放过");
+    if (first(u, UB_USE_AFTER_FREE) && first(u, UB_USE_AFTER_FREE)->conf == CONF_CERTAIN)
+        return err(2, "互递归只能算「可能」，不许当成「一定」");
 }

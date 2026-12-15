@@ -176,3 +176,17 @@ std.analysis.lex → std.analysis.parse（完整 AST：AstProgram/AstUnit）
 - **L3 realloc 全别名失效**：`is_realloc_call`/`realloc_takeover` 让 `q = realloc(p,n)` 新建分配点、按 points-to 反查把 `p` 及其全部别名标 `VS_REALLOC`（后续解引用报 UAF，`free` 报 UAF/DFREE/BADFREE）；`p = realloc(p,n)`（self）把 `p` 指向新对象、旧别名仍失效；`Var.ral_from/ral_state/ral_size/ral_line` 记录旧根信息，`mark_var_null` 在 `if (!q)` 回退分支恢复 `p` 的有效性与旧块大小/内容状态。
 - **测试**：`std/analysis/ub.c6` 新增 11 个测试块（`q=p+1` 后 UAF、`s.f`/`s->f` 字段别名、`a[0]` 常量/符号下标不误报、`int **pp`/`*pp=`、全局/参数/返回值别名链、符号大小 OOB 与安全循环、realloc 全别名/NULL 分支、堆结构体字段、区间细化 `if` 安全/越界），总 test 由 105 增至 116，全绿。
 - **验收实测**：`stdub -W std` 退出码 0、0 条发现，耗时约 33 秒（<60 秒）；演示样例 9 条（一定 8、可能 1）；`ub-complete` 36 项全绿；回归 `tests/regression.sh std-ub` 同基线（该切片需要 `tcc/c6` 编译器二进制，本 worktree 未构建 tcc 时按既有的「缺 tcc」路径处理，与本改动无关）。
+
+## 8. P5 实现记录（L1：全程序调用图 + 上下文敏感摘要 + SCC 不动点）
+
+全部落在 `std/analysis/ub.c6`，不新增模块。要点：
+
+- **调用图**：`ipa_build` 扫全程序的函数体建 `CEdge`（直接调用按 `find_func` 落边；函数指针在赋值/初始化处用 `fp_note` 记 `FpPt {owner, slot, fn}`，调用点 `ipa_targets` 按 points-to 目标集合取目标，最多 `IPA_TARGETS` 个，超出或只有声明记 `nopaque` 保守处理）。
+- **摘要**：`FnSum` 每函数一份；`compute_summary` 用「`sum_mode` 的 CFG pass」只求出口状态（退出边 join 到 `Ctx.exitv`），`sum_harvest` 把它折成路径摘要 `SumVar {rooti, tail, star, state, wrote_target, uncertain}`：参数状态转移、全局/静态读写、字段/堆对象路径（`s.p`）、返回值与出参写入（`*slot`）、释放集合、线程共享、访问计数。摘要阶段 `no_emit`、`chk_*` 与 `deref_check` 全部短路，只推状态。
+- **递归 / SCC**：Tarjan 求 SCC，单元素无自环直接算一遍；成环的按 `IPA_ROUNDS` 轮迭代到不动点。**环上函数对外一律标 `partial`**——互递归可能从空摘要收敛出「假稳定」（两边都还没学到东西），标 partial 后调用点只当「说不准」（进 unproven），绝不静默放过。
+- **上下文敏感套用**：调用点 `apply_summaries` 用 `ipa_bind` 把实参绑成「按值传路径」或「传 `&槽`」，`sum_key_of` 拼出调用方侧的槽键（`p`、`s.p`、`*p`），`ipa_merge_slot` 按 mode（对象/槽/间接/路径/全局）只落该落的作用：释放/失效强更新或按 `uncertain` 降 taint，字段置空**不跨函数硬断言**（调用方常靠别的字段判有效性，硬说「它就是 0」会冤枉合法代码），新堆块只挂路径。
+- **内联改预算制**：`try_inline` 去掉「深度 3 / 单次 200 次 / ≤48 条语句 / 递归立刻停」四条硬限制，改成「每次函数分析固定语句总预算 + 最大深度」；展开出来的子 ctx 状态挂在同一个临时池上（用完回卷，不占 Arena），大函数不再退摘要。回写四路：实参 freed/realloc、`&x` 目标作废、参数路径 / `*param` 上的释放交回摘要、动过的全局/静态（含 `s.p` 这类路径）并回调用方。被调函数若在参数路径上做释放，直接跳过内联交给摘要（内联的逐参数回写覆盖不到按实参形状变化的路径）。
+- **`ub_alloc` 清零**：分配后 `memset` 归零（含兜底缓冲），保证新增字段（`tainted`/`rebound`/`thread_uses`…）不会读到垃圾。
+- **保守降级与口径**（守住 0 误报）：摘要超限（`IPA_KEYS`/`IPA_BINDS`）或 `partial`/`opaque` 的调用点把绑定的实参 taint，`-S` 下逐条报 `UB-UNAUDITED`；`cfg` 轮数/步数超限置 `cfg_partial`、摘要不当作已证明。
+- **测试**：`std/analysis/ub.c6` 新增 8 个 L1 测试块（三层/四层 free 链、超过 48 条语句的大函数 free、全局指针跨函数释放、结构体字段指针跨函数、函数指针目标摘要、递归/互递归释放后使用的审计模式口径），总 test 由 116 增至 124，全绿（`-test` 124/124）。
+- **验收实测**：`stdub -W std` 退出码 0、0 条发现、0 「没看懂」、无 arena 溢出，耗时约 63 秒（<90 秒）；演示样例保持 9 条（一定 8、可能 1）；`ub-complete` 36 项全绿。消除误报时顺带修掉几处**真问题**：短路右式的非空前提（`!p || p->f` 链）、`free(s.p)` 该作用在字段而非整个 `s`、`T *a[N] = {0}` / 结构体零初始化不再被当成空指针、线程入口函数被当共享可写变量误报竞争。
