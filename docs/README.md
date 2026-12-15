@@ -74,6 +74,7 @@ tests2 / c-testsuite 的**编译语料**，以及 c6c 的**差分 oracle**（`bu
 | [design/c99-parity-baseline.md](design/c99-parity-baseline.md) | 四把尺子的同刻基线（发射 / 严格编译 / `cc -w -O1` 行为 / 产物体量）+ `em_todo` 命中逐条归属 | 有效（数字随分支推进需复测） | 判断「能不能删旧后端」、引用 parity 数字 |
 | [design/c99-runtime-contract.md](design/c99-runtime-contract.md) | 新后端要复刻的运行时契约：协程任务帧 / GC 描述符 / 线程与原子跳板，含必发清单与不该复刻项 | 有效 | 动批次 5（new/GC）或批次 6（async/spawn） |
 | [design/c99-legacy-removal.md](design/c99-legacy-removal.md) | 删旧 C99 后端的工程面：构建图、消费方清单、三条落地路线的实测判定、回滚方案 | 判定已更新（A/C 不可行，只剩 B） | 执行删除与切默认 |
+| [design/c99-in-c6c-port-plan.md](design/c99-in-c6c-port-plan.md) | 发射器落进 c6c 的形状取舍：B1/B2/B3 量化对比、三条件钉成可跑判据、IR 够不够的逐项清单、分批计划 | **B1 已拍板**（B2/B3 淘汰），配方首刀已落地 | 搬 `std/analysis` 进 c6c / 判「一个程序」是否成立 |
 | [design/ub-complete-design.md](design/ub-complete-design.md) | 完整 UB 检查：诚实清单 8 项 + 全 UB 分类无静默跳过 | 实施中 | 动 UB 检查器 |
 | [design/tests2-boot-tests-migration-feasibility.md](design/tests2-boot-tests-migration-feasibility.md) | tests2 与裸机测试收拢到 `tests/` 的可行性 | 调研（结论已定，未执行） | 排期迁移前 |
 | [design/dynamic-library-completion.md](design/dynamic-library-completion.md) | c6c 动态库补齐：`.so` 产出端 GOT + 消费端链接 `.so` | 已落地（第 310 轮） | 动 `-fPIC` / `-shared` / `.so` 输入 |
