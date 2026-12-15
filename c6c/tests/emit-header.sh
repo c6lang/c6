@@ -16,6 +16,10 @@ set -u
 
 C6C=${C6C:-./build/c6c}
 CC=${CC:-cc}
+# 互斥断言里的旗子名从唯一取值处来（C6_EMIT_BACKEND 切换时与 main.c6 一起跟上）。
+HERE=$(cd "$(dirname "$0")" && pwd)
+[ -f "$HERE/emit-backend.inc" ] || { echo "c6c: 缺少后端取值表 $HERE/emit-backend.inc" >&2; exit 1; }
+. "$HERE/emit-backend.inc"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 TMPDIR="$WORK/tmp"
@@ -291,7 +295,12 @@ else
 fi
 
 # 15) 负例：文本后端混用（符号规则不同）
-for be in --emit-c --emit-llvm --emit-ctu; do
+#     旗子名取自 emit-backend.inc。LEGACY-ONLY：c6c 的 mode 机对 --emit-c99 的
+#     拒收发生在 fork/exec 转交**之前**的 parse_args 之外（main.c6:1996 在
+#     parse_args 前就把参数丢给 c6c99），ast 分支拿不到这句中文诊断，只能测到
+#     c6c99 的"不认识的选项"。留着这条是为了钉住旧后端的契约，见
+#     docs/design/c99-legacy-removal.md §2.2 / §8 坑 2。
+for be in "$EMIT_FLAG_NAME" --emit-llvm --emit-ctu; do
     "$C6C" -c "$be" -emit-header="$WORK/be.h" -o "$WORK/be.out" \
         ./tests/header_mod.c6 >/dev/null 2>"$WORK/o.err"
     rc=$?

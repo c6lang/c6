@@ -10,11 +10,20 @@
 #     产物名取输入文件的 basename（`hello.o` / `hello.s` / `hello.c` /
 #     `hello.ll`），这一条是正常路径，别在修 issue 7 时误伤。
 #
+# 上面口径里出现的 `--emit-c`（循环项、期望产物名，以及第 1 节 grep 的**硬编码
+# 中文诊断整句**）都从 c6c/tests/emit-backend.inc 取值：`C6_EMIT_BACKEND` 一切换
+# 就一起跟上，不会只改实现漏改断言（详见 docs/design/c99-legacy-removal.md §2.3）。
+#
 # 运行：
 #   C6C=./build/c6c ./tests/out-flag.sh
 set -u
 
 C6C=${C6C:-./build/c6c}
+# 旗子名与硬编码诊断文本的唯一取值处（切换 C6_EMIT_BACKEND 时不用逐处找）。
+# legacy（默认）展开后与本文件之前的 grep 串 / 循环项 / 期望产物名逐字节相同。
+HERE=$(cd "$(dirname "$0")" && pwd)
+[ -f "$HERE/emit-backend.inc" ] || { echo "c6c: 缺少后端取值表 $HERE/emit-backend.inc" >&2; exit 1; }
+. "$HERE/emit-backend.inc"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 TMPDIR="$WORK/tmp"
@@ -37,7 +46,7 @@ for arg in "$WORK/outdir" "$WORK/outdir/"; do
     mkdir -p "$WORK/outdir"
     "$C6C" -o "$arg" "$WORK/hello.c6" >"$WORK/o.log" 2>"$WORK/o.err"
     rc=$?
-    if [ "$rc" = 2 ] && grep -q -- "-o 给目录只适用于 -c / -S / --emit-c / --emit-llvm" \
+    if [ "$rc" = 2 ] && grep -q -- "$EMIT_DIAG_O_DIR" \
             "$WORK/o.err"; then
         ok "链接模式 -o 给目录（$(basename "$arg")）明确拒绝"
     else
@@ -67,8 +76,8 @@ else
     bad "不替用户创建目录" "$WORK/newdir 被创建了"
 fi
 
-# 3) 只出文件的模式允许目录：-c / --emit-c / --emit-llvm
-for mode in -c --emit-c --emit-llvm; do
+# 3) 只出文件的模式允许目录：-c / $EMIT_FLAG_NAME / --emit-llvm
+for mode in -c "$EMIT_FLAG_NAME" --emit-llvm; do
     rm -rf "$WORK/outdir"
     mkdir -p "$WORK/outdir"
     "$C6C" "$mode" -o "$WORK/outdir" "$WORK/hello.c6" \
@@ -76,7 +85,7 @@ for mode in -c --emit-c --emit-llvm; do
     rc=$?
     case "$mode" in
     -c) want="$WORK/outdir/hello.o" ;;
-    --emit-c) want="$WORK/outdir/hello.c" ;;
+    "$EMIT_FLAG_NAME") want="$WORK/outdir/hello.$EMIT_C_EXT" ;;
     --emit-llvm) want="$WORK/outdir/hello.ll" ;;
     esac
     if [ "$rc" = 0 ] && [ -f "$want" ]; then
