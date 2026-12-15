@@ -348,3 +348,64 @@ UB 对旧 AST 的硬依赖（迁移重点）：
   实现；c6c 的 `--ub` 保持转发，不在编译器内复制一套 AST/检查规则；c6c 的运行时
   `-b`（`safegate` 覆盖）仍是独立层，与静态层正交。`c6c-ub-check-design.md` 若后续
   加入「c6c 内置静态 UB」方案，应复用同一 `std.analysis.ast` 或调用 stdub。
+
+## 6. 实现记录：parse 语义类型层补齐 L6（对齐/严格别名信息）
+
+> 注：本节原本计划写在 `docs/design/ub-complete-design.md` §3 P2，但仓库里没有
+> 该文件（`docs/design/` 下与 UB 相关的设计文档是 `ub-ast-migration.md` 与
+> `c6c-ub-check-design.md`），因此实现记录落在这里。
+
+### 6.1 做了什么
+
+`std/analysis/parse.c6` 的语义视图 `Type` 从「只有 `kind`/`bits`/`n_elem`」扩成
+完整的类型/布局/对齐/严格别名层，为 `ub.c6` 后续接入 `UB-ALIGN`/`UB-STRICTALIAS`
+提供准确信息（本次只补 parse 层，不改 `ub.c6` 的检查开关）：
+
+- `Type` 新增字段（保留旧字段名与含义）：`align`（0=未知、1=无对齐要求）、
+  `is_signed`/`is_const`/`is_volatile`/`is_enum`/`is_packed`/`is_union`/`is_func`/
+  `is_closure`/`is_tuple`/`is_slice`/`is_managed`、`TypeField *fields` + `nfields`、
+  `Type *underlying`（typedef/enum 底层）、`array_known`（数组长度是否已知）。
+- x86-64 SysV 基础宽度/对齐：`char`/`bool` 1/1、`short` 2/2、`int` 4/4、
+  `long`/`long long` 8/8、`float` 4/4、`double` 8/8、`long double` 16/16、
+  `bf16` 2/2、指针 8/8、切片 16/8、`void` size 0 align 1、未知 `-1/0`。
+- 标准别名表：`u8`…`u64`、`i8`…`i64`、`f32`/`f64`、`usize`/`isize`、
+  `size_t`/`ssize_t`/`ptrdiff_t`/`uintptr_t`/`intptr_t`、`byte` 等，即使源码没有
+  `typedef` 也能直接解析；8 位字符别名 `underlying` 指向字符类型。
+- 布局：struct/union 按 SysV 算 padding；位域非 packed 按存储单元（同 `bits`
+  相邻打包、零宽位域强制对齐到该类型边界），packed 按位紧排；支持
+  `__attribute__((packed))` / `((aligned(N)))`（前/后位置、字段级属性）；
+  数组/tuple/嵌套匿名聚合（`type_find_field`/`type_field_offset` 递归查找）；
+  typedef 别名包装带 `underlying`；`typeof(expr)` 取表达式语义类型；泛型实例按
+  「模板名 + 规范化实参签名」缓存（先占位防递归，嵌套同名形参按外层环境求值），
+  按模板字段做实例布局；enum 默认 `int` 4/4，值超出 `int` 范围取 `long` 8/8。
+- `node_const_int` 支持 `sizeof(type/expr)`、`_Alignof(type/expr)`、enum 常量、
+  typedef、算术与强转（`sizeof` 局部变量在解析中/解析后都能查）。
+- 公开 API：`type_align_of`/`type_size_of`/`type_find_field`/`type_field_offset`/
+  `type_is_compatible`/`type_alias_compatible`/`type_is_char`/`type_is_integer`/
+  `type_is_pointer`/`type_is_scalar`/`type_is_aggregate`/`type_is_void`/
+  `type_is_float`/`type_can_align`。
+- 严格别名口径（C99 6.5p7）：同类型/兼容（忽略 const/volatile，typedef/enum 走
+  `underlying`）、同 bits 的有/无符号对应类型、字符类型（`char`/`signed char`/
+  `unsigned char`/`u8`/`i8`/`byte`/`int8_t`/`uint8_t`）、聚合递归含兼容成员、
+  union 成员放行、指针仅一侧 `void*` 放行；未知类型按兼容处理（不误报）。
+
+### 6.2 边界与兼容
+
+- 只增字段/辅助函数，旧字段名与含义、旧公开 API、`AstType`/`AstProgram` 双产物
+  均未改；`ast.c6`/`ub.c6`/`cfg.c6`/`emitc.c6`/`pp.c6` 未动。
+- 布局按 x86-64 SysV 近似（不含位域跨存储单元打包、MSVC 规则、`_Alignas` 声明级
+  对齐、`#pragma pack`）；未知/未解析类型一律 `size=-1 align=0`，调用方需自己
+  处理未知而不是当 0。
+- 属性捕获用 `Program` 内的 side table（按 `AstType*`/`AstDecl*` 记 packed/aligned），
+  不改变 AST 结构；泛型实例化期间跳过 AstType 缓存与属性记录，避免污染模板。
+- `ub.c6` 的 `UB-ALIGN`/`UB-STRICTALIAS` 检查本次未接入（见 `docs/ubcheck.md` §9
+  第 6 条）；`stdub` 演示仍为 9 条（一定 8、可能 1），`stdub -W std` 0 发现、
+  0 没看懂。
+
+### 6.3 验证
+
+- `std/analysis/parse.c6`：新增 3 个 test 块（基础类型/别名/指针切片函数指针
+  数组 tuple；padding/位域/union/packed/aligned/嵌套/enum/typedef/typeof/泛型；
+  `sizeof`/`_Alignof` 折叠 + 严格别名正反例），58 test(s), 0 failure(s)。
+- `std/analysis/ub.c6`：98 test(s), 0 failure(s)（含被一并跑到的 parse 新测试）。
+- `stdub` 演示 9 条（一定 8、可能 1）；`stdub -W std` rc=0、0 条发现、0 没看懂。

@@ -24,13 +24,46 @@
  *   变量/函数原型），`Func` 链含顶层函数定义与 `test` 块；局部变量/形参/foreach
  *   绑定也建 `Sym`（缓存在 `Program.dsyms`，不进全局表），用
  *   `parse_decl_sym()` / `parse_func_param()` / `parse_local_find()` 查。
- *   结构体布局沿用旧算法：自然对齐、对齐上限 8、未知成员令 size=-1；位域保守
- *   记未知；`@T`/weak/own/shared 按指针 8；切片 16；enum 4；bool/char 1；
- *   short/bf16 2；int/float 4；long/double 8；`bf16` 按 2 字节；标准库别名
- *   （`u8`/`size_t`…）在未见到 typedef 时保持 `TY_UNKNOWN` 并保留 `Type.name`
- *   （旧 `type_bits` 名字回退继续可用）。
- * - **节点原文**：表达式/语句/声明尽量填 `text`（源码切片 `ps_span`）；`AE_STR`
- *   的 `text` 按 AST 契约是字符串内容（不含引号）。
+ *   语义类型层（`Type`/`TypeField`）按 **x86-64 Linux SysV C ABI + c6** 给出完整
+ *   的宽度/对齐/布局，供 `ub.c6` 的 `UB-ALIGN`/`UB-STRICTALIAS` 与全程序分析用：
+ *   - 基础宽度/对齐：char/signed char/unsigned char 1/1、bool 1/1、short 2/2、
+ *     int 4/4、long 8/8、long long 8/8、float 4/4、double 8/8、long double 16/16
+ *     （SysV 的 80 位扩展存 16 字节，按 16 对齐）、bf16 2/2；指针/函数指针/
+ *     `@T`/weak/own/shared 8/8；切片 16/8（data 指针 + len）；`void` size=0
+ *     align=1；未知 size=-1 align=0。`Type.align` 约定：**字节对齐，0 表示未知，
+ *     1 表示无对齐要求**（void 也是 1）。
+ *   - 标准别名（`u8/u16/u32/u64/i8/i16/i32/i64`、`size_t/ssize_t/ptrdiff_t/
+ *     uintptr_t/intptr_t`、`usize/isize`、`f32/f64`、`byte`）在未见到 typedef 时
+ *     也按上表解析出宽度/对齐（`Type.name` 仍保留原名字，旧 `type_bits` 名字回退
+ *     继续可用）；真正 typedef 解析出的别名类型带 `underlying` 指向目标类型。
+ *   - 布局：struct 按字段声明顺序、每字段对齐到 `type_align_of(字段)`，`offset`
+ *     记字节偏移，总大小补齐到最大对齐；union 字段 offset 全 0、size 取最大成员
+ *     大小并按对齐补齐；数组 `size = elem.size * n_elem`（长度已知且元素已知），
+ *     align = 元素对齐，不完整数组/VLA size=-1；tuple 复用 struct 算法；泛型实例
+ *     按 `AT_GENERIC` 找模板 `AstDecl`（struct/union/enum/typedef），用类型/值实参
+ *     替换模板参数后实例化并按实参签名缓存（递归/未知防环）；`typeof` 用表达式
+ *     类型求值；enum 底层类型按 C ABI 取 int（4/4），有项值超出 int 范围时取
+ *     long（8/8）。
+ *   - 位域（实现定义选择，按 SysV 的「存储单元」口径）：同类型（同 `bits`）相邻
+ *     位域打包进同一个存储单元，放不下或类型变了就换新单元；零宽位域先关掉当前
+ *     单元再按声明类型对齐（不占位）；位域单元在 struct 里占满其声明类型大小。
+ *     非 packed 位域：`offset`=存储单元起始字节、`bit_offset`=单元内位偏移；
+ *     packed 位域按位紧排：`offset`=起始字节、`bit_offset`=起始字节内位偏移
+ *     （0..7），零宽位域在 packed 下不占位也不对齐。
+ *   - `is_packed`（`__attribute__((packed))`）令字段/结构对齐为 1、位域紧排；
+ *     `__attribute__((aligned(N)))` 把结构或字段对齐提到 max(原对齐, N)（结构大小
+ *     补齐到该对齐）。属性在 `parse.c6` 里捕获到 side table（key 为 `AstType*`
+ *     或 `AstDecl*`，不改 `ast.c6` 结构）；`__attribute__` 里认不出的属性照旧跳过。
+ *   - 未知字段类型：该字段及其后字段 offset 记 -1，结构 size=-1/align=0，但已算出
+ *     的字段偏移保留、不崩。
+ *   - 严格别名判定（`type_alias_compatible`，C99 6.5p7）：同类型/兼容类型（忽略
+ *     const/volatile 限定符，typedef/enum 解析到 `underlying`）、对应有/无符号
+ *     整数类型（同 `bits`）、字符类型（`char`/`signed char`/`unsigned char` 及
+ *     `u8`/`i8`/`byte` 别名）可访问任意对象、聚合/联合递归包含兼容成员（union
+ *     成员访问按实现定义放行）、指针之间仅当一侧指向 `void` 时放行（`void*` 只
+ *     允许转换、不允许解引用）；未知类型按「兼容」处理（宁可不报也不误报）。
+ *   - **节点原文**：表达式/语句/声明尽量填 `text`（源码切片 `ps_span`）；`AE_STR`
+ *     的 `text` 按 AST 契约是字符串内容（不含引号）。
  *
  * 约定/边界（新 AST 形状）：
  * - `new T` → `AE_UNARY` op=`AST_OP_NONE` name=`"new"` type=`T`（`a` 为空）；
@@ -91,15 +124,73 @@ enum TyKind {
     TY_FUNC,
 };
 
+struct Type;
+
+/* struct/union/tuple 的一个字段：名字、类型、字节偏移、位域信息。
+ * 位域口径见文件头（非 packed：offset=存储单元起始字节、bit_offset=单元内位
+ * 偏移；packed：offset=起始字节、bit_offset=起始字节内位偏移 0..7）。 */
+struct TypeField {
+    Str name;
+    Type *type;
+    int offset;              /* 字节偏移；union 恒 0；未知 -1 */
+    int bit_offset;          /* 位域：位偏移；非位域 0 */
+    int bit_width;           /* 位域宽度；非位域 -1 */
+    int is_bitfield;
+    TypeField *next;
+};
+
 struct Type {
     int kind;
-    int size;                /* 字节；未知 -1 */
+    int size;                /* 字节；未知 -1；void 0 */
     int bits;                /* TY_INT 的位宽 */
     int is_unsigned;
-    Type *elem;              /* 指针 / 数组 / 切片的元素类型 */
+    Type *elem;              /* 指针 / 数组 / 切片的元素类型；函数类型的返回类型 */
     i64 n_elem;              /* TY_ARRAY 的长度；n_known 为 0 时无意义 */
     int n_known;             /* 长度是常量吗（`int a[N]` 折出来才算） */
     Str name;                /* 结构体 / 联合体 / 未知名字（可为空） */
+    /* ---- 布局 / 对齐 / 别名（只增字段，旧字段含义不变） ---- */
+    int align;               /* 字节对齐；0=未知，1=无对齐要求（void 也是 1） */
+    int is_signed;           /* 有符号（整数/浮点/指针为 1，无符号/未知为 0） */
+    int is_const;            /* 带 const 限定 */
+    int is_volatile;         /* 带 volatile 限定 */
+    int is_enum;             /* TY_ENUM 置 1（底层类型见 underlying） */
+    int is_packed;           /* struct/union 带 packed 属性（对齐 1） */
+    int is_union;            /* TY_UNION 置 1 */
+    int is_func;             /* TY_FUNC 置 1（函数/函数指针类型） */
+    int is_closure;          /* 闭包类型（kind 也是 TY_FUNC） */
+    int is_tuple;            /* tuple 类型（kind 是 TY_STRUCT，字段名空） */
+    int is_slice;            /* TY_SLICE 置 1（16 字节：data + len） */
+    int is_managed;          /* `@T` 托管指针 */
+    int array_known;         /* 与 n_known 同步：数组长度已知 */
+    Type *underlying;        /* enum 底层类型 / typedef 目标 / 别名解析目标 */
+    TypeField *fields;       /* struct/union/tuple 字段表（按声明顺序） */
+    int nfields;
+};
+
+/* 属性 side table：key 是 AstType*（is_type=1）或 AstDecl*（is_type=0）。
+ * 只记布局用得上的 packed / aligned(N)，其余属性解析后丢弃。 */
+struct AttrInfo {
+    void *key;
+    int is_type;
+    int packed;
+    int aligned;
+    AttrInfo *next;
+};
+
+/* 泛型实例缓存：key 是「模板名 + 实参签名」字符串，value 是实例化后的 Type。
+ * 先放占位再布局，递归实例化（`struct N@T { N@T *next; }`）不会打转。 */
+struct GenCache {
+    Str key;
+    Type *ty;
+    GenCache *next;
+};
+
+/* 泛型实参环境：模板形参 -> 实参（类型实参求值、值实参折叠） */
+struct GenEnv {
+    AstGenParam *params;
+    AstGenArg *args;
+    Type *owner;
+    GenEnv *next;
 };
 
 /* ---- 符号 ---- */
@@ -172,6 +263,10 @@ struct Program {
     Arena *arena;            /* 内部：语义类型/符号都在这里分配 */
     TypeCache *tcache;       /* 内部：AstType* -> Type* 缓存 */
     DeclSym *dsyms;          /* 内部：AstDecl* -> Sym* 缓存 */
+    AttrInfo *attrs;         /* 内部：属性 side table（packed/aligned） */
+    GenCache *gcache;        /* 内部：泛型实例缓存（模板名+实参签名 -> Type） */
+    GenEnv *genv;            /* 内部：当前泛型实参环境（仅实例化期间非空） */
+    Func *curfunc;           /* 内部：正在解析体的函数（typeof/sizeof 查局部名） */
 };
 
 /* ---- 解析器 ---- */
@@ -192,6 +287,8 @@ struct Parser {
     int fallible_seen;       /* 当前声明里见过 `!error` */
     AstGenParam *gparams;    /* 当前泛型上下文（解析 `@T`/值实参用） */
     Func *curfunc;           /* 正在解析体的函数（软关键字查局部名） */
+    int attr_packed;         /* 当前类型说明符前捕获到的 packed 属性 */
+    int attr_aligned;        /* 当前类型说明符前捕获到的 aligned(N) */
 };
 
 /* ---- 公开接口前向声明 ---- */
@@ -209,6 +306,21 @@ Type *parse_decl_type(Program *p, AstDecl *d);
 Sym *parse_decl_sym(Program *p, AstDecl *d);
 Sym *parse_func_param(Func *f, Str name);
 Sym *parse_local_find(Program *p, Func *f, Str name);
+/* ---- 类型/布局/对齐/严格别名辅助（供 ub.c6 与全程序分析调用） ---- */
+int type_align_of(Type *t);
+i64 type_size_of(Type *t);
+TypeField *type_find_field(Type *t, Str name);
+int type_field_offset(Type *t, Str name, i64 *out);
+int type_is_compatible(Type *a, Type *b);
+int type_alias_compatible(Type *lvalue, Type *object);
+int type_is_char(Type *t);
+int type_is_integer(Type *t);
+int type_is_pointer(Type *t);
+int type_is_scalar(Type *t);
+int type_is_aggregate(Type *t);
+int type_is_void(Type *t);
+int type_is_float(Type *t);
+int type_can_align(Type *t, i64 offset);
 
 /* ---- 解析器前向声明 ---- */
 
@@ -229,6 +341,9 @@ static void ps_skip_braces(Parser *self);
 static void ps_skip_parens(Parser *self);
 static int ps_is_typename(Parser *self);
 static void ps_skip_attrs(Parser *self);
+static void ps_skip_attrs_ex(Parser *self, int *packed, int *aligned);
+static int ps_const_int(Program *p, AstExpr *n, i64 *out);
+static Type *ps_expr_type(Program *p, AstExpr *n);
 static AstType *ps_struct_spec(Parser *self, int is_union);
 static AstType *ps_enum_spec(Parser *self);
 static AstParam *ps_params(Parser *self, int *variadic);
@@ -344,6 +459,22 @@ static Type *ty_new(Program *p, int kind, int size)
     t->n_elem = -1;
     t->n_known = 0;
     t->name = ps_empty();
+    t->align = 0;
+    t->is_signed = 0;
+    t->is_const = 0;
+    t->is_volatile = 0;
+    t->is_enum = 0;
+    t->is_packed = 0;
+    t->is_union = 0;
+    t->is_func = 0;
+    t->is_closure = 0;
+    t->is_tuple = 0;
+    t->is_slice = 0;
+    t->is_managed = 0;
+    t->array_known = 0;
+    t->underlying = 0;
+    t->fields = 0;
+    t->nfields = 0;
     return t;
 }
 
@@ -354,7 +485,21 @@ static Type *ty_int(Program *p, int bits, int uns, int size)
     if (!t)
         return 0;
     t->bits = bits;
-    t->is_unsigned = uns;
+    t->is_unsigned = uns ? 1 : 0;
+    t->is_signed = uns ? 0 : 1;
+    t->align = size > 0 ? (size > 16 ? 16 : size) : 0;
+    return t;
+}
+
+static Type *ty_float(Program *p, int bits, int size)
+{
+    Type *t = ty_new(p, TY_FLOAT, size);
+
+    if (!t)
+        return 0;
+    t->bits = bits;
+    t->is_signed = 1;
+    t->align = size > 0 ? (size > 16 ? 16 : size) : 0;
     return t;
 }
 
@@ -362,8 +507,25 @@ static Type *ty_ptr(Program *p, Type *base)
 {
     Type *t = ty_new(p, TY_PTR, 8);
 
-    if (t)
-        t->elem = base;
+    if (!t)
+        return 0;
+    t->elem = base;
+    t->align = 8;
+    t->is_signed = 1;
+    return t;
+}
+
+static Type *ty_func(Program *p, Type *ret, int is_closure)
+{
+    Type *t = ty_new(p, TY_FUNC, 8);
+
+    if (!t)
+        return 0;
+    t->elem = ret;
+    t->align = 8;
+    t->is_func = 1;
+    t->is_closure = is_closure ? 1 : 0;
+    t->is_signed = 1;
     return t;
 }
 
@@ -376,6 +538,8 @@ static Type *ty_array(Program *p, Type *elem, i64 n, int known)
     t->elem = elem;
     t->n_elem = n;
     t->n_known = known;
+    t->array_known = known;
+    t->align = elem ? type_align_of(elem) : 0;
     if (elem && elem->size >= 0 && known && n >= 0) {
         i64 sz = (i64)elem->size * n;
 
@@ -389,8 +553,362 @@ static Type *ty_slice(Program *p, Type *elem)
 {
     Type *t = ty_new(p, TY_SLICE, 16);
 
-    if (t)
-        t->elem = elem;
+    if (!t)
+        return 0;
+    t->elem = elem;
+    t->align = 8;
+    t->is_slice = 1;
+    return t;
+}
+
+/* ---- 类型谓词 / 对齐 / 严格别名（公开接口，实现见下） ---- */
+
+/* 去掉 typedef/别名包装（防环上限 16 层） */
+static Type *type_strip(Type *t)
+{
+    int guard = 0;
+
+    while (t && t->underlying && guard++ < 16)
+        t = t->underlying;
+    return t;
+}
+
+int type_align_of(Type *t)
+{
+    if (!t)
+        return 0;
+    if (t->kind == TY_VOID)
+        return 1;
+    if (t->align > 0)
+        return t->align;
+    if (t->kind == TY_PTR || t->kind == TY_FUNC || t->kind == TY_SLICE)
+        return 8;
+    if (t->kind == TY_ARRAY)
+        return t->elem ? type_align_of(t->elem) : 0;
+    if (t->kind == TY_STRUCT || t->kind == TY_UNION) {
+        TypeField *f = t->fields;
+        int a = 1;
+        int seen = 0;
+
+        if (t->is_packed)
+            return 1;
+        for (; f; f = f->next) {
+            int fa = type_align_of(f->type);
+
+            if (fa > a)
+                a = fa;
+            seen = 1;
+        }
+        return seen ? a : 0;
+    }
+    if (t->size > 0)
+        return t->size > 16 ? 16 : t->size;
+    return 0;
+}
+
+i64 type_size_of(Type *t)
+{
+    return t ? (i64)t->size : -1;
+}
+
+int type_is_integer(Type *t)
+{
+    t = type_strip(t);
+    if (!t)
+        return 0;
+    return t->kind == TY_INT || t->kind == TY_BOOL || t->kind == TY_ENUM;
+}
+
+int type_is_float(Type *t)
+{
+    t = type_strip(t);
+    return t ? t->kind == TY_FLOAT : 0;
+}
+
+int type_is_pointer(Type *t)
+{
+    t = type_strip(t);
+    return t ? t->kind == TY_PTR : 0;
+}
+
+int type_is_void(Type *t)
+{
+    t = type_strip(t);
+    return t ? t->kind == TY_VOID : 0;
+}
+
+int type_is_scalar(Type *t)
+{
+    t = type_strip(t);
+    if (!t)
+        return 0;
+    return t->kind == TY_INT || t->kind == TY_BOOL || t->kind == TY_ENUM
+           || t->kind == TY_FLOAT || t->kind == TY_PTR;
+}
+
+/* C 的聚合类型：数组 / 结构体 / 联合体（标量之外） */
+int type_is_aggregate(Type *t)
+{
+    t = type_strip(t);
+    if (!t)
+        return 0;
+    return t->kind == TY_STRUCT || t->kind == TY_UNION || t->kind == TY_ARRAY;
+}
+
+/* 字符类型：char / signed char / unsigned char（及 u8/i8/byte 别名） */
+int type_is_char(Type *t)
+{
+    t = type_strip(t);
+    if (!t || t->kind != TY_INT || t->bits != 8)
+        return 0;
+    if (!t->name.s.len)
+        return 1;
+    if (str_is(t->name, "char") || str_is(t->name, "signed char")
+        || str_is(t->name, "unsigned char"))
+        return 1;
+    if (str_is(t->name, "u8") || str_is(t->name, "i8")
+        || str_is(t->name, "byte") || str_is(t->name, "uint8_t")
+        || str_is(t->name, "int8_t"))
+        return 1;
+    return 0;
+}
+
+int type_is_compatible(Type *a, Type *b)
+{
+    a = type_strip(a);
+    b = type_strip(b);
+    if (!a || !b)
+        return a == b;
+    if (a == b)
+        return 1;
+    if (a->kind == TY_UNKNOWN || b->kind == TY_UNKNOWN)
+        return 1;
+    if (a->kind == TY_PTR && b->kind == TY_PTR)
+        return type_is_compatible(a->elem, b->elem);
+    if (a->kind == TY_ARRAY && b->kind == TY_ARRAY) {
+        if (!type_is_compatible(a->elem, b->elem))
+            return 0;
+        if (a->n_known && b->n_known && a->n_elem != b->n_elem)
+            return 0;
+        return 1;
+    }
+    if (a->kind != b->kind)
+        return 0;
+    switch (a->kind) {
+    case TY_VOID:
+    case TY_BOOL:
+        return 1;
+    case TY_INT:
+        return a->bits == b->bits && a->is_unsigned == b->is_unsigned;
+    case TY_FLOAT:
+        return a->size == b->size;
+    case TY_STRUCT:
+    case TY_UNION:
+        if (a->name.s.len && b->name.s.len)
+            return str_eq(a->name, b->name);
+        return a == b;
+    case TY_SLICE:
+    case TY_FUNC:
+        return type_is_compatible(a->elem, b->elem);
+    default:
+        return 0;
+    }
+}
+
+/* 聚合/联合是否（递归）包含与 target 兼容的成员 */
+static int ps_agg_has_compat(Type *agg, Type *target, int depth)
+{
+    TypeField *f = 0;
+
+    if (!agg || depth > 8)
+        return 0;
+    if (agg->kind != TY_STRUCT && agg->kind != TY_UNION)
+        return 0;
+    for (f = agg->fields; f; f = f->next) {
+        Type *ft = type_strip(f->type);
+
+        if (!ft)
+            continue;
+        if (type_is_compatible(ft, target))
+            return 1;
+        if (ft->kind == TY_INT && target && target->kind == TY_INT
+            && ft->bits == target->bits)
+            return 1;
+        if ((ft->kind == TY_STRUCT || ft->kind == TY_UNION)
+            && ps_agg_has_compat(ft, target, depth + 1))
+            return 1;
+    }
+    return 0;
+}
+
+/* C99 6.5p7：lvalue 类型能不能访问 effective type 为 object 的对象。
+ * 规则见文件头；未知类型按兼容处理（宁可不报也不误报）。 */
+int type_alias_compatible(Type *lvalue, Type *object)
+{
+    Type *l = 0;
+    Type *o = 0;
+
+    if (!lvalue || !object)
+        return 1;
+    l = type_strip(lvalue);
+    o = type_strip(object);
+    if (!l || !o)
+        return 1;
+    if (l->kind == TY_UNKNOWN || o->kind == TY_UNKNOWN)
+        return 1;
+    if (type_is_compatible(l, o))
+        return 1;
+    if (type_is_char(l))
+        return 1;
+    if (l->kind == TY_INT && o->kind == TY_INT && l->bits == o->bits)
+        return 1;                /* 对应有/无符号（符号不同才走到这里） */
+    if (l->kind == TY_PTR && o->kind == TY_PTR) {
+        Type *le = type_strip(l->elem);
+        Type *oe = type_strip(o->elem);
+
+        if ((le && le->kind == TY_VOID) || (oe && oe->kind == TY_VOID))
+            return 1;            /* void* 只允许转换，不解引用 */
+        return 0;
+    }
+    if (l->kind == TY_STRUCT || l->kind == TY_UNION) {
+        if (ps_agg_has_compat(l, o, 0))
+            return 1;
+    }
+    if (o->kind == TY_STRUCT || o->kind == TY_UNION) {
+        if (ps_agg_has_compat(o, l, 0))
+            return 1;
+    }
+    return 0;
+}
+
+int type_can_align(Type *t, i64 offset)
+{
+    int a = type_align_of(t);
+
+    if (a <= 1)
+        return 1;
+    if (offset < 0)
+        return 0;
+    return (offset % (i64)a) == 0;
+}
+
+static TypeField *type_find_field_d(Type *t, Str name, int depth)
+{
+    TypeField *f = 0;
+
+    if (!t || depth > 8)
+        return 0;
+    for (f = t->fields; f; f = f->next) {
+        if (f->name.s.len && str_eq(f->name, name))
+            return f;
+    }
+    /* 匿名嵌套聚合：递归进字段类型（返回内层 TypeField，offset 相对内层） */
+    for (f = t->fields; f; f = f->next) {
+        TypeField *hit = 0;
+
+        if (f->name.s.len || !f->type)
+            continue;
+        hit = type_find_field_d(f->type, name, depth + 1);
+        if (hit)
+            return hit;
+    }
+    return 0;
+}
+
+TypeField *type_find_field(Type *t, Str name)
+{
+    if (t && !t->fields && t->underlying)
+        t = type_strip(t);
+    return type_find_field_d(t, name, 0);
+}
+
+static int type_field_offset_d(Type *t, Str name, i64 base, i64 *out,
+                               int depth)
+{
+    TypeField *f = 0;
+
+    if (!t || depth > 8)
+        return 0;
+    for (f = t->fields; f; f = f->next) {
+        if (f->offset < 0)
+            continue;
+        if (f->name.s.len && str_eq(f->name, name)) {
+            if (out)
+                *out = base + (i64)f->offset;
+            return 1;
+        }
+    }
+    for (f = t->fields; f; f = f->next) {
+        if (f->name.s.len || !f->type || f->offset < 0)
+            continue;
+        if (type_field_offset_d(f->type, name, base + (i64)f->offset, out,
+                                depth + 1))
+            return 1;
+    }
+    return 0;
+}
+
+/* 按名字找字段并累加匿名嵌套聚合的偏移（位域按所在字节偏移给） */
+int type_field_offset(Type *t, Str name, i64 *out)
+{
+    if (t && !t->fields && t->underlying)
+        t = type_strip(t);
+    return type_field_offset_d(t, name, 0, out, 0);
+}
+
+/* ---- 标准别名表（未见到 typedef 时也按它解析宽度/对齐） ---- */
+
+static const struct { const char *name; int bits; int uns; int is_float; } ty_aliases[] = {
+    { "u8", 8, 1, 0 }, { "i8", 8, 0, 0 },
+    { "u16", 16, 1, 0 }, { "i16", 16, 0, 0 },
+    { "u32", 32, 1, 0 }, { "i32", 32, 0, 0 },
+    { "u64", 64, 1, 0 }, { "i64", 64, 0, 0 },
+    { "usize", 64, 1, 0 }, { "isize", 64, 0, 0 },
+    { "size_t", 64, 1, 0 }, { "ssize_t", 64, 0, 0 },
+    { "ptrdiff_t", 64, 0, 0 }, { "uintptr_t", 64, 1, 0 },
+    { "intptr_t", 64, 0, 0 }, { "byte", 8, 1, 0 },
+    { "int8_t", 8, 0, 0 }, { "uint8_t", 8, 1, 0 },
+    { "int16_t", 16, 0, 0 }, { "uint16_t", 16, 1, 0 },
+    { "int32_t", 32, 0, 0 }, { "uint32_t", 32, 1, 0 },
+    { "int64_t", 64, 0, 0 }, { "uint64_t", 64, 1, 0 },
+    { "f32", 32, 0, 1 }, { "f64", 64, 0, 1 },
+};
+
+static int ty_alias_lookup(Str name, int *bits, int *uns, int *is_float)
+{
+    int i = 0;
+    int n = (int)(sizeof(ty_aliases) / sizeof(ty_aliases[0]));
+
+    for (i = 0; i < n; i++) {
+        if (!str_is(name, ty_aliases[i].name))
+            continue;
+        if (bits)
+            *bits = ty_aliases[i].bits;
+        if (uns)
+            *uns = ty_aliases[i].uns;
+        if (is_float)
+            *is_float = ty_aliases[i].is_float;
+        return 1;
+    }
+    return 0;
+}
+
+/* 别名类型：保留原名字（旧 type_bits 名字回退可用），underlying 指向规范基础类型
+ * （8 位别名指向名为 char 的类型，这样 type_is_char 认得出 u8/i8/byte） */
+static Type *ty_alias_type(Program *p, Str name, int bits, int uns, int is_float)
+{
+    int sz = is_float ? (bits == 16 ? 2 : bits == 32 ? 4 : 8)
+                      : (bits > 0 ? bits / 8 : -1);
+    Type *t = is_float ? ty_float(p, bits, sz) : ty_int(p, bits, uns, sz);
+    Type *u = 0;
+
+    if (!t)
+        return 0;
+    t->name = name;
+    u = is_float ? ty_float(p, bits, sz) : ty_int(p, bits, uns, sz);
+    if (u && !is_float && bits == 8)
+        u->name = ps_lit("char");
+    t->underlying = u;
     return t;
 }
 
@@ -670,19 +1188,150 @@ static void ps_skip_parens(Parser *self)
     }
 }
 
-/* 跳过 `__attribute__((...))` / `__declspec(...)`（可连续多个） */
-static void ps_skip_attrs(Parser *self)
+/* ---- 属性捕获（`__attribute__((packed))` / `__attribute__((aligned(N)))`） ---- */
+
+/* 属性 side table：只记 packed / aligned(N)，其余属性解析后丢弃 */
+static void attr_record(Program *p, void *key, int is_type, int packed,
+                        int aligned)
+{
+    AttrInfo *a = 0;
+
+    if (!p || !key || (!packed && aligned <= 0))
+        return;
+    a = (AttrInfo *)ps_palloc(p, sizeof(AttrInfo));
+    if (!a)
+        return;
+    a->key = key;
+    a->is_type = is_type;
+    a->packed = packed;
+    a->aligned = aligned;
+    a->next = p->attrs;
+    p->attrs = a;
+}
+
+static AttrInfo *attr_find(Program *p, void *key, int is_type)
+{
+    AttrInfo *a = p ? p->attrs : 0;
+
+    for (; a; a = a->next)
+        if (a->key == key && a->is_type == is_type)
+            return a;
+    return 0;
+}
+
+static int attr_packed(Program *p, void *key, int is_type)
+{
+    AttrInfo *a = attr_find(p, key, is_type);
+
+    return a ? a->packed : 0;
+}
+
+static int attr_aligned(Program *p, void *key, int is_type)
+{
+    AttrInfo *a = attr_find(p, key, is_type);
+
+    return a ? a->aligned : 0;
+}
+
+/* 跳到配对的 ')'（不吃掉它）；当前在 '(' 之后、深度 1 */
+static void ps_attr_skip_to_rparen(Parser *self)
+{
+    int depth = 1;
+    int guard = 0;
+
+    while (depth > 0 && self->tok.kind != TK_EOF && guard++ < 512) {
+        if (ps_at(self, "(")) {
+            depth++;
+        } else if (ps_at(self, ")")) {
+            depth--;
+            if (depth == 0)
+                return;
+        }
+        ps_adv(self);
+    }
+}
+
+/* `aligned` / `aligned(N)` / `aligned(__alignof__(T))`：N 折不出来就按 16 */
+static void ps_attr_aligned_val(Parser *self, int *aligned)
+{
+    int n = 16;
+
+    if (ps_at(self, "(")) {
+        ps_adv(self);
+        if (self->tok.kind == TK_NUM) {
+            n = (int)self->tok.ival;
+            ps_adv(self);
+        } else {
+            Parser save = *self;
+            AstExpr *e = 0;
+            i64 v = 0;
+
+            self->quiet = save.quiet + 1;
+            e = ps_cond(self);
+            if (e && ps_at(self, ")") && ps_const_int(self->prog, e, &v)
+                && v > 0) {
+                n = (int)v;
+            } else {
+                *self = save;
+                ps_attr_skip_to_rparen(self);
+            }
+        }
+        ps_expect(self, ")");
+    }
+    if (aligned && n > *aligned)
+        *aligned = n;
+}
+
+/* 跳过 `__attribute__((...))` / `__declspec(...)`（可连续多个）；同时把
+ * packed / aligned(N) 记到 `*packed` / `*aligned`（传 0 表示只跳过不关心） */
+static void ps_skip_attrs_ex(Parser *self, int *packed, int *aligned)
 {
     int guard = 0;
 
     for (guard = 0; guard < 64; guard++) {
-        if (!(ps_is_ident(self, "__attribute__") || ps_is_ident(self, "__attribute")
-              || ps_is_ident(self, "__declspec")))
+        if (ps_is_ident(self, "__declspec")) {
+            ps_adv(self);
+            if (ps_at(self, "("))
+                ps_skip_parens(self);
+            continue;
+        }
+        if (!(ps_is_ident(self, "__attribute__")
+              || ps_is_ident(self, "__attribute")))
             return;
         ps_adv(self);
-        if (ps_at(self, "("))
+        if (!ps_at(self, "("))
+            continue;
+        ps_adv(self);
+        if (!ps_at(self, "(")) {
             ps_skip_parens(self);
+            continue;
+        }
+        ps_adv(self);
+        while (self->tok.kind != TK_EOF && !ps_at(self, ")")) {
+            if (ps_is_ident(self, "packed") || ps_is_ident(self, "__packed__")) {
+                if (packed)
+                    *packed = 1;
+                ps_adv(self);
+            } else if (ps_is_ident(self, "aligned")
+                       || ps_is_ident(self, "__aligned__")) {
+                ps_adv(self);
+                ps_attr_aligned_val(self, aligned);
+            } else if (ps_at(self, "(")) {
+                ps_skip_parens(self);
+            } else if (ps_at(self, ",")) {
+                ps_adv(self);
+            } else {
+                ps_adv(self);
+            }
+        }
+        ps_expect(self, ")");
+        ps_expect(self, ")");
     }
+}
+
+static void ps_skip_attrs(Parser *self)
+{
+    ps_skip_attrs_ex(self, 0, 0);
 }
 
 /* 出错后重同步：吃到 ';'（吃掉），或在块的 '}' 前停下（不吃） */
@@ -708,6 +1357,232 @@ static void ps_resync(Parser *self)
     }
 }
 
+/* ---- 泛型实参环境查找（仅实例化期间 p->genv 非空） ---- */
+
+/* 在环境里找类型形参 `name`：找到返回 1 并给 Type*（实参不是类型时给未知类型） */
+static int ps_genv_type(Program *p, Str name, Type **out)
+{
+    GenEnv *e = p ? p->genv : 0;
+
+    for (; e; e = e->next) {
+        AstGenParam *gp = e->params;
+        AstGenArg *ga = e->args;
+
+        for (; gp && ga; gp = gp->next, ga = ga->next) {
+            GenEnv *old = 0;
+            Type *r = 0;
+
+            if (gp->is_value || !str_eq(gp->name, name))
+                continue;
+            old = p->genv;
+            p->genv = e->next;       /* 实参写在声明它的外层环境里 */
+            if (ga->is_type && ga->type) {
+                r = parse_type_of(p, ga->type);
+            } else {
+                r = ty_new(p, TY_UNKNOWN, -1);
+                if (r)
+                    r->name = name;
+            }
+            p->genv = old;
+            if (out)
+                *out = r;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 在环境里找值形参 `name` 并折出它的值 */
+static int ps_genv_value(Program *p, Str name, i64 *out)
+{
+    GenEnv *e = p ? p->genv : 0;
+
+    for (; e; e = e->next) {
+        AstGenParam *gp = e->params;
+        AstGenArg *ga = e->args;
+
+        for (; gp && ga; gp = gp->next, ga = ga->next) {
+            GenEnv *old = 0;
+            i64 v = 0;
+            int ok = 0;
+
+            if (!gp->is_value || !str_eq(gp->name, name))
+                continue;
+            if (ga->is_type || !ga->expr)
+                return 0;
+            old = p->genv;
+            p->genv = e->next;       /* 实参写在声明它的外层环境里 */
+            ok = ps_const_int(p, ga->expr, &v);
+            p->genv = old;
+            if (ok) {
+                if (out)
+                    *out = v;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* 查局部/形参符号：优先当前函数，其次扫所有已解析出体的函数（node_const_int
+ * 在解析结束后调用时 p->curfunc 为空，靠这一步兜住 sizeof(局部变量)） */
+static Sym *ps_local_sym(Program *p, Str name)
+{
+    Func *ff = p ? p->curfunc : 0;
+    Sym *s = 0;
+
+    if (ff && ff->body) {
+        s = parse_local_find(p, ff, name);
+        if (s)
+            return s;
+    }
+    for (ff = p ? p->funcs : 0; ff; ff = ff->next) {
+        if (!ff->body)
+            continue;
+        s = parse_local_find(p, ff, name);
+        if (s)
+            return s;
+    }
+    return 0;
+}
+
+/* 表达式 -> 语义类型（typeof / sizeof(expr) / 常量折叠用；认不出给 TY_UNKNOWN） */
+static Type *ps_expr_type(Program *p, AstExpr *n)
+{
+    Type *t = 0;
+    Type *u = 0;
+
+    if (!p || !n)
+        return 0;
+    switch (n->kind) {
+    case AE_INT:
+    case AE_CHAR:
+    case AE_BOOL:
+        return ty_int(p, 32, 0, 4);
+    case AE_FLOAT:
+        return ty_float(p, 64, 8);
+    case AE_STR:
+        return ty_ptr(p, ty_int(p, 8, 0, 1));
+    case AE_IDENT: {
+        Sym *s = 0;
+
+        if (str_is(n->name, "NULL") || str_is(n->name, "nil"))
+            return ty_ptr(p, ty_new(p, TY_VOID, 0));
+        s = prog_find(p, n->name, 0);
+        if (s && s->type)
+            return s->type;
+        s = ps_local_sym(p, n->name);
+        if (s && s->type)
+            return s->type;
+        return ty_new(p, TY_UNKNOWN, -1);
+    }
+    case AE_CAST:
+    case AE_COMPOUND_LIT:
+        return parse_type_of(p, n->type);
+    case AE_SIZEOF:
+    case AE_ALIGNOF:
+        return ty_alias_type(p, ps_lit("size_t"), 64, 1, 0);
+    case AE_UNARY:
+        if (n->op == AST_OP_DEREF) {
+            t = ps_expr_type(p, n->a);
+            if (!t)
+                return ty_new(p, TY_UNKNOWN, -1);
+            if (t->kind == TY_PTR || t->kind == TY_ARRAY
+                || t->kind == TY_SLICE)
+                return t->elem ? t->elem : ty_new(p, TY_UNKNOWN, -1);
+            if (t->kind == TY_FUNC)
+                return t;
+            return ty_new(p, TY_UNKNOWN, -1);
+        }
+        if (n->op == AST_OP_ADDR) {
+            t = ps_expr_type(p, n->a);
+            return ty_ptr(p, t);
+        }
+        if (n->op == AST_OP_NOT)
+            return ty_int(p, 32, 0, 4);
+        if (n->op == AST_OP_NONE && n->type)
+            return parse_type_of(p, n->type);   /* new T / @T / spawn */
+        return ps_expr_type(p, n->a);
+    case AE_INDEX:
+        t = ps_expr_type(p, n->a);
+        if (t && (t->kind == TY_PTR || t->kind == TY_ARRAY
+                  || t->kind == TY_SLICE) && t->elem)
+            return t->elem;
+        return ty_new(p, TY_UNKNOWN, -1);
+    case AE_MEMBER:
+        t = ps_expr_type(p, n->a);
+        if (n->op == AST_OP_ARROW && t) {
+            if (t->kind == TY_PTR || t->kind == TY_SLICE
+                || t->kind == TY_ARRAY)
+                t = t->elem;
+        }
+        if (t) {
+            TypeField *f = type_find_field(t, n->name);
+
+            if (f && f->type)
+                return f->type;
+        }
+        return ty_new(p, TY_UNKNOWN, -1);
+    case AE_CALL:
+        if (n->a && n->a->kind == AE_IDENT) {
+            Sym *s = prog_find(p, n->a->name, 0);
+
+            if (s && s->type && s->type->kind == TY_FUNC && s->type->elem)
+                return s->type->elem;
+            if (s && s->type && s->type->kind == TY_PTR && s->type->elem
+                && s->type->elem->kind == TY_FUNC && s->type->elem->elem)
+                return s->type->elem->elem;
+        }
+        if (n->a) {
+            t = ps_expr_type(p, n->a);
+            if (t && t->kind == TY_FUNC && t->elem)
+                return t->elem;
+            if (t && t->kind == TY_PTR && t->elem
+                && t->elem->kind == TY_FUNC && t->elem->elem)
+                return t->elem->elem;
+        }
+        return ty_new(p, TY_UNKNOWN, -1);
+    case AE_COND:
+        return ps_expr_type(p, n->b);
+    case AE_ASSIGN:
+    case AE_POSTFIX:
+        return ps_expr_type(p, n->a);
+    case AE_COMMA:
+        return ps_expr_type(p, n->b);
+    case AE_BINARY:
+        if (n->op == AST_OP_EQ || n->op == AST_OP_NE || n->op == AST_OP_LT
+            || n->op == AST_OP_GT || n->op == AST_OP_LE
+            || n->op == AST_OP_GE || n->op == AST_OP_ANDAND
+            || n->op == AST_OP_OROR)
+            return ty_int(p, 32, 0, 4);
+        t = ps_expr_type(p, n->a);
+        u = ps_expr_type(p, n->b);
+        if (t && t->kind == TY_FLOAT && t->size == 8)
+            return t;
+        if (u && u->kind == TY_FLOAT && u->size == 8)
+            return u;
+        if (t && t->kind == TY_FLOAT)
+            return t;
+        if (u && u->kind == TY_FLOAT)
+            return u;
+        if ((t && t->size == 8) || (u && u->size == 8)) {
+            int uns = (t && t->is_unsigned) || (u && u->is_unsigned);
+
+            return ty_int(p, 64, uns, 8);
+        }
+        if ((n->op == AST_OP_ADD || n->op == AST_OP_SUB)
+            && t && t->kind == TY_PTR)
+            return t;
+        if ((n->op == AST_OP_ADD || n->op == AST_OP_SUB)
+            && u && u->kind == TY_PTR)
+            return u;
+        return ty_int(p, 32, 0, 4);
+    default:
+        return ty_new(p, TY_UNKNOWN, -1);
+    }
+}
+
 /* ---- 常量折叠（数组长度、enum 值、case 值、sizeof） ---- */
 
 static int ps_const_int(Program *p, AstExpr *n, i64 *out)
@@ -724,8 +1599,11 @@ static int ps_const_int(Program *p, AstExpr *n, i64 *out)
         *out = n->ival;
         return 1;
     case AE_IDENT: {
-        Sym *s = prog_find(p, n->name, 0);
+        Sym *s = 0;
 
+        if (ps_genv_value(p, n->name, out))
+            return 1;
+        s = prog_find(p, n->name, 0);
         if (!s || s->kind != SYM_ENUMCONST)
             return 0;
         *out = s->cval;
@@ -767,43 +1645,28 @@ static int ps_const_int(Program *p, AstExpr *n, i64 *out)
     case AE_SIZEOF: {
         Type *t = 0;
 
-        if (n->type) {
+        if (n->type)
             t = parse_type_of(p, n->type);
-            if (t && t->size >= 0) {
-                *out = t->size;
-                return 1;
-            }
-            return 0;
-        }
-        if (n->a && n->a->kind == AE_IDENT) {
-            Sym *s = prog_find(p, n->a->name, 0);
-
-            if (s && s->type && s->type->size >= 0) {
-                *out = s->type->size;
-                return 1;
-            }
-        }
-        if (n->a && n->a->kind == AE_CAST && n->a->type) {
-            t = parse_type_of(p, n->a->type);
-            if (t && t->size >= 0) {
-                *out = t->size;
-                return 1;
-            }
+        else
+            t = ps_expr_type(p, n->a);
+        if (t && t->size >= 0) {
+            *out = t->size;
+            return 1;
         }
         return 0;
     }
     case AE_ALIGNOF: {
         Type *t = 0;
+        int a = 0;
 
         if (n->type)
             t = parse_type_of(p, n->type);
-        else if (n->a && n->a->kind == AE_CAST && n->a->type)
-            t = parse_type_of(p, n->a->type);
-        if (!t || t->size < 0)
+        else
+            t = ps_expr_type(p, n->a);
+        a = type_align_of(t);
+        if (a <= 0)
             return 0;
-        if (t->kind == TY_ARRAY && t->elem && t->elem->size > 0)
-            t = t->elem;
-        *out = t->size > 8 ? 8 : t->size;
+        *out = a;
         return 1;
     }
     case AE_BINARY:
@@ -844,80 +1707,328 @@ int node_const_int(Program *p, AstExpr *n, i64 *out)
 
 /* ---- 语义类型求值（parse_type_of） ---- */
 
-/* 结构体/联合体布局：自然对齐、对齐上限 8、未知成员令 size=-1；位域保守未知 */
-static void ps_layout_fields(Program *p, Type *t, AstField *f, int is_union)
+static TypeField *tf_new(Program *p, Str name, Type *ft, int off, int boff,
+                         int bw, int isbf)
 {
+    TypeField *f = (TypeField *)ps_palloc(p, sizeof(TypeField));
+
+    if (!f)
+        return 0;
+    f->name = name;
+    f->type = ft;
+    f->offset = off;
+    f->bit_offset = boff;
+    f->bit_width = bw;
+    f->is_bitfield = isbf ? 1 : 0;
+    f->next = 0;
+    return f;
+}
+
+static void tf_add(TypeField **head, TypeField **tail, int *n, TypeField *f)
+{
+    if (!f)
+        return;
+    f->next = 0;
+    if (*tail)
+        (*tail)->next = f;
+    else
+        *head = f;
+    *tail = f;
+    if (n)
+        (*n)++;
+}
+
+/* 结构体/联合体布局（x86-64 SysV C ABI 口径，见文件头）：返回后 t->fields /
+ * t->nfields / t->size / t->align / t->is_union / t->is_packed 都填好。
+ * packed：对齐 1、位域紧排；aligned：对齐提到 max(原对齐, aligned)。
+ * 未知字段类型：该字段及之后 offset 记 -1，size=-1/align=0，已算偏移保留。 */
+static void ps_layout_fields(Program *p, Type *t, AstField *f, int is_union,
+                             int packed, int aligned)
+{
+    TypeField *head = 0;
+    TypeField *tail = 0;
+    int nfields = 0;
     int off = 0;
     int align = 1;
     int unknown = 0;
+    int bf_active = 0;
+    int bf_off = 0;
+    int bf_bits = 0;
+    int bf_used = 0;
+    int bitpos = 0;
+    int guard = 0;
 
     if (!t)
         return;
-    for (; f; f = f->next) {
-        Type *ft = 0;
+    for (; f && guard++ < 4096; f = f->next) {
+        Type *ft = parse_type_of(p, f->type);
+        int isbf = f->width ? 1 : 0;
+        int wbad = 0;
+        int w = 0;
+        int fpacked = attr_packed(p, f->type, 1);
+        int falign = attr_aligned(p, f->type, 1);
+        int unit_bits = 0;
         int a = 1;
 
-        if (f->width) {
+        if (isbf) {
+            i64 wv = 0;
+
+            if (!ps_const_int(p, f->width, &wv) || wv < 0 || wv > 1024)
+                wbad = 1;
+            else
+                w = (int)wv;
+        }
+        if (unknown || wbad || !ft || ft->size < 0) {
+            TypeField *tf = tf_new(p, f->name, ft, -1, 0, isbf ? w : -1,
+                                   isbf);
+
             unknown = 1;
+            tf_add(&head, &tail, &nfields, tf);
             continue;
         }
-        ft = parse_type_of(p, f->type);
-        if (!ft || ft->size < 0) {
-            unknown = 1;
-            continue;
+        if (isbf) {
+            unit_bits = ft->bits > 0 ? ft->bits : ft->size * 8;
+            if (unit_bits <= 0)
+                unit_bits = 32;
+            if (w > unit_bits)
+                w = unit_bits;
         }
-        if (ft->size == 0)
-            continue;
-        a = ft->size > 8 ? 8 : ft->size;
-        if (a > align)
-            align = a;
         if (is_union) {
-            if (ft->size > off)
-                off = ft->size;
-        } else {
-            if (off % a)
-                off += a - off % a;
-            off += ft->size;
-        }
-    }
-    if (unknown) {
-        t->size = -1;
-        return;
-    }
-    if (!is_union && off > 0 && off % align)
-        off += align - off % align;
-    t->size = off;
-}
+            if (isbf) {
+                int ub = unit_bits / 8;
 
-static void ps_layout_tuple(Program *p, Type *t, AstType *elems)
-{
-    int off = 0;
-    int align = 1;
-    AstType *e = elems;
-
-    for (; e; e = e->next) {
-        Type *et = parse_type_of(p, e);
-
-        if (!et || et->size < 0) {
-            t->size = -1;
-            return;
-        }
-        if (et->size == 0)
-            continue;
-        {
-            int a = et->size > 8 ? 8 : et->size;
-
+                if (ub < 1)
+                    ub = 1;
+                if (ub > off)
+                    off = ub;
+                tf_add(&head, &tail, &nfields,
+                       tf_new(p, f->name, ft, 0, 0, w, 1));
+            } else {
+                if (ft->size > off)
+                    off = ft->size;
+                tf_add(&head, &tail, &nfields,
+                       tf_new(p, f->name, ft, 0, 0, -1, 0));
+            }
+            a = ft->align > 0 ? ft->align : 1;
+            if (packed || fpacked)
+                a = 1;
+            if (falign > a)
+                a = falign;
             if (a > align)
                 align = a;
-            if (off % a)
-                off += a - off % a;
-            off += et->size;
+            continue;
         }
+        if (isbf) {
+            if (w == 0) {
+                if (packed || fpacked) {
+                    tf_add(&head, &tail, &nfields,
+                           tf_new(p, f->name, ft, (bitpos + 7) / 8, 0, 0, 1));
+                } else {
+                    if (bf_active) {
+                        off = bf_off + bf_bits / 8;
+                        bf_active = 0;
+                    }
+                    a = ft->align > 0 ? ft->align : 1;
+                    if (falign > a)
+                        a = falign;
+                    if (off % a)
+                        off += a - off % a;
+                    if (a > align)
+                        align = a;
+                    tf_add(&head, &tail, &nfields,
+                           tf_new(p, f->name, ft, off, 0, 0, 1));
+                }
+                continue;
+            }
+            if (packed || fpacked) {
+                int total = bitpos;
+
+                tf_add(&head, &tail, &nfields,
+                       tf_new(p, f->name, ft, total / 8, total % 8, w, 1));
+                bitpos += w;
+                off = (bitpos + 7) / 8;
+                continue;
+            }
+            a = ft->align > 0 ? ft->align : 1;
+            if (falign > a)
+                a = falign;
+            if (!bf_active || bf_bits != unit_bits || bf_used + w > bf_bits) {
+                if (bf_active) {
+                    off = bf_off + bf_bits / 8;
+                    bf_active = 0;
+                }
+                if (off % a)
+                    off += a - off % a;
+                bf_off = off;
+                bf_bits = unit_bits;
+                bf_used = 0;
+                bf_active = 1;
+                if (a > align)
+                    align = a;
+            }
+            tf_add(&head, &tail, &nfields,
+                   tf_new(p, f->name, ft, bf_off, bf_used, w, 1));
+            bf_used += w;
+            continue;
+        }
+        /* 非位域字段 */
+        if (bf_active) {
+            off = bf_off + bf_bits / 8;
+            bf_active = 0;
+        }
+        a = ft->align > 0 ? ft->align : 1;
+        if (packed || fpacked)
+            a = 1;
+        if (falign > a)
+            a = falign;
+        if (off % a)
+            off += a - off % a;
+        if (a > align)
+            align = a;
+        tf_add(&head, &tail, &nfields,
+               tf_new(p, f->name, ft, off, 0, -1, 0));
+        off += ft->size;
+        bitpos = off * 8;
+    }
+    if (bf_active && !packed) {
+        off = bf_off + bf_bits / 8;
+        bf_active = 0;
+    }
+    if (packed && bitpos > 0 && (bitpos + 7) / 8 > off)
+        off = (bitpos + 7) / 8;
+    t->fields = head;
+    t->nfields = nfields;
+    t->is_union = is_union ? 1 : 0;
+    t->is_packed = packed ? 1 : 0;
+    if (unknown) {
+        t->size = -1;
+        t->align = 0;
+        return;
+    }
+    if (packed)
+        align = 1;
+    if (aligned > align)
+        align = aligned;
+    if (align < 1)
+        align = 1;
+    if (off > 0 && off % align)
+        off += align - off % align;
+    t->size = off;
+    t->align = align;
+}
+
+/* tuple：按元素顺序布局（复用 struct 算法，字段名空） */
+static void ps_layout_tuple(Program *p, Type *t, AstType *elems)
+{
+    TypeField *head = 0;
+    TypeField *tail = 0;
+    int nfields = 0;
+    int off = 0;
+    int align = 1;
+    int unknown = 0;
+    AstType *e = elems;
+    int guard = 0;
+
+    for (; e && guard++ < 4096; e = e->next) {
+        Type *et = parse_type_of(p, e);
+        int a = 1;
+
+        if (unknown || !et || et->size < 0) {
+            unknown = 1;
+            tf_add(&head, &tail, &nfields,
+                   tf_new(p, ps_empty(), et, -1, 0, -1, 0));
+            continue;
+        }
+        a = et->align > 0 ? et->align : 1;
+        if (off % a)
+            off += a - off % a;
+        if (a > align)
+            align = a;
+        tf_add(&head, &tail, &nfields,
+               tf_new(p, ps_empty(), et, off, 0, -1, 0));
+        off += et->size;
+    }
+    t->fields = head;
+    t->nfields = nfields;
+    t->is_tuple = 1;
+    if (unknown) {
+        t->size = -1;
+        t->align = 0;
+        return;
     }
     if (off > 0 && off % align)
         off += align - off % align;
     t->size = off;
+    t->align = align;
 }
+
+/* enum 底层类型（C ABI）：默认 int 4/4；有项值超出 int 范围时取 long 8/8 */
+static void ps_enum_layout(Program *p, Type *t, AstEnumItem *it)
+{
+    i64 next = 0;
+    int wide = 0;
+    AstEnumItem *i = it;
+    int guard = 0;
+
+    if (!t)
+        return;
+    t->is_enum = 1;
+    t->is_signed = 1;
+    t->is_unsigned = 0;
+    for (; i && guard++ < 4096; i = i->next) {
+        i64 v = next;
+
+        if (i->value && ps_const_int(p, i->value, &v))
+            next = v;
+        if (next < -2147483647 - 1 || next > 2147483647)
+            wide = 1;
+        next++;
+    }
+    if (wide) {
+        t->size = 8;
+        t->align = 8;
+        t->bits = 64;
+    } else {
+        t->size = 4;
+        t->align = 4;
+        t->bits = 32;
+    }
+    if (!t->underlying) {
+        Type *u = ty_int(p, t->bits, 0, t->size);
+
+        if (u)
+            u->align = t->align;
+        t->underlying = u;
+    }
+}
+
+/* 只在非泛型实例化期间写 AstType 指针缓存（实例化结果随实参变化，不能共用） */
+static void ps_tcache_put(Program *p, AstType *at, Type *t)
+{
+    if (p && at && t && !p->genv)
+        tycache_set(p, at, t);
+}
+
+static void ps_apply_quals(Type *t, AstType *at)
+{
+    if (!t || !at)
+        return;
+    if (at->flags & AST_TF_CONST)
+        t->is_const = 1;
+    if (at->flags & AST_TF_VOLATILE)
+        t->is_volatile = 1;
+}
+
+static Type *ps_unknown_named(Program *p, Str name)
+{
+    Type *t = ty_new(p, TY_UNKNOWN, -1);
+
+    if (t)
+        t->name = name;
+    return t;
+}
+
+static Type *ps_generic_type(Program *p, AstType *at);
 
 Type *parse_type_of(Program *p, AstType *at)
 {
@@ -926,20 +2037,34 @@ Type *parse_type_of(Program *p, AstType *at)
 
     if (!p || !at)
         return 0;
-    hit = tycache_get(p, at);
-    if (hit)
-        return hit;
+    if (!p->genv) {
+        hit = tycache_get(p, at);
+        if (hit)
+            return hit;
+    }
+    /* 泛型实例化期间：模板形参名先按实参替换（不碰 AstType 缓存） */
+    if (at->kind == AT_NAMED && p->genv) {
+        Type *sub = 0;
+
+        if (ps_genv_type(p, at->name, &sub))
+            return sub;
+    }
     switch (at->kind) {
     case AT_UNKNOWN:
-        t = ty_new(p, TY_UNKNOWN, -1);
-        if (t)
-            t->name = at->name;
+        t = ps_unknown_named(p, at->name);
         break;
     case AT_VOID:
         t = ty_new(p, TY_VOID, 0);
+        if (t)
+            t->align = 1;
         break;
     case AT_BOOL:
         t = ty_new(p, TY_BOOL, 1);
+        if (t) {
+            t->align = 1;
+            t->bits = 8;
+            t->is_signed = 1;
+        }
         break;
     case AT_CHAR:
         t = ty_int(p, 8, (at->flags & AST_TF_UNSIGNED) ? 1 : 0, 1);
@@ -957,9 +2082,10 @@ Type *parse_type_of(Program *p, AstType *at)
     }
     case AT_FLOAT: {
         int bits = at->bits;
-        int sz = bits == 16 ? 2 : bits == 32 ? 4 : bits == 64 ? 8 : -1;
+        int sz = bits == 16 ? 2 : bits == 32 ? 4 : bits == 64 ? 8
+                 : bits == 80 ? 16 : bits == 128 ? 16 : -1;
 
-        t = ty_new(p, TY_FLOAT, sz);
+        t = ty_float(p, bits, sz);
         if (t)
             t->name = at->name;
         break;
@@ -968,7 +2094,7 @@ Type *parse_type_of(Program *p, AstType *at)
         Sym *s = 0;
 
         if (str_is(at->name, "bf16")) {
-            t = ty_new(p, TY_FLOAT, 2);
+            t = ty_float(p, 16, 2);
             if (t)
                 t->name = at->name;
             break;
@@ -976,154 +2102,513 @@ Type *parse_type_of(Program *p, AstType *at)
         if (at->tag_kind == AST_TAG_ENUM) {
             s = prog_find(p, at->name, SYM_TAG);
             if (s && s->type && s->type->kind == TY_ENUM) {
-                tycache_set(p, at, s->type);
+                ps_tcache_put(p, at, s->type);
                 return s->type;
             }
             t = ty_new(p, TY_ENUM, 4);
             if (t) {
                 t->bits = 32;
+                t->align = 4;
+                t->is_enum = 1;
+                t->is_signed = 1;
                 t->name = at->name;
+                t->underlying = ty_int(p, 32, 0, 4);
             }
             break;
         }
         if (at->tag_kind == AST_TAG_STRUCT || at->tag_kind == AST_TAG_UNION) {
             s = prog_find(p, at->name, SYM_TAG);
             if (s && s->type) {
-                tycache_set(p, at, s->type);
+                ps_tcache_put(p, at, s->type);
                 return s->type;
             }
-            t = ty_new(p, at->tag_kind == AST_TAG_UNION ? TY_UNION : TY_STRUCT, -1);
+            t = ty_new(p, at->tag_kind == AST_TAG_UNION ? TY_UNION : TY_STRUCT,
+                       -1);
             if (t)
                 t->name = at->name;
             break;
         }
         s = prog_find(p, at->name, 0);
-        if (s && (s->kind == SYM_TYPEDEF || s->kind == SYM_TAG) && s->type) {
-            tycache_set(p, at, s->type);
+        if (s && s->kind == SYM_TYPEDEF && s->type) {
+            /* typedef：建别名包装，underlying 指向目标类型（兼容/别名判定用） */
+            Type *tgt = s->type;
+            Type *al = ty_new(p, tgt->kind, tgt->size);
+
+            if (!al) {
+                ps_tcache_put(p, at, tgt);
+                return tgt;
+            }
+            al->bits = tgt->bits;
+            al->is_unsigned = tgt->is_unsigned;
+            al->is_signed = tgt->is_signed;
+            al->elem = tgt->elem;
+            al->n_elem = tgt->n_elem;
+            al->n_known = tgt->n_known;
+            al->align = tgt->align;
+            al->is_enum = tgt->is_enum;
+            al->is_packed = tgt->is_packed;
+            al->is_union = tgt->is_union;
+            al->is_func = tgt->is_func;
+            al->is_closure = tgt->is_closure;
+            al->is_tuple = tgt->is_tuple;
+            al->is_slice = tgt->is_slice;
+            al->is_managed = tgt->is_managed;
+            al->array_known = tgt->array_known;
+            al->fields = tgt->fields;
+            al->nfields = tgt->nfields;
+            al->underlying = tgt;
+            al->name = tgt->name.s.len ? tgt->name : at->name;
+            ps_tcache_put(p, at, al);
+            return al;
+        }
+        if (s && s->kind == SYM_TAG && s->type) {
+            ps_tcache_put(p, at, s->type);
             return s->type;
         }
-        t = ty_new(p, TY_UNKNOWN, -1);
-        if (t)
-            t->name = at->name;
+        {
+            int ab = 0;
+            int au = 0;
+            int af = 0;
+
+            if (ty_alias_lookup(at->name, &ab, &au, &af)) {
+                t = ty_alias_type(p, at->name, ab, au, af);
+                break;
+            }
+        }
+        t = ps_unknown_named(p, at->name);
         break;
     }
     case AT_STRUCT:
-    case AT_UNION:
+    case AT_UNION: {
+        int packed = attr_packed(p, at, 1);
+        int aligned = attr_aligned(p, at, 1);
+
         t = ty_new(p, at->kind == AT_UNION ? TY_UNION : TY_STRUCT, -1);
         if (!t)
             return 0;
         t->name = at->name;
-        tycache_set(p, at, t);
-        ps_layout_fields(p, t, at->fields, at->kind == AT_UNION);
+        ps_tcache_put(p, at, t);     /* 先占位：自引用指针不递归 */
+        ps_layout_fields(p, t, at->fields, at->kind == AT_UNION, packed,
+                         aligned);
         return t;
+    }
     case AT_ENUM:
         t = ty_new(p, TY_ENUM, 4);
         if (t) {
             t->bits = 32;
+            t->align = 4;
+            t->is_enum = 1;
+            t->is_signed = 1;
             t->name = at->name;
+            t->underlying = ty_int(p, 32, 0, 4);
+            ps_enum_layout(p, t, at->items);
         }
         break;
     case AT_PTR:
-        t = ty_new(p, TY_PTR, 8);
-        if (t)
-            t->elem = parse_type_of(p, at->elem);
+        t = ty_ptr(p, parse_type_of(p, at->elem));
         break;
     case AT_MANAGED:
     case AT_WEAK:
     case AT_OWN:
     case AT_SHARED:
-        t = ty_new(p, TY_PTR, 8);
-        if (t)
-            t->elem = parse_type_of(p, at->elem);
+        t = ty_ptr(p, parse_type_of(p, at->elem));
+        if (t && at->kind == AT_MANAGED)
+            t->is_managed = 1;
         break;
     case AT_SLICE:
-        t = ty_new(p, TY_SLICE, 16);
-        if (t)
-            t->elem = parse_type_of(p, at->elem);
+        t = ty_slice(p, parse_type_of(p, at->elem));
         break;
-    case AT_ARRAY:
+    case AT_ARRAY: {
+        i64 n = -1;
+        int known = 0;
+
         t = ty_new(p, TY_ARRAY, -1);
         if (!t)
             return 0;
-        tycache_set(p, at, t);
+        ps_tcache_put(p, at, t);
         t->elem = parse_type_of(p, at->elem);
+        t->align = t->elem ? type_align_of(t->elem) : 0;
         if (at->has_len && at->n_elem >= 0) {
-            t->n_elem = at->n_elem;
-            t->n_known = 1;
+            n = at->n_elem;
+            known = 1;
         } else if (at->len_expr) {
             i64 v = 0;
 
             if (ps_const_int(p, at->len_expr, &v) && v >= 0) {
-                at->n_elem = v;
-                at->has_len = 1;
-                t->n_elem = v;
-                t->n_known = 1;
+                n = v;
+                known = 1;
             }
         }
-        if (t->n_known && t->elem && t->elem->size >= 0 && t->n_elem >= 0) {
-            i64 sz = (i64)t->elem->size * t->n_elem;
+        if (known) {
+            t->n_elem = n;
+            t->n_known = 1;
+            t->array_known = 1;
+            if (t->elem && t->elem->size >= 0) {
+                i64 sz = (i64)t->elem->size * n;
 
-            if (sz >= 0 && sz <= 0x7fffffff)
-                t->size = (int)sz;
+                if (sz >= 0 && sz <= 0x7fffffff)
+                    t->size = (int)sz;
+            }
         }
         return t;
+    }
     case AT_FUNC:
     case AT_CLOSURE:
-        t = ty_new(p, TY_FUNC, 8);
-        if (t)
-            t->elem = parse_type_of(p, at->ret);
+        t = ty_func(p, parse_type_of(p, at->ret), at->kind == AT_CLOSURE);
         break;
     case AT_TUPLE:
         t = ty_new(p, TY_STRUCT, -1);
         if (!t)
             return 0;
-        tycache_set(p, at, t);
+        t->is_tuple = 1;
+        ps_tcache_put(p, at, t);
         ps_layout_tuple(p, t, at->elems);
         return t;
-    case AT_GENERIC: {
-        Sym *s = prog_find(p, at->name, 0);
+    case AT_GENERIC:
+        t = ps_generic_type(p, at);
+        ps_tcache_put(p, at, t);
+        return t;
+    case AT_TYPEOF: {
+        Type *of = 0;
 
-        if (s && (s->kind == SYM_TYPEDEF || s->kind == SYM_TAG) && s->type) {
-            tycache_set(p, at, s->type);
-            return s->type;
+        if (at->of_type)
+            of = parse_type_of(p, at->of_type);
+        else if (at->expr)
+            of = ps_expr_type(p, at->expr);
+        if (of) {
+            ps_tcache_put(p, at, of);
+            return of;
         }
         t = ty_new(p, TY_UNKNOWN, -1);
-        if (t)
-            t->name = at->name;
         break;
     }
-    case AT_TYPEOF:
-        if (at->of_type) {
-            t = parse_type_of(p, at->of_type);
-            if (t) {
-                tycache_set(p, at, t);
-                return t;
-            }
-        }
-        if (at->expr && at->expr->kind == AE_IDENT) {
-            Sym *s = prog_find(p, at->expr->name, 0);
-
-            if (s && s->type) {
-                tycache_set(p, at, s->type);
-                return s->type;
-            }
-        }
-        if (at->expr && (at->expr->kind == AE_INT || at->expr->kind == AE_CHAR
-                         || at->expr->kind == AE_BOOL)) {
-            t = ty_int(p, 32, 0, 4);
-            break;
-        }
-        t = ty_new(p, TY_UNKNOWN, -1);
-        break;
     case AT_AUTO:
     case AT_VALUE:
     default:
-        t = ty_new(p, TY_UNKNOWN, -1);
-        if (t)
-            t->name = at->name;
+        t = ps_unknown_named(p, at->name);
         break;
     }
-    tycache_set(p, at, t);
+    ps_apply_quals(t, at);
+    ps_tcache_put(p, at, t);
+    return t;
+}
+
+/* ---- 泛型实例化（`Vect@int` / `Vect@(int, 4)`） ---- */
+
+/* 找模板声明：顶层 unit 里名字匹配且有泛型形参的 struct/union/enum/typedef
+ * （函数体内的泛型模板不进 unit，按未找到处理，见文件头边界说明） */
+static AstDecl *ps_find_generic_decl(Program *p, Str name)
+{
+    AstProgram *ap = p ? p->ast : 0;
+    AstUnit *u = ap ? ap->units : 0;
+
+    for (; u; u = u->next) {
+        AstDecl *d = u->decls;
+
+        for (; d; d = d->next) {
+            if (!d->gparams || d->name.s.len != name.s.len
+                || !str_eq(d->name, name))
+                continue;
+            if (d->kind == AD_STRUCT || d->kind == AD_UNION
+                || d->kind == AD_ENUM || d->kind == AD_TYPEDEF)
+                return d;
+        }
+    }
+    return 0;
+}
+
+/* 在环境链里把形参名换成实参 AstType（签名规范化/防递归用）；`outer` 给
+ * 实参所在的外层环境（实参本身可能还引用更外层的形参） */
+static AstType *ps_genv_sub_ast(GenEnv *e0, Str name, GenEnv **outer)
+{
+    GenEnv *e = e0;
+
+    for (; e; e = e->next) {
+        AstGenParam *gp = e->params;
+        AstGenArg *ga = e->args;
+
+        for (; gp && ga; gp = gp->next, ga = ga->next) {
+            if (gp->is_value || !str_eq(gp->name, name))
+                continue;
+            if (outer)
+                *outer = e->next;
+            return ga->is_type ? ga->type : 0;
+        }
+    }
+    return 0;
+}
+
+static AstExpr *ps_genv_sub_expr(GenEnv *e0, Str name, GenEnv **outer)
+{
+    GenEnv *e = e0;
+
+    for (; e; e = e->next) {
+        AstGenParam *gp = e->params;
+        AstGenArg *ga = e->args;
+
+        for (; gp && ga; gp = gp->next, ga = ga->next) {
+            if (!gp->is_value || !str_eq(gp->name, name))
+                continue;
+            if (outer)
+                *outer = e->next;
+            return ga->is_type ? 0 : ga->expr;
+        }
+    }
+    return 0;
+}
+
+/* 签名缓冲：固定 512 字节栈缓冲，满了截断（只做缓存 key，不追求完整） */
+static void ps_sig_put(char *buf, int cap, int *len, const char *s)
+{
+    while (s && *s && *len < cap - 1)
+        buf[(*len)++] = *s++;
+}
+
+static void ps_sig_str(Str s, char *buf, int cap, int *len)
+{
+    int i = 0;
+
+    for (i = 0; i < s.s.len && *len < cap - 1; i++)
+        buf[(*len)++] = s.s.data[i];
+}
+
+static void ps_sig_int(char *buf, int cap, int *len, i64 v)
+{
+    char tmp[24] = { 0 };
+    int n = 0;
+    int neg = 0;
+
+    if (v < 0) {
+        neg = 1;
+        v = -v;
+    }
+    if (v == 0)
+        tmp[n++] = '0';
+    while (v > 0 && n < 20) {
+        tmp[n++] = (char)('0' + (int)(v % 10));
+        v /= 10;
+    }
+    if (neg && *len < cap - 1)
+        buf[(*len)++] = '-';
+    while (n > 0 && *len < cap - 1)
+        buf[(*len)++] = tmp[--n];
+}
+
+static void ps_sig_expr(Program *p, GenEnv *env, AstExpr *e, char *buf,
+                        int cap, int *len, int depth);
+
+static void ps_sig_type(Program *p, GenEnv *env, AstType *at, char *buf,
+                        int cap, int *len, int depth)
+{
+    AstType *e = 0;
+    AstGenArg *ga = 0;
+
+    if (!buf || !len || *len >= cap - 1)
+        return;
+    if (!at) {
+        ps_sig_put(buf, cap, len, "0");
+        return;
+    }
+    if (depth > 8) {
+        ps_sig_put(buf, cap, len, "...");
+        return;
+    }
+    if (at->kind == AT_NAMED && env) {
+        GenEnv *outer = 0;
+        AstType *sub = ps_genv_sub_ast(env, at->name, &outer);
+
+        if (sub) {
+            ps_sig_type(p, outer, sub, buf, cap, len, depth + 1);
+            return;
+        }
+    }
+    ps_sig_put(buf, cap, len, "{");
+    ps_sig_int(buf, cap, len, at->kind);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_int(buf, cap, len, at->bits);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_int(buf, cap, len,
+               at->flags & (AST_TF_UNSIGNED | AST_TF_CONST | AST_TF_VOLATILE));
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_int(buf, cap, len, at->size);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_int(buf, cap, len, at->tag_kind);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_int(buf, cap, len, at->has_len);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_int(buf, cap, len, at->n_elem);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_int(buf, cap, len, at->name.s.len);
+    ps_sig_put(buf, cap, len, ":");
+    ps_sig_str(at->name, buf, cap, len);
+    ps_sig_put(buf, cap, len, "(");
+    ps_sig_type(p, env, at->elem, buf, cap, len, depth + 1);
+    ps_sig_put(buf, cap, len, ";");
+    ps_sig_type(p, env, at->ret, buf, cap, len, depth + 1);
+    ps_sig_put(buf, cap, len, ";");
+    ps_sig_type(p, env, at->of_type, buf, cap, len, depth + 1);
+    ps_sig_put(buf, cap, len, ";");
+    for (e = at->elems; e; e = e->next)
+        ps_sig_type(p, env, e, buf, cap, len, depth + 1);
+    for (ga = at->args; ga; ga = ga->next) {
+        ps_sig_put(buf, cap, len, "|");
+        if (ga->is_type)
+            ps_sig_type(p, env, ga->type, buf, cap, len, depth + 1);
+        else
+            ps_sig_expr(p, env, ga->expr, buf, cap, len, depth + 1);
+    }
+    ps_sig_put(buf, cap, len, ")");
+}
+
+static void ps_sig_expr(Program *p, GenEnv *env, AstExpr *e, char *buf,
+                        int cap, int *len, int depth)
+{
+    if (!buf || !len || *len >= cap - 1)
+        return;
+    if (!e) {
+        ps_sig_put(buf, cap, len, "0");
+        return;
+    }
+    if (depth > 8) {
+        ps_sig_put(buf, cap, len, "...");
+        return;
+    }
+    if (e->kind == AE_IDENT && env) {
+        GenEnv *outer = 0;
+        AstExpr *sub = ps_genv_sub_expr(env, e->name, &outer);
+
+        if (sub) {
+            ps_sig_expr(p, outer, sub, buf, cap, len, depth + 1);
+            return;
+        }
+    }
+    ps_sig_int(buf, cap, len, e->kind);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_int(buf, cap, len, e->op);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_int(buf, cap, len, e->ival);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_str(e->name, buf, cap, len);
+    ps_sig_put(buf, cap, len, "(");
+    ps_sig_expr(p, env, e->a, buf, cap, len, depth + 1);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_expr(p, env, e->b, buf, cap, len, depth + 1);
+    ps_sig_put(buf, cap, len, ",");
+    ps_sig_expr(p, env, e->c, buf, cap, len, depth + 1);
+    ps_sig_put(buf, cap, len, ")");
+}
+
+/* 实例缓存 key：模板名 + 实参签名（类型实参按当前环境规范化） */
+static Str ps_generic_key(Program *p, GenEnv *env, AstType *at)
+{
+    char buf[512] = { 0 };
+    int len = 0;
+    int cap = (int)sizeof buf;
+    AstGenArg *ga = 0;
+    char *out = 0;
+    int i = 0;
+
+    buf[0] = 0;
+    ps_sig_str(at->name, buf, cap, &len);
+    ps_sig_put(buf, cap, &len, "@(");
+    for (ga = at->args; ga; ga = ga->next) {
+        ps_sig_put(buf, cap, &len, "|");
+        if (ga->is_type) {
+            ps_sig_type(p, env, ga->type, buf, cap, &len, 0);
+        } else {
+            ps_sig_put(buf, cap, &len, "v");
+            ps_sig_expr(p, env, ga->expr, buf, cap, &len, 0);
+        }
+    }
+    ps_sig_put(buf, cap, &len, ")");
+    out = (char *)ps_palloc(p, len + 1);
+    if (!out)
+        return ps_empty();
+    for (i = 0; i < len; i++)
+        out[i] = buf[i];
+    out[len] = 0;
+    return (Str){ (char[:]){ out, len } };
+}
+
+/* 泛型类型实例化：找模板 -> 查/建缓存（先放占位防递归）-> 带实参环境布局 */
+static Type *ps_generic_type(Program *p, AstType *at)
+{
+    AstDecl *tmpl = ps_find_generic_decl(p, at->name);
+    Str key = ps_empty();
+    GenCache *gc = 0;
+    Type *t = 0;
+    GenEnv env = { 0, 0, 0, 0 };
+
+    if (!tmpl) {
+        Sym *s = prog_find(p, at->name, 0);
+
+        if (s && (s->kind == SYM_TYPEDEF || s->kind == SYM_TAG) && s->type)
+            return s->type;
+        return ps_unknown_named(p, at->name);
+    }
+    key = ps_generic_key(p, p->genv, at);
+    for (gc = p->gcache; gc; gc = gc->next)
+        if (str_eq(gc->key, key))
+            return gc->ty;
+    t = ty_new(p, tmpl->kind == AD_UNION ? TY_UNION
+                  : tmpl->kind == AD_ENUM ? TY_ENUM : TY_STRUCT, -1);
+    if (!t)
+        return ps_unknown_named(p, at->name);
+    t->name = at->name;
+    if (tmpl->kind == AD_ENUM) {
+        t->bits = 32;
+        t->align = 4;
+        t->is_enum = 1;
+        t->is_signed = 1;
+        t->underlying = ty_int(p, 32, 0, 4);
+    }
+    gc = (GenCache *)ps_palloc(p, sizeof(GenCache));
+    if (gc) {
+        gc->key = key;
+        gc->ty = t;
+        gc->next = p->gcache;
+        p->gcache = gc;
+    }
+    env.params = tmpl->gparams;
+    env.args = at->args;
+    env.owner = t;
+    env.next = p->genv;
+    p->genv = &env;
+    if (tmpl->kind == AD_STRUCT || tmpl->kind == AD_UNION) {
+        int packed = attr_packed(p, tmpl, 0);
+        int aligned = attr_aligned(p, tmpl, 0);
+
+        ps_layout_fields(p, t, tmpl->fields, tmpl->kind == AD_UNION, packed,
+                         aligned);
+    } else if (tmpl->kind == AD_ENUM) {
+        ps_enum_layout(p, t, tmpl->items);
+    } else {
+        Type *tgt = tmpl->type ? parse_type_of(p, tmpl->type) : 0;
+
+        if (tgt) {
+            t->kind = tgt->kind;
+            t->size = tgt->size;
+            t->bits = tgt->bits;
+            t->is_unsigned = tgt->is_unsigned;
+            t->is_signed = tgt->is_signed;
+            t->elem = tgt->elem;
+            t->n_elem = tgt->n_elem;
+            t->n_known = tgt->n_known;
+            t->align = tgt->align;
+            t->is_enum = tgt->is_enum;
+            t->is_union = tgt->is_union;
+            t->is_func = tgt->is_func;
+            t->is_closure = tgt->is_closure;
+            t->is_tuple = tgt->is_tuple;
+            t->is_slice = tgt->is_slice;
+            t->is_managed = tgt->is_managed;
+            t->array_known = tgt->array_known;
+            t->fields = tgt->fields;
+            t->nfields = tgt->nfields;
+            t->underlying = tgt;
+        }
+    }
+    p->genv = env.next;
     return t;
 }
 
@@ -1138,10 +2623,8 @@ Type *parse_decl_type(Program *p, AstDecl *d)
             return s->type;
         {
             Type *ret = parse_type_of(p, d->type);
-            Type *ft = ty_new(p, TY_FUNC, 8);
+            Type *ft = ty_func(p, ret, 0);
 
-            if (ft)
-                ft->elem = ret;
             return ft;
         }
     }
@@ -1760,7 +3243,6 @@ static void ps_struct_body(Parser *self, AstDecl *d, AstType *at, int is_union,
         int mflags = 0;
         int mfall = 0;
 
-        ps_skip_attrs(self);
         self->spec_flags = 0;
         self->fallible_seen = 0;
         self->static_seen = 0;
@@ -1773,13 +3255,23 @@ static void ps_struct_body(Parser *self, AstDecl *d, AstType *at, int is_union,
             Str mname = ps_empty();
             AstType *mtype = 0;
             AstParam *mparams = 0;
+            int ap = 0;
+            int aa = 0;
+            int ap2 = 0;
+            int aa2 = 0;
 
-            ps_skip_attrs(self);
+            ps_skip_attrs_ex(self, &ap, &aa);
             self->fallible_seen = mfall;
             ps_decl(self, base, &mname, &mtype, &mparams);
             if (!mtype)
                 mtype = base;
-            ps_skip_attrs(self);
+            ps_skip_attrs_ex(self, &ap2, &aa2);
+            if (ap2)
+                ap = 1;
+            if (aa2 > aa)
+                aa = aa2;
+            if (mtype && (ap || aa > 0))
+                attr_record(self->prog, mtype, 1, ap, aa);
             if (mtype->kind == AT_FUNC && (ps_at(self, "{") || ps_at(self, ";"))) {
                 int ffall = mfall || self->fallible_seen;
                 AstDecl *m = 0;
@@ -1849,14 +3341,29 @@ static AstDecl *ps_struct_decl(Parser *self, int is_union, AstType **out_type)
     AstDecl *d = 0;
     AstType *at = 0;
     Type *sem = 0;
+    int packed = self->attr_packed;
+    int aligned = self->attr_aligned;
+    int ap = 0;
+    int aa = 0;
+    int has_body = 0;
 
+    self->attr_packed = 0;
+    self->attr_aligned = 0;
     ps_adv(self);                /* struct / union */
-    ps_skip_attrs(self);
+    ps_skip_attrs_ex(self, &ap, &aa);
+    if (ap)
+        packed = 1;
+    if (aa > aligned)
+        aligned = aa;
     if (self->tok.kind == TK_IDENT && !ps_is_ident(self, "__attribute__")) {
         tag = self->tok.text;
         ps_adv(self);
     }
-    ps_skip_attrs(self);
+    ps_skip_attrs_ex(self, &ap, &aa);
+    if (ap)
+        packed = 1;
+    if (aa > aligned)
+        aligned = aa;
     if (ps_at(self, "@"))
         gps = ps_gen_params_at(self);
     set_pos(&self->b, l, c);
@@ -1889,9 +3396,24 @@ static AstDecl *ps_struct_decl(Parser *self, int is_union, AstType **out_type)
         at->col = c;
     }
     if (ps_at(self, "{")) {
+        has_body = 1;
         ps_struct_body(self, d, at, is_union, gps);
-        if (sem)
-            ps_layout_fields(self->prog, sem, d ? d->fields : at->fields, is_union);
+        ap = 0;
+        aa = 0;
+        ps_skip_attrs_ex(self, &ap, &aa);
+        if (ap)
+            packed = 1;
+        if (aa > aligned)
+            aligned = aa;
+    }
+    if (packed || aligned > 0) {
+        attr_record(self->prog, at, 1, packed, aligned);
+        attr_record(self->prog, d, 0, packed, aligned);
+    }
+    if (sem && has_body) {
+        sem->is_packed = packed ? 1 : 0;
+        ps_layout_fields(self->prog, sem, d ? d->fields : at->fields, is_union,
+                         packed, aligned);
     }
     if (out_type) {
         if (tag.s.len) {
@@ -1923,14 +3445,28 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
     AstGenParam *gps = 0;
     AstType *at = 0;
     Type *sem = 0;
+    int packed = self->attr_packed;
+    int aligned = self->attr_aligned;
+    int ap = 0;
+    int aa = 0;
 
+    self->attr_packed = 0;
+    self->attr_aligned = 0;
     ps_adv(self);                /* struct / union */
-    ps_skip_attrs(self);
+    ps_skip_attrs_ex(self, &ap, &aa);
+    if (ap)
+        packed = 1;
+    if (aa > aligned)
+        aligned = aa;
     if (self->tok.kind == TK_IDENT && !ps_is_ident(self, "__attribute__")) {
         tag = self->tok.text;
         ps_adv(self);
     }
-    ps_skip_attrs(self);
+    ps_skip_attrs_ex(self, &ap, &aa);
+    if (ap)
+        packed = 1;
+    if (aa > aligned)
+        aligned = aa;
     if (ps_at(self, "@"))
         gps = ps_gen_params_at(self);
     if (!ps_at(self, "{")) {
@@ -1956,6 +3492,8 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
                 ref->col = c;
                 ref->has_keyword = 1;
             }
+            if (ref && (packed || aligned > 0))
+                attr_record(self->prog, ref, 1, packed, aligned);
             return ref;
         }
     }
@@ -1981,9 +3519,23 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
         else
             tmp = self->b.d_struct(tag, 0);
         ps_struct_body(self, tmp, at, is_union, gps);
-        if (sem)
+        ap = 0;
+        aa = 0;
+        ps_skip_attrs_ex(self, &ap, &aa);
+        if (ap)
+            packed = 1;
+        if (aa > aligned)
+            aligned = aa;
+        if (packed || aligned > 0) {
+            attr_record(self->prog, at, 1, packed, aligned);
+            if (tmp)
+                attr_record(self->prog, tmp, 0, packed, aligned);
+        }
+        if (sem) {
+            sem->is_packed = packed ? 1 : 0;
             ps_layout_fields(self->prog, sem, tmp ? tmp->fields : at->fields,
-                             is_union);
+                             is_union, packed, aligned);
+        }
     }
     return at;
 }
@@ -2059,6 +3611,10 @@ static void ps_enum_body(Parser *self, Str tag, AstDecl *d, AstType *at,
             break;
     }
     ps_expect(self, "}");
+    if (d && d->items)
+        ps_enum_layout(self->prog, sem, d->items);
+    else if (at && at->items)
+        ps_enum_layout(self->prog, sem, at->items);
 }
 
 static AstDecl *ps_enum_decl(Parser *self, AstType **out_type)
@@ -2167,7 +3723,7 @@ static AstType *ps_enum_spec(Parser *self)
 
 /* ---- 类型说明符 ---- */
 
-static AstType *ps_typespec(Parser *self)
+static AstType *ps_typespec_raw(Parser *self)
 {
     int l = self->tok.line;
     int c = self->tok.col;
@@ -2186,7 +3742,14 @@ static AstType *ps_typespec(Parser *self)
     AstType *t = 0;
 
     for (guard = 0; guard < 128; guard++) {
-        ps_skip_attrs(self);
+        int ap = 0;
+        int aa = 0;
+
+        ps_skip_attrs_ex(self, &ap, &aa);
+        if (ap)
+            self->attr_packed = 1;
+        if (aa > self->attr_aligned)
+            self->attr_aligned = aa;
         if (ps_at_kw(self, KW_CONST)) { qflags |= AST_TF_CONST; ps_adv(self); continue; }
         if (ps_at_kw(self, KW_VOLATILE)) { qflags |= AST_TF_VOLATILE; ps_adv(self); continue; }
         if (ps_at_kw(self, KW_RESTRICT)) { qflags |= AST_TF_RESTRICT; ps_adv(self); continue; }
@@ -2304,7 +3867,7 @@ static AstType *ps_typespec(Parser *self)
     } else if (seen_float)
         t = self->b.t_float(32);
     else if (seen_double)
-        t = self->b.t_float(64);
+        t = self->b.t_float(nlong ? 80 : 64);
     else if (nshort)
         t = self->b.t_int(16, uns);
     else if (nlong)
@@ -2389,6 +3952,24 @@ static AstType *ps_typespec(Parser *self)
     ps_err(self, "expected a type");
     set_pos(&self->b, l, c);
     return self->b.t_unknown();
+}
+
+/* 类型说明符入口：捕获前导 `__attribute__` 并记到返回的 AstType 上（试解析
+ * quiet>0 时不记，免得副作用漏进 side table） */
+static AstType *ps_typespec(Parser *self)
+{
+    int ap = 0;
+    int aa = 0;
+    AstType *t = 0;
+
+    self->attr_packed = 0;
+    self->attr_aligned = 0;
+    t = ps_typespec_raw(self);
+    ap = self->attr_packed;
+    aa = self->attr_aligned;
+    if (t && (ap || aa > 0) && self->quiet == 0)
+        attr_record(self->prog, t, 1, ap, aa);
+    return t;
 }
 
 /* ---- 参数表与声明符 ---- */
@@ -4938,6 +6519,8 @@ static AstStmt *ps_block(Parser *self)
         blk->line = l;
         blk->col = c;
     }
+    if (blk && self->curfunc && !self->curfunc->body)
+        self->curfunc->body = blk;   /* 解析中就挂上，typeof/sizeof 能查局部名 */
     if (!ps_expect(self, "{"))
         return blk;
     while (!(self->tok.kind == TK_EOF) && !ps_at(self, "}")) {
@@ -4976,7 +6559,6 @@ static AstDecl *ps_typedef(Parser *self)
     self->spec_flags = 0;
     self->fallible_seen = 0;
     self->static_seen = 0;
-    ps_skip_attrs(self);
     base = ps_typespec(self);
     for (guard = 0; guard < 64; guard++) {
         int dl = self->tok.line;
@@ -5334,8 +6916,10 @@ static void ps_toplevel_after_base(Parser *self, AstType *base, int is_static,
             if (f)
                 f->params = ps_sym_params(self->prog, type->params);
             self->curfunc = f;
+            self->prog->curfunc = f;
             body = ps_block(self);
             self->curfunc = oldf;
+            self->prog->curfunc = oldf;
             self->gparams = oldg;
             if (f) {
                 f->body = body;
@@ -5424,11 +7008,13 @@ static void ps_toplevel(Parser *self)
 {
     int sl = self->tok.line;
     int sc = self->tok.col;
+    int pre_packed = 0;
+    int pre_aligned = 0;
 
     self->spec_flags = 0;
     self->fallible_seen = 0;
     self->static_seen = 0;
-    ps_skip_attrs(self);
+    ps_skip_attrs_ex(self, &pre_packed, &pre_aligned);
     if (self->tok.kind == TK_IDENT
         && (ps_is_ident(self, "_Static_assert")
             || ps_is_ident(self, "static_assert"))
@@ -5443,10 +7029,14 @@ static void ps_toplevel(Parser *self)
         AstType *ot = 0;
         AstDecl *d = 0;
 
+        self->attr_packed = pre_packed;
+        self->attr_aligned = pre_aligned;
         if (ps_at_kw(self, KW_ENUM))
             d = ps_enum_decl(self, &ot);
         else
             d = ps_struct_decl(self, ps_at_kw(self, KW_UNION), &ot);
+        self->attr_packed = 0;
+        self->attr_aligned = 0;
         if (d) {
             if (!d->gparams && self->gparams) {
                 d->gparams = self->gparams;
@@ -5593,9 +7183,11 @@ static void ps_test_block(Parser *self)
     f = fn_new(self, desc, ty_new(self->prog, TY_VOID, 0), sl, sc, 0);
     oldf = self->curfunc;
     self->curfunc = f;
+    self->prog->curfunc = f;
     set_pos(&self->b, sl, sc);
     body = ps_block(self);
     self->curfunc = oldf;
+    self->prog->curfunc = oldf;
     if (f) {
         f->body = body;
         ps_push_func(self, f);
@@ -6203,3 +7795,403 @@ test "新 AST：async / await / catch / f-string / 函数字面量 / switch / �
         return err(18, "最后一条语句不是 return");
 }
 
+test "类型宽度/对齐：基础类型、标准别名、指针/切片/函数指针/数组/tuple" {
+    u8 buf[65536] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Program *p = pp(&a,
+        "char c;\n"
+        "short sh;\n"
+        "int i;\n"
+        "long l;\n"
+        "long long ll;\n"
+        "float f;\n"
+        "double d;\n"
+        "long double ld;\n"
+        "bool b;\n"
+        "bf16 h;\n"
+        "u8 a8;\n"
+        "u16 a16;\n"
+        "u32 a32;\n"
+        "u64 a64;\n"
+        "i64 s64;\n"
+        "size_t szt;\n"
+        "ssize_t sst;\n"
+        "usize usz;\n"
+        "int *pt;\n"
+        "int[:] sl;\n"
+        "int (*fp)(int);\n"
+        "int arr[5];\n"
+        "(int, char) tp;\n");
+    Sym *s = 0;
+
+    if (parse_errors(p) != 0)
+        return err(1, "干净的类型声明不该有解析错误");
+    s = finds(p, "c");
+    if (!s || s->type->size != 1 || s->type->align != 1)
+        return err(2, "char 不是 1/1");
+    s = finds(p, "sh");
+    if (!s || s->type->size != 2 || s->type->align != 2)
+        return err(3, "short 不是 2/2");
+    s = finds(p, "i");
+    if (!s || s->type->size != 4 || s->type->align != 4 || !s->type->is_signed)
+        return err(4, "int 不是 4/4 有符号");
+    s = finds(p, "l");
+    if (!s || s->type->size != 8 || s->type->align != 8)
+        return err(5, "long 不是 8/8");
+    s = finds(p, "ll");
+    if (!s || s->type->size != 8 || s->type->align != 8)
+        return err(6, "long long 不是 8/8");
+    s = finds(p, "f");
+    if (!s || s->type->kind != TY_FLOAT || s->type->size != 4
+        || s->type->align != 4)
+        return err(7, "float 不是 4/4");
+    s = finds(p, "d");
+    if (!s || s->type->size != 8 || s->type->align != 8)
+        return err(8, "double 不是 8/8");
+    s = finds(p, "ld");
+    if (!s || s->type->size != 16 || s->type->align != 16)
+        return err(9, "long double 不是 16/16");
+    s = finds(p, "b");
+    if (!s || s->type->kind != TY_BOOL || s->type->size != 1
+        || s->type->align != 1)
+        return err(10, "bool 不是 1/1");
+    s = finds(p, "h");
+    if (!s || s->type->size != 2 || s->type->align != 2)
+        return err(11, "bf16 不是 2/2");
+    s = finds(p, "a8");
+    if (!s || s->type->size != 1 || s->type->align != 1
+        || !s->type->is_unsigned)
+        return err(12, "u8 别名不是 1/1 无符号");
+    s = finds(p, "a16");
+    if (!s || s->type->size != 2 || s->type->align != 2
+        || !s->type->is_unsigned)
+        return err(13, "u16 别名不是 2/2 无符号");
+    s = finds(p, "a32");
+    if (!s || s->type->size != 4 || s->type->align != 4
+        || !s->type->is_unsigned)
+        return err(14, "u32 别名不是 4/4 无符号");
+    s = finds(p, "a64");
+    if (!s || s->type->size != 8 || s->type->align != 8
+        || !s->type->is_unsigned)
+        return err(15, "u64 别名不是 8/8 无符号");
+    s = finds(p, "s64");
+    if (!s || s->type->size != 8 || s->type->align != 8
+        || s->type->is_unsigned)
+        return err(16, "i64 别名不是 8/8 有符号");
+    s = finds(p, "szt");
+    if (!s || s->type->size != 8 || s->type->align != 8
+        || !s->type->is_unsigned)
+        return err(17, "size_t 别名不是 8/8 无符号");
+    s = finds(p, "sst");
+    if (!s || s->type->size != 8 || s->type->align != 8
+        || s->type->is_unsigned)
+        return err(18, "ssize_t 别名不是 8/8 有符号");
+    s = finds(p, "usz");
+    if (!s || s->type->size != 8 || s->type->align != 8
+        || !s->type->is_unsigned)
+        return err(19, "usize 别名不是 8/8 无符号");
+    s = finds(p, "pt");
+    if (!s || s->type->kind != TY_PTR || s->type->size != 8
+        || s->type->align != 8 || !type_is_pointer(s->type))
+        return err(20, "指针不是 8/8");
+    s = finds(p, "sl");
+    if (!s || s->type->kind != TY_SLICE || s->type->size != 16
+        || s->type->align != 8 || !s->type->is_slice)
+        return err(21, "切片不是 16/8");
+    s = finds(p, "fp");
+    if (!s || s->type->size != 8 || s->type->align != 8)
+        return err(22, "函数指针不是 8/8");
+    s = finds(p, "arr");
+    if (!s || s->type->kind != TY_ARRAY || s->type->size != 20
+        || s->type->align != 4 || s->type->n_elem != 5)
+        return err(23, "int[5] 不是 20/4");
+    s = finds(p, "tp");
+    if (!s || s->type->size != 8 || s->type->align != 4
+        || !s->type->is_tuple || s->type->nfields != 2)
+        return err(24, "tuple (int, char) 不是 8/4 两字段");
+}
+
+test "布局：padding/位域/union/packed/aligned/嵌套/enum/typedef/typeof/泛型" {
+    u8 buf[65536] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Program *p = pp(&a,
+        "struct P { char c; int i; char d; };\n"
+        "struct B { unsigned a : 3; unsigned b : 5; unsigned c : 25; };\n"
+        "struct Z { char a; int : 0; char b; };\n"
+        "union U { int i; char c[8]; double d; };\n"
+        "struct __attribute__((packed)) PK { char a; int b; short c; };\n"
+        "struct __attribute__((packed)) PB { unsigned a : 3; unsigned b : 6; };\n"
+        "struct AL { char a; } __attribute__((aligned(16)));\n"
+        "struct N { struct P p; int z; };\n"
+        "struct AN { int a; struct { int x; }; int z; };\n"
+        "enum E { E_A = 1, E_B = 2 };\n"
+        "enum Big { BIG = 4294967296 };\n"
+        "typedef struct P PT;\n"
+        "typedef int MyInt;\n"
+        "PT ptv;\n"
+        "MyInt mi;\n"
+        "typeof(mi) mt;\n"
+        "struct Pair@T { T a; T b; };\n"
+        "Pair@int pi;\n"
+        "struct Vect@T { T *data; int n; };\n"
+        "Vect@int *vp;\n");
+    Sym *s = 0;
+    Type *t = 0;
+    Type *e = 0;
+    TypeField *f = 0;
+    i64 off = -1;
+
+    if (parse_errors(p) != 0)
+        return err(1, "布局测试的源码不该有解析错误");
+    s = finds(p, "P");
+    t = s ? s->type : 0;
+    if (!t || t->size != 12 || t->align != 4 || t->nfields != 3)
+        return err(2, "struct P 不是 size 12/align 4");
+    f = type_find_field(t, ps_lit("i"));
+    if (!f || f->offset != 4)
+        return err(3, "P.i 不在偏移 4（padding 不对）");
+    f = type_find_field(t, ps_lit("d"));
+    if (!f || f->offset != 8)
+        return err(4, "P.d 不在偏移 8");
+    s = finds(p, "B");
+    t = s ? s->type : 0;
+    if (!t || t->size != 8 || t->align != 4 || t->nfields != 3)
+        return err(5, "位域 struct B 不是 size 8/align 4");
+    f = type_find_field(t, ps_lit("a"));
+    if (!f || !f->is_bitfield || f->offset != 0 || f->bit_offset != 0
+        || f->bit_width != 3)
+        return err(6, "位域 a 位置/宽度不对");
+    f = type_find_field(t, ps_lit("b"));
+    if (!f || !f->is_bitfield || f->offset != 0 || f->bit_offset != 3
+        || f->bit_width != 5)
+        return err(7, "同类型相邻位域 b 没打包进同一个存储单元");
+    f = type_find_field(t, ps_lit("c"));
+    if (!f || !f->is_bitfield || f->offset != 4 || f->bit_offset != 0
+        || f->bit_width != 25)
+        return err(8, "放不下的位域 c 没换新存储单元");
+    s = finds(p, "Z");
+    t = s ? s->type : 0;
+    if (!t || t->size != 8 || t->align != 4)
+        return err(9, "零宽位域 struct Z 不是 size 8/align 4");
+    f = type_find_field(t, ps_lit("b"));
+    if (!f || f->offset != 4)
+        return err(10, "零宽位域后面的 b 没对齐到 4");
+    s = finds(p, "U");
+    t = s ? s->type : 0;
+    if (!t || t->size != 8 || t->align != 8 || !t->is_union)
+        return err(11, "union U 不是 size 8/align 8");
+    f = type_find_field(t, ps_lit("d"));
+    if (!f || f->offset != 0)
+        return err(12, "union 字段 offset 不是 0");
+    s = finds(p, "PK");
+    t = s ? s->type : 0;
+    if (!t || t->size != 7 || t->align != 1 || !t->is_packed)
+        return err(13, "packed struct PK 不是 size 7/align 1");
+    f = type_find_field(t, ps_lit("b"));
+    if (!f || f->offset != 1)
+        return err(14, "packed 字段 b 不在偏移 1");
+    f = type_find_field(t, ps_lit("c"));
+    if (!f || f->offset != 5)
+        return err(15, "packed 字段 c 不在偏移 5");
+    s = finds(p, "PB");
+    t = s ? s->type : 0;
+    if (!t || t->size != 2 || t->align != 1)
+        return err(16, "packed 位域 struct PB 不是 size 2/align 1");
+    f = type_find_field(t, ps_lit("b"));
+    if (!f || f->offset != 0 || f->bit_offset != 3)
+        return err(17, "packed 位域 b 没紧排到 bit 3");
+    s = finds(p, "AL");
+    t = s ? s->type : 0;
+    if (!t || t->size != 16 || t->align != 16)
+        return err(18, "aligned(16) struct AL 不是 size 16/align 16");
+    s = finds(p, "N");
+    t = s ? s->type : 0;
+    if (!t || t->size != 16 || t->align != 4)
+        return err(19, "嵌套 struct N 不是 size 16/align 4");
+    f = type_find_field(t, ps_lit("z"));
+    if (!f || f->offset != 12)
+        return err(20, "N.z 不在偏移 12");
+    s = finds(p, "AN");
+    t = s ? s->type : 0;
+    if (!t || t->size != 12 || t->align != 4)
+        return err(21, "匿名嵌套 struct AN 不是 size 12/align 4");
+    if (!type_field_offset(t, ps_lit("x"), &off) || off != 4)
+        return err(22, "匿名嵌套字段 x 的累计偏移不是 4");
+    s = finds(p, "E");
+    t = s ? s->type : 0;
+    if (!t || !t->is_enum || t->size != 4 || t->align != 4 || t->bits != 32)
+        return err(23, "enum E 底层不是 int 4/4");
+    if (!t->underlying || t->underlying->kind != TY_INT
+        || t->underlying->bits != 32)
+        return err(24, "enum E 的 underlying 不是 int");
+    s = finds(p, "Big");
+    t = s ? s->type : 0;
+    if (!t || t->size != 8 || t->align != 8 || t->bits != 64)
+        return err(25, "超出 int 的 enum Big 没取 long 8/8");
+    s = finds(p, "ptv");
+    t = s ? s->type : 0;
+    if (!t || t->kind != TY_STRUCT || t->size != 12 || !t->underlying
+        || t->underlying->kind != TY_STRUCT)
+        return err(26, "typedef struct P 的别名类型不对");
+    if (!type_is_compatible(t, t->underlying))
+        return err(27, "typedef 别名与目标类型不兼容");
+    s = finds(p, "mi");
+    t = s ? s->type : 0;
+    if (!t || t->size != 4 || !t->underlying
+        || t->underlying->kind != TY_INT)
+        return err(28, "typedef int 的别名类型不对");
+    s = finds(p, "mt");
+    t = s ? s->type : 0;
+    if (!t || t->size != 4 || !type_is_integer(t))
+        return err(29, "typeof(mi) 没求成 int");
+    s = finds(p, "pi");
+    t = s ? s->type : 0;
+    if (!t || t->size != 8 || t->align != 4 || t->nfields != 2)
+        return err(30, "泛型实例 Pair@int 不是 size 8/align 4");
+    f = type_find_field(t, ps_lit("b"));
+    if (!f || f->offset != 4 || !f->type || f->type->size != 4)
+        return err(31, "泛型实例字段 b 的偏移/类型不对");
+    s = finds(p, "vp");
+    t = s ? s->type : 0;
+    e = t ? t->elem : 0;
+    if (!e || e->kind != TY_STRUCT || e->size != 16 || e->align != 8)
+        return err(32, "泛型实例 Vect@int 不是 size 16/align 8");
+    f = type_find_field(e, ps_lit("n"));
+    if (!f || f->offset != 8)
+        return err(33, "Vect@int 字段 n 不在偏移 8");
+}
+
+test "常量折叠 sizeof/_Alignof 与严格别名判定" {
+    u8 buf[65536] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Program *p = pp(&a,
+        "struct P { char c; int i; char d; };\n"
+        "union U { int i; float f; };\n"
+        "enum E { E_A = 1, E_B = 2 };\n"
+        "typedef int MyInt;\n"
+        "typedef unsigned int u32t;\n"
+        "int arr[3];\n"
+        "int main(void) {\n"
+        "    struct P p;\n"
+        "    int x = sizeof(struct P) + _Alignof(struct P) + sizeof(arr) + _Alignof(double) + sizeof(p);\n"
+        "    int y = E_B * 2 + (int)sizeof(long double) + (int)sizeof(u64) + _Alignof(char);\n"
+        "    return x + y;\n"
+        "}\n");
+    Func *f = findf(p, "main");
+    AstStmt *st = 0;
+    i64 v = 0;
+    Sym *s = 0;
+    Type *ti = 0;
+    Type *tu = 0;
+    Type *tf = 0;
+    Type *td = 0;
+    Type *tc = 0;
+    Type *t8 = 0;
+    Type *tvp = 0;
+    Type *tip = 0;
+    Type *tcp = 0;
+    Type *tmi = 0;
+    Type *tge = 0;
+    Type *tga = 0;
+    Type *tgu = 0;
+
+    if (parse_errors(p) != 0)
+        return err(1, "常量折叠测试的源码不该有解析错误");
+    if (!f || !f->body || !f->body->body)
+        return err(2, "main 没解析出来");
+    st = f->body->body;
+    if (!st || st->kind != AS_DECL || !st->decls
+        || !str_is(st->decls->name, "p"))
+        return err(3, "main 第一条语句不是 struct P p");
+    st = st->next;
+    if (!st || st->kind != AS_DECL || !st->decls || !st->decls->init
+        || !node_const_int(p, st->decls->init, &v) || v != 48)
+        return err(4, "sizeof/_Alignof 折叠结果不是 48");
+    st = st->next;
+    if (!st || st->kind != AS_DECL || !st->decls || !st->decls->init
+        || !node_const_int(p, st->decls->init, &v) || v != 29)
+        return err(5, "enum/强转/sizeof 折叠结果不是 29");
+
+    s = finds(p, "gi");
+    if (s)
+        return err(6, "测试源不该有 gi");
+    {
+        Program *q = pp(&a,
+            "struct A { int x; double y; };\n"
+            "union U { int i; float f; };\n"
+            "enum E { E_A = 1 };\n"
+            "typedef int MyInt;\n"
+            "typedef unsigned int u32t;\n"
+            "int gi; unsigned int gu; float gf; double gd; char gc; u8 g8;\n"
+            "void *gvp; int *gip; char *gcp; MyInt gmi; u32t gu32;\n"
+            "enum E ge; struct A ga; union U guu;\n");
+        Sym *a1 = finds(q, "ga");
+
+        if (parse_errors(q) != 0)
+            return err(7, "别名测试的源码不该有解析错误");
+        s = finds(q, "gi");
+        ti = s ? s->type : 0;
+        s = finds(q, "gu");
+        tu = s ? s->type : 0;
+        s = finds(q, "gf");
+        tf = s ? s->type : 0;
+        s = finds(q, "gd");
+        td = s ? s->type : 0;
+        s = finds(q, "gc");
+        tc = s ? s->type : 0;
+        s = finds(q, "g8");
+        t8 = s ? s->type : 0;
+        s = finds(q, "gvp");
+        tvp = s ? s->type : 0;
+        s = finds(q, "gip");
+        tip = s ? s->type : 0;
+        s = finds(q, "gcp");
+        tcp = s ? s->type : 0;
+        s = finds(q, "gmi");
+        tmi = s ? s->type : 0;
+        s = finds(q, "ge");
+        tge = s ? s->type : 0;
+        tga = a1 ? a1->type : 0;
+        s = finds(q, "guu");
+        tgu = s ? s->type : 0;
+        if (!ti || !tu || !tf || !td || !tc || !t8 || !tvp || !tip
+            || !tcp || !tmi || !tge || !tga || !tgu)
+            return err(8, "别名测试的类型没解析全");
+        if (!type_is_compatible(ti, ti) || type_is_compatible(ti, tu))
+            return err(9, "同类型/有无符号的兼容判定不对");
+        if (!type_is_compatible(tmi, ti) || !type_is_compatible(tge, ti))
+            return err(10, "typedef/enum 底层兼容判定不对");
+        if (type_is_compatible(tf, ti) || type_is_compatible(td, tf))
+            return err(11, "float/double 与 int 不该兼容");
+        if (!type_alias_compatible(ti, ti))
+            return err(12, "同类型应可别名访问");
+        if (!type_alias_compatible(tu, ti))
+            return err(13, "对应有/无符号应可别名访问");
+        if (!type_alias_compatible(tc, td) || !type_alias_compatible(t8, td))
+            return err(14, "字符类型（含 u8 别名）应可访问任意对象");
+        if (type_alias_compatible(tf, ti) || type_alias_compatible(td, tf))
+            return err(15, "float/double 与 int 不该判成可别名");
+        if (!type_alias_compatible(tga, ti) || !type_alias_compatible(ti, tga))
+            return err(16, "聚合含兼容成员的别名判定不对");
+        if (!type_alias_compatible(tga, td))
+            return err(17, "聚合含 double 成员应可访问 double");
+        if (!type_alias_compatible(tgu, ti) || !type_alias_compatible(ti, tgu))
+            return err(18, "union 成员访问应放行");
+        if (!type_alias_compatible(tvp, tip))
+            return err(19, "void* 与对象指针应允许转换");
+        if (type_alias_compatible(tip, tcp))
+            return err(20, "int* 与 char* 不该判成可别名");
+        if (!type_is_char(tc) || type_is_char(ti))
+            return err(21, "type_is_char 判定不对");
+        if (!type_is_integer(tge) || !type_is_pointer(tip)
+            || !type_is_scalar(tip) || type_is_scalar(tga)
+            || !type_is_aggregate(tga))
+            return err(22, "类型谓词判定不对");
+        if (!type_can_align(ti, 4) || type_can_align(ti, 2)
+            || !type_can_align(tc, 3))
+            return err(23, "type_can_align 判定不对");
+        if (type_size_of(tip) != 8 || type_align_of(td) != 8
+            || type_align_of(tga) != 8)
+            return err(24, "type_size_of/type_align_of 结果不对");
+    }
+}
