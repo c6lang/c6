@@ -1126,12 +1126,25 @@ static int pp_lex(Str src, int file_id, PpTok *out, int cap)
                 pos++;
                 col++;
             }
-            if (pos - start == 1 && d[start] == 'f' && pos < len
-                && d[pos] == '"') {
-                pos = pp_lex_quoted(src, pos, &line, &col, '"');
-                kind = PT_STR;
-            } else {
-                kind = PT_IDENT;
+            /* 带前缀的字符串字面量整体是一个 pp-token：`f"…"`（c6 插值串）、
+             * `L"…"`（C99 6.4.5）、`u"…"`/`U"…"`/`u8"…"`（C11）。前缀若被单独
+             * 切成标识符，输出里就成了 `L "abc"`，语法层认不出宽串。 */
+            {
+                int pl = pos - start;
+                int ispre = 0;
+
+                if (pl == 1
+                    && (d[start] == 'f' || d[start] == 'L' || d[start] == 'U'
+                        || d[start] == 'u'))
+                    ispre = 1;
+                else if (pl == 2 && d[start] == 'u' && d[start + 1] == '8')
+                    ispre = 1;
+                if (ispre && pos < len && d[pos] == '"') {
+                    pos = pp_lex_quoted(src, pos, &line, &col, '"');
+                    kind = PT_STR;
+                } else {
+                    kind = PT_IDENT;
+                }
             }
         } else if ((c >= '0' && c <= '9')
                    || (c == '.' && pos + 1 < len && d[pos + 1] >= '0'
@@ -3215,9 +3228,68 @@ static void pp_do_directive(Pp *pp, PpTok *hash_tok, PpTok *d, int dn,
         pp_err(pp, mapped_line, col);
 }
 
+/* C99 6.4.6 / 翻译阶段第 1 步：`??X` 三字符组要在**词法之前**换成单个字符，
+ * 所以字符串字面量、注释、`#` 指令行里出现的都得换（tests/c/trigraph.c 把
+ * `#define`、`{}`、`[]`、`|`、`^`、`~` 和行尾续行全用三字符组写了一遍）。
+ * GCC 默认关掉这条（只在 -std=c99 / -trigraphs 下认），不能指望下游编译器。
+ * 返回的是替换后的新缓冲；原文里没有三字符组时原样返回，不产生拷贝。 */
+static char pp_tri_char(char c)
+{
+    switch (c) {
+    case '=': return '#';
+    case '/': return '\\';
+    case '\'': return '^';
+    case '(': return '[';
+    case ')': return ']';
+    case '<': return '{';
+    case '>': return '}';
+    case '!': return '|';
+    case '-': return '~';
+    default: return 0;
+    }
+}
+
+static Str pp_trigraphs(Pp *pp, Str src)
+{
+    int n = src.s.len;
+    int i = 0;
+    int hit = -1;
+    char *buf = 0;
+    int k = 0;
+
+    if (n < 3 || !src.s.data)
+        return src;
+    for (i = 0; i + 2 < n; i++) {
+        if (src.s.data[i] == '?' && src.s.data[i + 1] == '?'
+            && pp_tri_char(src.s.data[i + 2])) {
+            hit = i;
+            break;
+        }
+    }
+    if (hit < 0)
+        return src;
+    buf = (char *)pp_alloc(pp, n + 1, 1);
+    if (!buf)
+        return src;
+    for (i = 0; i < n; i++) {
+        if (i + 2 < n && src.s.data[i] == '?' && src.s.data[i + 1] == '?') {
+            char m = pp_tri_char(src.s.data[i + 2]);
+
+            if (m) {
+                buf[k++] = m;
+                i += 2;
+                continue;
+            }
+        }
+        buf[k++] = src.s.data[i];
+    }
+    buf[k] = 0;
+    return (Str){ (char[:]){ buf, k } };
+}
+
 static void pp_process_file(Pp *pp, int file_id, PpTokBuf *out)
 {
-    Str src = pp->reg[file_id].content;
+    Str src = pp_trigraphs(pp, pp->reg[file_id].content);
     int count = 0;
     PpTok *toks = 0;
     int n = 0;
