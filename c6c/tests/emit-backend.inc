@@ -1,7 +1,7 @@
 # emit-backend.inc —— C99 文本后端的唯一取值处（source 本文件，别再各写一份旗子名）。
 #
 # 五条消费 `--emit-c` 的门禁脚本都从这里取「用哪个程序、哪个旗子、产物扩展名、
-# 宿主编译口径、硬编码诊断文本」：
+# 宿主编译口径、硬编码诊断文本、要不要读「不支持登记表」」：
 #
 #   c6c/tests/c99-diff.sh      真消费产物（native vs C99 差分，文本后端唯一门禁）
 #   tests/unit/run.sh          真消费产物（unit 用例 `backends=` 里的 c99 分支）
@@ -31,6 +31,13 @@
 # 后端选择：默认 legacy（本轮零变化）。
 C6_EMIT_BACKEND=${C6_EMIT_BACKEND:-legacy}
 
+# 「不支持登记表」开关：**在 case 之前无条件给默认值**，ast 分支再覆盖成 1。
+# 不在分支里从零赋值的原因：CI 走 `./tests/c99-diff.sh`（/bin/sh = dash）且脚本 `set -u`，
+# 只要有一条分支漏赋值、或者新脚本配上了旧 inc，裸引用就直接死在
+# `EMIT_READ_OOS: parameter not set`（本轮真踩过）。默认 0 = 不读登记表 = legacy 口径，
+# 是安全方向；legacy 分支因此不再重复赋值。
+EMIT_READ_OOS=0
+
 # c6c99 与 c6c 同目录（c6c --emit-c99 按 argv[0] 同目录查找，本脚本直接调用它）。
 # 从 C6C 的目录推导，两个消费脚本（c6c/ 与仓库根）都能解析到同一个位置。
 C6C99=${C6C99:-$(dirname "$C6C")/c6c99}
@@ -54,6 +61,10 @@ ast)
     EMIT_C_EXT=c
     EMIT_CC_C99DIFF='-w -O1'                      # 与 legacy 同一把尺子（见顶部说明）
     EMIT_CC_UNIT='-std=c99 -O0 -w'                # 同上
+    # 登记表只在新后端生效：命中「行首是用例名」的条目 ⇒ c99-diff.sh 计入「跳过（登记）」。
+    # 收条目的口径见那张表头部：只有旧后端在同一把尺子（stdout+rc）上也过不了的才配进，
+    # 目前生效行 0 条；别在这里放宽。
+    EMIT_READ_OOS=1
     # 注意：ast 模式下 c6c 的这句诊断**不会被触发**（转交发生在 parse_args 之前），
     # 这里按「旗子名换掉」给出预期文本；真要成立须同提交改 main.c6 的诊断串。
     EMIT_DIAG_O_DIR="-o 给目录只适用于 -c / -S / --emit-c99 / --emit-llvm"
