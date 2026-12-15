@@ -348,8 +348,12 @@ async 是单线程协作式，但 `std.os.thread` 共享状态仍需人工保证
    越界检查跳过（不会猜成 0）。
 5. **不展开宏、预处理和 `#include`**：看的是文本层面能认出来的 c6 构造；宏生成
    的代码不在视野里。
-6. **类型模型是简化的**：`int` 按 32 位、指针按 8 字节、`i64`/`u64` 按 8 字节；
-   不对齐/严格别名（strict aliasing）这两类 UB **不查**。
+6. **类型模型**：`parse.c6` 的语义类型层已按 x86-64 SysV 给出基础宽度/对齐、
+   struct/union/位域/packed/aligned/数组/tuple/泛型实例/enum 布局，并提供
+   `type_align_of`/`type_size_of`/`type_find_field`/`type_alias_compatible`
+   等查询接口（`node_const_int` 能折叠 `sizeof`/`_Alignof`）；但不对齐/严格别名
+   （strict aliasing）这两类 UB **仍不查**——`ub.c6` 尚未接入 `UB-ALIGN`/
+   `UB-STRICTALIAS` 检查，接口先就位。
 7. **`switch` 穿透、无限循环、`goto` 跨作用域**这些控制流细节按直线代码近似：
    分支汇合处的变量状态取「两边一样才算已知」，否则降级成「未知」。
 8. **解析器不认的构造一律不猜**：内联汇编里带冒号的 `__asm__(… : … : …)`、
