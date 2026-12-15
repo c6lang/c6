@@ -63,6 +63,7 @@ import std.core.types;
 import std.analysis.lex;
 import std.analysis.ast;
 import std.analysis.parse;
+import std.analysis.cfg;
 import std.core.mem;
 import std.text.str;
 
@@ -145,6 +146,7 @@ struct Var {
     Str name;
     Type *type;
     int state;
+    int state_conf;          /* 0=一定 1=可能：CFG 汇合降级后不再拿「一定」的语气 */
     int is_static;
     i64 size;                /* 堆块字节数；-1 未知 */
     int line;                /* 进入当前状态的行号；0 未知 */
@@ -186,6 +188,16 @@ struct Ub {
     Var vnull;               /* 兜底变量：写进去就丢，但绝不崩 */
     int naccess;             /* 分析过的内存访问点（下标 / 解引用） */
     int nproven;             /* 其中能静态判定的（常量、范围、状态已知） */
+    int no_emit;             /* CFG 不动点迭代期间不落 Finding，收敛后统一报 */
+    u8 *df_buf;              /* CFG 数据流的临时快照池（跨函数复用，不落堆） */
+    int df_cap;
+};
+
+/* CFG 数据流临时分配池：块内状态快照用完即弃，不占 Arena */
+struct DfPool {
+    u8 *base;
+    int cap;
+    int used;
 };
 
 struct Ctx {
@@ -198,6 +210,9 @@ struct Ctx {
     int depth;               /* 内联深度：0 = 函数自身的函数体 */
     int inline_budget;       /* 这次函数分析里还能展开几次（防组合爆炸） */
     Ctx *parent;             /* 外层上下文（跨函数分析就靠这条链回溯） */
+    int cfg_mode;            /* 1=CFG 块遍历：控制流子块由 CFG 驱动，不重复递归 */
+    int in_cleanup;          /* 1=正在执行 defer/errdefer 清理块 */
+    DfPool *pool;            /* 非空时状态快照从临时池分配（用完即弃） */
 };
 
 /* ---- 前向声明 ---- */
@@ -461,6 +476,35 @@ static void *ub_alloc(Ub *u, int size)
     return 0;
 }
 
+/* CFG 数据流临时池分配：对齐到 8，失败返回 0（调用方退回 Arena） */
+static void *df_pool_alloc(DfPool *p, int size)
+{
+    int need = 0;
+    void *r = 0;
+
+    if (!p || !p->base || size <= 0)
+        return 0;
+    need = (size + 7) & ~7;
+    if (p->used + need > p->cap)
+        return 0;
+    r = p->base + p->used;
+    p->used = p->used + need;
+    memset(r, 0, (usize)size);
+    return r;
+}
+
+static Var *df_var_alloc(Ctx *c, int size)
+{
+    Var *v = 0;
+
+    if (c && c->pool) {
+        v = (Var *)df_pool_alloc(c->pool, size);
+        if (v)
+            return v;
+    }
+    return (Var *)ub_alloc(c->u, size);
+}
+
 static Var *var_find(Ctx *c, Str name)
 {
     Var *v = c->vars;
@@ -480,12 +524,13 @@ static Var *var_get(Ctx *c, Str name, Type *type)
             v->type = type;
         return v;
     }
-    v = (Var *)ub_alloc(c->u, sizeof(Var));
+    v = df_var_alloc(c, sizeof(Var));
     if (!v)
         return &c->u->vnull;             /* 兜底：写进去就丢，绝不崩 */
     v->name = name;
     v->type = type;
     v->state = VS_UNKNOWN;
+    v->state_conf = 0;
     v->is_static = 0;
     v->size = -1;
     v->line = 0;
@@ -509,8 +554,11 @@ static void var_set(Ctx *c, Str name, Type *type, int state, i64 size, int line)
     Var *v = var_get(c, name, type);
 
     v->state = state;
+    v->state_conf = 0;
     v->size = size;
     v->line = line;
+    v->has_val = 0;                  /* 换过值，旧的常量/范围事实作废 */
+    v->has_range = 0;
     v->alias = (Str){ (char[:]){ 0, 0 } };   /* 换过值就不再是别名 */
 }
 
@@ -524,7 +572,7 @@ static Var *vars_clone(Ctx *c)
     Var **tail = &head;
 
     for (; src; src = src->next) {
-        Var *v = (Var *)ub_alloc(c->u, sizeof(Var));
+        Var *v = df_var_alloc(c, sizeof(Var));
 
         if (!v)
             break;                       /* 内存不够：留一份短的快照，别崩 */
@@ -544,7 +592,7 @@ static Var *vars_clone_from(Ctx *c, Var *snap)
     Var **tail = &head;
 
     for (; snap; snap = snap->next) {
-        Var *v = (Var *)ub_alloc(c->u, sizeof(Var));
+        Var *v = df_var_alloc(c, sizeof(Var));
 
         if (!v)
             break;
@@ -570,6 +618,7 @@ static void vars_merge(Ctx *c, Var *a, Var *b)
                 break;
         if (!o || o->state != v->state || o->size != v->size) {
             v->state = VS_UNKNOWN;
+            v->state_conf = 0;
             v->size = -1;
             v->line = 0;
             v->has_range = 0;
@@ -583,9 +632,11 @@ static void var_forget(Ctx *c, Str name, Type *type)
     Var *v = var_get(c, name, type);
 
     v->state = VS_UNKNOWN;
+    v->state_conf = 0;
     v->size = -1;
     v->line = 0;
     v->alias = (Str){ (char[:]){ 0, 0 } };
+    v->has_val = 0;
     v->has_range = 0;
 }
 
@@ -612,8 +663,11 @@ static void var_alias(Ctx *c, Str dst, Str src, Type *type)
 
     d->alias = src;
     d->state = s->state;
+    d->state_conf = s->state_conf;
     d->size = s->size;
     d->line = s->line;
+    d->has_val = 0;
+    d->has_range = 0;
 }
 
 /* 名字的类型：先查函数里的表，再查全局符号表 */
@@ -707,18 +761,37 @@ static void ub_emit(Ub *u, int check, int conf, int line, int col, Str snip,
 {
     Finding *f = 0;
     Finding *p = 0;
+    Finding *prev = 0;
 
+    if (u->no_emit)
+        return;                      /* 不动点迭代阶段只算状态，不落发现 */
     if (ub_ignored(u, line, check)) {
         u->nsuppressed++;
+        return;
+    }
+    /* 同一行同一种只报一次；CFG 数据流迭代时若后来发现只能是「可能」，
+     * 把早先按「一定」报出的那条降级（并遵守 quiet_uncertain）。 */
+    for (p = u->list; p; prev = p, p = p->next) {
+        if (p->check != check || p->line != line)
+            continue;
+        if (p->conf == CONF_CERTAIN && conf == CONF_POSSIBLE) {
+            p->conf = CONF_POSSIBLE;
+            if (u->opts.quiet_uncertain) {
+                if (prev)
+                    prev->next = p->next;
+                else
+                    u->list = p->next;
+                if (u->tail == &p->next)
+                    u->tail = prev ? &prev->next : &u->list;
+                u->n--;
+            }
+        }
         return;
     }
     if (u->opts.quiet_uncertain && conf != CONF_CERTAIN)
         return;
     if (u->opts.max > 0 && u->n >= u->opts.max)
         return;
-    for (p = u->list; p; p = p->next)
-        if (p->check == check && p->line == line)
-            return;                  /* 同一行同一种只报一次 */
     f = (Finding *)ub_alloc(u, sizeof(Finding));
     if (!f)
         return;                      /* 内存不够：这条报不出来，但 oom 已经置位 */
@@ -886,7 +959,9 @@ static int deref_check(Ctx *c, AstExpr *target, AstExpr *site, int wr)
                            ub_s(u->a, " = realloc("));
             code = ub_cat4(u->a, name, ub_s(u->a, " = realloc("), name,
                            ub_s(u->a, ", n);   // 只用返回值，旧指针作废"));
-            ub_emit(u, UB_USE_AFTER_FREE, CONF_CERTAIN, line, col, snip, msg,
+            ub_emit(u, UB_USE_AFTER_FREE,
+                    root->state_conf ? CONF_POSSIBLE : CONF_CERTAIN,
+                    line, col, snip, msg,
                     ub_fix(FIX_NOTE, root->line, text, code));
             return 1;
         }
@@ -921,7 +996,9 @@ static int deref_check(Ctx *c, AstExpr *target, AstExpr *site, int wr)
                 }
                 msg = sb_close(b);
             }
-            ub_emit(u, UB_USE_AFTER_FREE, CONF_CERTAIN, line, col, snip, msg,
+            ub_emit(u, UB_USE_AFTER_FREE,
+                    root->state_conf ? CONF_POSSIBLE : CONF_CERTAIN,
+                    line, col, snip, msg,
                     ub_fix(FIX_NOTE, root->line, text, code));
             return 1;
         }
@@ -931,7 +1008,9 @@ static int deref_check(Ctx *c, AstExpr *target, AstExpr *site, int wr)
             Str code = ub_cat(u->a, ub_cat(u->a, ub_s(u->a, "if (!"), name),
                               ub_s(u->a, ") { /* 空指针：报错返回 */ }"));
 
-            ub_emit(u, UB_NULL_DEREF, CONF_CERTAIN, line, col, snip, msg,
+            ub_emit(u, UB_NULL_DEREF,
+                    v->state_conf ? CONF_POSSIBLE : CONF_CERTAIN,
+                    line, col, snip, msg,
                     ub_fix(FIX_GUARD, line, text, code));
             return 1;
         }
@@ -1281,6 +1360,347 @@ static void mark_or_guards(Ctx *c, AstExpr *cond)
         return;
     }
     mark_guard_false(c, cond);
+}
+
+/* ---- CFG 边细化：条件真假 / switch case 值沿边收紧状态 ---- */
+
+static int refineable_var(Var *v)
+{
+    if (!v)
+        return 0;
+    if (!v->type)
+        return 1;
+    if (v->type->kind == TY_PTR || v->type->kind == TY_ARRAY
+        || v->type->kind == TY_SLICE || v->type->kind == TY_STRUCT
+        || v->type->kind == TY_UNION)
+        return 0;
+    return 1;
+}
+
+static void refine_var_val(Ctx *c, Str name, i64 k)
+{
+    Var *v = var_resolve(c, var_find(c, name));
+
+    if (!refineable_var(v))
+        return;
+    v->has_val = 1;
+    v->val = k;
+    v->has_range = 1;
+    v->lo = k;
+    v->hi = k;
+}
+
+static void refine_bound(Ctx *c, Str name, int is_lo, i64 b)
+{
+    Var *v = var_resolve(c, var_find(c, name));
+
+    if (!refineable_var(v) || !v->has_range)
+        return;
+    if (is_lo) {
+        if (b > v->lo)
+            v->lo = b;
+    } else {
+        if (b < v->hi)
+            v->hi = b;
+    }
+    if (v->lo > v->hi)
+        v->has_range = 0;
+}
+
+static void refine_cmp(Ctx *c, AstExpr *cond, int truth)
+{
+    Str g = { (char[:]){ 0, 0 } };
+    i64 k = 0;
+    int op = 0;
+
+    if (!cond || cond->kind != AE_BINARY)
+        return;
+    op = cond->op;
+    if (op != AST_OP_LT && op != AST_OP_LE && op != AST_OP_GT
+        && op != AST_OP_GE && op != AST_OP_EQ && op != AST_OP_NE)
+        return;
+    if (ident_of(cond->a, &g) && node_const_int(c->u->prog, cond->b, &k)) {
+        /* ident op const */
+    } else if (ident_of(cond->b, &g) && node_const_int(c->u->prog, cond->a, &k)) {
+        if (op == AST_OP_LT)
+            op = AST_OP_GT;
+        else if (op == AST_OP_GT)
+            op = AST_OP_LT;
+        else if (op == AST_OP_LE)
+            op = AST_OP_GE;
+        else if (op == AST_OP_GE)
+            op = AST_OP_LE;
+    } else {
+        return;
+    }
+    if (op == AST_OP_EQ) {
+        if (truth)
+            refine_var_val(c, g, k);
+        return;
+    }
+    if (op == AST_OP_NE) {
+        if (!truth)
+            refine_var_val(c, g, k);
+        return;
+    }
+    if (op == AST_OP_LT) {
+        if (truth)
+            refine_bound(c, g, 0, k - 1);
+        else
+            refine_bound(c, g, 1, k);
+    } else if (op == AST_OP_LE) {
+        if (truth)
+            refine_bound(c, g, 0, k);
+        else
+            refine_bound(c, g, 1, k + 1);
+    } else if (op == AST_OP_GT) {
+        if (truth)
+            refine_bound(c, g, 1, k + 1);
+        else
+            refine_bound(c, g, 0, k);
+    } else if (op == AST_OP_GE) {
+        if (truth)
+            refine_bound(c, g, 1, k);
+        else
+            refine_bound(c, g, 0, k - 1);
+    }
+}
+
+/* `r = f(p); if (r != 0) …`：条件为真时 r 非 0 ⇒ 产生 r 的调用成功 ⇒ p 非空 */
+static void ret_contract_true(Ctx *c, AstExpr *cond)
+{
+    Str g = { (char[:]){ 0, 0 } };
+    Var *tv = 0;
+    i64 k = 0;
+    int op = 0;
+
+    if (!cond)
+        return;
+    if (cond->kind == AE_IDENT) {
+        tv = var_find(c, cond->name);
+        if (tv && tv->ret_call)
+            mark_pred_nonnull(c, tv->ret_call);
+        return;
+    }
+    if (cond->kind != AE_BINARY)
+        return;
+    op = cond->op;
+    if (ident_of(cond->a, &g) && node_const_int(c->u->prog, cond->b, &k)) {
+    } else if (ident_of(cond->b, &g) && node_const_int(c->u->prog, cond->a, &k)) {
+        if (op == AST_OP_LT)
+            op = AST_OP_GT;
+        else if (op == AST_OP_GT)
+            op = AST_OP_LT;
+        else if (op == AST_OP_LE)
+            op = AST_OP_GE;
+        else if (op == AST_OP_GE)
+            op = AST_OP_LE;
+    } else {
+        return;
+    }
+    tv = var_find(c, g);
+    if (!tv || !tv->ret_call)
+        return;
+    if ((op == AST_OP_NE && k == 0) || (op == AST_OP_EQ && k != 0))
+        mark_pred_nonnull(c, tv->ret_call);
+}
+
+/* 条件为假时也成立的非 0 契约：`if (r == 0) return;`、`if (!r) return;` */
+static void ret_contract_false(Ctx *c, AstExpr *cond)
+{
+    Str g = { (char[:]){ 0, 0 } };
+    Var *tv = 0;
+    i64 k = 0;
+    int op = 0;
+
+    if (!cond)
+        return;
+    if (cond->kind == AE_UNARY && cond->op == AST_OP_NOT && cond->a
+        && cond->a->kind == AE_IDENT) {
+        tv = var_find(c, cond->a->name);
+        if (tv && tv->ret_call)
+            mark_pred_nonnull(c, tv->ret_call);
+        return;
+    }
+    if (cond->kind != AE_BINARY)
+        return;
+    op = cond->op;
+    if (ident_of(cond->a, &g) && node_const_int(c->u->prog, cond->b, &k)) {
+    } else if (ident_of(cond->b, &g) && node_const_int(c->u->prog, cond->a, &k)) {
+        if (op == AST_OP_LT)
+            op = AST_OP_GT;
+        else if (op == AST_OP_GT)
+            op = AST_OP_LT;
+        else if (op == AST_OP_LE)
+            op = AST_OP_GE;
+        else if (op == AST_OP_GE)
+            op = AST_OP_LE;
+    } else {
+        return;
+    }
+    tv = var_find(c, g);
+    if (!tv || !tv->ret_call)
+        return;
+    if ((op == AST_OP_EQ && k == 0) || (op == AST_OP_NE && k != 0))
+        mark_pred_nonnull(c, tv->ret_call);
+}
+
+/* 沿 TRUE/FALSE 边细化条件：`p`/`!p`/`p == 0`/`p != 0`、`&&`/`||`、比较与区间 */
+static void refine_cond(Ctx *c, AstExpr *cond, int truth)
+{
+    Str g = { (char[:]){ 0, 0 } };
+
+    if (!cond)
+        return;
+    if (cond->kind == AE_BINARY && cond->op == AST_OP_ANDAND) {
+        if (truth) {
+            refine_cond(c, cond->a, 1);
+            refine_cond(c, cond->b, 1);
+        } else {
+            and_guard_forget(c, cond);
+        }
+        return;
+    }
+    if (cond->kind == AE_BINARY && cond->op == AST_OP_OROR) {
+        if (!truth) {
+            refine_cond(c, cond->a, 0);
+            refine_cond(c, cond->b, 0);
+        }
+        return;
+    }
+    if (cond->kind == AE_UNARY && cond->op == AST_OP_NOT) {
+        refine_cond(c, cond->a, !truth);
+        return;
+    }
+    if (truth) {
+        if (nonnull_test(cond, &g)) {
+            mark_nonnull(c, g);
+            ret_contract_true(c, cond);
+            return;
+        }
+        if (cond->kind == AE_CALL) {
+            mark_pred_nonnull(c, cond);
+            return;
+        }
+        ret_contract_true(c, cond);
+        refine_cmp(c, cond, 1);
+    } else {
+        if (null_test(cond, &g)) {
+            mark_nonnull(c, g);
+            return;
+        }
+        ret_contract_false(c, cond);
+        refine_cmp(c, cond, 0);
+    }
+}
+
+/* switch case 边：`x == 常量` 或 `x in lo..hi` 细化 subject */
+static void refine_case(Ctx *c, AstExpr *subj, AstExpr *ce)
+{
+    Str g = { (char[:]){ 0, 0 } };
+    Var *v = 0;
+    AstExpr *it = 0;
+
+    if (!subj || !ce)
+        return;
+    while (subj->kind == AE_CAST && subj->a)
+        subj = subj->a;
+    if (!ident_of(subj, &g))
+        return;
+    v = var_resolve(c, var_find(c, g));
+    if (!refineable_var(v))
+        return;
+    if (ce->kind == AE_BINARY && ce->op == AST_OP_NONE && ce->a && ce->b) {
+        i64 lo = 0;
+        i64 hi = 0;
+
+        if (node_const_int(c->u->prog, ce->a, &lo)
+            && node_const_int(c->u->prog, ce->b, &hi) && lo <= hi) {
+            v->has_val = 0;
+            v->has_range = 1;
+            v->lo = lo;
+            v->hi = hi;
+        }
+        return;
+    }
+    if (ce->kind == AE_COMMA) {
+        refine_case(c, subj, ce->a);
+        refine_case(c, subj, ce->b);
+        return;
+    }
+    if (ce->kind == AE_INIT_LIST) {
+        for (it = ce->args; it; it = it->next)
+            refine_case(c, subj, it);
+        return;
+    }
+    {
+        i64 k = 0;
+
+        if (node_const_int(c->u->prog, ce, &k)) {
+            v->has_val = 1;
+            v->val = k;
+            v->has_range = 1;
+            v->lo = k;
+            v->hi = k;
+        }
+    }
+}
+
+/* case 范围：`case a ... b:` 的上下界在 AS_CASE.expr/expr2 上 */
+static void refine_case_range(Ctx *c, AstExpr *subj, CfgBlock *to)
+{
+    Str g = { (char[:]){ 0, 0 } };
+    Var *v = 0;
+    CfgStmt *st = 0;
+
+    if (!subj || !to)
+        return;
+    while (subj->kind == AE_CAST && subj->a)
+        subj = subj->a;
+    if (!ident_of(subj, &g))
+        return;
+    v = var_resolve(c, var_find(c, g));
+    if (!refineable_var(v))
+        return;
+    for (st = to->stmts; st; st = st->next) {
+        AstStmt *s = st->stmt;
+
+        if (!s || s->kind != AS_CASE || !s->expr2)
+            continue;
+        {
+            i64 lo = 0;
+            i64 hi = 0;
+
+            if (node_const_int(c->u->prog, s->expr, &lo)
+                && node_const_int(c->u->prog, s->expr2, &hi) && lo <= hi) {
+                v->has_val = 0;
+                v->has_range = 1;
+                v->lo = lo;
+                v->hi = hi;
+                return;
+            }
+        }
+    }
+}
+
+static void refine_edge(Ctx *c, CfgEdge *e, AstExpr *sw_subj, CfgBlock *to)
+{
+    if (!e)
+        return;
+    switch (e->kind) {
+    case CFG_E_TRUE:
+        refine_cond(c, e->cond, 1);
+        break;
+    case CFG_E_FALSE:
+        refine_cond(c, e->cond, 0);
+        break;
+    case CFG_E_CASE:
+        refine_case(c, sw_subj, e->cond);
+        refine_case_range(c, sw_subj, to);
+        break;
+    default:
+        break;
+    }
 }
 
 /* 一个表达式有多少位：移位/溢出的判定都要按它来，别一律按 32 位 */
@@ -1949,7 +2369,8 @@ static int try_inline(Ctx *c, AstExpr *n, Str name)
 {
     Ub *u = c->u;
     Func *callee = find_func(u, name);
-    Ctx sub = (Ctx){ u, callee, 0, 0, 0, c->depth + 1, c->inline_budget, c };
+    Ctx sub = (Ctx){ u, callee, 0, 0, 0, c->depth + 1, c->inline_budget, c,
+                     0, 0, 0 };
     Sym *p = 0;
     AstExpr *arg = n->args;
 
@@ -2059,6 +2480,11 @@ static void chk_call(Ctx *c, AstExpr *n)
         if (!ident_of(arg, &name))
             return;
         v = var_resolve(c, var_find(c, name));
+        if (v && v->state == VS_FREED_DEFER && c->in_cleanup) {
+            /* 清理块里执行的就是排队的那次 free：真正释放掉，不再报重复 */
+            var_set(c, v->name, v->type, VS_FREED, -1, n->line);
+            return;
+        }
         if (v && v->state == VS_FREED_DEFER) {
             Str msg = ub_cat3(u->a, name, ub_s(u->a, " 在第 "),
                               ub_cat3(u->a, ub_i(u->a, v->line),
@@ -2069,7 +2495,9 @@ static void chk_call(Ctx *c, AstExpr *n)
             Str code = ub_cat3(u->a, ub_s(u->a, ""), name,
                                ub_s(u->a, " = NULL;   // 释放后立刻置空，重复 free 就是 free(NULL)，安全"));
 
-            ub_emit(u, UB_DOUBLE_FREE, CONF_CERTAIN, n->line, n->col, snip, msg,
+            ub_emit(u, UB_DOUBLE_FREE,
+                    v->state_conf ? CONF_POSSIBLE : CONF_CERTAIN,
+                    n->line, n->col, snip, msg,
                     ub_fix(FIX_REPLACE, n->line, text, code));
             return;
         }
@@ -2083,7 +2511,9 @@ static void chk_call(Ctx *c, AstExpr *n)
                                ub_s(u->a, ");   // 删掉：free realloc 之后的新指针就行"),
                                ub_s(u->a, ""));
 
-            ub_emit(u, UB_DOUBLE_FREE, CONF_CERTAIN, n->line, n->col, snip, msg,
+            ub_emit(u, UB_DOUBLE_FREE,
+                    v->state_conf ? CONF_POSSIBLE : CONF_CERTAIN,
+                    n->line, n->col, snip, msg,
                     ub_fix(FIX_REPLACE, n->line, text, code));
             return;
         }
@@ -2096,7 +2526,9 @@ static void chk_call(Ctx *c, AstExpr *n)
             Str code = ub_cat3(u->a, ub_s(u->a, ""), name,
                                ub_s(u->a, " = NULL;   // 释放后立刻置空，第二次 free 就是 free(NULL)，安全"));
 
-            ub_emit(u, UB_DOUBLE_FREE, CONF_CERTAIN, n->line, n->col, snip, msg,
+            ub_emit(u, UB_DOUBLE_FREE,
+                    v->state_conf ? CONF_POSSIBLE : CONF_CERTAIN,
+                    n->line, n->col, snip, msg,
                     ub_fix(FIX_REPLACE, n->line, text, code));
             return;
         }
@@ -2289,6 +2721,9 @@ static void ub_assign(Ctx *c, AstExpr *n)
 
             v->ret_call = call_of(n->b);   /* `r = f(...)`：留给守卫套契约 */
             v->state = VS_UNKNOWN;
+            v->state_conf = 0;
+            v->has_val = 0;
+            v->has_range = 0;
         } else if (n->op == AST_OP_ASSIGN && n->b && n->b->kind == AE_IDENT) {
             var_alias(c, name, n->b->name, ident_type(c, name));
         } else {
@@ -2449,7 +2884,8 @@ static void ub_expr(Ctx *c, AstExpr *n, int wr)
         break;
     case AE_CATCH:
         ub_expr(c, n->a, 0);
-        ub_stmt(c, n->body);
+        if (!c->cfg_mode)
+            ub_stmt(c, n->body);     /* CFG 模式：catch 体已展开成独立基本块 */
         break;
     case AE_FN_LIT:
         /* 基线迁移：函数字面量体暂不分析（避免把形参/捕获当成外层变量）；
@@ -2873,9 +3309,568 @@ static void ub_stmt(Ctx *c, AstStmt *s)
     }
 }
 
+/* ---- CFG 数据流（L7）：工作表前向分析到不动点 ---- */
+
+static int is_heap_state(int s)
+{
+    return s == VS_HEAP || s == VS_HEAP_ZERO || s == VS_HEAP_INIT;
+}
+
+/* 状态格 join：相同保留；不同按保守方向降级（freed 可降成「可能 freed」，
+ * 堆变体合到已写；其余降 unknown，不拿旧状态硬下结论） */
+static void join_state_val(int sa, int ca, int sb, int cb, int *so, int *co)
+{
+    int c = ca > cb ? ca : cb;
+
+    *co = c;
+    if (sa == sb) {
+        *so = sa;
+        return;
+    }
+    if (is_heap_state(sa) && is_heap_state(sb)) {
+        if (sa == VS_HEAP || sb == VS_HEAP) {
+            *so = VS_UNKNOWN;
+            *co = 0;
+        } else {
+            *so = VS_HEAP_INIT;
+        }
+        return;
+    }
+    if (sa == VS_FREED || sb == VS_FREED) {
+        *so = VS_FREED;
+        *co = 1;
+        return;
+    }
+    if (sa == VS_REALLOC || sb == VS_REALLOC) {
+        *so = VS_UNKNOWN;
+        *co = 0;
+        return;
+    }
+    if (sa == VS_FREED_DEFER || sb == VS_FREED_DEFER) {
+        *so = VS_UNKNOWN;
+        *co = 0;
+        return;
+    }
+    if (sa == VS_NULL || sb == VS_NULL) {
+        *so = VS_UNKNOWN;
+        *co = 0;
+        return;
+    }
+    *so = VS_UNKNOWN;
+    *co = 0;
+}
+
+static int join_var_fields(Var *t, Var *s)
+{
+    int chg = 0;
+    int ns = 0;
+    int nc = 0;
+    Str empty = { (char[:]){ 0, 0 } };
+
+    if (t->state != s->state || t->state_conf != s->state_conf) {
+        join_state_val(t->state, t->state_conf, s->state, s->state_conf,
+                       &ns, &nc);
+        if (ns != t->state || nc != t->state_conf) {
+            t->state = ns;
+            t->state_conf = nc;
+            chg = 1;
+        }
+    }
+    if (t->size != s->size && t->size != -1) {
+        t->size = -1;
+        chg = 1;
+    }
+    if (t->line != s->line && t->line != 0) {
+        t->line = 0;
+        chg = 1;
+    }
+    if (!str_eq(t->alias, s->alias) && t->alias.s.len > 0) {
+        t->alias = empty;
+        chg = 1;
+    }
+    if (t->ret_call != s->ret_call && t->ret_call) {
+        t->ret_call = 0;
+        chg = 1;
+    }
+    if ((t->has_val != s->has_val || (t->has_val && t->val != s->val))
+        && t->has_val) {
+        t->has_val = 0;
+        chg = 1;
+    }
+    if (!str_eq(t->points_to, s->points_to) && t->points_to.s.len > 0) {
+        t->points_to = empty;
+        chg = 1;
+    }
+    if (s->wrote_target && !t->wrote_target) {
+        t->wrote_target = 1;
+        chg = 1;
+    }
+    /* 循环里同一个线程入口调用点会反复执行：按「所有入边里最少交出去几次」
+     * 取，避免把一个调用点算成 32 个线程；同一路径上两个调用点仍会累加到 2 */
+    if (s->thread_uses < t->thread_uses) {
+        t->thread_uses = s->thread_uses;
+        chg = 1;
+    }
+    if (t->has_range && s->has_range) {
+        i64 nl = t->lo < s->lo ? t->lo : s->lo;
+        i64 nh = t->hi > s->hi ? t->hi : s->hi;
+
+        if (nl != t->lo) {
+            t->lo = nl;
+            chg = 1;
+        }
+        if (nh != t->hi) {
+            t->hi = nh;
+            chg = 1;
+        }
+    } else if (t->has_range) {
+        t->has_range = 0;
+        chg = 1;
+    }
+    if (s->is_static && !t->is_static) {
+        t->is_static = 1;
+        chg = 1;
+    }
+    if (!t->type && s->type) {
+        t->type = s->type;
+        chg = 1;
+    }
+    return chg;
+}
+
+/* 把 src 状态汇入目标块 in 状态（目标持久分配在 Arena 上，不引用临时池） */
+static int join_state_into(Ub *u, Var **dstp, Var *src)
+{
+    int chg = 0;
+    Var *s = 0;
+
+    if (!dstp)
+        return 0;
+    for (s = src; s; s = s->next) {
+        Var *t = 0;
+
+        for (t = *dstp; t; t = t->next)
+            if (str_eq(t->name, s->name))
+                break;
+        if (!t) {
+            Var *nv = (Var *)ub_alloc(u, sizeof(Var));
+
+            if (!nv)
+                return chg;
+            *nv = *s;
+            nv->next = *dstp;
+            *dstp = nv;
+            chg = 1;
+        } else if (join_var_fields(t, s)) {
+            chg = 1;
+        }
+    }
+    return chg;
+}
+
+static Var *vars_clone_pool(Ctx *c, Var *src)
+{
+    Var *head = 0;
+    Var **tail = &head;
+
+    for (; src; src = src->next) {
+        Var *v = df_var_alloc(c, sizeof(Var));
+
+        if (!v)
+            break;
+        *v = *src;
+        v->next = 0;
+        *tail = v;
+        tail = &v->next;
+    }
+    return head;
+}
+
+/* `defer free(p)` 的简单形状（body 是单条 AS_EXPR free(...)） */
+static AstExpr *defer_free_call(AstStmt *body)
+{
+    AstStmt *s = body;
+
+    if (!s)
+        return 0;
+    if (s->kind == AS_BLOCK) {
+        if (!s->body || s->body->next)
+            return 0;
+        s = s->body;
+    }
+    if (s->kind != AS_EXPR || !s->expr)
+        return 0;
+    if (s->expr->kind != AE_CALL || !s->expr->a
+        || s->expr->a->kind != AE_IDENT)
+        return 0;
+    if (!str_is(s->expr->a->name, "free"))
+        return 0;
+    return s->expr;
+}
+
+/* CFG 基本块里的一条语句：控制流子块已由 CFG 展开，这里只执行本块自己的
+ * 表达式/声明/清理登记，不重复递归 if/loop/switch 的子体。 */
+static void ub_stmt_one_cfg(Ctx *c, AstStmt *s)
+{
+    if (!s)
+        return;
+    switch (s->kind) {
+    case AS_BLOCK:
+        /* 子语句已在同一/后续基本块里 */
+        break;
+    case AS_DECL:
+        ub_decl(c, s);
+        break;
+    case AS_EXPR:
+        ub_expr(c, s->expr, 0);
+        break;
+    case AS_EMPTY:
+        break;
+    case AS_IF:
+        ub_expr(c, s->expr, 0);
+        break;
+    case AS_WHILE:
+        ub_expr(c, s->expr, 0);
+        break;
+    case AS_DO:
+        ub_expr(c, s->expr, 0);
+        break;
+    case AS_FOR:
+        for_range(c, s);
+        ub_expr(c, s->expr, 0);
+        break;
+    case AS_SWITCH:
+        ub_expr(c, s->expr, 0);
+        break;
+    case AS_CASE:
+        ub_expr(c, s->expr, 0);
+        ub_expr(c, s->expr2, 0);
+        break;
+    case AS_DEFAULT:
+        break;
+    case AS_RETURN:
+        chk_return(c, s);
+        ub_expr(c, s->expr, 0);
+        break;
+    case AS_BREAK:
+    case AS_CONTINUE:
+    case AS_GOTO:
+        break;
+    case AS_LABEL:
+        break;
+    case AS_DEFER: {
+        AstExpr *fc = defer_free_call(s->body);
+
+        if (fc) {
+            Str name = { (char[:]){ 0, 0 } };
+
+            ub_expr(c, fc, 0);   /* 先检查这次释放本身（如已 free 会报重复） */
+            if (ident_of(fc->args, &name))
+                var_set(c, name, ident_type(c, name), VS_FREED_DEFER,
+                        -1, s->line);
+        }
+        /* 非 free 的清理体由 CFG 展开的清理块在退出路径上执行 */
+        break;
+    }
+    case AS_ERRDEFER:
+        /* 只在错误退出路径展开清理块；正常路径不执行、不记 FREED_DEFER */
+        break;
+    case AS_TRY: {
+        int save_mode = c->cfg_mode;
+
+        ub_expr(c, s->expr, 0);
+        if (s->body) {
+            c->cfg_mode = 0;
+            ub_stmt(c, s->body);     /* CFG 未展开 try 的 catch 语句体 */
+            c->cfg_mode = save_mode;
+        }
+        break;
+    }
+    case AS_ERR:
+        ub_expr(c, s->expr, 0);
+        break;
+    case AS_FOREACH: {
+        AstDecl *d = s->decls;
+
+        ub_expr(c, s->expr, 0);
+        ub_expr(c, s->expr2, 0);
+        for (; d; d = d->next) {
+            Sym *y = 0;
+
+            if (d->name.s.len == 0 || str_is(d->name, "_"))
+                continue;
+            y = parse_decl_sym(c->u->prog, d);
+            if (y)
+                var_get(c, y->name, y->type);
+        }
+        break;
+    }
+    case AS_CO:
+    case AS_SPAWN:
+        ub_expr(c, s->expr, 0);
+        break;
+    case AS_TASK:
+        ub_decl_chain(c, s->decls);
+        break;
+    case AS_THREAD: {
+        AstDecl *d = s->decls;
+
+        if (d && d->init == s->expr) {
+            ub_decl_chain(c, d);
+        } else {
+            ub_expr(c, s->expr, 0);
+            for (; d; d = d->next) {
+                Sym *y = 0;
+
+                if (d->kind != AD_VAR || d->name.s.len == 0
+                    || str_is(d->name, "_"))
+                    continue;
+                y = parse_decl_sym(c->u->prog, d);
+                if (y)
+                    var_get(c, y->name, y->type);
+                if (d->init)
+                    ub_expr(c, d->init, 0);
+            }
+        }
+        break;
+    }
+    case AS_DESTRUCT: {
+        AstDecl *d = s->decls;
+        int rhs_done = 0;
+
+        if (d && d->init && d->init == s->expr) {
+            ub_decl_chain(c, s->decls);
+            rhs_done = 1;
+        } else {
+            for (; d; d = d->next) {
+                Sym *y = 0;
+
+                if (d->kind != AD_VAR || d->name.s.len == 0
+                    || str_is(d->name, "_"))
+                    continue;
+                if (d->type) {
+                    y = parse_decl_sym(c->u->prog, d);
+                    if (y) {
+                        Var *v = var_get(c, y->name, y->type);
+
+                        v->type = y->type;
+                        v->is_static = y->is_static;
+                    }
+                } else {
+                    var_forget(c, d->name, ident_type(c, d->name));
+                }
+                if (d->init) {
+                    ub_expr(c, d->init, 0);
+                    rhs_done = 1;
+                }
+            }
+        }
+        if (s->expr && !rhs_done)
+            ub_expr(c, s->expr, 0);
+        {
+            AstExpr *e = s->exprs;
+
+            for (; e; e = e->next)
+                ub_expr(c, e, 1);
+        }
+        break;
+    }
+    case AS_ASM:
+        break;
+    case AS_UNKNOWN:
+        break;
+    default:
+        ub_expr(c, s->expr, 0);
+        ub_expr(c, s->expr2, 0);
+        {
+            AstExpr *e = s->exprs;
+
+            for (; e; e = e->next)
+                ub_expr(c, e, 0);
+        }
+        ub_decl_chain(c, s->decls);
+        ub_stmt(c, s->body);
+        ub_stmt(c, s->els);
+        ub_stmt(c, s->init);
+        ub_stmt(c, s->step);
+        break;
+    }
+}
+
+static void ub_exec_block(Ctx *c, CfgBlock *b)
+{
+    CfgStmt *st = 0;
+
+    if (!c || !b)
+        return;
+    for (st = b->stmts; st; st = st->next)
+        if (st->stmt)
+            ub_stmt_one_cfg(c, st->stmt);
+}
+
+/* 对单个函数跑 CFG 工作表数据流；返回 1=已处理，0=建图失败/需回退旧遍历 */
+static int ub_cfg_func(Ctx *c, Func *f)
+{
+    Ub *u = c->u;
+    Cfg *g = 0;
+    int nb = 0;
+    int i = 0;
+    int rounds = 0;
+    int steps = 0;
+    int saved_access = 0;
+    int saved_proven = 0;
+    Var **in = 0;
+    int *dirty = 0;
+    int *seen = 0;
+    AstExpr **sw = 0;
+    DfPool pool = { 0, 0, 0 };
+
+    if (!f || !f->body)
+        return 0;
+    g = cfg_build(u->a, f->body);
+    if (!g || g->oom)
+        return 0;
+    nb = cfg_block_count(g);
+    if (nb <= 0 || !g->entry)
+        return 0;
+    in = (Var **)ub_alloc(u, (int)sizeof(Var *) * nb);
+    dirty = (int *)ub_alloc(u, (int)sizeof(int) * nb);
+    seen = (int *)ub_alloc(u, (int)sizeof(int) * nb);
+    sw = (AstExpr **)ub_alloc(u, (int)sizeof(AstExpr *) * nb);
+    if (!in || !dirty || !seen || !sw)
+        return 0;
+    for (i = 0; i < nb; i++) {
+        in[i] = 0;
+        dirty[i] = 0;
+        seen[i] = 0;
+        sw[i] = 0;
+    }
+    for (i = 0; i < nb; i++) {
+        CfgBlock *b = cfg_block_at(g, i);
+        CfgStmt *st = 0;
+
+        if (!b)
+            continue;
+        for (st = b->stmts; st; st = st->next) {
+            if (st->stmt && st->stmt->kind == AS_SWITCH) {
+                sw[i] = st->stmt->expr;
+                break;
+            }
+        }
+    }
+    in[g->entry->id] = c->vars;          /* 参数状态 = 入口状态 */
+    seen[g->entry->id] = 1;
+    dirty[g->entry->id] = 1;
+    pool.base = u->df_buf;
+    pool.cap = u->df_cap;
+    pool.used = 0;
+    saved_access = u->naccess;
+    saved_proven = u->nproven;
+    u->no_emit = 1;                      /* 不动点阶段只算状态 */
+    while (rounds < 64) {
+        int worked = 0;
+
+        for (i = 0; i < nb; i++) {
+            CfgBlock *b = 0;
+            CfgEdge *e = 0;
+            Var *out = 0;
+
+            if (!dirty[i])
+                continue;
+            b = cfg_block_at(g, i);
+            if (!b || b->is_exit) {
+                dirty[i] = 0;
+                continue;
+            }
+            dirty[i] = 0;
+            worked = 1;
+            steps++;
+            pool.used = 0;
+            c->pool = &pool;
+            c->vars = vars_clone_pool(c, in[i]);
+            c->cfg_mode = 1;
+            c->in_cleanup = b->is_cleanup ? 1 : 0;
+            ub_exec_block(c, b);
+            out = c->vars;
+            for (e = b->succ; e; e = e->next_from) {
+                CfgBlock *to = e->to;
+                Var *es = out;
+                int mark = 0;
+
+                if (!to || to->is_exit || !to->reachable)
+                    continue;
+                if (!seen[to->id]) {
+                    seen[to->id] = 1;
+                    dirty[to->id] = 1;
+                }
+                mark = pool.used;
+                if (e->kind == CFG_E_TRUE || e->kind == CFG_E_FALSE
+                    || e->kind == CFG_E_CASE) {
+                    es = vars_clone_pool(c, out);
+                    c->vars = es;
+                    refine_edge(c, e, sw[i], to);
+                    es = c->vars;
+                }
+                if (join_state_into(u, &in[to->id], es))
+                    dirty[to->id] = 1;
+
+                pool.used = mark;
+                c->vars = out;
+            }
+            c->pool = 0;
+            c->in_cleanup = 0;
+            if (steps >= 12000)
+                break;
+        }
+        rounds++;
+        if (!worked || steps >= 12000)
+            break;
+    }
+    /* 超限保守降级：清掉所有半收敛的确定事实，绝不拿它下「一定」结论 */
+    if (steps >= 12000 || rounds >= 64) {
+        int k = 0;
+
+        for (k = 0; k < nb; k++) {
+            Var *v = 0;
+
+            for (v = in[k]; v; v = v->next) {
+                v->state = VS_UNKNOWN;
+                v->state_conf = 0;
+                v->size = -1;
+                v->line = 0;
+                v->alias = (Str){ (char[:]){ 0, 0 } };
+                v->has_val = 0;
+                v->has_range = 0;
+            }
+        }
+    }
+    /* 收敛后按各块入状态各跑一遍：这时才落 Finding，避免迭代中途的
+     * 暂态（还没收到另一条边的状态）报出假阳性；访问计数也重新记。 */
+    u->no_emit = 0;
+    u->naccess = saved_access;
+    u->nproven = saved_proven;
+    for (i = 0; i < nb; i++) {
+        CfgBlock *b = cfg_block_at(g, i);
+
+        if (!seen[i] || !b || b->is_exit || !b->reachable)
+            continue;
+        pool.used = 0;
+        c->pool = &pool;
+        c->vars = vars_clone_pool(c, in[i]);
+        c->cfg_mode = 1;
+        c->in_cleanup = b->is_cleanup ? 1 : 0;
+        ub_exec_block(c, b);
+    }
+    c->pool = 0;
+    c->cfg_mode = 0;
+    c->in_cleanup = 0;
+    c->vars = 0;
+    return 1;
+}
+
 static void ub_func(Ub *u, Func *f)
 {
-    Ctx ctx = { u, f, 0, 0, 0, 0, 200, 0 };
+    Ctx ctx = { u, f, 0, 0, 0, 0, 200, 0, 0, 0, 0 };
     Ctx *c = &ctx;
     Sym *p = f->params;
     Var *v = 0;
@@ -2884,7 +3879,8 @@ static void ub_func(Ub *u, Func *f)
         v = var_get(c, p->name, p->type);
         v->is_static = 0;
     }
-    ub_stmt(c, f->body);
+    if (!ub_cfg_func(c, f))
+        ub_stmt(c, f->body);
 }
 
 /* ---- 对外接口 ---- */
@@ -2912,6 +3908,9 @@ Ub *ub_open(Arena *a, Str file, Str src, UbOpts opts)
     u->fsum = 0;
     u->naccess = 0;
     u->nproven = 0;
+    u->no_emit = 0;
+    u->df_buf = 0;
+    u->df_cap = 0;
     u->oom = 0;
     u->fb = (u8 *)a->alloc(4096, 8);
     u->fbn = u->fb ? 4096 : 0;
@@ -2919,6 +3918,7 @@ Ub *ub_open(Arena *a, Str file, Str src, UbOpts opts)
     u->vnull.name = (Str){ (char[:]){ 0, 0 } };
     u->vnull.type = 0;
     u->vnull.state = VS_UNKNOWN;
+    u->vnull.state_conf = 0;
     u->vnull.is_static = 0;
     u->vnull.size = -1;
     u->vnull.line = 0;
@@ -2945,6 +3945,10 @@ int ub_run(Ub *u)
 
     if (!u->prog)
         u->prog = parse_program(u->a, u->src);
+    if (!u->df_buf) {
+        u->df_buf = (u8 *)u->a->alloc(65536, 8);
+        u->df_cap = u->df_buf ? 65536 : 0;
+    }
     build_free_sums(u);
     for (f = u->prog->funcs; f; f = f->next)
         if (f->body)
@@ -3697,4 +4701,357 @@ test "跨函数：被调函数写了 *p，回来就不能再拿旧状态说事" 
 
     if (first(u, UB_NULL_DEREF))
         return err(1, "写过 *out 之后不该再按 null 报");
+}
+
+/* ---- CFG 精确控制流数据流的回归测试 ---- */
+
+test "CFG：switch 穿透按真实路径分析，break 截断不串" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(int x) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    switch (x) {\n"
+                 "    case 1:\n"
+                 "        free(p);\n"
+                 "    case 2:\n"
+                 "        p[0] = 1;\n"
+                 "        break;\n"
+                 "    default:\n"
+                 "        break;\n"
+                 "    }\n"
+                 "}", UB_USE_AFTER_FREE);
+    Finding *f = first(u, UB_USE_AFTER_FREE);
+
+    if (!f)
+        return err(1, "case 1 穿透到 case 2 的 use-after-free 应该报");
+    if (f->line != 7)
+        return err(2, "应该报在 case 2 使用 p 的那一行");
+    if (f->conf != CONF_POSSIBLE)
+        return err(3, "case 2 也能从 switch 直接进入，只能是「可能」");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(int x) {\n"
+             "    char *p = malloc(8);\n"
+             "    switch (x) {\n"
+             "    case 1:\n"
+             "        free(p);\n"
+             "        break;\n"
+             "    case 2:\n"
+             "        p[0] = 1;\n"
+             "        break;\n"
+             "    default:\n"
+             "        break;\n"
+             "    }\n"
+             "}", UB_USE_AFTER_FREE);
+    if (first(u, UB_USE_AFTER_FREE))
+        return err(4, "case 1 有 break 时不该穿透到 case 2");
+}
+
+test "CFG：goto 按真实边跳过 free 或经过 defer 清理点" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    goto out;\n"
+                 "    free(p);\n"
+                 "out:\n"
+                 "    p[0] = 1;\n"
+                 "}", UB_NONE);
+
+    if (ub_count(u) != 0)
+        return err(1, "goto 跳过 free 时后面使用 p 是安全的");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    char *p = 0;\n"
+             "    {\n"
+             "        p = malloc(8);\n"
+             "        defer free(p);\n"
+             "        goto out;\n"
+             "    }\n"
+             "out:\n"
+             "    p[0] = 1;\n"
+             "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f)
+            return err(2, "goto 离开作用域要执行 defer free，后面使用应报 UAF");
+        if (f->line != 9 || f->conf != CONF_CERTAIN)
+            return err(3, "应该报在 out 后的使用行，且是「一定」");
+    }
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    char *p = malloc(8);\n"
+             "    free(p);\n"
+             "    goto out;\n"
+             "    p[0] = 2;\n"
+             "out:\n"
+             "    p[0] = 1;\n"
+             "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f || f->line != 7)
+            return err(4, "free 之后 goto 到标签处使用，应该报在第 7 行");
+    }
+}
+
+test "CFG：while(1) 的 break/return 与循环后不可达" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    while (1) {\n"
+                 "        free(p);\n"
+                 "        break;\n"
+                 "    }\n"
+                 "    p[0] = 1;\n"
+                 "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f || f->line != 7 || f->conf != CONF_CERTAIN)
+            return err(1, "while(1) 里 break 之后 free 已执行，后面使用报「一定」");
+    }
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    char *p = malloc(8);\n"
+             "    while (1)\n"
+             "        return;\n"
+             "    p[0] = 1;\n"
+             "}", UB_NONE);
+    if (ub_count(u) != 0)
+        return err(2, "while(1) 里 return，循环后的代码不可达，不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    char *p = malloc(8);\n"
+             "    while (1) {\n"
+             "    }\n"
+             "    p[0] = 1;\n"
+             "}", UB_NONE);
+    if (ub_count(u) != 0)
+        return err(3, "死循环之后不可达，不该报");
+}
+
+test "CFG：循环里 free 后 double free 与使用按迭代分析" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    for (int i = 0; i < 2; i++) {\n"
+                 "        free(p);\n"
+                 "    }\n"
+                 "}", UB_DOUBLE_FREE);
+    {
+        Finding *f = first(u, UB_DOUBLE_FREE);
+
+        if (!f || f->line != 4)
+            return err(1, "循环里第二次迭代再 free 应报 double free");
+        if (f->conf != CONF_POSSIBLE)
+            return err(2, "第一次迭代是安全的，只能是「可能」");
+    }
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    char *p = malloc(8);\n"
+             "    for (int i = 0; i < 2; i++) {\n"
+             "        free(p);\n"
+             "        p[0] = 1;\n"
+             "    }\n"
+             "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f || f->line != 5 || f->conf != CONF_POSSIBLE)
+            return err(3, "循环里 free 后使用应报「可能」UAF");
+    }
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    char *p = malloc(8);\n"
+             "    for (int i = 0; i < 2; i++) {\n"
+             "        p[0] = 1;\n"
+             "    }\n"
+             "    free(p);\n"
+             "}", UB_NONE);
+    if (ub_count(u) != 0)
+        return err(4, "循环里只写、循环后释放一次是安全的");
+}
+
+test "CFG：defer 在退出路径执行，errdefer 只在错误路径执行" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    errdefer free(p);\n"
+                 "    free(p);\n"
+                 "    return 0;\n"
+                 "}", UB_NONE);
+
+    if (ub_count(u) != 0)
+        return err(1, "正常 return 不该执行 errdefer");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int x) {\n"
+             "    char *p = malloc(8);\n"
+             "    errdefer free(p);\n"
+             "    free(p);\n"
+             "    if (x)\n"
+             "        return err(1, \"e\");\n"
+             "    return 0;\n"
+             "}", UB_DOUBLE_FREE);
+    {
+        Finding *f = first(u, UB_DOUBLE_FREE);
+
+        if (!f || f->line != 3 || f->conf != CONF_CERTAIN)
+            return err(2, "错误退出要执行 errdefer，显式 free 之后再 free 应报 DFREE");
+    }
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    char *p = malloc(8);\n"
+             "    defer free(p);\n"
+             "    p[0] = 1;\n"
+             "    return;\n"
+             "}", UB_NONE);
+    if (ub_count(u) != 0)
+        return err(3, "defer free 在 return 退出前使用是合法的");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(int c) {\n"
+             "    char *p = malloc(8);\n"
+             "    while (1) {\n"
+             "        defer free(p);\n"
+             "        if (c)\n"
+             "            break;\n"
+             "    }\n"
+             "    p[0] = 1;\n"
+             "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f || f->line != 8 || f->conf != CONF_CERTAIN)
+            return err(4, "break 退出要执行 defer free，循环后使用应报 UAF");
+    }
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    char *p = 0;\n"
+             "    {\n"
+             "        p = malloc(8);\n"
+             "        defer free(p);\n"
+             "        goto out;\n"
+             "    }\n"
+             "out:\n"
+             "    p[0] = 1;\n"
+             "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f || f->line != 9 || f->conf != CONF_CERTAIN)
+            return err(5, "goto 退出要执行 defer free，标签后使用应报 UAF");
+    }
+}
+
+test "CFG：分支汇合按确定性报「可能」或「一定」" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(int c) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    if (c)\n"
+                 "        free(p);\n"
+                 "    p[0] = 1;\n"
+                 "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f || f->line != 5)
+            return err(1, "一边 free 一边没 free，汇合后使用应该报");
+        if (f->conf != CONF_POSSIBLE)
+            return err(2, "只有一边 free，应该报「可能」");
+    }
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(int c) {\n"
+             "    char *p = malloc(8);\n"
+             "    if (c)\n"
+             "        free(p);\n"
+             "    else\n"
+             "        free(p);\n"
+             "    p[0] = 1;\n"
+             "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f || f->line != 7)
+            return err(3, "两边都 free，汇合后使用应该报");
+        if (f->conf != CONF_CERTAIN)
+            return err(4, "两边都 free，应该是「一定」");
+    }
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(int c) {\n"
+             "    char *p = malloc(8);\n"
+             "    if (c)\n"
+             "        p[0] = 1;\n"
+             "    else\n"
+             "        p[0] = 2;\n"
+             "    free(p);\n"
+             "}", UB_NONE);
+    if (ub_count(u) != 0)
+        return err(5, "两边都安全（先写后 free）不该报");
+}
+
+test "CFG：嵌套循环 break/continue 目标正确" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    while (1) {\n"
+                 "        while (1) {\n"
+                 "            break;\n"
+                 "        }\n"
+                 "        free(p);\n"
+                 "        break;\n"
+                 "    }\n"
+                 "    p[0] = 1;\n"
+                 "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f || f->line != 10 || f->conf != CONF_CERTAIN)
+            return err(1, "内层 break 只跳出内层，外层继续执行 free 后使用应报「一定」");
+    }
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    char *p = malloc(8);\n"
+             "    for (int i = 0; i < 2; i++) {\n"
+             "        for (int j = 0; j < 2; j++) {\n"
+             "            if (j == 0)\n"
+             "                continue;\n"
+             "            free(p);\n"
+             "        }\n"
+             "        p[0] = 1;\n"
+             "    }\n"
+             "}", UB_USE_AFTER_FREE);
+    {
+        Finding *f = first(u, UB_USE_AFTER_FREE);
+
+        if (!f || f->line != 9)
+            return err(2, "内层 continue 只跳内层迭代，j=1 仍会 free，后面使用应报");
+        if (f->conf != CONF_POSSIBLE)
+            return err(3, "嵌套循环里只能报「可能」");
+    }
 }

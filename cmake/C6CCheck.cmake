@@ -99,7 +99,8 @@ set(_C6C_STDUB_SRCS
   "${C6C_ROOT}/examples/stdub.c6"
   "${C6C_ROOT}/std/analysis/ub.c6"
   "${C6C_ROOT}/std/analysis/parse.c6"
-  "${C6C_ROOT}/std/analysis/lex.c6")
+  "${C6C_ROOT}/std/analysis/lex.c6"
+  "${C6C_ROOT}/std/analysis/cfg.c6")
 if(EXISTS "${C6C_ROOT}/std/analysis/ast.c6")
   list(APPEND _C6C_STDUB_SRCS "${C6C_ROOT}/std/analysis/ast.c6")
 endif()

@@ -138,14 +138,18 @@ demo.c6:2:44: 一定 [UB-OOB] 常量下标越界
 | 能力 | 规则 | 例子 |
 |------|------|------|
 | 常量折叠 | 字面量 + 可以折叠的常量表达式 | `7 / (3 - 3)` → 除零 |
-| 数据流 | 函数内直线地追指针状态（堆/已释放/已排队释放/空） | `p = malloc(8); free(p); p[0]` |
+| 数据流 | 用 `std.analysis.cfg` 建函数 CFG，按基本块做工作表前向数据流到不动点：入口状态=参数/全局初始化，块内顺序执行检查与转移，沿边传状态；收敛后再统一落 Finding（避免迭代暂态误报） | `p = malloc(8); free(p); p[0]` |
+| 分支细化 | `CFG_E_TRUE`/`FALSE` 边按条件细化 `p`/`!p`/`p != 0`/`p == 0`/`p != NULL`、`&&`/`||`、`a < b` 常量/区间；`switch` 的 `CFG_E_CASE` 细化 `x == case`（含 `case a ... b` 区间）；守卫与返回值契约跨块生效 | `if (p) p->x`、`if (!p) return; p->x`、`case 5: a[x]` |
+| 循环 | 回边迭代到不动点：区间取包络、状态按格 join；`for_range` 区间（`for (i=0;i<7;i++) a[i]`）在循环体生效并支持嵌套；迭代/步骤上限（64 轮 / 12000 步）超限保守降级 unknown，不崩 | 循环内 `free` 后第二次迭代报「可能」double free |
+| 控制流精确性 | `switch` 穿透/`break`、`goto` 前向/后向/跨作用域、`break`/`continue` 绑最近循环或 switch、`return`、`while(1)`/`for(;;)` 无限循环与循环后不可达均由 CFG 边驱动；不可达块不分析 | `case 1: free(p); case 2: p[0]` 报「可能」UAF |
+| 清理边 | `CFG_E_CLEANUP_NORMAL` 只跑 `defer`；`CFG_E_CLEANUP_ERR` 跑 `defer`+`errdefer`；`return`/`break`/`continue`/`goto` 退出作用域都走 LIFO 清理链；`try`/`err`/`catch` 走错误边 | `defer free(p)` 在 `return`/`break`/`goto` 都执行；`errdefer` 只在错误路径执行 |
 | 别名 | `q = p` 记下拷贝链，顺链找到根对象 | `q = p; free(p); q[0]` |
 | 跨函数（内联） | 调用点把被调函数体**放到当前上下文里再走一遍**：实参状态/堆块字节数/常量实参都带进去，回来把「释放了哪个实参」「写过哪个 `*out`」写回调用方。深度 3、单次分析最多 200 次展开、只展开 ≤48 条语句的小函数，递归立刻停 | `drop2(p) → drop1(p) → free(p)`；`take(p, 9)` 里知道 p 只有 4 字节；`release(&p)` 之后 p 已释放 |
 | 跨函数摘要（兜底） | 展开不了时退回「这个函数无条件释放了第几个参数」的摘要 | 大函数里的 `free(param)` 仍能影响调用点 |
 | 谓词 / 返回值契约 | 函数体里检查过某个指针参数 ⇒ `if (!ok(p)) return;` 之后 p 非空；`r = f(p); if (r != 0)` 之后 p 非空 | `if (!ok(self)) return;`、`int r = peek(self, t); if (r == 1) self->pos = …` |
 | 范围推理 | `for (i = lo; i < hi; i++)` 给循环变量记常量区间 | `for (i = 0; i < 7; i++) a[i]`（a 有 4 格） |
 | 守卫识别 | `if (p)` / `p && …` / `!p \|\| …` / `if (!p) return;` 之后视为非空 | `if (!t \|\| t->kind != X)` |
-| 分支汇合 | 两条分支状态不一致就退回「未知」，不硬报 | `if (c) p = malloc(8);` 之后不再断言 p |
+| 分支汇合 | 两条分支状态按格 join：相同保留；堆 vs 空/未知降级 unknown，释放 vs 未释放降级「可能已释放」，堆变体合到已写，区间取包络，别名/常量不一致则清掉；`ub_emit` 按合并后的确定性给「一定/可能」 | 一边 `free(p)` 一边不 free ⇒ 后面使用报「可能」；两边都 free ⇒ 报「一定」；两边都安全不报 |
 | 出参 | `f(&x)` 且被调函数体里有 `*p = …` ⇒ 回来之后 x 状态作废；被调函数 `free(*p)` ⇒ 调用方那个变量算已释放 | `get(&bits); bits[0]`、`release(&p); p[1]` |
 | 字符串长度 | `strcpy/strcat` 的字面量长度对得上目标数组 | `char b[4]; strcpy(b, "hello")` |
 | realloc | `q = realloc(p, n)` 之后 p 作废（原地 `p = realloc(p, n)` 不算） | `q = realloc(p, 32); p[1]` |
@@ -354,8 +358,13 @@ async 是单线程协作式，但 `std.os.thread` 共享状态仍需人工保证
    等查询接口（`node_const_int` 能折叠 `sizeof`/`_Alignof`）；但不对齐/严格别名
    （strict aliasing）这两类 UB **仍不查**——`ub.c6` 尚未接入 `UB-ALIGN`/
    `UB-STRICTALIAS` 检查，接口先就位。
-7. **`switch` 穿透、无限循环、`goto` 跨作用域**这些控制流细节按直线代码近似：
-   分支汇合处的变量状态取「两边一样才算已知」，否则降级成「未知」。
+7. **控制流已升级为 CFG 数据流，但不是全程序/SSA**：`std/analysis/cfg.c6` 建基本块
+   与精确边（`switch` 穿透、无限循环、`goto`、`defer`/`errdefer` 清理链、`try`/`err`/
+   `catch`），`ub.c6` 做工作表前向不动点、分支细化与状态 join；但仍是**函数内**分析
+   （跨函数仍靠调用点内联，见第 1 条），汇合处不保留路径相关事实（区间取包络、别名/
+   常量不一致即清），循环迭代/步骤上限（64 轮 / 12000 步）超限时把状态保守降为
+   unknown（不崩、不硬报）；`&&`/`||` 的短路切块与 `?:` 等表达式级控制流按 `cfg.c6`
+   文件头的约定简化，不做逐值路径枚举。
 8. **解析器不认的构造一律不猜**：内联汇编里带冒号的 `__asm__(… : … : …)`、
    部分 freestanding 例子里的方言，会走「没认出来」这条路，并在报告里点名——
    `std/` 下全部 `.c6` 与绝大多数 `examples/*.c6` 都能被完整解析（`nerr = 0`）。
