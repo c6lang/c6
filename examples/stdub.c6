@@ -217,11 +217,11 @@ static void analyze(const char *name, char *src_text, int len, UbOpts opts, Stat
     const char *env_cap = getenv("C6_STDUB_ARENA");
     /* arena 按源码大小估：AST + 跨函数内联 + 分支快照大约每字节源码要几百字节，
      * 再留 4 MB 底。C6_STDUB_ARENA 可以往上调。 */
-    long cap_l = (long)len * 512 + (1 << 22);
+    long cap_l = (long)len * 4096 + (1 << 25);
     int cap = 0;
 
-    if (cap_l > (1 << 29))
-        cap_l = 1 << 29;             /* 512 MB 封顶 */
+    if (cap_l > (1 << 30))
+        cap_l = 1 << 30;             /* 1 GB 封顶（malloc 惰性，实际只碰用到的页） */
     if (env_cap && atoi(env_cap) > 65536 && (long)atoi(env_cap) > cap_l)
         cap_l = atoi(env_cap);
     cap = (int)cap_l;
