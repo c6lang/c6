@@ -245,6 +245,9 @@ static void usage(FILE *fp)
         "  --ast-dump FILE      【移植期脚手架】进程内跑 std.analysis.{lex,ast,cfg}\n"
         "                       打 token->AST->CFG 摘要后退出（不编译、不转交；\n"
         "                       本批无解析器，摘要按花括号/关键字机械映射）\n"
+        "  --pp-dump FILE       【移植期脚手架】进程内跑 std.analysis.pp 打展开后\n"
+        "                       源码、pp_locate 反查与映射链后退出（不编译、不转交；\n"
+        "                       可配 -I / --pp-keep / --pp-max-expansions 等，见 src/stdpp.c6）\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
         "  --llvm-no-prefix     LLVM 符号不加 c6_ 前缀（对接 C 侧 ABI）\n"
         "  -g                   调试信息：行号表 + DWARF 段（-c 出的 .o 里带上，\n"
@@ -319,6 +322,11 @@ static int ctu_emit(const char *src, const char *out, int nfiles);
  * 排在 main.c6 之后，所以这里同样先给它的前置声明 —— 移植期脚手架，旧后端删掉、
  * AST 后端整体搬完后与 src/stdast.c6 一起摘。 */
 static int std_ast_dump(int argc, char **argv, int at);
+
+/* stdpp.c6（B1 移植：std/analysis/pp 的桥）按「include 清单追加到块尾」排在
+ * main.c6 之后，所以这里同样先给它的前置声明 —— 移植期脚手架，parse/emitc 搬完
+ * 后与 src/stdpp.c6 一起摘。 */
+static int std_pp_dump(int argc, char **argv, int at);
 
 static double now_ms(void)
 {
@@ -2014,6 +2022,11 @@ int main(int argc, char **argv)
          * 不查找回别的程序 —— 移植期脚手架，AST 后端整体搬完即摘。 */
         if (strcmp(argv[i], "--ast-dump") == 0)
             return std_ast_dump(argc, argv, i);
+        /* --pp-dump FILE：同样在本进程内跑 std/analysis/pp.c6 的预处理器（桥见
+         * src/stdpp.c6），打展开文本 + pp_locate 反查就退出。没有 fork、没有 exec、
+         * 不查找回别的程序 —— 移植期脚手架，parse/emitc 搬完即摘。 */
+        if (strcmp(argv[i], "--pp-dump") == 0)
+            return std_pp_dump(argc, argv, i);
     }
     if (argc > 1 && (!strcmp(argv[1], "--ub") || !strcmp(argv[1], "-fub")))
         return c6c_run_ub(argc - 2, argv + 2);
