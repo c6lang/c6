@@ -935,6 +935,7 @@ stdtest)
   std/analysis/lex.c6) deps="std/text/str.c6" ;;
   std/analysis/parse.c6) deps="std/analysis/lex.c6 std/core/mem.c6 std/text/str.c6" ;;
   std/analysis/ub.c6) deps="std/analysis/parse.c6 std/analysis/lex.c6 std/core/mem.c6 std/text/str.c6" ;;
+  std/analysis/cfg.c6) deps="std/analysis/ast.c6 std/core/mem.c6 std/text/str.c6" ;;
   std/analysis/emitc.c6) deps="std/analysis/ast.c6 std/core/mem.c6 std/text/str.c6" ;;
   std/encoding/hpack.c6) deps="std/text/str.c6" ;;
   std/net/http2.c6) deps="" ;;
