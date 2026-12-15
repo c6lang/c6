@@ -68,7 +68,8 @@ tests2 / c-testsuite 的**编译语料**，以及 c6c 的**差分 oracle**（`bu
 | [design/gc-design.md](design/gc-design.md) | 引用计数 GC 设计 | 已落地 | 动托管引用 |
 | [design/closure-design.md](design/closure-design.md) | 函数字面量与闭包设计 | V1/V2 已落地 | 动闭包 |
 | [design/generics-design.md](design/generics-design.md) | 泛型设计 | 已落地 | 动模板 |
-| [design/c6-ast-c99-design.md](design/c6-ast-c99-design.md) | c6 → AST → 人类可读 C99：AST 模块、发射器、体积目标 | 设计（待实施） | 做可读 C99 输出 / 动 `std/analysis` |
+| [design/c6-ast-c99-design.md](design/c6-ast-c99-design.md) | c6 → AST → 人类可读 C99：AST 模块、发射器、体积目标 | 已落地（CLI/发射器/性能门禁） | 做可读 C99 输出 / 动 `std/analysis` |
+| [design/ub-complete-design.md](design/ub-complete-design.md) | 完整 UB 检查：诚实清单 8 项 + 全 UB 分类无静默跳过 | 实施中 | 动 UB 检查器 |
 | [design/tests2-boot-tests-migration-feasibility.md](design/tests2-boot-tests-migration-feasibility.md) | tests2 与裸机测试收拢到 `tests/` 的可行性 | 调研（结论已定，未执行） | 排期迁移前 |
 | [design/dynamic-library-completion.md](design/dynamic-library-completion.md) | c6c 动态库补齐：`.so` 产出端 GOT + 消费端链接 `.so` | 已落地（第 310 轮） | 动 `-fPIC` / `-shared` / `.so` 输入 |
 | [history/status.md](history/status.md) | 实施状态与验收 | 历史记录 | 评审、接手 |
