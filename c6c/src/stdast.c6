@@ -1,0 +1,590 @@
+/* stdast.c6 —— 把 std/analysis/ast.c6 与 std/analysis/cfg.c6 按「宿主 C 口径」
+ *               并进 c6c 单 TU（移植期脚手架：--ast-dump，全量搬完即摘）
+ *
+ * 配方与 stdlex.c6 完全一致（那个文件是原本）：std 侧保留 module 口径，同一份源码
+ * 加 `#ifdef C6C_STD_C` 分支；这里给出宿主 C 侧的替身与撞名 alias，然后按依赖顺序
+ * 文本 include，用完 #undef 还回去。
+ *
+ * 为什么 ast 与 cfg **合在同一个桥文件**（配方允许，理由记档）：撞名 alias 必须覆盖
+ * **整组** include、#undef 只能放在组尾（stdlex.c6 里写明了这一点）。cfg.c6 建在
+ * ast.c6 的 AstStmt 上，两者天然是同一组：拆成 stdast.c6 + stdcfg.c6 就得把
+ * Str/LXS/Arena 替身与 alias 在两个文件里各写一遍，而第一组 #undef 之后第二组的同名
+ * alias 会静默落回 c6c 自己的符号 —— 正是那条警告要避免的形状。include 顺序（ast 先、
+ * cfg 后）写在一个文件里也更好核对。下一批搬 pp/parse/emitc 时若与本组不再共用
+ * alias，可以再拆。
+ *
+ * 排位：必须在 stdlex.c6 之后（脚手架复用已搬进来的词法器 lx_open/lx_peek，也用那份
+ * LxSlice/LxStr 替身），在 main.c6 之前（main.c6 调本文件的 std_ast_dump）。旧后端
+ * c99.c6 删掉、AST 后端整体搬完后，这一行连同本文件摘除。
+ */
+
+/* ---- 宿主 C 侧替身 ----
+ *
+ * f64 / usize：std.core.types 有、c6c 没有（c6c/src/c6c.c6 顶部只有
+ * u8/u16/u32/u64/i32/i64）。走「别名 + typedef 另一个名字」而不是直接
+ * `typedef double f64;`，是为了跟 stdlex.c6 的 Str/LXS 一样能 #undef 还回去，不给
+ * 本文件之后的 main.c6 / ctu.c6 留一个与 std 同名的全局类型。
+ *
+ * Arena：c6c/src/arena.c6 已经有一个**布局完全不同**的 `struct Arena`（块链 +
+ * total），std.core.mem 那个是 base/cur/end 三指针的 bump 池，同一个 TU 里两个不同
+ * 布局不可能共用，所以按配方（stdlex.c6 的撞名清单里早就记了「mem.c6 的 Arena」这一
+ * 笔）在本桥上做替身：`#define Arena StdArena` + `arena_make` / `ARENA_ALLOC`。字段
+ * 名与 std 一致，std 源码里 `x->cur` 这类写法两套口径一模一样；`arena_make` 在 c6c
+ * 侧没有同名符号，只有宏名要占住。
+ *
+ * stdx_arena_alloc 逐行照搬 std/core/mem.c6 的 alloc()：按 align 向上取整、放不下
+ * 返回 0 且**不动游标**、align 非 2 的幂按 1 处理 —— 「分配失败只把 AstBuilder.oom
+ * 置位、不崩」这条边界必须在两套口径下同形。 */
+typedef struct StdArena {
+    u8 *base;
+    u8 *cur;
+    u8 *end;
+} StdArena;
+
+static StdArena stdx_arena_make(void *buf, int n)
+{
+    StdArena a = { 0, 0, 0 };
+
+    a.base = (u8 *)buf;
+    a.cur = (u8 *)buf;
+    a.end = (u8 *)buf + (n > 0 ? (unsigned long)n : 0UL);
+    return a;
+}
+
+static void *stdx_arena_alloc(StdArena *self, int size, int align)
+{
+    unsigned long a = align > 0 ? (unsigned long)align : 1UL;
+    unsigned long start = 0UL;
+    u8 *np = 0;
+
+    if (a == 0UL || (a & (a - 1UL)) != 0UL)
+        a = 1UL;
+    start = (unsigned long)(size_t)self->cur;
+    np = (u8 *)((start + a - 1UL) & ~(a - 1UL));
+    if (size < 0 || np > self->end
+        || (unsigned long)(size_t)(self->end - np) < (unsigned long)size)
+        return 0;
+    self->cur = np + (unsigned long)size;
+    return np;
+}
+
+#define C6C_STD_C 1
+typedef double StdF64;
+typedef unsigned long StdUsize;
+
+#define C6C_STD_C 1
+#define Str   LxStr                    /* stdlex.c6 给的 char[:] 替身包装 */
+#define LXS(d, n) ((LxSlice){ (char *)(d), (int)(n) })
+#define Arena StdArena
+#define arena_make stdx_arena_make
+#define ARENA_ALLOC(a, size, align) stdx_arena_alloc((StdArena *)(a), (size), (align))
+#define f64   StdF64
+#define usize StdUsize
+
+/* ---- 撞名对齐（以 gcc 实测为准，新撞名追加在这里，组尾统一 #undef）----
+ *
+ * 实测：ast.c6 / cfg.c6 与 c6c 既有符号只撞一个 tag —— `AstDump`
+ * （c6c/src/asmout.c6 有 `typedef struct AstDump AstDump;`，是旧后端的 AST 打印器，
+ * 与本模块的 dump 游标同名不同物，宿主 C 里同 tag 不同体是硬错）。其余 260 多个
+ * 函数名、ast 的 14 个结构 tag、cfg 的 10 个 tag、全部 AT / AE / AS / AD /
+ * AST / CFG 前缀的枚举常量都逐个查过，没有第二个撞名（集合见汇报）。
+ *
+ * TK_* 这一组是**脚手架**要用词法器（本文件在 stdlex.c6 那组 #undef 之后，
+ * LX_ 前缀已经还回去了）。按配方的规矩放在桥上、覆盖整组 include：下一批
+ * parse.c6 进来时它写 `TK_IDENT` 也指同一套值，不会静默落到 c6c/src/lex.c6
+ * 的同名不同值常量上（stdlex.c6 顶部记档过这个坑）。 */
+#define TK_EOF     LX_TK_EOF
+#define TK_IDENT   LX_TK_IDENT
+#define TK_KEYWORD LX_TK_KEYWORD
+#define TK_NUM     LX_TK_NUM
+#define TK_FLOAT   LX_TK_FLOAT
+#define TK_STR     LX_TK_STR
+#define TK_CHAR    LX_TK_CHAR
+#define TK_PUNCT   LX_TK_PUNCT
+
+#define AstDump CbAstDump
+
+#include "../../std/analysis/ast.c6"
+#include "../../std/analysis/cfg.c6"
+
+/* ---- --ast-dump：token -> AST -> CFG 摘要（移植期脚手架，全量搬完即摘） ----
+ *
+ * 用法：c6c --ast-dump FILE ...       每个文件一段，打到 stdout。
+ *
+ * 口径：**本批没有解析器**（std/analysis/parse.c6 还没搬进来，也不许顺手搬）。
+ * 所以这里把词法器吐出的 token 流按一条**纯机械**规则映射成 AstStmt 树：花括号决定
+ * 嵌套、控制流关键字决定语句种类（if/else/while/for/foreach/do/switch/case/default/
+ * return/break/continue/goto/defer/errdefer/try + label）、其余 token 一律一个表达式
+ * 节点、`;` 一条空语句。然后全部交给 std 自己的 ast_dump / cfg_build / cfg_* 出摘要。
+ * 它证明的是「同一份 ast.c6 + cfg.c6 源码，在 c6c 单 TU 口径下与模块口径逐字节同
+ * 结论」，不是验语义分析 —— 语义级对拍要等 parse 搬完，用 c6c99 --dump-ast 那条路。
+ *
+ * SCAFFOLD-BEGIN / SCAFFOLD-END 之间的文本被**逐字**抽给模块口径的参考程序
+ * （`import std.analysis.{lex,ast,cfg}` 编出来的程序），两边只差各自的 preamble
+ * （替身宏 vs 真模块 import），所以 diff=0 才真正是「桥没改行为」的证据。
+ *
+ * 每份输入输出：
+ *   # file <path> size= tokens= lexerr= depth= ndecl=      —— 词法与括号栈统计
+ *   <ast_dump 的 S 表达式一行>                              —— std.analysis.ast 原样
+ *   # tail oom= nerr= nimports= ndecls= bytes=              —— builder/unit 计数
+ *   # cfg blocks= edges= reachable= cleanups= unres... oom= —— std.analysis.cfg 计数
+ *   b<i> entry= exit= cleanup= reachable= code= succ= pred= first=
+ *     e <from> -> <to> <kind> is_err= implicit= cond=
+ *   dom <i> <j> <0/1>                                       —— 支配矩阵（≤STD_SC_DOM 块）
+ *   f <i> find= edge= succ0= predn=                          —— 查询助手回读
+ *   # cfg mark=<每块 mark 拼接>                              —— 支配矩阵后必须全 0
+ * 尾部：`# done files= bytes=`
+ */
+/* SCAFFOLD-BEGIN */
+
+#define STD_SC_STACK  128          /* token 流括号栈深度上限 */
+#define STD_SC_DOM    64           /* 支配矩阵最多算前这么多块 */
+
+/* 脚手架的机械映射状态（模块口径与 C 口径共用；c6 要求声明即初始化） */
+typedef struct StdSc {
+    AstStmt *stack[STD_SC_STACK];
+    int depth;
+    int maxdepth;
+    AstStmt *cur;
+    AstStmt *pend;                 /* 等下一个 { 当体的控制流语句 */
+    AstStmt *lastif;               /* 最近一条 AS_IF，给 else 挂 els */
+    int wantels;                   /* 刚见过 else：下一个 { 挂到 lastif->els */
+    int aftercase;                 /* 刚见过 case/default：那个冒号不是 label */
+    int skipcolon;                 /* label 已建，冒号 token 跳过 */
+} StdSc;
+
+/* 路径 -> Str 视图。**不能**用 S(path)：S() 按 sizeof 量长度，只对字面量成立，
+ * 传 char* 会得到「指针大小 - 1」= 7 个字符（实测把 c6c/bench/... 切成 c6c/ben）。 */
+static Str std_sc_path(const char *z)
+{
+    return (Str){ LXS((char *)z, (int)strlen(z)) };
+}
+
+/* token -> 名字（goto/label 用）：不是标识符/关键字就给空视图 */
+static Str std_sc_name(Token *t)
+{
+    if (t->kind == TK_IDENT || t->kind == TK_KEYWORD)
+        return t->text;
+    return S("");
+}
+
+/* token -> 叶子表达式：一个 token 一个节点，不做任何结合/优先级判断 */
+static AstExpr *std_sc_leaf(AstBuilder *b, Token *t)
+{
+    if (t->kind == TK_NUM)
+        return e_int(b, t->ival, t->base, t->uns);
+    if (t->kind == TK_FLOAT)
+        return e_float(b, (f64)(double)t->ival, 64);
+    if (t->kind == TK_CHAR)
+        return e_char(b, (int)t->ival);
+    if (t->kind == TK_STR)
+        return e_str(b, tok_str_body(t));
+    return e_ident(b, t->text);
+}
+
+/* 新开一层块；with_parent 为真时挂到当前块（普通 {}），否则由调用方绑给 pend */
+static AstStmt *std_sc_block(AstBuilder *b)
+{
+    return s_block(b);
+}
+
+static void std_sc_push(StdSc *sc, AstStmt *blk)
+{
+    if (sc->depth < STD_SC_STACK)
+        sc->stack[sc->depth++] = blk;
+    sc->cur = blk;
+    if (sc->depth > sc->maxdepth)
+        sc->maxdepth = sc->depth;
+}
+
+/* 把 blk 绑成 s 的体：if 已有 body 就绑 els */
+static void std_sc_bind(AstStmt *s, AstStmt *blk)
+{
+    if (!s || !blk)
+        return;
+    if (s->kind == AS_IF && s->body)
+        s->els = blk;
+    else
+        s->body = blk;
+}
+
+/* 关键字 token -> 语句节点（含 pend/lastif/wantels 的推进） */
+static void std_sc_stmt(AstBuilder *b, StdSc *sc, Token *t, Token *nx)
+{
+    AstStmt *s = 0;
+    AstStmt *body = 0;
+
+    switch (t->kw) {
+    case KW_IF:
+        s = s_if(b, std_sc_leaf(b, nx), 0, 0);
+        sc->lastif = s;
+        sc->wantels = 0;
+        break;
+    case KW_ELSE:
+        sc->pend = 0;
+        if (sc->lastif && !sc->lastif->els)
+            sc->wantels = 1;
+        return;
+    case KW_WHILE:
+        s = s_while(b, std_sc_leaf(b, nx), 0);
+        break;
+    case KW_FOR:
+        s = s_for(b, 0, std_sc_leaf(b, nx), 0, 0);
+        break;
+    case KW_FOREACH:
+        s = s_foreach(b, 0, std_sc_leaf(b, nx), 0);
+        break;
+    case KW_DO:
+        s = s_do(b, 0, std_sc_leaf(b, nx));
+        break;
+    case KW_SWITCH:
+        s = s_switch(b, std_sc_leaf(b, nx), 0);
+        break;
+    case KW_CASE:
+        s = s_case(b, std_sc_leaf(b, nx));
+        sc->aftercase = 1;
+        break;
+    case KW_DEFAULT:
+        s = s_default(b);
+        sc->aftercase = 1;
+        break;
+    case KW_RETURN:
+        s = s_return(b, std_sc_leaf(b, nx));
+        break;
+    case KW_BREAK:
+        s = s_break(b);
+        break;
+    case KW_CONTINUE:
+        s = s_continue(b);
+        break;
+    case KW_GOTO:
+        s = s_goto(b, std_sc_name(nx));
+        break;
+    case KW_TRY:
+        s = s_try(b, std_sc_leaf(b, nx));
+        break;
+    case KW_DEFER:
+        body = std_sc_block(b);
+        s = s_defer(b, body, 0);
+        break;
+    case KW_ERRDEFER:
+        body = std_sc_block(b);
+        s = s_defer(b, body, 1);
+        break;
+    default:
+        /* 其余关键字（类型名、struct/typedef、module/import…）不映射成语句，
+         * 但要留一个节点：否则两份只差关键字的输入会拍出同一个摘要 */
+        block_add(sc->cur, s_expr(b, std_sc_leaf(b, t)));
+        sc->pend = 0;
+        return;
+    }
+    if (!s)
+        return;
+    block_add(sc->cur, s);
+    if (body) {
+        std_sc_push(sc, body);
+        sc->pend = 0;
+        return;
+    }
+    if (s->kind == AS_IF || s->kind == AS_WHILE || s->kind == AS_FOR
+        || s->kind == AS_FOREACH || s->kind == AS_DO || s->kind == AS_SWITCH)
+        sc->pend = s;
+    else
+        sc->pend = 0;
+}
+
+static int std_ast_dump(int argc, char **argv, int at)
+{
+    int i = 0;
+    int bad = 0;
+    long total = 0;
+    int files = 0;
+
+    for (i = at + 1; i < argc; i++) {
+        const char *path = argv[i];
+        FILE *f = 0;
+        long sz = 0;
+        long pool = 0;
+        char *src_buf = 0;
+        u8 *arena_buf = 0;
+        Arena a = { 0, 0, 0 };
+        Str src = { LXS(0, 0) };
+        Lexer lx = { { LXS(0, 0) }, 0, 0, 0, 0 };
+        Token t = { TK_EOF, 0, 0, 0, { LXS(0, 0) }, 0, 10, 0, 0 };
+        Token nx = { TK_EOF, 0, 0, 0, { LXS(0, 0) }, 0, 10, 0, 0 };
+        AstBuilder b = { 0, { LXS(0, 0) }, 1, 1, 0 };
+        AstUnit *u = 0;
+        AstProgram *p = 0;
+        AstStmt *top = 0;
+        AstDecl *fn = 0;
+        StdSc sc = { { 0 }, 0, 0, 0, 0, 0, 0, 0, 0 };
+        Cfg *g = 0;
+        char *out = 0;
+        int cap = 1 << 16;
+        int n = -1;
+        long ntok = 0;
+        int nb = 0;
+        int bi = 0;
+        int bj = 0;
+
+        if (strcmp(path, "--") == 0)
+            continue;
+        f = fopen(path, "rb");
+        if (!f) {
+            fprintf(stderr, "c6c: --ast-dump: 打不开 %s\n", path);
+            bad = 1;
+            continue;
+        }
+        if (fseek(f, 0, SEEK_END) != 0) {
+            fclose(f);
+            fprintf(stderr, "c6c: --ast-dump: 读不了 %s\n", path);
+            bad = 1;
+            continue;
+        }
+        sz = ftell(f);
+        if (sz < 0)
+            sz = 0;
+        fseek(f, 0, SEEK_SET);
+        src_buf = (char *)malloc((size_t)sz + 1);
+        if (!src_buf) {
+            fclose(f);
+            fprintf(stderr, "c6c: --ast-dump: 内存不够（%s）\n", path);
+            return 1;
+        }
+        if (sz > 0 && fread(src_buf, 1, (size_t)sz, f) != (size_t)sz) {
+            free(src_buf);
+            fclose(f);
+            fprintf(stderr, "c6c: --ast-dump: 读坏 %s\n", path);
+            bad = 1;
+            continue;
+        }
+        fclose(f);
+        src_buf[sz] = 0;
+        src = (Str){ LXS(src_buf, (int)sz) };
+
+        /* 每个 token 最多建几个节点（语句 + 表达式 + CFG 侧），按 1 KB/token 给池。
+         * 池不够就是 oom：两套口径同尺寸同分配序列，oom 也对得上。 */
+        pool = sz * 1024 + (1L << 20);
+        if (pool > (1L << 29))
+            pool = (1L << 29);
+        arena_buf = (u8 *)malloc((size_t)pool);
+        if (!arena_buf) {
+            fprintf(stderr, "c6c: --ast-dump: 池不够（%s）\n", path);
+            free(src_buf);
+            return 1;
+        }
+        a = arena_make((void *)arena_buf, (int)pool);
+
+        b = ast_builder(&a, std_sc_path(path));
+        u = ast_unit(&a, std_sc_path(path));
+        p = ast_program(&a);
+        if (!u || !p) {
+            fprintf(stderr, "c6c: --ast-dump: AST 工厂分配失败（%s）\n", path);
+            free(arena_buf);
+            free(src_buf);
+            return 1;
+        }
+        program_add_unit(p, u);
+        top = std_sc_block(&b);
+        sc.stack[0] = top;
+        sc.depth = 1;
+        sc.maxdepth = 1;
+        sc.cur = top;
+
+        lx = lx_open(src);
+        for (;;) {
+            t = lx_next(&lx);
+            if (t.kind == TK_EOF)
+                break;
+            ntok++;
+            set_pos(&b, t.line, t.col);
+            if (t.kind == TK_PUNCT && t.text.s.len == 1) {
+                char c = t.text.s.data[0];
+
+                if (c == '{') {
+                    AstStmt *blk = std_sc_block(&b);
+
+                    if (sc.pend) {
+                        std_sc_bind(sc.pend, blk);
+                        sc.pend = 0;
+                    } else if (sc.wantels && sc.lastif) {
+                        sc.lastif->els = blk;
+                        sc.wantels = 0;
+                    } else {
+                        block_add(sc.cur, blk);
+                    }
+                    std_sc_push(&sc, blk);
+                    continue;
+                }
+                if (c == '}') {
+                    if (sc.depth > 1) {
+                        sc.depth--;
+                        sc.cur = sc.stack[sc.depth - 1];
+                    }
+                    sc.pend = 0;
+                    sc.wantels = 0;
+                    sc.lastif = 0;
+                    sc.aftercase = 0;
+                    continue;
+                }
+                if (c == ';') {
+                    sc.pend = 0;
+                    sc.wantels = 0;
+                    sc.lastif = 0;
+                    sc.aftercase = 0;
+                    block_add(sc.cur, s_empty(&b));
+                    continue;
+                }
+                if (c == ':' && sc.skipcolon) {
+                    sc.skipcolon = 0;
+                    continue;
+                }
+            }
+            if (t.kind == TK_KEYWORD) {
+                nx = lx_peek(&lx, 0);
+                std_sc_stmt(&b, &sc, &t, &nx);
+                continue;
+            }
+            nx = lx_peek(&lx, 0);
+            if (t.kind == TK_IDENT && !sc.aftercase && nx.kind == TK_PUNCT
+                && nx.text.s.len == 1 && nx.text.s.data[0] == ':') {
+                block_add(sc.cur, s_label(&b, t.text, 0));
+                sc.skipcolon = 1;
+                sc.pend = 0;
+                continue;
+            }
+            block_add(sc.cur, s_expr(&b, std_sc_leaf(&b, &t)));
+        }
+
+        set_pos(&b, 1, 1);
+        fn = d_func(&b, std_sc_path(path), t_void(&b), 0, top);
+        if (fn)
+            unit_add_decl(u, fn);
+
+        printf("# file %s size=%ld tokens=%ld lexerr=%d depth=%d\n",
+               path, sz, ntok, lx.nerr, sc.maxdepth);
+
+        /* ast_dump：先量后写，放不下翻倍（与 examples/c6c99.c6 的 --dump-ast 同法） */
+        cap = 1 << 16;
+        out = (char *)malloc((size_t)cap);
+        n = -1;
+        while (out && cap <= (1 << 27)) {
+            n = ast_dump(u, out, cap);
+            if (n >= 0)
+                break;
+            free(out);
+            out = 0;
+            cap *= 2;
+            out = (char *)malloc((size_t)cap);
+        }
+        if (n >= 0) {
+            /* 分块打，一次 1024 字节。整条 S 表达式一行能到几十 KB，而**模块口径**
+             * 那侧的 printf 是 c6 自带运行时（c6c/lib/rt.c6:3862 `char obuf[4096]`），
+             * 单次调用在 4095 字节处截断、连换行都丢掉（实测 20000 字节的 %s 只出
+             * 4095 且无换行）。examples/c6c99.c6 的 --dump-ast 对大文件只出 4095
+             * 字节，就是这个既有 rt 行为 —— 本批判不许动 rt，靠分块绕开。 */
+            long k = 0;
+            long m = 0;
+
+            while (k < n) {
+                m = (n - k < 1024) ? n - k : 1024;
+                printf("%.*s", (int)m, out + k);
+                k += m;
+            }
+            printf("\n");
+            total += n;
+        } else {
+            printf("# ast_dump 放不下 cap=%d\n", cap);
+            bad = 1;
+        }
+        printf("# tail oom=%d nerr=%d nimports=%d ndecls=%d bytes=%d\n",
+               b.oom, u->nerr, u->nimports, u->n_decls, n);
+
+        g = cfg_build(&a, top);
+        if (!g) {
+            printf("# cfg 构建失败（分配）\n");
+        } else {
+            nb = cfg_block_count(g);
+            printf("# cfg blocks=%d edges=%d reachable=%d cleanups=%d"
+                   " unres goto=%d break=%d continue=%d oom=%d\n",
+                   nb, cfg_edge_count(g), cfg_reachable_count(g), g->ncleanups,
+                   g->n_unresolved_goto, g->n_unresolved_break,
+                   g->n_unresolved_continue, g->oom);
+            for (bi = 0; bi < nb; bi++) {
+                CfgBlock *bk = cfg_block_at(g, bi);
+                AstStmt *fs = bk ? bk->first : 0;
+                CfgEdge *e2 = 0;
+
+                if (!bk) {
+                    printf("b%d (无)\n", bi);
+                    continue;
+                }
+                printf("b%d entry=%d exit=%d cleanup=%d reachable=%d code=%d"
+                       " succ=%d pred=%d first=%d:%d\n",
+                       bi, bk->is_entry, bk->is_exit, bk->is_cleanup,
+                       bk->reachable, bk->code_count, cfg_succ_count(bk),
+                       cfg_pred_count(bk), fs ? fs->line : 0, fs ? fs->col : 0);
+                for (e2 = bk->succ; e2; e2 = e2->next_from)
+                    printf("  e %d -> %d %s is_err=%d implicit=%d cond=%d:%d\n",
+                           e2->from->id, e2->to->id, cfg_edge_kind_name(e2->kind),
+                           e2->is_err, e2->implicit,
+                           e2->cond ? e2->cond->line : 0,
+                           e2->cond ? e2->cond->col : 0);
+            }
+            /* 支配矩阵 + 查询助手：cfg_dominates 会在块上临时打 mark，逐对跑一遍
+             * 最能露出口径差异；块数上限是为了别让 O(n^3) 拖死回归。 */
+            if (nb > 0 && nb <= STD_SC_DOM) {
+                for (bi = 0; bi < nb; bi++)
+                    for (bj = 0; bj < nb; bj++)
+                        printf("dom %d %d %d\n", bi, bj,
+                               cfg_dominates(g, cfg_block_at(g, bi),
+                                             cfg_block_at(g, bj)));
+                for (bi = 0; bi < nb; bi++)
+                    printf("f %d find=%d edge=%d succ0=%d predn=%d\n", bi,
+                           cfg_find_block(g, cfg_block_at(g, bi)->first) ? 1 : 0,
+                           cfg_find_edge(cfg_block_at(g, bi),
+                                         cfg_block_at(g, (bi + 1) % nb), -1) ? 1 : 0,
+                           cfg_succ_at(cfg_block_at(g, bi), 0) ? 1 : 0,
+                           cfg_pred_count(cfg_block_at(g, bi)));
+            }
+            printf("# cfg mark=");
+            for (bi = 0; bi < nb; bi++)
+                printf("%d", cfg_block_at(g, bi)->mark);
+            printf("\n");
+        }
+
+        free(arena_buf);
+        free(src_buf);
+        files++;
+    }
+    printf("# done files=%d bytes=%ld\n", files, total);
+    return bad ? 1 : 0;
+}
+/* SCAFFOLD-END */
+
+/* 替身与对齐宏只服务于上面这组 std 模块（含脚手架），用完一律还掉：本文件按配方
+ * 追加在 src/c6c.c6 include 块的最末尾，后面没有别的文件，但 c6c 的符号名
+ * （Str / Arena / f64 / usize / TK_* / S / AstDump …）绝不能被我们改指到别处去，
+ * 留着就是「后续 std 模块静默落在 c6c 同名不同值符号上」那个坑。
+ * 下一批把 pp/parse/emitc 并进来时，新增的 alias 加在本段**之前**、#undef 加在
+ * 本段之内，#undef 仍要留在整组最后。 */
+#undef Str
+#undef LXS
+#undef S            /* ast.c6 / cfg.c6 各自 define 过同文本宏，还掉免得串到别处 */
+#undef Arena
+#undef arena_make
+#undef ARENA_ALLOC
+#undef f64
+#undef usize
+#undef AstDump
+#undef TK_EOF
+#undef TK_IDENT
+#undef TK_KEYWORD
+#undef TK_NUM
+#undef TK_FLOAT
+#undef TK_STR
+#undef TK_CHAR
+#undef TK_PUNCT
+#undef STD_SC_STACK
+#undef STD_SC_DOM
+#undef C6C_STD_C

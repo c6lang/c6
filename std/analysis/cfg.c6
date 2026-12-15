@@ -91,13 +91,33 @@
  */
 #include <string.h>
 
+/* ================= 两套口径（同一份 CFG 行为） =================
+ *
+ * 配方与 std/analysis/lex.c6 / std/analysis/ast.c6 一致（本模块建在 ast 的
+ * AstStmt 上，所以桥里必须 ast 在前、cfg 在后）：
+ *
+ *  1. **模块口径**（默认分支）：`import std.analysis.cfg;` 的那条路
+ *     （std/analysis/ub.c6 与 std-ub / ubcheck 两条门禁在跑的行为）。
+ *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c/src/stdast.c6 文本 include 本文件，
+ *     随 `src/c6c.c6` 一个 TU 由宿主 C 编译器编出来（cmake/C6CBuild.cmake:26-35）。
+ *
+ * C6C_STD_C 分支只换写法、不换行为，四处：module/import 段（替身由桥给出）、
+ * 切片 `LXS(p, n)`、Arena 方法糖 `ARENA_ALLOC(a, size, align)`，外加裸 tag 的
+ * typedef（见前向声明段）。撞名 alias 同样只在桥上，不在本文件。
+ */
+#ifdef C6C_STD_C
+/* C 口径：module/import、Str/LXS/Arena 替身、ARENA_ALLOC 都由 stdast.c6 给出 */
+#else
 module std.analysis.cfg;
 import std.core.types;
 import std.core.mem;
 import std.text.str;
 import std.analysis.ast;
+#define LXS(d, n) ((char[:]){ (d), (n) })
+#define ARENA_ALLOC(a, size, align) (a)->alloc(size, align)
+#endif
 
-#define S(lit) ((Str){ (char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) } })
+#define S(lit) ((Str){ LXS((char *)(lit), (int)(sizeof(lit) - 1)) })
 
 /* ---- 边种类 ---- */
 
@@ -131,6 +151,19 @@ struct CfgLoop;
 struct CfgGoto;
 struct CfgLabel;
 struct CfgBuild;
+#ifdef C6C_STD_C
+/* 同 ast.c6：c6 的裸 tag 在宿主 C 里要补 typedef */
+typedef struct CfgEdge CfgEdge;
+typedef struct CfgBlock CfgBlock;
+typedef struct CfgStmt CfgStmt;
+typedef struct Cfg Cfg;
+typedef struct CfgScope CfgScope;
+typedef struct CfgCleanup CfgCleanup;
+typedef struct CfgLoop CfgLoop;
+typedef struct CfgGoto CfgGoto;
+typedef struct CfgLabel CfgLabel;
+typedef struct CfgBuild CfgBuild;
+#endif
 
 /* 块内语句节点：按追加顺序串成链，和 `first`/`last` 的范围互为补充 */
 struct CfgStmt {
@@ -260,7 +293,7 @@ static void *cfg_alloc(CfgBuild *b, int size)
 
     if (!b || !b->arena || size <= 0)
         return 0;
-    p = b->arena->alloc(size, 8);
+    p = ARENA_ALLOC(b->arena, size, 8);
     if (!p) {
         b->oom = 1;
         if (b->cfg)
@@ -1410,7 +1443,7 @@ Cfg *cfg_build(Arena *a, AstStmt *body)
 
     if (!a)
         return 0;
-    c = (Cfg *)a->alloc((int)sizeof(Cfg), 8);
+    c = (Cfg *)ARENA_ALLOC(a, (int)sizeof(Cfg), 8);
     if (!c)
         return 0;
     memset(c, 0, (usize)sizeof(Cfg));
@@ -1632,6 +1665,11 @@ const char *cfg_edge_kind_name(int kind)
     default: return "?";
     }
 }
+
+#ifndef C6C_STD_C
+/* 宿主 C 不认 c6 的 test 块语法：C 口径整段不编（模块口径照编，
+   std-ub / ubcheck / c99cli 跑的就是这份 test 所在的模块）。
+   段内的 ast_str_is / cfg_t_* 只被 test 用，一并留在模块口径。 */
 
 /* ---- 自测辅助 ---- */
 
@@ -2797,3 +2835,4 @@ test "边界：空体/空块、未解析跳转、支配关系与遍历助手" {
     if (cfg_build(&ta, 0) != 0)
         return err(172, "极小 Arena 分配失败时 cfg_build 应返回 0");
 }
+#endif /* !C6C_STD_C */
