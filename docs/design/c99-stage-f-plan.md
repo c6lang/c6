@@ -136,12 +136,30 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
 | `fix(c99): 修 slice 自动 helper 的发射顺序…` | 批次 2/7：helper 挪到用户 typedef 之后、逐文件模式 `em_type_defs_unit` 统一走带去重集合的口径、`AS_FOREACH` 迭代器降级为 `while (has/next)` | 矩阵 A 22/4/25→**24/2/25**，B、C 各 21/5/25→**24/2/25**；`c99cli` 41→**53/0** |
 | `fix(analysis): 清掉门槛 0 的 12 条静默错值与产物编不过…` | int8/int16 改符号扩展、整数提升与返回码截断、数组形参长度保真、多维 VLA 崩溃、内建常量求值与 usual arithmetic conversions、带括号字符串初始化、预处理语义、空聚合/匿名 tag 类型登记、多声明符 typedef、二维数组形参保留尾维 | **静默错值 8→0、产物编不过 5→0、可比集行为一致 60→73/103**；VLA 走 C99 直通而非 `em_todo` |
 | `chore(gitignore): 忽略 /.vtmp/ 与 /.gate-tmp/` | 见下方事故记录 | 跟踪中的 scratch 归零 |
+| `refactor(c6c): 共享数据重定位表搬到 datareloc.c6…` | 坑 1 处置：`C99_RLOFF[]`/`C99_RLTGT[]`/`C99_NRL` → `c6c/src/datareloc.c6` 的 `DR_OFF[]`/`DR_TGT[]`；`c99_wasm_mode()` → `env.c6` 的 `env_llvm_wasm()` | 旧 `--emit-c` 产物逐字节 0 差异、`c99test` 103/0/跳过 1、`selfhost` `c6c2 == c6c3`（3,494,160 B） |
+| `docs(c99): 冻结新后端要复刻的运行时契约` | 协程 21 符号 / GC 10 项 / 16 个 `__asm__` 跳板 + helper 缺口三列表（新后端 20 个 helper 与旧后端 53 个 `__c6_*` **零重叠**）+ 批次 5/6 必发清单 | 批次 5/6 的前置，纯文档 |
+| `fix(c99): 类型保真度与头文件可见性第一批` | 「符号 → 所需头/feature 宏」按需表；feature 宏发在所有系统头之前 | 严格零告警 55→**59**；`host_headers`/`strnlen` 严格零告警；`c99cli` 65→**70/0** |
+| `refactor(c6c): 发射模式查询口 emitmode.c6 归口 C99_MODE` | 13 处外部读点收进唯一查询口，`llvm.c6` 裸 `getenv` 收进 `env.c6` | 旧产物 6 输入逐字节一致、`c99test` 103/0、selfhost 定点、`c6c-objcopy`/`c6c-ar` rc=0 |
+| `refactor(c6c): 五条 --emit-c 消费门禁后端可参数化` | `C6_EMIT_BACKEND=legacy\|ast`，唯一取值处 `c6c/tests/emit-backend.inc` | 默认 legacy 的构建图与命令行逐字节不变：`c99test` 103/0、`outflag` 11/0、`emitheader` 22/0、`unitcheck` 21/0 |
+| `docs(c99): 四把尺子的同刻基线复测` | `c99-parity-baseline.md`；查明 A/B/C 三组合数字本就相同、旧文档差值是相对路径假差 | 行为不符两语料均为 **0**；产物 `R(`/`FR[`/`D[`/`__asm__` 命中 0/0/0/0 |
+| `fix(analysis): 解析层补齐 C 语料缺口` | 区间/嵌套指定初始化、`va_arg`、`_Complex`/`__int128`、函数 typedef 声明符、`int (*p)[4]`、`[const 4]`、三字符组、`__builtin_offsetof` 带下标等 | C 语料发射 **73→94/110**、严格零告警 **55→70**、可比集行为一致 **73→91/103** |
 
-### 当前门禁状态（合入门槛 0 与 `.gitignore` 之后）
+### 当前门禁状态（合入解析层那批之后，本分支实测）
 
-`build rc=0`、`-L daily` **5/5**、`c99cli` **65/0**、`c99ext` **25/0**、
-`std-ub`/`ubcheck`/`c6c-lint` **3/3**、`c99perf` 12/12 PASS（`size_ratio ≤4.03`、
-`run_ratio ≤0.33`，阈值文件未动）。
+`build rc=0`、`-L daily` **5/5**、`c99cli` **70/0**、`c99ext` **25/0**、
+`std-ub`/`ubcheck`/`c6c-lint` **3/3**、`regression -LE aux` **114/114**、`aux` **4/4**、
+`c99perf` PASS（`size_ratio ≤4.03`、`run_ratio ≤0.33`，阈值文件未动）。
+可比集 103（`C6_EMIT_BACKEND=ast` 跑 `c99-diff.sh`）：**一致 91 / 不一致 12 / 跳过 1**。
+
+12 条不一致的构成，`REMAINING` 按这个分：
+
+- **2 条属危险类**（产物编得过、跑得出，但退出码不符）：`complex`（rc 0≠3）、
+  `is_constexpr`（rc 42≠9）。这两条原先在 30 条显式发射失败里，解析打通后变成
+  「值错而不知」——**静默错计数从 0 回到 2**，是本轮唯一的质量倒退，必须先清。
+- **10 条是显式发射失败**（会报错，不会给错答案）：`cleanup_attr`、`generic_array_decay`、
+  `glob_addr_paren`、`invlpg`、`ltr_clflush`、`packed_size`、`ternary_npc`、`trigraph`、
+  `typeof_func`、`typeof_qualifier`。其中 `invlpg`/`ltr_clflush` 是内联汇编（旧后端同样
+  做不到，属 §8 坑 4 的账），`trigraph` 卡在 CLI 的 `has_directive` 一行。
 
 ### 事故记录（工程纪律，写给下一个接手的人）
 
@@ -153,14 +171,12 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
 
 ### 剩余门槛（按危险度）
 
-1. **30 条发射失败**（22 条 C 语法面解析缺口 + 8 条 `em_todo`）——落点待 §4 路线判定；
-2. **类型保真度**（指针目标 `const` 丢失为首：`addr_of_global`；有/无符号 `arith_conv`；
-   `void` 数组 `sizeof`）与**头文件可见性**（`ssize_t`、`strnlen` 需 `_POSIX_C_SOURCE`）；
-3. **横切两项**：module 前缀与跨 TU 原型表（多 TU 链接实测 `multiple definition`）、
-   `AD_TEST` 未发 test 函数与 runner（**123 个 test 体在新后端上是 0**）；
+1. **危险类 2 条**（`complex` rc 0≠3、`is_constexpr` rc 42≠9）——静默错计数回到 2，先清这两条再谈别的；落点大概率在 `std/analysis/emitc.c6` 的复数算术与 `sizeof(void)` 折叠；
+2. **10 条显式发射失败**：6 条真缺口（`cleanup_attr` 作用域退出调用、`generic_array_decay`/`glob_addr_paren`/`packed_size` 的数组退化与 packed `sizeof`、`ternary_npc`、`typeof_*`）+ `trigraph` 的 CLI `has_directive` 一行 + 2 条内联汇编（`invlpg`/`ltr_clflush`，旧后端同样做不到，见 §8 坑 4）；
+3. **横切两项**：module 前缀与跨 TU 原型表（多 TU 链接实测 `multiple definition`）、`AD_TEST` 未发 test 函数与 runner（**123 个 test 体在新后端上是 0**；基线复测证实 51 语料里 29 份产物没有可执行入口就是这个原因，c6 语料的「行为一致」这把尺子实际只测到 1 条，旧后端测到 44 条）——**这是当前最大的覆盖面缺口**，工人已在做；
 4. **大块语法面**：`new`/`@managed`+GC（须先冻结 `C6GcDesc` 布局；`docs/design/c99-runtime-contract.md`
-   正在做这件事）、async 任务帧 9 文件（须复刻 `__c6_co_*` 契约，且发射器要剥成无 `rt` 的纯函数入口）、
-   匿名 fn 字面量作语句。
+   已冻结：`BIT_GC=8`/`BIT_CO=16`、`C6GcDesc` 24B / `C6GcHdr` 40B、任务结构偏移不许动、13 个协程入口、9 个 GC 入口）、async 任务帧 9 文件（须复刻 `__c6_co_*` 契约，且发射器要剥成无 `rt` 的纯函数入口）、匿名 fn 字面量作语句；
+5. **类型保真度第二批**（第一批已合入但余量在 `parse.c6` 的 qflags：`addr_of_global` 指针目标 const、`realworld` 二维数组形参、`c99-semantics`/`is_constexpr` 归属差、`/* fallthrough */` 注释）。
 
 ### 删除前的耦合归零（进行中）
 
@@ -170,7 +186,8 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
 |---|---|---|
 | 数据段内部重定位表 `C99_RLOFF[]`/`C99_RLTGT[]`/`C99_NRL` | 原在 `c99.c6:38-68`，被 `obj.c6:1173`（native `.o` 的 `R_X86_64_64`）、`obj.c6:1537-1563`、`llvm.c6:1117,1137-1142` 消费 | **已完成**：搬到 `c6c/src/datareloc.c6`，改名 `DR_OFF[]`/`DR_TGT[]`/`dr_reloc_add()`/`dr_reloc_drop_range()`；旧符号在 `c99.c6` 内彻底消失，不留 `#define` 别名 |
 | `c99_wasm_mode()`（读 `C6C_LLVM_WASM`），被 `parse_data.c6:3117,3161,3194` 调用 | 原在 `c99.c6:153-157` | **已完成**：搬到 `c6c/src/env.c6` 的 `env_llvm_wasm()`，环境变量名与判定语义不变 |
-| `C99_MODE` 13 处被外部引用（最硬 `wasm.c6:2480`）、`llvm.c6:964,1259` 裸 `getenv` | `c6c/src/**` | **进行中**：归口到唯一发射模式查询口，目标是外部模块不再认识 `C99_MODE` 这个符号 |
+| `C99_MODE` 13 处被外部引用（最硬 `wasm.c6:2480`）、`llvm.c6:964,1259` 裸 `getenv` | `c6c/src/**` | **已完成**：归口到新文件 `c6c/src/emitmode.c6`（71 行，全仓库唯一发射模式查询口），外部模块不再认识 `C99_MODE` 这个符号；两处裸 `getenv` 收进 `c6c/src/env.c6`。`grep -rn 'C99_MODE' c6c/src/ \| grep -v '^c6c/src/c99.c6:'` 只剩 emitmode.c6 里两条历史注释 |
+| `c99.c6` 体内符号仍被外部引用的残余点（删它时要一并处理） | `main.c6:1096`、`parse_core.c6:39-43`、`llvm.c6:1319,1323`、`parse_data.c6:352-404`、`parse_data.c6:2859-2874`、`parse_data.c6:3100-3242`、`emitmode.c6:48-61` 的那一位 | **登记**：状态查询已经走口，剩下的是这些点里的**函数调用**；删除批次一次性处理，清单见 `c99-legacy-removal.md` §6.4 |
 
 搬家是否无害的判据（均已实测）：旧 `--emit-c` 产物逐字节 0 差异、`c99test` 一致 103 / 不一致 0 / 跳过 1、
 `selfhost` 的 `c6c2 == c6c3` 逐字节相同（3,494,160 字节）、`c6c-objcopy`/`c6c-ar` rc=0、`daily` 5/5。
