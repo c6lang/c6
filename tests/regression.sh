@@ -932,6 +932,7 @@ stdtest)
   std/async/apool.c6) deps="std/text/str.c6 std/async/aio.c6" ;;
   std/async/acancel.c6) deps="std/text/str.c6" ;;
   std/analysis/ast.c6) deps="std/core/mem.c6 std/text/str.c6" ;;
+  std/analysis/pp.c6) deps="std/core/mem.c6 std/text/str.c6" ;;
   std/analysis/lex.c6) deps="std/text/str.c6" ;;
   std/analysis/parse.c6) deps="std/analysis/lex.c6 std/core/mem.c6 std/text/str.c6" ;;
   std/analysis/ub.c6) deps="std/analysis/parse.c6 std/analysis/lex.c6 std/core/mem.c6 std/text/str.c6" ;;
