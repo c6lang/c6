@@ -1,0 +1,5 @@
+import std.text.str;
+int main(void) {
+    std.text.str.NoSuchType p;
+    return 0;
+}

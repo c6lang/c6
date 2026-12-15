@@ -1,0 +1,2 @@
+|N| int tot(int a[N]) { return a[0]; }
+int main(void) { int raw[4]; raw[0] = 7; return tot(raw); }

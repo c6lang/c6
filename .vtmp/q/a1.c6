@@ -1,0 +1,5 @@
+import tu.module;
+int main(void) {
+    tu.module.Point p;
+    return 0;
+}
