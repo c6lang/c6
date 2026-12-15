@@ -3246,8 +3246,10 @@ static Type *lval_type_of_expr(Ctx *c, AstExpr *e, int *unc)
 
         if (!t && v)
             t = v->type;
-        if (v && v->tainted && unc)
-            *unc = 1;
+        if (v && v->tainted) {
+            if (unc)
+                *unc = 1;
+        }
         return t;
     }
     if (e->kind == AE_MEMBER) {
@@ -6280,6 +6282,8 @@ static void chk_call(Ctx *c, AstExpr *n)
             name = key;
         }
         v = var_find(c, name);
+        if (v)
+            v = var_resolve(c, v);   /* `q = p` / `s.p = p`：释放的是同一块，落到根对象 */
         if (!v && !str_has(name, ".") && !str_has(name, "["))
             v = pointee_root(c, arg);
         if (v && v->state == VS_FREED_DEFER && c->in_cleanup) {
@@ -7282,9 +7286,16 @@ static void ub_stmt(Ctx *c, AstStmt *s)
                         && str_is(e->a->name, "free")) {
                         Str name = { (char[:]){ 0, 0 } };
 
-                        if (ident_of(e->args, &name))
-                            var_set(c, name, ident_type(c, name), VS_FREED_DEFER,
-                                    sx_unk(), s->line);
+                        if (ident_of(e->args, &name)) {
+                            Var *dv = var_resolve(c, var_find(c, name));
+
+                            if (dv)
+                                var_set(c, dv->name, dv->type, VS_FREED_DEFER,
+                                        sx_unk(), s->line);
+                            else
+                                var_set(c, name, ident_type(c, name), VS_FREED_DEFER,
+                                        sx_unk(), s->line);
+                        }
                     }
                 } else {
                     ub_stmt(c, s->body);
@@ -7686,9 +7697,16 @@ static void ub_stmt_one_cfg(Ctx *c, AstStmt *s)
             Str name = { (char[:]){ 0, 0 } };
 
             ub_expr(c, fc, 0);   /* 先检查这次释放本身（如已 free 会报重复） */
-            if (ident_of(fc->args, &name))
-                var_set(c, name, ident_type(c, name), VS_FREED_DEFER,
-                        sx_unk(), s->line);
+            if (ident_of(fc->args, &name)) {
+                Var *dv = var_resolve(c, var_find(c, name));
+
+                if (dv)
+                    var_set(c, dv->name, dv->type, VS_FREED_DEFER,
+                            sx_unk(), s->line);
+                else
+                    var_set(c, name, ident_type(c, name), VS_FREED_DEFER,
+                            sx_unk(), s->line);
+            }
         }
         /* 非 free 的清理体由 CFG 展开的清理块在退出路径上执行 */
         break;
@@ -9726,6 +9744,149 @@ test "别名：全局指针 g = p 后 free p，g 解引用报 UAF" {
 
     if (!f || f->line != 6 || f->conf != CONF_CERTAIN)
         return err(1, "全局 g 是 p 的别名，free(p) 后 g[0] 应报 UAF");
+}
+
+test "别名链：q = p 后 free(p) 再 free(q) 报一定重复释放" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    int *p = malloc(8);\n"
+                 "    int *q = p;\n"
+                 "    free(p);\n"
+                 "    free(q);\n"
+                 "}", UB_DOUBLE_FREE);
+    Finding *f = first(u, UB_DOUBLE_FREE);
+
+    if (!f || f->line != 5 || f->conf != CONF_CERTAIN)
+        return err(1, "q = p 的拷贝别名：free(p) 后再 free(q) 应报一定重复释放");
+    if (!str_has(f->msg, "已经释放"))
+        return err(2, "重复释放的消息应指出对象此前已经释放过");
+}
+
+test "别名链：q = p 后先 free(q) 再 free(p) 也报一定重复释放" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    int *p = malloc(8);\n"
+                 "    int *q = p;\n"
+                 "    free(q);\n"
+                 "    free(p);\n"
+                 "}", UB_DOUBLE_FREE);
+    Finding *f = first(u, UB_DOUBLE_FREE);
+
+    if (!f || f->line != 5 || f->conf != CONF_CERTAIN)
+        return err(1, "free 别名 q 要把根对象 p 标成已释放，再 free(p) 应报一定重复释放");
+}
+
+test "别名链：多跳 q = p; r = q 后 free(p) 再 free(r) 报一定重复释放" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    int *p = malloc(8);\n"
+                 "    int *q = p;\n"
+                 "    int *r = q;\n"
+                 "    free(p);\n"
+                 "    free(r);\n"
+                 "}", UB_DOUBLE_FREE);
+    Finding *f = first(u, UB_DOUBLE_FREE);
+
+    if (!f || f->line != 6 || f->conf != CONF_CERTAIN)
+        return err(1, "两跳拷贝别名 r = q = p：free(p) 后 free(r) 应报一定重复释放");
+}
+
+test "别名链：多跳 q = p; r = q 后 free(p)，r 解引用报一定 UAF" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    char *q = p;\n"
+                 "    char *r = q;\n"
+                 "    free(p);\n"
+                 "    r[0] = 1;\n"
+                 "}", UB_USE_AFTER_FREE);
+    Finding *f = first(u, UB_USE_AFTER_FREE);
+
+    if (!f || f->line != 6 || f->conf != CONF_CERTAIN)
+        return err(1, "两跳拷贝别名 r = q = p：free(p) 后 r[0] 应报一定 UAF");
+    if (!str_has(f->msg, "指向同一块"))
+        return err(2, "UAF 消息应点出 r 和 p 是同一块对象");
+}
+
+test "别名链：s.p = q 后 free(q)，free(s.p) 报一定重复释放" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "struct S { int *p; };\n"
+                 "void f(void) {\n"
+                 "    struct S s;\n"
+                 "    int *q = malloc(8);\n"
+                 "    s.p = q;\n"
+                 "    free(q);\n"
+                 "    free(s.p);\n"
+                 "}", UB_DOUBLE_FREE);
+    Finding *f = first(u, UB_DOUBLE_FREE);
+
+    if (!f || f->line != 7 || f->conf != CONF_CERTAIN)
+        return err(1, "字段别名 s.p = q：free(q) 后 free(s.p) 应报一定重复释放");
+}
+
+test "别名链：s.p = q 后 free(q)，s.p 解引用报一定 UAF" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "struct S { int *p; };\n"
+                 "void f(void) {\n"
+                 "    struct S s;\n"
+                 "    int *q = malloc(8);\n"
+                 "    s.p = q;\n"
+                 "    free(q);\n"
+                 "    s.p[0] = 1;\n"
+                 "}", UB_USE_AFTER_FREE);
+    Finding *f = first(u, UB_USE_AFTER_FREE);
+
+    if (!f || f->line != 7 || f->conf != CONF_CERTAIN)
+        return err(1, "字段别名 s.p = q：free(q) 后 s.p[0] 应报一定 UAF");
+    if (!str_has(f->msg, "指向同一块"))
+        return err(2, "字段别名 UAF 消息应点出 s.p 和 q 指向同一块");
+}
+
+test "别名链：s.p = q; r = s.p 后 free(q)，free(r) 报一定重复释放" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "struct S { int *p; };\n"
+                 "void f(void) {\n"
+                 "    struct S s;\n"
+                 "    int *q = malloc(8);\n"
+                 "    s.p = q;\n"
+                 "    int *r = s.p;\n"
+                 "    free(q);\n"
+                 "    free(r);\n"
+                 "}", UB_DOUBLE_FREE);
+    Finding *f = first(u, UB_DOUBLE_FREE);
+
+    if (!f || f->line != 8 || f->conf != CONF_CERTAIN)
+        return err(1, "经字段读出再拷贝 r = s.p：free(q) 后 free(r) 应报一定重复释放");
+}
+
+test "别名链：defer free(q) 后 free(p)（q = p）报一定重复释放" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "void f(void) {\n"
+                 "    char *p = malloc(8);\n"
+                 "    char *q = p;\n"
+                 "    defer free(q);\n"
+                 "    free(p);\n"
+                 "}", UB_DOUBLE_FREE);
+    Finding *f = first(u, UB_DOUBLE_FREE);
+
+    if (!f || f->line != 5 || f->conf != CONF_CERTAIN)
+        return err(1, "defer free(q) 排的是根对象 p 的释放，再 free(p) 应报一定重复释放");
 }
 
 test "符号堆大小：malloc(n) 的 p[n]、malloc(4*n) 的 p[4*n] 报 OOB，for(i<n) 安全" {

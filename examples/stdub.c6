@@ -711,8 +711,10 @@ static void analyze(const char *name, char *raw_text, int raw_len, UbOpts opts,
     /* 主文件原文先登记为第 0 条（不接管所有权）：位置映射回来时要从这里取源码行 */
     pctx_add2(&cx, 0, name, raw_text, raw_len, 0);
     pp_files_init(&files, g_pp_files, UB_MAX_SRC);
-    /* pp 的 arena：token 流 + 输出 + 映射，按原始大小估（宏体会放大） */
-    pl = (long)raw_len * 64 + (1 << 23);
+    /* pp 的 arena：token 流 + 输出 + 映射，按原始大小估（宏体会放大）。
+     * pp 的 token 缓冲按几何增长且 arena 不回收，密集源码实测每字节源码
+     * 会占 ~100 字节以上，留 256 倍 + 8 MB 底才不会被大文件撑爆。 */
+    pl = (long)raw_len * 256 + (1 << 23);
     if (pl > (1 << 30))
         pl = 1 << 30;
     pcap = (int)pl;
