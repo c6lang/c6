@@ -32,40 +32,9 @@ static char C99_TMP[512];
 static char C99_EXT_NAME[C99_EXT_MAX][192];
 static u32 C99_NEXT;
 
-/* 数据段里直接写进去的"虚拟地址"（`char *p = "abc"`、`{ "Jan", ... }` 这种）。
- * native 后端把 ELF 虚拟地址原样落进镜像就完事；C99 后端的"地址"是宿主机的
- * `D + 偏移`，所以这些位置要单独记下来，收尾时按 D 的基址重新算一遍。 */
-#define C99_RELOC_MAX 8192
-static u32 C99_RLOFF[C99_RELOC_MAX];
-static u32 C99_RLTGT[C99_RELOC_MAX];
-static u32 C99_NRL;
-
-static void c99_reloc_add(u32 off, u32 tgt)
-{
-    if (C99_NRL < C99_RELOC_MAX) {
-        C99_RLOFF[C99_NRL] = off;
-        C99_RLTGT[C99_NRL] = tgt;
-        C99_NRL++;
-    }
-}
-
-/* 覆盖数据段某个区间时丢掉落在里面的旧重定位。和 DFIX 那张表一样：重定位
- * 是收尾统一回填的，不取消就会盖掉后来写的值；LLVM 后端还会把每条重定位
- * 当成一个 i64 字段排进数据段，同一偏移留两条会让后面的布局整体错位。 */
-static void c99_reloc_drop_range(u32 lo, u32 hi)
-{
-    u32 i = 0;
-    u32 k = 0;
-
-    for (i = 0; i < C99_NRL; i++) {
-        if (C99_RLOFF[i] >= lo && C99_RLOFF[i] < hi)
-            continue;
-        C99_RLOFF[k] = C99_RLOFF[i];
-        C99_RLTGT[k] = C99_RLTGT[i];
-        k++;
-    }
-    C99_NRL = k;
-}
+/* 数据段内部重定位表（`char *p = "abc"` 这类）已搬到 c6c/src/datareloc.c6
+ * （DR_OFF/DR_TGT/NDR + dr_reloc_add/dr_reloc_drop_range）：native .o 与
+ * LLVM 后端也消费它，不能住在发射器里。 */
 
 static void c99_set_mode(void) { C99_MODE = 1; }
 static int c99_mode(void) { return C99_MODE; }
@@ -148,13 +117,8 @@ static void c99_emit_kconst(FILE *out, u32 dst, u64 v)
                 (unsigned long long)v);
 }
 
-/* C6C_LLVM_WASM=1：C99 后端也走 wasm 友好输出（syscall 声明 + asm 桩子）。
- * Emscripten 目标下 x86 内联汇编、裸 syscall 都不合法。 */
-static int c99_wasm_mode(void)
-{
-    const char *v = getenv("C6C_LLVM_WASM");
-    return v && v[0] && strcmp(v, "0") != 0;
-}
+/* wasm 友好输出的判定 env_llvm_wasm() 已搬到 c6c/src/env.c6：parse_data.c6
+ * 的收尾路径也用它，不属于本发射器。 */
 
 /* wasm 统一签名长度：call_indirect 要求函数表签名一致，所有非真变参
  * 函数都发成这个数量的 uint64_t 定参。原来写死 8，但游戏里出现 9 参
@@ -199,7 +163,7 @@ static void c99_ext_add_sym(u32 sym)
     char nm[192] = {0};
     u32 i = 0;
 
-    if (!C99_MODE || c99_wasm_mode() || !C6C_OBJ_OUT)
+    if (!C99_MODE || env_llvm_wasm() || !C6C_OBJ_OUT)
         return;
     if (sym >= X64.nsym || !X64.sym[sym].name || X64.sym[sym].is_data)
         return;
@@ -257,7 +221,7 @@ static const char *c99_fn_qual(u32 func_sym)
 {
     const char *on = NULL;
 
-    if (!C99_MODE || c99_wasm_mode() || !C6C_OBJ_OUT)
+    if (!C99_MODE || env_llvm_wasm() || !C6C_OBJ_OUT)
         return "";
     if (func_sym >= X64.nsym || !X64.sym[func_sym].is_static)
         return "";
@@ -271,7 +235,7 @@ static void c99_emit_ext_protos(FILE *f)
 {
     u32 i = 0;
 
-    if (!C99_MODE || c99_wasm_mode() || !C6C_OBJ_OUT)
+    if (!C99_MODE || env_llvm_wasm() || !C6C_OBJ_OUT)
         return;
     for (i = 0; i < C99_NEXT; i++) {
         const char *nm = C99_EXT_NAME[i];
@@ -416,7 +380,7 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
         fprintf(out, "  c6_st8(rbp + (int)-48, p2);\n");
         fprintf(out, "  if (p2) goto L%u;\n", f->async_dispatch);
     } else {
-    if (c99_wasm_mode() && !c99_real_variadic(nm)) {
+    if (env_llvm_wasm() && !c99_real_variadic(nm)) {
         fprintf(out, "uint64_t %s(", nm);
         for (k = 0; k < C99_WASM_NARGS; k++)
             fprintf(out, "%suint64_t p%u", k ? ", " : "", k);
@@ -440,7 +404,7 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
     frame = (frame + 15u) & ~15u;
     fprintf(out, "  unsigned char FR[%u];\n", frame + 64);
     fprintf(out, "  unsigned char *rbp = FR + %u;\n", frame);
-    if (f->is_variadic && (!c99_wasm_mode()
+    if (f->is_variadic && (!env_llvm_wasm()
         || c99_real_variadic(nm)))
         fprintf(out, "  va_list ap;\n");
     fprintf(out, "  memset(FR, 0, sizeof FR);\n");
@@ -449,7 +413,7 @@ static void c99_emit_fn(IrFn *f, u32 func_sym)
     for (k = 0; k < f->nparams; k++)
         fprintf(out, "  c6_st8(rbp + (int)%d, p%u);\n",
                 (int)(-16 * (int)(f->params[k] + 1)), k);
-    if (f->is_variadic && (!c99_wasm_mode()
+    if (f->is_variadic && (!env_llvm_wasm()
         || c99_real_variadic(nm))) {
         if (f->nparams > 0)
             fprintf(out, "  va_start(ap, p%u);\n", f->nparams - 1);
@@ -689,17 +653,17 @@ c99_addr_tail:
                 c99_ext_add_sym(o->imm);
                 /* 函数是流式发出去的，调用点可能在前——块作用域里补一条
                  * 老式声明（无原型）就够了，链接期再对上真正的定义。 */
-                if (c99_wasm_mode() && !c99_real_variadic(sn))
+                if (env_llvm_wasm() && !c99_real_variadic(sn))
                     fprintf(out, "  R(%u) = ((uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t))%s)(", o->dst, sn);
                 else
                     fprintf(out, "  R(%u) = ((uint64_t(*)(uint64_t, ...))%s)(", o->dst, sn);
             } else {
-                if (c99_wasm_mode())
+                if (env_llvm_wasm())
                     fprintf(out, "  R(%u) = ((uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t))R(%u))(", o->dst, o->a);
                 else
                     fprintf(out, "  R(%u) = ((uint64_t(*)(uint64_t, ...))R(%u))(", o->dst, o->a);
             }
-            if (c99_wasm_mode() && (o->op != IR_CALL || !c99_real_variadic(sn))) {
+            if (env_llvm_wasm() && (o->op != IR_CALL || !c99_real_variadic(sn))) {
                 for (j = 0; j < na && j < 64; j++)
                     fprintf(out, "%sR(%u)", j ? ", " : "", av[j]);
                 if (na == 0) {
@@ -827,7 +791,7 @@ static void c99_blobs(void)
 
     if (NASMBLOB == 0)
         return;
-    if (c99_wasm_mode()) {
+    if (env_llvm_wasm()) {
         u32 i = 0;
 
         fprintf(C99_OUT, "\n/* wasm 汇编跳板桩子 */\n");
@@ -896,7 +860,7 @@ static void c99_prologue(u32 dn)
      * 不带 lib/rt.c6 的定义，但任务体和 wrapper 会直接调用这些符号；没原型
      * gcc 会报未声明。完整发射时运行时函数会有同原型的前向声明，重复无害。
      * wasm 下统一成 12 个定参签名，和这里的变参原型冲突，故跳过。 */
-    if (!c99_wasm_mode())
+    if (!env_llvm_wasm())
         fprintf(C99_OUT,
                 "uint64_t s_malloc(uint64_t, ...);\n"
                 "uint64_t s___c6_co_new2(uint64_t, uint64_t, uint64_t, uint64_t,"

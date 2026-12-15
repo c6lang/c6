@@ -45,6 +45,13 @@ typedef int64_t i64;
 #include "asmblob.c6"
 #include "x64.c6"
 #include "asmx.c6"
+/* env.c6 / datareloc.c6：跨后端共享的环境开关与数据段**内部**重定位表。
+ * 消费者是 c99.c6（wasm 开关 + 数据段收尾）、parse.c6 的 parse_stmt.c6 /
+ * parse_data.c6（生产 + C99 收尾）、obj.c6 / llvm.c6（native .o / LLVM
+ * 的重定位回填），所以两者都必须排在 c99.c6、parse.c6、llvm.c6、obj.c6
+ * 之前。 */
+#include "env.c6"
+#include "datareloc.c6"
 #include "c99.c6"
 #include "lex.c6"
 #include "macro.c6"
