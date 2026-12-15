@@ -1,0 +1,2922 @@
+/* std/analysis/emitc：把 std.analysis.ast 的 AST 发射为人类可读、体积更小的 C99。
+ *
+ * 用法：
+ *     import std.analysis.ast;
+ *     import std.analysis.emitc;
+ *
+ *     EmitOpts o = { 0 };                 // indent_width=0 时按默认 4
+ *     char out[1 << 16] = { 0 };
+ *     EmitC e = { 0 };
+ *     emitc_open(&e, out, sizeof out, o);
+ *     if (emitc_unit(&e, unit) < 0)
+ *         return err(1, "缓冲不够或发射失败");
+ *     int n = emitc_finish(&e);           // 成功返回长度；nerr>0 返回 -2
+ *     if (n == -2) ...                    // 看 emitc_errors(&e) / 输出里的 TODO 注释
+ *
+ * API（跨模块自由函数带 emitc_ 前缀，与同目录 lex/parse/ub 风格一致）：
+ * - EmitOpts：`single_file`（提示位，emitc_program 本身即单文件合并）、
+ *   `line_markers`（1=在函数/语句前额外发 `#line N "path"`）、
+ *   `indent_width`（默认 4，最大 16）、`emit_runtime`（MVP 保留未用：不内联运行时）。
+ * - EmitC：发射器状态（调用方栈上分配，不 malloc、无全局可变状态）。
+ * - emitc_open(self, buf, cap, opts)：绑定输出缓冲；`buf==0` 或 `cap<=0` 进入
+ *   **只量长度模式**（不写字节，`emitc_finish` 返回所需长度，便于先量后分配）。
+ * - emitc_unit(self, u)：发一个 unit（逐文件模式）；返回本次新增字节数或 -1。
+ * - emitc_program(self, p)：单文件模式，按 `p->units` 顺序合并全部 unit；
+ *   顶部发一次公共声明/前向函数原型，跨 unit 去重函数原型与
+ *   struct/union/enum/typedef 名；返回本次新增字节数或 -1。
+ * - emitc_finish(self)：结束并补 NUL；返回总长度（不含 NUL）。缓冲放不下返回 -1
+ *   且一个字节都不写；本次发射期间出现过未支持节点（nerr>0）返回 -2。
+ * - emitc_errors(self)：返回累计未支持节点个数（NULL 返回 0）。
+ *
+ * 设计：
+ * - **两趟、失败不写半截**：`emitc_unit`/`emitc_program` 先在一份 `buf=0` 的副本上
+ *   量长度并统计 nerr，再在真正缓冲上重放一遍；放不下时只置 `overflow` 并返回 -1，
+ *   调用方的缓冲保持原样。`emitc_finish` 只在成功路径补结尾 NUL。
+ * - **保留源码标识符**：局部/形参/字段/tag/函数名原样输出；与 C99 关键字冲突追加
+ *   `_`，与 `c6_`/`__c6_`/`__tcc_` 保留前缀冲突加 `c6u_` 前缀；空名写成 `_`。
+ * - **真实 C 类型映射**（文件头约定，避免旧后端的 `s_`/`R(i)`/`FR[]`/`D[]`）：
+ *     AT_VOID -> void；AT_BOOL -> bool（<stdbool.h>）；AT_CHAR -> char；
+ *     AT_INT：8/16/32/64 位 -> int8_t/uint8_t、int16_t/uint16_t、
+ *             int32_t/uint32_t、int64_t/uint64_t（<stdint.h>），其它位宽 -> int；
+ *     AT_FLOAT：32 -> float、64 -> double、16 -> uint16_t（bf16 需运行时，MVP 仅占位）；
+ *     AT_NAMED（tag_kind）-> struct/union/enum <name>；无关键字 -> <name>；
+ *     AT_PTR -> `T *p`；AT_ARRAY -> `T a[N]`（不完整数组 `T a[]`）；
+ *     AT_SLICE -> 按用到的元素类型发 `struct c6_slice_<elem> { <elem> *data; size_t len; };`；
+ *     AT_FUNC -> 函数原型/函数指针声明；AT_MANAGED/WEAK/OWN/SHARED -> `T *`（指针，
+ *     计数/GC 不在 MVP）；AT_STRUCT/UNION/ENUM 内联定义原样发 C 结构。
+ * - **最小括号**：完整 C99 优先级表 + 结合性；只有子表达式优先级更低（或同优先级
+ *   但结合性要求）时才加括号，`a + b * c` 不加多余括号，`(a + b) * c` 保留括号。
+ * - **结构化控制流**：if/else、while、do、for、switch/case/default、break/continue/
+ *   return、goto/label 按源码结构输出；不生成 goto 状态机，不生成临时变量。
+ * - **声明与数据**：struct/union/enum/typedef/全局变量直接发 C 声明与初始化器；
+ *   `module`/`import` 发成块注释（`module a.b`、`import x` 各一行）；
+ *   `test "..."` 块默认不输出（只留 `test: ...` 注释，见下）。
+ * - **注释/行号**：函数/顶层声明前发 `path:line` 块注释（path 取 unit->path，
+ *   空则用 open 时的 file）；`opts.line_markers` 时在函数/语句前额外发
+ *   `#line N "path"`。不写时间/地址/临时名，同一 AST 两次输出逐字节相同。
+ * - **不内联任何运行时 preamble**：只发 3 行标准头（stdbool/stddef/stdint），
+ *   不发 c6rt 函数、协程/汇编跳板或字节数组。
+ * - **降级策略（MVP 已文档化的取舍）**：
+ *     `T!error`/`AST_DF_FALLIBLE`：发普通返回类型，函数前加 `fallible` 块注释；
+ *       try/catch/err/iserr 不降级，按未支持节点处理；
+ *     `defer`/`errdefer`：发 `defer (MVP: inlined)` 块注释 + 原样内联体（语义
+ *       不等价于作用域末尾执行，但保证源码结构可见、输出可读）；
+ *     区间 `foreach (T i = lo:hi)` -> `for (T i = lo; i < hi; i++)`；非区间 foreach
+ *       需要语义层，按未支持节点处理；
+ *     `AD_MACRO`：发 `macro ... (not expanded)` 块注释并 `nerr++`；
+ *     `AD_TEST`：默认不输出（只发 `test: ...` 块注释），不执行 test 体；
+ *     结构体内联方法：发成 struct 后面的普通函数并注明 `method ...`（没有
+ *       隐式 self 形参降级，调用点 `p->m()` 原样保留，需语义层才能落成 `T_m(p)`）。
+ * - **未支持节点**：不静默丢弃：输出 `TODO emitc: <kind> @ line` 块注释（表达式
+ *   位置再补一个 `0` 占位）并 `nerr++`；`emitc_finish` 返回 -2，调用方据此知道
+ *   「这块没翻译」。当前未支持：AE_AWAIT/AE_TRY/AE_CATCH/AE_ISERR/AE_ERR/
+ *   AE_FSTRING/AE_FN_LIT/AE_SLICE/AE_TUPLE_LIT/AE_STMT_EXPR/AE_ALIGNOF、
+ *   AS_ASM/AS_CO/AS_SPAWN/AS_TASK/AS_THREAD/AS_DESTRUCT/AS_TRY/AS_ERR、
+ *   非区间 AS_FOREACH、AD_INTERFACE、AT_GENERIC/AT_TUPLE/AT_CLOSURE/AT_TYPEOF/
+ *   AT_AUTO/AT_VALUE/AT_UNKNOWN。
+ * - **单文件模式**：`emitc_program` 先发公共 preamble + 去重后的 slice 定义 +
+ *   跨 unit 去重后的函数原型，再按 `p->units` 顺序发每个 unit 的 module/import
+ *   注释与声明/定义；同名函数原型只发一次，同名 struct/union/enum/typedef
+ *   只在首次出现处发一次。
+ *
+ * 边界：
+ * - 空 unit：仍发标准头 preamble，无声明；空 program（0 个 unit）不发任何字节。
+ * - `cap` 不够（含结尾 NUL）时 `emitc_unit`/`emitc_program` 返回 -1、`overflow=1`，
+ *   缓冲一个字节都不改；`emitc_finish` 此时也返回 -1。
+ * - `nerr>0` 时 `emitc_finish` 返回 -2（输出仍已写入，便于人看 TODO 注释）。
+ * - 浮点字面量在没有源码 `text` 时按小数点后 6 位格式化（保证能编译，精度有限）。
+ * - 同名同作用域重名消歧（`name_2`）留给语义层；MVP 只做关键字/保留前缀改名。
+ * - 单文件模式下跨 unit 的按值类型使用顺序需源码/调用方保证（前向原型已去重，
+ *   但不做完整拓扑排序）。
+ */
+#include <string.h>
+
+module std.analysis.emitc;
+import std.core.types;
+import std.core.mem;
+import std.text.str;
+import std.analysis.ast;
+
+#define S(lit) ((Str){ (char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) } })
+
+enum EmitCLimits {
+    EMITC_MAX_SLICES = 32,
+    EMITC_INDENT_MAX = 16,
+    EMITC_FLOAT_DIGITS = 6,
+};
+
+struct EmitOpts {
+    int single_file;      /* 1=单文件合并提示；emitc_program 总是单文件 */
+    int line_markers;     /* 1=额外发 #line N "path" */
+    int indent_width;     /* 默认 4（<=0 时取 4，>16 时取 16） */
+    int emit_runtime;     /* MVP 保留未用：不内联运行时 */
+};
+
+struct EmitC {
+    char *buf;
+    int cap;
+    int len;
+    int overflow;
+    int indent;
+    int nerr;
+    int line;
+    int col;
+    Str file;
+    EmitOpts opts;
+    AstType *slices[EMITC_MAX_SLICES];
+    int n_slices;
+    int seq;
+    char last;
+};
+
+/* ---- 小工具：视图比较 ---- */
+
+static int em_str_eq(Str a, Str b)
+{
+    int i = 0;
+
+    if (a.s.len != b.s.len)
+        return 0;
+    for (i = 0; i < a.s.len; i++)
+        if (a.s.data[i] != b.s.data[i])
+            return 0;
+    return 1;
+}
+
+static int em_str_is(Str a, const char *z)
+{
+    int n = 0;
+    int i = 0;
+
+    if (!z)
+        return 0;
+    n = (int)strlen(z);
+    if (a.s.len != n)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (a.s.data[i] != z[i])
+            return 0;
+    return 1;
+}
+
+static int em_str_has_prefix(Str a, const char *z)
+{
+    int n = 0;
+    int i = 0;
+
+    if (!z)
+        return 0;
+    n = (int)strlen(z);
+    if (a.s.len < n)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (a.s.data[i] != z[i])
+            return 0;
+    return 1;
+}
+
+static Str em_empty(void)
+{
+    Str s = { (char[:]){ 0, 0 } };
+
+    return s;
+}
+
+/* ---- 输出内核（先量后写：buf==0 时只累加 len） ---- */
+
+static void em_ch(EmitC *self, char c)
+{
+    if (!self || self->overflow)
+        return;
+    if (self->buf) {
+        if (self->len + 1 >= self->cap) {
+            self->overflow = 1;
+            return;
+        }
+        self->buf[self->len] = c;
+    }
+    self->len++;
+    self->last = c;
+    if (c == '\n') {
+        self->line++;
+        self->col = 1;
+    } else {
+        self->col++;
+    }
+}
+
+static void em_str(EmitC *self, const char *z)
+{
+    int i = 0;
+
+    if (!z)
+        return;
+    for (i = 0; z[i]; i++)
+        em_ch(self, z[i]);
+}
+
+static void em_sv(EmitC *self, Str s)
+{
+    int i = 0;
+
+    if (!s.s.data)
+        return;
+    for (i = 0; i < s.s.len; i++)
+        em_ch(self, s.s.data[i]);
+}
+
+static void em_u64(EmitC *self, u64 v)
+{
+    char tmp[24] = { 0 };
+    int n = 0;
+
+    if (v == 0u) {
+        em_ch(self, '0');
+        return;
+    }
+    while (v > 0u && n < 20) {
+        tmp[n++] = (char)('0' + (int)(v % 10u));
+        v /= 10u;
+    }
+    while (n > 0)
+        em_ch(self, tmp[--n]);
+}
+
+static void em_i64(EmitC *self, i64 v)
+{
+    if (v < 0) {
+        em_ch(self, '-');
+        em_u64(self, (u64)(-(v + 1)) + 1u);
+    } else {
+        em_u64(self, (u64)v);
+    }
+}
+
+static void em_hex(EmitC *self, u64 v)
+{
+    char tmp[20] = { 0 };
+    int n = 0;
+
+    if (v == 0u) {
+        em_ch(self, '0');
+        return;
+    }
+    while (v > 0u && n < 16) {
+        int d = (int)(v & 0xfu);
+
+        tmp[n++] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+        v >>= 4;
+    }
+    while (n > 0)
+        em_ch(self, tmp[--n]);
+}
+
+/* 小数点后最多 6 位；没有源码 text 时的保底格式化（保证能编译） */
+static void em_f64(EmitC *self, f64 v, int bits)
+{
+    i64 ip = 0;
+    i64 fp = 0;
+    f64 frac = 0.0;
+    int i = 0;
+
+    if (v != v) {
+        em_str(self, "0.0");
+        return;
+    }
+    if (v < 0.0) {
+        em_ch(self, '-');
+        v = -v;
+    }
+    if (v > 1.0e15) {
+        em_str(self, "1e15");
+        return;
+    }
+    ip = (i64)v;
+    frac = v - (f64)ip;
+    fp = (i64)(frac * 1000000.0 + 0.5);
+    if (fp >= 1000000) {
+        ip++;
+        fp -= 1000000;
+    }
+    em_i64(self, ip);
+    em_ch(self, '.');
+    for (i = 100000; i > 0; i /= 10)
+        em_ch(self, (char)('0' + (int)((fp / i) % 10)));
+    if (bits == 32)
+        em_ch(self, 'f');
+}
+
+static void em_indent(EmitC *self)
+{
+    int n = 0;
+    int i = 0;
+
+    if (!self)
+        return;
+    n = self->indent * self->opts.indent_width;
+    if (n < 0)
+        n = 0;
+    for (i = 0; i < n; i++)
+        em_ch(self, ' ');
+}
+
+static void em_path(EmitC *self)
+{
+    if (self && self->file.s.len > 0 && self->file.s.data)
+        em_sv(self, self->file);
+    else
+        em_ch(self, '?');
+}
+
+/* 路径写进 C 字符串字面量：转义 " 与 \ */
+static void em_path_q(EmitC *self)
+{
+    int i = 0;
+    Str p = em_empty();
+
+    if (self)
+        p = self->file;
+    if (p.s.len <= 0 || !p.s.data) {
+        em_ch(self, '?');
+        return;
+    }
+    for (i = 0; i < p.s.len; i++) {
+        char c = p.s.data[i];
+
+        if (c == '"' || c == '\\') {
+            em_ch(self, '\\');
+            em_ch(self, c);
+        } else if (c == '\n') {
+            em_str(self, "\\n");
+        } else {
+            em_ch(self, c);
+        }
+    }
+}
+
+static void em_todo(EmitC *self, const char *kind, int line)
+{
+    if (!self)
+        return;
+    em_str(self, "/* TODO emitc: ");
+    em_str(self, kind ? kind : "?");
+    em_str(self, " @ ");
+    em_i64(self, line);
+    em_str(self, " */");
+    self->nerr++;
+}
+
+/* ---- 标识符改名：C 关键字 / 保留前缀 ---- */
+
+static const char *em_c_keywords[] = {
+    "auto", "break", "case", "char", "const", "continue", "default", "do",
+    "double", "else", "enum", "extern", "float", "for", "goto", "if",
+    "inline", "int", "long", "register", "restrict", "return", "short",
+    "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+    "unsigned", "void", "volatile", "while", "_Bool", "_Complex",
+    "_Imaginary", 0
+};
+
+static int em_is_c_keyword(Str name)
+{
+    int i = 0;
+
+    for (i = 0; em_c_keywords[i]; i++)
+        if (em_str_is(name, em_c_keywords[i]))
+            return 1;
+    return 0;
+}
+
+static void em_ident(EmitC *self, Str name)
+{
+    if (!self)
+        return;
+    if (name.s.len <= 0 || !name.s.data) {
+        em_ch(self, '_');
+        return;
+    }
+    if (em_str_has_prefix(name, "c6_") || em_str_has_prefix(name, "__c6_")
+        || em_str_has_prefix(name, "__tcc_"))
+        em_str(self, "c6u_");
+    em_sv(self, name);
+    if (em_is_c_keyword(name))
+        em_ch(self, '_');
+}
+
+/* 把类型渲染成 slice tag 后缀：c6_slice_int、c6_slice_struct_Point 等 */
+static void em_slice_tag(EmitC *self, AstType *elem)
+{
+    if (!self)
+        return;
+    em_str(self, "c6_slice_");
+    if (!elem) {
+        em_str(self, "unknown");
+        return;
+    }
+    switch (elem->kind) {
+    case AT_VOID: em_str(self, "void"); return;
+    case AT_BOOL: em_str(self, "bool"); return;
+    case AT_CHAR: em_str(self, "char"); return;
+    case AT_INT:
+        if (elem->flags & AST_TF_UNSIGNED)
+            em_ch(self, 'u');
+        else
+            em_ch(self, 'i');
+        em_i64(self, elem->bits);
+        return;
+    case AT_FLOAT:
+        em_ch(self, 'f');
+        em_i64(self, elem->bits);
+        return;
+    case AT_NAMED:
+        if (elem->tag_kind == AST_TAG_STRUCT)
+            em_str(self, "struct_");
+        else if (elem->tag_kind == AST_TAG_UNION)
+            em_str(self, "union_");
+        else if (elem->tag_kind == AST_TAG_ENUM)
+            em_str(self, "enum_");
+        em_sv(self, elem->name);
+        return;
+    case AT_PTR:
+        em_str(self, "ptr_");
+        em_slice_tag(self, elem->elem);
+        return;
+    case AT_SLICE:
+        em_str(self, "slice_");
+        em_slice_tag(self, elem->elem);
+        return;
+    default:
+        em_str(self, "t");
+        em_i64(self, elem->kind);
+        return;
+    }
+}
+
+/* 结构比较：slice 定义去重用 */
+static int em_type_same(AstType *a, AstType *b)
+{
+    if (a == b)
+        return 1;
+    if (!a || !b)
+        return 0;
+    if (a->kind != b->kind)
+        return 0;
+    switch (a->kind) {
+    case AT_VOID:
+    case AT_BOOL:
+    case AT_CHAR:
+        return 1;
+    case AT_INT:
+        return a->bits == b->bits
+               && ((a->flags & AST_TF_UNSIGNED) == (b->flags & AST_TF_UNSIGNED));
+    case AT_FLOAT:
+        return a->bits == b->bits;
+    case AT_NAMED:
+        return a->tag_kind == b->tag_kind && em_str_eq(a->name, b->name);
+    case AT_PTR:
+    case AT_SLICE:
+    case AT_MANAGED:
+    case AT_WEAK:
+    case AT_OWN:
+    case AT_SHARED:
+        return em_type_same(a->elem, b->elem);
+    case AT_ARRAY:
+        return a->has_len == b->has_len && a->n_elem == b->n_elem
+               && em_type_same(a->elem, b->elem);
+    default:
+        return 0;
+    }
+}
+
+static void em_collect_slice(EmitC *self, AstType *elem)
+{
+    int i = 0;
+
+    if (!self || !elem)
+        return;
+    for (i = 0; i < self->n_slices; i++)
+        if (em_type_same(self->slices[i], elem))
+            return;
+    if (self->n_slices < EMITC_MAX_SLICES)
+        self->slices[self->n_slices++] = elem;
+}
+
+/* 声明/语句/表达式里的类型都可能出现 T[:]：预先扫一遍收集 slice 元素类型 */
+static void em_scan_type(EmitC *self, AstType *t);
+static void em_scan_expr(EmitC *self, AstExpr *e);
+static void em_scan_stmt(EmitC *self, AstStmt *s);
+static void em_scan_decl(EmitC *self, AstDecl *d);
+
+static void em_scan_params(EmitC *self, AstParam *p)
+{
+    for (; p; p = p->next)
+        em_scan_type(self, p->type);
+}
+
+static void em_scan_fields(EmitC *self, AstField *f)
+{
+    for (; f; f = f->next) {
+        em_scan_type(self, f->type);
+        em_scan_expr(self, f->width);
+    }
+}
+
+static void em_scan_items(EmitC *self, AstEnumItem *it)
+{
+    for (; it; it = it->next)
+        em_scan_expr(self, it->value);
+}
+
+static void em_scan_type(EmitC *self, AstType *t)
+{
+    if (!self || !t)
+        return;
+    switch (t->kind) {
+    case AT_SLICE:
+        em_scan_type(self, t->elem);
+        em_collect_slice(self, t->elem);
+        return;
+    case AT_PTR:
+    case AT_ARRAY:
+    case AT_MANAGED:
+    case AT_WEAK:
+    case AT_OWN:
+    case AT_SHARED:
+        em_scan_type(self, t->elem);
+        em_scan_expr(self, t->len_expr);
+        return;
+    case AT_FUNC:
+    case AT_CLOSURE:
+        em_scan_type(self, t->ret);
+        em_scan_params(self, t->params);
+        return;
+    case AT_TUPLE: {
+        AstType *e = t->elems;
+
+        for (; e; e = e->next)
+            em_scan_type(self, e);
+        return;
+    }
+    case AT_STRUCT:
+    case AT_UNION:
+        em_scan_fields(self, t->fields);
+        return;
+    case AT_ENUM:
+        em_scan_items(self, t->items);
+        return;
+    case AT_GENERIC: {
+        AstGenArg *g = t->args;
+
+        for (; g; g = g->next) {
+            if (g->is_type)
+                em_scan_type(self, g->type);
+            else
+                em_scan_expr(self, g->expr);
+        }
+        return;
+    }
+    case AT_TYPEOF:
+        em_scan_expr(self, t->expr);
+        em_scan_type(self, t->of_type);
+        return;
+    default:
+        return;
+    }
+}
+
+static void em_scan_expr(EmitC *self, AstExpr *e)
+{
+    AstFStrPart *p = 0;
+
+    if (!self || !e)
+        return;
+    em_scan_type(self, e->type);
+    em_scan_expr(self, e->a);
+    em_scan_expr(self, e->b);
+    em_scan_expr(self, e->c);
+    em_scan_expr(self, e->args);
+    em_scan_expr(self, e->next);
+    em_scan_params(self, e->params);
+    em_scan_stmt(self, e->body);
+    for (p = e->parts; p; p = p->next)
+        em_scan_expr(self, p->expr);
+}
+
+static void em_scan_stmt(EmitC *self, AstStmt *s)
+{
+    AstDecl *d = 0;
+
+    if (!self || !s)
+        return;
+    em_scan_type(self, s->type);
+    em_scan_expr(self, s->expr);
+    em_scan_expr(self, s->expr2);
+    em_scan_expr(self, s->exprs);
+    em_scan_stmt(self, s->body);
+    em_scan_stmt(self, s->els);
+    em_scan_stmt(self, s->init);
+    em_scan_stmt(self, s->step);
+    em_scan_stmt(self, s->next);
+    for (d = s->decls; d; d = d->next)
+        em_scan_decl(self, d);
+}
+
+static void em_scan_decl(EmitC *self, AstDecl *d)
+{
+    if (!self || !d)
+        return;
+    em_scan_type(self, d->type);
+    em_scan_expr(self, d->init);
+    em_scan_stmt(self, d->body);
+    em_scan_params(self, d->params);
+    em_scan_fields(self, d->fields);
+    em_scan_items(self, d->items);
+    em_scan_decl(self, d->members);
+    em_scan_decl(self, d->next);
+}
+
+static void em_scan_unit(EmitC *self, AstUnit *u)
+{
+    if (!self || !u)
+        return;
+    em_scan_decl(self, u->decls);
+}
+
+/* ---- 前向声明 ---- */
+
+static void em_type_decl(EmitC *self, AstType *t, Str name);
+static void em_type_name(EmitC *self, AstType *t);
+static void em_expr(EmitC *self, AstExpr *e);
+static void em_stmt(EmitC *self, AstStmt *s);
+static void em_top_decl(EmitC *self, AstDecl *d);
+
+/* ---- 类型与声明符 ---- */
+
+static void em_int_type(EmitC *self, AstType *t)
+{
+    int uns = (t->flags & AST_TF_UNSIGNED) != 0;
+
+    switch (t->bits) {
+    case 8: em_str(self, uns ? "uint8_t" : "int8_t"); return;
+    case 16: em_str(self, uns ? "uint16_t" : "int16_t"); return;
+    case 32: em_str(self, uns ? "uint32_t" : "int32_t"); return;
+    case 64: em_str(self, uns ? "uint64_t" : "int64_t"); return;
+    default: em_str(self, uns ? "unsigned int" : "int"); return;
+    }
+}
+
+static void em_float_type(EmitC *self, AstType *t)
+{
+    if (t->bits == 32) {
+        em_str(self, "float");
+        return;
+    }
+    if (t->bits == 16) {
+        /* bf16：MVP 只占 2 字节存储位，不做 RNE 运算 helper */
+        em_str(self, "uint16_t");
+        return;
+    }
+    em_str(self, "double");
+}
+
+static void em_quals(EmitC *self, int flags)
+{
+    if (flags & AST_TF_CONST)
+        em_str(self, "const ");
+    if (flags & AST_TF_VOLATILE)
+        em_str(self, "volatile ");
+    if (flags & AST_TF_RESTRICT)
+        em_str(self, "restrict ");
+}
+
+static void em_name_tail(EmitC *self, Str name)
+{
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return;
+    if (self->last != '*' && self->last != '(' && self->last != ' ')
+        em_ch(self, ' ');
+    em_ident(self, name);
+}
+
+static void em_params(EmitC *self, AstParam *p, int variadic);
+
+static void em_array_suffix(EmitC *self, AstType *t)
+{
+    em_ch(self, '[');
+    if (t->len_expr)
+        em_expr(self, t->len_expr);
+    else if (t->has_len && t->n_elem >= 0)
+        em_i64(self, t->n_elem);
+    em_ch(self, ']');
+}
+
+static void em_inline_fields(EmitC *self, AstField *f)
+{
+    em_str(self, " {\n");
+    self->indent++;
+    for (; f; f = f->next) {
+        em_indent(self);
+        if (f->type)
+            em_type_decl(self, f->type, f->name);
+        else
+            em_ident(self, f->name);
+        if (f->width) {
+            em_str(self, " : ");
+            em_expr(self, f->width);
+        }
+        em_str(self, ";\n");
+    }
+    self->indent--;
+    em_indent(self);
+    em_ch(self, '}');
+}
+
+static void em_inline_items(EmitC *self, AstEnumItem *it)
+{
+    int first = 1;
+
+    em_str(self, " {\n");
+    self->indent++;
+    for (; it; it = it->next) {
+        if (!first)
+            em_str(self, ",\n");
+        first = 0;
+        em_indent(self);
+        em_ident(self, it->name);
+        if (it->value) {
+            em_str(self, " = ");
+            em_expr(self, it->value);
+        }
+    }
+    if (!first)
+        em_ch(self, '\n');
+    self->indent--;
+    em_indent(self);
+    em_ch(self, '}');
+}
+
+static void em_record_type(EmitC *self, AstType *t)
+{
+    if (t->kind == AT_STRUCT)
+        em_str(self, "struct");
+    else if (t->kind == AT_UNION)
+        em_str(self, "union");
+    else
+        em_str(self, "enum");
+    if (t->name.s.len > 0) {
+        em_ch(self, ' ');
+        em_ident(self, t->name);
+    }
+    if (t->kind == AT_ENUM) {
+        if (t->items)
+            em_inline_items(self, t->items);
+    } else {
+        if (t->fields)
+            em_inline_fields(self, t->fields);
+    }
+}
+
+static void em_type_decl(EmitC *self, AstType *t, Str name)
+{
+    int nstars = 0;
+    AstType *cur = 0;
+    int i = 0;
+
+    if (!self)
+        return;
+    if (!t) {
+        em_str(self, "int");
+        em_name_tail(self, name);
+        return;
+    }
+    switch (t->kind) {
+    case AT_VOID:
+        em_str(self, "void");
+        em_name_tail(self, name);
+        return;
+    case AT_BOOL:
+        em_str(self, "bool");
+        em_name_tail(self, name);
+        return;
+    case AT_CHAR:
+        em_quals(self, t->flags);
+        em_str(self, "char");
+        em_name_tail(self, name);
+        return;
+    case AT_INT:
+        em_quals(self, t->flags);
+        em_int_type(self, t);
+        em_name_tail(self, name);
+        return;
+    case AT_FLOAT:
+        em_quals(self, t->flags);
+        em_float_type(self, t);
+        em_name_tail(self, name);
+        return;
+    case AT_NAMED:
+        em_quals(self, t->flags);
+        if (t->tag_kind == AST_TAG_STRUCT)
+            em_str(self, "struct ");
+        else if (t->tag_kind == AST_TAG_UNION)
+            em_str(self, "union ");
+        else if (t->tag_kind == AST_TAG_ENUM)
+            em_str(self, "enum ");
+        if (t->name.s.len > 0)
+            em_ident(self, t->name);
+        else
+            em_ch(self, '_');
+        em_name_tail(self, name);
+        return;
+    case AT_STRUCT:
+    case AT_UNION:
+    case AT_ENUM:
+        em_record_type(self, t);
+        em_name_tail(self, name);
+        return;
+    case AT_SLICE:
+        em_quals(self, t->flags);
+        em_str(self, "struct ");
+        em_slice_tag(self, t->elem);
+        em_name_tail(self, name);
+        return;
+    case AT_PTR: {
+        cur = t;
+        while (cur && cur->kind == AT_PTR) {
+            nstars++;
+            cur = cur->elem;
+        }
+        if (!cur) {
+            em_str(self, "void");
+            em_ch(self, ' ');
+            for (i = 0; i < nstars; i++)
+                em_ch(self, '*');
+            if (name.s.len > 0)
+                em_ident(self, name);
+            return;
+        }
+        if (cur->kind == AT_FUNC || cur->kind == AT_CLOSURE) {
+            em_type_decl(self, cur->ret, em_empty());
+            em_str(self, " (");
+            for (i = 0; i < nstars; i++)
+                em_ch(self, '*');
+            if (name.s.len > 0)
+                em_ident(self, name);
+            em_ch(self, ')');
+            em_params(self, cur->params, cur->flags & AST_TF_VARIADIC);
+            return;
+        }
+        if (cur->kind == AT_ARRAY) {
+            em_type_decl(self, cur->elem, em_empty());
+            em_str(self, " (");
+            for (i = 0; i < nstars; i++)
+                em_ch(self, '*');
+            if (name.s.len > 0)
+                em_ident(self, name);
+            em_ch(self, ')');
+            while (cur && cur->kind == AT_ARRAY) {
+                em_array_suffix(self, cur);
+                cur = cur->elem;
+            }
+            return;
+        }
+        em_type_decl(self, cur, em_empty());
+        em_ch(self, ' ');
+        for (i = 0; i < nstars; i++)
+            em_ch(self, '*');
+        if (name.s.len > 0)
+            em_ident(self, name);
+        return;
+    }
+    case AT_ARRAY:
+        em_type_decl(self, t->elem, name);
+        em_array_suffix(self, t);
+        return;
+    case AT_FUNC:
+        em_type_decl(self, t->ret, em_empty());
+        em_ch(self, ' ');
+        if (name.s.len > 0)
+            em_ident(self, name);
+        em_params(self, t->params, t->flags & AST_TF_VARIADIC);
+        return;
+    case AT_MANAGED:
+    case AT_WEAK:
+    case AT_OWN:
+    case AT_SHARED:
+        em_type_decl(self, t->elem, em_empty());
+        em_str(self, " *");
+        if (name.s.len > 0)
+            em_ident(self, name);
+        return;
+    case AT_GENERIC:
+        em_todo(self, "AT_GENERIC", t->line);
+        em_str(self, " int");
+        em_name_tail(self, name);
+        return;
+    case AT_TUPLE:
+        em_todo(self, "AT_TUPLE", t->line);
+        em_str(self, " int");
+        em_name_tail(self, name);
+        return;
+    case AT_CLOSURE:
+        em_todo(self, "AT_CLOSURE", t->line);
+        em_str(self, " void *");
+        em_name_tail(self, name);
+        return;
+    case AT_TYPEOF:
+        em_todo(self, "AT_TYPEOF", t->line);
+        em_str(self, " int");
+        em_name_tail(self, name);
+        return;
+    default:
+        em_todo(self, ast_type_kind_name(t->kind), t->line);
+        em_str(self, " int");
+        em_name_tail(self, name);
+        return;
+    }
+}
+
+static void em_type_name(EmitC *self, AstType *t)
+{
+    em_type_decl(self, t, em_empty());
+}
+
+static void em_params(EmitC *self, AstParam *p, int variadic)
+{
+    int first = 1;
+
+    em_ch(self, '(');
+    if (!p && !variadic) {
+        em_str(self, "void");
+        em_ch(self, ')');
+        return;
+    }
+    for (; p; p = p->next) {
+        if (em_str_is(p->name, "...")) {
+            if (!first)
+                em_str(self, ", ");
+            first = 0;
+            em_str(self, "...");
+            break;
+        }
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        if (p->name.s.len > 0)
+            em_type_decl(self, p->type, p->name);
+        else
+            em_type_decl(self, p->type, em_empty());
+    }
+    if (variadic) {
+        if (!first)
+            em_str(self, ", ");
+        em_str(self, "...");
+    }
+    em_ch(self, ')');
+}
+
+/* ---- 表达式：字面量与转义 ---- */
+
+static void em_esc_str(EmitC *self, Str body)
+{
+    int i = 0;
+
+    if (!body.s.data)
+        return;
+    for (i = 0; i < body.s.len; i++) {
+        unsigned char c = (unsigned char)body.s.data[i];
+
+        if (c == '"' || c == '\\') {
+            em_ch(self, '\\');
+            em_ch(self, (char)c);
+        } else if (c == '\n') {
+            em_str(self, "\\n");
+        } else if (c == '\r') {
+            em_str(self, "\\r");
+        } else if (c == '\t') {
+            em_str(self, "\\t");
+        } else if (c >= 32 && c < 127) {
+            em_ch(self, (char)c);
+        } else {
+            em_ch(self, '\\');
+            em_ch(self, (char)('0' + ((c >> 6) & 7)));
+            em_ch(self, (char)('0' + ((c >> 3) & 7)));
+            em_ch(self, (char)('0' + (c & 7)));
+        }
+    }
+}
+
+static void em_esc_char(EmitC *self, i64 code)
+{
+    int c = (int)code;
+
+    if (code < 0 || code > 255) {
+        em_i64(self, code);
+        return;
+    }
+    em_ch(self, '\'');
+    if (c == '\'') {
+        em_str(self, "\\'");
+    } else if (c == '\\') {
+        em_str(self, "\\\\");
+    } else if (c == '\n') {
+        em_str(self, "\\n");
+    } else if (c == '\r') {
+        em_str(self, "\\r");
+    } else if (c == '\t') {
+        em_str(self, "\\t");
+    } else if (c >= 32 && c < 127) {
+        em_ch(self, (char)c);
+    } else {
+        em_ch(self, '\\');
+        em_ch(self, (char)('0' + ((c >> 6) & 7)));
+        em_ch(self, (char)('0' + ((c >> 3) & 7)));
+        em_ch(self, (char)('0' + (c & 7)));
+    }
+    em_ch(self, '\'');
+}
+
+static void em_int_lit(EmitC *self, AstExpr *e)
+{
+    if (e->text.s.len > 0) {
+        em_sv(self, e->text);
+        return;
+    }
+    if (e->base == 16 && e->ival >= 0) {
+        em_str(self, "0x");
+        em_hex(self, (u64)e->ival);
+        if (e->flags & AST_TF_UNSIGNED)
+            em_ch(self, 'u');
+        return;
+    }
+    if (e->base == 8 && e->ival >= 0) {
+        u64 v = (u64)e->ival;
+        char tmp[24] = { 0 };
+        int n = 0;
+
+        if (v == 0u) {
+            em_ch(self, '0');
+        } else {
+            while (v > 0u && n < 20) {
+                tmp[n++] = (char)('0' + (int)(v % 8u));
+                v /= 8u;
+            }
+            em_ch(self, '0');
+            while (n > 0)
+                em_ch(self, tmp[--n]);
+        }
+        if (e->flags & AST_TF_UNSIGNED)
+            em_ch(self, 'u');
+        return;
+    }
+    if (e->flags & AST_TF_UNSIGNED)
+        em_u64(self, (u64)e->ival);
+    else
+        em_i64(self, e->ival);
+}
+
+static void em_op_str(EmitC *self, int op)
+{
+    switch (op) {
+    case AST_OP_ADD: em_str(self, "+"); return;
+    case AST_OP_SUB: em_str(self, "-"); return;
+    case AST_OP_MUL: em_str(self, "*"); return;
+    case AST_OP_DIV: em_str(self, "/"); return;
+    case AST_OP_MOD: em_str(self, "%"); return;
+    case AST_OP_SHL: em_str(self, "<<"); return;
+    case AST_OP_SHR: em_str(self, ">>"); return;
+    case AST_OP_BAND: em_str(self, "&"); return;
+    case AST_OP_BOR: em_str(self, "|"); return;
+    case AST_OP_BXOR: em_str(self, "^"); return;
+    case AST_OP_LT: em_str(self, "<"); return;
+    case AST_OP_GT: em_str(self, ">"); return;
+    case AST_OP_LE: em_str(self, "<="); return;
+    case AST_OP_GE: em_str(self, ">="); return;
+    case AST_OP_EQ: em_str(self, "=="); return;
+    case AST_OP_NE: em_str(self, "!="); return;
+    case AST_OP_ANDAND: em_str(self, "&&"); return;
+    case AST_OP_OROR: em_str(self, "||"); return;
+    case AST_OP_ASSIGN: em_str(self, "="); return;
+    case AST_OP_ADD_ASSIGN: em_str(self, "+="); return;
+    case AST_OP_SUB_ASSIGN: em_str(self, "-="); return;
+    case AST_OP_MUL_ASSIGN: em_str(self, "*="); return;
+    case AST_OP_DIV_ASSIGN: em_str(self, "/="); return;
+    case AST_OP_MOD_ASSIGN: em_str(self, "%="); return;
+    case AST_OP_SHL_ASSIGN: em_str(self, "<<="); return;
+    case AST_OP_SHR_ASSIGN: em_str(self, ">>="); return;
+    case AST_OP_AND_ASSIGN: em_str(self, "&="); return;
+    case AST_OP_OR_ASSIGN: em_str(self, "|="); return;
+    case AST_OP_XOR_ASSIGN: em_str(self, "^="); return;
+    case AST_OP_DOT: em_str(self, "."); return;
+    case AST_OP_ARROW: em_str(self, "->"); return;
+    case AST_OP_POS: em_str(self, "+"); return;
+    case AST_OP_NEG: em_str(self, "-"); return;
+    case AST_OP_NOT: em_str(self, "!"); return;
+    case AST_OP_BNOT: em_str(self, "~"); return;
+    case AST_OP_ADDR: em_str(self, "&"); return;
+    case AST_OP_DEREF: em_str(self, "*"); return;
+    case AST_OP_INC: em_str(self, "++"); return;
+    case AST_OP_DEC: em_str(self, "--"); return;
+    default: em_str(self, "?"); return;
+    }
+}
+
+enum EmitPrec {
+    EP_COMMA = 1,
+    EP_ASSIGN = 2,
+    EP_COND = 3,
+    EP_OROR = 4,
+    EP_ANDAND = 5,
+    EP_BOR = 6,
+    EP_BXOR = 7,
+    EP_BAND = 8,
+    EP_EQ = 9,
+    EP_REL = 10,
+    EP_SHIFT = 11,
+    EP_ADD = 12,
+    EP_MUL = 13,
+    EP_UNARY = 14,
+    EP_POSTFIX = 15,
+    EP_PRIMARY = 16,
+};
+
+static int em_op_prec(int op)
+{
+    switch (op) {
+    case AST_OP_MUL:
+    case AST_OP_DIV:
+    case AST_OP_MOD: return EP_MUL;
+    case AST_OP_ADD:
+    case AST_OP_SUB: return EP_ADD;
+    case AST_OP_SHL:
+    case AST_OP_SHR: return EP_SHIFT;
+    case AST_OP_LT:
+    case AST_OP_GT:
+    case AST_OP_LE:
+    case AST_OP_GE: return EP_REL;
+    case AST_OP_EQ:
+    case AST_OP_NE: return EP_EQ;
+    case AST_OP_BAND: return EP_BAND;
+    case AST_OP_BXOR: return EP_BXOR;
+    case AST_OP_BOR: return EP_BOR;
+    case AST_OP_ANDAND: return EP_ANDAND;
+    case AST_OP_OROR: return EP_OROR;
+    default: return EP_PRIMARY;
+    }
+}
+
+static int em_expr_prec(AstExpr *e)
+{
+    if (!e)
+        return EP_PRIMARY;
+    switch (e->kind) {
+    case AE_COMMA: return EP_COMMA;
+    case AE_ASSIGN: return EP_ASSIGN;
+    case AE_COND: return EP_COND;
+    case AE_BINARY: return em_op_prec(e->op);
+    case AE_UNARY:
+    case AE_CAST:
+    case AE_SIZEOF:
+    case AE_ALIGNOF: return EP_UNARY;
+    case AE_POSTFIX:
+    case AE_MEMBER:
+    case AE_INDEX:
+    case AE_SLICE:
+    case AE_CALL:
+    case AE_COMPOUND_LIT: return EP_POSTFIX;
+    default: return EP_PRIMARY;
+    }
+}
+
+static void em_sub(EmitC *self, AstExpr *e, int ctx)
+{
+    if (!e)
+        return;
+    if (em_expr_prec(e) < ctx) {
+        em_ch(self, '(');
+        em_expr(self, e);
+        em_ch(self, ')');
+    } else {
+        em_expr(self, e);
+    }
+}
+
+static void em_init_list(EmitC *self, AstExpr *args)
+{
+    AstExpr *a = 0;
+    int first = 1;
+
+    if (!args) {
+        em_str(self, "{ 0 }");
+        return;
+    }
+    em_str(self, "{ ");
+    for (a = args; a; a = a->next) {
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        em_expr(self, a);
+    }
+    em_str(self, " }");
+}
+
+static void em_args(EmitC *self, AstExpr *args)
+{
+    AstExpr *a = 0;
+    int first = 1;
+
+    for (a = args; a; a = a->next) {
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        em_expr(self, a);
+    }
+}
+
+static void em_expr(EmitC *self, AstExpr *e)
+{
+    int prec = 0;
+
+    if (!self)
+        return;
+    if (!e) {
+        em_ch(self, '0');
+        return;
+    }
+    switch (e->kind) {
+    case AE_UNKNOWN:
+        em_todo(self, "AE_UNKNOWN", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_INT:
+        em_int_lit(self, e);
+        return;
+    case AE_FLOAT:
+        if (e->text.s.len > 0)
+            em_sv(self, e->text);
+        else
+            em_f64(self, e->fval, e->bits);
+        return;
+    case AE_CHAR:
+        if (e->text.s.len > 0 && e->text.s.data[0] == '\'')
+            em_sv(self, e->text);
+        else
+            em_esc_char(self, e->ival);
+        return;
+    case AE_STR:
+        em_ch(self, '"');
+        em_esc_str(self, e->text);
+        em_ch(self, '"');
+        return;
+    case AE_BOOL:
+        em_str(self, e->ival ? "true" : "false");
+        return;
+    case AE_IDENT:
+        em_ident(self, e->name);
+        return;
+    case AE_MEMBER:
+        em_sub(self, e->a, EP_POSTFIX);
+        em_str(self, e->op == AST_OP_ARROW ? "->" : ".");
+        em_ident(self, e->name);
+        return;
+    case AE_INDEX:
+        em_sub(self, e->a, EP_POSTFIX);
+        em_ch(self, '[');
+        em_expr(self, e->b);
+        em_ch(self, ']');
+        return;
+    case AE_CALL:
+        em_sub(self, e->a, EP_POSTFIX);
+        em_ch(self, '(');
+        em_args(self, e->args);
+        em_ch(self, ')');
+        return;
+    case AE_UNARY:
+        if (e->op != AST_OP_POS && e->op != AST_OP_NEG
+            && e->op != AST_OP_NOT && e->op != AST_OP_BNOT
+            && e->op != AST_OP_ADDR && e->op != AST_OP_DEREF
+            && e->op != AST_OP_INC && e->op != AST_OP_DEC) {
+            em_todo(self, "AE_UNARY op", e->line);
+            em_str(self, " 0");
+            return;
+        }
+        em_op_str(self, e->op);
+        if (e->a && em_expr_prec(e->a) < EP_UNARY) {
+            em_ch(self, '(');
+            em_expr(self, e->a);
+            em_ch(self, ')');
+        } else {
+            if (e->a && e->a->kind == AE_UNARY)
+                em_ch(self, ' ');
+            em_expr(self, e->a);
+        }
+        return;
+    case AE_BINARY:
+        prec = em_op_prec(e->op);
+        if (prec == EP_PRIMARY) {
+            em_todo(self, "AE_BINARY op", e->line);
+            em_str(self, " 0");
+            return;
+        }
+        em_sub(self, e->a, prec);
+        em_ch(self, ' ');
+        em_op_str(self, e->op);
+        em_ch(self, ' ');
+        em_sub(self, e->b, prec + 1);
+        return;
+    case AE_ASSIGN:
+        em_sub(self, e->a, EP_UNARY);
+        em_ch(self, ' ');
+        em_op_str(self, e->op ? e->op : AST_OP_ASSIGN);
+        em_ch(self, ' ');
+        em_sub(self, e->b, EP_ASSIGN);
+        return;
+    case AE_COND:
+        em_sub(self, e->a, EP_OROR);
+        em_str(self, " ? ");
+        em_sub(self, e->b, EP_COMMA);
+        em_str(self, " : ");
+        em_sub(self, e->c, EP_COND);
+        return;
+    case AE_COMMA:
+        em_sub(self, e->a, EP_COMMA);
+        em_str(self, ", ");
+        em_sub(self, e->b, EP_COMMA + 1);
+        return;
+    case AE_CAST:
+        if (!e->type)
+            em_todo(self, "AE_CAST without type", e->line);
+        em_ch(self, '(');
+        em_type_name(self, e->type);
+        em_ch(self, ')');
+        em_sub(self, e->a, EP_UNARY);
+        return;
+    case AE_SIZEOF:
+        em_str(self, "sizeof(");
+        if (e->type) {
+            em_type_name(self, e->type);
+        } else {
+            em_ch(self, ' ');
+            em_sub(self, e->a, EP_UNARY);
+        }
+        em_ch(self, ')');
+        return;
+    case AE_ALIGNOF:
+        em_todo(self, "AE_ALIGNOF", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_COMPOUND_LIT:
+        em_ch(self, '(');
+        em_type_name(self, e->type);
+        em_ch(self, ')');
+        em_init_list(self, e->args);
+        return;
+    case AE_INIT_LIST:
+        em_init_list(self, e->args);
+        return;
+    case AE_DESIGNATED:
+        if (e->name.s.len > 0) {
+            em_ch(self, '.');
+            em_ident(self, e->name);
+            em_str(self, " = ");
+            em_expr(self, e->a);
+        } else if (e->b) {
+            em_ch(self, '[');
+            em_expr(self, e->b);
+            em_str(self, "] = ");
+            em_expr(self, e->a);
+        } else {
+            em_expr(self, e->a);
+        }
+        return;
+    case AE_POSTFIX:
+        em_sub(self, e->a, EP_POSTFIX);
+        if (e->op == AST_OP_INC)
+            em_str(self, "++");
+        else if (e->op == AST_OP_DEC)
+            em_str(self, "--");
+        else
+            em_str(self, "?");
+        return;
+    case AE_FSTRING:
+        em_todo(self, "AE_FSTRING", e->line);
+        em_str(self, " \"\"");
+        return;
+    case AE_SLICE:
+        em_todo(self, "AE_SLICE", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_TRY:
+        em_todo(self, "AE_TRY", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_CATCH:
+        em_todo(self, "AE_CATCH", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_AWAIT:
+        em_todo(self, "AE_AWAIT", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_ISERR:
+        em_todo(self, "AE_ISERR", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_ERR:
+        em_todo(self, "AE_ERR", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_FN_LIT:
+        em_todo(self, "AE_FN_LIT", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_TUPLE_LIT:
+        em_todo(self, "AE_TUPLE_LIT", e->line);
+        em_str(self, " 0");
+        return;
+    case AE_STMT_EXPR:
+        em_todo(self, "AE_STMT_EXPR", e->line);
+        em_str(self, " 0");
+        return;
+    default:
+        em_todo(self, ast_expr_kind_name(e->kind), e->line);
+        em_str(self, " 0");
+        return;
+    }
+}
+
+/* ---- 语句 ---- */
+
+static void em_decl_marker(EmitC *self, AstDecl *d)
+{
+    em_str(self, "/* ");
+    em_path(self);
+    em_ch(self, ':');
+    em_i64(self, d ? d->line : 0);
+    em_str(self, " */\n");
+    if (d && self->opts.line_markers && d->line > 0) {
+        em_str(self, "#line ");
+        em_i64(self, d->line);
+        em_str(self, " \"");
+        em_path_q(self);
+        em_str(self, "\"\n");
+    }
+}
+
+static void em_stmt_marker(EmitC *self, AstStmt *s)
+{
+    if (!self || !s || !self->opts.line_markers || s->line <= 0)
+        return;
+    em_str(self, "#line ");
+    em_i64(self, s->line);
+    em_str(self, " \"");
+    em_path_q(self);
+    em_str(self, "\"\n");
+}
+
+static void em_block_braces(EmitC *self, AstStmt *blk)
+{
+    AstStmt *s = 0;
+
+    em_str(self, "{\n");
+    self->indent++;
+    if (blk) {
+        if (blk->kind == AS_BLOCK) {
+            for (s = blk->body; s; s = s->next)
+                em_stmt(self, s);
+        } else {
+            em_stmt(self, blk);
+        }
+    }
+    self->indent--;
+    em_indent(self);
+    em_ch(self, '}');
+}
+
+/* 循环/控制体的通用形态：块接在同一行，单语句换行缩进 */
+static void em_stmt_body(EmitC *self, AstStmt *b)
+{
+    if (!b) {
+        em_str(self, ";\n");
+        return;
+    }
+    if (b->kind == AS_BLOCK) {
+        em_ch(self, ' ');
+        em_block_braces(self, b);
+        em_ch(self, '\n');
+        return;
+    }
+    em_ch(self, '\n');
+    self->indent++;
+    em_stmt(self, b);
+    self->indent--;
+}
+
+static void em_if_core(EmitC *self, AstStmt *s)
+{
+    int then_block = 0;
+
+    em_str(self, "if (");
+    em_expr(self, s->expr);
+    em_ch(self, ')');
+    then_block = s->body && s->body->kind == AS_BLOCK;
+    if (then_block) {
+        em_ch(self, ' ');
+        em_block_braces(self, s->body);
+    } else {
+        em_ch(self, '\n');
+        self->indent++;
+        if (s->body)
+            em_stmt(self, s->body);
+        else {
+            em_indent(self);
+            em_str(self, ";\n");
+        }
+        self->indent--;
+    }
+    if (s->els) {
+        if (then_block)
+            em_str(self, " else");
+        else {
+            em_indent(self);
+            em_str(self, "else");
+        }
+        if (s->els->kind == AS_IF) {
+            em_ch(self, ' ');
+            em_if_core(self, s->els);
+            return;
+        }
+        if (s->els->kind == AS_BLOCK) {
+            em_ch(self, ' ');
+            em_block_braces(self, s->els);
+            em_ch(self, '\n');
+            return;
+        }
+        em_ch(self, '\n');
+        self->indent++;
+        em_stmt(self, s->els);
+        self->indent--;
+        return;
+    }
+    em_ch(self, '\n');
+}
+
+static void em_var_decl(EmitC *self, AstDecl *d)
+{
+    int type_const = d->type && (d->type->flags & AST_TF_CONST);
+
+    if (d->flags & AST_DF_THREAD_LOCAL) {
+        em_todo(self, "thread-local", d->line);
+        em_ch(self, ' ');
+    }
+    if (d->flags & AST_DF_STATIC)
+        em_str(self, "static ");
+    if (d->flags & AST_DF_EXTERN)
+        em_str(self, "extern ");
+    if (d->flags & AST_DF_REGISTER)
+        em_str(self, "register ");
+    if (d->flags & AST_DF_INLINE)
+        em_str(self, "inline ");
+    if ((d->flags & AST_DF_CONST) && !type_const)
+        em_str(self, "const ");
+    em_type_decl(self, d->type, d->name);
+    if (d->init) {
+        em_str(self, " = ");
+        em_expr(self, d->init);
+    }
+}
+
+static void em_struct_decl(EmitC *self, AstDecl *d)
+{
+    AstField *f = 0;
+    AstDecl *m = 0;
+
+    em_str(self, d->kind == AD_UNION ? "union " : "struct ");
+    if (d->name.s.len > 0)
+        em_ident(self, d->name);
+    em_str(self, " {\n");
+    self->indent++;
+    for (f = d->fields; f; f = f->next) {
+        em_indent(self);
+        if (f->type)
+            em_type_decl(self, f->type, f->name);
+        else
+            em_ident(self, f->name);
+        if (f->width) {
+            em_str(self, " : ");
+            em_expr(self, f->width);
+        }
+        em_str(self, ";\n");
+    }
+    self->indent--;
+    em_indent(self);
+    em_str(self, "};\n");
+    for (m = d->members; m; m = m->next) {
+        if (m->kind == AD_FUNC) {
+            em_str(self, "/* method ");
+            if (d->name.s.len > 0) {
+                em_sv(self, d->name);
+                em_ch(self, '.');
+            }
+            em_sv(self, m->name);
+            em_str(self, " (MVP: emitted as plain function) */\n");
+            em_top_decl(self, m);
+        } else {
+            em_todo(self, ast_decl_kind_name(m->kind), m->line);
+            em_ch(self, '\n');
+        }
+    }
+}
+
+static void em_func_notes(EmitC *self, AstDecl *d)
+{
+    if (d->flags & AST_DF_ASYNC) {
+        em_todo(self, "async function", d->line);
+        em_ch(self, '\n');
+    }
+    if ((d->flags & AST_DF_FALLIBLE)
+        || (d->type && (d->type->flags & AST_TF_FALLIBLE)))
+        em_str(self, "/* fallible */ ");
+}
+
+static void em_func_head(EmitC *self, AstDecl *d)
+{
+    if (d->flags & AST_DF_STATIC)
+        em_str(self, "static ");
+    if (d->flags & AST_DF_EXTERN)
+        em_str(self, "extern ");
+    if (d->flags & AST_DF_INLINE)
+        em_str(self, "inline ");
+    if (d->type && d->type->kind == AT_FUNC) {
+        em_type_decl(self, d->type, d->name);
+        return;
+    }
+    em_type_decl(self, d->type, em_empty());
+    if (self->last != '*')
+        em_ch(self, ' ');
+    em_ident(self, d->name);
+    em_params(self, d->params, 0);
+}
+
+static void em_top_decl(EmitC *self, AstDecl *d)
+{
+    if (!self || !d)
+        return;
+    switch (d->kind) {
+    case AD_MODULE:
+    case AD_IMPORT:
+    case AD_EMPTY:
+        return;
+    case AD_FUNC:
+        em_decl_marker(self, d);
+        em_func_notes(self, d);
+        em_func_head(self, d);
+        if (d->body) {
+            em_ch(self, '\n');
+            em_block_braces(self, d->body);
+            em_ch(self, '\n');
+        } else {
+            em_str(self, ";\n");
+        }
+        return;
+    case AD_VAR:
+        em_decl_marker(self, d);
+        em_var_decl(self, d);
+        em_str(self, ";\n");
+        return;
+    case AD_TYPEDEF:
+        em_decl_marker(self, d);
+        em_str(self, "typedef ");
+        em_type_decl(self, d->type, d->name);
+        em_str(self, ";\n");
+        return;
+    case AD_STRUCT:
+    case AD_UNION:
+        em_decl_marker(self, d);
+        em_struct_decl(self, d);
+        return;
+    case AD_ENUM:
+        em_decl_marker(self, d);
+        em_str(self, "enum ");
+        if (d->name.s.len > 0)
+            em_ident(self, d->name);
+        em_inline_items(self, d->items);
+        em_str(self, ";\n");
+        return;
+    case AD_INTERFACE:
+        em_decl_marker(self, d);
+        em_todo(self, "AD_INTERFACE", d->line);
+        em_ch(self, '\n');
+        return;
+    case AD_TEST:
+        em_decl_marker(self, d);
+        em_str(self, "/* test: ");
+        em_sv(self, d->name);
+        em_str(self, " (MVP: test block not emitted) */\n");
+        return;
+    case AD_MACRO:
+        em_decl_marker(self, d);
+        em_todo(self, "AD_MACRO", d->line);
+        em_ch(self, '\n');
+        return;
+    default:
+        em_decl_marker(self, d);
+        em_todo(self, ast_decl_kind_name(d->kind), d->line);
+        em_ch(self, '\n');
+        return;
+    }
+}
+
+static void em_decl_stmt(EmitC *self, AstStmt *s)
+{
+    AstDecl *d = 0;
+
+    for (d = s->decls; d; d = d->next) {
+        em_indent(self);
+        if (d->kind == AD_VAR) {
+            em_var_decl(self, d);
+            em_str(self, ";\n");
+        } else if (d->kind == AD_TYPEDEF) {
+            em_str(self, "typedef ");
+            em_type_decl(self, d->type, d->name);
+            em_str(self, ";\n");
+        } else if (d->kind == AD_STRUCT || d->kind == AD_UNION) {
+            em_struct_decl(self, d);
+        } else if (d->kind == AD_ENUM) {
+            em_str(self, "enum ");
+            if (d->name.s.len > 0)
+                em_ident(self, d->name);
+            em_inline_items(self, d->items);
+            em_str(self, ";\n");
+        } else if (d->kind == AD_EMPTY) {
+            em_str(self, ";\n");
+        } else {
+            em_todo(self, ast_decl_kind_name(d->kind), d->line);
+            em_str(self, ";\n");
+        }
+    }
+}
+
+static void em_for_part(EmitC *self, AstStmt *s)
+{
+    AstDecl *d = 0;
+    int first = 1;
+
+    if (!s || s->kind == AS_EMPTY)
+        return;
+    if (s->kind == AS_EXPR) {
+        em_expr(self, s->expr);
+        return;
+    }
+    if (s->kind == AS_DECL) {
+        for (d = s->decls; d; d = d->next) {
+            if (!first)
+                em_str(self, ", ");
+            first = 0;
+            if (d->kind == AD_VAR) {
+                em_var_decl(self, d);
+            } else {
+                em_todo(self, ast_decl_kind_name(d->kind), d->line);
+            }
+        }
+        return;
+    }
+    em_todo(self, ast_stmt_kind_name(s->kind), s->line);
+}
+
+static void em_stmt(EmitC *self, AstStmt *s)
+{
+    AstStmt *b = 0;
+    AstStmt *it = 0;
+    AstDecl *bd = 0;
+
+    if (!self || !s)
+        return;
+    em_stmt_marker(self, s);
+    switch (s->kind) {
+    case AS_BLOCK:
+        em_indent(self);
+        em_block_braces(self, s);
+        em_ch(self, '\n');
+        return;
+    case AS_DECL:
+        em_decl_stmt(self, s);
+        return;
+    case AS_EXPR:
+        em_indent(self);
+        em_expr(self, s->expr);
+        em_str(self, ";\n");
+        return;
+    case AS_EMPTY:
+        em_indent(self);
+        em_str(self, ";\n");
+        return;
+    case AS_IF:
+        em_indent(self);
+        em_if_core(self, s);
+        return;
+    case AS_WHILE:
+        em_indent(self);
+        em_str(self, "while (");
+        em_expr(self, s->expr);
+        em_ch(self, ')');
+        em_stmt_body(self, s->body);
+        return;
+    case AS_DO:
+        em_indent(self);
+        em_str(self, "do");
+        if (s->body && s->body->kind == AS_BLOCK) {
+            em_ch(self, ' ');
+            em_block_braces(self, s->body);
+            em_str(self, " while (");
+            em_expr(self, s->expr);
+            em_str(self, ");\n");
+        } else {
+            em_ch(self, '\n');
+            self->indent++;
+            if (s->body)
+                em_stmt(self, s->body);
+            self->indent--;
+            em_indent(self);
+            em_str(self, "while (");
+            em_expr(self, s->expr);
+            em_str(self, ");\n");
+        }
+        return;
+    case AS_FOR:
+        em_indent(self);
+        em_str(self, "for (");
+        em_for_part(self, s->init);
+        em_str(self, "; ");
+        if (s->expr)
+            em_expr(self, s->expr);
+        em_str(self, "; ");
+        em_for_part(self, s->step);
+        em_ch(self, ')');
+        em_stmt_body(self, s->body);
+        return;
+    case AS_SWITCH:
+        em_indent(self);
+        em_str(self, "switch (");
+        em_expr(self, s->expr);
+        em_str(self, ") {\n");
+        self->indent++;
+        b = s->body;
+        if (b && b->kind == AS_BLOCK)
+            it = b->body;
+        else
+            it = b;
+        for (; it; it = it->next) {
+            if (it->kind == AS_CASE) {
+                em_indent(self);
+                em_str(self, "case ");
+                em_expr(self, it->expr);
+                em_str(self, ":\n");
+            } else if (it->kind == AS_DEFAULT) {
+                em_indent(self);
+                em_str(self, "default:\n");
+            } else {
+                self->indent++;
+                em_stmt(self, it);
+                self->indent--;
+            }
+        }
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+        return;
+    case AS_CASE:
+        em_indent(self);
+        em_str(self, "case ");
+        em_expr(self, s->expr);
+        em_str(self, ":\n");
+        if (s->body)
+            em_stmt(self, s->body);
+        return;
+    case AS_DEFAULT:
+        em_indent(self);
+        em_str(self, "default:\n");
+        if (s->body)
+            em_stmt(self, s->body);
+        return;
+    case AS_RETURN:
+        em_indent(self);
+        if (s->expr) {
+            em_str(self, "return ");
+            em_expr(self, s->expr);
+            em_str(self, ";\n");
+        } else {
+            em_str(self, "return;\n");
+        }
+        return;
+    case AS_BREAK:
+        em_indent(self);
+        em_str(self, "break;\n");
+        return;
+    case AS_CONTINUE:
+        em_indent(self);
+        em_str(self, "continue;\n");
+        return;
+    case AS_GOTO:
+        em_indent(self);
+        em_str(self, "goto ");
+        em_ident(self, s->name);
+        em_str(self, ";\n");
+        return;
+    case AS_LABEL:
+        em_indent(self);
+        em_ident(self, s->name);
+        em_str(self, ":\n");
+        if (s->body)
+            em_stmt(self, s->body);
+        else {
+            em_indent(self);
+            em_str(self, ";\n");
+        }
+        return;
+    case AS_DEFER:
+    case AS_ERRDEFER:
+        em_indent(self);
+        em_str(self, s->kind == AS_DEFER ? "/* defer (MVP: inlined) */\n"
+                                         : "/* errdefer (MVP: inlined) */\n");
+        if (s->body)
+            em_stmt(self, s->body);
+        return;
+    case AS_FOREACH:
+        if (!(s->flags & AST_SF_RANGE)) {
+            em_indent(self);
+            em_todo(self, "AS_FOREACH (needs sema)", s->line);
+            em_str(self, ";\n");
+            return;
+        }
+        bd = s->decls;
+        if (!bd || bd->name.s.len <= 0) {
+            em_indent(self);
+            em_todo(self, "AS_FOREACH range without binding", s->line);
+            em_str(self, ";\n");
+            return;
+        }
+        em_indent(self);
+        em_str(self, "for (");
+        em_type_decl(self, bd->type, bd->name);
+        em_str(self, " = ");
+        em_expr(self, s->expr);
+        em_str(self, "; ");
+        em_ident(self, bd->name);
+        em_str(self, " < ");
+        em_expr(self, s->expr2);
+        em_str(self, "; ");
+        em_ident(self, bd->name);
+        em_str(self, "++)");
+        em_stmt_body(self, s->body);
+        return;
+    case AS_TRY:
+        em_indent(self);
+        em_todo(self, "AS_TRY", s->line);
+        em_str(self, ";\n");
+        return;
+    case AS_ERR:
+        em_indent(self);
+        em_todo(self, "AS_ERR", s->line);
+        em_str(self, ";\n");
+        return;
+    case AS_CO:
+        em_indent(self);
+        em_todo(self, "AS_CO", s->line);
+        em_str(self, ";\n");
+        return;
+    case AS_SPAWN:
+        em_indent(self);
+        em_todo(self, "AS_SPAWN", s->line);
+        em_str(self, ";\n");
+        return;
+    case AS_TASK:
+        em_indent(self);
+        em_todo(self, "AS_TASK", s->line);
+        em_str(self, ";\n");
+        return;
+    case AS_THREAD:
+        em_indent(self);
+        em_todo(self, "AS_THREAD", s->line);
+        em_str(self, ";\n");
+        return;
+    case AS_DESTRUCT:
+        em_indent(self);
+        em_todo(self, "AS_DESTRUCT", s->line);
+        em_str(self, ";\n");
+        return;
+    case AS_ASM:
+        em_indent(self);
+        em_todo(self, "AS_ASM", s->line);
+        em_str(self, ";\n");
+        return;
+    default:
+        em_indent(self);
+        em_todo(self, ast_stmt_kind_name(s->kind), s->line);
+        em_str(self, ";\n");
+        return;
+    }
+}
+
+/* ---- 顶层组织：preamble / slice 定义 / 前向原型 / unit 正文 ---- */
+
+static void em_preamble(EmitC *self)
+{
+    em_str(self, "/* generated by std.analysis.emitc (readable C99) */\n");
+    em_str(self, "#include <stdbool.h>\n");
+    em_str(self, "#include <stddef.h>\n");
+    em_str(self, "#include <stdint.h>\n");
+    em_ch(self, '\n');
+}
+
+static void em_slice_defs(EmitC *self)
+{
+    int i = 0;
+
+    if (!self || self->n_slices <= 0)
+        return;
+    for (i = 0; i < self->n_slices; i++) {
+        AstType *el = self->slices[i];
+
+        em_str(self, "struct ");
+        em_slice_tag(self, el);
+        em_str(self, " {\n");
+        self->indent++;
+        em_indent(self);
+        em_type_name(self, el);
+        em_str(self, " *data;\n");
+        em_indent(self);
+        em_str(self, "size_t len;\n");
+        self->indent--;
+        em_indent(self);
+        em_str(self, "};\n");
+    }
+    em_ch(self, '\n');
+}
+
+static int em_proto_seen_unit(AstUnit *u, AstDecl *stop, Str name)
+{
+    AstDecl *d = 0;
+
+    if (!u)
+        return 0;
+    for (d = u->decls; d && d != stop; d = d->next)
+        if (d->kind == AD_FUNC && em_str_eq(d->name, name))
+            return 1;
+    return 0;
+}
+
+static int em_proto_seen_program(AstProgram *p, AstUnit *cu, AstDecl *cd,
+                                 Str name)
+{
+    AstUnit *u = 0;
+    AstDecl *d = 0;
+
+    if (!p)
+        return 0;
+    for (u = p->units; u; u = u->next) {
+        for (d = u->decls; d; d = d->next) {
+            if (u == cu && d == cd)
+                return 0;
+            if (d->kind == AD_FUNC && em_str_eq(d->name, name))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int em_type_dup_program(AstProgram *p, AstUnit *cu, AstDecl *cd)
+{
+    AstUnit *u = 0;
+    AstDecl *d = 0;
+
+    if (!p || !cd || cd->name.s.len <= 0)
+        return 0;
+    if (cd->kind != AD_STRUCT && cd->kind != AD_UNION && cd->kind != AD_ENUM
+        && cd->kind != AD_TYPEDEF)
+        return 0;
+    for (u = p->units; u; u = u->next) {
+        for (d = u->decls; d; d = d->next) {
+            if (u == cu && d == cd)
+                return 0;
+            if (d->kind == cd->kind && em_str_eq(d->name, cd->name))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void em_proto_decl(EmitC *self, AstDecl *d)
+{
+    em_decl_marker(self, d);
+    if (!d->body) {
+        if (d->flags & AST_DF_ASYNC) {
+            em_todo(self, "async function", d->line);
+            em_ch(self, '\n');
+        }
+    }
+    if ((d->flags & AST_DF_FALLIBLE)
+        || (d->type && (d->type->flags & AST_TF_FALLIBLE)))
+        em_str(self, "/* fallible */ ");
+    em_func_head(self, d);
+    em_str(self, ";\n");
+}
+
+static void em_protos_unit(EmitC *self, AstUnit *u)
+{
+    AstDecl *d = 0;
+    int n = 0;
+
+    for (d = u->decls; d; d = d->next) {
+        if (d->kind != AD_FUNC || d->name.s.len <= 0)
+            continue;
+        if (em_proto_seen_unit(u, d, d->name))
+            continue;
+        em_proto_decl(self, d);
+        n++;
+    }
+    if (n > 0)
+        em_ch(self, '\n');
+}
+
+static void em_protos_program(EmitC *self, AstProgram *p)
+{
+    AstUnit *u = 0;
+    AstDecl *d = 0;
+    int n = 0;
+
+    for (u = p->units; u; u = u->next) {
+        if (u->path.s.len > 0)
+            self->file = u->path;
+        for (d = u->decls; d; d = d->next) {
+            if (d->kind != AD_FUNC || d->name.s.len <= 0)
+                continue;
+            if (em_proto_seen_program(p, u, d, d->name))
+                continue;
+            em_proto_decl(self, d);
+            n++;
+        }
+    }
+    if (n > 0)
+        em_ch(self, '\n');
+}
+
+static int em_import_in_decls(AstUnit *u, Str name)
+{
+    AstDecl *d = 0;
+
+    for (d = u->decls; d; d = d->next)
+        if (d->kind == AD_IMPORT && em_str_eq(d->name, name))
+            return 1;
+    return 0;
+}
+
+static int em_unit_header(EmitC *self, AstUnit *u)
+{
+    AstDecl *d = 0;
+    int emitted = 0;
+    int i = 0;
+
+    if (u->module.s.len > 0) {
+        em_str(self, "/* module ");
+        em_sv(self, u->module);
+        em_str(self, " */\n");
+        emitted = 1;
+    }
+    for (d = u->decls; d; d = d->next) {
+        if (d->kind != AD_MODULE || d->name.s.len <= 0)
+            continue;
+        if (em_str_eq(d->name, u->module))
+            continue;
+        em_str(self, "/* module ");
+        em_sv(self, d->name);
+        em_str(self, " */\n");
+        emitted = 1;
+    }
+    for (d = u->decls; d; d = d->next) {
+        if (d->kind != AD_IMPORT || d->name.s.len <= 0)
+            continue;
+        if (em_str_eq(d->name, u->module))
+            continue;
+        em_str(self, "/* import ");
+        em_sv(self, d->name);
+        em_str(self, " */\n");
+        emitted = 1;
+    }
+    for (i = 0; i < u->nimports && i < AST_MAX_IMPORTS; i++) {
+        if (u->imports[i].s.len <= 0)
+            continue;
+        if (em_import_in_decls(u, u->imports[i]))
+            continue;
+        em_str(self, "/* import ");
+        em_sv(self, u->imports[i]);
+        em_str(self, " */\n");
+        emitted = 1;
+    }
+    return emitted;
+}
+
+static void em_unit_body(EmitC *self, AstUnit *u, AstProgram *p, int banner)
+{
+    AstDecl *d = 0;
+    int had = 0;
+    int first_real = 1;
+
+    if (u->path.s.len > 0)
+        self->file = u->path;
+    if (banner) {
+        em_str(self, "/* ===== ");
+        em_path(self);
+        em_str(self, " ===== */\n");
+    }
+    had = em_unit_header(self, u);
+    for (d = u->decls; d; d = d->next) {
+        if (d->kind == AD_MODULE || d->kind == AD_IMPORT || d->kind == AD_EMPTY)
+            continue;
+        if (p && em_type_dup_program(p, u, d))
+            continue;
+        if (d->kind == AD_FUNC && !d->body)
+            continue;
+        if (!first_real || had)
+            em_ch(self, '\n');
+        em_top_decl(self, d);
+        first_real = 0;
+        had = 0;
+    }
+}
+
+static void em_unit_all(EmitC *self, AstUnit *u, int program)
+{
+    if (u->path.s.len > 0)
+        self->file = u->path;
+    em_scan_unit(self, u);
+    em_preamble(self);
+    em_slice_defs(self);
+    em_protos_unit(self, u);
+    em_unit_body(self, u, 0, 0);
+}
+
+static void em_scan_program(EmitC *self, AstProgram *p)
+{
+    AstUnit *u = 0;
+
+    for (u = p->units; u; u = u->next)
+        em_scan_unit(self, u);
+}
+
+static void em_program_all(EmitC *self, AstProgram *p)
+{
+    AstUnit *u = 0;
+    int first = 1;
+
+    if (!p || !p->units)
+        return;
+    em_scan_program(self, p);
+    em_preamble(self);
+    em_slice_defs(self);
+    em_protos_program(self, p);
+    for (u = p->units; u; u = u->next) {
+        if (!first)
+            em_ch(self, '\n');
+        first = 0;
+        em_unit_body(self, u, p, 1);
+    }
+}
+
+/* ---- 公共 API ---- */
+
+static int em_fit(EmitC *self, int add)
+{
+    if (!self || add < 0)
+        return 0;
+    if (!self->buf)
+        return 1;
+    if (self->cap <= 0)
+        return 0;
+    if (self->len > self->cap - 1)
+        return 0;
+    if (add > self->cap - 1 - self->len)
+        return 0;
+    return 1;
+}
+
+void emitc_open(EmitC *self, char *buf, int cap, EmitOpts opts)
+{
+    if (!self)
+        return;
+    memset(self, 0, sizeof(EmitC));
+    if (buf && cap > 0) {
+        self->buf = buf;
+        self->cap = cap;
+    } else {
+        self->buf = 0;
+        self->cap = 0;
+    }
+    self->line = 1;
+    self->col = 1;
+    self->opts = opts;
+    if (self->opts.indent_width <= 0)
+        self->opts.indent_width = 4;
+    if (self->opts.indent_width > EMITC_INDENT_MAX)
+        self->opts.indent_width = EMITC_INDENT_MAX;
+}
+
+int emitc_unit(EmitC *self, AstUnit *u)
+{
+    EmitC m = { 0 };
+    EmitC w = { 0 };
+    int n = 0;
+
+    if (!self || !u)
+        return -1;
+    if (self->overflow)
+        return -1;
+    m = *self;
+    m.buf = 0;
+    m.cap = 0;
+    m.len = 0;
+    m.overflow = 0;
+    m.indent = 0;
+    m.nerr = 0;
+    m.n_slices = 0;
+    m.last = 0;
+    em_unit_all(&m, u, 0);
+    if (m.overflow)
+        return -1;
+    n = m.len;
+    if (!self->buf) {
+        self->len += m.len;
+        self->nerr += m.nerr;
+        self->seq = m.seq;
+        self->last = m.last;
+        self->line = m.line;
+        self->col = m.col;
+        return n;
+    }
+    if (!em_fit(self, n)) {
+        self->overflow = 1;
+        return -1;
+    }
+    w = *self;
+    w.buf = self->buf + self->len;
+    w.cap = self->cap - self->len;
+    w.len = 0;
+    w.overflow = 0;
+    w.indent = 0;
+    w.nerr = 0;
+    w.n_slices = 0;
+    w.last = 0;
+    em_unit_all(&w, u, 0);
+    if (w.overflow || w.len != n) {
+        self->overflow = 1;
+        return -1;
+    }
+    self->len += w.len;
+    self->nerr += w.nerr;
+    self->seq = w.seq;
+    self->last = w.last;
+    self->line = w.line;
+    self->col = w.col;
+    return n;
+}
+
+int emitc_program(EmitC *self, AstProgram *p)
+{
+    EmitC m = { 0 };
+    EmitC w = { 0 };
+    int n = 0;
+
+    if (!self || !p)
+        return -1;
+    if (self->overflow)
+        return -1;
+    m = *self;
+    m.buf = 0;
+    m.cap = 0;
+    m.len = 0;
+    m.overflow = 0;
+    m.indent = 0;
+    m.nerr = 0;
+    m.n_slices = 0;
+    m.last = 0;
+    em_program_all(&m, p);
+    if (m.overflow)
+        return -1;
+    n = m.len;
+    if (!self->buf) {
+        self->len += m.len;
+        self->nerr += m.nerr;
+        self->seq = m.seq;
+        self->last = m.last;
+        self->line = m.line;
+        self->col = m.col;
+        return n;
+    }
+    if (!em_fit(self, n)) {
+        self->overflow = 1;
+        return -1;
+    }
+    w = *self;
+    w.buf = self->buf + self->len;
+    w.cap = self->cap - self->len;
+    w.len = 0;
+    w.overflow = 0;
+    w.indent = 0;
+    w.nerr = 0;
+    w.n_slices = 0;
+    w.last = 0;
+    em_program_all(&w, p);
+    if (w.overflow || w.len != n) {
+        self->overflow = 1;
+        return -1;
+    }
+    self->len += w.len;
+    self->nerr += w.nerr;
+    self->seq = w.seq;
+    self->last = w.last;
+    self->line = w.line;
+    self->col = w.col;
+    return n;
+}
+
+int emitc_finish(EmitC *self)
+{
+    if (!self)
+        return -1;
+    if (self->buf) {
+        if (self->overflow || self->cap <= 0 || self->len >= self->cap) {
+            self->overflow = 1;
+            return -1;
+        }
+        self->buf[self->len] = 0;
+    }
+    if (self->nerr > 0)
+        return -2;
+    return self->len;
+}
+
+int emitc_errors(EmitC *self)
+{
+    if (!self)
+        return 0;
+    return self->nerr;
+}
+
+/* ---- 自测 ---- */
+
+static int em_test_count(const char *s, const char *sub)
+{
+    int n = 0;
+    int m = 0;
+    char *p = (char *)s;
+    char *q = 0;
+
+    if (!s || !sub || !sub[0])
+        return 0;
+    m = (int)strlen(sub);
+    q = strstr(p, sub);
+    while (q) {
+        n++;
+        p = q + m;
+        q = strstr(p, sub);
+    }
+    return n;
+}
+
+test "正常向量：类型/控制流/表达式优先级/转义/注释" {
+    u8 arena_buf[1 << 16] = { 0 };
+    Arena a = arena_make(arena_buf, sizeof arena_buf);
+    AstBuilder b = ast_builder(&a, S("demo.c6"));
+    AstUnit *u = ast_unit(&a, S("demo.c6"));
+    AstDecl *st = 0;
+    AstDecl *en = 0;
+    AstDecl *td = 0;
+    AstDecl *fn = 0;
+    AstDecl *tb = 0;
+    AstField *f = 0;
+    AstEnumItem *it = 0;
+    AstParam *pa = 0;
+    AstStmt *blk = 0;
+    AstStmt *b1 = 0;
+    AstStmt *b2 = 0;
+    AstStmt *sw = 0;
+    AstStmt *db = 0;
+    AstStmt *feb = 0;
+    AstExpr *init = 0;
+    AstExpr *call = 0;
+    AstType *ct = 0;
+    char out[1 << 15] = { 0 };
+    char out2[1 << 15] = { 0 };
+    EmitOpts o = { 0 };
+    EmitC ec = { 0 };
+    int n = 0;
+
+    if (!u || b.oom)
+        return err(1, "工厂返回 0 或 oom 置位");
+    b.set_pos(1, 1);
+    unit_add_decl(u, b.d_module(S("demo")));
+    if (!unit_add_import(u, S("std.text.str")))
+        return err(2, "import 记账失败");
+
+    /* struct Point { int x; int y; }; */
+    b.set_pos(3, 1);
+    st = b.d_struct(S("Point"), 0);
+    f = b.field_new();
+    f->name = S("x");
+    f->type = b.t_int(32, 0);
+    struct_add_field(st, f);
+    f = b.field_new();
+    f->name = S("y");
+    f->type = b.t_int(32, 0);
+    struct_add_field(st, f);
+    unit_add_decl(u, st);
+
+    /* enum Color { RED = 1, GREEN }; */
+    b.set_pos(6, 1);
+    en = b.d_enum(S("Color"), 0);
+    it = b.enum_item_new();
+    it->name = S("RED");
+    it->value = b.e_int(1, 10, 0);
+    enum_add_item(en, it);
+    it = b.enum_item_new();
+    it->name = S("GREEN");
+    enum_add_item(en, it);
+    unit_add_decl(u, en);
+
+    /* typedef int myint; */
+    b.set_pos(8, 1);
+    td = b.d_typedef(S("myint"), b.t_int(32, 0));
+    unit_add_decl(u, td);
+
+    /* static int add(int x, int y) { ... } */
+    b.set_pos(10, 1);
+    fn = b.d_func(S("add"), b.t_int(32, 0), 0, 0);
+    fn->flags |= AST_DF_STATIC;
+    unit_add_decl(u, fn);
+    pa = b.param_new();
+    pa->name = S("x");
+    pa->type = b.t_int(32, 0);
+    func_add_param(fn, pa);
+    pa = b.param_new();
+    pa->name = S("y");
+    pa->type = b.t_int(32, 0);
+    func_add_param(fn, pa);
+    blk = b.s_block();
+    fn->body = blk;
+    /* return x + y * 2; */
+    block_add(blk, b.s_return(b.e_binary(
+        AST_OP_ADD, b.e_ident(S("x")),
+        b.e_binary(AST_OP_MUL, b.e_ident(S("y")), b.e_int(2, 10, 0)))));
+    /* int t = (x + y) * 2; */
+    block_add(blk, b.s_decl(b.d_var(
+        S("t"), b.t_int(32, 0),
+        b.e_binary(AST_OP_MUL,
+                   b.e_binary(AST_OP_ADD, b.e_ident(S("x")), b.e_ident(S("y"))),
+                   b.e_int(2, 10, 0)))));
+    /* if (t > 0) { t = 1; } else { t = 2; } */
+    b1 = b.s_block();
+    block_add(b1, b.s_expr(b.e_assign(0, b.e_ident(S("t")), b.e_int(1, 10, 0))));
+    b2 = b.s_block();
+    block_add(b2, b.s_expr(b.e_assign(0, b.e_ident(S("t")), b.e_int(2, 10, 0))));
+    block_add(blk, b.s_if(
+        b.e_binary(AST_OP_GT, b.e_ident(S("t")), b.e_int(0, 10, 0)), b1, b2));
+    /* while (t < 3) { t++; } */
+    b1 = b.s_block();
+    block_add(b1, b.s_expr(b.e_postfix(b.e_ident(S("t")), AST_OP_INC)));
+    block_add(blk, b.s_while(
+        b.e_binary(AST_OP_LT, b.e_ident(S("t")), b.e_int(3, 10, 0)), b1));
+    /* for (int i = 0; i < 3; i++) { t += i; } */
+    b1 = b.s_block();
+    block_add(b1, b.s_expr(b.e_assign(AST_OP_ADD_ASSIGN, b.e_ident(S("t")),
+                                      b.e_ident(S("i")))));
+    block_add(blk, b.s_for(
+        b.s_decl(b.d_var(S("i"), b.t_int(32, 0), b.e_int(0, 10, 0))),
+        b.e_binary(AST_OP_LT, b.e_ident(S("i")), b.e_int(3, 10, 0)),
+        b.s_expr(b.e_postfix(b.e_ident(S("i")), AST_OP_INC)), b1));
+    /* switch (t) { case 1: return 10; default: break; } */
+    sw = b.s_block();
+    block_add(sw, b.s_case(b.e_int(1, 10, 0)));
+    block_add(sw, b.s_return(b.e_int(10, 10, 0)));
+    block_add(sw, b.s_default());
+    block_add(sw, b.s_break());
+    block_add(blk, b.s_switch(b.e_ident(S("t")), sw));
+    /* int arr[3] = { 1, 2, 3 }; */
+    init = b.e_init(0);
+    init_add_elem(init, b.e_int(1, 10, 0));
+    init_add_elem(init, b.e_int(2, 10, 0));
+    init_add_elem(init, b.e_int(3, 10, 0));
+    block_add(blk, b.s_decl(b.d_var(
+        S("arr"), b.t_array(b.t_int(32, 0), 3), init)));
+    /* int *p = &arr[0]; */
+    block_add(blk, b.s_decl(b.d_var(
+        S("p"), b.t_ptr(b.t_int(32, 0)),
+        b.e_unary(AST_OP_ADDR,
+                  b.e_index(b.e_ident(S("arr")), b.e_int(0, 10, 0))))));
+    /* const char *s = "a\"b\\c"; */
+    ct = b.t_char();
+    ct->flags |= AST_TF_CONST;
+    block_add(blk, b.s_decl(b.d_var(
+        S("s"), b.t_ptr(ct), b.e_str(S("a\"b\\c")))));
+    /* int[:] sl = { 0 }; */
+    block_add(blk, b.s_decl(b.d_var(
+        S("sl"), b.t_slice(b.t_int(32, 0)), b.e_init(0))));
+    /* int z = add(x, y); */
+    call = b.e_call(b.e_ident(S("add")), 0);
+    call_add_arg(call, b.e_ident(S("x")));
+    call_add_arg(call, b.e_ident(S("y")));
+    block_add(blk, b.s_decl(b.d_var(S("z"), b.t_int(32, 0), call)));
+    /* defer { t++; } */
+    db = b.s_block();
+    block_add(db, b.s_expr(b.e_postfix(b.e_ident(S("t")), AST_OP_INC)));
+    block_add(blk, b.s_defer(db, 0));
+    /* foreach (int i = 0:3) { t += i; } */
+    feb = b.s_block();
+    block_add(feb, b.s_expr(b.e_assign(AST_OP_ADD_ASSIGN, b.e_ident(S("t")),
+                                       b.e_ident(S("i")))));
+    block_add(blk, b.s_foreach_range(
+        b.d_var(S("i"), b.t_int(32, 0), 0), b.e_int(0, 10, 0),
+        b.e_int(3, 10, 0), feb));
+    block_add(blk, b.s_return(b.e_ident(S("t"))));
+
+    /* test "样例" { return 99; }：默认不输出 */
+    b.set_pos(40, 1);
+    tb = b.d_test(S("样例"), b.s_block());
+    block_add(tb->body, b.s_return(b.e_int(99, 10, 0)));
+    unit_add_decl(u, tb);
+
+    emitc_open(&ec, out, sizeof out, o);
+    n = emitc_unit(&ec, u);
+    if (n <= 0)
+        return err(3, "emitc_unit 失败");
+    if (emitc_finish(&ec) != n)
+        return err(4, "emitc_finish 返回长度与 unit 不一致");
+    if (emitc_errors(&ec) != 0)
+        return err(5, "正常向量不应有未支持节点");
+    if (!strstr(out, "/* module demo */")
+        || !strstr(out, "/* import std.text.str */"))
+        return err(6, "module/import 注释缺失");
+    if (!strstr(out, "struct Point {") || !strstr(out, "int32_t x;")
+        || !strstr(out, "int32_t y;"))
+        return err(7, "struct Point 输出不对");
+    if (!strstr(out, "enum Color {") || !strstr(out, "RED = 1")
+        || !strstr(out, "GREEN"))
+        return err(8, "enum Color 输出不对");
+    if (!strstr(out, "typedef int32_t myint;"))
+        return err(9, "typedef 输出不对");
+    if (!strstr(out, "/* demo.c6:10 */"))
+        return err(10, "顶层声明前缺 path:line 注释");
+    if (!strstr(out, "static int32_t add(int32_t x, int32_t y)"))
+        return err(11, "函数签名没有保留源码名/真实类型");
+    if (!strstr(out, "return x + y * 2;"))
+        return err(12, "a + b * c 加了多余括号");
+    if (!strstr(out, "(x + y) * 2"))
+        return err(13, "(a + b) * c 没保留括号");
+    if (!strstr(out, "if (t > 0) {") || !strstr(out, "} else {"))
+        return err(14, "if/else 没有结构化输出");
+    if (!strstr(out, "while (t < 3) {"))
+        return err(15, "while 输出不对");
+    if (!strstr(out, "for (int32_t i = 0; i < 3; i++) {"))
+        return err(16, "for 输出不对");
+    if (!strstr(out, "switch (t) {") || !strstr(out, "case 1:")
+        || !strstr(out, "default:") || !strstr(out, "break;"))
+        return err(17, "switch/case/default 输出不对");
+    if (!strstr(out, "int32_t arr[3] = { 1, 2, 3 };"))
+        return err(18, "数组声明/初始化器输出不对");
+    if (!strstr(out, "int32_t *p = &arr[0];"))
+        return err(19, "指针声明输出不对");
+    if (!strstr(out, "const char *s = \"a\\\"b\\\\c\";"))
+        return err(20, "字符串转义不对");
+    if (!strstr(out, "struct c6_slice_i32 {")
+        || !strstr(out, "int32_t *data;") || !strstr(out, "size_t len;")
+        || !strstr(out, "struct c6_slice_i32 sl = { 0 };"))
+        return err(21, "切片类型定义/声明不对");
+    if (!strstr(out, "int32_t z = add(x, y);"))
+        return err(22, "调用表达式输出不对");
+    if (!strstr(out, "/* defer (MVP: inlined) */"))
+        return err(23, "defer 降级注释缺失");
+    if (!strstr(out, "/* test: 样例 (MVP: test block not emitted) */"))
+        return err(24, "test 块注释缺失");
+    if (strstr(out, "return 99") != 0)
+        return err(25, "test 块体不该输出");
+    if (strstr(out, "R(") != 0 || strstr(out, "FR[") != 0
+        || strstr(out, "D[") != 0 || strstr(out, "__c99_") != 0
+        || strstr(out, "__asm__") != 0 || strstr(out, "s_add") != 0)
+        return err(26, "输出里混入了旧后端特征");
+    /* 确定性：同一 AST 两次输出逐字节相同 */
+    emitc_open(&ec, out2, sizeof out2, o);
+    if (emitc_unit(&ec, u) != n || strcmp(out, out2) != 0)
+        return err(27, "两次输出不稳定");
+    if (!strstr(out, "\n    return x + y * 2;\n"))
+        return err(28, "函数体缩进不是 4 空格");
+}
+
+test "单文件 emitc_program：module 注释、顺序、原型与类型去重" {
+    u8 arena_buf[1 << 16] = { 0 };
+    Arena a = arena_make(arena_buf, sizeof arena_buf);
+    AstBuilder b = ast_builder(&a, S("p.c6"));
+    AstProgram *p = ast_program(&a);
+    AstUnit *u1 = ast_unit(&a, S("u1.c6"));
+    AstUnit *u2 = ast_unit(&a, S("u2.c6"));
+    AstDecl *st1 = 0;
+    AstDecl *st2 = 0;
+    AstDecl *proto = 0;
+    AstDecl *fn = 0;
+    AstDecl *fn2 = 0;
+    AstField *f = 0;
+    AstParam *pa = 0;
+    AstStmt *blk = 0;
+    AstExpr *call = 0;
+    char out[1 << 15] = { 0 };
+    char out2[1 << 15] = { 0 };
+    EmitOpts o = { 0 };
+    EmitC ec = { 0 };
+    char *p1 = 0;
+    char *p2 = 0;
+    int n = 0;
+
+    if (!p || !u1 || !u2 || b.oom)
+        return err(1, "program/unit 工厂失败");
+    /* u1: module a.b; struct S { int v; }; int g(int x); int f(int x) { return g(x) + 1; } */
+    unit_add_decl(u1, b.d_module(S("a.b")));
+    st1 = b.d_struct(S("S"), 0);
+    f = b.field_new();
+    f->name = S("v");
+    f->type = b.t_int(32, 0);
+    struct_add_field(st1, f);
+    unit_add_decl(u1, st1);
+    proto = b.d_func(S("g"), b.t_int(32, 0), 0, 0);
+    pa = b.param_new();
+    pa->name = S("x");
+    pa->type = b.t_int(32, 0);
+    func_add_param(proto, pa);
+    unit_add_decl(u1, proto);
+    fn = b.d_func(S("f"), b.t_int(32, 0), 0, 0);
+    unit_add_decl(u1, fn);
+    pa = b.param_new();
+    pa->name = S("x");
+    pa->type = b.t_int(32, 0);
+    func_add_param(fn, pa);
+    blk = b.s_block();
+    fn->body = blk;
+    call = b.e_call(b.e_ident(S("g")), 0);
+    call_add_arg(call, b.e_ident(S("x")));
+    block_add(blk, b.s_return(b.e_binary(AST_OP_ADD, call, b.e_int(1, 10, 0))));
+
+    /* u2: module c.d; struct S（重复定义）; int g(int x) { return x * 2; } */
+    unit_add_decl(u2, b.d_module(S("c.d")));
+    st2 = b.d_struct(S("S"), 0);
+    f = b.field_new();
+    f->name = S("v");
+    f->type = b.t_int(32, 0);
+    struct_add_field(st2, f);
+    unit_add_decl(u2, st2);
+    fn2 = b.d_func(S("g"), b.t_int(32, 0), 0, 0);
+    unit_add_decl(u2, fn2);
+    pa = b.param_new();
+    pa->name = S("x");
+    pa->type = b.t_int(32, 0);
+    func_add_param(fn2, pa);
+    blk = b.s_block();
+    fn2->body = blk;
+    block_add(blk, b.s_return(
+        b.e_binary(AST_OP_MUL, b.e_ident(S("x")), b.e_int(2, 10, 0))));
+    program_add_unit(p, u1);
+    program_add_unit(p, u2);
+
+    emitc_open(&ec, out, sizeof out, o);
+    n = emitc_program(&ec, p);
+    if (n <= 0)
+        return err(2, "emitc_program 失败");
+    if (emitc_finish(&ec) != n || emitc_errors(&ec) != 0)
+        return err(3, "program finish/errors 不对");
+    if (!strstr(out, "/* module a.b */") || !strstr(out, "/* module c.d */"))
+        return err(4, "两个 unit 的 module 注释缺失");
+    p1 = strstr(out, "/* ===== u1.c6 ===== */");
+    p2 = strstr(out, "/* ===== u2.c6 ===== */");
+    if (!p1 || !p2 || p1 >= p2)
+        return err(5, "unit 输出顺序不对");
+    if (em_test_count(out, "int32_t g(int32_t x);") != 1)
+        return err(6, "函数原型没有去重");
+    if (em_test_count(out, "struct S {") != 1)
+        return err(7, "struct 定义没有去重");
+    if (!strstr(out, "return g(x) + 1;") || !strstr(out, "return x * 2;"))
+        return err(8, "跨 unit 调用/函数体输出不对");
+    emitc_open(&ec, out2, sizeof out2, o);
+    if (emitc_program(&ec, p) != n || strcmp(out, out2) != 0)
+        return err(9, "单文件输出不稳定");
+}
+
+test "边界：cap 不足不写半截、未支持节点、空 unit/program、line_markers" {
+    u8 arena_buf[1 << 16] = { 0 };
+    Arena a = arena_make(arena_buf, sizeof arena_buf);
+    AstBuilder b = ast_builder(&a, S("demo.c6"));
+    AstUnit *u = ast_unit(&a, S("demo.c6"));
+    AstUnit *eu = ast_unit(&a, S("empty.c6"));
+    AstUnit *bad = ast_unit(&a, S("bad.c6"));
+    AstProgram *ep = ast_program(&a);
+    AstDecl *fn = 0;
+    AstDecl *bfn = 0;
+    AstStmt *blk = 0;
+    AstExpr *call = 0;
+    char out[2048] = { 0 };
+    char out2[2048] = { 0 };
+    char small[16] = { 0 };
+    char big[2048] = { 0 };
+    EmitOpts o = { 0 };
+    EmitOpts om = { 0 };
+    EmitC ec = { 0 };
+    int n = 0;
+    int i = 0;
+
+    if (!u || !eu || !bad || !ep || b.oom)
+        return err(1, "工厂失败");
+    /* u: int f(void) { return 0; }（行号 7） */
+    b.set_pos(7, 1);
+    fn = b.d_func(S("f"), b.t_int(32, 0), 0, 0);
+    unit_add_decl(u, fn);
+    blk = b.s_block();
+    fn->body = blk;
+    block_add(blk, b.s_return(b.e_int(0, 10, 0)));
+
+    /* 只量长度模式：buf=0/cap=0 */
+    emitc_open(&ec, 0, 0, o);
+    n = emitc_unit(&ec, u);
+    if (n <= 0)
+        return err(2, "只量长度模式失败");
+    if (emitc_finish(&ec) != n)
+        return err(3, "只量长度 finish 长度不对");
+
+    /* 正常缓冲 + line_markers 关 */
+    emitc_open(&ec, out, sizeof out, o);
+    if (emitc_unit(&ec, u) != n || emitc_finish(&ec) != n)
+        return err(4, "正常缓冲发射失败");
+    if (strstr(out, "#line ") != 0)
+        return err(5, "line_markers=0 不该发 #line");
+    if (!strstr(out, "/* demo.c6:7 */") || !strstr(out, "int32_t f(void)"))
+        return err(6, "默认标记/签名不对");
+
+    /* line_markers 开 */
+    om.line_markers = 1;
+    emitc_open(&ec, out2, sizeof out2, om);
+    if (emitc_unit(&ec, u) <= 0 || emitc_finish(&ec) <= 0)
+        return err(7, "line_markers 发射失败");
+    if (!strstr(out2, "#line 7 \"demo.c6\""))
+        return err(8, "line_markers=1 没发 #line");
+
+    /* cap 不足：返回 -1 且一个字节都不写（哨兵检查） */
+    for (i = 0; i < 16; i++)
+        small[i] = 'Z';
+    emitc_open(&ec, small, 16, o);
+    if (emitc_unit(&ec, u) != -1)
+        return err(9, "cap 不足应当返回 -1");
+    for (i = 0; i < 16; i++) {
+        if (small[i] != 'Z')
+            return err(10, "cap 不足时写了半截");
+    }
+    if (emitc_finish(&ec) != -1)
+        return err(11, "cap 不足时 finish 应当返回 -1");
+
+    /* cap 刚好 n+1 成功，并补 NUL */
+    for (i = 0; i < 2048; i++)
+        big[i] = 'Z';
+    emitc_open(&ec, big, n + 1, o);
+    if (emitc_unit(&ec, u) != n || emitc_finish(&ec) != n)
+        return err(12, "cap = n+1 应当刚好成功");
+    if (big[n] != 0)
+        return err(13, "结尾没有补 NUL");
+
+    /* 未支持节点：AE_AWAIT + AS_ASM -> TODO 注释 + nerr=2 + finish=-2 */
+    b.set_pos(20, 1);
+    bfn = b.d_func(S("bad"), b.t_void(), 0, 0);
+    unit_add_decl(bad, bfn);
+    blk = b.s_block();
+    bfn->body = blk;
+    call = b.e_call(b.e_ident(S("f")), 0);
+    block_add(blk, b.s_expr(b.e_await(call)));
+    block_add(blk, b.s_asm(S("nop")));
+    emitc_open(&ec, big, sizeof big, o);
+    if (emitc_unit(&ec, bad) <= 0)
+        return err(14, "含未支持节点的 unit 应当仍能产出可读注释");
+    if (emitc_errors(&ec) != 2)
+        return err(15, "未支持节点 nerr 计数不对");
+    if (emitc_finish(&ec) != -2)
+        return err(16, "nerr>0 时 finish 应当返回 -2");
+    if (!strstr(big, "TODO emitc: AE_AWAIT") || !strstr(big, "TODO emitc: AS_ASM"))
+        return err(17, "未支持节点没有发 TODO 注释");
+
+    /* 空 unit：仍发 preamble；空 program（0 个 unit）：不发任何字节 */
+    emitc_open(&ec, out, sizeof out, o);
+    if (emitc_unit(&ec, eu) <= 0 || emitc_finish(&ec) <= 0)
+        return err(18, "空 unit 发射失败");
+    emitc_open(&ec, out, sizeof out, o);
+    if (emitc_program(&ec, ep) != 0)
+        return err(19, "空 program 应当返回 0");
+    if (emitc_finish(&ec) != 0 || out[0] != 0)
+        return err(20, "空 program 不该写字节");
+
+    /* NULL 安全 */
+    if (emitc_unit(0, u) != -1 || emitc_program(0, ep) != -1
+        || emitc_finish(0) != -1 || emitc_errors(0) != 0)
+        return err(21, "NULL 参数返回值不对");
+    if (emitc_unit(&ec, 0) != -1 || emitc_program(&ec, 0) != -1)
+        return err(22, "空 AST 参数应当返回 -1");
+}

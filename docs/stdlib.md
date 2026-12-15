@@ -555,6 +555,7 @@
 | `std/analysis/lex.c6` | `std.analysis.lex` | 流式 C6 分词器（零分配、可回溯）：`lx_open`/`lx_open_cstr` 建 `Lexer`（**纯值**，整个结构体赋值就是快照/回滚），`lx_next` 依次给 `IDENT`/`KEYWORD`/`NUM`/`FLOAT`/`STR`/`CHAR`/`PUNCT`/`EOF`，`lx_peek(n)` 前瞻；`Token` 带 `line`/`col`/`ival`/`base`/`uns`/`nlong`，关键字单独编号（`kw`）避免逐字串比；`tok_is`/`tok_is_kw`/`tok_str_body` 做判断，坏字符只记 `nerr` 不中断 |
 | `std/analysis/parse.c6` | `std.analysis.parse` | 务实的递归下降解析器（AST 全放调用方 `Arena`）：`parse_program(a, src)` 给 `Program`（函数表/符号表/`nerr`），认函数、参数、局部声明、赋值/二元/三元/调用/下标/成员、`if`/`while`/`for`/`do`/`switch`/`return`/`break`/`continue`/`defer`/`errdefer`/`try`/`catch`/`foreach`/`test`/元组解构/复合字面量/强转/`sizeof`/`new T`；**认不出来的构造只记账不炸**（`Program.nerr` + `errl/errc` 前 32 条），调用方据此报「这块没检查」 |
 | `std/analysis/ub.c6` | `std.analysis.ub` | 未定义行为检查引擎：`ub_open`/`ub_set_program`/`ub_run`/`ub_findings`，15 类检查（除零、`INT_MIN/-1`、常量溢出、移位、数组与堆越界、空指针解引用、释放后使用/重复释放、返回局部地址、读未初始化堆、零长数组、`memcpy` 重叠、空指针实参、释放非堆指针）；会顺别名（`q = p`）、跨函数（调用点内联：`drop2(p) → drop1(p)` 两层也追，实参的常量与堆块大小会带进被调函数）、循环变量的常量范围（`for (i < 7) a[i]`）、`strcpy` 字面量长度和 `*(a + k)` 判越界，认 `realloc` 接手后作废的旧指针，并在全局变量地址进线程入口时报「可能的数据竞争」，还识别 `if (p)` / `p && …` / `if (!p) return;` 这些守卫，每条给「一定/可能」两档可信度与**具体修法**（`Fix.text` + 可直接粘贴的 `Fix.code`），支持 `// c6ub-ignore` 抑制，同一行同类只报一遍；`ub_accesses()`/`ub_unproven()` 给出「分析了多少处访问、其中多少处说不准」（说不准的交给 `c6 -b` 运行时兜）；`UbOpts.audit_unproven` 打开后每处说不准的访问都报成 `UB-UNAUDITED`（`/// c6ub-proven` 可标审计过） |
+| `std/analysis/emitc.c6` | `std.analysis.emitc` | 可读 C99 发射器（AST→C，零分配、两趟先量后写、确定性输出、不内联运行时 preamble）：`EmitOpts`（`single_file`/`line_markers`/`indent_width`/`emit_runtime`）、`EmitC` 状态、`emitc_open`/`emitc_unit`/`emitc_program`/`emitc_finish`/`emitc_errors`；保留源码标识符（仅 C 关键字追加 `_`、保留前缀加 `c6u_`），真实 C 类型（定宽→`<stdint.h>`、`bool`→`<stdbool.h>`、切片→`struct c6_slice_<elem>{data,len}`、struct/union/enum/typedef 原样、函数原型/定义带形参名），完整 C99 优先级最小括号，结构化 `if/else`/`while`/`do`/`for`/`switch`/`goto`/`label`，初始化器与指定初始化，`/* path:line */` 与可选 `#line`；`module`/`import` 发注释，`test` 默认不输出，`defer`/`errdefer` 注释+内联体，未支持节点发 `TODO emitc` 注释并 `nerr++`（`finish` 返回 -2）；`emitc_program` 单文件合并时跨 unit 去重函数原型与类型名 |
 | `std/text/markdown.c6` | `std.text.markdown` | Markdown（CommonMark 常用子集）→ HTML，零分配，结果写调用方缓冲区：`markdown_render` 支持 ATX 标题、段落、围栏代码（带语言名给 `class="language-xx"`）、引用、无序/有序列表、分隔线；`markdown_inline` 支持 `` `code` ``、粗体、斜体、`[文字](链接)`、`<http://…>` 自动链接、反斜杠转义，正文 `& < > "` 会转义；不做嵌套列表/表格/HTML 透传 |
 `std/` 下每个 `.c6` 都自带 `test` 块，`cmake --build build --target stdtest` 逐个跑，输出形如（数字会随模块增加变化，
 以实际输出为准）：
@@ -564,6 +565,7 @@ std/analysis/ast.c6        3 test(s), 0 failure(s)
 std/analysis/lex.c6        28 test(s), 0 failure(s)
 std/analysis/parse.c6      43 test(s), 0 failure(s)
 std/analysis/ub.c6         71 test(s), 0 failure(s)
+std/analysis/emitc.c6      3 test(s), 0 failure(s)
 std/container/bitset.c6    11 test(s), 0 failure(s)
 std/container/deque.c6     9 test(s), 0 failure(s)
 std/container/list.c6      4 test(s), 0 failure(s)

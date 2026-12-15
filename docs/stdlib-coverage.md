@@ -2,8 +2,8 @@
 
 这份文档回答一个问题：**「继续扩 `std/`，什么时候才算到头？」**
 
-结论先给：到目前为止（**398 个模块、九十四批**、`cmake --build build --target stdtest`
-398/398 全绿），**按族覆盖已经没有空缺**。
+结论先给：到目前为止（**399 个模块、九十四批**、`cmake --build build --target stdtest`
+399/399 全绿），**按族覆盖已经没有空缺**。
 
 这份文档的第 4 节以前写的是「判定标准：只收判断型/编解码型、新模块只能是变体」。
 那条自我设限已经删掉：**只要开发者日常要用的能力，就进 `std/`**。标准库存在的意义
@@ -30,8 +30,8 @@
 | `std/container/` | 33 | 顺序/关联容器、图与树、位图、缓存 |
 | `std/os/` | 32 | 文件、进程、线程、时间、终端、系统信息 |
 | `std/async/` | 13 | 语言级 `async`/`await` 的运行时与横切面 |
-| `std/analysis/` | 4 | 用 c6 写的 c6 静态分析（ast/lex/parse/ub） |
-| **合计** | **398** | |
+| `std/analysis/` | 5 | 用 c6 写的 c6 静态分析与可读 C99 发射（ast/lex/parse/ub/emitc） |
+| **合计** | **399** | |
 
 ---
 
@@ -109,7 +109,7 @@
 | 几何 | geometry / geo / units / hull / polygon / segment / closest / color | ✅ |
 | 运行时 | timer / task / future / executor / awaitgroup / retry / hash / crc | ✅ |
 
-### 2.6 `std/container`（33）· `std/os`（32）· `std/async`（13）· `std/analysis`（4）
+### 2.6 `std/container`（33）· `std/os`（32）· `std/async`（13）· `std/analysis`（5）
 
 | 族 | 状态 |
 |---|---|
@@ -120,7 +120,7 @@
 | os：文件/进程/线程/时间/终端/信号/管道/系统信息 | ✅ |
 | os：cgroup / netlink / udev | — 不做（Linux 专有且与命令行为界） |
 | async：aio/achan/art/apump/co/await/scope/limiter/abench/abudget/agroup/apool/acancel | ✅ |
-| analysis：ast/lex/parse/ub | ✅ |
+| analysis：ast/lex/parse/ub/emitc | ✅ |
 
 ---
 
