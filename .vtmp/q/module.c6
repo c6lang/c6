@@ -1,5 +1,0 @@
-module tu.module;
-
-struct Point { int x; int y; };
-
-int area(Point *p) { return p->x * p->y; }

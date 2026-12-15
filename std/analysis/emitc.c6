@@ -227,6 +227,24 @@ struct EmitC {
     int n_bd;
     Str atd_name[EMITC_MAX_NAMES];/* 已发射 typedef 的聚合 tag 名 */
     int n_atd;
+    /* 多声明符 typedef 共享同一个内联聚合定义（lib/dhry.h:344 的
+     * `typedef struct { … } Rec_Type, *Rec_Pointer;`）：parse 把一条 typedef
+     * 拆成每声明符一条 AD_TYPEDEF，两条的 type 指向同一个匿名定义节点。
+     * C99 不许把匿名 struct/enum 的体发两遍（枚举符/标签重定义），所以第一
+     * 次发体时给它挂一个合成 tag（= 第一个别名），后面的声明符只引用 tag。
+     * 三张表按节点指针并行：sh_cnt=该节点被几条 typedef 用到，
+     * sh_done=体是否已经发过。 */
+    AstType *sh_node[EMITC_MAX_NAMES];
+    Str sh_tag[EMITC_MAX_NAMES];
+    int sh_cnt[EMITC_MAX_NAMES];
+    int sh_done[EMITC_MAX_NAMES];
+    int n_sh;
+    /* 提前发过的聚合定义 decl：phase 0 里某个 typedef 的数组元素引用了还没
+     * 发体的 tag（内核 parser.h 的 `typedef struct match_token match_table_t[]`），
+     * 必须把定义挪到 typedef 之前；phase 1 再按原顺序扫到它就得跳过，否则
+     * 重定义。 */
+    AstDecl *td_early[EMITC_MAX_NAMES];
+    int n_td_early;
     /* 扫描期：每个函数体（AD_FUNC / AE_FN_LIT 的 body）覆盖的 bd_name 区间，
      * 局部聚合定义只在本体内真有裸名用时才补块作用域 typedef（避免
      * -Wunused-local-typedefs）。 */
@@ -1763,6 +1781,37 @@ static int em_const_index(AstExpr *e, i64 *out)
     return 1;
 }
 
+/* `__builtin_constant_p(x)` 的编译期判定（emitc 只能看 AST，看不到 token）。
+ * 口径抄旧后端 c6c/src/parse_postfix.c6:2113 的那条注释：**真的判，不能恒给
+ * 1**——恒 1 会让 `ilog2(变量)` 走常量支算出垃圾。这里认「字面量、sizeof、
+ * 常量之上的单目/双目/强制转换」为常量，变量/调用/成员访问按非常量。
+ * 判错两次的代价不对称：漏判只是让能折的常量走运行期分支（值一样），
+ * 误判成常量就会绕过运行期计算，所以宁可保守。 */
+static int em_cexpr_const(AstExpr *e)
+{
+    if (!e)
+        return 0;
+    switch (e->kind) {
+    case AE_INT:
+    case AE_FLOAT:
+    case AE_CHAR:
+    case AE_BOOL:
+    case AE_SIZEOF:
+    case AE_ALIGNOF:
+        return 1;
+    case AE_CAST:
+        return em_cexpr_const(e->a);
+    case AE_UNARY:
+        if (e->op == AST_OP_INC || e->op == AST_OP_DEC)
+            return 0;
+        return em_cexpr_const(e->a);
+    case AE_BINARY:
+        return em_cexpr_const(e->a) && em_cexpr_const(e->b);
+    default:
+        return 0;
+    }
+}
+
 /* 表达式若求值为结构体（值或指针），返回其结构名并置 *is_ptr；否则空名 */
 
 /* 方法登记：顶层函数记录返回类型（供 slice 传播）；若首参为具名聚合接收者，
@@ -2915,24 +2964,126 @@ static void em_inline_items(EmitC *self, AstEnumItem *it)
     em_ch(self, '}');
 }
 
+/* 在类型树里找内联聚合**定义**节点（带字段/枚举符的 struct/union/enum），
+ * 沿 elem 链（指针/数组/托管指针）往下走；深度上限防环。 */
+static AstType *em_def_leaf(AstType *t, int depth)
+{
+    if (!t || depth > 8)
+        return 0;
+    if (t->kind == AT_STRUCT || t->kind == AT_UNION)
+        return t->fields ? t : 0;
+    if (t->kind == AT_ENUM)
+        return t->items ? t : 0;
+    if (t->kind == AT_PTR || t->kind == AT_ARRAY || t->kind == AT_SLICE
+        || t->kind == AT_MANAGED || t->kind == AT_WEAK || t->kind == AT_OWN
+        || t->kind == AT_SHARED)
+        return em_def_leaf(t->elem, depth + 1);
+    return 0;
+}
+
+static int em_share_find(EmitC *self, AstType *node)
+{
+    int i = 0;
+
+    if (!self)
+        return -1;
+    for (i = 0; i < self->n_sh; i++)
+        if (self->sh_node[i] == node)
+            return i;
+    return -1;
+}
+
+/* 记一条 typedef 用到了哪个内联定义节点：首次登记别名当 tag，重复出现
+ * 只加计数（cnt>1 才需要挂 tag，单个声明符的 typedef 照旧匿名发体）。 */
+static void em_share_note(EmitC *self, AstType *node, Str alias)
+{
+    int i = em_share_find(self, node);
+
+    if (i >= 0) {
+        self->sh_cnt[i]++;
+        return;
+    }
+    if (self->n_sh >= EMITC_MAX_NAMES)
+        return;
+    i = self->n_sh++;
+    self->sh_node[i] = node;
+    self->sh_tag[i] = alias;
+    self->sh_cnt[i] = 1;
+    self->sh_done[i] = 0;
+}
+
+/* 一个 unit 里所有 typedef 的共享定义节点先收集一遍（发射顺序同扫描顺序，
+ * 两趟长度必须一致，所以这里不能依赖发射期的任何状态）。 */
+static void em_share_scan(EmitC *self, AstUnit *u)
+{
+    AstDecl *d = 0;
+
+    if (!self || !u)
+        return;
+    for (d = u->decls; d; d = d->next) {
+        AstType *node = 0;
+
+        if (d->kind != AD_TYPEDEF)
+            continue;
+        node = em_def_leaf(d->type, 0);
+        if (node)
+            em_share_note(self, node, d->name);
+    }
+}
+
 static void em_record_type(EmitC *self, AstType *t)
 {
+    const char *kw = "enum";
+    int si = em_share_find(self, t);
+    /* `shared` 是 c6 的关键字（AT_SHARED），变量名不能叫它 */
+    int dup = si >= 0 && self->sh_cnt[si] > 1;
+
     if (t->kind == AT_STRUCT)
-        em_str(self, "struct");
+        kw = "struct";
     else if (t->kind == AT_UNION)
-        em_str(self, "union");
-    else
-        em_str(self, "enum");
+        kw = "union";
+    if (dup && self->sh_done[si]) {
+        /* 这个定义已经随前一个声明符发过体了：只引用 tag。再发一遍体就是
+           `redeclaration of enumerator 'E1'` / `redefinition of struct`
+           （tests/c/typedef_multi.c:12 的 `typedef enum { E1, E2 } Enum_A,
+           *Enum_P;`）。 */
+        em_str(self, kw);
+        em_ch(self, ' ');
+        em_ident(self, t->name.s.len > 0 ? t->name : self->sh_tag[si]);
+        return;
+    }
+    if (dup)
+        self->sh_done[si] = 1;
+    em_str(self, kw);
     if (t->name.s.len > 0) {
         em_ch(self, ' ');
         em_ident(self, t->name);
+    } else if (dup) {
+        /* 匿名定义被多个声明符共享：拿第一个别名当 tag 名，后面才有的引用 */
+        em_ch(self, ' ');
+        em_ident(self, self->sh_tag[si]);
     }
     if (t->kind == AT_ENUM) {
         if (t->items)
             em_inline_items(self, t->items);
+        else
+            /* 空 enum 在 C99 里不成立（`enum {}` 是语法错误）：补一个
+               不用的枚举符，对象仍是 4 字节整型。 */
+            em_str(self, " {\n    __c6_empty = 0\n}");
     } else {
         if (t->fields)
             em_inline_fields(self, t->fields);
+        else
+            /* 内联的 `struct {}` / `union {}`（内核 include/linux/
+               userfaultfd_k.h 的形状）在 C99 里没有零字节聚合：不补成员
+               就会发成一个**不完整类型**的 typedef
+               （`typedef struct empty_s;`），后面 `empty_s e;` 直接
+               unknown type name（tests/c/empty_agg_init.c:11）。
+               补 1 字节占位；c6 native 那边零字节对象本来就没有可写的
+               字节，初值/赋值都是空操作。
+               注意只有「内联定义」才补：顶层裸 `struct S;` 前向声明走
+               em_struct_decl，那里 fields==0 是合法的 incomplete。 */
+            em_str(self, " {\n    char __c6_empty;\n}");
     }
 }
 
@@ -2968,7 +3119,15 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         return;
     case AT_CHAR:
         em_quals(self, t->flags);
-        em_str(self, "char");
+        /* `unsigned char` 在这份 AST 里是 AT_CHAR + AST_TF_UNSIGNED（见
+           parse.c6 ps_typespec）。符号位不能丢：发成裸 `char` 后
+           `unsigned char c = 0xFF` 按 %u 打就是 4294967295，
+           `(unsigned char)0xFF == 255` 也变假
+           （tests/c/signed_load.c、unary_promote.c、const_usual_conv.c）。 */
+        if (t->flags & AST_TF_UNSIGNED)
+            em_str(self, "unsigned char");
+        else
+            em_str(self, "char");
         em_name_tail(self, name);
         return;
     case AT_INT:
@@ -3055,10 +3214,22 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
             em_ident(self, name);
         return;
     }
-    case AT_ARRAY:
-        em_type_decl(self, t->elem, name);
-        em_array_suffix(self, t);
+    case AT_ARRAY: {
+        /* 多维数组的下标后缀必须**外层在前**：AST 是
+           ARRAY(n0, ARRAY(n1, T))，n0 就是源码里第一个方括号
+           （`int a[2][3]` 的 2）。原来递归 `em_type_decl(elem)` 先发内层
+           后缀，发出来是 `a[3][2]`——形参 `int a[][2]` 变成 `a[2][]`
+           直接编不过（tests/c/realworld.c），`int a[n][m]` 变成 `a[m][n]`
+           则按下标算出错地址（tests/c/vla_param.c、vla_multi.c）。 */
+        AstType *base = t->elem;
+
+        while (base && base->kind == AT_ARRAY)
+            base = base->elem;
+        em_type_decl(self, base, name);
+        for (cur = t; cur && cur->kind == AT_ARRAY; cur = cur->elem)
+            em_array_suffix(self, cur);
         return;
+    }
     case AT_FUNC:
         em_type_decl(self, t->ret, em_empty());
         em_ch(self, ' ');
@@ -4046,6 +4217,19 @@ static void em_expr(EmitC *self, AstExpr *e)
     case AE_CALL: {
         AstExpr *cf = e->a;
         AstType *ct = 0;
+
+        /* `__builtin_constant_p(x)` 在发射期定值，不交给宿主编译器判：
+         * gcc -O1 看见 `int v = 8;` 就把 `__builtin_constant_p(v)` 折成 1，
+         * tests/c/const_builtin.c:47 的 `if (__builtin_constant_p(v)) return 5;`
+         * 于是返回 5 而不是 native 的 42（同一条宏还决定 ilog2 取哪个支）。
+         * native 是 c6c 自己按「token 里有没有普通变量」判的
+         * （c6c/src/parse_postfix.c6:2113），这里等价地按 AST 判。 */
+        if (cf && cf->kind == AE_IDENT && em_str_is(cf->name, "__builtin_constant_p")
+            && e->args && !e->args->next) {
+            /* 实参链的表头就是第一个实参本身（见 em_args_typed） */
+            em_ch(self, em_cexpr_const(e->args) ? '1' : '0');
+            return;
+        }
         /* 接口方法调用 s.m(...)：降级为 s.vt->m(s.obj, ...) */
         if (cf && cf->kind == AE_MEMBER && cf->name.s.len > 0) {
             AstType *rt = em_expr_type(self, cf->a);
@@ -6954,6 +7138,155 @@ static int em_type_dup_unit(AstUnit *cu, AstDecl *cd)
  *             所以必须排在 helper 之后。
  *   phase 2 = 两趟合一起发（保持原顺序，给不需要拆分的调用方）。
  * 去重：传 p 走跨 unit 集合（单文件模式），p=0 走同 unit 集合（逐文件模式）。 */
+/* ---- typedef 需要「数组元素是 tag 引用」时把定义提前 ---- */
+
+/* 找出「本 typedef 的数组元素是一个 tag 名字引用」（AT_NAMED 带 struct/union/
+ * enum 标签）。指针和切片不算——它们允许不完整类型。 */
+static AstType *em_array_tag_elem(AstType *t, int depth)
+{
+    AstType *e = 0;
+
+    if (!t || depth > 8)
+        return 0;
+    if (t->kind == AT_ARRAY) {
+        for (e = t->elem; e && e->kind == AT_ARRAY; e = e->elem)
+            ;
+        if (e && e->kind == AT_NAMED
+            && (e->tag_kind == AST_TAG_STRUCT || e->tag_kind == AST_TAG_UNION
+                || e->tag_kind == AST_TAG_ENUM) && e->name.s.len > 0)
+            return e;
+        return 0;
+    }
+    if (t->kind == AT_PTR || t->kind == AT_SLICE)
+        return 0;
+    if (t->kind == AT_STRUCT || t->kind == AT_UNION) {
+        AstField *f = 0;
+
+        for (f = t->fields; f; f = f->next) {
+            AstType *r = em_array_tag_elem(f->type, depth + 1);
+
+            if (r)
+                return r;
+        }
+    }
+    return 0;
+}
+
+static int em_tag_decl_kind(int tag_kind)
+{
+    if (tag_kind == AST_TAG_UNION)
+        return AD_UNION;
+    if (tag_kind == AST_TAG_ENUM)
+        return AD_ENUM;
+    return AD_STRUCT;
+}
+
+/* 同名且有体的聚合定义 decl */
+static AstDecl *em_tag_def_find(AstUnit *u, AstType *ref)
+{
+    AstDecl *d = 0;
+    int want = 0;
+
+    if (!u || !ref)
+        return 0;
+    want = em_tag_decl_kind(ref->tag_kind);
+    for (d = u->decls; d; d = d->next) {
+        if (d->kind != want || !em_str_eq(d->name, ref->name))
+            continue;
+        if (want == AD_ENUM ? d->items : d->fields)
+            return d;
+    }
+    return 0;
+}
+
+static int em_unit_typedef_named(AstUnit *u, Str name)
+{
+    AstDecl *d = 0;
+
+    for (d = u ? u->decls : 0; d; d = d->next)
+        if (d->kind == AD_TYPEDEF && em_str_eq(d->name, name))
+            return 1;
+    return 0;
+}
+
+static int em_type_named_refs_unit_typedef(AstUnit *u, AstType *t, int depth)
+{
+    AstField *f = 0;
+    AstParam *pa = 0;
+
+    if (!t || depth > 8)
+        return 0;
+    if (t->kind == AT_NAMED && em_unit_typedef_named(u, t->name))
+        return 1;
+    if (em_type_named_refs_unit_typedef(u, t->elem, depth + 1))
+        return 1;
+    if (em_type_named_refs_unit_typedef(u, t->ret, depth + 1))
+        return 1;
+    if (em_type_named_refs_unit_typedef(u, t->elems, depth + 1))
+        return 1;
+    for (f = t->fields; f; f = f->next)
+        if (em_type_named_refs_unit_typedef(u, f->type, depth + 1))
+            return 1;
+    for (pa = t->params; pa; pa = pa->next)
+        if (em_type_named_refs_unit_typedef(u, pa->type, depth + 1))
+            return 1;
+    return 0;
+}
+
+/* 要提前发的定义自己不能依赖本 unit 的 typedef：那些 typedef 是按 phase 0 的
+ * 顺序发的，把结构体插到某个 typedef 之前就可能引用到还没发的别名名。 */
+static int em_def_needs_typedefs(AstUnit *u, AstDecl *d)
+{
+    AstField *f = 0;
+
+    for (f = d->fields; f; f = f->next)
+        if (f->type && em_type_named_refs_unit_typedef(u, f->type, 0))
+            return 1;
+    return 0;
+}
+
+static int em_early_has(EmitC *self, AstDecl *d)
+{
+    int i = 0;
+
+    for (i = 0; i < self->n_td_early; i++)
+        if (self->td_early[i] == d)
+            return 1;
+    return 0;
+}
+
+static void em_early_add(EmitC *self, AstDecl *d)
+{
+    if (self->n_td_early >= EMITC_MAX_NAMES)
+        return;
+    self->td_early[self->n_td_early++] = d;
+}
+
+/* 发一条 typedef 前，若它的数组元素是还没发体的 tag，先把那个定义发掉。
+ *
+ * C99 要求数组元素类型完整（内核 include/linux/parser.h 的
+ * `typedef struct match_token match_table_t[]` 就靠"定义在前"这条源码顺序
+ * 成立）。而发射器把 phase 0（只发 typedef）整体排在 phase 1（发聚合定义）
+ * 之前——因为闭包签名等 helper 要先看到用户的 typedef 名——源码顺序被丢掉，
+ * 产物就成了「先 typedef 后定义」，gcc: array type has incomplete element
+ * type（tests/c/const_array_typedef_member.c:11）。 */
+static void em_typedef_needs_tag_def(EmitC *self, AstUnit *u, AstProgram *p,
+                                     AstDecl *d)
+{
+    AstType *ref = em_array_tag_elem(d->type, 0);
+    AstDecl *def = 0;
+
+    if (!ref)
+        return;
+    def = em_tag_def_find(u, ref);
+    if (!def || em_early_has(self, def) || em_def_needs_typedefs(u, def))
+        return;
+    if (p ? em_type_dup_program(p, u, def) : em_type_dup_unit(u, def))
+        return;
+    em_early_add(self, def);
+    em_type_def_decl(self, def);
+}
+
 static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p, int phase)
 {
     AstDecl *d = 0;
@@ -6962,6 +7295,11 @@ static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p, int phase)
         return;
     if (u->path.s.len > 0)
         self->file = u->path;
+    /* typedef 的 phase 是 0，聚合定义的 phase 是 1：共享定义节点必须在发
+     * typedef 之前就数好，否则第一个声明符不知道要挂 tag（phase 2 是两趟
+     * 合一起的调用方，同样先扫）。 */
+    if (phase != 1)
+        em_share_scan(self, u);
     for (d = u->decls; d; d = d->next) {
         if (d->kind != AD_TYPEDEF && d->kind != AD_STRUCT
             && d->kind != AD_UNION && d->kind != AD_ENUM)
@@ -6970,8 +7308,12 @@ static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p, int phase)
             continue;
         if (phase == 1 && d->kind == AD_TYPEDEF)
             continue;
+        if (phase == 1 && em_early_has(self, d))
+            continue;           /* 已经随某条 typedef 提前发过了 */
         if (p ? em_type_dup_program(p, u, d) : em_type_dup_unit(u, d))
             continue;
+        if (d->kind == AD_TYPEDEF)
+            em_typedef_needs_tag_def(self, u, p, d);
         em_type_def_decl(self, d);
     }
 }
@@ -7723,6 +8065,8 @@ static void em_pass_reset_extra(EmitC *x)
     x->n_td = 0;
     x->n_bd = 0;
     x->n_atd = 0;
+    x->n_sh = 0;
+    x->n_td_early = 0;
     x->n_bd_fn = 0;
     x->need_slice_rt = 0;
     x->need_err = 0;

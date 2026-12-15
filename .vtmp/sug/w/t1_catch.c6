@@ -1,6 +1,0 @@
-int!error fetch(int n) { if (n < 0) return err(1, "neg"); return n; }
-int main(void) {
-    int v = fetch(-1) catch (e) { (void)e; return -3; };
-    int w = fetch(5) catch () { return -4; };
-    return v + w;
-}

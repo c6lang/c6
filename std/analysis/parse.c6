@@ -447,6 +447,28 @@ static void *ps_alloc(Parser *self, int size)
     return self->arena->alloc(size, 8);
 }
 
+/* 把两段字面量正文接成一段（Arena 分配，随 AST 一起活）。
+ * C99 6.4.5p4 的相邻字符串字面量拼接要用它。 */
+static Str ps_str_join(Parser *self, Str a, Str b)
+{
+    Str out = { (char[:]){ 0, 0 } };
+    char *p = 0;
+    int n = a.s.len + b.s.len;
+
+    if (n <= 0)
+        return out;
+    p = (char *)ps_alloc(self, n + 1);
+    if (!p)
+        return a;
+    if (a.s.len > 0 && a.s.data)
+        memcpy(p, a.s.data, a.s.len);
+    if (b.s.len > 0 && b.s.data)
+        memcpy(p + a.s.len, b.s.data, b.s.len);
+    p[n] = 0;
+    out.s = (char[:]){ p, n };
+    return out;
+}
+
 static void *ps_palloc(Program *p, int size)
 {
     if (!p || !p->arena)
@@ -5018,7 +5040,11 @@ static AstExpr *ps_primary(Parser *self)
             AstExpr *inner = ps_comma_expr(self);
 
             ps_expect(self, ")");
-            if (inner)
+            /* 分组括号把源码 span 记在 text 上（保住 `1.5f`/`'a'` 的拼写）。
+               但 AE_STR / AE_FSTRING 的 text 是**字面量正文**，发射器直接按它
+               输出引号里的内容：拿 `("plain")` 的 span 覆盖，就发成了
+               `"(\"plain\")"`（tests/c/paren_string_init.c:16 的 rc 2）。 */
+            if (inner && inner->kind != AE_STR && inner->kind != AE_FSTRING)
                 inner->text = ps_span(self, start);
             return inner;
         }
@@ -5072,10 +5098,17 @@ static AstExpr *ps_primary(Parser *self)
         }
         e = self->b.e_str(tok_str_body(&self->tok));
         ps_adv(self);
-        while (self->tok.kind == TK_STR
-               || (self->tok.kind == TK_IDENT
-                   && ps_is_macro_name(self, self->tok.text)
-                   && lx_peek(&self->lx, 0).kind == TK_STR))
+        /* 相邻字符串字面量拼成一个（C99 6.4.5p4）。这里是**丢弃**后续字面量
+           的话，内核/用例里 `XSTR(A) "." XSTR(B)` 就只剩 `"2"`
+           （tests/c/c99_pp.c 的 version=2.7 少成 version=2）。 */
+        while (self->tok.kind == TK_STR) {
+            if (e)
+                e->text = ps_str_join(self, e->text, tok_str_body(&self->tok));
+            ps_adv(self);
+        }
+        while (self->tok.kind == TK_IDENT
+               && ps_is_macro_name(self, self->tok.text)
+               && lx_peek(&self->lx, 0).kind == TK_STR)
             ps_adv(self);
         return ps_expr_fin(self, e, l, c, start);
     }
@@ -7735,8 +7768,17 @@ static Program *ps_parse(Arena *a, Str path, Str src)
             AstDecl *ds = ps_typedef(self);
             AstDecl *d = ds;
 
-            for (; d; d = d->next)
+            /* ps_typedef 把一条 `typedef int A, B;` 发成 A->next=B 的链，
+               而 unit_add_decl 会把 d->next 清 0（它就是靠 next 串 unit 的
+               声明表）——必须先存住后继，否则第二个声明符连同它的
+               SYM 挂上的 AstDecl 一起掉，产物里就 `unknown type name 'B'`
+               （tests/c/typedef_multi.c:29）。 */
+            while (d) {
+                AstDecl *nx = d->next;
+
                 unit_add_decl(self->unit, d);
+                d = nx;
+            }
             self->gparams = saveg;
             continue;
         }

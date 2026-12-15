@@ -1,9 +1,0 @@
-/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/vec.c:79:5: error: unknown type name ‘T’
-   79 |     T *data;
-      |     ^
-/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/vec.c:92:5: error: unknown type name ‘T’
-   92 |     T *data;
-      |     ^
-/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/vec.c:102:5: error: unknown type name ‘f64’
-  102 |     f64 *data;
-      |     ^~~

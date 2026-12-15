@@ -1,6 +1,0 @@
-import std.text.str;
-struct Foo { int x; };
-int main(void) {
-    std.text.str.Foo f;
-    return 0;
-}

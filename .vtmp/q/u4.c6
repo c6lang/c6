@@ -1,6 +1,0 @@
-module tu.other;
-typedef struct Point { int x; int y; } Point;
-int main(void) {
-    tu.other.Point p = { 4, 6 };
-    return p.x;
-}
