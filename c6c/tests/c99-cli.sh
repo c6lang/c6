@@ -799,6 +799,307 @@ else
     bad "不产生 .o" "$left"
 fi
 
+# ---- 15. 门槛 0：旧后端自己的「静默错值/产物编不过」逐条钉住 ----
+# 语料口径（c6c/tests/c/*.c 是 C 源文件，直接喂两个后端）：同一段 C，
+# native = `c6c f.c -o bin`，新后端 = `c6c99 --emit-c99 --single-c
+# --c99-runtime=inline -o out.c f.c` 再 strict cc；判据 = 严格编译通过
+# 且运行 stdout + 退出码与 native 一致。这里带的是最小自足样本（不依赖
+# 语料文件，语料增删不会让本用例漂移），每条对应一次修复。
+gate_case() {
+    name=$1
+    f="$W/g_$name.c"
+    cat >"$f"
+    "$C6C" -o "$W/bin/${name}_nat" "$f" >"$W/g_$name.nat.cb" 2>&1
+    if [ $? != 0 ]; then
+        bad "门槛0 $name native 编译" "$(head -1 "$W/g_$name.nat.cb")"
+        return
+    fi
+    "$W/bin/${name}_nat" >"$W/g_$name.nat.out" 2>&1
+    nrc=$?
+    "$C6C99" --emit-c99 --single-c --c99-runtime=inline -o "$W/g_$name.99.c" "$f" \
+        >"$W/g_$name.em.out" 2>"$W/g_$name.em.err"
+    rc=$?
+    if [ "$rc" != 0 ] || [ ! -s "$W/g_$name.99.c" ]; then
+        bad "门槛0 $name 发射" "rc=$rc $(head -1 "$W/g_$name.em.err")"
+        return
+    fi
+    if ! strict_cc "$W/bin/${name}_99" "$W/g_$name.99.c"; then
+        bad "门槛0 $name 产物严格 cc 编不过" "$(head -2 "$W/cc.err")"
+        return
+    fi
+    "$W/bin/${name}_99" >"$W/g_$name.99.out" 2>&1
+    crc=$?
+    if [ "$crc" = "$nrc" ] && cmp -s "$W/g_$name.99.out" "$W/g_$name.nat.out"; then
+        ok "门槛0 $name 严格编译+运行与 native 一致（rc=$crc：$(tr '\n' '|' < "$W/g_$name.99.out")）"
+    else
+        bad "门槛0 $name 静默错值" \
+            "c99=$crc:$(head -1 "$W/g_$name.99.out") native=$nrc:$(head -1 "$W/g_$name.nat.out")"
+    fi
+}
+
+# signed_load：int8/int16 槽加载必须按符号扩展，unsigned char 槽必须发成
+# unsigned char（以前一律发 char，%u 打出 4294967295）
+gate_case gate_char <<'EOF'
+#include <stdio.h>
+signed char g_c = -3;
+short g_s = -2;
+int g_i = -1;
+unsigned char g_uc = 0xFF;
+unsigned short g_us = 0xFFFF;
+unsigned int g_ui = 0xFFFFFFFFu;
+int main(void)
+{
+    printf("globals %d %d %d %u %u %u\n", g_c, g_s, g_i, g_uc, g_us, g_ui);
+    return 0;
+}
+EOF
+
+# unary_promote + const_usual_conv：整型提升与窄整型的符号性（signed char
+# 槽以前被发成 char/unsigned，比较、乘法和 sizeof(+c) 全走错支）。混符号
+# 比较不进样本——gcc 对 `int < unsigned` 本身就给 -Wsign-compare，那不是
+# 发射器的错，别让严格门禁替我们背锅。
+gate_case gate_conv <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    signed char sc = -1;
+    unsigned char uc = 200;
+    int wide = 0;
+    if (sc < uc)
+        wide += 1;
+    if (uc * 2 == 400)
+        wide += 2;
+    if ((int)sizeof(+sc) == 4 && (int)sizeof(+uc) == 4)
+        wide += 4;
+    printf("conv %d\n", wide);
+    return 0;
+}
+EOF
+
+# vla_param / vla_multi / realworld：二维/三维数组形参的维度顺序必须按源码
+# 顺序发（以前 a[m][n] 发成 a[n][m]、a[][3] 发成 a[3][]），VLA 直通不许砍
+gate_case gate_vla2d <<'EOF'
+#include <stdio.h>
+static int fill(int m, int n, int a[m][n])
+{
+    int i = 0;
+    int j = 0;
+    for (i = 0; i < m; i++)
+        for (j = 0; j < n; j++)
+            a[i][j] = i * 10 + j;
+    return a[1][2];
+}
+int main(void)
+{
+    int m = 3;
+    int n = 4;
+    int b[m][n];
+    int r = 0;
+    r = fill(m, n, b);
+    printf("vla %d %d %d\n", r, b[2][3], b[0][1]);
+    return 0;
+}
+EOF
+
+gate_case gate_multidim <<'EOF'
+#include <stdio.h>
+static int colsum(int rows, int a[][3], int col)
+{
+    int i = 0;
+    int s = 0;
+    for (i = 0; i < rows; i++)
+        s += a[i][col];
+    return s;
+}
+static int cube(int x[2][2][2])
+{
+    return x[0][1][0] + x[1][0][1];
+}
+int main(void)
+{
+    static int g[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } };
+    static int c[2][2][2] = { { { 1, 2 }, { 3, 4 } }, { { 5, 6 }, { 7, 8 } } };
+    printf("md %d %d\n", colsum(2, g, 1), cube(c));
+    return 0;
+}
+EOF
+
+# typedef_multi：一条 typedef 多个声明符（含数组/指针声明符、匿名聚合共享
+# 定义体只发一次）
+gate_case gate_typedefs <<'EOF'
+#include <stdio.h>
+typedef int A, B;
+typedef struct {
+    int i;
+} Rec_Type, *Rec_Pointer;
+typedef int Scalar, Arr2[2];
+typedef enum { E1, E2 } Enum_A, *Enum_P;
+int main(void)
+{
+    typedef unsigned long ULong, *ULongP;
+    A a = 5;
+    B b = 6;
+    Rec_Type r = { 7 };
+    Rec_Pointer rp = &r;
+    Arr2 arr = { 8, 9 };
+    Scalar s = 10;
+    Enum_A e = E2;
+    Enum_P ep = &e;
+    ULong u = 11;
+    ULongP up = &u;
+    printf("td %d %d %d %d %d %d %d %lu\n",
+           a, b, r.i, rp->i, arr[1], e, *ep, *up);
+    if (s != 10)
+        return 1;
+    return 0;
+}
+EOF
+
+# empty_agg_init：`typedef struct {} X;` 不能发成不完整类型，`= {}` 要成立
+gate_case gate_empty_agg <<'EOF'
+#include <stdio.h>
+typedef struct {} empty_s;
+struct Holder {
+    int v;
+    empty_s e;
+};
+empty_s ge = {};
+struct Holder gh = { 7, {} };
+int main(void)
+{
+    empty_s le = {};
+    empty_s le2 = le;
+    struct Holder lh = { 3, le2 };
+    printf("ea %d %d\n", gh.v, lh.v);
+    (void)ge;
+    (void)le;
+    (void)le2;
+    return 0;
+}
+EOF
+
+# paren_string_init + 相邻字符串拼接：初始化里的 ("x")/(("x")) 和 "a" "b"
+# 不能丢内容（以前 ps_span 把整段括号文本盖进 AE_STR）
+gate_case gate_parenstr <<'EOF'
+#include <stdio.h>
+struct nmiaction {
+    int (*handler)(unsigned int);
+    const char *name;
+};
+#define REG(fn, n) { (fn), (n), }
+static int handler(unsigned int cmd)
+{
+    return (int)cmd;
+}
+static struct nmiaction act = REG(handler, "smp_stop");
+static const char *direct = ("plain");
+static const char *nested = (("nested"));
+int main(void)
+{
+    if (act.handler(7) != 7)
+        return 1;
+    printf("ps %s %s %s\n", act.name, direct, nested);
+    return 0;
+}
+EOF
+
+gate_case gate_strcat <<'EOF'
+#include <stdio.h>
+#define NAME_PREFIX "c6-"
+#define NAME_SUB "emitter"
+int main(void)
+{
+    const char *full = "read" "able" "-c99";
+    printf("sc %s %s\n", NAME_PREFIX NAME_SUB, full);
+    return 0;
+}
+EOF
+
+# c99-semantics：#undef 前用过的宏必须展开（以前阶段一提前把 defined 置 0，
+# 整个文件的 CHK 都原样进产物 → 链接期 undefined reference）
+gate_case gate_ppundef <<'EOF'
+#include <stdio.h>
+#define CHK(x) do { if (!(x)) return 1000 + (x); } while (0)
+#define TWICE(x) ((x) + (x))
+static int f(void)
+{
+    CHK(TWICE(2) == 4);
+    CHK(TWICE(3) == 6);
+    return 42;
+}
+#undef CHK
+static int g(void)
+{
+    return TWICE(5);
+}
+#define CHK(x) ((x) + 1)
+static int h(void)
+{
+    return CHK(1);
+}
+int main(void)
+{
+    printf("pp %d %d %d\n", f(), g(), h());
+    return 0;
+}
+EOF
+
+# c99_pp：__STDC__/__STDC_VERSION__ 要有预定义（口径同 native 的
+# BUILTIN_DEFS），`#if defined(__STDC__) && __STDC_VERSION__ >= 199901L` 为真
+gate_case gate_ppstdc <<'EOF'
+#include <stdio.h>
+#if defined(__STDC__) && __STDC_VERSION__ >= 199901L
+#define HAVE_C99 1
+#else
+#define HAVE_C99 0
+#endif
+int main(void)
+{
+    printf("c99=%d\n", HAVE_C99);
+    return 0;
+}
+EOF
+
+# const_builtin：__builtin_constant_p 由发射期按常量性定值，不能交给宿主
+# 编译器判（gcc -O2 看见 `int v = 8;` 就把 __builtin_constant_p(v) 折成 1）。
+# 实参 v 折叠后不再被引用，所以样本另外把 v 打出来（否则严格编译报
+# unused-variable）。
+gate_case gate_constp <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int v = 8;
+    printf("cp %d %d %d\n",
+           __builtin_constant_p(16) ? 100 : 42,
+           __builtin_constant_p(v) ? 100 : 42, v);
+    return 0;
+}
+EOF
+
+# const_array_typedef_member：typedef 的数组元素是 tag 引用时定义必须提前
+# （内核 parser.h 的 `typedef struct match_token match_table_t[]`）。
+# 样本里不写 `const struct mt *p = &g[1]`：发射器现在会丢指针目标的 const
+# （语料那条在 -w 口径下看不出来），严格编译会撞 -Wdiscarded-qualifiers，
+# 那是另一批要还的债，不该混进这条次序用例里。
+gate_case gate_arrtag <<'EOF'
+#include <stdio.h>
+struct mt {
+    int token;
+    int pattern;
+};
+typedef struct mt table_t[];
+const table_t g = { { 1, 10 }, { 2, 20 } };
+static int peek(const table_t t, int i)
+{
+    return t[i].pattern;
+}
+int main(void)
+{
+    printf("at %d %d\n", g[1].token, peek(g, 0));
+    return 0;
+}
+EOF
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0

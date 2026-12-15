@@ -1,6 +1,0 @@
-import tu.module;
-
-int main(void) {
-    tu.module.Point p = { 4, 6 };
-    return p.x;
-}

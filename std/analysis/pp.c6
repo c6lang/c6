@@ -150,6 +150,10 @@ struct PpTok {
     PpMacro *macro;              /* 产出该 token 的宏；0=源码原样 */
     PpHide *hide;                /* 隐藏集（防递归） */
     Str text;
+    /* 进扁平 token 流时的序号（宏定义位置序用；0=合成/未打点）。
+     * 放在末尾：本文件大量 PpTok 是按位置写的聚合初始化，插在中间会让
+     * 最后一个成员错位。 */
+    int seq;
 };
 
 struct PpMacro {
@@ -167,6 +171,8 @@ struct PpMacro {
     int def_file;
     int def_line;
     int def_col;
+    int def_seq;                 /* 定义生效的 token 序号（0=一开始就有） */
+    int undef_seq;               /* 失效的 token 序号（0=到文件末尾仍有效） */
     int nloc;
     Str loc[PP_MAX_LOCALS];
     int defined;                 /* 0=已 #undef 或旧定义 */
@@ -240,6 +246,7 @@ struct Pp {
     int file_once[PP_MAX_FILES];
     PpMacro *macros;
     int nmacros;
+    int seq;                     /* 已进扁平流的源 token 数（宏定义位置序的钟） */
     int nerr;
     int errl[PP_ERR_CAP];
     int errc[PP_ERR_CAP];
@@ -819,10 +826,75 @@ static PpMacro *pp_macro_define(Pp *pp, Str name, int kind, int def_file,
     m->def_file = def_file;
     m->def_line = def_line;
     m->def_col = def_col;
+    /* 生效区间 [def_seq, undef_seq)：def_seq 取「下一个要进扁平流的 token
+     * 序号」，所以定义行之后、同一条物理行里的用法也算已生效。重定义时把
+     * 旧版的右端点收到本版的左端点，两版区间不重叠。 */
+    m->def_seq = pp->seq + 1;
+    if (old && old->undef_seq <= 0)
+        old->undef_seq = m->def_seq;
     return m;
 }
 
+/* 位置序的宏查找：只认「在该 token 之前定义、且当时还没被 #undef」的那一版。
+ * 两阶段流水线里阶段一先把整个文件的指令读完，宏表停在**文件末尾**的状态，
+ * 于是 `#define CHK … / CHK(...) / #undef CHK` 中间的用法一个都不展开
+ * （tests/c/c99-semantics.c:41 的 CHK 原样进了产物 → 链接期 undefined
+ * reference）。seq<=0 的是合成 token（宏体内部、角色宏重放），退回
+ * 「当前定义」口径，行为与改动前一致。 */
+static PpMacro *pp_macro_find_at(Pp *pp, Str name, int seq)
+{
+    PpMacro *m = 0;
+    PpMacro *best = 0;
+
+    if (!pp)
+        return 0;
+    if (seq <= 0)
+        return pp_macro_find(pp, name);
+    for (m = pp->macros; m; m = m->next) {
+        if (!pp_streq(m->name, name))
+            continue;
+        if (m->def_seq > seq)
+            continue;
+        if (m->undef_seq > 0 && seq >= m->undef_seq)
+            continue;
+        if (!best || m->def_seq > best->def_seq)
+            best = m;
+    }
+    return best;
+}
+
 /* ================= 虚拟文件表 ================= */
+
+/* 预定义一个对象宏，体就是一个 token。
+ *
+ * native 后端在 c6c/src/main.c6 的 BUILTIN_DEFS + `-std=` 里给了
+ * `__STDC__`/`__STDC_HOSTED__`/`__STDC_VERSION__`（默认 199901L），所以
+ * `#if defined(__STDC__) && __STDC_VERSION__ >= 199901L` 在它那里为真；
+ * 新前端以前一条都不给，未知标识符按 0 处理 → 这条判据恒假
+ * （tests/c/c99_pp.c 的 `c99=1` 变成 `c99=0`）。def_seq 取 1，等价于
+ * 「从第一个 token 起就在」，#undef 之后自动失效。 */
+static void pp_predefine(Pp *pp, const char *name, const char *text, int kind)
+{
+    PpMacro *m = 0;
+    PpTok *t = 0;
+    Str nm = { (char[:]){ (char *)name, (int)strlen(name) } };
+    Str tx = { (char[:]){ (char *)text, (int)strlen(text) } };
+
+    if (!pp || pp->oom)
+        return;
+    m = pp_macro_define(pp, nm, PP_M_OBJECT, 0, 0, 0);
+    if (!m)
+        return;
+    t = (PpTok *)pp_alloc(pp, (int)sizeof(PpTok), 8);
+    if (!t)
+        return;
+    memset(t, 0, sizeof(PpTok));
+    t->kind = kind;
+    t->text = tx;
+    m->body = t;
+    m->nbody = 1;
+    m->def_seq = 1;
+}
 
 void pp_files_init(PpFiles *self, PpFile *buf, int cap)
 {
@@ -2599,7 +2671,7 @@ static void pp_run_stack(Pp *pp, PpStack *st, PpTokBuf *out, int emit)
                 pp_out_tok(pp, out, emit, &z);
                 continue;
             }
-            m = pp_macro_find(pp, t.text);
+            m = pp_macro_find_at(pp, t.text, t.seq);
             if (m && !pp_hide_has(t.hide, m)) {
                 int maxexp = pp->opts.max_expansions > 0
                                  ? pp->opts.max_expansions
@@ -3023,8 +3095,10 @@ static void pp_do_directive(Pp *pp, PpTok *hash_tok, PpTok *d, int dn,
             } else {
                 PpMacro *m = pp_macro_find(pp, d[1].text);
 
-                if (m)
+                if (m) {
                     m->defined = 0;
+                    m->undef_seq = pp->seq + 1;
+                }
             }
         }
         return;
@@ -3240,6 +3314,10 @@ static void pp_process_file(Pp *pp, int file_id, PpTokBuf *out)
 
             c.file = cur_fid;
             c.line = t->line + line_adj;
+            /* 位置序的钟：只有「进扁平流的源 token」推它。宏定义的
+             * def_seq/undef_seq 取的是同一把钟的读数，两者可比才有
+             * 「先定义后用、用完 #undef」的正确语义。 */
+            c.seq = ++pp->seq;
             if (pp_tok_is(t, "{"))
                 brace_depth++;
             else if (pp_tok_is(t, "}") && brace_depth > 0)
@@ -3296,6 +3374,10 @@ PpResult *pp_expand(Arena *a, Str path, Str src, PpOpts *opts, PpFiles *files)
                 pp_reg_add(&pp, files->v[i].name, files->v[i].content);
         }
     }
+    /* 标准符合性宏先预定义，再读文件（口径同 native 的 BUILTIN_DEFS） */
+    pp_predefine(&pp, "__STDC__", "1", PT_NUM);
+    pp_predefine(&pp, "__STDC_HOSTED__", "1", PT_NUM);
+    pp_predefine(&pp, "__STDC_VERSION__", "199901L", PT_NUM);
     pp_tb_init(&flat);
     pp_process_file(&pp, 0, &flat);
     pp_stk_init(&st);

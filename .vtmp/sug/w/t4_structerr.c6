@@ -1,3 +1,0 @@
-struct P { int x, y; };
-struct P!error mk(int ok) { if (!ok) return err(8, "no"); return { 3, 4 }; }
-int main(void) { return 0; }
