@@ -2997,24 +2997,26 @@ static void em_params(EmitC *self, AstParam *p, int variadic)
 
 /* ---- 表达式：字面量与转义 ---- */
 
-static void em_esc_byte(EmitC *self, unsigned char c)
+static void em_esc_byte(EmitC *self, int c)
 {
-    if (c == '"' || c == '\\') {
+    unsigned char u = (unsigned char)c;
+
+    if (u == '"' || u == '\\') {
         em_ch(self, '\\');
-        em_ch(self, (char)c);
-    } else if (c == '\n') {
+        em_ch(self, (char)u);
+    } else if (u == '\n') {
         em_str(self, "\\n");
-    } else if (c == '\r') {
+    } else if (u == '\r') {
         em_str(self, "\\r");
-    } else if (c == '\t') {
+    } else if (u == '\t') {
         em_str(self, "\\t");
-    } else if (c >= 32 && c < 127) {
-        em_ch(self, (char)c);
+    } else if (u >= 32 && u < 127) {
+        em_ch(self, (char)u);
     } else {
         em_ch(self, '\\');
-        em_ch(self, (char)('0' + ((c >> 6) & 7)));
-        em_ch(self, (char)('0' + ((c >> 3) & 7)));
-        em_ch(self, (char)('0' + (c & 7)));
+        em_ch(self, (char)('0' + ((u >> 6) & 7)));
+        em_ch(self, (char)('0' + ((u >> 3) & 7)));
+        em_ch(self, (char)('0' + (u & 7)));
     }
 }
 
@@ -3465,30 +3467,6 @@ static void em_tuple_compound(EmitC *self, AstType *t, AstExpr *args)
     em_init_braces_typed(self, args, t);
 }
 
-/* 把 f-string 原始文本片段解码成 C 字符串字面量：处理转义与 {{ / }}。 */
-static void em_esc_byte(EmitC *self, int c)
-{
-    unsigned char u = (unsigned char)c;
-
-    if (u == '"' || u == '\\') {
-        em_ch(self, '\\');
-        em_ch(self, (char)u);
-    } else if (u == '\n') {
-        em_str(self, "\\n");
-    } else if (u == '\r') {
-        em_str(self, "\\r");
-    } else if (u == '\t') {
-        em_str(self, "\\t");
-    } else if (u >= 32 && u < 127) {
-        em_ch(self, (char)u);
-    } else {
-        em_ch(self, '\\');
-        em_ch(self, (char)('0' + ((u >> 6) & 7)));
-        em_ch(self, (char)('0' + ((u >> 3) & 7)));
-        em_ch(self, (char)('0' + (u & 7)));
-    }
-}
-
 static int em_hex_digit(int c)
 {
     if (c >= '0' && c <= '9')
@@ -3500,6 +3478,7 @@ static int em_hex_digit(int c)
     return -1;
 }
 
+/* 把 f-string 原始文本片段解码成 C 字符串字面量：处理转义与 {{ / }}。 */
 static void em_fstr_text_lit(EmitC *self, Str raw)
 {
     int i = 0;

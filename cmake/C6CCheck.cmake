@@ -118,7 +118,7 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env}
           "${C6C_BIN}" -I "${C6C_ROOT}" -o "${C6C_STDUB}" ${_C6C_STDUB_SRCS}
   DEPENDS ${_C6C_STDUB_SRCS}
-  COMMENT "c6c: 用 c6c 编出完整 stdub（c6c/build/stdub，16 类 UB 检查）"
+  COMMENT "c6c: 用 c6c 编出完整 stdub（c6c/build/stdub，27 类 UB 检查）"
   VERBATIM)
 add_custom_target(stdub ALL DEPENDS "${C6C_STDUB}")
 add_dependencies(stdub c6c)
@@ -158,7 +158,7 @@ set_target_properties(c6c99 PROPERTIES ADDITIONAL_CLEAN_FILES "${C6C_C99}")
 c6c_target(ubcli ENV C6C=${C6C_BIN} STDUB=${C6C_STDUB} DEPENDS stdub
   COMMAND ./tests/ub-check.sh)
 # 完整 UB 引擎回归（tests/ub-complete.sh）：不设 C6_STDUB，验证 c6c --ub 通过
-# <c6c 同目录>/stdub 找到完整 stdub，覆盖 16 类检查、两档置信度、抑制注释、
+# <c6c 同目录>/stdub 找到完整 stdub，覆盖 27 类检查、两档置信度、抑制注释、
 # -q/-W/-S/-n、退出码、目录递归、不落 .o，以及与直接跑 stdub 的结果对照。
 c6c_target(ubcli-complete ENV C6C=${C6C_BIN} DEPENDS stdub
   COMMAND ./tests/ub-complete.sh)
