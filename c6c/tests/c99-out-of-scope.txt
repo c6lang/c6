@@ -8,3 +8,113 @@
 # 从清单里拿掉的条件：对应特性实现之后这条自然就 PASS 了（脚本会在 -v 下
 # 提示"清单里这条已经过了，可以删掉"）。
 00046 匿名成员是 C11 特性（6.7.2.1p13）；卡点在同构匿名聚合共用 type id 导致成员名串扰：`struct { struct {int d;}; struct {int e;}; }` 里 e 的偏移取成 0
+
+# ===========================================================================
+# 第二张表：C99 **文本后端**（`--emit-c` / `--emit-c99`）的能力账 —— 阶段 F 门槛 3
+# ===========================================================================
+#
+# 引用位置：docs/design/c99-legacy-removal.md §6.5 门槛 3（:349）与门槛 4（:350）。
+# 顺带记两处引用漂移：该文档 §8 只有三个坑（:374-378），**没有「坑 4」**，三笔旧后端
+# 账在门槛 4 那一条里；`native-only.txt` 的真实路径是 `c6c/tests/c/native-only.txt`。
+#
+# 两个消费者共用本文件，互不误伤：
+#   * 上面那张表（数字键）归 tests/c99-suite.sh，它只匹配 `^<数字名> `；本节的键
+#     一律非数字 ⇒ 对 c99suite 零影响（实测：加完本节记分板一字未动，
+#     149 通过 / 超出口径 1 / 闸门绿）。
+#   * 本节归 tests/c99-diff.sh，键是 tests/c/*.c 的**文件名**。读不读本文件由
+#     `EMIT_READ_OOS` 决定（取值处 tests/emit-backend.inc：无条件默认 0，ast 分支覆盖成
+#     1；c99-diff.sh 引用处再写 `${EMIT_READ_OOS:-0}` 兜底 —— CI 用 dash 跑且 `set -u`，
+#     「脚本已改、inc 未跟上」的窗口会让裸引用直接死在 `parameter not set`）。
+#     legacy 分支 `oos` 恒为空串 ⇒ 连清单文件都不 open，判定与输出与没有这张表时
+#     逐字节相同（c99test 是 CI 必过门禁：一致 103 / 不一致 0 / 跳过 1）。
+#     命中 ⇒ 计入 `跳过`，不计入 `不一致`；清单路径可用 `OOS=` 覆盖（同 c99-suite.sh）。
+#
+# 收条目的唯一口径（门槛 3 + 门槛 4）：
+#   旧后端（`c6c --emit-c`）在**同一把尺子**（native vs 文本后端：stdout + 退出码）上
+#   也过不了 ⇒ 这条不该挡「删除旧后端」⇒ 才许写生效行；
+#   旧后端能过 ⇒ 是新后端真缺口 ⇒ **一律只许写在注释里**，红着等批次补齐。
+#   定性必须先跑三向对拍（native / 旧后端产物 / 新后端产物各跑一遍），**不能拿文档里的
+#   说法当结论**——本轮 `invlpg`、`ltr_clflush`、`async` 三条就是这么被实测翻掉的。
+# 每条若登记，必须带三件事：为什么做不到 / 旧后端同样不行 还是 新后端缺口 / 归属批次
+# （批次号 = docs/design/c99-emitc-parity.md「建议的补齐顺序」1–10）。
+#
+# **本表目前生效行：0 条。** ast 分支红的 11 条，旧后端在同一把尺子上全部能过 ⇒
+# 按口径一条都不许登记（逐条见文末名单）。这张表现在的作用是把「不支持 / 待补齐」
+# 显式化，不是给门禁静音。
+
+# --- 计数口径（以 c99-diff.sh 现状为准，本任务不改） ---
+# `native-only.txt` 的 6 条在**两个分支**里都是整条排除、连 `跳过` 都不计，所以可比集
+# 103 本来就已经把它们剔掉了；`跳过` 只装 compile-only 那 1 条。门槛 1 原文写的
+# 「`跳过 == 7`」（6 排除 + 1 compile-only）把「排除」与「跳过」混成了一个数，
+# 该表述已由 monitor 修掉（提交 3a0aa01）。
+
+# --- 门槛 4 的三笔账（全部**只记账、不进生效行**，每笔带实测） ---
+# ① `__thread`（踩空 `%fs`）
+#    旧后端同样做不到：文本后端还没发"构造函数里设 %fs 基址"那条，跑起来踩空
+#    （`native-only.txt:4-5`）。用例 `tls_atomic` 已在那份里整条排除
+#    ⇒ **本文件不重复登记**，只在此钉一笔「删除后仍然只有 native 支持」。
+# ② 用户内联汇编整族 —— **不是「设计上不支持」，是反向账**
+#    `invlpg` 三向对拍（2026-12-16 实测于本 worktree，中间产物全落 /tmp，仓库无残留）：
+#      native   `c6c c6c/tests/c/invlpg.c -o n`                    ⇒ rc=0，stdout `ok=7`
+#      旧后端   `c6c --emit-c invlpg.c -o old.c` ⇒ rc=0；gcc 编 old.c 再跑 ⇒ **rc=0，`ok=7`**
+#               产物里 `grep -c 'invlpg (%0)'` = **0**：用户 asm **整段被丢弃**，
+#               `s_c6c_invlpg_compile_only` 函数体一条指令都没发；产物那 13 处 `__asm__`
+#               全是 c6c 自带运行时 blob（`s___c6_atomic_*` / `s___c6_co_*` / `s___c6_th_spawn`），
+#               与用户 asm 无关。
+#      新后端   `c6c99 --emit-c99 --single-c invlpg.c`              ⇒ **rc=1**，`em_todo("AS_ASM")`，**无产物**
+#    ⇒ 在同一把尺子（stdout + rc）上**旧后端是过的**，按本表口径**不许登记**（撤销本任务
+#      早前一版误登记的两条生效行）。真相必须留下：旧后端过的方式是**静默丢弃用户 asm**，
+#      新后端是**显式报错** —— 属「新后端更诚实」的**反向账**，结掉它靠**补 asm 发射能力**。
+#      用例自身的判据写在文件头（「该函数不执行（特权指令），但必须编出 `0f 01 /7`」），
+#      两个文本后端都不满足，只有 native 满足 ⇒ 归 native 侧覆盖（tests/run.sh / ctest-c6c）。
+#    `ltr_clflush` 同族，两个 asm 块（`ltr %w0`、`clflush %0`）：native rc=0 `ok=9`；
+#      旧后端 rc=0 **`ok=9`（能过）**，但 `grep -c 'ltr %w0'`、`grep -c 'clflush %0'` 都是 0
+#      （只剩 `s_c6c_load_tr` / `s_c6c_clflush` 两个空壳）；新后端 rc=1（`有 2 处未支持构造`，无产物）
+#      ⇒ 同样不登记，同样是反向账。
+#    归属：**parity 现有批次 1–10 未排「用户 asm 发射」**（批次 6 只为线程 trampoline 发
+#      c6c 自己的 asm，不实现用户 `__asm__` 块）⇒ 记为**待排批次**，批次条目由 monitor 补进
+#      `docs/design/c99-emitc-parity.md`（本任务不碰 docs/**）。补齐后 `native-only.txt`
+#      那 5 行与这两笔同时了结。
+# ③ `async` / `await`
+#    实测旧后端**能过**：`c6c --emit-c tests/async.c6` rc=0，产物里 `__c6_co_` 命中 421 行
+#    （22 个去重符号，含 `s___c6_co_new2` / `s___c6_co_await2`）与 3 参任务体，宿主 gcc 编过、
+#    跑 rc=0 ⇒ 旧后端能过 ⇒ 新后端真缺口，**不登记**；批次 6。
+#    `docs/design/c6c-async-state-machine-design.md:358-359`「`--emit-c` 遇 async body 直接
+#    rc=1」是状态机改造期的过时口径，**已由 monitor 提交 3a0aa01 改掉**。
+
+# --- docs/reference/c99-backend.md:219-224「仍未支持」逐项（2026-12-16 实测旧后端） ---
+# 右列是旧后端 `c6c --emit-c` 对 `tests/*.c6` 的实测结论。「旧后端能过」= 新后端真缺口，
+# 按口径只写注释、不进生效行。c6 扩展在 `c6c/tests/c/*.c` 语料里没有对应文件名，
+# 写成生效行只会变成将来撞名的哑雷，所以本节**一条生效行都没有**。
+#  1 函数模板 `|T|`                 旧后端能过（generic_fn legacy rc=0）⇒ 新后端缺口（新 parse 即拒）；批次 4（generic_fn 只改善报错，函数模板单态化是新工作量）
+#  2 嵌套/依赖型复杂泛型与泛型函数   旧后端能过（generic / generic_fn legacy 均 rc=0）⇒ 新后端缺口；批次 4
+#  3 `async`/`await`                旧后端能过（见上面门槛 4③）⇒ 新后端缺口；批次 6
+#  4 迭代器 `foreach`               旧后端能过（foreach / foreach_iter legacy 均 rc=0）⇒ 新后端缺口；批次 7（foreach.c6 的 async 部分还要批次 6）
+#  5 结构体内联方法                 旧后端能过（method legacy rc=0）⇒ 新后端缺口；批次 4
+#  6 `@T`/GC（含托管捕获闭包）       旧后端能过（gc legacy rc=0，发 `__c6_gc_new`）⇒ 新后端缺口；批次 5
+#  7 变参/可失败/嵌套闭包           旧后端能过（closure legacy rc=0）⇒ 新后端缺口；批次 4（va_arg）/ 批次 8
+#  8 嵌套元组类型 `((int,int),int)`  旧后端能过（tests/tuple.c6 里就有 `((int, int), int) pack(...)`，legacy rc=0）⇒ 新后端缺口；批次 4
+#  9 元组元素是数组（`u[0][1]`）      旧后端**同样不行**，且卡在**前端**而非后端：`(int[2], int) u` 直接报 `'tuple' element cannot be an array type` ⇒ 两后端一致的语言层限制，不是删除造成的缺口；批次：无（要动的是语言层，不是 emitc）
+# 10 `t.__c6_t0` 直接成员名          旧后端**同样不行**：报 `结构体没有成员 '__c6_t1'`；tests/tuple.c6:4 已写明 `__c6_t0`/`__c6_t1` 是实现细节 ⇒ 两后端一致（用户不该依赖的名字）；批次：无
+# 11 `try`/`catch` 在 `for` 头等非表达式位置 探针未能定论：旧后端先撞上 `'catch' body must end with 'return', 'err()' or 'goto'`（探针的 catch 体本身不合法），够不到「非表达式位置」这条判据 ⇒ **不登记**，等有正经用例再判；批次 3（`catch (e)` 带括号绑定同根）
+# 12 `test` 块默认不输出            旧后端能过（产物含 `s_c6test_*` + `__c6c_test_run`）⇒ 新后端缺口；批次 9
+# 13 `#define` 不进生成 C           两后端一致（都靠预处理展开，`--emit-c` 产物里都不发 `#define`）⇒ 不是缺口，是口径
+# 14 不生成每模块 `.h`              两后端一致（`--emit-c` 都不产 .h，头归 `-emit-header`）⇒ 不是缺口，是口径
+# 15 `__thread` 与另 5 条 asm 用例    `tls_atomic` / btc_bitops / cmpxchg16b / mmio_readasm / xadd_btsimm / xchg_matching 已在 `native-only.txt:4-12` 整条排除 ⇒ **本文件一律不重复登记**，只在上面 ①② 各记一笔账
+
+# --- 本轮 ast 分支仍然红着的 11 条：**新后端真缺口，一条都不许搬进生效行** ---
+# （2026-12-16，`C6_EMIT_BACKEND=ast C6C=$PWD/build/c6c C6C99=build/c6c99 sh tests/c99-diff.sh`
+#   的不一致项；legacy 全部能过 ⇒ 按口径全是新后端缺口，红着等补齐）
+#   cleanup_attr          `__attribute__((cleanup(...)))` 出现在 for 初始化，新前端不认（§6.4 parse 段）——纯 C 子集，属门槛 1
+#   complex               `double _Complex` 编过了但跑出 rc 3 vs 0——`_Complex` 语义错，门槛 0 之后残留的值错类
+#   generic_array_decay   数组→指针退化非简单形态，`发射失败：有 6 处未支持构造`（§6.4 emit 段）——门槛 1
+#   glob_addr_paren       同上（1 处）——门槛 1
+#   invlpg                `AS_ASM` em_todo，rc=1 且**无产物**；旧后端靠**丢弃**用户 asm 恰好跑对（`ok=7`）⇒ 反向账，见门槛 4②，不登记
+#   is_constexpr          `__is_constexpr()` 惯用法跑出 rc 9 vs 42——常量表达式语义，值错类
+#   ltr_clflush           同 invlpg（2 处未支持：`ltr %w0` / `clflush %0`），旧后端 rc=0 `ok=9` ⇒ 反向账，不登记
+#   packed_size           packed/aligned 的 `sizeof`，6 处未支持——门槛 1
+#   ternary_npc           `_Generic` + 三元类型合并（不完整数组指针补全），3 处未支持——门槛 1
+#   typeof_func           `typeof`（函数型），`AT_TYPEOF` em_todo——emit 缺口（§5.2 的 62 处 em_todo 清单）
+#   typeof_qualifier      `typeof` 带限定符，5 处未支持——同上
+# 把它们塞进生效行 = 把「纯 C 子集没补齐」静音，那正是门槛 1 要挡的事；
+# 真要结掉它们，走批次，不走登记表。
