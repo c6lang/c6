@@ -15,7 +15,6 @@
 
 static FILE *C99_OUT;       /* 最终文件 */
 static FILE *C99_FNOUT;     /* 函数体的暂存流（前向声明要写在所有函数体之前） */
-static int C99_MODE;
 
 #define C99_FN_MAX 8192
 static char C99_FNNAME[C99_FN_MAX][192];
@@ -36,8 +35,11 @@ static u32 C99_NEXT;
  * （DR_OFF/DR_TGT/NDR + dr_reloc_add/dr_reloc_drop_range）：native .o 与
  * LLVM 后端也消费它，不能住在发射器里。 */
 
-static void c99_set_mode(void) { C99_MODE = 1; }
-static int c99_mode(void) { return C99_MODE; }
+/* 模式开关本身搬到 c6c/src/emitmode.c6：前端与其它后端一律经 emit_mode() 的
+ * EM_C99 位问话，不再认识 c99.c6 里的符号。这两个函数是旧后端自己的入口与
+ * 视图（入口由 main.c6 的 `--emit-c` 调用），删 c99.c6 时随本体一起走。 */
+static void c99_set_mode(void) { emit_mode_set_c99(); }
+static int c99_mode(void) { return (emit_mode() & EM_C99) != 0; }
 
 /* 同一符号在多个模块/TU 里会被重复发射（native 后端按名字 intern、后写
  * 覆盖先写，所以不重复）。C99 后端若照单全发，gcc 会报一堆 redefinition。
@@ -163,7 +165,7 @@ static void c99_ext_add_sym(u32 sym)
     char nm[192] = {0};
     u32 i = 0;
 
-    if (!C99_MODE || env_llvm_wasm() || !C6C_OBJ_OUT)
+    if (!c99_mode() || env_llvm_wasm() || !C6C_OBJ_OUT)
         return;
     if (sym >= X64.nsym || !X64.sym[sym].name || X64.sym[sym].is_data)
         return;
@@ -221,7 +223,7 @@ static const char *c99_fn_qual(u32 func_sym)
 {
     const char *on = NULL;
 
-    if (!C99_MODE || env_llvm_wasm() || !C6C_OBJ_OUT)
+    if (!c99_mode() || env_llvm_wasm() || !C6C_OBJ_OUT)
         return "";
     if (func_sym >= X64.nsym || !X64.sym[func_sym].is_static)
         return "";
@@ -235,7 +237,7 @@ static void c99_emit_ext_protos(FILE *f)
 {
     u32 i = 0;
 
-    if (!C99_MODE || env_llvm_wasm() || !C6C_OBJ_OUT)
+    if (!c99_mode() || env_llvm_wasm() || !C6C_OBJ_OUT)
         return;
     for (i = 0; i < C99_NEXT; i++) {
         const char *nm = C99_EXT_NAME[i];

@@ -678,7 +678,7 @@ static void gen_stmt(void)
                     irfn_push(&FN, IR_COPY, IRT_U8, raddr, v, 0, 0, rsz);
                     v = raddr;
                 }
-                if (!C99_MODE && ty_is_agg(CUR_RET_TY) && ty_size(CUR_RET_TY)
+                if (!(emit_mode() & EM_C99) && ty_is_agg(CUR_RET_TY) && ty_size(CUR_RET_TY)
                     && !ty_is_agg(rty)) {
                     /* `return err(...)`：本函数按聚合返回，调用方那边仍会照
                      * native 的约定把返回值当**对象地址**整块搬。这里给一块
@@ -691,7 +691,7 @@ static void gen_stmt(void)
                               X64_SLOT(frame_slots_for(rsz2)));
                     v = rv2;
                 }
-                if (C99_MODE && CUR_SRET_ON
+                if ((emit_mode() & EM_C99) && CUR_SRET_ON
                     && (ty_is_agg(CUR_RET_TY) || ty_is_wide(CUR_RET_TY))
                     && ty_size(CUR_RET_TY) && !ty_is_agg(rty) && !ty_is_wide(rty)) {
                     /* C99 后端的 `return err(...)`：结果缓冲是**调用方**给的

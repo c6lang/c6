@@ -817,7 +817,7 @@ static int CUR_SRET_ON;
 /* 聚合按值返回走"调用者给槽"那套约定吗？ */
 static int agg_ret_abi(u32 fty, u32 rty)
 {
-    if (!C99_MODE)
+    if (!(emit_mode() & EM_C99))
         return 0;               /* native / LLVM 后端保持各自的既有约定 */
     if (!rty || (!ty_is_agg(rty) && !ty_is_wide(rty)) || ty_size(rty) == 0)
         return 0;

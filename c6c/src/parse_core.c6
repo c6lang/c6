@@ -36,7 +36,7 @@ static int pa_rt_def_deferred(void);
 static void pa_emit_fn(IrFn *f, u32 func_sym)
 {
     ir_optimize(f);
-    if (C99_MODE) {
+    if (emit_mode() & EM_C99) {
         /* 让 C99 后端知道数据段 VA 区间：kpool 里指向数据段的常量要翻成
          * `D + off`（native 后端镜像就映射在 0x400000，不需要翻）。 */
         c99_set_data_range((u64)ELF_BASE_VA + (u64)ELF_HDR, (u64)DATA_IMG.n);
