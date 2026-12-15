@@ -220,6 +220,20 @@ struct EmitC {
     Str td_name[EMITC_MAX_NAMES];
     AstType *td_type[EMITC_MAX_NAMES];
     int n_td;
+    /* c6 §3.7「tag 名直接作类型名」：扫描期收集源码里裸用的 tag 名，发射期
+     * 为它们补 `typedef struct X X;`；n_atd 记录已经发过 typedef 的名字，
+     * 用于「源码显式 typedef」与「补的自动 typedef」之间双向去重。 */
+    Str bd_name[EMITC_MAX_NAMES]; /* 裸名需求：AT_NAMED 无关键字的类型名 */
+    int n_bd;
+    Str atd_name[EMITC_MAX_NAMES];/* 已发射 typedef 的聚合 tag 名 */
+    int n_atd;
+    /* 扫描期：每个函数体（AD_FUNC / AE_FN_LIT 的 body）覆盖的 bd_name 区间，
+     * 局部聚合定义只在本体内真有裸名用时才补块作用域 typedef（避免
+     * -Wunused-local-typedefs）。 */
+    AstStmt *bd_fn_body[EMITC_MAX_NAMES];
+    int bd_fn_lo[EMITC_MAX_NAMES];
+    int bd_fn_hi[EMITC_MAX_NAMES];
+    int n_bd_fn;
     Str meth[EMITC_MAX_NAMES];    /* 扫描期：被当作 `x.m()` 调用的方法名集合 */
     int n_meth;
     Str plain[EMITC_MAX_NAMES];   /* 扫描期：被当作 `f()` 调用的普通名集合 */
@@ -1130,6 +1144,140 @@ static AstType *em_typedef_find(EmitC *self, Str name)
     return 0;
 }
 
+/* ---- c6 裸 tag 名 -> 自动 typedef（grammar.md §3.7：struct/union/enum 皆可）---- */
+
+static void em_type_decl(EmitC *self, AstType *t, Str name);
+static void em_decl_marker(EmitC *self, AstDecl *d);
+static void em_enum_typedef_after(EmitC *self, AstDecl *d);
+
+/* 扫描期登记：`Point *p`、`Point p;`、`(Point *)0`、`sizeof(Point)` 这些位置
+ * 的 AT_NAMED 没有关键字（tag_kind=NONE），发射时要保证 C 侧有同名 typedef。 */
+static void em_bare_demand(EmitC *self, Str name)
+{
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return;
+    em_name_set_add(self->bd_name, &self->n_bd, name);
+}
+
+/* 该 tag 名是否需要补自动 typedef：源码裸用过、没有同名显式 typedef、还没发过 */
+static int em_tag_needs_typedef(EmitC *self, Str name)
+{
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return 0;
+    if (!em_name_in(self->bd_name, self->n_bd, name))
+        return 0;
+    if (em_typedef_find(self, name))
+        return 0;
+    if (em_name_in(self->atd_name, self->n_atd, name))
+        return 0;
+    return 1;
+}
+
+/* 登记一个函数体（AD_FUNC/AE_FN_LIT 的 body）在 bd_name 里覆盖的区间 */
+static void em_bd_fn_add(EmitC *self, AstStmt *body, int lo, int hi)
+{
+    int i = 0;
+
+    if (!self || !body)
+        return;
+    for (i = 0; i < self->n_bd_fn; i++) {
+        if (self->bd_fn_body[i] != body)
+            continue;
+        if (lo < self->bd_fn_lo[i])
+            self->bd_fn_lo[i] = lo;
+        if (hi > self->bd_fn_hi[i])
+            self->bd_fn_hi[i] = hi;
+        return;
+    }
+    if (self->n_bd_fn < EMITC_MAX_NAMES) {
+        self->bd_fn_body[self->n_bd_fn] = body;
+        self->bd_fn_lo[self->n_bd_fn] = lo;
+        self->bd_fn_hi[self->n_bd_fn] = hi;
+        self->n_bd_fn++;
+    }
+}
+
+/* 当前函数体内是否裸用过该 tag 名（局部聚合只在本体内需要时补 typedef） */
+static int em_body_bare_demand(EmitC *self, Str name)
+{
+    int i = 0;
+    int j = 0;
+    AstStmt *b = self ? self->cur_body : 0;
+
+    if (!b)
+        return 0;
+    for (i = 0; i < self->n_bd_fn; i++) {
+        if (self->bd_fn_body[i] != b)
+            continue;
+        for (j = self->bd_fn_lo[i]; j < self->bd_fn_hi[i]; j++)
+            if (em_str_eq(self->bd_name[j], name))
+                return 1;
+        return 0;
+    }
+    /* 找不到对应函数体（例如闭包体外层没登记）：退回全 TU 需求判定 */
+    return em_name_in(self->bd_name, self->n_bd, name);
+}
+
+static void em_typedef_emitted(EmitC *self, Str name)
+{
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return;
+    em_name_set_add(self->atd_name, &self->n_atd, name);
+}
+
+/* 发一行 `typedef struct/union/enum X X;`（tag_kind 用 AST_TAG_* 常量） */
+static void em_tag_typedef_line(EmitC *self, Str name, int tag_kind)
+{
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return;
+    em_str(self, "typedef ");
+    if (tag_kind == AST_TAG_UNION)
+        em_str(self, "union ");
+    else if (tag_kind == AST_TAG_ENUM)
+        em_str(self, "enum ");
+    else
+        em_str(self, "struct ");
+    em_ident(self, name);
+    em_ch(self, ' ');
+    em_ident(self, name);
+    em_str(self, ";\n");
+    em_typedef_emitted(self, name);
+}
+
+/* `typedef struct Circle Circle;` 这类「恒等聚合 typedef」：目标是无关键字同名
+ * tag。用来把源码显式 typedef 与补的自动 typedef 对消，只发一次。 */
+static int em_typedef_is_agg_identity(AstDecl *d)
+{
+    AstType *t = 0;
+
+    if (!d || d->kind != AD_TYPEDEF || d->name.s.len <= 0)
+        return 0;
+    t = d->type;
+    if (!t || t->kind != AT_NAMED)
+        return 0;
+    if (t->tag_kind != AST_TAG_STRUCT && t->tag_kind != AST_TAG_UNION
+        && t->tag_kind != AST_TAG_ENUM)
+        return 0;
+    return t->name.s.len > 0 && em_str_eq(t->name, d->name);
+}
+
+/* typedef 声明的统一发射：自动 typedef 已经覆盖同名 tag 时跳过显式那条，
+ * 否则照常发并登记（后面聚合定义处就不再补，避免 C99 重复 typedef 违例）。 */
+static void em_typedef_decl(EmitC *self, AstDecl *d, int marker)
+{
+    int identity = em_typedef_is_agg_identity(d);
+
+    if (identity && em_name_in(self->atd_name, self->n_atd, d->name))
+        return;
+    if (marker)
+        em_decl_marker(self, d);
+    em_str(self, "typedef ");
+    em_type_decl(self, d->type, d->name);
+    em_str(self, ";\n");
+    if (identity)
+        em_typedef_emitted(self, d->name);
+}
+
 /* ---- 接口与闭包的表（扫描期登记，发射期查询） ---- */
 
 static void em_iface_add(EmitC *self, Str name, AstDecl *d)
@@ -1704,6 +1852,10 @@ static void em_scan_type(EmitC *self, AstType *t)
             em_scan_type(self, st);
             return;
         }
+        /* 无关键字的 AT_NAMED：源码里把 tag 名当类型名裸用（§3.7），
+         * 先记下需求，发射期据此给聚合定义补同名 typedef。 */
+        if (t->tag_kind == AST_TAG_NONE)
+            em_bare_demand(self, t->name);
     }
     switch (t->kind) {
     case AT_SLICE:
@@ -1880,7 +2032,14 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
     em_scan_expr(self, e->args);
     em_scan_expr(self, e->next);
     em_scan_params(self, e->params);
-    em_scan_stmt(self, e->body);
+    if (e->kind == AE_FN_LIT && e->body) {
+        int lo = self->n_bd;
+
+        em_scan_stmt(self, e->body);
+        em_bd_fn_add(self, e->body, lo, self->n_bd);
+    } else {
+        em_scan_stmt(self, e->body);
+    }
     for (p = e->parts; p; p = p->next)
         em_scan_expr(self, p->expr);
 }
@@ -1927,7 +2086,14 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
         em_typedef_add(self, d->name, d->type);
     em_scan_type(self, d->type);
     em_scan_expr(self, d->init);
-    em_scan_stmt(self, d->body);
+    if (d->kind == AD_FUNC && d->body) {
+        int lo = self->n_bd;
+
+        em_scan_stmt(self, d->body);
+        em_bd_fn_add(self, d->body, lo, self->n_bd);
+    } else {
+        em_scan_stmt(self, d->body);
+    }
     em_scan_params(self, d->params);
     em_scan_fields(self, d->fields);
     em_scan_items(self, d->items);
@@ -4935,10 +5101,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
         em_str(self, ";\n");
         return;
     case AD_TYPEDEF:
-        em_decl_marker(self, d);
-        em_str(self, "typedef ");
-        em_type_decl(self, d->type, d->name);
-        em_str(self, ";\n");
+        em_typedef_decl(self, d, 1);
         return;
     case AD_STRUCT:
     case AD_UNION:
@@ -4958,8 +5121,8 @@ static void em_top_decl(EmitC *self, AstDecl *d)
             em_ident(self, d->name);
         em_inline_items(self, d->items);
         em_str(self, ";\n");
+        em_enum_typedef_after(self, d);
         return;
-    case AD_INTERFACE:
         em_decl_marker(self, d);
         em_todo(self, "AD_INTERFACE", d->line);
         em_ch(self, '\n');
@@ -4987,6 +5150,18 @@ static void em_decl_stmt(EmitC *self, AstStmt *s)
 {
     AstDecl *d = 0;
 
+    if (!s->decls) {
+        /* 解析器把块作用域的 `struct/union/enum T {...};` 定义吞掉，只留下
+         * 空 AS_DECL（AST 里是 `(decl)`，定义体既不在 decl 里也不在类型里）。
+         * 照原样发会得到 `struct Q q = ...;` 这种引用未定义聚合的错误 C，
+         * 所以显式 em_todo，让 CLI 拒绝产出。凑巧的裸 `;` 走 AS_EMPTY，
+         * 不会落到这里。 */
+        em_indent(self);
+        em_todo(self, "block-scope aggregate definition (dropped by parser)",
+                s->line);
+        em_str(self, ";\n");
+        return;
+    }
     for (d = s->decls; d; d = d->next) {
         if (d->kind == AD_VAR && d->init)
             em_hoist_expr(self, d->init);
@@ -4995,10 +5170,19 @@ static void em_decl_stmt(EmitC *self, AstStmt *s)
             em_var_decl(self, d);
             em_str(self, ";\n");
         } else if (d->kind == AD_TYPEDEF) {
-            em_str(self, "typedef ");
-            em_type_decl(self, d->type, d->name);
-            em_str(self, ";\n");
+            em_typedef_decl(self, d, 0);
         } else if (d->kind == AD_STRUCT || d->kind == AD_UNION) {
+            /* 局部聚合 tag 同样能裸用；块作用域 typedef 放在定义前（成员
+             * 自引用要用裸名）。只在本函数体真有裸名用时才补，否则
+             * -Wunused-local-typedefs 会把 -Werror 打红。 */
+            if (d->name.s.len > 0 && !d->gparams
+                && em_tag_needs_typedef(self, d->name)
+                && em_body_bare_demand(self, d->name)) {
+                em_tag_typedef_line(self, d->name,
+                                    d->kind == AD_UNION ? AST_TAG_UNION
+                                                        : AST_TAG_STRUCT);
+                em_indent(self);
+            }
             em_struct_decl(self, d);
         } else if (d->kind == AD_ENUM) {
             em_str(self, "enum ");
@@ -5006,6 +5190,9 @@ static void em_decl_stmt(EmitC *self, AstStmt *s)
                 em_ident(self, d->name);
             em_inline_items(self, d->items);
             em_str(self, ";\n");
+            if (d->name.s.len > 0 && em_tag_needs_typedef(self, d->name)
+                && em_body_bare_demand(self, d->name))
+                em_tag_typedef_line(self, d->name, AST_TAG_ENUM);
         } else if (d->kind == AD_EMPTY) {
             em_str(self, ";\n");
         } else {
@@ -6459,16 +6646,56 @@ static void em_iface_vt_types(EmitC *self)
     em_ch(self, '\n');
 }
 
+/* 顶层聚合 tag 的自动 typedef：c6 源里 `struct X {...};` 之后 X 本身是类型名
+ * （grammar §3.7，struct/union/enum 三种 tag 都算）。生成的 C 里 X 必须是
+ * typedef 名，否则原型/成员里的裸名 `X *p` 编不过。struct/union 的 typedef
+ * 必须先于定义发（成员自引用 `Node *next` 要用裸名），所以这里在所有类型
+ * 定义之前统一预置；enum 不能前向声明，它的 typedef 在定义之后补
+ * （em_enum_typedef_after）。源码已有同名显式 typedef 的跳过，避免 C99 重复
+ * typedef 约束违例。 */
+static void em_tag_typedefs(EmitC *self, AstDecl *ds)
+{
+    AstDecl *d = 0;
+    int n = 0;
+
+    if (!self)
+        return;
+    for (d = ds; d; d = d->next) {
+        int k = 0;
+
+        if (d->kind != AD_STRUCT && d->kind != AD_UNION)
+            continue;
+        if (d->name.s.len <= 0 || d->gparams)
+            continue;
+        if (!em_tag_needs_typedef(self, d->name))
+            continue;
+        k = d->kind == AD_UNION ? AST_TAG_UNION : AST_TAG_STRUCT;
+        em_tag_typedef_line(self, d->name, k);
+        n++;
+    }
+    if (n > 0)
+        em_ch(self, '\n');
+}
+
+/* enum 定义之后补 typedef（C99 不允许裸 `enum E;` 前向声明）。 */
+static void em_enum_typedef_after(EmitC *self, AstDecl *d)
+{
+    if (!self || !d || d->kind != AD_ENUM)
+        return;
+    if (d->name.s.len <= 0 || d->gparams)
+        return;
+    if (!em_tag_needs_typedef(self, d->name))
+        return;
+    em_tag_typedef_line(self, d->name, AST_TAG_ENUM);
+}
+
 static void em_type_def_decl(EmitC *self, AstDecl *d)
 {
     if (!self || !d)
         return;
     switch (d->kind) {
     case AD_TYPEDEF:
-        em_decl_marker(self, d);
-        em_str(self, "typedef ");
-        em_type_decl(self, d->type, d->name);
-        em_str(self, ";\n");
+        em_typedef_decl(self, d, 1);
         return;
     case AD_STRUCT:
     case AD_UNION:
@@ -6488,6 +6715,7 @@ static void em_type_def_decl(EmitC *self, AstDecl *d)
             em_ident(self, d->name);
         em_inline_items(self, d->items);
         em_str(self, ";\n");
+        em_enum_typedef_after(self, d);
         return;
     default:
         return;
@@ -7189,6 +7417,7 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     em_tuple_defs(self);
     em_gen_defs(self);
     em_iface_typedefs(self);
+    em_tag_typedefs(self, u->decls);
     em_type_defs_unit(self, u, 0);
     em_iface_vt_types(self);
     em_clos_types(self);
@@ -7224,6 +7453,8 @@ static void em_program_all(EmitC *self, AstProgram *p)
     em_gen_defs(self);
     em_iface_typedefs(self);
     for (u = p->units; u; u = u->next)
+        em_tag_typedefs(self, u->decls);
+    for (u = p->units; u; u = u->next)
         em_type_defs_unit(self, u, p);
     em_iface_vt_types(self);
     em_clos_types(self);
@@ -7246,6 +7477,9 @@ static void em_pass_reset_extra(EmitC *x)
     x->n_tuples = 0;
     x->n_st = 0;
     x->n_td = 0;
+    x->n_bd = 0;
+    x->n_atd = 0;
+    x->n_bd_fn = 0;
     x->need_slice_rt = 0;
     x->need_err = 0;
     x->need_fstr = 0;

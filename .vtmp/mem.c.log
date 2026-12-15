@@ -1,0 +1,268 @@
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:66:5: error: unknown type name ‘u8’
+   66 |     u8 *base;
+      |     ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:67:5: error: unknown type name ‘u8’
+   67 |     u8 *cur;
+      |     ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:68:5: error: unknown type name ‘u8’
+   68 |     u8 *end;
+      |     ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:73:19: error: unknown type name ‘usize’
+   73 | int32_t is_pow2_u(usize v);
+      |                   ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:99:33: error: unknown type name ‘usize’
+   99 | void copy(void *dst, void *src, usize n, usize size);
+      |                                 ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:99:42: error: unknown type name ‘usize’
+   99 | void copy(void *dst, void *src, usize n, usize size);
+      |                                          ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:101:41: error: unknown type name ‘usize’
+  101 | void copy_overlap(void *dst, void *src, usize n, usize size);
+      |                                         ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:101:50: error: unknown type name ‘usize’
+  101 | void copy_overlap(void *dst, void *src, usize n, usize size);
+      |                                                  ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:103:31: error: unknown type name ‘usize’
+  103 | void fill(void *dst, void *v, usize n, usize size);
+      |                               ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:103:40: error: unknown type name ‘usize’
+  103 | void fill(void *dst, void *v, usize n, usize size);
+      |                                        ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:105:22: error: unknown type name ‘usize’
+  105 | void zero(void *dst, usize n, usize size);
+      |                      ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:105:31: error: unknown type name ‘usize’
+  105 | void zero(void *dst, usize n, usize size);
+      |                               ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:107:35: error: unknown type name ‘usize’
+  107 | int32_t byte_eq(void *a, void *b, usize size);
+      |                                   ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:109:29: error: unknown type name ‘usize’
+  109 | void swap(void *a, void *b, usize size);
+      |                             ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:111:29: error: unknown type name ‘usize’
+  111 | void reverse_bytes(void *a, usize n, usize size);
+      |                             ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:111:38: error: unknown type name ‘usize’
+  111 | void reverse_bytes(void *a, usize n, usize size);
+      |                                      ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:113:22: error: unknown type name ‘usize’
+  113 | void rotate(void *a, usize count, usize mid, usize size);
+      |                      ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:113:35: error: unknown type name ‘usize’
+  113 | void rotate(void *a, usize count, usize mid, usize size);
+      |                                   ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:113:46: error: unknown type name ‘usize’
+  113 | void rotate(void *a, usize count, usize mid, usize size);
+      |                                              ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:115:1: error: unknown type name ‘usize’
+  115 | usize align_up(usize v, usize align);
+      | ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:115:16: error: unknown type name ‘usize’
+  115 | usize align_up(usize v, usize align);
+      |                ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:115:25: error: unknown type name ‘usize’
+  115 | usize align_up(usize v, usize align);
+      |                         ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:117:1: error: unknown type name ‘usize’
+  117 | usize align_down(usize v, usize align);
+      | ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:117:18: error: unknown type name ‘usize’
+  117 | usize align_down(usize v, usize align);
+      |                  ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:117:27: error: unknown type name ‘usize’
+  117 | usize align_down(usize v, usize align);
+      |                           ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:119:29: error: unknown type name ‘usize’
+  119 | int32_t is_aligned(void *p, usize align);
+      |                             ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:126:19: error: unknown type name ‘usize’
+  126 | int32_t is_pow2_u(usize v)
+      |                   ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c: In function ‘arena_make’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:138:15: error: ‘u8’ undeclared (first use in this function)
+  138 |     a.base = (u8 *)buf;
+      |               ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:138:15: note: each undeclared identifier is reported only once for each function it appears in
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:138:19: error: expected expression before ‘)’ token
+  138 |     a.base = (u8 *)buf;
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:139:18: error: expected expression before ‘)’ token
+  139 |     a.cur = (u8 *)buf;
+      |                  ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:140:18: error: expected expression before ‘)’ token
+  140 |     a.end = (u8 *)buf + (n > 0 ? (usize)n : 0u);
+      |                  ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c: In function ‘Arena_alloc’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:178:5: error: unknown type name ‘usize’
+  178 |     usize a = align > 0 ? (usize)align : 1u;
+      |     ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:178:28: error: ‘usize’ undeclared (first use in this function); did you mean ‘size’?
+  178 |     usize a = align > 0 ? (usize)align : 1u;
+      |                            ^~~~~
+      |                            size
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:178:34: error: expected ‘:’ before ‘align’
+  178 |     usize a = align > 0 ? (usize)align : 1u;
+      |                                  ^~~~~
+      |                                  :
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:179:10: error: expected ‘;’ before ‘start’
+  179 |     usize start = 0u;
+      |          ^~~~~~
+      |          ;
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:180:5: error: unknown type name ‘u8’
+  180 |     u8 *np = 0;
+      |     ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:181:10: error: implicit declaration of function ‘is_pow2_u’ [-Werror=implicit-function-declaration]
+  181 |     if (!is_pow2_u(a)) {
+      |          ^~~~~~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:184:5: error: ‘start’ undeclared (first use in this function)
+  184 |     start = (usize)self->cur;
+      |     ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:184:20: error: expected ‘;’ before ‘self’
+  184 |     start = (usize)self->cur;
+      |                    ^~~~
+      |                    ;
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:185:11: error: ‘u8’ undeclared (first use in this function)
+  185 |     np = (u8 *)((start + a - 1u) & ~(a - 1u));
+      |           ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:185:15: error: expected expression before ‘)’ token
+  185 |     np = (u8 *)((start + a - 1u) & ~(a - 1u));
+      |               ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:186:74: error: expected ‘)’ before ‘size’
+  186 |     if ((size < 0 || np > self->end) || (usize)(self->end - np) < (usize)size) {
+      |        ~                                                                 ^~~~
+      |                                                                          )
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:189:29: error: expected ‘;’ before ‘size’
+  189 |     self->cur = np + (usize)size;
+      |                             ^~~~
+      |                             ;
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c: In function ‘alloc_array’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:199:5: error: unknown type name ‘usize’
+  199 |     usize total = 0u;
+      |     ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:200:5: error: unknown type name ‘usize’
+  200 |     usize a = size > 0 ? (usize)size : 1u;
+      |     ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:200:27: error: ‘usize’ undeclared (first use in this function); did you mean ‘size’?
+  200 |     usize a = size > 0 ? (usize)size : 1u;
+      |                           ^~~~~
+      |                           size
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:200:33: error: expected ‘:’ before ‘size’
+  200 |     usize a = size > 0 ? (usize)size : 1u;
+      |                                 ^~~~
+      |                                 :
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:204:24: error: expected ‘;’ before ‘n’
+  204 |     total = a * (usize)n;
+      |                        ^
+      |                        ;
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:205:15: error: comparison of integer expressions of different signedness: ‘int’ and ‘unsigned int’ [-Werror=sign-compare]
+  205 |     if (total > 0x7fffffffu) {
+      |               ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c: In function ‘Arena_alloc_copy’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:233:5: error: unknown type name ‘usize’
+  233 |     usize n = 0;
+      |     ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:239:11: error: comparison of integer expressions of different signedness: ‘int’ and ‘unsigned int’ [-Werror=sign-compare]
+  239 |     if (n > 0x7fffffffu) {
+      |           ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c: In function ‘alloc_new’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:257:23: error: ‘usize’ undeclared (first use in this function); did you mean ‘size’?
+  257 |     return calloc(1, (usize)size);
+      |                       ^~~~~
+      |                       size
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:257:29: error: expected ‘)’ before ‘size’
+  257 |     return calloc(1, (usize)size);
+      |                  ~          ^~~~
+      |                             )
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c: In function ‘alloc_new_array’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:268:20: error: ‘usize’ undeclared (first use in this function); did you mean ‘size’?
+  268 |     return calloc((usize)n, (usize)size);
+      |                    ^~~~~
+      |                    size
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:268:26: error: expected ‘)’ before ‘n’
+  268 |     return calloc((usize)n, (usize)size);
+      |                  ~       ^
+      |                          )
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:268:12: error: too few arguments to function ‘calloc’
+  268 |     return calloc((usize)n, (usize)size);
+      |            ^~~~~~
+In file included from /media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:2:
+/usr/include/stdlib.h:675:14: note: declared here
+  675 | extern void *calloc (size_t __nmemb, size_t __size)
+      |              ^~~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c: At top level:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:281:33: error: unknown type name ‘usize’
+  281 | void copy(void *dst, void *src, usize n, usize size)
+      |                                 ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:281:42: error: unknown type name ‘usize’
+  281 | void copy(void *dst, void *src, usize n, usize size)
+      |                                          ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:291:41: error: unknown type name ‘usize’
+  291 | void copy_overlap(void *dst, void *src, usize n, usize size)
+      |                                         ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:291:50: error: unknown type name ‘usize’
+  291 | void copy_overlap(void *dst, void *src, usize n, usize size)
+      |                                                  ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:301:31: error: unknown type name ‘usize’
+  301 | void fill(void *dst, void *v, usize n, usize size)
+      |                               ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:301:40: error: unknown type name ‘usize’
+  301 | void fill(void *dst, void *v, usize n, usize size)
+      |                                        ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:317:22: error: unknown type name ‘usize’
+  317 | void zero(void *dst, usize n, usize size)
+      |                      ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:317:31: error: unknown type name ‘usize’
+  317 | void zero(void *dst, usize n, usize size)
+      |                               ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:328:35: error: unknown type name ‘usize’
+  328 | int32_t byte_eq(void *a, void *b, usize size)
+      |                                   ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:337:29: error: unknown type name ‘usize’
+  337 | void swap(void *a, void *b, usize size)
+      |                             ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:364:29: error: unknown type name ‘usize’
+  364 | void reverse_bytes(void *a, usize n, usize size)
+      |                             ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:364:38: error: unknown type name ‘usize’
+  364 | void reverse_bytes(void *a, usize n, usize size)
+      |                                      ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:377:22: error: unknown type name ‘usize’
+  377 | void rotate(void *a, usize count, usize mid, usize size)
+      |                      ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:377:35: error: unknown type name ‘usize’
+  377 | void rotate(void *a, usize count, usize mid, usize size)
+      |                                   ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:377:46: error: unknown type name ‘usize’
+  377 | void rotate(void *a, usize count, usize mid, usize size)
+      |                                              ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:392:1: error: unknown type name ‘usize’
+  392 | usize align_up(usize v, usize align)
+      | ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:392:16: error: unknown type name ‘usize’
+  392 | usize align_up(usize v, usize align)
+      |                ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:392:25: error: unknown type name ‘usize’
+  392 | usize align_up(usize v, usize align)
+      |                         ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:403:1: error: unknown type name ‘usize’
+  403 | usize align_down(usize v, usize align)
+      | ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:403:18: error: unknown type name ‘usize’
+  403 | usize align_down(usize v, usize align)
+      |                  ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:403:27: error: unknown type name ‘usize’
+  403 | usize align_down(usize v, usize align)
+      |                           ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:414:29: error: unknown type name ‘usize’
+  414 | int32_t is_aligned(void *p, usize align)
+      |                             ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c: In function ‘alloc_new’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:258:1: error: control reaches end of non-void function [-Werror=return-type]
+  258 | }
+      | ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c: In function ‘alloc_new_array’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/mem.c:269:1: error: control reaches end of non-void function [-Werror=return-type]
+  269 | }
+      | ^
+cc1: all warnings being treated as errors
