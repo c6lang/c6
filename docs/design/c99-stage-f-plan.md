@@ -169,22 +169,23 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
 | `docs(c99): 四把尺子的同刻基线复测` | `c99-parity-baseline.md`；查明 A/B/C 三组合数字本就相同、旧文档差值是相对路径假差 | 行为不符两语料均为 **0**；产物 `R(`/`FR[`/`D[`/`__asm__` 命中 0/0/0/0 |
 | `fix(analysis): 解析层补齐 C 语料缺口` | 区间/嵌套指定初始化、`va_arg`、`_Complex`/`__int128`、函数 typedef 声明符、`int (*p)[4]`、`[const 4]`、三字符组、`__builtin_offsetof` 带下标等 | C 语料发射 **73→94/110**、严格零告警 **55→70**、可比集行为一致 **73→91/103** |
 
-### 当前门禁状态（合入解析层那批之后，本分支实测）
+### 当前门禁状态（合入 CLI 指令识别与 parse qflags 第二批之后，本分支实测）
 
 `build rc=0`、`-L daily` **5/5**、`c99cli` **70/0**、`c99ext` **25/0**、
 `std-ub`/`ubcheck`/`c6c-lint` **3/3**、`regression -LE aux` **114/114**、`aux` **4/4**、
 `c99perf` PASS（`size_ratio ≤4.03`、`run_ratio ≤0.33`，阈值文件未动）。
-可比集 103（`C6_EMIT_BACKEND=ast` 跑 `c99-diff.sh`）：**一致 91 / 不一致 12 / 跳过 1**。
+C 语料普查：**发射 95/110、严格零告警 72**（本轮起点 73/55）。
+可比集 103（`C6_EMIT_BACKEND=ast` 跑 `c99-diff.sh`）：**一致 92 / 不一致 11 / 跳过 1**。
 
-12 条不一致的构成，`REMAINING` 按这个分：
+11 条不一致的构成，`REMAINING` 按这个分：
 
 - **2 条属危险类**（产物编得过、跑得出，但退出码不符）：`complex`（rc 0≠3）、
   `is_constexpr`（rc 42≠9）。这两条原先在 30 条显式发射失败里，解析打通后变成
   「值错而不知」——**静默错计数从 0 回到 2**，是本轮唯一的质量倒退，必须先清。
-- **10 条是显式发射失败**（会报错，不会给错答案）：`cleanup_attr`、`generic_array_decay`、
-  `glob_addr_paren`、`invlpg`、`ltr_clflush`、`packed_size`、`ternary_npc`、`trigraph`、
-  `typeof_func`、`typeof_qualifier`。其中 `invlpg`/`ltr_clflush` 是内联汇编（旧后端同样
-  做不到，属 §8 坑 4 的账），`trigraph` 卡在 CLI 的 `has_directive` 一行。
+- **9 条是显式发射失败**（会报错，不会给错答案）：`cleanup_attr`、`generic_array_decay`、
+  `glob_addr_paren`、`invlpg`、`ltr_clflush`、`packed_size`、`ternary_npc`、`typeof_func`、
+  `typeof_qualifier`。其中 `invlpg`/`ltr_clflush` 是内联汇编（旧后端同样做不到，属 §8 坑 4
+  的账，正在被登记进 `c6c/tests/c99-out-of-scope.txt` 而不是留给测试红）。
 
 ### 事故记录（工程纪律，写给下一个接手的人）
 
