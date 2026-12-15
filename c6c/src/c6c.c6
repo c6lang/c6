@@ -93,3 +93,10 @@ typedef int64_t i64;
  * stdlex.c6 之后（脚手架要用那份词法器与 LxStr 替身）。AST 后端整体搬完后连本行
  * 带 src/stdast.c6 一起摘。 */
 #include "stdast.c6"
+/* B1 移植：std/analysis/pp —— 预处理层的桥（宿主 C 口径，含移植期脚手架 --pp-dump）。
+ * 同样只追加到块尾（这张清单是共享文件，块尾冲突面最小），所以 main.c6 在它前面，
+ * 那边给 std_pp_dump 留了一条 static 原型。必须排在 stdlex.c6 / stdast.c6 之后：
+ * 本桥复用 LxSlice/LxStr（char[:] 替身）与 StdArena/stdx_arena_make/stdx_arena_alloc
+ * （bump 池替身），只是重新 #define 一轮别名，替身本体不复制第二份。
+ * parse/emitc 整体搬完后连本行带 src/stdpp.c6 一起摘。 */
+#include "stdpp.c6"
