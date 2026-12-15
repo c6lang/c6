@@ -1309,12 +1309,78 @@ static int macro_is_equal(const int *a, const int *b)
     return !(*a || *b);
 }
 
+#ifdef C6_EXT
+/* An 'import' replays another module's declarations into this unit, and in c6
+   a macro is private to the module that defines it: c6c preprocesses every
+   module as its own translation unit and restores a macro-table snapshot per
+   TU (c6c/src/macro.c6, macro_snapshot/macro_restore).  tcc keeps one macro
+   table, and an import is replayed *after* the importing file has read its
+   own directives, so without this the imported '#define S' would silently
+   replace the importing module's own.  While a replay runs, remember the
+   names it defines: those may be redefined by it, everything that already
+   existed before the replay may not (and is not even reported as redefined). */
+static int c6_macro_replay_depth = 0;
+static int *c6_macro_replay_names = NULL;
+static int c6_macro_replay_count = 0, c6_macro_replay_alloc = 0;
+
+ST_FUNC void c6_macro_replay_begin(void)
+{
+    if (++c6_macro_replay_depth == 1)
+        c6_macro_replay_count = 0;
+}
+
+ST_FUNC void c6_macro_replay_end(void)
+{
+    if (c6_macro_replay_depth > 0 && --c6_macro_replay_depth == 0)
+        c6_macro_replay_count = 0;
+}
+
+ST_FUNC void c6_macro_replay_reset(void)
+{
+    c6_macro_replay_depth = 0;
+    c6_macro_replay_count = 0;
+    tcc_free(c6_macro_replay_names);
+    c6_macro_replay_names = NULL;
+    c6_macro_replay_alloc = 0;
+}
+
+static int c6_macro_replay_known(int v)
+{
+    int i = 0;
+
+    for (i = 0; i < c6_macro_replay_count; i++)
+        if (c6_macro_replay_names[i] == v)
+            return 1;
+    return 0;
+}
+
+static void c6_macro_replay_note(int v)
+{
+    if (c6_macro_replay_known(v))
+        return;
+    if (c6_macro_replay_count >= c6_macro_replay_alloc) {
+        c6_macro_replay_alloc = c6_macro_replay_alloc ? 2 * c6_macro_replay_alloc : 16;
+        c6_macro_replay_names = tcc_realloc(c6_macro_replay_names,
+                                            c6_macro_replay_alloc * sizeof(int));
+    }
+    c6_macro_replay_names[c6_macro_replay_count++] = v;
+}
+#endif
+
 /* defines handling */
 ST_INLN void define_push(int v, int macro_type, int *str, Sym *first_arg)
 {
     Sym *s = 0, *o = 0;
 
     o = define_find(v);
+#ifdef C6_EXT
+    if (c6_macro_replay_depth) {
+        /* the importing file's own definition wins over an imported one */
+        if (o && !c6_macro_replay_known(v))
+            return;
+        c6_macro_replay_note(v);
+    }
+#endif
     s = sym_push2(&define_stack, v, macro_type, 0);
     s->d = str;
     s->next = first_arg;

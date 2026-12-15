@@ -13703,6 +13703,9 @@ static void c6_module_import(const char *name)
     funcname = "";
     c6_expected_module = (char *)name;
     c6_importing++;
+    /* the module's macros stay with the module: it must not redefine what this
+       unit already has (c6c gives every module its own macro table) */
+    c6_macro_replay_begin();
 
     next();
     decl(VT_CONST);
@@ -13710,6 +13713,7 @@ static void c6_module_import(const char *name)
         tcc_error("'%s' does not declare 'module %s;'",
                   file->filename, name);
     tcc_close();
+    c6_macro_replay_end();
 
     c6_importing--;
     c6_expected_module = saved_expected;
@@ -16380,6 +16384,7 @@ static void c6_tu_reset(void)
     tcc_state->c6_gc_edges = NULL;
     tcc_state->c6_nb_gc_edges = tcc_state->c6_gc_edges_cap = 0;
     c6_importing = 0;
+    c6_macro_replay_reset();      /* an aborted unit leaves no replay behind */
     c6_expected_module = NULL;
     c6_self_pending = 0;
     /* the slice descriptors hold Sym pointers into the symbol pools that
