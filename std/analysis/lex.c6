@@ -30,9 +30,39 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* ================= 两套口径（同一份词法行为） =================
+ *
+ * 本文件同时被两个世界吃：
+ *
+ *  1. **模块口径**（默认分支）：c6c 编 std/analysis/{parse,ub}.c6、examples/
+ *     {c6c99,stdub}.c6 时靠 `import std.analysis.lex;` 用它（c99cli / c99ext /
+ *     std-ub / ubcheck 四条门禁跑的就是这份）。
+ *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c 的 stage0 是宿主 C 编译器把
+ *     `src/c6c.c6` 一个 TU 直接编出来（cmake/C6CBuild.cmake:26-35），宿主 cc
+ *     不认 module / import / `char[:]` / test 块。`c6c/src/stdlex.c6` 在文本
+ *     include 本文件之前定义 C6C_STD_C，走下面的替身写法。
+ *
+ * C6C_STD_C 分支只换**写法**、不换行为，三处：
+ *   - 切片：`(char[:]){ p, n }` 一律写成 `LXS(p, n)`，模块口径展开回原样，
+ *     C 口径用字段名一致（data/len）的 `LxSlice`；
+ *   - 裸 tag：c6 的「结构体名即类型名」（docs/reference/grammar.md §3.7）在
+ *     宿主 C 里要自己补 typedef；
+ *   - test 块：宿主 C 不认 c6 的 test 语法，C 口径整段不编（模块口径照编）。
+ *
+ * 撞 c6c 符号的名字（TK_* 六个枚举常量与 c6c/src/lex.c6 的匿名枚举同名不同值）
+ * **不在本文件里 alias**，统一由 c6c/src/stdlex.c6 在 include 整组 std 模块之前
+ * 定义、include 完再 #undef：这样后面的模块（parse.c6 也写 TK_IDENT）在同一
+ * 个 TU 里指向的是同一个常量，不会静默落到 c6c 自己的 TK_IDENT 上（值不同！）。
+ */
+#ifdef C6C_STD_C
+/* C 口径：module/import/切片替身、TK_* 对齐宏都由 stdlex.c6 给出 */
+#else
 module std.analysis.lex;
 import std.core.types;
 import std.text.str;
+/* char[:] 复合字面量的别名；C 口径下由 stdlex.c6 定义成 LxSlice 版 */
+#define LXS(d, n) ((char[:]){ (d), (n) })
+#endif
 
 enum TokKind {
     TK_EOF = 0,
@@ -78,11 +108,19 @@ struct Lexer {
     int nerr;                /* 词法错误个数 */
 };
 
+#ifdef C6C_STD_C
+/* c6 里 `struct Token { … };` 之后可裸写 `Token t`（结构体名即类型名，
+ * docs/reference/grammar.md §3.7，emitc 那边已经为此补自动 typedef）；
+ * 宿主 C 不认，C 口径下自己补这两条 typedef。 */
+typedef struct Token Token;
+typedef struct Lexer Lexer;
+#endif
+
 /* ---- 小工具 ---- */
 
 static Str lx_lit(const char *z)
 {
-    return (Str){ (char[:]){ (char *)z, (int)strlen(z) } };
+    return (Str){ LXS((char *)z, (int)strlen(z)) };
 }
 
 /* 两个视图相等？（长度相等且逐字节相同） */
@@ -124,16 +162,16 @@ Str line_at(Str src, int lineno)
     int i = 0;
     int line = 1;
     int start = 0;
-    Str out = { (char[:]){ 0, 0 } };
+    Str out = { LXS(0, 0) };
 
     if (lineno < 1)
         return out;
     for (i = 0; i <= src.s.len; i++) {
         if (i == src.s.len || src.s.data[i] == '\n') {
             if (line == lineno) {
-                out.s = (char[:]){ src.s.data + start, i - start };
+                out.s = LXS(src.s.data + start, i - start);
                 if (out.s.len > 0 && out.s.data[out.s.len - 1] == '\r')
-                    out.s = (char[:]){ out.s.data, out.s.len - 1 };
+                    out.s = LXS(out.s.data, out.s.len - 1);
                 return out;
             }
             line++;
@@ -309,9 +347,9 @@ static int lx_keyword(Str text)
 
 static Token lx_make(Lexer *self, int kind, int line, int col, int start)
 {
-    Token t = { kind, 0, line, col, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token t = { kind, 0, line, col, { LXS(0, 0) }, 0, 10, 0, 0 };
 
-    t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
+    t.text.s = LXS(self->src.s.data + start, self->pos - start);
     return t;
 }
 
@@ -321,15 +359,15 @@ static Token lx_ident(Lexer *self)
     int line = self->line;
     int col = self->col;
     int start = self->pos;
-    Token t = { TK_IDENT, 0, line, col, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
-    Str text = { (char[:]){ 0, 0 } };
+    Token t = { TK_IDENT, 0, line, col, { LXS(0, 0) }, 0, 10, 0, 0 };
+    Str text = { LXS(0, 0) };
 
     while (lx_byte(self, 0) == '_' || lx_byte(self, 0) == '$'
            || (lx_byte(self, 0) >= 'a' && lx_byte(self, 0) <= 'z')
            || (lx_byte(self, 0) >= 'A' && lx_byte(self, 0) <= 'Z')
            || (lx_byte(self, 0) >= '0' && lx_byte(self, 0) <= '9'))
         lx_adv(self);
-    t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
+    t.text.s = LXS(self->src.s.data + start, self->pos - start);
     text = t.text;
     /* 带前缀的字符串字面量必须切成**一个** token：`f"…"` 是 c6 的插值串，
      * `L"…"`（C99 6.4.5）与 `u"…"`/`U"…"`/`u8"…"`（C11）是宽串——否则前缀
@@ -359,7 +397,7 @@ static Token lx_ident(Lexer *self)
                 }
                 lx_adv(self);
             }
-            t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
+            t.text.s = LXS(self->src.s.data + start, self->pos - start);
             return t;
         }
     }
@@ -375,7 +413,7 @@ static Token lx_number(Lexer *self)
     int line = self->line;
     int col = self->col;
     int start = self->pos;
-    Token t = { TK_NUM, 0, line, col, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token t = { TK_NUM, 0, line, col, { LXS(0, 0) }, 0, 10, 0, 0 };
     u64 v = 0;
     int base = 10;
     int isfloat = 0;
@@ -454,7 +492,7 @@ static Token lx_number(Lexer *self)
     }
     t.base = base;
     t.ival = (i64)v;
-    t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
+    t.text.s = LXS(self->src.s.data + start, self->pos - start);
     return t;
 }
 
@@ -519,7 +557,7 @@ static Token lx_char(Lexer *self)
     int line = self->line;
     int col = self->col;
     int start = self->pos;
-    Token t = { TK_CHAR, 0, line, col, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token t = { TK_CHAR, 0, line, col, { LXS(0, 0) }, 0, 10, 0, 0 };
     i64 v = 0;
     int nch = 0;
 
@@ -549,7 +587,7 @@ static Token lx_char(Lexer *self)
         v |= ~((i64)0xff);
     t.ival = v;
     t.nlong = nch;               /* TK_CHAR：拼了几个字节（多字符常量要摊开） */
-    t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
+    t.text.s = LXS(self->src.s.data + start, self->pos - start);
     return t;
 }
 
@@ -558,7 +596,7 @@ static Token lx_string(Lexer *self)
     int line = self->line;
     int col = self->col;
     int start = self->pos;
-    Token t = { TK_STR, 0, line, col, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token t = { TK_STR, 0, line, col, { LXS(0, 0) }, 0, 10, 0, 0 };
 
     lx_adv(self);                /* 开引号 */
     while (!lx_done(self)) {
@@ -576,7 +614,7 @@ static Token lx_string(Lexer *self)
     if (lx_done(self) && (self->src.s.len == 0
                           || self->src.s.data[self->src.s.len - 1] != '"'))
         self->nerr++;
-    t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
+    t.text.s = LXS(self->src.s.data + start, self->pos - start);
     return t;
 }
 
@@ -587,7 +625,7 @@ static Token lx_punct(Lexer *self)
     int col = self->col;
     int start = self->pos;
     int i = 0;
-    Token t = { TK_PUNCT, 0, line, col, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token t = { TK_PUNCT, 0, line, col, { LXS(0, 0) }, 0, 10, 0, 0 };
     int hit = 0;
 
     for (i = 0; lx_punct3[i]; i++)
@@ -614,14 +652,14 @@ static Token lx_punct(Lexer *self)
         self->nerr++;
         lx_adv(self);
     }
-    t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
+    t.text.s = LXS(self->src.s.data + start, self->pos - start);
     return t;
 }
 
 /* 下一个 token。返回 TK_EOF 之后重复调用仍然是 TK_EOF。 */
 Token lx_next(Lexer *self)
 {
-    Token eof = { TK_EOF, 0, self->line, self->col, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token eof = { TK_EOF, 0, self->line, self->col, { LXS(0, 0) }, 0, 10, 0, 0 };
     int c = 0;
 
     lx_skip(self);
@@ -648,7 +686,7 @@ Token lx_next(Lexer *self)
 Token lx_peek(Lexer *self, int n)
 {
     Lexer copy = *self;
-    Token t = { TK_EOF, 0, 0, 0, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token t = { TK_EOF, 0, 0, 0, { LXS(0, 0) }, 0, 10, 0, 0 };
     int i = 0;
 
     for (i = 0; i <= n; i++)
@@ -666,15 +704,17 @@ int tok_is_kw(Token *t, int kw) { return t->kind == TK_KEYWORD && t->kw == kw; }
 /* 字符串字面量的内容（去掉两边的引号） */
 Str tok_str_body(Token *t)
 {
-    Str out = { (char[:]){ 0, 0 } };
+    Str out = { LXS(0, 0) };
 
     if (t->kind != TK_STR || t->text.s.len < 2)
         return out;
-    out.s = (char[:]){ t->text.s.data + 1, t->text.s.len - 2 };
+    out.s = LXS(t->text.s.data + 1, t->text.s.len - 2);
     return out;
 }
 
 /* ---- 自测 ---- */
+
+#ifndef C6C_STD_C                        /* 宿主 C 不认 test 块语法 */
 
 static Token first_of(const char *src)
 {
@@ -784,7 +824,7 @@ test "多字符运算符最长匹配与回溯" {
     Lexer l = lx_open(lx_lit("a<<=b->c...d"));
     Token t = lx_next(&l);
     Lexer save = l;
-    Token u = { TK_EOF, 0, 0, 0, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token u = { TK_EOF, 0, 0, 0, { LXS(0, 0) }, 0, 10, 0, 0 };
 
     t = lx_next(&l);
     u = lx_next(&l);
@@ -805,7 +845,7 @@ test "多字符运算符最长匹配与回溯" {
 }
 
 test "line_at 取源码行" {
-    Str src = { (char[:]){ (char *)"one\ntwo\r\nthree", 14 } };
+    Str src = { LXS((char *)"one\ntwo\r\nthree", 14) };
     Str s = line_at(src, 2);
 
     if (!str_is(s, "two"))
@@ -817,3 +857,4 @@ test "line_at 取源码行" {
     if (s.s.len != 0)
         return err(3, "越界行不是空视图");
 }
+#endif /* !C6C_STD_C */

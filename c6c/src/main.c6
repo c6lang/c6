@@ -240,6 +240,8 @@ static void usage(FILE *fp)
         "  --emit-c99           新 C99 后端（c6 -> AST -> 可读 C99）：转交 c6c99\n"
         "                       （C6_C99 → <c6c 同目录>/c6c99 → build/c6c99 →\n"
         "                       c6c99；不编译、不产 .o；选项见 c6c99 -h）\n"
+        "  --lex-dump FILE      【移植期脚手架】进程内跑 std.analysis.lex 打\n"
+        "                       token 流后退出（不编译；后续批次随旧后端一起摘）\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
         "  --llvm-no-prefix     LLVM 符号不加 c6_ 前缀（对接 C 侧 ABI）\n"
         "  -g                   调试信息：行号表 + DWARF 段（-c 出的 .o 里带上，\n"
@@ -1991,6 +1993,15 @@ int main(int argc, char **argv)
     C6C_ARGV0 = argv[0];
     }
     setup_self_dir(argv[0]);
+    /* ---- 移植期脚手架（旧 c99.c6 删掉时连 src/stdlex.c6 一起摘） ----
+     * --lex-dump FILE：在**本进程内**跑 std/analysis/lex.c6 的词法器，把
+     * token 流打到 stdout 就退出。不走 --emit-c99 那条查找/转交别的程序的
+     * 路：没有 fork、没有 exec、没有第二个进程，用来证明「一个程序」口径
+     * 下前端（lex）可以进程内被 c6c 调。 */
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--lex-dump") == 0)
+            return std_lex_dump(argc, argv, i);
+    }
     if (argc > 1 && (!strcmp(argv[1], "--ub") || !strcmp(argv[1], "-fub")))
         return c6c_run_ub(argc - 2, argv + 2);
     if (argc > 1 && !strcmp(argv[1], "--emit-c99"))

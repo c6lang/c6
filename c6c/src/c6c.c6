@@ -79,6 +79,11 @@ typedef int64_t i64;
 #include "ldscript.c6"
 #include "arlib.c6"
 #include "pm.c6"
+/* stdlex.c6：把 std/analysis/lex.c6（AST 后端的第一块，词法器）按「宿主 C
+ * 口径」并进本 TU 的桥，外加移植期脚手架 --lex-dump。必须排在 main.c6 之前
+ * （main.c6 调 std_lex_dump），也排在任何依赖它的 std 模块之前；旧后端
+ * c99.c6 删掉、emitc 搬完之后，这一行连同 stdlex.c6 一起摘。 */
+#include "stdlex.c6"
 #include "main.c6"
 #include "ctu.c6"
 #include "embed.c6"
