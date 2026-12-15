@@ -242,6 +242,9 @@ static void usage(FILE *fp)
         "                       c6c99；不编译、不产 .o；选项见 c6c99 -h）\n"
         "  --lex-dump FILE      【移植期脚手架】进程内跑 std.analysis.lex 打\n"
         "                       token 流后退出（不编译；后续批次随旧后端一起摘）\n"
+        "  --ast-dump FILE      【移植期脚手架】进程内跑 std.analysis.{lex,ast,cfg}\n"
+        "                       打 token->AST->CFG 摘要后退出（不编译、不转交；\n"
+        "                       本批无解析器，摘要按花括号/关键字机械映射）\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
         "  --llvm-no-prefix     LLVM 符号不加 c6_ 前缀（对接 C 侧 ABI）\n"
         "  -g                   调试信息：行号表 + DWARF 段（-c 出的 .o 里带上，\n"
@@ -311,6 +314,11 @@ static int iface_emit(SrcFile *f, const char *path);
 static void ctu_set_mode(void);
 static int ctu_mode(void);
 static int ctu_emit(const char *src, const char *out, int nfiles);
+
+/* stdast.c6（B1 移植：std/analysis/ast + cfg 的桥）按「include 清单追加到块尾」
+ * 排在 main.c6 之后，所以这里同样先给它的前置声明 —— 移植期脚手架，旧后端删掉、
+ * AST 后端整体搬完后与 src/stdast.c6 一起摘。 */
+static int std_ast_dump(int argc, char **argv, int at);
 
 static double now_ms(void)
 {
@@ -2001,6 +2009,11 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--lex-dump") == 0)
             return std_lex_dump(argc, argv, i);
+        /* --ast-dump FILE：同样在本进程内跑 std/analysis/{ast,cfg}.c6（桥见
+         * src/stdast.c6），打 token->AST->CFG 摘要就退出。没有 fork、没有 exec、
+         * 不查找回别的程序 —— 移植期脚手架，AST 后端整体搬完即摘。 */
+        if (strcmp(argv[i], "--ast-dump") == 0)
+            return std_ast_dump(argc, argv, i);
     }
     if (argc > 1 && (!strcmp(argv[1], "--ub") || !strcmp(argv[1], "-fub")))
         return c6c_run_ub(argc - 2, argv + 2);

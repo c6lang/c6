@@ -87,3 +87,9 @@ typedef int64_t i64;
 #include "main.c6"
 #include "ctu.c6"
 #include "embed.c6"
+/* B1 移植：std/analysis/ast + std/analysis/cfg 的桥（宿主 C 口径，含移植期脚手架
+ * --ast-dump）。按「追加到块尾」排在这里（这张清单是共享文件，块尾冲突面最小）；
+ * 代价是 main.c6 在它前面，所以那边给 std_ast_dump 留了一条 static 原型。必须排在
+ * stdlex.c6 之后（脚手架要用那份词法器与 LxStr 替身）。AST 后端整体搬完后连本行
+ * 带 src/stdast.c6 一起摘。 */
+#include "stdast.c6"

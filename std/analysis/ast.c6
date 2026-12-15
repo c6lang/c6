@@ -50,14 +50,42 @@
  */
 #include <string.h>
 
+/* ================= 两套口径（同一份 AST 行为） =================
+ *
+ * 与 std/analysis/lex.c6 同一配方（那个文件的说明是原本）：
+ *
+ *  1. **模块口径**（默认分支）：`import std.analysis.ast;` 的那条路
+ *     （std/analysis/{parse,ub,emitc,cfg}.c6 与 examples/c6c99.c6，也就是
+ *     c99cli / c99ext / std-ub / ubcheck 四条门禁在跑的行为）。
+ *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c/src/stdast.c6 文本 include 本文件，
+ *     随 `src/c6c.c6` 一个 TU 由宿主 C 编译器编出来（cmake/C6CBuild.cmake:26-35）。
+ *
+ * C6C_STD_C 分支只换**写法**、不换行为，四处：
+ *   - module/import 段：宿主 cc 不认，替身（Str/LXS/Arena/分配器）由桥给出；
+ *   - 切片：`(char[:]){ p, n }` 一律写成 `LXS(p, n)`，模块口径展开回原样；
+ *   - 方法糖：`a->alloc(size, align)`（std.core.mem 的 Arena 方法）经
+ *     `ARENA_ALLOC(a, size, align)`，模块口径展开回糖写法，C 口径直呼桥上替身；
+ *   - 裸 tag：c6 的「结构体名即类型名」在宿主 C 里要自己补 typedef（见前向声明段）。
+ *
+ * 撞 c6c 符号的名字一律**不在本文件里** alias，统一由 c6c/src/stdast.c6 在
+ * include 整组 std 模块之前定义、include 完再 #undef（理由见 c6c/src/stdlex.c6）。
+ */
+#ifdef C6C_STD_C
+/* C 口径：module/import、Str/LXS/Arena 替身、ARENA_ALLOC 都由 stdast.c6 给出 */
+#else
 module std.analysis.ast;
 import std.core.types;
 import std.core.mem;
 import std.text.str;
+/* char[:] 复合字面量的别名；C 口径下由 stdast.c6 定义成 LxSlice 版 */
+#define LXS(d, n) ((char[:]){ (d), (n) })
+/* Arena 的方法糖（std.core.mem 的 alloc）；C 口径直呼桥上的替身 */
+#define ARENA_ALLOC(a, size, align) (a)->alloc(size, align)
+#endif
 
 /* 字面量 -> Str 视图（宏不随 import 传递，用到就自己定义一次；这里的 S()
    直接给 Str，省掉每处 `(Str){ ... }`） */
-#define S(lit) ((Str){ (char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) } })
+#define S(lit) ((Str){ LXS((char *)(lit), (int)(sizeof(lit) - 1)) })
 
 /* ---- 类型 ---- */
 
@@ -228,6 +256,26 @@ struct AstType;
 struct AstExpr;
 struct AstStmt;
 struct AstDecl;
+#ifdef C6C_STD_C
+/* c6 里「结构体名即类型名」（docs/reference/grammar.md §3.7），本文件从头到尾
+ * 裸写 `AstType *`、`AstParam *`；宿主 C 不认，C 口径下这 14 个 tag 各补一条
+ * typedef。放在前向声明段之后、第一个用到裸名的结构体之前。 */
+typedef struct AstType AstType;
+typedef struct AstExpr AstExpr;
+typedef struct AstStmt AstStmt;
+typedef struct AstDecl AstDecl;
+typedef struct AstParam AstParam;
+typedef struct AstField AstField;
+typedef struct AstEnumItem AstEnumItem;
+typedef struct AstGenParam AstGenParam;
+typedef struct AstGenArg AstGenArg;
+typedef struct AstMacroParam AstMacroParam;
+typedef struct AstFStrPart AstFStrPart;
+typedef struct AstUnit AstUnit;
+typedef struct AstProgram AstProgram;
+typedef struct AstBuilder AstBuilder;
+typedef struct AstDump AstDump;
+#endif
 
 /* ---- 辅助节点 ---- */
 
@@ -432,7 +480,7 @@ AstProgram *ast_program(Arena *a)
 
     if (!a)
         return 0;
-    p = (AstProgram *)a->alloc(sizeof(AstProgram), 8);
+    p = (AstProgram *)ARENA_ALLOC(a, sizeof(AstProgram), 8);
     if (!p)
         return 0;
     memset(p, 0, sizeof(AstProgram));
@@ -445,7 +493,7 @@ AstUnit *ast_unit(Arena *a, Str path)
 
     if (!a)
         return 0;
-    u = (AstUnit *)a->alloc(sizeof(AstUnit), 8);
+    u = (AstUnit *)ARENA_ALLOC(a, sizeof(AstUnit), 8);
     if (!u)
         return 0;
     memset(u, 0, sizeof(AstUnit));
@@ -469,7 +517,7 @@ static void *ab_new(AstBuilder *self, int size)
 
     if (!self || !self->arena || size <= 0)
         return 0;
-    p = self->arena->alloc(size, 8);
+    p = ARENA_ALLOC(self->arena, size, 8);
     if (!p) {
         self->oom = 1;
         return 0;
@@ -3038,6 +3086,11 @@ int ast_dump(AstUnit *u, char *buf, int cap)
     return n;
 }
 
+#ifndef C6C_STD_C
+/* 宿主 C 不认 c6 的 test 块语法：C 口径整段不编（模块口径照编，
+   std-ub / ubcheck / c99cli 跑的就是这份 test 所在的模块）。
+   段内的 ast_str_is / cfg_t_* 只被 test 用，一并留在模块口径。 */
+
 /* ---- 自测 ---- */
 
 static int ast_str_is(Str a, const char *z)
@@ -3521,3 +3574,4 @@ test "边界：未知名字、空 unit、极小 Arena 分配失败、空指针�
     if (b.oom)
         return err(16, "正常 Arena 不该 oom");
 }
+#endif /* !C6C_STD_C */
