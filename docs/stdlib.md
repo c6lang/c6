@@ -566,7 +566,7 @@
 std/analysis/ast.c6        3 test(s), 0 failure(s)
 std/analysis/lex.c6        28 test(s), 0 failure(s)
 std/analysis/parse.c6      58 test(s), 0 failure(s)
-std/analysis/ub.c6         134 test(s), 0 failure(s)
+std/analysis/ub.c6         142 test(s), 0 failure(s)
 std/analysis/cfg.c6        44 test(s), 0 failure(s)
 std/analysis/emitc.c6      3 test(s), 0 failure(s)
 std/analysis/pp.c6         44 test(s), 0 failure(s)
@@ -5483,7 +5483,7 @@ preface 拒绝（49 条检查）。
   模块的拼装示例（自带自检与实测指标）。
 * `cmake --build build --target std-async5`：`examples/stdasync5.c6`，第八十三批（预算/任务组/额度/取消）
 * `cmake --build build --target std-ub`：`examples/stdub.c6`，第八十四批（pp/lex/parse/ub
-  静态分析，`ub.c6` 引擎自带 134 个 test；含字段敏感 points-to 别名、符号堆大小/区间、
+  静态分析，`ub.c6` 引擎自带 142 个 test；含字段敏感 points-to 别名、符号堆大小/区间、
   对齐/严格别名/指针算术比较/空函数指针与函数指针签名检查、
   realloc 全别名失效，以及接入 `std.analysis.pp` 后的宏/`#include`/角色宏展开与
   「映射回原始行列」；预处理接入的回归另见 `cmake --build build --target ubpp`）
