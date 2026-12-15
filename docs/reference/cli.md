@@ -86,9 +86,17 @@ c6c 的类型系统只把 `const` 记在**对象**上（`int *const p`），基�
 | 选项 | 作用 |
 |---|---|
 | `--emit-c` | c6c：选 C99 输出后端，写 `.c` 源文件（[c99-backend.md](c99-backend.md)） |
+| `--emit-c99` | c6c：转交新 C99 后端 `c6c99`（c6 -> AST -> 可读 C99；默认逐文件，`--single-c` 合并，`-o`/`-I`/`--line-markers`/`--dump-ast`/`--check`）；不编译、不产 `.o`；查找 `C6_C99`（设了只用它）→ `<c6c 同目录>/c6c99` → `build/c6c99` → `c6c99`，退出码透传；找不到退出 2。选项与输出布局见 [c99-backend.md](c99-backend.md) |
 | `-c99` / `-o *.c` / `-o <目录>` / `-o <路径>/` | tcc 形态：选 C 后端；`-o <目录>` 给每个输入 TU 一个 `<目录>/<输入>.c` |
 | `--emit-llvm` | 两边都有：输出 LLVM IR（c6c 见 [c6c/README.md](../../c6c/README.md)，tcc 见 [llvm-backend.md](llvm-backend.md)） |
 | `--target=TRIPLE`（或 `-target=`）/ `-cc <编译器>` / `--print-targets` | tcc 形态：交叉目标，IR 交给 `clang`（[llvm-backend.md](llvm-backend.md)）；c6c 只有 `--target=aarch64 -S`（aarch64 汇编文本） |
+
+`c6c99` 直接调用时的选项与 `c6c --emit-c99` 透传后一致：`--emit-c99`（可省略）、
+`--single-c`（别名 `--emit-c99-single`）、`-o FILE|DIR`、`-I DIR`（可重复）、
+`--line-markers`、`--dump-ast`、`--check`、`-h/--help`；退出码 0 成功 / 1 源码或
+发射或写文件错误 / 2 用法错误。逐文件布局：`module a.b` -> `<dir>/a/b.c`，无
+module 保留输入相对路径，绝对路径或越出 cwd 用 `<dir>/<basename>.c`；不给 `-o`
+写当前目录 `<basename>.c`（单文件模式 `a.c`）。
 
 ### 常用选项（默认 c6c；部分仅 tcc 形态）
 

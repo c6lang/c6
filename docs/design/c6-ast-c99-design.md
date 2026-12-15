@@ -1,6 +1,6 @@
 # c6 → AST → 人类可读 C99 设计
 
-> **状态**：设计（待实施） · **索引**：[文档索引](../README.md) · **相关**：[c99-backend.md](../reference/c99-backend.md)、[cli.md](../reference/cli.md)、[ubcheck.md](../ubcheck.md)、[grammar.md](../reference/grammar.md)、[stdlib.md](../stdlib.md)
+> **状态**：设计（阶段 D/E/F 部分已落地：`c6c99` CLI + `c6c --emit-c99` 转交 + `c99cli`/`c99perf` 门禁；见文末「实现记录」） · **索引**：[文档索引](../README.md) · **相关**：[c99-backend.md](../reference/c99-backend.md)、[cli.md](../reference/cli.md)、[ubcheck.md](../ubcheck.md)、[grammar.md](../reference/grammar.md)、[stdlib.md](../stdlib.md)
 >
 > 一句话：在 `std/analysis/` 补一份可复用的 c6 AST（`std.analysis.ast`），以它作为语法唯一事实来源；在 AST 之上做语义整理，再发**默认一源文件一 `.c`、可选单文件合并**的人类可读 C99。旧 `--emit-c` 保持不动，继续作为机器可读的差分尺子与自举通道。
 
@@ -406,3 +406,40 @@ C99 源码 ──► 宿主 cc（-std=c99 -pedantic -Wall -Wextra）──► �
 | `c6c UB 检查设计` | 写作时本 worktree 的 `docs/design/` 尚无 `c6c-ub-check-design.md`；阶段 C 引用该设计名 |
 | c6 语法与降级规则 | `docs/reference/grammar.md` §2.1（模块路径）、§3.2（方法）、§3.3（切片）、§3.4（async）、§3.9（元组）、§3.10（字面量/闭包）、§3.11（泛型）、§4（foreach）、§5.1（f-string）、§6（宏）、§8.1–8.3（GC/defer/err） |
 | 构建与回归入口 | `c6c/README.md`、`docs/reference/cli.md`、`cmake/C6CCheck.cmake`（`stdtest`/`c99test`/`ctutest`/`ubcli`/`c99suite`）、`cmake/C6CGate.cmake`（`fast`/`check-all-c6c`） |
+
+## 11. 实现记录（c6c99 CLI 落地）
+
+已落地（2025 起，worktree 实测）：
+
+- **`examples/c6c99.c6`**（CMake target `c6c99`，产物 `c6c/build/c6c99`）：实现
+  §6.3 选项 `--emit-c99`（可省略）、`--single-c`/`--emit-c99-single`、`-o FILE|DIR`、
+  `-I DIR`、`--line-markers`、`--dump-ast`、`--check`、`-h/--help`；未知选项/缺
+  参数/无输入/多输入+`-o` 文件/`--single-c`+`-o` 目录/输出路径冲突 → rc2；
+  解析/发射/写文件错误、单文件多个 `main` → rc1；成功 rc0。不产生 `.o`/临时
+  文件，所有输入先解析并发射到内存，失败时一个输出都不写。
+- **输出布局（§6.1）**：有 `module a.b` → `<dir>/a/b.c`；无 module 保留输入相对
+  路径；绝对路径/越出 cwd → `<dir>/<basename>.c`；子目录自动创建；`-o` 根目录
+  不存在时 `mkdir -p`（建不了 rc2）；不给 `-o` 逐文件写当前目录 `<basename>.c`，
+  单文件模式写 `a.c`。
+- **预处理**：有 `#` 行时调用 `std.analysis.pp`；引号 include 按当前文件目录 →
+  `-I` 预读进 `PpFiles` 虚拟表，系统头保持 opaque；解析错误用 `pp_locate` 反查
+  原文件行号；展开后仍保留的 `#include` 行放到生成 C 顶部。
+- **`c6c --emit-c99`**（`c6c/src/main.c6`）：在 `setup_self_dir` 之后、
+  `parse_args` 之前识别，`fork/execvp` 原样转交，候选 `C6_C99`（设了只用它）→
+  `<c6c 同目录>/c6c99` → `build/c6c99` → `c6c99`，退出码透传，找不到 rc2；
+  usage 增加一行；不破坏 `--ub` / 正常编译 / 自举（C99 兼容写法）。
+- **门禁**：`cmake/C6CCheck.cmake` 新增 `c6c99` 与 `c99cli`（`c6c/tests/c99-cli.sh`，
+  36 项），`c99perf` 挂 `DEPENDS c6c99`；`cmake/C6CGate.cmake` 把 `c99cli` 接入
+  `fast` 与 `check-all-c6c`（`c99perf` 仍只在 `check-all-perf`）；
+  `cmake/C6CInstall.cmake` 把 `c6c99` 与 c6c 同目录安装。
+- **emitc 修正**：对 GCC `-Wparentheses` 会告警的混写优先级组合（如
+  `a + b & c`、`a << b + c`、`a & b | c`、`a == b < c`、`a && b || c`）补一对
+  括号，保证纯 C 子集在 `-pedantic -Wall -Wextra -Werror` 下 0 warning。
+- **实测性能门禁**（`python3 c6c/bench/c99perf.py --assert`，本机 gcc）：
+  arith/array/branch/calls/structs 单文件 run_ratio 0.09–0.32、emit_ms 1.4–2.5、
+  cc_ms 42–84、size_ratio 1.56–2.57、warn 0、forbidden 0；逐文件 size_ratio
+  1.39–2.24，全部 PASS。
+- **未落地 / 限制**：`sema.c6`（符号/类型/常量/泛型单态化/方法降级）未做，
+  emitc 对 c6 扩展仍按未支持节点报错；`c6rt.h`/`c6rt.c` 与每模块 `.h` 未生成；
+  `--c99-runtime`、`-test`（单文件测试运行器）、`--ub` 复用 AST 未做；`#define`
+  展开后不进生成 C（宏已展开）；`pp` 不处理 `#include_next`/`__has_include`。

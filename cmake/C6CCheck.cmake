@@ -122,6 +122,35 @@ add_custom_target(stdub ALL DEPENDS "${C6C_STDUB}")
 add_dependencies(stdub c6c)
 set_target_properties(stdub PROPERTIES ADDITIONAL_CLEAN_FILES "${C6C_STDUB}")
 
+# 新 C99 后端（c6 -> AST -> 可读 C99）CLI：examples/c6c99.c6 + 实际依赖的 std
+# 模块，二进制约定 c6c/build/c6c99（与 c6c 同目录，c6c --emit-c99 按 argv[0]
+# 同目录查找；c99cli / c99perf 都依赖它）。
+set(C6C_C99 "${C6C_BUILD}/c6c99")
+set(_C6C_C99_SRCS
+  "${C6C_ROOT}/examples/c6c99.c6"
+  "${C6C_ROOT}/std/analysis/parse.c6"
+  "${C6C_ROOT}/std/analysis/emitc.c6"
+  "${C6C_ROOT}/std/analysis/ast.c6"
+  "${C6C_ROOT}/std/analysis/lex.c6"
+  "${C6C_ROOT}/std/analysis/pp.c6"
+  "${C6C_ROOT}/std/core/mem.c6"
+  "${C6C_ROOT}/std/core/types.c6"
+  "${C6C_ROOT}/std/core/err.c6"
+  "${C6C_ROOT}/std/text/str.c6"
+  "${C6C_ROOT}/std/os/fs.c6"
+  "${C6C_ROOT}/std/os/path.c6")
+add_custom_command(
+  OUTPUT "${C6C_C99}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
+  COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env}
+          "${C6C_BIN}" -I "${C6C_ROOT}" -o "${C6C_C99}" ${_C6C_C99_SRCS}
+  DEPENDS ${_C6C_C99_SRCS}
+  COMMENT "c6c: 用 c6c 编出新 C99 后端 CLI（c6c/build/c6c99）"
+  VERBATIM)
+add_custom_target(c6c99 ALL DEPENDS "${C6C_C99}")
+add_dependencies(c6c99 c6c)
+set_target_properties(c6c99 PROPERTIES ADDITIONAL_CLEAN_FILES "${C6C_C99}")
+
 # --ub/-fub 命令行回归（tests/ub-check.sh）：用随 c6c 构建的 stdub（不依赖
 # 仓库里 out/tests 下那份开发机产物），脚本仍验 C6_STDUB 覆盖路径。
 c6c_target(ubcli ENV C6C=${C6C_BIN} STDUB=${C6C_STDUB} DEPENDS stdub
@@ -265,12 +294,17 @@ c6c_target(bench-c6c DEPENDS c6c-opt ENV ROOT=${C6C_ROOT}
           --runs 5 --assert --json "${CMAKE_BINARY_DIR}/c6c-bench-last.json"
   COMMENT "c6c: bench-c6c（c6c-opt 跑分并按 thresholds.json 断言）")
 
+# 新 C99 后端（c6 -> AST -> 可读 C99）CLI 回归：tests/c99-cli.sh 覆盖逐文件/
+# 单文件输出布局（module a.b、相对路径、basename）、-o 规则与错误、严格编译
+# 运行对比、--dump-ast/--check、-h、无 .o。c99cli 进 fast / check-all-c6c。
+c6c_target(c99cli ENV C6C=${C6C_BIN} C6C99=${C6C_C99} DEPENDS c6c99
+  COMMAND ./tests/c99-cli.sh
+  COMMENT "c6c: c99cli（c6c99 新 C99 后端 CLI：路径映射/-o 规则/严格编译运行/--dump-ast/--check）")
+
 # 新 C99 后端（c6 -> AST -> 可读 C99）性能门禁：语料在 c6c/bench/c99/，
-# 阈值在 c6c/bench/c99-thresholds.json。c6c99 的 CLI 与 CMake target 尚在
-# 并行落地，这里**不挂 DEPENDS c6c99**（避免当前配置失败）；脚本在运行期
-# 检查 ${C6C_BUILD}/c6c99 可执行，缺失时清晰报错退出 2。
-# TODO: c6c99 target 落地后在这里补 DEPENDS c6c99。
-c6c_target(c99perf ENV C6C=${C6C_BIN} C6C99=${C6C_BUILD}/c6c99
+# 阈值在 c6c/bench/c99-thresholds.json。c6c99 已由上面的 target 编出，
+# 这里显式挂 DEPENDS c6c99；c99perf 只进 check-all-perf / CTest perf。
+c6c_target(c99perf ENV C6C=${C6C_BIN} C6C99=${C6C_C99} DEPENDS c6c99
   COMMAND ./tests/c99-perf.sh
   COMMENT "c6c: c99perf（c6c99 新 C99 后端性能门禁：可读性/体积/运行比/发射+编译耗时）")
 
