@@ -53,6 +53,10 @@ import std.analysis.lex;
 import std.core.mem;
 import std.text.str;
 
+/* Str 字面量：宏不随 import 传递，用到就自己定义一份（std/AGENTS.md §3.6）。
+ * 取 (char[:]) 形态——与 std/text/str.c6 自己的定义逐字相同，直接喂给 contains。 */
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
 /* 自带的演示样例：几乎每一行都是一个真会出事的地方 */
 static const char *demo_src =
     "int div_zero(int a) { return a / 0; }\n"
@@ -669,13 +673,13 @@ static int ignore_at_orig(PpCtx *cx, int sb_at, int line, Str check_name,
 
         if (t.s.len <= 0)
             continue;
-        if (is_unaudited && str_has(t, "c6ub-proven"))
+        if (is_unaudited && t.contains(S("c6ub-proven")))
             return 1;
-        if (!str_has(t, "c6ub-ignore"))
+        if (!t.contains(S("c6ub-ignore")))
             continue;
-        if (check_name.s.len > 0 && str_has(t, check_name.s.data))
+        if (check_name.s.len > 0 && t.contains(check_name.s))
             return 1;
-        if (!str_has(t, "UB-"))
+        if (!t.contains(S("UB-")))
             return 1;
     }
     return 0;
