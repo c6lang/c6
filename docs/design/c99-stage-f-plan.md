@@ -1,0 +1,164 @@
+# 阶段 F：`--emit-c` 换成可读 C99 后端，删除旧后端与 `c6c99`
+
+> **索引**：[文档索引](../README.md) · **相关**：[c6-ast-c99-design.md](c6-ast-c99-design.md)（原始设计与 D4/D5）、
+> [c99-backend.md](../reference/c99-backend.md)、[c99-legacy-removal.md](c99-legacy-removal.md)（影响面清单）、
+> [c99-emitc-parity.md](c99-emitc-parity.md)（失败归因清单）
+>
+> 本文记录**为什么 0.8.0 押后**、**删旧前必须跨过哪些门槛**、以及**实测基线**。数字都是 2026-12-15 在
+> 发版树上真跑出来的，不是估计。
+
+## 1. 决策
+
+原设计（[c6-ast-c99-design.md D4/D5](c6-ast-c99-design.md)）把新后端做成独立程序 `c6c99`，
+`c6c --emit-c99` 只做 `fork`/`exec` 转交，并写明「切换放到阶段 F」。现在定下来：
+
+1. **不要 `c6c99` 这个独立程序**，也不要 `--emit-c99` 转交入口；
+2. **删除旧后端 `c6c/src/c99.c6`**，`c6c --emit-c` 直接产出人类可读 C99；
+3. 上述完成后才发 0.8.0（版本内容含 0.7.0 以来的全部改动 + 本阶段）。
+
+## 2. 现状基线（实测，2026-12-15）
+
+同一份语料 `tests/*.c6`（51 个文件），同一编译口径 `cc -std=c99 -w -c`：
+
+| 后端 | 发射成功 | 产物能编 |
+|---|---|---|
+| 旧 `c6c --emit-c`（`c6c/src/c99.c6`，IR 直译） | 50/51 | **39/51** |
+| 新发射器（`std/analysis/emitc.c6`，AST 重建，`--single-c` + inline 运行时） | 26/51 | **17/51** |
+
+新发射器失败清单（截至合入自动 typedef 修复 `e8f4a3e` 之前测得，typedef 一类已改判）：
+
+- **发射失败**：`async`、`async_frame`、`async_highfd`、`async_state`、`gc_async`、`gc`、`closure`、
+  `fn_lit`、`defer_scope`、`err_ids`、`foreach`、`foreach_iter`；`--single-c` 下另有
+  `interface`、`method`、`slice`、`generic`、`generic_fn`、`typename`、`thread`、`tuple`、`fstr`
+  （其中 `tests/interface.c6` 逐文件模式能发射——**模式相关**，要单独查）。
+- **产物编不过**：`enum_scope`、`gc_chain` 等；根因是跨模块类型别名（`u8`/`u32`）不发、
+  泛型模板体外漏裸 `T`。
+
+旧后端在此语料上的缺口只有 `closure`/`fn_lit` 发射失败，以及 `foreach_iter`/`fstr`/`generic`/
+`generic_fn`/`interface`/`method`/`slice`/`thread`/`tuple`/`typename` 产物编不过（**旧后端并非全对，
+只是错得不同**）——所以「补齐到 ≥ 39/51」是地板，不是天花板。
+
+## 3. 删除前必须跨过的门槛
+
+> **口径修正**（[c99-legacy-removal.md §6.5](c99-legacy-removal.md) 复核）：上面那张 51 行表里的
+> `tests/*.c6` 是 c6 语料；旧后端**自己的门禁**语料是 `c6c/tests/c/*.c`，实际有 **110** 个文件，
+> 可比集 **103**（`c99-diff.sh:29-37` 排除 native-only 6 条 + compile-only 1 条）。同一把尺子
+> （宿主 `cc -w -O1`，即 `c99-diff.sh:44` 现行口径）实测：
+>
+> | | 旧 `--emit-c` | 新发射器 |
+> |---|---|---|
+> | 行为与 native 一致 | **103/103（100 %）** | **61/103（59 %）** |
+> | 发射失败 | 0 | 30 |
+> | 产物连 `-w` 都编不过 | 0 | **4**（`c99-semantics`、`empty_agg_init`、`realworld`、`typedef_multi`） |
+> | **值错/崩但编译通过** | 0 | **8**（`signed_load` int8/int16 零扩展而非符号扩展、`unary_promote`、
+>   `vla_param`、`vla_multi`、`const_builtin`、`const_usual_conv`、`paren_string_init`、`c99_pp`） |
+>
+> 11 处 `--emit-c` 提及里**只有 2 处真消费产物**（`c99-diff.sh:41`、`tests/unit/run.sh:86`），其余 9 处
+> 是旗子名出现在互斥/路径断言文本里，改名即可；仓库里**没有**提交进版本库的 `--emit-c` golden 或校验和。
+
+0. **门槛 0（最硬的一道，先于覆盖数）**：清掉新发射器**静默给出错误结果或编不过**的那 12 条。
+   旧后端在这把尺子上是 100 %，所以 `c99test` 今天是绿的；换成新发射器会让 8 条「值错而不知」
+   进交付路径——这不是覆盖率问题，是正确性问题，语法面补齐补不掉它。
+1. **覆盖不低于旧后端**：`tests/*.c6` 上「产物能编」≥ 39/51，且**旧后端能编而新后端不能编**的
+   文件集合为空（逐文件比对，不看总数）；`c99-diff` 的 103 条可比集上行为一致率必须回到 100 %。
+2. **`--emit-c` 的四类既有消费方全部迁移**（出现次数为实测值）：
+   `c6c/tests/c99-diff.sh`（1 处，语料 `c6c/tests/c/*.c` 共 110 个文件）、
+   `c6c/tests/emit-header.sh`（1）、`c6c/tests/out-flag.sh`（5）、`c6c/tests/test-flag.sh`（2）、
+   `tests/unit/run.sh`（2）。基线按新产物形态重建，**不许**用放宽阈值或删除断言的方式凑绿。
+3. **自举链不受影响**：`c6c/tests/selfhost.sh` 不引用 `--emit-c`（实测 grep 无命中），但发射器一旦
+   进 c6c 的 TU，`selfhost` 的逐字节 fixpoint 必须重跑并保持一致。
+4. **`--emit-ctu` 不动**：它服务纯 C 交叉编译（rtos-c6），与本次删除无关。
+5. **文档与安装口径同步**：`docs/reference/cli.md`、`docs/reference/c99-backend.md`、`c6c/README.md`、
+   `cmake/C6CInstall.cmake` 里 `--emit-c` / `--emit-c99` / `c6c99` / `C6_C99` 的叙述全部改写。
+
+## 4. 结构性问题：发射器住哪儿（[sub-007] 判定 A 不可行）
+
+c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` 时构建命令就是
+`${CMAKE_C_COMPILER} -x c -O2 -o c6c/build/c6c c6c/src/c6c.c6`（`cmake/C6CBuild.cmake:26-35`）。
+
+- **A 源码直进 —— 不可行**（三条独立硬伤，见 [c99-legacy-removal.md §6.1](c99-legacy-removal.md)）：
+  ① `std/analysis/*.c6` 开头就是 `module std.analysis.lex;` / `import std.core.types;`，
+  `gcc -std=c99 -x c -fsyntax-only std/analysis/lex.c6` 直接 `error: unknown type name 'module'`，
+  而同一命令对 `c6c/src/c6c.c6` 是过的——要 include 就得把 `ast 3523 + lex 793 + pp 3809 +
+  parse 8197 + emitc 8327 = 24,649` 行里的 `module`/`import`/`Str`/切片全退化成 C99，那是重写；
+  ② 单 TU 下 7 个函数名 + 2 个 struct tag 硬撞（`Arena`/`Sym`/`ty_array`/`ty_ptr`/`ty_func`/
+  `ty_slice`/`path_join`），tag 撞名意味着**两套类型系统长期共存**；
+  ③ 架构上被写死禁止：`c6c/docs/design.md:5,15` 的「不建表达式 AST、不驻留 IR、≤500 B/行」，
+  以及 `c6-ast-c99-design.md:124`（§2.3 第 3 条）「**不要把 `std` 模块塞进 c6c**」；
+  `bench-c6c` 的阈值（`C6CCheck.cmake:300-303`）就是这条模型的机器证据。
+- **B 适配移植**：能同时满足「无独立程序」与「stage0 只要宿主 cc」，代价是单 TU 体积 +约 30%
+  （对照 `c6c/src/*.c6` 现 81,783 行），冲击 `stage1check` 与 `bench-c6c` 预算；c6c 侧
+  `c6c/src/arena.c6:18-131` 可替 `std.core.mem.Arena`，但 `Str`/切片签名要逐个降级成 `const char*`。
+  `lib/rt.c6` **不受牵连**（新后端自带 `emitc_runtime_header/source`，`emitc.c6:7612/7617`）。
+- **C 构建期生成物嵌入 —— 已实测：链接可行、运行不可行**。闭包是 **12 文件 / 28,563 行**
+  （`C6CCheck.cmake:131-143` 的 `_C6C_C99_SRCS`：`examples/c6c99.c6 1311`、`parse 8197`、
+  `emitc 8327`、`ast 3,523`、`lex 793`、`pp 3,809`、`std/core/{mem,types,err}`、`std/text/str`、
+  `std/os/{fs,path}`；**`cfg.c6` 不在此闭包内**，只进 `stdub`）。把它编成 `libc99cli.a` 链进 c6c：
+  引导**不成环**（破环点是 stage0 `tcc/c6`），854 个导出符号里**只撞 `main` 一个**（`objcopy
+  --redefine-sym` 即清），旧 `--emit-c` 产物 **5 个文件逐字节 0 差异**；代价是 c6c 二进制
+  4,144,248 → 6,077,965 B（**+46.7 %**）。但**进程内调用跑不起来**：`--emit-c-ast` 单条
+  `arith.c6` 即 `rc=124`，`/proc/<pid>/wchan = sigsuspend`（嵌在 c6c 内死锁），改由外部 `main`
+  调用则**段错误 rc=139**——`.a` 是带 `lib/rt.c6` 完整 `_start`/TLS/协程调度的**程序形态**，
+  两套运行时抢 `%fs` 与 `sigsuspend` 调度器。同一份 `.a` 当独立程序经 tcc `_start` 引导则
+  12 个 fixture `emit 12/12`、`cc 12/12`。**卡点是运行时模型，不是命名**。
+- **B 适配移植**：`A`、`C` 都到不了终点后，「一个二进制内产出可读 C99」**只剩这一条**：
+  ≈25,000 行 c6→C99 重写（切片 ≈145 处、`Str` 值类型 ≈394 处、泛型 `T@` 需手工单态化、
+  `module`/`import` 需手搓链接；C 层函数名真撞只有 6 个 `ty_*`，加前缀即可）。除体量外还要
+  推翻 c6c 自己的设计指标（`c6c/docs/design.md:5,15`「不建表达式 AST、不驻留 IR、≤500 B/行」，
+  由 `bench-c6c` 阈值把守）。
+
+**spike 建议**：维持现状（`--emit-c99` 继续 fork/exec 转交）。若确要「c6c 自己产出可读 C99」，
+只有路线 B，且必须先剥掉发射器对 `lib/rt.c6` 的运行时依赖。
+
+**另一处澄清（写给下一个读这份文档的人）**：「删旧后端」与「用户不该看到两个编译器程序」
+这两件事，**不必然**要求「发射器源码进 c6c 单 TU」——把 helper 降级成不装进 PATH、不写进
+`--help` 的私有可执行（gcc 的 `cc1plus` 就是这个形状）也能满足；真正的前提是 §3 的**门槛 0**。
+
+## 5. 提交切分（回滚友好）
+
+1. 发射器落地 c6c TU（新开关，旧 `--emit-c` 输出**逐字节不变**，作为对照组）；
+2. 补齐语言面（每批一类构造，各自带语料）；
+3. 切默认：`--emit-c` 走新发射器，五条消费方基线重建；
+4. 删码：`c6c/src/c99.c6`、`examples/c6c99.c6`、`--emit-c99`/`--emit-c99-single`/`C6_C99`、
+   相关 CMake target；
+5. 文档与发版说明。
+
+任何一步出问题都能单独退，不必整体回滚。
+
+## 6. 进度（滚动更新，数字均为实测）
+
+### 已合入
+
+| 提交 | 内容 | 实测 |
+|---|---|---|
+| `fix(c99): emitc 为 c6 裸用的聚合标签补自动 typedef…` | struct/union/enum 裸名补发 typedef，与源码显式 typedef 双向去重；块作用域聚合改显式 `em_todo` | `tests/interface.c6` 严格编译通过；`std/text/str.c6` 的 `unknown type name 'Str'` 归零 |
+| `fix(analysis): 解析层五项修复…` | 批次 3/4：`catch (e)` 括号绑定、`struct X!error f()` 分派歧义、元组前瞻（`((` 递归 / 元素走 `ps_post_type` / IDENT 先查已声明名 / `_` 解构）、表达式位置泛型 `f@T(...)`、限定名 `a.b.C` | 目标 8 条语料「解析器没认出」清零；`tests/*.c6` 发射 22/51 |
+| `fix(c99): 修 slice 自动 helper 的发射顺序…` | 批次 2/7：helper 挪到用户 typedef 之后、逐文件模式 `em_type_defs_unit` 统一走带去重集合的口径、`AS_FOREACH` 迭代器降级为 `while (has/next)` | 矩阵 A 22/4/25→**24/2/25**，B、C 各 21/5/25→**24/2/25**；`c99cli` 41→**53/0** |
+| `fix(analysis): 清掉门槛 0 的 12 条静默错值与产物编不过…` | int8/int16 改符号扩展、整数提升与返回码截断、数组形参长度保真、多维 VLA 崩溃、内建常量求值与 usual arithmetic conversions、带括号字符串初始化、预处理语义、空聚合/匿名 tag 类型登记、多声明符 typedef、二维数组形参保留尾维 | **静默错值 8→0、产物编不过 5→0、可比集行为一致 60→73/103**；VLA 走 C99 直通而非 `em_todo` |
+| `chore(gitignore): 忽略 /.vtmp/ 与 /.gate-tmp/` | 见下方事故记录 | 跟踪中的 scratch 归零 |
+
+### 当前门禁状态（合入门槛 0 与 `.gitignore` 之后）
+
+`build rc=0`、`-L daily` **5/5**、`c99cli` **65/0**、`c99ext` **25/0**、
+`std-ub`/`ubcheck`/`c6c-lint` **3/3**、`c99perf` 12/12 PASS（`size_ratio ≤4.03`、
+`run_ratio ≤0.33`，阈值文件未动）。
+
+### 事故记录（工程纪律，写给下一个接手的人）
+
+`worktree worker-finish` 会把 worker 树里**未跟踪**的文件一并提交。第一批合并因此把
+`.vtmp/` 探针目录（206 个文件，含 17 个 `.c6`）带进了分支历史，导致 `c6-errcheck`（它会扫全仓库
+`.c6`）在下一位 worker 的树里报红——一度被误判成代码缺陷。处置：随 `f45ac0a` 提交把这些路径
+清出跟踪，并补 `.gitignore` 规则（`/.vtmp/`、`/.gate-tmp/`）。**以后每次 worker-finish 前，
+先确认它树里没有 scratch。**
+
+### 剩余门槛（按危险度）
+
+1. **30 条发射失败**（22 条 C 语法面解析缺口 + 8 条 `em_todo`）——落点待 §4 路线判定；
+2. **类型保真度**（指针目标 `const` 丢失为首：`addr_of_global`；有/无符号 `arith_conv`；
+   `void` 数组 `sizeof`）与**头文件可见性**（`ssize_t`、`strnlen` 需 `_POSIX_C_SOURCE`）；
+3. **横切两项**：module 前缀与跨 TU 原型表（多 TU 链接实测 `multiple definition`）、
+   `AD_TEST` 未发 test 函数与 runner（**123 个 test 体在新后端上是 0**）；
+4. **大块语法面**：`new`/`@managed`+GC（须先冻结 `C6GcDesc` 布局）、async 任务帧 9 文件
+   （须复刻 `__c6_co_*` 契约，且发射器要剥成无 `rt` 的纯函数入口）、匿名 fn 字面量作语句。
+
+目标仍是 §3 的门槛：可比集行为一致回到 **103/103**，且 `tests/*.c6` 上「产物能编」不低于旧后端。
