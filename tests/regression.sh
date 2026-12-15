@@ -574,7 +574,7 @@ std-async5)
 
 std-ub)
   mkdir -p "$C6_OUT"
-  "$C6_CC" -B "$C6_TCC_DIR" -I . -o $C6_OUT/stdub examples/stdub.c6 std/analysis/ub.c6 std/analysis/parse.c6 std/analysis/lex.c6 std/core/mem.c6 std/core/types.c6 std/text/str.c6 std/os/fs.c6 std/os/walk.c6 std/os/path.c6
+  "$C6_CC" -B "$C6_TCC_DIR" -I . -o $C6_OUT/stdub examples/stdub.c6 std/analysis/ub.c6 std/analysis/parse.c6 std/analysis/ast.c6 std/analysis/lex.c6 std/core/mem.c6 std/core/types.c6 std/text/str.c6 std/os/fs.c6 std/os/walk.c6 std/os/path.c6
   $C6_OUT/stdub || test $? -le 1
   ;;
 
@@ -933,7 +933,7 @@ stdtest)
   std/async/acancel.c6) deps="std/text/str.c6" ;;
   std/analysis/ast.c6) deps="std/core/mem.c6 std/text/str.c6" ;;
   std/analysis/lex.c6) deps="std/text/str.c6" ;;
-  std/analysis/parse.c6) deps="std/analysis/lex.c6 std/core/mem.c6 std/text/str.c6" ;;
+  std/analysis/parse.c6) deps="std/analysis/ast.c6 std/analysis/lex.c6 std/core/mem.c6 std/text/str.c6" ;;
   std/analysis/ub.c6) deps="std/analysis/parse.c6 std/analysis/lex.c6 std/core/mem.c6 std/text/str.c6" ;;
   std/encoding/hpack.c6) deps="std/text/str.c6" ;;
   std/net/http2.c6) deps="" ;;
