@@ -12,6 +12,10 @@
 #      （c99 要宿主 cc、llvm 要 clang + tcc/libtcc1.a，缺了就如实 SKIP）。
 #
 # 加一个单元测试：把自断言的 `.c6` 放进 cases/ 就行，不需要改 CMake 和 CI。
+#
+# c99 那条分支走哪个后端由环境变量 C6_EMIT_BACKEND 选（legacy 默认 = 旧的
+# `c6c --emit-c`；ast = `c6c99 --emit-c99 --single-c`），取值口径与 c6c 的四条
+# 门禁共用 c6c/tests/emit-backend.inc，不设这个变量时行为与之前完全一致。
 set -u
 
 C6C=${C6C:-./c6c/build/c6c}
@@ -19,6 +23,11 @@ ROOT=${ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 CASE_DIR=$ROOT/tests/unit/cases
 CC=${C99CC:-gcc}
 LLVMCC=${LLVMCC:-clang}
+# 后端开关 + 「程序/旗子/扩展名/编译口径」表：与 c6c 那四条门禁共用同一处取值，
+# 避免阶段 F 切默认时漏改（唯一来源 c6c/tests/emit-backend.inc）。
+# legacy 分支展开后与本轮之前的命令行、判定文本逐字节相同。
+[ -f "$ROOT/c6c/tests/emit-backend.inc" ] || { echo "c6c: 缺少后端取值表 $ROOT/c6c/tests/emit-backend.inc" >&2; exit 1; }
+. "$ROOT/c6c/tests/emit-backend.inc"
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -83,9 +92,9 @@ for case in "$CASE_DIR"/*.c6; do
         c99)
             if ! command -v "$CC" >/dev/null 2>&1; then
                 skp "$name（c99）" "没有 $CC"
-            elif ! "$C6C" --emit-c "$case" -o "$WORK/$name.c" >"$WORK/$name.c.log" 2>&1; then
-                bad "$name（c99 --emit-c）" "$(sed -n '1,3p' "$WORK/$name.c.log")"
-            elif ! "$CC" -std=c99 -O0 -w "$WORK/$name.c" -o "$WORK/$name.c99" \
+            elif ! "$EMIT_PROG" $EMIT_FLAGS "$case" -o "$WORK/$name.$EMIT_C_EXT" >"$WORK/$name.c.log" 2>&1; then
+                bad "$name（c99 $EMIT_FLAG_NAME）" "$(sed -n '1,3p' "$WORK/$name.c.log")"
+            elif ! "$CC" $EMIT_CC_UNIT "$WORK/$name.$EMIT_C_EXT" -o "$WORK/$name.c99" \
                     >"$WORK/$name.c99.log" 2>&1; then
                 bad "$name（c99 编不过）" "$(sed -n '1,3p' "$WORK/$name.c99.log")"
             else

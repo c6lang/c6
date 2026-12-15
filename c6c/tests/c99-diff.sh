@@ -6,9 +6,19 @@
 # 本质区别：native 直出 ELF，C99 出可移植的 C。
 set -u
 
-C6C=${C6C:-./build/c6c}
+# 脚本自己定位（这样从仓库根 `bash c6c/tests/c99-diff.sh` 与从 c6c/ 目录跑都行；
+# c99test target 注入的是绝对 C6C/CORPUS，这一组默认值只在手工跑时生效）。
+HERE=$(cd "$(dirname "$0")" && pwd)
+C6C=${C6C:-$HERE/../build/c6c}
 CC=${CC:-gcc}
-CORPUS=${CORPUS:-tests/c}
+CORPUS=${CORPUS:-$HERE/c}
+# 后端开关 + 「程序/旗子/扩展名/编译口径」表都在 emit-backend.inc 里（唯一取值处）。
+[ -f "$HERE/emit-backend.inc" ] || { echo "c6c: 缺少后端取值表 $HERE/emit-backend.inc" >&2; exit 1; }
+. "$HERE/emit-backend.inc"
+# legacy（默认）**不打印任何东西**，输出与本轮之前逐字节相同；只有切到别的后端
+# 才多一行标注，方便把切换日的红名单读成"哪个后端跑出来的"。
+[ "$C6_EMIT_BACKEND" = legacy ] || \
+    echo "c6c: C6_EMIT_BACKEND=$C6_EMIT_BACKEND → $EMIT_PROG $EMIT_FLAGS（宿主 cc $EMIT_CC_C99DIFF）"
 # 上限（秒）：TMO 管"编一遍"（c6c / 宿主 cc），RUN_TMO 管"跑一下"。
 # 一条用例卡死不该把整轮验收挂住；`timeout -k` 保证不理 SIGTERM 的也收得掉。
 TMO=${TMO:-120}
@@ -38,10 +48,12 @@ for f in "$CORPUS"/*.c; do
     if ! timeout -k 5 "$TMO" "$C6C" "$f" -o "$TMP/$name.n" >"$TMP/$name.nlog" 2>&1; then
         bad=$((bad + 1)); badlist="$badlist $name(native-cc)"; continue
     fi
-    if ! timeout -k 5 "$TMO" "$C6C" --emit-c "$f" -o "$TMP/$name.c" >"$TMP/$name.clog" 2>&1; then
+    # 发射口径全部来自 emit-backend.inc（EMIT_PROG / EMIT_FLAGS / EMIT_C_EXT /
+    # EMIT_CC_C99DIFF）。legacy 分支展开后与本轮之前的命令行逐字节相同。
+    if ! timeout -k 5 "$TMO" "$EMIT_PROG" $EMIT_FLAGS "$f" -o "$TMP/$name.$EMIT_C_EXT" >"$TMP/$name.clog" 2>&1; then
         bad=$((bad + 1)); badlist="$badlist $name(c99-emit)"; continue
     fi
-    if ! timeout -k 5 "$TMO" "$CC" -w -O1 -o "$TMP/$name.cx" "$TMP/$name.c" >>"$TMP/$name.clog" 2>&1; then
+    if ! timeout -k 5 "$TMO" "$CC" $EMIT_CC_C99DIFF -o "$TMP/$name.cx" "$TMP/$name.$EMIT_C_EXT" >>"$TMP/$name.clog" 2>&1; then
         bad=$((bad + 1)); badlist="$badlist $name(c99-cc)"; continue
     fi
     timeout -k 5 "$RUN_TMO" "$TMP/$name.n" >"$TMP/$name.nout" 2>&1; nrc=$?

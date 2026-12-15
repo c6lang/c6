@@ -27,11 +27,41 @@ function(c6c_target name)
     VERBATIM)
 endfunction()
 
+# --- 后端开关：C6_EMIT_BACKEND（唯一取值处 c6c/tests/emit-backend.inc）-----------
+#
+# 消费 `--emit-c` 产物的五条门禁（c99test / unitcheck / testflag / outflag /
+# emitheader）不再各自写死旗子名，而是 source 同一张表，由这个变量选后端：
+#
+#   留空（默认）/ legacy  → `c6c --emit-c`（旧 IR 后端）。**不注入环境变量、
+#                          不加 c6c99 依赖**，构建图与命令行与开关存在之前逐字节相同。
+#   ast                   → `c6c99 --emit-c99 --single-c`（新 AST 后端）。
+#
+# 阶段 F「切默认」只剩改这一处（-DC6_EMIT_BACKEND=ast，或把 emit-backend.inc 里
+# 的默认值改掉）；五条脚本 + 上面的 c6c99 依赖一起跟上，不会漏改。
+# 非法取值在 configure 期就报错，而不是等五条门禁各红一次。
+set(C6_EMIT_BACKEND "$ENV{C6_EMIT_BACKEND}" CACHE STRING
+  "c6c 门禁的 C99 文本后端：空或 legacy=c6c --emit-c（默认，行为不变）；ast=c6c99 --emit-c99 --single-c")
+set(_c6c_emit_env)
+set(_c6c_emit_deps)
+if(NOT "${C6_EMIT_BACKEND}" STREQUAL "" AND NOT "${C6_EMIT_BACKEND}" STREQUAL "legacy")
+  if(NOT "${C6_EMIT_BACKEND}" STREQUAL "ast")
+    message(FATAL_ERROR
+      "C6_EMIT_BACKEND='${C6_EMIT_BACKEND}' 不认识（只支持 空 / legacy / ast）")
+  endif()
+  set(_c6c_emit_env C6_EMIT_BACKEND=${C6_EMIT_BACKEND})
+  # ast 分支要跑 c6c99，得保证它已构建（legacy 分支不需要，故默认不挂）
+  list(APPEND _c6c_emit_deps c6c99)
+  message(STATUS "c6c: 门禁的 C99 文本后端 = ast（c6c99 --emit-c99 --single-c）")
+else()
+  message(STATUS "c6c: 门禁的 C99 文本后端 = legacy（c6c --emit-c，默认，行为不变）")
+endif()
+
 # --- 2.1 单元测试（统一入口：tests/unit/run.sh）---
 # 内置自测（类型表 / IR 编码）、IR dump 稳定、以及 tests/unit/cases/*.c6
 # 里每份自断言程序（`.meta` 里声明三后端就跑三遍）。加用例只改 tests/unit，
 # 不用动 CMake / CI。
-c6c_target(unitcheck ENV C6C=${C6C_BIN} ROOT=${C6C_ROOT} DEPENDS c6c-tcc-corpus
+c6c_target(unitcheck ENV C6C=${C6C_BIN} ROOT=${C6C_ROOT} ${_c6c_emit_env}
+  DEPENDS c6c-tcc-corpus ${_c6c_emit_deps}
   COMMAND "${C6C_ROOT}/tests/unit/run.sh"
   COMMENT "c6c: unitcheck（tests/unit 单元测试：类型表/IR 自测 + IR 稳定 + 特性断言）")
 
@@ -42,10 +72,12 @@ c6c_target(hello
 
 # --- 2.2 前端 / 后端 / 命令行回归 ---
 c6c_target(runflag ENV C6C=${C6C_BIN} COMMAND ./tests/run-flag.sh)
-c6c_target(testflag ENV C6C=${C6C_BIN} COMMAND ./tests/test-flag.sh)
+c6c_target(testflag ENV C6C=${C6C_BIN} ${_c6c_emit_env} DEPENDS ${_c6c_emit_deps}
+  COMMAND ./tests/test-flag.sh)
 # `-o` 的路径语义：链接模式必须给文件（给目录 / 不存在的目录都要报错且不留
 # 产物），只出文件的模式才允许给已有目录。issue 7 的回归。
-c6c_target(outflag ENV C6C=${C6C_BIN} COMMAND ./tests/out-flag.sh)
+c6c_target(outflag ENV C6C=${C6C_BIN} ${_c6c_emit_env} DEPENDS ${_c6c_emit_deps}
+  COMMAND ./tests/out-flag.sh)
 c6c_target(ctest-c6c ENV C6C=${C6C_BIN} COMMAND ./tests/run.sh
   COMMENT "c6c: ctest-c6c（前端/后端回归，tests/run.sh）")
 
@@ -57,7 +89,8 @@ c6c_target(pmtest ENV C6C=${C6C_BIN} COMMAND ./tests/pm-tests.sh
 c6c_target(objcheck ENV C6C=${C6C_BIN} COMMAND ./tests/obj-check.sh)
 # -emit-header FILE：模块导出写成普通 C 头；头必须能被宿主 cc 以
 # `-std=c99 -Wall -Wextra -Werror` 编过，且 C 侧能按原型调用（见 tests/emit-header.sh）。
-c6c_target(emitheader ENV C6C=${C6C_BIN} COMMAND ./tests/emit-header.sh)
+c6c_target(emitheader ENV C6C=${C6C_BIN} ${_c6c_emit_env} DEPENDS ${_c6c_emit_deps}
+  COMMAND ./tests/emit-header.sh)
 # stage1 自编：c6c（不带运行时）直接编 c6c.c6。tcc 用 C89 口径收隐式声明，
 # 会遮住"头文件里少一个声明"这类问题（实测：memchr 只在 lib/rt.c6 里有定义，
 # string.h 里没声明，tcc 编得出、c6c 编不出）。放进 fast：它只编一遍全量源码，
@@ -249,7 +282,7 @@ c6c_target(diagtest ENV C6C=${C6C_BIN} ROOT=${C6C_ROOT}
   COMMENT "c6c: diagtest（tests/errors 里的编译期诊断）")
 
 c6c_target(c99test ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
-  CORPUS=${C6C_DIR}/tests/c
+  CORPUS=${C6C_DIR}/tests/c ${_c6c_emit_env} DEPENDS ${_c6c_emit_deps}
   COMMAND ./tests/c99-diff.sh
   COMMENT "c6c: c99test（native vs C99 后端差分）")
 

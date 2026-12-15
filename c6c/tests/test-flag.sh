@@ -8,9 +8,15 @@
 #   * 空块算 PASS；零个块（或被过滤空了）时静默退出 0，和 tcc 一样；
 #   * -test -o 只写文件不跑；多文件（多 TU）的块都登记进来；
 #   * 和 -fsyntax-only/-c/-E/--emit-c/--emit-llvm 互斥，-nostdlib 不行。
+#     （互斥清单里的旗子名从 c6c/tests/emit-backend.inc 取值；C6_EMIT_BACKEND
+#     切换时自动跟上，但 ast 分支的退 2 理由是"未知选项"不是互斥，见第 7 条。）
 set -u
 
 C6C=${C6C:-./build/c6c}
+# 互斥断言里的旗子名从唯一取值处来（C6_EMIT_BACKEND 切换时与 main.c6 一起跟上）。
+HERE=$(cd "$(dirname "$0")" && pwd)
+[ -f "$HERE/emit-backend.inc" ] || { echo "c6c: 缺少后端取值表 $HERE/emit-backend.inc" >&2; exit 1; }
+. "$HERE/emit-backend.inc"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 TMPDIR="$WORK/tmp"
@@ -212,7 +218,13 @@ for f in same diamond; do
 done
 
 # 7) 模式互斥：-test 是"编完就跑"，和只出文件/只查错的模式不能一起用
-for badflag in -fsyntax-only -c -E --emit-c --emit-llvm -nostdlib; do
+#    旗子名取自 emit-backend.inc。LEGACY-ONLY 语义：legacy 下 `--emit-c` 是 c6c 的
+#    真模式，退 2 来自 `-test` 互斥判定（main.c6:1485-1487）；ast 下 `--emit-c99`
+#    只在 argv[1] 位置才转交，放在 `-test` 后面会被 parse_args 当**未知选项**退 2
+#    （实测文本：`未知选项 '--emit-c99'`）——退出码仍是 2 但**理由不对**，这条
+#    断言在 ast 分支是空心的。真要在 ast 下守住互斥，必须同提交给 main.c6 补
+#    `--emit-c99` + `-test` 的判定（docs/design/c99-legacy-removal.md §2.4 / §8 坑 2）。
+for badflag in -fsyntax-only -c -E "$EMIT_FLAG_NAME" --emit-llvm -nostdlib; do
     "$C6C" -test "$badflag" -o "$WORK/x" "$WORK/blocks.c6" >"$WORK/m.out" 2>"$WORK/m.err"
     rc=$?
     if [ "$rc" = 2 ]; then
