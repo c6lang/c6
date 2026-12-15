@@ -397,9 +397,9 @@ static void c99_emit_data(void)
                     DFIX_OFF[i], sn, (int)DFIX_ADD[i]);
         }
     }
-    for (i = 0; i < C99_NRL; i++)
-        fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %u));\n", C99_RLOFF[i],
-                C99_RLTGT[i]);
+    for (i = 0; i < NDR; i++)
+        fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %u));\n", DR_OFF[i],
+                DR_TGT[i]);
     fprintf(f, "}\n\n");
 }
 
@@ -974,7 +974,7 @@ static void gen_one_global_inner(u32 ty, Declarator *d)
 
             for (i2 = 0; i2 < 8; i2++)
                 DATA_IMG.p[goff + i2] = (u8)(va >> (8 * i2));
-            c99_reloc_add(goff, off);
+            dr_reloc_add(goff, off);
         } else {
             pa_error("字符串初始化器只能给数组或指针");
         }
@@ -3114,7 +3114,7 @@ static int pa_finish(const char *out)
             if (C99_FNSTAT[i])
                 fprintf(cf, "static ");
             fprintf(cf, "uint64_t %s(", C99_FNNAME[i]);
-            if (c99_wasm_mode() && !c99_real_variadic(C99_FNNAME[i])) {
+            if (env_llvm_wasm() && !c99_real_variadic(C99_FNNAME[i])) {
                 /* wasm call_indirect 要求签名严格一致：非真变参函数一律
                  * 声明成 8 定参（和 c99.c6 里的调用点 cast 对齐）。 */
                 for (k2 = 0; k2 < C99_WASM_NARGS; k2++)
@@ -3158,7 +3158,7 @@ static int pa_finish(const char *out)
          * 注意：synth_test_main() 并不看 PA_RELOC——既没有 main 又有 test
          * 块时它会合成一个 "main" 并回填 PA_MAIN，所以 `-c` 下带 test 块
          * 的 TU 会走"有 main"分支，维持改动前的行为。 */
-        if (C6C_OBJ_OUT && !c99_wasm_mode()) {
+        if (C6C_OBJ_OUT && !env_llvm_wasm()) {
             /* 逐 TU C99：每个 TU（含入口 TU）都把本 TU 的 data init /
              * CTORS / DTORS 放进带名 section，由入口 TU 的 main 包装显式按
              * data→ctors→main→dtors(逆序) 调用。不能挂 ELF 的
@@ -3191,7 +3191,7 @@ static int pa_finish(const char *out)
         }
         if (PA_MAIN) {
             c99_sym((u32)PA_MAIN->val, mn, sizeof(mn));
-            if (C6C_OBJ_OUT && !c99_wasm_mode()) {
+            if (C6C_OBJ_OUT && !env_llvm_wasm()) {
                 fprintf(cf,
                         "extern void (*const __start_c6c_data[])(void);\n"
                         "extern void (*const __stop_c6c_data[])(void);\n"
