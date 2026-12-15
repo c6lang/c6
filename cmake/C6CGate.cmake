@@ -9,18 +9,18 @@
 #   check-all-perf  再加验收 (4) 的跑分与内存门槛
 #
 # fast 挪出去的都是"要重跑一整遍全量编译"的：selfhost + selftest（两遍 ~12 MB
-# 全量编译）、stdtest（381 个模块）、test + diagtest（120+ 用例与 316 条诊断）、
+# 全量编译）、stdtest（401 个模块）、test + diagtest（120+ 用例与 316 条诊断）、
 # c99test（51 条 gcc 差分，165 s）、build-tcc（编 tcc + 第三代 selfhost）。
 
 add_custom_target(fast
   DEPENDS lint unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
-          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext ubcli-complete dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
+          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
           embedcheck pkgcheck tests2-check tests1-check ctutest c99suite ${C6C_LLVM_TARGETS}
   COMMENT "c6c: fast（快速门禁 ≈40 s，含外部语料 c99suite / 上游 tests1·tests2 / native 内联汇编机器码 / wasm32 直出 / tests/unit 单元测试（含 bf16 三后端））")
 
 add_custom_target(check-all-c6c
   DEPENDS unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
-          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext ubcli-complete dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
+          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
           embedcheck pkgcheck ctutest selfhost selfhost-opt selftest stdtest diagtest c99test
           c99suite ${C6C_LLVM_TARGETS} test-c6c build-tcc tests1-check tests2-check regression-c6c kernelvmlinux
   COMMENT "c6c: check-all-c6c（全量验收：fixpoint / 全部后端 / wasm32 直出 / 语料 / 编出 tcc + 第三代 selfhost + c6c .o 链接 vmlinux 启动）")

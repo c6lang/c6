@@ -442,7 +442,7 @@ L1–L8 都已经实现（不再有「设计上就不做」的条目）；下面
 
 ```sh
 cmake --build build --target stdub       # 用 c6c 编出 c6c/build/stdub（无参数直接跑会分析演示样例）
-cmake --build build --target stdtest     # 三个模块的 test 块全绿（349 个模块、0 failure）
+cmake --build build --target stdtest     # std/ 全部模块逐个 -fsyntax-only 通过（401 个模块，通过 401 / 失败 0）
 cmake --build build --target ubcli-complete  # c6c --ub 完整 UB 引擎回归（不设 C6_STDUB，56 项）
 cmake --build build --target ubcli       # 外部 stdub 转交路径回归（8 项，用随 c6c 构建的 stdub）
 cmake --build build --target ubpp        # stdub 预处理接入回归（tests/ub-pp.sh，19 项：宏/#include/-I/角色宏/opaque/抑制注释）
