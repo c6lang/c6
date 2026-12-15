@@ -10,6 +10,9 @@
 set -u
 
 C6C=${C6C:-./build/c6c}
+if [ ! -x "$C6C" ] && [ -x ./c6c/build/c6c ]; then
+    C6C=./c6c/build/c6c
+fi
 # 默认用随 c6c 构建的 stdub（c6c/build/stdub），退回到回归产物 out/tests/std-ub；
 # 不再写死某台开发机的绝对路径。CMake 的 ubcli target 会显式传 STDUB。
 HERE=$(cd "$(dirname "$0")" && pwd)

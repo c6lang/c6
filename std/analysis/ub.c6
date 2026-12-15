@@ -104,6 +104,11 @@ enum UbCheck {
     UB_PTR_CMP,              /* 不同对象的指针关系比较 / 相减 */
     UB_NULL_CALL,            /* 调用空函数指针 */
     UB_CALL_TYPE,            /* 函数指针类型不兼容调用 */
+    UB_DANGLE,               /* 局部地址存进活得比它久的对象：悬垂指针 */
+    UB_UNINIT_STACK,         /* 读未初始化的栈对象（声明了没写过就读） */
+    UB_RODATA,               /* 写只读存储：字符串字面量 / const 对象 */
+    UB_NORETURN,             /* 非 void 函数缺少返回值 / 返回类型不匹配 */
+    UB_UNSEQ,                /* 无序列点的重复修改 / 改了又读 */
     UB_UNAUDITED,            /* 说不准的访问：审计模式下逐条报 */
 };
 
@@ -220,6 +225,18 @@ struct Var {
     i64 al_off;
     int al_lo;
     int al_hi;
+    /* 二期新增（UB-UNINIT-STACK / UB-RODATA / UB-DANGLE）：
+     *   uninit = 0 写过或说不准（不报）/ 1 每条路都没写过（读它一定 UB）/
+     *            2 只有部分路径没写过（读它可能 UB）
+     *   ro     = 1 这一格的指针值指向只读存储（字符串字面量 / const 对象）
+     *   dangle = 这一格存着 `&dlocal`，而 dlocal 在 dline 之后结束生命周期 */
+    int uninit;
+    int ro;
+    int dangle;
+    int dangle_conf;           /* 0=一定 1=可能 */
+    Str dlocal;
+    int dline;                 /* 那个局部的作用域结束行；0=函数末尾 */
+    int is_param;              /* 根是形参（地址可以交给调用方，不算逃逸） */
     Var *next;
 };
 
@@ -387,6 +404,22 @@ static Var *pointee_root(Ctx *c, AstExpr *e);
 static Sx sx_of_expr(Ctx *c, AstExpr *e);
 static Rng rng_of_expr(Ctx *c, AstExpr *e);
 static int join_var_fields(Var *t, Var *s);
+static int join_extra(Var *t, Var *s);
+static void chk_uninit_read(Ctx *c, AstExpr *e);
+static void chk_uninit_slot(Ctx *c, AstExpr *site, AstExpr *base, int wr);
+static void emit_uninit_stack(Ctx *c, AstExpr *site, Str name, Type *t, int unc);
+static void mark_slot_written(Ctx *c, Str key, int whole);
+static void chk_ro_write(Ctx *c, AstExpr *lhs);
+static void chk_ro_arg(Ctx *c, AstExpr *arg, const char *fn);
+static void chk_dangle_store(Ctx *c, AstExpr *lhs, AstExpr *rhs);
+static AstExpr *strip_casts(AstExpr *e);
+static int local_addr_of(Ctx *c, AstExpr *rhs, Str *out, int *is_param);
+static void chk_uninit_read(Ctx *c, AstExpr *e);
+static void chk_uninit_slot(Ctx *c, AstExpr *site, AstExpr *base, int wr);
+static void mark_slot_written(Ctx *c, Str key, int whole);
+static void chk_ro_write(Ctx *c, AstExpr *lhs);
+static void chk_dangle_store(Ctx *c, AstExpr *lhs, AstExpr *rhs);
+static void chk_ro_arg(Ctx *c, AstExpr *arg, const char *fn);
 static int ctx_param_idx(Ctx *c, Str name);
 static void taint_slot(Ctx *c, Str key, Type *t);
 static FnSum *sum_find(Ub *u, Func *f);
@@ -902,6 +935,11 @@ const char *ub_check_name(int check)
     case UB_PTR_CMP: return "UB-PTRCMP";
     case UB_NULL_CALL: return "UB-NULLCALL";
     case UB_CALL_TYPE: return "UB-CALLTYPE";
+    case UB_DANGLE: return "UB-DANGLE";
+    case UB_UNINIT_STACK: return "UB-UNINIT-STACK";
+    case UB_RODATA: return "UB-RODATA";
+    case UB_NORETURN: return "UB-NORETURN";
+    case UB_UNSEQ: return "UB-UNSEQ";
     case UB_UNAUDITED: return "UB-UNAUDITED";
     default: return "UB-?";
     }
@@ -931,6 +969,11 @@ const char *ub_check_title(int check)
     case UB_PTR_CMP: return "不同对象的指针比较";
     case UB_NULL_CALL: return "调用空函数指针";
     case UB_CALL_TYPE: return "函数指针类型不兼容";
+    case UB_DANGLE: return "悬垂的局部地址";
+    case UB_UNINIT_STACK: return "读未初始化的栈内存";
+    case UB_RODATA: return "写只读存储";
+    case UB_NORETURN: return "函数缺少返回值";
+    case UB_UNSEQ: return "无序列点的重复修改";
     case UB_UNAUDITED: return "没审计过的内存访问";
     default: return "未分类";
     }
@@ -1053,6 +1096,13 @@ static Var *var_get(Ctx *c, Str name, Type *type)
     v->al_off = 0;
     v->al_lo = 0;
     v->al_hi = 0;
+    v->uninit = 0;
+    v->ro = 0;
+    v->dangle = 0;
+    v->dangle_conf = 0;
+    v->dlocal = sx_empty();
+    v->dline = 0;
+    v->is_param = 0;
     v->next = c->vars;
     c->vars = v;
     return v;
@@ -1080,6 +1130,10 @@ static void var_set(Ctx *c, Str name, Type *type, int state, Sx size, int line)
     v->al_off = 0;
     v->al_lo = 0;
     v->al_hi = 0;
+    v->ro = 0;                   /* 换过值：指向字面量 / 悬垂的事实都作废 */
+    v->dangle = 0;
+    v->dlocal = sx_empty();
+    v->dline = 0;
 }
 
 static Var *vars_clone_from(Ctx *c, Var *snap);
@@ -1151,6 +1205,13 @@ static void vars_merge(Ctx *c, Var *a, Var *b)
             v->al_lo = 0;
             v->al_hi = 0;
         }
+        if (o)
+            join_extra(v, o);            /* 二期事实：没写过 / 只读段 / 悬垂 */
+        else {
+            v->uninit = 0;
+            v->ro = 0;
+            v->dangle = 0;
+        }
     }
 }
 
@@ -1176,6 +1237,48 @@ static void var_forget(Ctx *c, Str name, Type *type)
     v->al_off = 0;
     v->al_lo = 0;
     v->al_hi = 0;
+    v->uninit = 0;               /* 值说不准：不能断定「没写过」 */
+    v->ro = 0;
+    v->dangle = 0;
+    v->dangle_conf = 0;
+    v->dlocal = sx_empty();
+    v->dline = 0;
+}
+
+/* 汇合时二期事实的合并：两条路不一样就按保守方向降级 */
+static int join_extra(Var *t, Var *s)
+{
+    int chg = 0;
+    int a = 0;
+    int b = 0;
+
+    if (t->uninit != s->uninit) {
+        a = t->uninit > s->uninit ? t->uninit : s->uninit;
+        b = t->uninit < s->uninit ? t->uninit : s->uninit;
+        /* 一条路写过（0）、另一条没写过（1/2）：变成「可能没写过」 */
+        t->uninit = (b == 0 && a >= 1) ? 2 : a;
+        chg = 1;
+    }
+    if (t->ro != s->ro && t->ro) {
+        t->ro = 0;               /* 只有一条路指向只读段：别拿它判死 */
+        chg = 1;
+    }
+    if (t->dangle != s->dangle
+        || (t->dangle && (!str_eq(t->dlocal, s->dlocal) || t->dline != s->dline))) {
+        if (t->dangle) {
+            t->dangle = s->dangle ? 1 : 0;
+            t->dangle_conf = s->dangle ? 1 : 0;
+            if (!t->dangle) {
+                t->dlocal = sx_empty();
+                t->dline = 0;
+            }
+            chg = 1;
+        }
+    } else if (t->dangle && !t->dangle_conf && s->dangle_conf) {
+        t->dangle_conf = 1;      /* 有一条路是条件里存的：只能算「可能」 */
+        chg = 1;
+    }
+    return chg;
 }
 
 /* 顺着 `q = p; r = q` 的拷贝链找到真正的堆对象（最多 8 跳，防环）。
@@ -3421,7 +3524,9 @@ static int addr_of(Ctx *c, AstExpr *e, Addr *out)
         AstExpr *p = 0;
         AstExpr *ix = 0;
         int esz = 0;
+        int base_ok = 0;
         i64 k = 0;
+        i64 bytes = 0;
         Sx sx = sx_unk();
         Type *ta = expr_type(c, e->a);
         Type *tb = expr_type(c, e->b);
@@ -3436,8 +3541,7 @@ static int addr_of(Ctx *c, AstExpr *e, Addr *out)
         } else {
             return 0;
         }
-        if (!addr_of(c, p, out))
-            return 0;
+        base_ok = addr_of(c, p, out);
         esz = expr_elem_size(c, p);
         if (esz <= 0) {
             addr_unknown(out);
@@ -3458,7 +3562,24 @@ static int addr_of(Ctx *c, AstExpr *e, Addr *out)
         }
         if (e->op == AST_OP_SUB && p == e->a)
             k = -k;
-        addr_add_bytes(out, k * (i64)esz);
+        bytes = k * (i64)esz;
+        if (!base_ok) {
+            if (bytes == 0) {
+                addr_unknown(out);
+                return 0;
+            }
+            /* 基址对齐未知、但偏移是常量且非 0：地址可能对齐也可能不对齐
+             * （lo=1 是每条路径都保证的下界，hi=16 是最好可能的对齐）。
+             * 之前这里直接当未知、只在 -S 报 UNAUDITED；现在默认按「可能」报。 */
+            out->state = 2;
+            out->base = 0;
+            out->off = 0;
+            out->lo = 1;
+            out->hi = 16;
+            out->is_null = 0;
+            return 1;
+        }
+        addr_add_bytes(out, bytes);
         return out->state != 0;
     }
     if (e->kind == AE_UNARY && e->op == AST_OP_DEREF) {
@@ -4482,6 +4603,8 @@ static void chk_index(Ctx *c, AstExpr *site, AstExpr *base, AstExpr *idx, int wr
         return;
     }
     c->no_audit--;
+    if (!wr)
+        chk_uninit_slot(c, site, base, wr);   /* 读没写过的栈元素 */
     t = expr_type(c, base);
     if (!t || (t->kind != TY_ARRAY && t->kind != TY_PTR))
         return;
@@ -4747,6 +4870,8 @@ static void chk_member(Ctx *c, AstExpr *n, int wr)
             return;                  /* `p->m()` 的 self 可以显式给 0：方法自己判空 */
         if (deref_check(c, n->a, n, wr))
             return;
+        if (!wr)
+            chk_uninit_slot(c, n, n->a, wr);   /* 读没写过的字段 */
         {
             Type *bt = expr_type(c, n->a);
             Type *ft = expr_type(c, n);
@@ -4784,6 +4909,8 @@ static void chk_member(Ctx *c, AstExpr *n, int wr)
         Type *ft = expr_type(c, n);
         Type *bt = lval_type_of_expr(c, n->a, 0);
 
+        if (!wr)
+            chk_uninit_slot(c, n, n->a, wr);   /* 读没写过的结构体字段 */
         if (ft && bt) {
             Addr aa = { 0, 0, 0, 0, 0, 0 };
 
@@ -4834,6 +4961,8 @@ static void chk_un(Ctx *c, AstExpr *n, int wr)
     if (chk_ptr_arith(c, n, wr))
         return;
     bad = deref_check(c, n->a, n, wr);
+    if (!wr && !bad)
+        chk_uninit_slot(c, n, n->a, wr);   /* 读没写过的栈对象 */
     pt = expr_type(c, n->a);
     if (pt && (pt->kind == TY_PTR || pt->kind == TY_ARRAY
                || pt->kind == TY_SLICE))
@@ -4909,6 +5038,53 @@ static void chk_strcpy_lit(Ctx *c, AstExpr *n, const char *fn)
                 ub_snip(u, n, n->line), msg,
                 ub_fix(FIX_REPLACE, n->line, text, code));
     }
+}
+
+/* 写只读段的库函数目的地：`strcpy("abc", src)` / `memcpy(s, …)`（s 来自字面量） */
+static void chk_ro_arg(Ctx *c, AstExpr *arg, const char *fn)
+{
+    Ub *u = c->u;
+    AstExpr *p = strip_casts(arg);
+    Var *v = 0;
+    Str nm = { (char[:]){ 0, 0 } };
+    Sb *b = 0;
+    Str msg = { (char[:]){ 0, 0 } };
+    Str text = { (char[:]){ 0, 0 } };
+    Str code = { (char[:]){ 0, 0 } };
+
+    if (c->sum_mode || !p)
+        return;
+    if (p->kind != AE_STR && p->kind != AE_IDENT)
+        return;
+    if (p->kind == AE_IDENT) {
+        Type *t = 0;
+
+        nm = p->name;
+        v = var_find(c, nm);
+        t = expr_type(c, p);
+        if (!v || !v->ro) {
+            if (!t || t->kind != TY_PTR || !t->elem || !t->elem->is_const)
+                return;            /* 既不是字面量地址也不是 const 指针 */
+        }
+    } else {
+        nm = ub_s(u->a, "字符串字面量");
+    }
+    b = sb_open(u->a, 240);
+    sb_cs(b, fn);
+    sb_cs(b, " 的目的地 ");
+    sb_s(b, nm);
+    sb_cs(b, " 是只读存储（字符串字面量 / const 对象）：往里拷就是未定义行为");
+    msg = sb_close(b);
+    b = sb_open(u->a, 240);
+    sb_cs(b, "把目的地换成可写的缓冲区（数组或 malloc 出来的空间），再让 ");
+    sb_cs(b, fn);
+    sb_cs(b, " 往里写");
+    text = sb_close(b);
+    code = ub_s(u->a, "char buf[64] = { 0 };\n"
+                      "memcpy(buf, src, n);   // 目的地改成可写缓冲");
+    ub_emit(u, UB_RODATA, CONF_CERTAIN, arg->line, arg->col,
+            ub_snip(u, arg, arg->line), msg,
+            ub_fix(FIX_REPLACE, arg->line, text, code));
 }
 
 static void chk_null_args(Ctx *c, AstExpr *n, const char *fname, int mask,
@@ -6437,32 +6613,38 @@ static void chk_call(Ctx *c, AstExpr *n)
         }
         chk_buf_len(c, n, arg, arg->next ? arg->next->next : 0, "memcpy");
         chk_null_args(c, n, "memcpy", 0x3, "memcpy(dst, src, n);");
+        chk_ro_arg(c, arg, "memcpy");
         return;
     }
     if (str_is(name, "memmove")) {
         chk_buf_len(c, n, arg, arg->next ? arg->next->next : 0, "memmove");
         chk_null_args(c, n, "memmove", 0x3, "memmove(dst, src, n);");
+        chk_ro_arg(c, arg, "memmove");
         return;
     }
     if (str_is(name, "memset")) {
         /* 第二个参数是填充字节，只有第一个是指针 */
         chk_buf_len(c, n, arg, arg->next ? arg->next->next : 0, "memset");
         chk_null_args(c, n, "memset", 0x1, "memset(dst, 0, n);");
+        chk_ro_arg(c, arg, "memset");
         return;
     }
     if (str_is(name, "strcpy")) {
         chk_strcpy_lit(c, n, "strcpy");
         chk_null_args(c, n, "strcpy", 0x3, "strcpy(dst, src);");
+        chk_ro_arg(c, arg, "strcpy");
         return;
     }
     if (str_is(name, "strcat")) {
         chk_strcpy_lit(c, n, "strcat");
         chk_null_args(c, n, "strcat", 0x3, "strcat(dst, src);");
+        chk_ro_arg(c, arg, "strcat");
         return;
     }
     if (str_is(name, "strncpy")) {
         chk_buf_len(c, n, arg, arg->next ? arg->next->next : 0, "strncpy");
         chk_null_args(c, n, "strncpy", 0x3, "strncpy(dst, src, n);");
+        chk_ro_arg(c, arg, "strncpy");
     }
 }
 
@@ -6676,6 +6858,9 @@ static void ub_assign(Ctx *c, AstExpr *n)
         return;
     }
     lt = expr_type(c, lhs);
+    /* 二期：写只读段 / 把本帧对象的地址存进活得更久的地方 */
+    chk_ro_write(c, lhs);
+    chk_dangle_store(c, lhs, n->b);
     /* 左值（变量 / 字段 / 元素 / `*pp`）都归到某个槽键上 */
     key = slot_key(c, lhs, 1);
     if (key.s.len > 0 && key.s.data[0] == '&')
@@ -6797,11 +6982,48 @@ static void ub_assign(Ctx *c, AstExpr *n)
             && lhs->a && lhs->a->kind == AE_IDENT)
             obj = var_resolve(c, var_find(c, lhs->a->name));
         if (obj) {
-            if (lhs->kind == AE_UNARY && lhs->op == AST_OP_DEREF)
+            if (lhs->kind == AE_UNARY && lhs->op == AST_OP_DEREF) {
                 obj->wrote_target = 1;
+                obj->uninit = 0;   /* 整对象经指针被写过：别再报没初始化 */
+            }
             if (obj->state == VS_HEAP)
                 obj->state = VS_HEAP_INIT;
         }
+    }
+    /* 二期事实：这一格被写过（UB-UNINIT-STACK），以及拷过来的只读 / 悬垂 */
+    if (key.s.len > 0 && key.s.data[0] != '&') {
+        AstExpr *src = strip_casts(n->b);
+        int whole = (lhs->kind == AE_IDENT) ? 1 : 0;
+        int lit = 0;
+
+        mark_slot_written(c, key, whole);
+        /* 符号下标写了一格：说不准是哪一格，整块都当作写过 */
+        if (str_has(key, "[*]")) {
+            Var *rv = var_find(c, key_base(key));
+
+            if (rv)
+                rv->uninit = 0;
+        }
+        if (src && src->kind == AE_STR && lt && lt->kind == TY_PTR)
+            lit = 1;               /* `s = "abc"`：这一格指向只读段 */
+        if (src && src->kind == AE_IDENT) {
+            Var *sv = var_find(c, src->name);
+
+            if (sv) {
+                if (sv->ro)
+                    lit = 1;       /* `q = s`：只读地址拷过来了 */
+                if (sv->dangle) {
+                    Var *dv = var_get(c, key, lt);
+
+                    dv->dangle = 1;      /* `q = p`：悬垂地址跟着拷贝走 */
+                    dv->dangle_conf = sv->dangle_conf;
+                    dv->dlocal = sv->dlocal;
+                    dv->dline = sv->dline;
+                }
+            }
+        }
+        if (lit)
+            var_get(c, key, lt)->ro = 1;
     }
     /* 形参这一格被重新指向别的对象（含置空）：摘要里它对「原对象」的作用要
      * 降级成说不准 —— 不然 `free(p); p = 0;` 之后调用方会被当成安全。
@@ -6839,6 +7061,8 @@ static void ub_expr(Ctx *c, AstExpr *n, int wr)
     case AE_STR:
     case AE_BOOL:
     case AE_IDENT:
+        if (!wr)
+            chk_uninit_read(c, n);       /* UB-UNINIT-STACK：读没写过的栈槽 */
         break;
     case AE_FSTRING: {
         AstFStrPart *p = n->parts;
@@ -6881,6 +7105,19 @@ static void ub_expr(Ctx *c, AstExpr *n, int wr)
                 ub_expr(c, arg->a, 1);
                 continue;
             }
+            if (arg && arg->kind == AE_IDENT) {
+                Type *at = ident_type(c, arg->name);
+                Var *av = var_find(c, arg->name);
+
+                if (av && at && (at->kind == TY_ARRAY || at->kind == TY_SLICE)) {
+                    if (!trust)
+                        av->uninit = 0;    /* 地址交出去了：里面可能被填 */
+                } else if (av && av->uninit && at
+                           && (at->kind == TY_STRUCT || at->kind == TY_UNION)) {
+                    /* 整个没写过的聚合按值传出去：读的就是没初始化的字节 */
+                    emit_uninit_stack(c, arg, arg->name, at, av->uninit == 2);
+                }
+            }
             ub_expr(c, arg, 0);
         }
         c->in_callee++;
@@ -6890,7 +7127,10 @@ static void ub_expr(Ctx *c, AstExpr *n, int wr)
     }
     case AE_UNARY:
         chk_un(c, n, wr);
-        ub_expr(c, n->a, 0);
+        if (n->op == AST_OP_ADDR)
+            ub_expr(c, n->a, 1);   /* 取地址不是读值：别说它「没初始化」 */
+        else
+            ub_expr(c, n->a, 0);
         break;
     case AE_BINARY: {
         Str guard = { (char[:]){ 0, 0 } };
@@ -6958,6 +7198,8 @@ static void ub_expr(Ctx *c, AstExpr *n, int wr)
         ub_expr(c, n->b, 0);
         break;
     case AE_POSTFIX:
+        /* `x++`：值要先读出来才能加一，没写过就是读垃圾 */
+        chk_uninit_read(c, n->a);
         ub_expr(c, n->a, 1);
         break;
     case AE_TRY:
@@ -7035,6 +7277,1248 @@ static void chk_string_init(Ctx *c, Sym *y, AstExpr *in)
     }
 }
 
+/* ---- 二期：未初始化的栈对象（UB-UNINIT-STACK） ----
+ *
+ * c6 的 C19 约束要求每个变量定义带初始化器（static 与 VLA 除外），所以这一类
+ * 在 c6 里主要来自三处：VLA（`u8 buf[n]` 允许不初始化）、C 风格声明（分析器
+ * 仍然吃得下）与「部分写过的聚合」。读一个从未写过的栈槽就是 UB；部分写过
+ * （有的路径写了、有的没写）只能算「可能」。malloc 堆的未初始化走
+ * UB-UNINIT，这里只管栈。 */
+
+/* 这个槽是不是本帧对象（非 static 局部 / 形参） */
+static int var_is_frame_local(Ctx *c, Var *v)
+{
+    Sym *s = 0;
+
+    if (!v || !c->fn)
+        return 0;
+    if (v->is_static)
+        return 0;
+    s = parse_local_find(c->u->prog, c->fn, v->name);
+    if (!s)
+        return 0;
+    if (s->is_static)
+        return 0;
+    return s->kind == SYM_LOCAL || s->kind == SYM_PARAM;
+}
+
+/* 声明语句在哪个块的末尾：取块的最后一行（0 = 函数体这一层） */
+static int stmts_max_line(AstStmt *s)
+{
+    int m = 0;
+    AstDecl *d = 0;
+
+    for (; s; s = s->next) {
+        if (s->line > m)
+            m = s->line;
+        if (s->body && s->body->line > m)
+            m = s->body->line;
+        {
+            int k = stmts_max_line(s->body);
+
+            if (k > m)
+                m = k;
+        }
+        {
+            int k = stmts_max_line(s->els);
+
+            if (k > m)
+                m = k;
+        }
+        {
+            int k = stmts_max_line(s->init);
+
+            if (k > m)
+                m = k;
+        }
+        {
+            int k = stmts_max_line(s->step);
+
+            if (k > m)
+                m = k;
+        }
+        for (d = s->decls; d; d = d->next)
+            if (d->line > m)
+                m = d->line;
+    }
+    return m;
+}
+
+/* 报「读没写过的栈槽」 */
+static void emit_uninit_stack(Ctx *c, AstExpr *site, Str name, Type *t, int unc)
+{
+    Ub *u = c->u;
+    Str tn = t ? ty_name(u->a, t) : ub_s(u->a, "?");
+    Sb *b = sb_open(u->a, 220);
+    Str msg = { (char[:]){ 0, 0 } };
+    Str text = { (char[:]){ 0, 0 } };
+    Str code = { (char[:]){ 0, 0 } };
+
+    sb_s(b, name);
+    sb_cs(b, " 声明之后还没有被写过（栈上不会自动清零），现在就把它的值读出来"
+             "是未定义行为");
+    msg = sb_close(b);
+    b = sb_open(u->a, 220);
+    sb_cs(b, "声明的时候顺手给个初值：");
+    sb_s(b, name);
+    sb_cs(b, " = 0;（数组用 = { 0 }，结构体按字段给），或者先写一遍再读");
+    text = sb_close(b);
+    code = ub_cat4(u->a, tn, ub_s(u->a, " "), name,
+                   ub_s(u->a, " = 0;   // 声明即初始化，别读没写过的栈内存"));
+    ub_emit(u, UB_UNINIT_STACK, unc ? CONF_POSSIBLE : CONF_CERTAIN,
+            site->line, site->col, ub_snip(u, site, site->line), msg,
+            ub_fix(FIX_REPLACE, site->line, text, code));
+}
+
+/* 读一个名字的值（wr=0）：栈上没写过就报 */
+static void chk_uninit_read(Ctx *c, AstExpr *e)
+{
+    Ub *u = c->u;
+    Var *v = 0;
+    Type *t = 0;
+
+    if (c->sum_mode || !e || e->kind != AE_IDENT)
+        return;
+    if (e->name.s.len == 0)
+        return;
+    v = var_find(c, e->name);
+    if (!v || !v->uninit)
+        return;
+    if (!var_is_frame_local(c, v))
+        return;
+    t = v->type ? v->type : expr_type(c, e);
+    if (t && (t->kind == TY_ARRAY || t->kind == TY_SLICE || t->kind == TY_STRUCT
+              || t->kind == TY_UNION || t->kind == TY_FUNC))
+        return;                    /* 聚合/数组名字是地址，不算读值 */
+    emit_uninit_stack(c, e, e->name, t, v->uninit == 2);
+}
+
+/* 聚合的某个字段 / 元素：根没写过、这个具体槽也没写过 → 报 */
+static void chk_uninit_slot(Ctx *c, AstExpr *site, AstExpr *base, int wr)
+{
+    Ub *u = c->u;
+    Str key = slot_key(c, site, 0);
+    Str bk = slot_key(c, base, 0);
+    Var *fv = 0;
+    Var *rv = 0;
+    Var *w = 0;
+    int unc = 0;
+
+    if (c->sum_mode || wr || key.s.len == 0)
+        return;
+    fv = var_find(c, key);
+    if (fv && !fv->uninit)
+        return;                    /* 这个字段 / 元素写过 */
+    rv = bk.s.len > 0 ? var_find(c, bk) : 0;
+    if (!rv || !rv->uninit) {
+        if (fv && fv->uninit)
+            emit_uninit_stack(c, site, key, fv->type, fv->uninit == 2);
+        return;
+    }
+    if (!var_is_frame_local(c, rv))
+        return;
+    /* 有的槽写过（比如只写了 a[0] 又去读 a[i]）：只能算可能 */
+    for (w = c->vars; w; w = w->next) {
+        if (w->name.s.len > bk.s.len + 1 && w->name.s.data[0] != '&'
+            && (str_has(w->name, "[") || str_has(w->name, "."))
+            && w->uninit == 0) {
+            Str pre = w->name;
+            int i = 0;
+
+            for (i = 0; i < bk.s.len; i++)
+                if (pre.s.data[i] != bk.s.data[i])
+                    break;
+            if (i == bk.s.len && (pre.s.data[i] == '['
+                                  || pre.s.data[i] == '.')) {
+                unc = 1;
+                break;
+            }
+        }
+    }
+    if (rv->uninit == 1 && !unc)
+        unc = 0;
+    emit_uninit_stack(c, site, key, rv->type, unc || rv->uninit == 2);
+}
+
+/* 把某个槽 / 它的根标成「写过」 */
+static void mark_slot_written(Ctx *c, Str key, int whole)
+{
+    Var *v = 0;
+    Str root = key;
+    int i = 0;
+
+    if (key.s.len == 0)
+        return;
+    v = var_find(c, key);
+    if (!v) {
+        v = var_get(c, key, 0);
+        v->type = 0;
+    }
+    v->uninit = 0;
+    if (whole)
+        return;
+    /* 只写了字段/元素：根的「没写过」还在（读别的字段/元素仍要报），
+     * 但已经写过一格 → 降成「可能」 */
+    for (i = 0; i < root.s.len; i++) {
+        if (root.s.data[i] == '.' || root.s.data[i] == '[') {
+            root = (Str){ (char[:]){ root.s.data, i } };
+            break;
+        }
+    }
+    if (root.s.len > 0 && root.s.len < key.s.len) {
+        Var *rv = var_find(c, root);
+
+        if (rv && rv->uninit == 1)
+            rv->uninit = 2;
+    }
+}
+
+/* ---- 二期：写只读存储（UB-RODATA） ----
+ *
+ * 指向只读存储的指针值得记下来：`char *s = "abc"` 的 s 指向 .rodata，
+ * `const T x` 的 x 本身就是只读对象。经它写入（直接赋值 / 下标 / 成员 /
+ * strcpy·memcpy 的目的地）都是 UB。`char buf[] = "abc"` 是数组拷贝，
+ * 可写，不算。 */
+
+/* 这个槽现在是不是指向只读存储 */
+static int slot_is_ro(Ctx *c, Var *v)
+{
+    if (v && v->ro)
+        return 1;
+    return 0;
+}
+
+/* 表达式本身是不是字符串字面量（可穿一层 cast） */
+static AstExpr *strip_casts(AstExpr *e)
+{
+    while (e && e->kind == AE_CAST)
+        e = e->a;
+    return e;
+}
+
+/* 写目标：名字 / 下标 / 成员 / 解引用 → 只读段就要报 */
+static Var *ro_root_var(Ctx *c, AstExpr *e)
+{
+    e = strip_casts(e);
+    if (!e)
+        return 0;
+    if (e->kind == AE_IDENT)
+        return var_find(c, e->name);
+    if (e->kind == AE_UNARY && e->op == AST_OP_DEREF)
+        return ro_root_var(c, e->a);
+    if (e->kind == AE_INDEX || e->kind == AE_MEMBER)
+        return ro_root_var(c, e->a);
+    return 0;
+}
+
+static void chk_ro_write(Ctx *c, AstExpr *lhs)
+{
+    Ub *u = c->u;
+    AstExpr *e = strip_casts(lhs);
+    Var *v = 0;
+    Str key = { (char[:]){ 0, 0 } };
+    Str msg = { (char[:]){ 0, 0 } };
+    Str text = { (char[:]){ 0, 0 } };
+    Str code = { (char[:]){ 0, 0 } };
+    Type *ot = 0;
+    int lit = 0;
+
+    if (c->sum_mode || !e)
+        return;
+    if (e->kind == AE_UNARY && e->op == AST_OP_DEREF) {
+        AstExpr *p = strip_casts(e->a);
+
+        if (p && p->kind == AE_STR)
+            lit = 1;               /* *(char*)"abc" = … */
+        else if (p && p->kind == AE_IDENT) {
+            v = var_find(c, p->name);
+            if (!v)
+                v = var_get(c, p->name, expr_type(c, p));
+            ot = expr_type(c, p);
+            if (v && v->ro)
+                lit = 1;           /* `char *s = "abc"; *s = …` */
+            if (ot && ot->elem && ot->elem->is_const)
+                lit = 1;           /* const char *p：指的就是只读对象 */
+        } else if (p && p->kind == AE_UNARY && p->op == AST_OP_ADDR) {
+            Type *lt = lval_type_of_expr(c, p->a, 0);
+
+            if (lt && lt->is_const)
+                lit = 1;           /* `const int x; *(int *)&x = …` */
+        }
+    } else if (e->kind == AE_INDEX) {
+        AstExpr *p = strip_casts(e->a);
+
+        if (p && p->kind == AE_STR)
+            lit = 1;
+        else if (p && p->kind == AE_IDENT) {
+            v = var_find(c, p->name);
+            ot = expr_type(c, p);
+            if (v && v->ro)
+                lit = 1;           /* `char *s = "abc"; s[0] = …` */
+            if (ot && ot->elem && ot->elem->is_const)
+                lit = 1;
+        }
+    } else if (e->kind == AE_IDENT) {
+        v = var_find(c, e->name);
+        ot = expr_type(c, e);
+        key = e->name;
+        /* 给指针变量重新赋值不是写只读段：只有写它「指着的」东西才是 */
+        if (v && v->ro && v->type && v->type->kind != TY_PTR)
+            lit = 1;
+    }
+    if (!lit && ot && ot->is_const)
+        lit = 1;                   /* const 对象本身被写 */
+    if (!lit && v && e->kind != AE_IDENT) {
+        Str root = slot_key(c, e, 0);
+        Var *rv = root.s.len > 0 ? var_find(c, root) : 0;
+
+        if (rv && rv->ro)
+            lit = 1;               /* s[0] / *s / s->f：顺着根槽找只读事实 */
+    }
+    if (!lit && e->kind != AE_IDENT) {
+        Var *rv = ro_root_var(c, e->a);
+
+        if (rv && rv->ro)
+            lit = 1;               /* `char *s = "abc"; s[0] / *s / s->f` */
+        if (!lit) {
+            Type *bt = lval_type_of_expr(c, e->a, 0);
+
+            if (bt && bt->is_const)
+                lit = 1;           /* `const struct S s; s.a = …` */
+        }
+        if (!lit) {
+            Type *pt = expr_type(c, e->a);
+
+            if (pt && pt->elem && pt->elem->is_const)
+                lit = 1;           /* `const struct S *p; p->a = …` */
+        }
+    }
+    if (!lit)
+        return;
+    {
+        Sb *b = sb_open(u->a, 240);
+
+        sb_cs(b, "写的是只读存储：");
+        sb_s(b, key.s.len > 0 ? key : ub_s(u->a, "这个目标"));
+        sb_cs(b, " 指向字符串字面量 / const 对象，运行时写它必然出问题");
+        msg = sb_close(b);
+    }
+    text = ub_s(u->a, "把内容拷进一个可写的数组/堆缓冲再改（char buf[32] = \"…\" 或 malloc），"
+                      "别直接写字面量或 const 对象");
+    code = ub_cat4(u->a, ub_s(u->a, "char buf[32] = "),
+                   ub_s(u->a, "\"…\";   /* 拷贝一份再改 */\n"), key,
+                   ub_s(u->a, "[0] = 'x';"));
+    ub_emit(u, UB_RODATA, CONF_CERTAIN, lhs->line, lhs->col,
+            ub_snip(u, lhs, lhs->line), msg,
+            ub_fix(FIX_REPLACE, lhs->line, text, code));
+}
+
+/* rhs 是不是字符串字面量（可穿 cast / 取成员 / 拷贝别名） */
+static int rhs_is_literal(Ctx *c, AstExpr *e)
+{
+    AstExpr *p = strip_casts(e);
+
+    if (!p)
+        return 0;
+    if (p->kind == AE_STR)
+        return 1;
+    if (p->kind == AE_IDENT) {
+        Var *v = var_find(c, p->name);
+
+        if (v && v->ro)
+            return 1;
+        return 0;
+    }
+    return 0;
+}
+
+/* ---- 二期：悬垂的局部地址（UB-DANGLE） ----
+ *
+ * 「局部对象的地址」比局部对象活得久就是悬垂指针：存进全局/静态、出参
+ * `*out = &local`、堆对象字段、返回的结构体里。`return &local` 这一直接形式
+ * 仍归 UB-ESCAPE，这里管「存出去 / 拷出去 / 作用域结束后再读」。 */
+
+/* rhs 是不是本帧对象的地址（`&x` / 局部数组名 / 存了这种地址的拷贝） */
+static int local_addr_of(Ctx *c, AstExpr *rhs, Str *out, int *is_param)
+{
+    AstExpr *p = strip_casts(rhs);
+    Sym *s = 0;
+    Str nm = { (char[:]){ 0, 0 } };
+
+    if (!p)
+        return 0;
+    if (p->kind == AE_UNARY && p->op == AST_OP_ADDR && p->a
+        && p->a->kind == AE_IDENT)
+        nm = p->a->name;
+    else if (p->kind == AE_IDENT) {
+        Var *v = var_find(c, p->name);
+
+        if (v && v->alias.s.len > 1 && v->alias.s.data[0] == '&') {
+            nm = str_tail(v->alias, 1);   /* `g = p`，p 存过 &x：拷贝路径 */
+        } else {
+            Type *t = expr_type(c, p);
+
+            if (!t || t->kind != TY_ARRAY)
+                return 0;
+            nm = p->name;         /* 局部数组按地址传出去 */
+        }
+    } else
+        return 0;
+    if (nm.s.len == 0 || !c->fn)
+        return 0;
+    s = parse_local_find(c->u->prog, c->fn, nm);
+    if (!s || s->is_static)
+        return 0;                 /* 静态/全局对象的地址不悬垂 */
+    if (s->kind != SYM_LOCAL && s->kind != SYM_PARAM)
+        return 0;
+    *out = nm;
+    *is_param = s->kind == SYM_PARAM;
+    return 1;
+}
+
+/* 初始化列表里有没有本帧对象的地址（`struct S s = { &x }`） */
+static int init_list_local_addr(Ctx *c, AstExpr *e, Str *out, int *is_param)
+{
+    AstExpr *it = 0;
+
+    if (!e || e->kind != AE_INIT_LIST)
+        return 0;
+    for (it = e->a ? e->a : e->args; it; it = it->next) {
+        AstExpr *v = it->kind == AE_DESIGNATED ? it->a : it;
+
+        if (!v)
+            continue;
+        if (local_addr_of(c, v, out, is_param))
+            return 1;
+    }
+    return 0;
+}
+
+/* 报「局部地址被存进活得更久的对象」 */
+static void emit_dangle(Ctx *c, AstExpr *site, Str slot, Str local, int unc,
+                        int is_param)
+{
+    Ub *u = c->u;
+    Sb *b = sb_open(u->a, 240);
+    Str msg = { (char[:]){ 0, 0 } };
+    Str text = { (char[:]){ 0, 0 } };
+    Str code = { (char[:]){ 0, 0 } };
+
+    sb_s(b, local);
+    if (is_param)
+        sb_cs(b, " 是形参：这次调用一结束它的存储就没了，而 ");
+    else
+        sb_cs(b, " 是局部变量：函数一返回它的存储就没了，而 ");
+    sb_s(b, slot);
+    sb_cs(b, " 会一直留着这个地址 —— 之后经它读写就是悬垂指针");
+    msg = sb_close(b);
+    b = sb_open(u->a, 240);
+    sb_cs(b, "把 ");
+    sb_s(b, local);
+    sb_cs(b, " 改成 static（常驻状态）/ 堆分配，或者只把值（不是地址）存出去");
+    text = sb_close(b);
+    code = ub_cat4(u->a, ub_s(u->a, "static "), ub_s(u->a, "/* 或 malloc */"),
+                   ub_s(u->a, "\n"), slot);
+    ub_emit(u, UB_DANGLE, unc ? CONF_POSSIBLE : CONF_CERTAIN,
+            site->line, site->col, ub_snip(u, site, site->line), msg,
+            ub_fix(FIX_NOTE, site->line, text, code));
+}
+
+/* 目的地根的名字：键去掉字段 / 下标 / 解引用前缀 */
+static Str dangle_dest_root(Ctx *c, AstExpr *lhs, Str key)
+{
+    Str root = key;
+    int i = 0;
+
+    if (key.s.len > 0 && key.s.data[0] == '*')
+        return slot_key(c, lhs->a, 0);
+    for (i = 0; i < root.s.len; i++) {
+        if (root.s.data[i] == '.' || root.s.data[i] == '[')
+            return (Str){ (char[:]){ root.s.data, i } };
+    }
+    return root;
+}
+
+/* 同一函数后面的赋值有没有把这个槽换成非本帧地址（如 `c->pool = 0` 或
+ * `p->genv = env.next` 这类用完还原）：有就不在存储点报悬垂。
+ * 只做源码顺序的保守检查：若之后确实无条件还原，这个地址不会活到函数外。 */
+static int expr_later_nonlocal_assign(Ctx *c, AstExpr *e, Str key, int l, int col)
+{
+    for (; e; e = e->next) {
+        if (e->kind == AE_ASSIGN
+            && (e->line > l || (e->line == l && e->col > col))) {
+            Str k = slot_key(c, e->a, 1);
+
+            if (k.s.len > 0 && str_eq(k, key)) {
+                Str nm = { (char[:]){ 0, 0 } };
+                int isp = 0;
+
+                if (!local_addr_of(c, e->b, &nm, &isp))
+                    return 1;      /* 换成了 0 / 外来的值，不是本帧局部地址 */
+            }
+        }
+        if (e->a && expr_later_nonlocal_assign(c, e->a, key, l, col))
+            return 1;
+        if (e->b && expr_later_nonlocal_assign(c, e->b, key, l, col))
+            return 1;
+        if (e->c && expr_later_nonlocal_assign(c, e->c, key, l, col))
+            return 1;
+        if (e->args && expr_later_nonlocal_assign(c, e->args, key, l, col))
+            return 1;
+    }
+    return 0;
+}
+
+static int stmt_later_nonlocal_assign(Ctx *c, AstStmt *s, Str key, int l, int col)
+{
+    for (; s; s = s->next) {
+        AstDecl *d = 0;
+
+        if (s->expr && expr_later_nonlocal_assign(c, s->expr, key, l, col))
+            return 1;
+        if (s->expr2 && expr_later_nonlocal_assign(c, s->expr2, key, l, col))
+            return 1;
+        if (s->exprs && expr_later_nonlocal_assign(c, s->exprs, key, l, col))
+            return 1;
+        if (s->body && stmt_later_nonlocal_assign(c, s->body, key, l, col))
+            return 1;
+        if (s->els && stmt_later_nonlocal_assign(c, s->els, key, l, col))
+            return 1;
+        if (s->init && stmt_later_nonlocal_assign(c, s->init, key, l, col))
+            return 1;
+        if (s->step && stmt_later_nonlocal_assign(c, s->step, key, l, col))
+            return 1;
+        for (d = s->decls; d; d = d->next) {
+            if (d->init && expr_later_nonlocal_assign(c, d->init, key, l, col))
+                return 1;
+            if (d->body && stmt_later_nonlocal_assign(c, d->body, key, l, col))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* 存局部地址出去：目的地比本帧活得久就报（`g = &x` / `*out = &x` / `p->f = &x`） */
+static void chk_dangle_store(Ctx *c, AstExpr *lhs, AstExpr *rhs)
+{
+    Ub *u = c->u;
+    Str nm = { (char[:]){ 0, 0 } };
+    int is_param = 0;
+    Str key = { (char[:]){ 0, 0 } };
+    Str root = { (char[:]){ 0, 0 } };
+    Sym *rs = 0;
+    Var *rv = 0;
+    int unc = 0;
+    int is_global = 0;
+    int dest_frame_local = 0;
+
+    if (c->sum_mode || !lhs || !rhs)
+        return;
+    if (!local_addr_of(c, rhs, &nm, &is_param))
+        return;
+    key = slot_key(c, lhs, 1);
+    if (key.s.len == 0 && lhs->kind == AE_UNARY && lhs->op == AST_OP_DEREF) {
+        Str bk = slot_key(c, lhs->a, 0);
+
+        if (bk.s.len == 0 && lhs->a && lhs->a->kind == AE_IDENT)
+            bk = lhs->a->name;
+        if (bk.s.len > 0)
+            key = ub_cat3(u->a, ub_s(u->a, "*"), bk, ub_s(u->a, ""));
+    }
+    if (key.s.len == 0 || key.s.data[0] == '&')
+        return;
+    root = dangle_dest_root(c, lhs, key);
+    if (root.s.len == 0)
+        return;
+    rs = parse_local_find(c->u->prog, c->fn, root);
+    rv = var_find(c, root);
+    if (rs && rs->kind == SYM_GLOBAL)
+        is_global = 1;
+    if (!rs && prog_find(u->prog, root, SYM_GLOBAL))
+        is_global = 1;
+    if (rs && rs->kind == SYM_LOCAL && !rs->is_static)
+        dest_frame_local = 1;      /* 目的地也在本帧：等作用域结束再说 */
+    if (rv && rv->is_static)
+        dest_frame_local = 0;
+    if (dest_frame_local) {
+        if (rv) {
+            rv->dangle = 1;        /* 返回这个局部聚合时再报（UB-DANGLE） */
+            rv->dangle_conf = 0;
+            rv->dlocal = nm;
+        }
+        return;
+    }
+    if (is_global)
+        unc = 0;                   /* 已知全局变量：一定悬垂 */
+    else if (key.s.data[0] == '*' || root.s.len != key.s.len) {
+        if (!rs && (!rv || (rv->state != VS_HEAP && rv->state != VS_HEAP_ZERO
+                            && rv->state != VS_HEAP_INIT)))
+            unc = 1;
+    } else if (!rs) {
+        unc = 1;                   /* 名字说不清：可能是外部全局，先给可能 */
+    }
+    if (c->fn && c->fn->body
+        && stmt_later_nonlocal_assign(c, c->fn->body, key,
+                                      lhs->line, lhs->col))
+        return;                    /* 后面又把这个槽换成了非本帧地址：不会悬垂 */
+    emit_dangle(c, lhs, key, nm, unc, is_param);
+}
+
+/* 作用域结束后的拷贝路径： syntactic 一遍——
+ *   `{ int x; p = &x; } use(p)`：块一结束 p 就是悬垂的，之后再用 p 就报。
+ * 用名字对名字做绑定，不进数据流：条件分支里存的只算「可能」。 */
+struct DBind {
+    Str ptr;                       /* 指针槽的名字 */
+    Str local;                     /* 指向的本帧局部 */
+    int depth;                     /* 存进去时所在的块嵌套层 */
+    int end;                       /* 那个块的大约结束行 */
+    int dead;                      /* 1 = 已经出作用域 */
+    int cond;                      /* 1 = 在条件分支里存进去的：可能没执行 */
+    int is_param;
+    DBind *next;
+};
+
+/* 表达式里出现了某个名字吗（递归子表达式与实参列表） */
+static int expr_has_name(AstExpr *e, Str name)
+{
+    AstExpr *a = 0;
+
+    if (!e)
+        return 0;
+    if (e->kind == AE_IDENT && str_eq(e->name, name))
+        return 1;
+    if (expr_has_name(e->a, name) || expr_has_name(e->b, name)
+        || expr_has_name(e->c, name))
+        return 1;
+    for (a = e->args; a; a = a->next)
+        if (expr_has_name(a, name))
+            return 1;
+    return 0;
+}
+
+/* 语句里已死的绑定被用到就报 */
+static void dangle_expr_uses(Ctx *c, AstExpr *e, DBind *binds)
+{
+    DBind *bd = 0;
+
+    if (!e)
+        return;
+    for (bd = binds; bd; bd = bd->next) {
+        if (!bd->dead || bd->ptr.s.len == 0)
+            continue;
+        if (expr_has_name(e, bd->ptr))
+            emit_dangle(c, e, bd->ptr, bd->local, bd->cond, bd->is_param);
+    }
+}
+
+/* 记一条绑定（p 指向本帧局部 x）；depth=0 表示在函数体这一层（永不死） */
+static void dangle_bind(Ctx *c, Str ptr, Str local, int depth, int cond,
+                        int is_param, DBind **binds)
+{
+    DBind **pp = binds;
+    DBind *nb = 0;
+
+    for (; *pp; pp = &(*pp)->next) {
+        if (str_eq((*pp)->ptr, ptr)) {
+            *pp = (*pp)->next;     /* p 重新指向别的对象：旧绑定作废 */
+            break;
+        }
+    }
+    nb = (DBind *)c->u->a->alloc(sizeof(DBind), 8);
+    if (!nb)
+        return;
+    nb->ptr = ptr;
+    nb->local = local;
+    nb->depth = depth;
+    nb->end = 0;
+    nb->dead = 0;
+    nb->cond = cond;
+    nb->is_param = is_param;
+    nb->next = *binds;
+    *binds = nb;
+}
+
+/* rhs 是不是本帧对象的地址；是就记绑定，否则把 ptr 的旧绑定清掉 */
+static void dangle_check_bind(Ctx *c, Str ptr, AstExpr *rhs, int depth,
+                              int cond, DBind **binds)
+{
+    Str nm = { (char[:]){ 0, 0 } };
+    int isp = 0;
+
+    if (ptr.s.len == 0)
+        return;
+    if (!local_addr_of(c, rhs, &nm, &isp))
+        return;
+    dangle_bind(c, ptr, nm, depth, cond, isp, binds);
+}
+
+/* 一条声明：`T *p = &x;` 也算存局部地址 */
+static void dangle_decl(Ctx *c, AstDecl *d, int depth, int cond, DBind **binds)
+{
+    Type *t = 0;
+
+    for (; d; d = d->next) {
+        if (d->kind != AD_VAR || d->name.s.len == 0 || str_is(d->name, "_"))
+            continue;
+        if (!d->init)
+            continue;
+        t = d->type ? parse_type_of(c->u->prog, d->type) : 0;
+        if (!t || t->kind != TY_PTR)
+            continue;
+        dangle_check_bind(c, d->name, d->init, depth, cond, binds);
+    }
+}
+
+/* 走一遍语句链（源顺序）；块结束时把本块记的绑定标记成死 */
+static void dangle_stmts(Ctx *c, AstStmt *s, int depth, int cond, DBind **binds);
+
+static void dangle_stmt(Ctx *c, AstStmt *s, int depth, int cond, DBind **binds)
+{
+    if (!s)
+        return;
+    switch (s->kind) {
+    case AS_DECL:
+        dangle_decl(c, s->decls, depth, cond, binds);
+        break;
+    case AS_EXPR:
+        if (s->expr && s->expr->kind == AE_ASSIGN && s->expr->a
+            && s->expr->a->kind == AE_IDENT
+            && s->expr->op == AST_OP_ASSIGN) {
+            dangle_check_bind(c, s->expr->a->name, s->expr->b, depth, cond,
+                              binds);
+        } else if (s->expr) {
+            dangle_expr_uses(c, s->expr, *binds);
+        }
+        break;
+    case AS_BLOCK: {
+        DBind *bd = 0;
+        int end = 0;
+
+        dangle_stmts(c, s->body, depth + 1, cond, binds);
+        end = stmts_max_line(s->body);
+        for (bd = *binds; bd; bd = bd->next) {
+            if (bd->depth == depth + 1 && !bd->dead) {
+                bd->dead = 1;
+                bd->end = end;
+            }
+        }
+        break;
+    }
+    default:
+        if (s->expr)
+            dangle_expr_uses(c, s->expr, *binds);
+        if (s->expr2)
+            dangle_expr_uses(c, s->expr2, *binds);
+        {
+            AstExpr *e = s->exprs;
+
+            for (; e; e = e->next)
+                dangle_expr_uses(c, e, *binds);
+        }
+        dangle_decl(c, s->decls, depth, cond, binds);
+        /* 分支 / 循环体里的存址要看条件，之后再用只能算可能 */
+        dangle_stmts(c, s->body, depth, 1, binds);
+        dangle_stmts(c, s->els, depth, 1, binds);
+        dangle_stmts(c, s->init, depth, cond, binds);
+        dangle_stmts(c, s->step, depth, 1, binds);
+        break;
+    }
+}
+
+static void dangle_stmts(Ctx *c, AstStmt *s, int depth, int cond, DBind **binds)
+{
+    for (; s; s = s->next)
+        dangle_stmt(c, s, depth, cond, binds);
+}
+
+/* 函数级入口：函数体里这种「块结束再用」的模式整个走一遍 */
+static void chk_scope_dangle(Ctx *c, Func *f)
+{
+    DBind *binds = 0;
+
+    if (!f || !f->body || c->sum_mode)
+        return;
+    dangle_stmts(c, f->body, 0, 0, &binds);
+}
+
+/* ---- 二期：函数没有返回值（UB-NORETURN） ----
+ *
+ * 声明了非 void 的返回类型，却有一条路径不带值就把控制流交回调用方：调用方
+ * 读到的返回值是垃圾。三条来源：直接 fall-out-of-end（CFG 的 EXIT 边）、裸
+ * `return;`、以及一眼错的返回类型。noreturn 调用（abort/exit 家族）过的函数
+ * 一律降级成「可能」—— 控制流图不知道它们不返回，容易把错误路径当可达。 */
+
+/* 返回类型叫什么（给人看的中文短名） */
+static Str ret_kind_name(Ctx *c, Type *t)
+{
+    Ub *u = c->u;
+
+    if (!t)
+        return ub_s(u->a, "某个类型");
+    switch (t->kind) {
+    case TY_VOID:    return ub_s(u->a, "void");
+    case TY_INT:     return ub_s(u->a, t->is_unsigned ? "无符号整数" : "整数");
+    case TY_FLOAT:   return ub_s(u->a, "浮点数");
+    case TY_PTR:     return ub_s(u->a, "指针");
+    case TY_BOOL:    return ub_s(u->a, "布尔");
+    case TY_STRUCT:  return ub_s(u->a, "结构体");
+    case TY_ARRAY:   return ub_s(u->a, "数组");
+    case TY_SLICE:   return ub_s(u->a, "切片");
+    case TY_FUNC:    return ub_s(u->a, "函数");
+    default:         return ub_s(u->a, "某个类型");
+    }
+}
+
+/* 这个名字是不是「从不返回」的库函数 / 内建 */
+static int never_returns_name(Str name)
+{
+    static const char *nr[] = { "abort", "exit", "_Exit", "quick_exit",
+                                "panic", "unreachable", "longjmp",
+                                "thrd_exit", "__builtin_unreachable" };
+    int i = 0;
+
+    for (i = 0; i < 9; i++)
+        if (str_is(name, nr[i]))
+            return 1;
+    return 0;
+}
+
+/* 函数体里有没有出现过 noreturn 调用（含嵌套语句） */
+static int body_has_noreturn(AstStmt *s)
+{
+    AstExpr *e = 0;
+    AstExpr *fn = 0;
+
+    for (; s; s = s->next) {
+        if (body_has_noreturn(s->body) || body_has_noreturn(s->els)
+            || body_has_noreturn(s->init) || body_has_noreturn(s->step))
+            return 1;
+        for (e = s->expr; e; e = e->next) {
+            fn = strip_casts(e->a);
+            if (e->kind == AE_CALL && fn && fn->kind == AE_IDENT
+                && never_returns_name(fn->name))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void emit_noreturn(Ctx *c, int line, int col, Str snip, Str fname,
+                          Str kind, int unc, Str why)
+{
+    Ub *u = c->u;
+    Sb *b = 0;
+    Str msg = { (char[:]){ 0, 0 } };
+    Str text = { (char[:]){ 0, 0 } };
+    Str code = { (char[:]){ 0, 0 } };
+
+    b = sb_open(u->a, 240);
+    sb_s(b, fname);
+    sb_cs(b, " 声明返回 ");
+    sb_s(b, kind);
+    sb_cs(b, "，但");
+    sb_s(b, why);
+    sb_cs(b, " —— 调用方拿到的返回值是寄存器里的残留垃圾");
+    msg = sb_close(b);
+    text = ub_s(u->a, "每条路径都带上值：补一个 return（哪怕是错误值/0），"
+                      "或者把返回类型改成 void；确认不会返回的路径用 noreturn 收尾");
+    code = ub_cat4(u->a, ub_s(u->a, "// 方案一：给出一个明确的返回值\n"),
+                   ub_s(u->a, "return 0;\n"),
+                   ub_s(u->a, "// 方案二：确实不需要结果\n"),
+                   ub_s(u->a, "/* 把返回类型改成 void */"));
+    ub_emit(u, UB_NORETURN, unc ? CONF_POSSIBLE : CONF_CERTAIN,
+            line, col, snip, msg, ub_fix(FIX_NOTE, line, text, code));
+}
+
+/* 函数声明的返回类型 */
+static Type *fn_ret_type(Ctx *c, Func *f)
+{
+    if (!f || !f->decl)
+        return 0;
+    return parse_type_of(c->u->prog, f->decl->type);
+}
+
+/* 这条语句是不是一次「永不返回」的调用（abort/exit/…） */
+static int stmt_noreturn_call(AstStmt *s)
+{
+    AstExpr *e = 0;
+
+    if (!s || s->kind != AS_EXPR)
+        return 0;
+    e = s->expr;
+    while (e && e->kind == AE_CAST)
+        e = e->a;
+    if (!e || e->kind != AE_CALL)
+        return 0;
+    e = strip_casts(e->a);
+    return e && e->kind == AE_IDENT && never_returns_name(e->name);
+}
+
+/* 控制流走完最后一条语句直接落到函数尾：CFG 补的那条 EXIT 边就是证据。
+ * 只看「真的能走到 EXIT 的路径」：结尾是 abort()/exit() 这类 noreturn 调用的块
+ * 不再往外走（CFG 不知道它们不返回，别把错误路径当成可达 fall-through）。 */
+static void chk_noreturn_cfg(Ctx *c, Cfg *g)
+{
+    Ub *u = c->u;
+    Type *ret = 0;
+    int unc = 0;
+    CfgBlock *b = 0;
+    CfgBlock *fb = 0;
+    CfgBlock **q = 0;
+    int head = 0;
+    int tail = 0;
+
+    if (c->sum_mode || !g || !c->fn || g->nblocks <= 0 || !g->entry)
+        return;
+    ret = fn_ret_type(c, c->fn);
+    if (!ret || ret->kind == TY_VOID)
+        return;
+    unc = body_has_noreturn(c->fn->body);   /* 有 abort/exit 路径：保守降级 */
+    q = (CfgBlock **)ub_alloc(u, (int)sizeof(CfgBlock *) * (g->nblocks + 1));
+    if (!q)
+        return;
+    for (b = g->blocks; b; b = b->next)
+        b->mark = 0;
+    q[tail++] = g->entry;
+    g->entry->mark = 1;
+    while (head < tail) {
+        CfgBlock *cur = q[head++];
+        CfgEdge *e = 0;
+
+        if (!cur || cur->is_exit)
+            continue;
+        if (stmt_noreturn_call(cur->last))
+            continue;                  /* noreturn 收尾：这条路径不会落到函数尾 */
+        for (e = cur->succ; e; e = e->next_from) {
+            if (e->kind == CFG_E_EXIT && e->to == g->exit) {
+                if (!cur->is_cleanup && !fb)
+                    fb = cur;
+                continue;
+            }
+            if (e->to && !e->to->mark && !e->to->is_exit) {
+                e->to->mark = 1;
+                q[tail++] = e->to;
+            }
+        }
+    }
+    for (b = g->blocks; b; b = b->next)
+        b->mark = 0;
+    if (!fb)
+        return;
+    emit_noreturn(c, fb->last ? fb->last->line : c->fn->line,
+                  fb->last && fb->last->col ? fb->last->col : 1,
+                  ub_s(u->a, "函数体结尾"), c->fn->name,
+                  ret_kind_name(c, ret), unc,
+                  ub_s(u->a, "有一条可达路径走到函数体结尾时没有 return"));
+}
+
+/* `return;` / 返回类型一眼错 */
+static void chk_return_shape(Ctx *c, AstStmt *s)
+{
+    Ub *u = c->u;
+    Type *ret = 0;
+    Type *got = 0;
+    AstExpr *e = 0;
+
+    if (c->sum_mode || !c->fn)
+        return;
+    ret = fn_ret_type(c, c->fn);
+    if (!ret || ret->kind == TY_VOID)
+        return;
+    e = s->expr;
+    if (!e) {
+        emit_noreturn(c, s->line, s->col ? s->col : 1,
+                      ub_s(u->a, "return;"), c->fn->name,
+                      ret_kind_name(c, ret),
+                      body_has_noreturn(c->fn->body),
+                      ub_s(u->a, "这条 return 没有带返回值"));
+        return;
+    }
+    /* 只在类型说得准、且一眼对不上的时候报：聚合 / typedef / 取地址的兼容性
+     * 由编译器判，这里不装懂（expr_type 认不出来的东西一律放过） */
+    got = e->kind == AE_IDENT || e->kind == AE_STR ? expr_type(c, e) : 0;
+    if (ret->kind == TY_PTR && e->kind == AE_INT && e->ival != 0)
+        emit_noreturn(c, s->line, s->col ? s->col : 1, ub_snip(u, e, s->line),
+                      c->fn->name, ret_kind_name(c, ret),
+                      body_has_noreturn(c->fn->body),
+                      ub_s(u->a, "return 的是一个整数，接不住指针类型"));
+    else if ((ret->kind == TY_INT || ret->kind == TY_BOOL) && got
+             && got->kind == TY_PTR)
+        emit_noreturn(c, s->line, s->col ? s->col : 1, ub_snip(u, e, s->line),
+                      c->fn->name, ret_kind_name(c, ret),
+                      body_has_noreturn(c->fn->body),
+                      ub_s(u->a, "return 的是一个指针，接不住整数类型"));
+}
+
+/* 返回一个装着局部地址的结构体 / 联合体初始化列表 */
+static void chk_return_struct_dangle(Ctx *c, AstExpr *e)
+{
+    Ub *u = c->u;
+    AstExpr *it = 0;
+    Str nm = { (char[:]){ 0, 0 } };
+    int isp = 0;
+
+    if (c->sum_mode || !e
+        || (e->kind != AE_INIT_LIST && e->kind != AE_COMPOUND_LIT))
+        return;
+    for (it = e->a ? e->a : e->args; it; it = it->next) {
+        AstExpr *v = it->kind == AE_DESIGNATED ? it->a : it;
+
+        if (!v)
+            continue;
+        if (v->kind == AE_UNARY && v->op == AST_OP_ADDR
+            && v->a && v->a->kind == AE_IDENT) {
+            if (local_addr_of(c, v, &nm, &isp))
+                emit_dangle(c, e, c->fn ? c->fn->name : ub_s(u->a, "返回值"),
+                            nm, 0, isp);
+            return;                /* 一个 return 报一次够了 */
+        }
+    }
+}
+
+/* ---- 二期：同一个序列点内改两次（UB-UNSEQ） ----
+ *
+ * C 的序列点规则：两个副作用之间没有顺序保证，谁先谁后由编译器决定。
+ * `i = i++ + 1`、`a[i] = i++`、`f(i++, i)`、`x = x++` 都是这个坑。 */
+
+struct Unseq {
+    Str name;                      /* 被碰的槽（标识符 / 归一化的 p->f、a[*]） */
+    int mod;                       /* 改过几次 */
+    int read;                      /* 在同一条表达式里又被读过几次 */
+};
+
+/* 累加器放全局：分析器单线程，省掉每条语句一次分配 */
+static Unseq g_unseq[8];
+
+/* 记一次修改 / 读取 */
+static void unseq_note(Unseq *acc, int n, int *cnt, Str key, int is_mod,
+                       int *overflow)
+{
+    int i = 0;
+
+    if (key.s.len == 0 || key.s.len >= 60)
+        return;
+    for (i = 0; i < n; i++) {
+        if (acc[i].name.s.len > 0 && str_eq(acc[i].name, key)) {
+            if (is_mod)
+                acc[i].mod++;
+            else
+                acc[i].read++;
+            return;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (acc[i].name.s.len == 0) {
+            acc[i].name = key;
+            acc[i].mod = is_mod ? 1 : 0;
+            acc[i].read = is_mod ? 0 : 1;
+            (*cnt)++;
+            return;
+        }
+    }
+    *overflow = 1;                 /* 槽太多：不判了 */
+}
+
+/* 库函数 / 内建的实参求值顺序是接口约定，不参与本检查 */
+static int unseq_std_call(Ctx *c, AstExpr *call)
+{
+    AstExpr *fn = strip_casts(call->a);
+    Func *cf = 0;
+
+    if (!fn || fn->kind != AE_IDENT)
+        return 1;                  /* 说不清调的是谁：保守不报 */
+    cf = find_func(c->u, fn->name);
+    if (!cf)
+        return 1;                  /* 没有函数体（libc / 内建）：不算 */
+    return 0;
+}
+
+/* 收集一条表达式里的自增 / 赋值目标。
+ * `exempt` = 这次赋值自己的左值：`i = i + 1` 的右值读 i 是合法的（右值先算）。 */
+static void unseq_walk(Ctx *c, AstExpr *e, Str exempt, Unseq *acc, int n,
+                       int *cnt, int *depth, int *overflow)
+{
+    Str key = { (char[:]){ 0, 0 } };
+
+    if (!e || *overflow)
+        return;
+    if (*depth > 24) {
+        *overflow = 1;             /* 表达式太大：整条不判，避免误报 */
+        return;
+    }
+    (*depth)++;
+    switch (e->kind) {
+    case AE_IDENT:
+        if (!str_eq(e->name, exempt))
+            unseq_note(acc, n, cnt, e->name, 0, overflow);
+        break;
+    case AE_POSTFIX:
+    case AE_UNARY:
+        if (e->op == AST_OP_INC || e->op == AST_OP_DEC) {
+            key = e->a && e->a->kind == AE_IDENT ? e->a->name
+                                                 : slot_key(c, e->a, 0);
+            unseq_note(acc, n, cnt, key, 1, overflow);
+            break;                 /* 自增本身那次「读旧值」是定义好的，不再下沉 */
+        }
+        unseq_walk(c, e->a, exempt, acc, n, cnt, depth, overflow);
+        break;
+    case AE_ASSIGN:
+        key = e->a && e->a->kind == AE_IDENT ? e->a->name : slot_key(c, e->a, 0);
+        unseq_note(acc, n, cnt, key, 1, overflow);
+        /* 左值那一侧：赋值自己那次「写」不算读（`s += 1`、`p = 0` 都合法），
+         * 但 `a[i] = i++` 里算地址用的 i 要算读 —— 它和右边的改没有先后 */
+        unseq_walk(c, e->a, key, acc, n, cnt, depth, overflow);
+        unseq_walk(c, e->b, key, acc, n, cnt, depth, overflow);
+        break;
+    case AE_CALL:
+        if (unseq_std_call(c, e))
+            break;
+        unseq_walk(c, e->a, exempt, acc, n, cnt, depth, overflow);
+        {
+            AstExpr *arg = 0;
+
+            for (arg = e->args; arg; arg = arg->next)
+                unseq_walk(c, arg, exempt, acc, n, cnt, depth, overflow);
+        }
+        break;
+    case AE_SIZEOF:
+    case AE_ALIGNOF:
+        break;                     /* 不求值 */
+    default:
+        unseq_walk(c, e->a, exempt, acc, n, cnt, depth, overflow);
+        unseq_walk(c, e->b, exempt, acc, n, cnt, depth, overflow);
+        unseq_walk(c, e->c, exempt, acc, n, cnt, depth, overflow);
+        break;
+    }
+    (*depth)--;
+}
+
+/* 判一段「没有序列点」的表达式 */
+static void unseq_report(Ctx *c, AstExpr *e);
+
+/* 逗号 / 短路 / 三目自带序列点：两边的求值有先后，不能混在一起判 */
+static void unseq_region(Ctx *c, AstExpr *e)
+{
+    if (!e)
+        return;
+    if (e->kind == AE_COMMA || e->kind == AE_COND
+        || e->op == AST_OP_ANDAND || e->op == AST_OP_OROR) {
+        unseq_region(c, e->a);
+        unseq_region(c, e->b);
+        unseq_region(c, e->c);
+        return;
+    }
+    unseq_report(c, e);
+}
+
+/* 一条表达式语句 / 返回：同一个序列点区间里碰两次就是 UB */
+static void chk_unseq_expr(Ctx *c, AstExpr *e)
+{
+    if (c->sum_mode || !e)
+        return;
+    unseq_region(c, e);
+}
+
+static void unseq_report(Ctx *c, AstExpr *e)
+{
+    Ub *u = c->u;
+    Unseq *acc = g_unseq;
+    int cnt = 0;
+    int depth = 0;
+    int overflow = 0;
+    int i = 0;
+
+    if (!e)
+        return;
+    for (i = 0; i < 8; i++) {
+        acc[i].name = sx_empty();
+        acc[i].mod = 0;
+        acc[i].read = 0;
+    }
+    unseq_walk(c, e, sx_empty(), acc, 8, &cnt, &depth, &overflow);
+    if (overflow || cnt == 0)
+        return;
+    /* 子表达式里还有序列点：那一段单独算，别把两边拼成假阳性 */
+    for (i = 0; i < 8; i++) {
+        Sb *b = 0;
+        Str msg = { (char[:]){ 0, 0 } };
+        Str code = { (char[:]){ 0, 0 } };
+        Str nm = acc[i].name;
+
+        if (nm.s.len == 0 || acc[i].mod == 0)
+            continue;
+        if (acc[i].mod < 2 && acc[i].read == 0)
+            continue;              /* 只改一次、没再读：合法 */
+        b = sb_open(u->a, 240);
+        sb_s(b, nm);
+        if (acc[i].mod >= 2) {
+            sb_cs(b, " 在同一条表达式里被改了 ");
+            sb_i(b, acc[i].mod);
+            sb_cs(b, " 次，中间没有序列点：先改哪一次、每次读到什么都不保证");
+        } else {
+            sb_cs(b, " 在这条表达式里既被改又被读（自增与取值没有先后顺序），"
+                     "结果取决于编译器的求值次序");
+        }
+        msg = sb_close(b);
+        code = ub_cat4(u->a, nm, ub_s(u->a, " = "), nm,
+                       ub_s(u->a, " + 1;   /* 一条语句只改一次 */"));
+        ub_emit(u, UB_UNSEQ, acc[i].mod >= 2 ? CONF_CERTAIN : CONF_POSSIBLE,
+                e->line, e->col ? e->col : 1, ub_snip(u, e, e->line), msg,
+                ub_fix(FIX_NOTE, e->line,
+                       ub_s(u->a, "拆成两条语句，中间用分号隔开（分号就是序列点）"),
+                       code));
+    }
+}
+
+/* 解析器对 `const struct S x` 这类展开说明符会丢掉限定符：从声明所在的
+ * 当前语句片段（上一个 ; { } 之后到变量名之前）里认一下 const 关键字。 */
+static int decl_source_has_const(Ub *u, int line, int col)
+{
+    Str src = u->src;
+    int ln = 1;
+    int ls = 0;
+    int i = 0;
+    int end = 0;
+    int seg = 0;
+
+    if (!src.s.len || line <= 0)
+        return 0;
+    for (i = 0; i < src.s.len && ln < line; i++)
+        if (src.s.data[i] == '\n') {
+            ln++;
+            ls = i + 1;
+        }
+    if (ln != line)
+        return 0;
+    end = ls + (col > 1 ? col - 1 : 0);
+    if (end > src.s.len)
+        end = src.s.len;
+    for (i = end - 1; i >= ls; i--) {
+        char ch = src.s.data[i];
+
+        if (ch == ';' || ch == '{' || ch == '}')
+            break;
+    }
+    seg = i + 1;
+    for (i = seg; i + 5 <= end; i++) {
+        if (src.s.data[i] == 'c' && src.s.data[i + 1] == 'o'
+            && src.s.data[i + 2] == 'n' && src.s.data[i + 3] == 's'
+            && src.s.data[i + 4] == 't'
+            && (i == seg || !((src.s.data[i - 1] >= 'a'
+                               && src.s.data[i - 1] <= 'z')
+                              || (src.s.data[i - 1] >= 'A'
+                                  && src.s.data[i - 1] <= 'Z')
+                              || src.s.data[i - 1] == '_'))
+            && (i + 5 >= end || !((src.s.data[i + 5] >= 'a'
+                                   && src.s.data[i + 5] <= 'z')
+                                  || (src.s.data[i + 5] >= 'A'
+                                      && src.s.data[i + 5] <= 'Z')
+                                  || src.s.data[i + 5] == '_')))
+            return 1;
+    }
+    return 0;
+}
+
 /* 处理一条声明链（AS_DECL / AS_TASK / 解构声明）：类型、初始化器与堆状态 */
 static void ub_decl_chain(Ctx *c, AstDecl *d)
 {
@@ -7087,6 +8571,45 @@ static void ub_decl_chain(Ctx *c, AstDecl *d)
         v->al_off = 0;
         v->al_lo = 0;
         v->al_hi = 0;
+        v->ro = 0;
+        if (y->type && y->type->is_const && y->type->kind != TY_PTR)
+            v->ro = 1;               /* const 对象本身：写它就是 UB-RODATA */
+        if (d->type && (d->type->flags & AST_TF_CONST)
+            && d->type->kind != AT_PTR && d->type->kind != AT_ARRAY
+            && d->type->kind != AT_SLICE && d->type->kind != AT_MANAGED
+            && d->type->kind != AT_WEAK && d->type->kind != AT_OWN
+            && d->type->kind != AT_SHARED)
+            v->ro = 1;               /* 解析器没把 const 带进 Type：看 AST */
+        if (!v->ro && d->type
+            && (d->type->kind == AT_STRUCT || d->type->kind == AT_UNION
+                || d->type->kind == AT_ENUM
+                || (d->type->kind == AT_NAMED && d->type->has_keyword))
+            && decl_source_has_const(u, y->line, y->col))
+            v->ro = 1;               /* `const struct S x`：解析器丢了限定符 */
+        v->dangle = 0;
+        v->dlocal = sx_empty();
+        v->dline = 0;
+        if (!init) {
+            /* 没有初始化器：栈对象一个值都还没有（static 是零初始化，除外） */
+            if (!v->is_static)
+                v->uninit = 1;
+        } else {
+            AstExpr *sp = strip_casts(init);
+
+            if (sp && sp->kind == AE_STR && y->type
+                && y->type->kind == TY_PTR)
+                v->ro = 1;               /* `char *s = "abc"`：指向只读段 */
+            {
+                Str dn = { (char[:]){ 0, 0 } };
+                int dp = 0;
+
+                if (init_list_local_addr(c, init, &dn, &dp)) {
+                    v->dangle = 1;       /* `struct S s = { &x }`：返回它才报 */
+                    v->dangle_conf = 0;
+                    v->dlocal = dn;
+                }
+            }
+        }
         if (init) {
             if (is_realloc_call(init)) {
                 realloc_takeover(c, y->name, init, y->line);
@@ -7144,11 +8667,30 @@ static void chk_return(Ctx *c, AstStmt *s)
     Var *v = 0;
     int escape = 0;
 
+    /* UB-NORETURN：裸 return / 返回类型一眼错 */
+    chk_return_shape(c, s);
+    /* UB-DANGLE：返回装着局部地址的结构体 */
+    if (e)
+        chk_return_struct_dangle(c, e);
     if (!e)
         return;
     if (c->sum_mode) {
         note_ret(c, e);                /* 摘要阶段：只记返回指针的状态，不查逃逸 */
         return;
+    }
+    if (e->kind == AE_IDENT && ident_of(e, &name)) {
+        Var *dv = var_find(c, name);
+
+        if (dv && dv->dangle) {
+            int isp = 0;
+            Sym *ls = c->fn ? parse_local_find(c->u->prog, c->fn, dv->dlocal) : 0;
+
+            if (ls && ls->kind == SYM_PARAM)
+                isp = 1;
+            emit_dangle(c, e, c->fn ? c->fn->name : ub_s(u->a, "返回值"),
+                        dv->dlocal, dv->dangle_conf, isp);
+            return;
+        }
     }
     if (e->kind == AE_UNARY && e->op == AST_OP_ADDR && ident_of(e->a, &name)) {
         escape = 1;
@@ -7192,6 +8734,7 @@ static void ub_stmt(Ctx *c, AstStmt *s)
             ub_decl(c, s);
             break;
         case AS_EXPR:
+            chk_unseq_expr(c, s->expr);   /* UB-UNSEQ：一条表达式里改两次 */
             ub_expr(c, s->expr, 0);
             break;
         case AS_EMPTY:
@@ -7262,6 +8805,7 @@ static void ub_stmt(Ctx *c, AstStmt *s)
             break;
         case AS_RETURN:
             chk_return(c, s);
+            chk_unseq_expr(c, s->expr);   /* `return i++ + i` 同样没有序列点 */
             ub_expr(c, s->expr, 0);
             break;
         case AS_BREAK:
@@ -7567,6 +9111,8 @@ static int join_var_fields(Var *t, Var *s)
         addr_save_var(t, o1);
         chg = 1;
     }
+    if (join_extra(t, s))
+        chg = 1;
     return chg;
 }
 
@@ -7654,6 +9200,7 @@ static void ub_stmt_one_cfg(Ctx *c, AstStmt *s)
         ub_decl(c, s);
         break;
     case AS_EXPR:
+        chk_unseq_expr(c, s->expr);       /* UB-UNSEQ：一条表达式里改两次 */
         ub_expr(c, s->expr, 0);
         break;
     case AS_EMPTY:
@@ -7682,6 +9229,7 @@ static void ub_stmt_one_cfg(Ctx *c, AstStmt *s)
         break;
     case AS_RETURN:
         chk_return(c, s);
+        chk_unseq_expr(c, s->expr);       /* `return i++ + i` 同样没有序列点 */
         ub_expr(c, s->expr, 0);
         break;
     case AS_BREAK:
@@ -7993,6 +9541,12 @@ static int ub_cfg_func(Ctx *c, Func *f)
                 v->al_off = 0;
                 v->al_lo = 0;
                 v->al_hi = 0;
+                v->uninit = 0;           /* 没收敛：二期事实一律作废 */
+                v->ro = 0;
+                v->dangle = 0;
+                v->dangle_conf = 0;
+                v->dlocal = sx_empty();
+                v->dline = 0;
             }
         }
     }
@@ -8026,6 +9580,7 @@ static int ub_cfg_func(Ctx *c, Func *f)
     c->cfg_mode = 0;
     c->in_cleanup = 0;
     c->vars = 0;
+    chk_noreturn_cfg(c, g);           /* UB-NORETURN：可达路径落到函数尾 */
     return 1;
 }
 
@@ -8042,6 +9597,7 @@ static void ub_func(Ub *u, Func *f)
     }
     if (!ub_cfg_func(c, f))
         ub_stmt(c, f->body);
+    chk_scope_dangle(c, f);           /* UB-DANGLE：出作用域后再用局部地址 */
 }
 
 /* ---- 全程序分析（L1）：摘要计算与不动点 ----
@@ -8525,6 +10081,13 @@ Ub *ub_open(Arena *a, Str file, Str src, UbOpts opts)
     u->vnull.al_off = 0;
     u->vnull.al_lo = 0;
     u->vnull.al_hi = 0;
+    u->vnull.uninit = 0;
+    u->vnull.ro = 0;
+    u->vnull.dangle = 0;
+    u->vnull.dangle_conf = 0;
+    u->vnull.dlocal = sx_empty();
+    u->vnull.dline = 0;
+    u->vnull.is_param = 0;
     u->vnull.next = 0;
     return u;
 }
@@ -10665,4 +12228,446 @@ test "新检查负例：安全写法一条都不报" {
         return err(5, "签名兼容的函数指针调用不该报空调用");
     if (first(u, UB_CALL_TYPE))
         return err(6, "签名兼容的函数指针调用不该报类型");
+}
+
+test "二期对齐：未知基址加偏移默认报可能，对齐负例不报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(char *buf) {\n"
+                 "    int *p = (int *)(buf + 1);\n"
+                 "    return *p;\n"
+                 "}", UB_ALIGN);
+    Finding *f = first(u, UB_ALIGN);
+
+    if (!f)
+        return err(1, "形参指针 +1 再按 int 读应该报，不能只在 -S 里出现");
+    if (f->conf != CONF_POSSIBLE)
+        return err(2, "基址对齐未知、偏移 1 字节，应该是「可能」");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(char *buf) {\n"
+             "    int *p = (int *)buf;\n"
+             "    return *p;\n"
+             "}", UB_ALIGN);
+    if (first(u, UB_ALIGN))
+        return err(3, "不加偏移的未知指针强转不该默认报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int *p = malloc(16);\n"
+             "    int a[4] = { 0 };\n"
+             "    p[0] = 1;\n"
+             "    return p[0] + a[0];\n"
+             "}", UB_ALIGN);
+    if (first(u, UB_ALIGN))
+        return err(4, "malloc 基址与自然对齐数组不该报对齐");
+}
+
+test "二期未初始化栈：标量/数组/字段报一定，分支与部分写报可能" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    int x;\n"
+                 "    return x;\n"
+                 "}", UB_UNINIT_STACK);
+    Finding *f = first(u, UB_UNINIT_STACK);
+
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(1, "读未初始化局部标量应该报一定");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    int a[4];\n"
+             "    return a[2];\n"
+             "}", UB_UNINIT_STACK);
+    f = first(u, UB_UNINIT_STACK);
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(2, "读未初始化数组元素应该报一定");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "struct S { int a; int b; };\n"
+             "int f(void) {\n"
+             "    struct S s;\n"
+             "    return s.b;\n"
+             "}", UB_UNINIT_STACK);
+    f = first(u, UB_UNINIT_STACK);
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(3, "读未初始化结构体字段应该报一定");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int c) {\n"
+             "    int x;\n"
+             "    if (c)\n"
+             "        x = 1;\n"
+             "    return x;\n"
+             "}", UB_UNINIT_STACK);
+    f = first(u, UB_UNINIT_STACK);
+    if (!f || f->conf != CONF_POSSIBLE)
+        return err(4, "条件分支只初始化一路应该报可能");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "struct S { int a; int b; };\n"
+             "int f(void) {\n"
+             "    struct S s;\n"
+             "    s.a = 1;\n"
+             "    return s.b;\n"
+             "}", UB_UNINIT_STACK);
+    f = first(u, UB_UNINIT_STACK);
+    if (!f || f->conf != CONF_POSSIBLE)
+        return err(5, "结构体只写一个字段再读另一个，应该报可能");
+}
+
+test "二期未初始化栈负例：初始化过的标量/数组/字段不报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "struct S { int a; };\n"
+                 "int f(void) {\n"
+                 "    int x = 1;\n"
+                 "    int a[2] = { 0, 0 };\n"
+                 "    struct S s = { 1 };\n"
+                 "    struct S t;\n"
+                 "    t.a = 2;\n"
+                 "    return x + a[1] + s.a + t.a;\n"
+                 "}", UB_UNINIT_STACK);
+
+    if (first(u, UB_UNINIT_STACK))
+        return err(1, "初始化过的标量/数组/字段和写后读不该报未初始化");
+}
+
+test "二期只读段：字面量指针写、const 对象写报一定，可写数组负例不报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    char *s = \"abc\";\n"
+                 "    s[0] = 120;\n"
+                 "    return 0;\n"
+                 "}", UB_RODATA);
+    Finding *f = first(u, UB_RODATA);
+
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(1, "经 char* 写下标写字符串字面量应该报一定");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    char *s = \"abc\";\n"
+             "    *s = 120;\n"
+             "    return 0;\n"
+             "}", UB_RODATA);
+    if (!first(u, UB_RODATA))
+        return err(2, "*s 写字符串字面量也要报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    const int x = 1;\n"
+             "    x = 2;\n"
+             "    return x;\n"
+             "}", UB_RODATA);
+    if (!first(u, UB_RODATA))
+        return err(3, "写 const 标量对象要报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    const char *s = \"abc\";\n"
+             "    strcpy((char *)s, \"x\");\n"
+             "    return 0;\n"
+             "}", UB_RODATA);
+    if (!first(u, UB_RODATA))
+        return err(4, "strcpy 往只读段写也要报，不能静默");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    char buf[] = \"abc\";\n"
+             "    buf[0] = 120;\n"
+             "    return buf[0];\n"
+             "}", UB_RODATA);
+    if (first(u, UB_RODATA))
+        return err(5, "char 数组拷贝是可写的，不该报只读段");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(void) {\n"
+             "    char *s = \"abc\";\n"
+             "    s = \"xyz\";\n"
+             "    return 0;\n"
+             "}", UB_RODATA);
+    if (first(u, UB_RODATA))
+        return err(6, "改指针变量本身（不写它指向的段）不该报");
+}
+
+test "二期悬垂：存全局/出参/返回结构体都报一定" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int *g;\n"
+                 "void f(void) {\n"
+                 "    int x = 1;\n"
+                 "    g = &x;\n"
+                 "}", UB_DANGLE);
+    Finding *f = first(u, UB_DANGLE);
+
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(1, "局部地址存进全局应该报一定悬垂");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(int **out) {\n"
+             "    int x = 1;\n"
+             "    *out = &x;\n"
+             "}", UB_DANGLE);
+    f = first(u, UB_DANGLE);
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(2, "局部地址经出参存出去应该报一定");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "struct S { int *p; };\n"
+             "struct S f(void) {\n"
+             "    int x = 1;\n"
+             "    struct S s = { &x };\n"
+             "    return s;\n"
+             "}", UB_DANGLE);
+    f = first(u, UB_DANGLE);
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(3, "返回初始化列表里装着局部地址的结构体要报一定");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "struct S { int *p; };\n"
+             "struct S f(void) {\n"
+             "    int x = 1;\n"
+             "    struct S s;\n"
+             "    s.p = &x;\n"
+             "    return s;\n"
+             "}", UB_DANGLE);
+    f = first(u, UB_DANGLE);
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(4, "结构体字段存局部地址后按值返回也要报一定");
+}
+
+test "二期悬垂负例：return &局部只报 ESCAPE，static/本帧内用不报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int *f(void) {\n"
+                 "    int x = 1;\n"
+                 "    return &x;\n"
+                 "}", UB_LOCAL_ESCAPE);
+
+    if (!first(u, UB_LOCAL_ESCAPE))
+        return err(1, "return &局部 仍应报 UB-ESCAPE");
+    if (first(u, UB_DANGLE))
+        return err(2, "return &局部 不应重复报 UB-DANGLE");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int *g;\n"
+             "void f(void) {\n"
+             "    static int x = 1;\n"
+             "    g = &x;\n"
+             "}", UB_DANGLE);
+    if (first(u, UB_DANGLE))
+        return err(3, "static 局部地址存全局是合法的");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(void) {\n"
+             "    int x = 1;\n"
+             "    int *p = &x;\n"
+             "    *p = 2;\n"
+             "}", UB_DANGLE);
+    if (first(u, UB_DANGLE))
+        return err(4, "本帧内用局部指针不该报悬垂");
+}
+
+test "二期无返回：落尾/裸 return 报一定，noreturn 与完整返回不报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(int c) {\n"
+                 "    if (c)\n"
+                 "        return 1;\n"
+                 "}", UB_NORETURN);
+    Finding *f = first(u, UB_NORETURN);
+
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(1, "非 void 函数有路径落到末尾应该报一定");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int c) {\n"
+             "    if (c)\n"
+             "        return 1;\n"
+             "    return;\n"
+             "}", UB_NORETURN);
+    f = first(u, UB_NORETURN);
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(2, "非 void 函数裸 return; 应该报一定");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int c) {\n"
+             "    if (c)\n"
+             "        return 1;\n"
+             "    err();\n"
+             "}", UB_NORETURN);
+    if (first(u, UB_NORETURN))
+        return err(3, "err() 收尾不该误报缺返回");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int c) {\n"
+             "    if (c)\n"
+             "        return 1;\n"
+             "    abort();\n"
+             "}", UB_NORETURN);
+    if (first(u, UB_NORETURN))
+        return err(4, "abort() 收尾不该误报缺返回");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int c) {\n"
+             "    if (c)\n"
+             "        return 1;\n"
+             "    return 0;\n"
+             "}", UB_NORETURN);
+    if (first(u, UB_NORETURN))
+        return err(5, "每条路径都有 return 不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "void f(int c) {\n"
+             "    if (c)\n"
+             "        return;\n"
+             "}", UB_NORETURN);
+    if (first(u, UB_NORETURN))
+        return err(6, "void 函数不要求返回值");
+}
+
+test "二期未序贯：同表达式改两次报一定，读写混用报可能，合法写法不报" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(int i) {\n"
+                 "    i = i++ + 1;\n"
+                 "    return i;\n"
+                 "}", UB_UNSEQ);
+    Finding *f = first(u, UB_UNSEQ);
+
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(1, "i = i++ + 1 应该报一定未序贯");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int g(int a, int b) { return a + b; }\n"
+             "int f(int i) {\n"
+             "    return g(i++, i++);\n"
+             "}", UB_UNSEQ);
+    f = first(u, UB_UNSEQ);
+    if (!f || f->conf != CONF_CERTAIN)
+        return err(2, "f(i++, i++) 同一表达式改两次应该报一定");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int i) {\n"
+             "    int a[4] = { 0 };\n"
+             "    a[i] = i++;\n"
+             "    return a[0];\n"
+             "}", UB_UNSEQ);
+    f = first(u, UB_UNSEQ);
+    if (!f || f->conf != CONF_POSSIBLE)
+        return err(3, "a[i] = i++ 改了又读应该报可能");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int g(int a, int b) { return a + b; }\n"
+             "int f(int i) {\n"
+             "    int j = i++;\n"
+             "    return g(j, i++);\n"
+             "}", UB_UNSEQ);
+    if (first(u, UB_UNSEQ))
+        return err(4, "分号隔开后各改一次的合法写法不该报");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int i) {\n"
+             "    int j = i++ + 1;\n"
+             "    return j;\n"
+             "}", UB_UNSEQ);
+    if (first(u, UB_UNSEQ))
+        return err(5, "只改一次再读不该报未序贯");
+}
+
+test "二期检查编号/标题/修法齐全，c6ub-ignore 按编号能压住" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    int x;\n"
+                 "    return x;   /// c6ub-ignore UB-UNINIT-STACK\n"
+                 "}", UB_UNINIT_STACK);
+
+    if (first(u, UB_UNINIT_STACK))
+        return err(1, "带编号的 c6ub-ignore UB-UNINIT-STACK 没压住");
+    if (ub_suppressed(u) != 1)
+        return err(2, "压掉的条数应该是 1");
+    if (!str_is(ub_lit(ub_check_name(UB_DANGLE)), "UB-DANGLE")
+        || !str_is(ub_lit(ub_check_name(UB_UNINIT_STACK)), "UB-UNINIT-STACK")
+        || !str_is(ub_lit(ub_check_name(UB_RODATA)), "UB-RODATA")
+        || !str_is(ub_lit(ub_check_name(UB_NORETURN)), "UB-NORETURN")
+        || !str_is(ub_lit(ub_check_name(UB_UNSEQ)), "UB-UNSEQ"))
+        return err(3, "二期检查编号名字不对");
+    if (ub_lit(ub_check_title(UB_DANGLE)).s.len <= 0
+        || ub_lit(ub_check_title(UB_UNINIT_STACK)).s.len <= 0
+        || ub_lit(ub_check_title(UB_RODATA)).s.len <= 0
+        || ub_lit(ub_check_title(UB_NORETURN)).s.len <= 0
+        || ub_lit(ub_check_title(UB_UNSEQ)).s.len <= 0)
+        return err(4, "二期检查标题不能为空");
+}
+
+test "二期审计模式：未知对齐访问默认不报、-S 下进 UB-UNAUDITED" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    UbOpts o = ub_opts_default();
+    Str src = ub_lit("int f(int *p, int i) {\n"
+                     "    return p[i];\n"
+                     "}\n");
+    Ub *u = 0;
+    Finding *f = 0;
+    int seen = 0;
+
+    o.audit_unproven = 1;
+    u = ub_open(&a, ub_lit("t.c6"), src, o);
+    ub_run(u);
+    for (f = ub_findings(u); f; f = f->next)
+        if (f->check == UB_UNAUDITED && str_has(f->msg, "对齐"))
+            seen = 1;
+    if (!seen)
+        return err(1, "未知基址的对齐访问在 -S 下没进审计");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int *p, int i) {\n"
+             "    return p[i];\n"
+             "}", UB_ALIGN);
+    if (first(u, UB_ALIGN))
+        return err(2, "默认模式不该把未知对齐访问直接报成 UB-ALIGN");
+}
+
+test "二期忽略：c6ub-ignore 压 RODATA / DANGLE / UNSEQ" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Ub *u = run1(&a,
+                 "int f(void) {\n"
+                 "    char *s = \"abc\";\n"
+                 "    s[0] = 120;   /// c6ub-ignore UB-RODATA\n"
+                 "    return 0;\n"
+                 "}", UB_RODATA);
+
+    if (first(u, UB_RODATA))
+        return err(1, "c6ub-ignore UB-RODATA 没压住");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int *g;\n"
+             "void f(void) {\n"
+             "    int x = 1;\n"
+             "    g = &x;   /// c6ub-ignore UB-DANGLE\n"
+             "}", UB_DANGLE);
+    if (first(u, UB_DANGLE))
+        return err(2, "c6ub-ignore UB-DANGLE 没压住");
+    a = arena_make(buf, sizeof buf);
+    u = run1(&a,
+             "int f(int i) {\n"
+             "    i = i++ + 1;   /// c6ub-ignore UB-UNSEQ\n"
+             "    return i;\n"
+             "}", UB_UNSEQ);
+    if (first(u, UB_UNSEQ))
+        return err(3, "c6ub-ignore UB-UNSEQ 没压住");
 }

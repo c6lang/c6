@@ -1,6 +1,6 @@
 # 完整 UB 检查：实现诚实清单全部能力（设计）
 
-> **状态**：设计稿（待实施）· **相关**：[ubcheck.md](../ubcheck.md) §9「限制（诚实清单）」、[ub-ast-migration.md](ub-ast-migration.md)、[c6-ast-c99-design.md](c6-ast-c99-design.md)、`std/analysis/{ast,parse,ub}.c6`、`examples/stdub.c6`
+> **状态**：已实施（完成记录见文末 §10）· **相关**：[ubcheck.md](../ubcheck.md) §9「限制（诚实清单）」、[ub-ast-migration.md](ub-ast-migration.md)、[c6-ast-c99-design.md](c6-ast-c99-design.md)、`std/analysis/{ast,parse,ub}.c6`、`examples/stdub.c6`
 >
 > 用户要求：**完整实现 `docs/ubcheck.md` §9 诚实清单的所有内容**，不再保留「设计上就不做」的简化。本文把这 8 条逐条变成可验收的工程目标，并给出模块划分、分析算法与分阶段落地顺序。
 
@@ -239,3 +239,31 @@ std.analysis.lex → std.analysis.parse（完整 AST：AstProgram/AstUnit）
   检查正例（45 项通过），并加新检查负例、按编号抑制与 `-S` 审计断言。
 - **验收实测**：`stdub -W std` 0 条发现、耗时约 58 秒（<120 秒目标）；演示 9 条；
   `stdub -W std` 的预处理器内存上限提示为既有现象（ub.c6 体量大，非本次引入）。
+
+## 10. 二期补全完成记录（2025 实施）
+
+把前一轮留在另一 worktree 的 `std/analysis/ub.c6` 搬回本分支后，按清单逐项验证并补齐：
+
+### 10.1 新增/补强的五类检查与两处既有检查修正
+
+- **`UB-ALIGN`（补强）**：此前只有基址对齐已知时才能判，`int f(char *buf){ int *p=(int *)(buf+1); return *p; }` 只会在 `-S` 报 `UB-UNAUDITED`。现在 `addr_of` 对「基址对齐未知 + 非零常量字节偏移」记为区间 `lo=1..hi=16`，默认按「可能」报；`malloc` 基址、自然对齐数组/缓冲与未知基址无偏移强转保持负例不报，`-S` 下未知访问仍进 `UB-UNAUDITED`。
+- **`UB-UNINIT-STACK`（补全）**：接入结构体 `.` 字段读的 `chk_uninit_slot`（此前只接了 `->`）；修正 `mark_slot_written` 的根槽前缀提取（原 `str_tail` 负参数使根永远为空）与部分写检测（同时认 `[` 与 `.`）。现在标量/数组元素/结构体字段未初始化读报「一定」，条件分支只写一路、数组/结构体部分写后读报「可能」，初始化过或写后读不报。
+- **`UB-RODATA`（补全）**：除直接写与 `const char *` 外，补齐 `char *s = "abc"; s[0] = …` / `*s = …` 的指针变量只读事实传播、指针成员/字段的 const 目标检查，以及 `const` 声明在 AST 限定符上的兜底（解析器对 typedef 名字可能不把 const 带进 `Type`）；对解析器丢失前导 `const` 的 `const struct S s` / `const union` / `const enum` 声明，再从当前语句片段源码里认 `const` 关键字；修正 `chk_ro_arg` 用 `sb_s` 打印 `const char *` 函数名导致的 `strcpy`/`memcpy`/`memset`/`strcat`/`strncpy` 目的地为指针变量时 **SIGSEGV rc=139**；`char buf[] = "abc"` 与指针重指向仍为负例。
+- **`UB-DANGLE`（补全）**：修正 `dangle_dest_root` 同样用负 `str_tail` 导致 `s.p`/`s->p` 根为空的问题；补上 `*out = &x` 的键回退（`slot_key` 对形参解引用返回空）与出参/全局字段识别；补上初始化列表与复合字面量返回结构体的检查、局部结构体字段赋值后按值返回的 `Var.dangle` 传播；`return &local` 仍只报 `UB-ESCAPE` 不重复；对同一函数后续把这槽换成非本帧地址（如 `c->pool = 0`、`p->genv = env.next`）做源码顺序的还原抑制，消除 `std/` 的 3 条误报（`ub.c6`/`parse.c6`）。
+- **`UB-NORETURN`（补全）**：原实现要求 `CFG_E_EXIT` 源块 `code_count > 0` 且只看直接边，`if (c) return 1;` 的隐式合并块 `code_count = 0` 永远漏报。改为从 CFG 入口做可达性 BFS，显式跳过以 noreturn 调用（`err()`/`abort()`/`exit()` 等）收尾的块，遇到通往 exit 的 `CFG_E_EXIT` 边才报；裸 `return;` 仍由返回形状检查覆盖。`err()`/`abort()`/`void`/全路径 return 负例不报。
+- **`UB-UNSEQ`（验证通过）**：`i = i++ + 1`、`f(i++, i++)` 报「一定」，`a[i] = i++`、`f(i++, i)` 报「可能」，分号隔开的合法写法不报；已纳入二期测试与 `-S`/ignore 验证。
+
+### 10.2 测试与回归
+
+- `std/analysis/ub.c6` 追加 11 个二期测试块（五类检查各自正/负例、`UB-ALIGN` 未知基址默认可能、`-S` 审计、`c6ub-ignore` 按编号抑制与编号/标题完整性），`-test` 总数为 **153 test(s), 0 failure(s)**（原 142）。
+- `c6c/tests/ub-complete.sh` 扩到 27 类检查：新增 `alignparam.c6`（可能，`-W`）、`uninitstack.c6`、`rodatap.c6`、`danglep.c6`、`noreturnp.c6`、`unseqp.c6` 六个正例，以及五个逐检查负例；完整回归 **通过 56 / 失败 0**（原 45 项）。
+- `c6c/tests/ub-check.sh` 增加 `./c6c/build/c6c` 路径回退（与 ub-complete 一致），bare 运行 **通过 8 / 失败 0**。
+- `tests/ub-pp.sh` **通过 19 / 失败 0**。
+
+### 10.3 验收实测（本 worktree）
+
+- `cmake --build build --target c6c stdub -j 8`：成功。
+- `./c6c/build/c6c -fsyntax-only -I . -I std std/analysis/ub.c6`：rc=0。
+- `./c6c/build/c6c -I . -test std/analysis/ub.c6 std/analysis/parse.c6 std/analysis/ast.c6 std/analysis/lex.c6 std/analysis/cfg.c6 std/core/mem.c6 std/text/str.c6`：**153 test(s), 0 failure(s)**。
+- `./c6c/build/stdub` 演示样例：**9 条（一定 8、可能 1）**，rc=1；`./c6c/build/stdub -W std`：**0 条发现**，0 预处理/解析错误，耗时约 **1 分 56 秒**（<150 秒）。
+- `bash c6c/tests/ub-complete.sh`：通过 56 / 失败 0；`sh tests/ub-pp.sh`：通过 19 / 失败 0；`bash c6c/tests/ub-check.sh`：通过 8 / 失败 0。
