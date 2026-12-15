@@ -61,6 +61,7 @@
 module std.analysis.ub;
 import std.core.types;
 import std.analysis.lex;
+import std.analysis.ast;
 import std.analysis.parse;
 import std.core.mem;
 import std.text.str;
@@ -148,7 +149,7 @@ struct Var {
     i64 size;                /* 堆块字节数；-1 未知 */
     int line;                /* 进入当前状态的行号；0 未知 */
     Str alias;               /* `q = p`：q 指向 p 那一块（顺着链找到根） */
-    Node *ret_call;          /* `r = f(...)`：记住这次调用，用来套 f 的返回值契约 */
+    AstExpr *ret_call;       /* `r = f(...)`：记住这次调用，用来套 f 的返回值契约 */
     int has_val;             /* 已知常量值（实参是字面量时由跨函数分析带进来） */
     i64 val;
     Str points_to;           /* `f(&x)` 里的 x：被调函数里 `*p` 就是调用方的 x */
@@ -201,10 +202,10 @@ struct Ctx {
 
 /* ---- 前向声明 ---- */
 
-static void ub_expr(Ctx *c, Node *n, int wr);
-static void ub_stmt(Ctx *c, Stmt *s);
+static void ub_expr(Ctx *c, AstExpr *n, int wr);
+static void ub_stmt(Ctx *c, AstStmt *s);
 static Func *find_func(Ub *u, Str name);
-static void for_range(Ctx *c, Stmt *s);
+static void for_range(Ctx *c, AstStmt *s);
 
 /* ---- 字符串小工具（全部落在 Arena 上，不释放） ---- */
 
@@ -653,9 +654,9 @@ static Str ty_name(Arena *a, Type *t)
         return ub_cat(a, ty_name(a, t->elem), ub_s(a, " *"));
     case TY_STRUCT:
     case TY_UNION:
-        if (t->name)
+        if (t->name.s.len > 0)
             return ub_cat(a, ub_s(a, t->kind == TY_UNION ? "union " : "struct "),
-                          ub_lit(t->name));
+                          t->name);
         return ub_s(a, "struct");
     default:
         return ub_s(a, "int");
@@ -693,9 +694,10 @@ static int ub_ignored(Ub *u, int line, int check)
     return 0;
 }
 
-static Str ub_snip(Ub *u, Node *n, int line)
+static Str ub_snip(Ub *u, AstExpr *n, int line)
 {
-    if (n && n->text.s.len > 0)
+    /* AE_STR.text 是字符串内容（不含引号），不能当源码片段用：退回整行 */
+    if (n && n->kind != AE_STR && n->text.s.len > 0)
         return n->text;
     return line_at(u->src, line);
 }
@@ -735,7 +737,7 @@ static void ub_emit(Ub *u, int check, int conf, int line, int col, Str snip,
 }
 
 /* 审计模式：这一处访问说不准，就明说出来（附「怎么写才能被证明」） */
-static void emit_unproven(Ctx *c, Node *n, Str base, int kind)
+static void emit_unproven(Ctx *c, AstExpr *n, Str base, int kind)
 {
     Ub *u = c->u;
     Str msg = { (char[:]){ 0, 0 } };
@@ -766,15 +768,15 @@ static void emit_unproven(Ctx *c, Node *n, Str base, int kind)
 /* ---- 表达式小判断 ---- */
 
 /* 能折成常量 0 的空指针吗 */
-static int is_nullish(Ctx *c, Node *n)
+static int is_nullish(Ctx *c, AstExpr *n)
 {
     i64 v = 0;
 
     if (!n)
         return 0;
-    if (n->kind == ND_IDENT)
+    if (n->kind == AE_IDENT)
         return str_is(n->name, "NULL") || str_is(n->name, "nil");
-    if (n->kind == ND_CAST)
+    if (n->kind == AE_CAST)
         return is_nullish(c, n->a);
     if (node_const_int(c->u->prog, n, &v))
         return v == 0;
@@ -782,17 +784,17 @@ static int is_nullish(Ctx *c, Node *n)
 }
 
 /* 表达式是 malloc / calloc / realloc 吗？是就给出字节数与是否清零 */
-static int heap_of(Ctx *c, Node *n, i64 *size, int *zeroed)
+static int heap_of(Ctx *c, AstExpr *n, i64 *size, int *zeroed)
 {
-    Node *arg = 0;
+    AstExpr *arg = 0;
     i64 n1 = 0;
     i64 n2 = 0;
 
     *size = -1;
     *zeroed = 0;
-    if (!n || n->kind != ND_CALL || !n->a || n->a->kind != ND_IDENT)
+    if (!n || n->kind != AE_CALL || !n->a || n->a->kind != AE_IDENT)
         return 0;
-    arg = n->b;
+    arg = n->args;
     if (str_is(n->a->name, "malloc")) {
         if (arg && node_const_int(c->u->prog, arg, size))
             return 1;
@@ -816,19 +818,29 @@ static int heap_of(Ctx *c, Node *n, i64 *size, int *zeroed)
     return 0;
 }
 
-static int ident_of(Node *n, Str *out)
+static int ident_of(AstExpr *n, Str *out)
 {
-    if (n && n->kind == ND_IDENT) {
+    if (n && n->kind == AE_IDENT) {
         *out = n->name;
         return 1;
     }
     return 0;
 }
 
+/* 剥掉外层强转后是不是一次函数调用（`t = (T *)f(...)` 也要能套返回值契约） */
+static AstExpr *call_of(AstExpr *n)
+{
+    while (n && n->kind == AE_CAST)
+        n = n->a;
+    if (n && n->kind == AE_CALL)
+        return n;
+    return 0;
+}
+
 /* ---- 解引用类检查（*p / p[i] / p->f） ---- */
 
 /* 返回 1 表示已经报过了，别再往下做越界判断 */
-static int deref_check(Ctx *c, Node *target, Node *site, int wr)
+static int deref_check(Ctx *c, AstExpr *target, AstExpr *site, int wr)
 {
     Ub *u = c->u;
     Var *v = 0;
@@ -842,7 +854,7 @@ static int deref_check(Ctx *c, Node *target, Node *site, int wr)
     line = site && site->line > 0 ? site->line : target->line;
     col = site && site->col > 0 ? site->col : target->col;
     snip = ub_snip(u, site, line);
-    if (target->kind == ND_IDENT) {
+    if (target->kind == AE_IDENT) {
         Var *root = 0;
 
         name = target->name;
@@ -952,33 +964,34 @@ static int deref_check(Ctx *c, Node *target, Node *site, int wr)
 }
 
 /* 常量 0 的几种写法：`0`、`'\0'`、`NULL`、`nil` */
-static int zero_like(Node *n)
+static int zero_like(AstExpr *n)
 {
     if (!n)
         return 0;
-    if (n->kind == ND_IDENT)
+    if (n->kind == AE_IDENT)
         return str_is(n->name, "NULL") || str_is(n->name, "nil");
-    if (n->kind == ND_NUM || n->kind == ND_CHAR)
+    if (n->kind == AE_INT || n->kind == AE_CHAR || n->kind == AE_BOOL)
         return n->ival == 0;
     return 0;
 }
 
 /* `!p` / `p == 0` / `NULL == p` 这种「p 是空」的形状 */
-static int null_test(Node *n, Str *out)
+static int null_test(AstExpr *n, Str *out)
 {
     if (!n)
         return 0;
-    if (n->kind == ND_UN && str_is(n->name, "!") && n->a && n->a->kind == ND_IDENT) {
+    if (n->kind == AE_UNARY && n->op == AST_OP_NOT && n->a
+        && n->a->kind == AE_IDENT) {
         *out = n->a->name;
         return 1;
     }
-    if (n->kind == ND_BIN && (n->op == OP_EQ)
-        && n->a && n->a->kind == ND_IDENT && zero_like(n->b)) {
+    if (n->kind == AE_BINARY && (n->op == AST_OP_EQ)
+        && n->a && n->a->kind == AE_IDENT && zero_like(n->b)) {
         *out = n->a->name;
         return 1;
     }
-    if (n->kind == ND_BIN && (n->op == OP_EQ)
-        && n->b && n->b->kind == ND_IDENT && zero_like(n->a)) {
+    if (n->kind == AE_BINARY && (n->op == AST_OP_EQ)
+        && n->b && n->b->kind == AE_IDENT && zero_like(n->a)) {
         *out = n->b->name;
         return 1;
     }
@@ -986,20 +999,20 @@ static int null_test(Node *n, Str *out)
 }
 
 /* `p` / `p != 0`：p 非空 */
-static int nonnull_test(Node *n, Str *out)
+static int nonnull_test(AstExpr *n, Str *out)
 {
     if (!n)
         return 0;
-    if (n->kind == ND_IDENT) {
+    if (n->kind == AE_IDENT) {
         *out = n->name;
         return 1;
     }
-    if (n->kind == ND_BIN && (n->op == OP_NE)
-        && n->a && n->a->kind == ND_IDENT && zero_like(n->b)) {
+    if (n->kind == AE_BINARY && (n->op == AST_OP_NE)
+        && n->a && n->a->kind == AE_IDENT && zero_like(n->b)) {
         *out = n->a->name;
         return 1;
     }
-    if (n->kind == ND_BIN && (n->op == OP_ANDAND)) {
+    if (n->kind == AE_BINARY && (n->op == AST_OP_ANDAND)) {
         if (nonnull_test(n->a, out))
             return 1;                /* `p && p->f` */
         if (nonnull_test(n->b, out))
@@ -1011,15 +1024,15 @@ static int nonnull_test(Node *n, Str *out)
 
 /* 这条语句是不是「不再往下走」（return / break / continue / goto），
  * 块就取最后一条 */
-static int stmt_terminates(Stmt *s)
+static int stmt_terminates(AstStmt *s)
 {
     if (!s)
         return 0;
-    if (s->kind == ST_RETURN || s->kind == ST_BREAK || s->kind == ST_CONTINUE
-        || s->kind == ST_GOTO)
+    if (s->kind == AS_RETURN || s->kind == AS_BREAK || s->kind == AS_CONTINUE
+        || s->kind == AS_GOTO)
         return 1;
-    if (s->kind == ST_BLOCK) {
-        Stmt *last = s->body;
+    if (s->kind == AS_BLOCK) {
+        AstStmt *last = s->body;
 
         if (!last)
             return 0;
@@ -1044,8 +1057,8 @@ static int type_bits(Type *t)
         return t->bits;
     if (t->kind == TY_PTR)
         return 64;
-    if (t->name) {
-        Str nm = ub_lit(t->name);
+    if (t->name.s.len > 0) {
+        Str nm = t->name;
 
         if (str_is(nm, "u64") || str_is(nm, "i64") || str_is(nm, "size_t")
             || str_is(nm, "usize") || str_is(nm, "isize") || str_is(nm, "long")
@@ -1065,27 +1078,42 @@ static int type_bits(Type *t)
 
 /* ---- 谓词摘要：`ok(p)` 返回真意味着 p 非空 ----
  * 判据看函数体：里面有 `!p` / `p == 0` / `p && …` 就算「它会检查 p」。 */
-static int expr_null_tests(Node *n, Str name)
+static int expr_null_tests(AstExpr *n, Str name)
 {
     Str g = { (char[:]){ 0, 0 } };
+    AstFStrPart *p = 0;
 
     for (; n; n = n->next) {
         if (null_test(n, &g) && str_eq(g, name))
             return 1;
-        if (n->kind == ND_BIN && n->op == OP_ANDAND
+        if (n->kind == AE_BINARY && n->op == AST_OP_ANDAND
             && (nonnull_test(n->a, &g) || nonnull_test(n->b, &g)) && str_eq(g, name))
             return 1;
         if (expr_null_tests(n->a, name) || expr_null_tests(n->b, name)
-            || expr_null_tests(n->c, name))
+            || expr_null_tests(n->c, name) || expr_null_tests(n->args, name))
             return 1;
+        for (p = n->parts; p; p = p->next)
+            if (p->kind == AST_FS_EXPR && expr_null_tests(p->expr, name))
+                return 1;
     }
     return 0;
 }
 
-static int stmt_null_tests(Stmt *s, Str name)
+static int decls_null_tests(AstDecl *d, Str name)
+{
+    for (; d; d = d->next)
+        if (expr_null_tests(d->init, name))
+            return 1;
+    return 0;
+}
+
+static int stmt_null_tests(AstStmt *s, Str name)
 {
     for (; s; s = s->next) {
-        if (expr_null_tests(s->cond, name) || expr_null_tests(s->cond2, name))
+        if (expr_null_tests(s->expr, name) || expr_null_tests(s->expr2, name)
+            || expr_null_tests(s->exprs, name))
+            return 1;
+        if (decls_null_tests(s->decls, name))
             return 1;
         if (stmt_null_tests(s->body, name) || stmt_null_tests(s->els, name)
             || stmt_null_tests(s->init, name) || stmt_null_tests(s->step, name))
@@ -1110,20 +1138,20 @@ static int fn_null_checks(Ub *u, Func *f)
 }
 
 /* `if (!ok(p)) return;` / `ok(p) ? p->x : 0`：谓词为真 ⇒ 相应实参非空 */
-static void mark_pred_nonnull(Ctx *c, Node *call)
+static void mark_pred_nonnull(Ctx *c, AstExpr *call)
 {
     Func *f = 0;
     int mask = 0;
-    Node *a = 0;
+    AstExpr *a = 0;
     int i = 0;
 
-    if (!call || call->kind != ND_CALL || !call->a || call->a->kind != ND_IDENT)
+    if (!call || call->kind != AE_CALL || !call->a || call->a->kind != AE_IDENT)
         return;
     f = find_func(c->u, call->a->name);
     mask = fn_null_checks(c->u, f);
     if (!mask)
         return;
-    for (a = call->b; a && i < 32; a = a->next, i++) {
+    for (a = call->args; a && i < 32; a = a->next, i++) {
         Str an = { (char[:]){ 0, 0 } };
 
         if ((mask & (1 << i)) && ident_of(a, &an))
@@ -1132,7 +1160,7 @@ static void mark_pred_nonnull(Ctx *c, Node *call)
 }
 
 /* 守卫的每个「假」分支：`!p` / `p == 0` / `!ok(p)` 都算 */
-static void mark_guard_false(Ctx *c, Node *d)
+static void mark_guard_false(Ctx *c, AstExpr *d)
 {
     Str g = { (char[:]){ 0, 0 } };
 
@@ -1142,23 +1170,33 @@ static void mark_guard_false(Ctx *c, Node *d)
         mark_nonnull(c, g);
         return;
     }
-    if (d->kind == ND_UN && str_is(d->name, "!") && d->a
-        && d->a->kind == ND_CALL)
+    if (d->kind == AE_UNARY && d->op == AST_OP_NOT && d->a
+        && d->a->kind == AE_CALL)
         mark_pred_nonnull(c, d->a);
 }
 
 /* `r = f(p); if (r != 0) …`：f 的返回值非 0 时，它的指针实参一定非空
  * （判据同谓词摘要：f 体内会检查那个参数） */
-static void apply_ret_contract(Ctx *c, Node *cond, int want_nonzero)
+static void apply_ret_contract(Ctx *c, AstExpr *cond, int want_nonzero)
 {
-    Node *cmp = cond;
-    Node *idn = 0;
-    Node *num = 0;
+    AstExpr *cmp = cond;
+    AstExpr *idn = 0;
+    AstExpr *num = 0;
     Str g = { (char[:]){ 0, 0 } };
     i64 v = 0;
     Var *tv = 0;
 
-    if (!cmp || cmp->kind != ND_BIN)
+    if (!cmp)
+        return;
+    /* `if (!r) return;` 之后 r 非空 ⇒ 产生 r 的那次调用成功 ⇒ 它会检查的实参非空 */
+    if (cmp->kind == AE_UNARY && cmp->op == AST_OP_NOT && cmp->a
+        && cmp->a->kind == AE_IDENT && !want_nonzero) {
+        tv = var_find(c, cmp->a->name);
+        if (tv && tv->ret_call)
+            mark_pred_nonnull(c, tv->ret_call);
+        return;
+    }
+    if (cmp->kind != AE_BINARY)
         return;
     if (ident_of(cmp->a, &g) && node_const_int(c->u->prog, cmp->b, &v)) {
         idn = cmp->a;
@@ -1173,27 +1211,27 @@ static void apply_ret_contract(Ctx *c, Node *cond, int want_nonzero)
     tv = var_find(c, g);
     if (!tv || !tv->ret_call)
         return;
-    if (cmp->op == OP_EQ && want_nonzero && v != 0)
+    if (cmp->op == AST_OP_EQ && want_nonzero && v != 0)
         mark_pred_nonnull(c, tv->ret_call);
-    else if (cmp->op == OP_NE && want_nonzero && v == 0)
+    else if (cmp->op == AST_OP_NE && want_nonzero && v == 0)
         mark_pred_nonnull(c, tv->ret_call);
 }
 
 /* 守卫里拿某个变量跟常量比过（`i < 40`）：之后的常量实参就不再是那个值了 */
-static void clear_cmp_facts(Ctx *c, Node *cond)
+static void clear_cmp_facts(Ctx *c, AstExpr *cond)
 {
     Str g = { (char[:]){ 0, 0 } };
 
     if (!cond)
         return;
-    if (cond->kind == ND_BIN && (cond->op == OP_ANDAND || cond->op == OP_OROR)) {
+    if (cond->kind == AE_BINARY && (cond->op == AST_OP_ANDAND || cond->op == AST_OP_OROR)) {
         clear_cmp_facts(c, cond->a);
         clear_cmp_facts(c, cond->b);
         return;
     }
-    if (cond->kind == ND_BIN && (cond->op == OP_LT || cond->op == OP_GT
-                                 || cond->op == OP_LE || cond->op == OP_GE
-                                 || cond->op == OP_EQ || cond->op == OP_NE)) {
+    if (cond->kind == AE_BINARY && (cond->op == AST_OP_LT || cond->op == AST_OP_GT
+                                 || cond->op == AST_OP_LE || cond->op == AST_OP_GE
+                                 || cond->op == AST_OP_EQ || cond->op == AST_OP_NE)) {
         Var *v = 0;
 
         if (ident_of(cond->a, &g))
@@ -1214,30 +1252,30 @@ static void clear_null_fact(Ctx *c, Str name)
         var_set(c, v->name, v->type, VS_UNKNOWN, -1, 0);
 }
 
-static void and_guard_forget(Ctx *c, Node *cond)
+static void and_guard_forget(Ctx *c, AstExpr *cond)
 {
     Str g = { (char[:]){ 0, 0 } };
 
     if (!cond)
         return;
-    if (cond->kind == ND_BIN && (cond->op == OP_ANDAND || cond->op == OP_OROR)) {
+    if (cond->kind == AE_BINARY && (cond->op == AST_OP_ANDAND || cond->op == AST_OP_OROR)) {
         and_guard_forget(c, cond->a);
         and_guard_forget(c, cond->b);
         return;
     }
     if (null_test(cond, &g))
         clear_null_fact(c, g);
-    else if (cond->kind == ND_UN && str_is(cond->name, "!") && cond->a
-             && cond->a->kind == ND_CALL)
+    else if (cond->kind == AE_UNARY && cond->op == AST_OP_NOT && cond->a
+             && cond->a->kind == AE_CALL)
         return;                      /* `!ok(p)` 交给谓词摘要 */
 }
 
 /* `if (!a || !b) return;` 这种守卫：整条 || 链上的空判断，过了这一句都成立 */
-static void mark_or_guards(Ctx *c, Node *cond)
+static void mark_or_guards(Ctx *c, AstExpr *cond)
 {
     if (!cond)
         return;
-    if (cond->kind == ND_BIN && cond->op == OP_OROR) {
+    if (cond->kind == AE_BINARY && cond->op == AST_OP_OROR) {
         mark_or_guards(c, cond->a);
         mark_or_guards(c, cond->b);
         return;
@@ -1247,29 +1285,29 @@ static void mark_or_guards(Ctx *c, Node *cond)
 
 /* 一个表达式有多少位：移位/溢出的判定都要按它来，别一律按 32 位 */
 /* 返回 0 = 说不准（这种情况不拿「一定」的语气报） */
-static int op_bits(Ctx *c, Node *n)
+static int op_bits(Ctx *c, AstExpr *n)
 {
     Type *t = 0;
     Str name = { (char[:]){ 0, 0 } };
 
     if (!n)
         return 0;
-    if (n->kind == ND_NUM || n->kind == ND_CHAR)
+    if (n->kind == AE_INT || n->kind == AE_CHAR || n->kind == AE_BOOL)
         return n->bits > 0 ? n->bits : 32;
-    if (n->kind == ND_CAST) {
-        t = n->type;
+    if (n->kind == AE_CAST) {
+        t = parse_type_of(c->u->prog, n->type);
         if (t && t->kind == TY_PTR)
             return 64;
         return type_bits(t);
     }
-    if (n->kind == ND_IDENT) {
+    if (n->kind == AE_IDENT) {
         name = n->name;
         t = ident_type(c, name);
         if (t && t->kind == TY_PTR)
             return 64;
         return type_bits(t);
     }
-    if (n->kind == ND_BIN) {
+    if (n->kind == AE_BINARY) {
         int ba = op_bits(c, n->a);
         int bb = op_bits(c, n->b);
 
@@ -1279,14 +1317,18 @@ static int op_bits(Ctx *c, Node *n)
             return ba;
         return ba > bb ? ba : bb;    /* 混合宽度按宽的算 */
     }
-    if (n->type)
-        return type_bits(n->type);
+    if (n->type) {
+        t = parse_type_of(c->u->prog, n->type);
+        if (t && t->kind == TY_PTR)
+            return 64;
+        return type_bits(t);
+    }
     return 0;
 }
 
 /* ---- 各类表达式检查 ---- */
 
-static void chk_bin(Ctx *c, Node *n)
+static void chk_bin(Ctx *c, AstExpr *n)
 {
     Ub *u = c->u;
     i64 x = 0;
@@ -1297,9 +1339,9 @@ static void chk_bin(Ctx *c, Node *n)
 
     hx = node_const_int(u->prog, n->a, &x);
     hy = node_const_int(u->prog, n->b, &y);
-    if (n->op == OP_DIV || n->op == OP_MOD) {
+    if (n->op == AST_OP_DIV || n->op == AST_OP_MOD) {
         if (hy && y == 0) {
-            Str opname = n->op == OP_DIV ? ub_s(u->a, "/") : ub_s(u->a, "%");
+            Str opname = n->op == AST_OP_DIV ? ub_s(u->a, "/") : ub_s(u->a, "%");
             Str msg = ub_cat3(u->a, ub_s(u->a, ""), opname,
                               ub_s(u->a, " 的除数是常量 0：整数除以 0 在 C6 里是未定义行为"));
             Str text = ub_cat3(u->a, ub_s(u->a, "把除数 "), ub_snip(u, n->b, n->line),
@@ -1312,7 +1354,8 @@ static void chk_bin(Ctx *c, Node *n)
                 text = ub_s(u->a, "被除数和除数都是常量，整段能折出来：删掉这段代码，"
                                   "或者把除数改成非 0 的常量");
             } else if (n->b
-                       && (n->b->kind == ND_NUM || n->b->kind == ND_CHAR)
+                       && (n->b->kind == AE_INT || n->b->kind == AE_CHAR
+                           || n->b->kind == AE_BOOL)
                        && n->b->ival == 0) {
                 /* 除数就是个字面量 0：改法是换掉它，加判断没意义 */
                 text = ub_s(u->a, "除数本来就是字面量 0：换成非 0 的常量（例如 1），"
@@ -1332,7 +1375,7 @@ static void chk_bin(Ctx *c, Node *n)
                     ub_fix(FIX_GUARD, n->line, text, code));
         }
     }
-    if ((n->op == OP_ADD || n->op == OP_SUB || n->op == OP_MUL || n->op == OP_NEG)
+    if ((n->op == AST_OP_ADD || n->op == AST_OP_SUB || n->op == AST_OP_MUL)
         && hx && hy) {
         i64 r = 0;
         int over = 0;
@@ -1340,17 +1383,17 @@ static void chk_bin(Ctx *c, Node *n)
         Str t1 = ub_snip(u, n->a, n->line);
         Str t2 = ub_snip(u, n->b, n->line);
 
-        if (n->a && n->a->is_unsigned)
+        if (n->a && (n->a->flags & AST_TF_UNSIGNED) != 0)
             hx = 0;
-        if (n->b && n->b->is_unsigned)
+        if (n->b && (n->b->flags & AST_TF_UNSIGNED) != 0)
             hy = 0;
         if (op_bits(c, n->a) != 32 || op_bits(c, n->b) != 32) {
             hx = 0;                  /* 不是纯 int 运算（64 位 / 说不准）：不判 */
             hy = 0;
         }
-        if (n->op == OP_ADD) { r = x + y; opname = ub_s(u->a, "+"); }
-        if (n->op == OP_SUB) { r = x - y; opname = ub_s(u->a, "-"); }
-        if (n->op == OP_MUL) { r = x * y; opname = ub_s(u->a, "*"); }
+        if (n->op == AST_OP_ADD) { r = x + y; opname = ub_s(u->a, "+"); }
+        if (n->op == AST_OP_SUB) { r = x - y; opname = ub_s(u->a, "-"); }
+        if (n->op == AST_OP_MUL) { r = x * y; opname = ub_s(u->a, "*"); }
         over = r > 2147483647 || r < -2147483647 - 1;
         if (hx && hy && over) {
             Str msg = ub_cat4(u->a, ub_s(u->a, "常量运算 "), snip,
@@ -1367,7 +1410,7 @@ static void chk_bin(Ctx *c, Node *n)
                     ub_fix(FIX_REPLACE, n->line, text, code));
         }
     }
-    if ((n->op == OP_SHL || n->op == OP_SHR) && hy) {
+    if ((n->op == AST_OP_SHL || n->op == AST_OP_SHR) && hy) {
         int bits = op_bits(c, n->a);
 
         if (bits <= 0)
@@ -1399,23 +1442,24 @@ static void chk_bin(Ctx *c, Node *n)
 }
 
 /* 非字面量下标：循环变量带常量范围时能判死（`for (i = 0; i < 7; i++) a[i]`） */
-static int chk_index_range(Ctx *c, Node *n, Type *t, Var *base)
+static int chk_index_range(Ctx *c, AstExpr *site, AstExpr *base, AstExpr *idx,
+                           Type *t, Var *heapvar)
 {
     Ub *u = c->u;
     Var *iv = 0;
     i64 n_elem = 0;
-    Str snip = ub_snip(u, n, n->line);
+    Str snip = ub_snip(u, site, site->line);
 
-    if (!n->b || n->b->kind != ND_IDENT)
+    if (!idx || idx->kind != AE_IDENT)
         return 0;
-    iv = var_resolve(c, var_find(c, n->b->name));
+    iv = var_resolve(c, var_find(c, idx->name));
     if (!iv || !iv->has_range)
         return 0;
     if (t && t->kind == TY_ARRAY && t->n_known)
         n_elem = t->n_elem;
-    else if (t && t->kind == TY_PTR && base && base->size >= 0 && t->elem
+    else if (t && t->kind == TY_PTR && heapvar && heapvar->size >= 0 && t->elem
              && t->elem->size > 0)
-        n_elem = base->size / t->elem->size;
+        n_elem = heapvar->size / t->elem->size;
     else
         return 0;
     if (iv->lo >= 0 && iv->hi < n_elem)
@@ -1448,31 +1492,28 @@ static int chk_index_range(Ctx *c, Node *n, Type *t, Var *base)
         sb_i(b, iv->hi + 1);
         sb_cs(b, " 个元素");
         text = sb_close(b);
-        code = ub_cat4(u->a, ub_s(u->a, "int "), n->a->name,
+        code = ub_cat4(u->a, ub_s(u->a, "int "), base ? base->name : ub_s(u->a, "a"),
                        ub_s(u->a, "["),
                        ub_cat(u->a, ub_i(u->a, iv->hi + 1),
                               ub_s(u->a, "];   // 让循环里每个下标都落在数组里")));
-        ub_emit(u, UB_ARRAY_OOB, CONF_CERTAIN, n->line, n->col, snip, msg,
-                ub_fix(FIX_REPLACE, n->line, text, code));
+        ub_emit(u, UB_ARRAY_OOB, CONF_CERTAIN, site->line, site->col, snip, msg,
+                ub_fix(FIX_REPLACE, site->line, text, code));
     }
     return 1;
 }
 
-static void chk_index(Ctx *c, Node *n, int wr)
+static void chk_index(Ctx *c, AstExpr *site, AstExpr *base, AstExpr *idx, int wr)
 {
     Ub *u = c->u;
-    Node *base = n->a;
     Var *v = 0;
     Type *t = 0;
-    i64 idx = 0;
+    i64 iv = 0;
     int hx = 0;
     Str name = { (char[:]){ 0, 0 } };
-    Str snip = ub_snip(u, n, n->line);
+    Str snip = ub_snip(u, site, site->line);
 
-    if (n->op == OP_RANGE)
-        return;                      /* 区间下标的两端不是元素下标 */
     c->no_audit++;
-    if (deref_check(c, base, n, wr)) {
+    if (deref_check(c, base, site, wr)) {
         c->no_audit--;
         return;
     }
@@ -1481,12 +1522,12 @@ static void chk_index(Ctx *c, Node *n, int wr)
         return;
     v = var_find(c, name);
     t = ident_type(c, name);
-    hx = node_const_int(u->prog, n->b, &idx);
-    if (!hx && n->b && n->b->kind == ND_IDENT) {
-        Var *iv = var_resolve(c, var_find(c, n->b->name));
+    hx = node_const_int(u->prog, idx, &iv);
+    if (!hx && idx && idx->kind == AE_IDENT) {
+        Var *ivv = var_resolve(c, var_find(c, idx->name));
 
-        if (iv && iv->has_val) {         /* 形参拿到了常量实参 */
-            idx = iv->val;
+        if (ivv && ivv->has_val) {       /* 形参拿到了常量实参 */
+            iv = ivv->val;
             hx = 1;
         }
     }
@@ -1497,42 +1538,42 @@ static void chk_index(Ctx *c, Node *n, int wr)
         || (t->kind == TY_PTR && v && v->size >= 0))
         u->nproven++;                  /* 这一处能判 */
     if (!hx) {
-        if (!chk_index_range(c, n, t, v) && u->opts.audit_unproven)
-            emit_unproven(c, n, name, 1);   /* 审计模式：这一处说不准，明说 */
+        if (!chk_index_range(c, site, base, idx, t, v) && u->opts.audit_unproven)
+            emit_unproven(c, site, name, 1);   /* 审计模式：这一处说不准，明说 */
         return;
     }
     if (t->kind == TY_ARRAY && t->n_known) {
-        if (idx < 0 || idx >= t->n_elem) {
+        if (iv < 0 || iv >= t->n_elem) {
             Str msg = ub_cat4(u->a, name,
                               ub_cat3(u->a, ub_s(u->a, " 只有 "), ub_i(u->a, t->n_elem),
                                       ub_s(u->a, " 个元素（合法下标 0..")),
                               ub_cat(u->a, ub_i(u->a, t->n_elem - 1), ub_s(u->a, "）")),
-                              ub_cat3(u->a, ub_s(u->a, "，这里用了下标 "), ub_i(u->a, idx),
+                              ub_cat3(u->a, ub_s(u->a, "，这里用了下标 "), ub_i(u->a, iv),
                                       ub_s(u->a, "")));
-            i64 fixed = idx < 0 ? 0 : t->n_elem - 1;
+            i64 fixed = iv < 0 ? 0 : t->n_elem - 1;
             Sb *b = sb_open(u->a, 128);
             Str text = { (char[:]){ 0, 0 } };
             Str code = ub_cat4(u->a, name, ub_s(u->a, "["), ub_i(u->a, fixed),
                                ub_s(u->a, "]   // 换掉越界的下标"));
 
             sb_cs(b, "把下标 ");
-            sb_i(b, idx);
+            sb_i(b, iv);
             sb_cs(b, " 改成 ");
             sb_i(b, fixed);
-            if (idx >= t->n_elem) {
+            if (iv >= t->n_elem) {
                 sb_cs(b, " 以内；要是这个下标非留不可，就把数组声明成 ");
                 sb_s(b, ty_name(u->a, t->elem));
                 sb_ch(b, ' ');
                 sb_s(b, name);
                 sb_ch(b, '[');
-                sb_i(b, idx + 1);
+                sb_i(b, iv + 1);
                 sb_cs(b, "];");
             } else {
                 sb_cs(b, " 或更大的值（下标不能是负数）");
             }
             text = sb_close(b);
-            ub_emit(u, UB_ARRAY_OOB, CONF_CERTAIN, n->line, n->col, snip, msg,
-                    ub_fix(FIX_REPLACE, n->line, text, code));
+            ub_emit(u, UB_ARRAY_OOB, CONF_CERTAIN, site->line, site->col, snip, msg,
+                    ub_fix(FIX_REPLACE, site->line, text, code));
         }
         return;
     }
@@ -1540,58 +1581,58 @@ static void chk_index(Ctx *c, Node *n, int wr)
         i64 count = v->size / t->elem->size;
         i64 elem = t->elem->size;
 
-        if (idx < 0 || (idx + 1) * elem > v->size) {
+        if (iv < 0 || (iv + 1) * elem > v->size) {
             Str msg = ub_cat4(u->a, name,
                               ub_cat3(u->a, ub_s(u->a, " 指向的堆块只有 "),
                                       ub_i(u->a, v->size),
                                       ub_s(u->a, " 字节（每个元素 ")),
                               ub_cat(u->a, ub_i(u->a, elem), ub_s(u->a, " 字节）")),
-                              ub_cat3(u->a, ub_s(u->a, "，下标 "), ub_i(u->a, idx),
+                              ub_cat3(u->a, ub_s(u->a, "，下标 "), ub_i(u->a, iv),
                                       ub_s(u->a, " 越过了末尾")));
             Sb *b = sb_open(u->a, 128);
             Str text = { (char[:]){ 0, 0 } };
 
             sb_cs(b, "malloc 的长度按字节算：这里要放 ");
-            sb_i(b, idx + 1);
+            sb_i(b, iv + 1);
             sb_cs(b, " 个元素 × ");
             sb_i(b, elem);
             sb_cs(b, " 字节 = ");
-            sb_i(b, (idx + 1) * elem);
+            sb_i(b, (iv + 1) * elem);
             sb_cs(b, " 字节，把 ");
             sb_i(b, v->size);
             sb_cs(b, " 改成 ");
-            sb_i(b, (idx + 1) * elem);
+            sb_i(b, (iv + 1) * elem);
             sb_cs(b, "；或者把下标缩到 0..");
             sb_i(b, count - 1);
             text = sb_close(b);
             Str code = ub_cat4(u->a, name, ub_s(u->a, " = malloc("),
-                               ub_i(u->a, (idx + 1) * elem),
+                               ub_i(u->a, (iv + 1) * elem),
                                ub_s(u->a, ");   // 下标 + 1 个元素的空间"));
 
-            ub_emit(u, UB_ARRAY_OOB, CONF_CERTAIN, n->line, n->col, snip, msg,
-                    ub_fix(FIX_REPLACE, v->line > 0 ? v->line : n->line, text, code));
+            ub_emit(u, UB_ARRAY_OOB, CONF_CERTAIN, site->line, site->col, snip, msg,
+                    ub_fix(FIX_REPLACE, v->line > 0 ? v->line : site->line, text, code));
         }
     }
 }
 
 /* `(T *)0`：方法调用的「显式空 self」惯用法，不是解引用 */
-static int cast_null_ptr(Node *n)
+static int cast_null_ptr(AstExpr *n)
 {
     i64 v = 0;
 
-    if (!n || n->kind != ND_CAST || !n->a)
+    if (!n || n->kind != AE_CAST || !n->a)
         return 0;
-    if (n->a->kind != ND_NUM && n->a->kind != ND_CHAR)
+    if (n->a->kind != AE_INT && n->a->kind != AE_CHAR && n->a->kind != AE_BOOL)
         return 0;
     v = n->a->ival;
     return v == 0;
 }
 
-static void chk_member(Ctx *c, Node *n, int wr)
+static void chk_member(Ctx *c, AstExpr *n, int wr)
 {
     Ub *u = c->u;
 
-    if (n->op == OP_PTR) {
+    if (n->op == AST_OP_ARROW) {
         if (cast_null_ptr(n->a))
             return;                  /* `((T *)0)->m()`：self 就是 0，交给方法自己判 */
         if (c->in_callee > 0)
@@ -1599,7 +1640,7 @@ static void chk_member(Ctx *c, Node *n, int wr)
         if (deref_check(c, n->a, n, wr))
             return;
         /* `p->f = v` 也算写过这块内存 */
-        if (wr && n->a && n->a->kind == ND_IDENT) {
+        if (wr && n->a && n->a->kind == AE_IDENT) {
             Var *v = var_find(c, n->a->name);
 
             if (v && v->state == VS_HEAP)
@@ -1610,36 +1651,30 @@ static void chk_member(Ctx *c, Node *n, int wr)
 }
 
 /* `*(a + k)` / `*(k + a)`：就是 `a[k]`，借下标检查判越界 */
-static int chk_ptr_arith(Ctx *c, Node *n, int wr)
+static int chk_ptr_arith(Ctx *c, AstExpr *n, int wr)
 {
-    Node *sum = n->a;
-    Node *base = 0;
-    Node *off = 0;
-    Node idx = { ND_INDEX, OP_NONE, 0, 0, 0, 0, 0, 0, { (char[:]){ 0, 0 } },
-                 { (char[:]){ 0, 0 } }, 0, 0, 0 };
+    AstExpr *sum = n->a;
+    AstExpr *base = 0;
+    AstExpr *off = 0;
 
-    if (!sum || sum->kind != ND_BIN || sum->op != OP_ADD)
+    if (!sum || sum->kind != AE_BINARY || sum->op != AST_OP_ADD)
         return 0;
-    if (sum->a && sum->a->kind == ND_IDENT) {
+    if (sum->a && sum->a->kind == AE_IDENT) {
         base = sum->a;
         off = sum->b;
-    } else if (sum->b && sum->b->kind == ND_IDENT) {
+    } else if (sum->b && sum->b->kind == AE_IDENT) {
         base = sum->b;
         off = sum->a;
     } else {
         return 0;
     }
-    idx.a = base;
-    idx.b = off;
-    idx.line = n->line;
-    idx.col = n->col;
-    chk_index(c, &idx, wr);
+    chk_index(c, n, base, off, wr);
     return 1;
 }
 
-static void chk_un(Ctx *c, Node *n, int wr)
+static void chk_un(Ctx *c, AstExpr *n, int wr)
 {
-    if (!str_is(n->name, "*")) {
+    if (n->op != AST_OP_DEREF) {
         return;
     }
     if (chk_ptr_arith(c, n, wr))
@@ -1653,21 +1688,21 @@ static void chk_un(Ctx *c, Node *n, int wr)
  * 是填充字节、`memcpy(d, s, n)` 的第三个是长度，都不是指针，不能当成空指针报。
  * SKEL 是这类调用的正确写法，直接写进「代码」栏。 */
 /* `strcpy(dst, "字面量")` / `strcat(dst, "字面量")`：长度能算出来就能判死 */
-static void chk_strcpy_lit(Ctx *c, Node *n, const char *fn)
+static void chk_strcpy_lit(Ctx *c, AstExpr *n, const char *fn)
 {
     Ub *u = c->u;
-    Node *dst = n->b;
-    Node *src = dst ? dst->next : 0;
+    AstExpr *dst = n->args;
+    AstExpr *src = dst ? dst->next : 0;
     Str name = { (char[:]){ 0, 0 } };
     Type *t = 0;
     int need = 0;
 
-    if (!dst || !src || !ident_of(dst, &name) || src->kind != ND_STR)
+    if (!dst || !src || !ident_of(dst, &name) || src->kind != AE_STR)
         return;
     t = ident_type(c, name);
     if (!t || t->kind != TY_ARRAY || !t->n_known || t->n_elem <= 0)
         return;
-    need = src->name.s.len + 1;      /* 含结尾的 0 */
+    need = src->text.s.len + 1;      /* 含结尾的 0 */
     if (need <= t->n_elem)
         return;
     {
@@ -1693,7 +1728,7 @@ static void chk_strcpy_lit(Ctx *c, Node *n, const char *fn)
         sb_cs(b, " 改到 ");
         sb_i(b, need);
         sb_cs(b, "（字符串 ");
-        sb_i(b, src->name.s.len);
+        sb_i(b, src->text.s.len);
         sb_cs(b, " 字节 + 结尾的 0）");
         text = sb_close(b);
         code = ub_cat4(u->a, ub_s(u->a, "char "), name, ub_s(u->a, "["),
@@ -1705,11 +1740,11 @@ static void chk_strcpy_lit(Ctx *c, Node *n, const char *fn)
     }
 }
 
-static void chk_null_args(Ctx *c, Node *n, const char *fname, int mask,
+static void chk_null_args(Ctx *c, AstExpr *n, const char *fname, int mask,
                           const char *skel)
 {
     Ub *u = c->u;
-    Node *arg = n->b;
+    AstExpr *arg = n->args;
     int k = 0;
     Str snip = ub_snip(u, n, n->line);
 
@@ -1734,30 +1769,32 @@ static void chk_null_args(Ctx *c, Node *n, const char *fname, int mask,
 }
 
 /* 这个表达式是不是 `free(name)` */
-static int node_is_free_call(Node *n, Str name)
+static int node_is_free_call(AstExpr *n, Str name)
 {
-    if (!n || n->kind != ND_CALL || !n->a || n->a->kind != ND_IDENT)
+    if (!n || n->kind != AE_CALL || !n->a || n->a->kind != AE_IDENT)
         return 0;
     if (!str_is(n->a->name, "free"))
         return 0;
-    return n->b && n->b->kind == ND_IDENT && str_eq(n->b->name, name);
+    return n->args && n->args->kind == AE_IDENT && str_eq(n->args->name, name);
 }
 
 /* 语句序列里有没有**无条件**释放 name（含 defer free）；
  * if/while/for 里的不算——那只是可能释放，不当成事实 */
-static int seq_frees(Stmt *s, Str name)
+static int seq_frees(AstStmt *s, Str name)
 {
     for (; s; s = s->next) {
-        if (s->kind == ST_BLOCK) {
+        if (s->kind == AS_BLOCK) {
             if (seq_frees(s->body, name))
                 return 1;
             continue;
         }
-        if (s->kind == ST_EXPR && node_is_free_call(s->cond, name))
+        if (s->kind == AS_EXPR && node_is_free_call(s->expr, name))
             return 1;
-        if ((s->kind == ST_DEFER || s->kind == ST_ERRDEFER)
-            && node_is_free_call(s->cond, name))
-            return 1;
+        if ((s->kind == AS_DEFER || s->kind == AS_ERRDEFER) && s->body) {
+            if (s->body->kind == AS_EXPR
+                && node_is_free_call(s->body->expr, name))
+                return 1;
+        }
     }
     return 0;
 }
@@ -1801,16 +1838,16 @@ static int free_sum_of(Ub *u, Str fn)
 }
 
 /* 调用一个会把实参释放掉的函数：把实参标成已释放（跨函数 UAF 的来源） */
-static void apply_free_sum(Ctx *c, Node *n, Str name)
+static void apply_free_sum(Ctx *c, AstExpr *n, Str name)
 {
     Ub *u = c->u;
     int mask = free_sum_of(u, name);
-    Node *a = 0;
+    AstExpr *a = 0;
     int i = 0;
 
     if (!mask)
         return;
-    for (a = n->b; a && i < 32; a = a->next, i++) {
+    for (a = n->args; a && i < 32; a = a->next, i++) {
         Str an = { (char[:]){ 0, 0 } };
         Var *av = 0;
 
@@ -1885,7 +1922,7 @@ static int is_thread_entry_api(Str name)
 }
 
 /* 函数体有多少条语句（估算，超过上限就停） */
-static int body_size(Stmt *s, int limit)
+static int body_size(AstStmt *s, int limit)
 {
     int n = 0;
 
@@ -1908,13 +1945,13 @@ static int body_size(Stmt *s, int limit)
 /* 跨函数分析：把被调函数的函数体放到**当前上下文**里再走一遍（带实参状态），
  * 然后把「哪些实参被释放」写回调用方。变量表是新建的，父子各一份，互不污染；
  * 深度 4、递归直接停（on_stack）。这样两层以上的传递也能追：drop2 → drop1。 */
-static int try_inline(Ctx *c, Node *n, Str name)
+static int try_inline(Ctx *c, AstExpr *n, Str name)
 {
     Ub *u = c->u;
     Func *callee = find_func(u, name);
     Ctx sub = (Ctx){ u, callee, 0, 0, 0, c->depth + 1, c->inline_budget, c };
     Sym *p = 0;
-    Node *arg = n->b;
+    AstExpr *arg = n->args;
 
     if (!callee || !callee->body)
         return 0;
@@ -1932,8 +1969,8 @@ static int try_inline(Ctx *c, Node *n, Str name)
 
         i64 cv = 0;
 
-        if (arg->kind == ND_UN && str_is(arg->name, "&") && arg->a
-            && arg->a->kind == ND_IDENT) {
+        if (arg->kind == AE_UNARY && arg->op == AST_OP_ADDR && arg->a
+            && arg->a->kind == AE_IDENT) {
             sp->state = VS_UNKNOWN;  /* 取地址进去：形状对不上，只知道不空 */
             sp->points_to = arg->a->name;   /* 被调函数里的 `*p` 就是调用方那个变量 */
         } else if (ident_of(arg, &an)) {
@@ -1959,14 +1996,14 @@ static int try_inline(Ctx *c, Node *n, Str name)
     sub.inline_budget = c->inline_budget;
     ub_stmt(&sub, callee->body);
     /* 回写 2：`f(&x)` 里被调函数写过 `*p` ⇒ x 的内容变了，状态作废 */
-    for (p = callee->params, arg = n->b; p && arg; p = p->next, arg = arg->next) {
+    for (p = callee->params, arg = n->args; p && arg; p = p->next, arg = arg->next) {
         Var *sv = var_find(&sub, p->name);
 
         if (sv && sv->points_to.s.len > 0 && sv->wrote_target)
             var_forget(c, sv->points_to, ident_type(c, sv->points_to));
     }
     /* 回写：被调函数确定释放掉的实参，回到调用方也算释放 */
-    arg = n->b;
+    arg = n->args;
     for (p = callee->params; p && arg; p = p->next, arg = arg->next) {
         Str an = { (char[:]){ 0, 0 } };
         Var *sv = 0;
@@ -1980,14 +2017,14 @@ static int try_inline(Ctx *c, Node *n, Str name)
     return 1;
 }
 
-static void chk_call(Ctx *c, Node *n)
+static void chk_call(Ctx *c, AstExpr *n)
 {
     Ub *u = c->u;
-    Node *arg = n->b;
+    AstExpr *arg = n->args;
     Str name = { (char[:]){ 0, 0 } };
     Str snip = ub_snip(u, n, n->line);
 
-    if (!n->a || n->a->kind != ND_IDENT)
+    if (!n->a || n->a->kind != AE_IDENT)
         return;
     name = n->a->name;
     /* 能展开就精确地走一遍函数体；展开不了才退回「释放了哪几个参数」的摘要 */
@@ -1998,7 +2035,7 @@ static void chk_call(Ctx *c, Node *n)
 
         if (is_nullish(c, arg))
             return;                  /* free(NULL) 是合法的 */
-        if (arg && arg->kind == ND_UN && str_is(arg->name, "&")) {
+        if (arg && arg->kind == AE_UNARY && arg->op == AST_OP_ADDR) {
             Str msg = ub_s(u->a, "free 收到的是局部变量的地址，不是堆指针：这块内存不在堆上，"
                                  "free 它会把堆管理器写坏");
             Str text = ub_s(u->a, "别 free 栈上的地址：只有 malloc/calloc/realloc 拿到的指针才 free");
@@ -2008,8 +2045,8 @@ static void chk_call(Ctx *c, Node *n)
                     ub_fix(FIX_REPLACE, n->line, text, code));
             return;
         }
-        if (arg && arg->kind == ND_UN && str_is(arg->name, "*") && arg->a
-            && arg->a->kind == ND_IDENT) {
+        if (arg && arg->kind == AE_UNARY && arg->op == AST_OP_DEREF && arg->a
+            && arg->a->kind == AE_IDENT) {
             Var *pv = var_find(c, arg->a->name);
 
             /* `free(*slot)`（实参是 &x 传进来的）：被释放的是**调用方**那个变量 */
@@ -2070,16 +2107,16 @@ static void chk_call(Ctx *c, Node *n)
         return;
     }
     if (is_thread_entry_api(name)) {
-        Node *ta = n->b;
+        AstExpr *ta = n->args;
 
         for (; ta; ta = ta->next) {
             Str gname = { (char[:]){ 0, 0 } };
-            Node *inner = ta;
+            AstExpr *inner = ta;
 
-            if (ta->kind == ND_UN && str_is(ta->name, "&") && ta->a
-                && ta->a->kind == ND_IDENT)
+            if (ta->kind == AE_UNARY && ta->op == AST_OP_ADDR && ta->a
+                && ta->a->kind == AE_IDENT)
                 inner = ta->a;
-            if (inner->kind != ND_IDENT || !ident_of(inner, &gname))
+            if (inner->kind != AE_IDENT || !ident_of(inner, &gname))
                 continue;
             if (!prog_find(u->prog, gname, SYM_GLOBAL)) {
                 /* 局部变量：地址交给两个线程就是共享可写状态（堆块同理） */
@@ -2183,29 +2220,35 @@ static void chk_call(Ctx *c, Node *n)
 
 /* `for (int i = 0; i < N; i++)`：给 i 记下常量范围 [0, N-1]。
  * 只认最简单的形状——初始化是常量、条件是 `i < 常量` 或 `i <= 常量`。 */
-static void for_range(Ctx *c, Stmt *s)
+static void for_range(Ctx *c, AstStmt *s)
 {
     Sym *y = 0;
-    Node *cond = s->cond;
+    AstExpr *cond = s->expr;
+    AstExpr *init = 0;
     Str name = { (char[:]){ 0, 0 } };
     i64 lo = 0;
     i64 hi = 0;
     Var *v = 0;
+    AstDecl *d = 0;
 
-    if (!s->init || s->init->kind != ST_DECL || !s->init->sym)
+    if (!s->init || s->init->kind != AS_DECL || !s->init->decls)
         return;
-    y = s->init->sym;
-    if (!y->init || !node_const_int(c->u->prog, y->init, &lo))
+    d = s->init->decls;
+    y = parse_decl_sym(c->u->prog, d);
+    if (!y)
         return;
-    if (!cond || cond->kind != ND_BIN || !ident_of(cond->a, &name))
+    init = d->init ? d->init : y->init;
+    if (!init || !node_const_int(c->u->prog, init, &lo))
+        return;
+    if (!cond || cond->kind != AE_BINARY || !ident_of(cond->a, &name))
         return;
     if (!str_eq(name, y->name))
         return;
     if (!node_const_int(c->u->prog, cond->b, &hi))
         return;
-    if (cond->op == OP_LT)
+    if (cond->op == AST_OP_LT)
         hi = hi - 1;
-    else if (cond->op != OP_LE)
+    else if (cond->op != AST_OP_LE)
         return;
     v = var_get(c, name, y->type);
     v->has_range = 1;
@@ -2214,39 +2257,39 @@ static void for_range(Ctx *c, Stmt *s)
 }
 
 /* `q = realloc(p, n)`：p 可能被搬走 —— 除非 q 就是 p 本身，否则 p 作废 */
-static void realloc_takeover(Ctx *c, Str lhs, Node *rhs, int line)
+static void realloc_takeover(Ctx *c, Str lhs, AstExpr *rhs, int line)
 {
-    if (!rhs || rhs->kind != ND_CALL || !rhs->a || rhs->a->kind != ND_IDENT)
+    if (!rhs || rhs->kind != AE_CALL || !rhs->a || rhs->a->kind != AE_IDENT)
         return;
     if (!str_is(rhs->a->name, "realloc"))
         return;
-    if (!rhs->b || rhs->b->kind != ND_IDENT)
+    if (!rhs->args || rhs->args->kind != AE_IDENT)
         return;
-    if (str_eq(rhs->b->name, lhs))
+    if (str_eq(rhs->args->name, lhs))
         return;                      /* p = realloc(p, n)：原地接手 */
-    var_set(c, rhs->b->name, ident_type(c, rhs->b->name), VS_REALLOC, -1, line);
+    var_set(c, rhs->args->name, ident_type(c, rhs->args->name), VS_REALLOC, -1, line);
 }
 
-static void ub_assign(Ctx *c, Node *n)
+static void ub_assign(Ctx *c, AstExpr *n)
 {
-    Node *lhs = n->a;
+    AstExpr *lhs = n->a;
     Str name = { (char[:]){ 0, 0 } };
     i64 size = -1;
     int zeroed = 0;
 
-    if (lhs && lhs->kind == ND_IDENT && ident_of(lhs, &name)) {
-        if (n->op == OP_ASSIGN && heap_of(c, n->b, &size, &zeroed)) {
+    if (lhs && lhs->kind == AE_IDENT && ident_of(lhs, &name)) {
+        if (n->op == AST_OP_ASSIGN && heap_of(c, n->b, &size, &zeroed)) {
             var_set(c, name, ident_type(c, name),
                     zeroed ? VS_HEAP_ZERO : VS_HEAP, size, n->line);
             realloc_takeover(c, name, n->b, n->line);
-        } else if (n->op == OP_ASSIGN && is_nullish(c, n->b)) {
+        } else if (n->op == AST_OP_ASSIGN && is_nullish(c, n->b)) {
             var_set(c, name, ident_type(c, name), VS_NULL, -1, n->line);
-        } else if (n->op == OP_ASSIGN && n->b && n->b->kind == ND_CALL) {
+        } else if (n->op == AST_OP_ASSIGN && call_of(n->b)) {
             Var *v = var_get(c, name, ident_type(c, name));
 
-            v->ret_call = n->b;          /* `r = f(...)`：留给守卫套契约 */
+            v->ret_call = call_of(n->b);   /* `r = f(...)`：留给守卫套契约 */
             v->state = VS_UNKNOWN;
-        } else if (n->op == OP_ASSIGN && n->b && n->b->kind == ND_IDENT) {
+        } else if (n->op == AST_OP_ASSIGN && n->b && n->b->kind == AE_IDENT) {
             var_alias(c, name, n->b->name, ident_type(c, name));
         } else {
             var_forget(c, name, ident_type(c, name));
@@ -2255,15 +2298,15 @@ static void ub_assign(Ctx *c, Node *n)
         return;
     }
     /* `*p = v`：写过目标（跨函数内联回写时要用） */
-    if (lhs && lhs->kind == ND_UN && str_is(lhs->name, "*") && lhs->a
-        && lhs->a->kind == ND_IDENT) {
+    if (lhs && lhs->kind == AE_UNARY && lhs->op == AST_OP_DEREF && lhs->a
+        && lhs->a->kind == AE_IDENT) {
         Var *pv = var_resolve(c, var_find(c, lhs->a->name));
 
         if (pv)
             pv->wrote_target = 1;
     }
     /* `p[i] = v`：写过之后这块堆就不算未初始化了 */
-    if (lhs && lhs->kind == ND_INDEX && lhs->a && lhs->a->kind == ND_IDENT) {
+    if (lhs && lhs->kind == AE_INDEX && lhs->a && lhs->a->kind == AE_IDENT) {
         Var *v = var_find(c, lhs->a->name);
 
         if (v && v->state == VS_HEAP)
@@ -2273,60 +2316,57 @@ static void ub_assign(Ctx *c, Node *n)
     ub_expr(c, n->b, 0);
 }
 
-static void ub_expr(Ctx *c, Node *n, int wr)
+static void ub_expr(Ctx *c, AstExpr *n, int wr)
 {
     if (!n)
         return;
     switch (n->kind) {
-    case ND_BIN: {
-        Str guard = { (char[:]){ 0, 0 } };
+    case AE_UNKNOWN:
+        /* 解析失败或 _Generic 等未覆盖节点：显式记账，不继续下结论 */
+        break;
+    case AE_INT:
+    case AE_FLOAT:
+    case AE_CHAR:
+    case AE_STR:
+    case AE_BOOL:
+    case AE_IDENT:
+        break;
+    case AE_FSTRING: {
+        AstFStrPart *p = n->parts;
 
-        chk_bin(c, n);
-        ub_expr(c, n->a, 0);
-        if (n->op == OP_OROR && null_test(n->a, &guard))
-            mark_nonnull(c, guard);  /* `!p || p->f`：右边 p 一定非空 */
-        else if (n->op == OP_ANDAND && nonnull_test(n->a, &guard))
-            mark_nonnull(c, guard);  /* `p && p->f`：右边 p 一定非空 */
-        ub_expr(c, n->b, 0);
+        for (; p; p = p->next)
+            if (p->kind == AST_FS_EXPR)
+                ub_expr(c, p->expr, 0);
         break;
     }
-    case ND_UN:
-        chk_un(c, n, wr);
+    case AE_MEMBER:
+        chk_member(c, n, wr);
         ub_expr(c, n->a, 0);
         break;
-    case ND_ASSIGN:
-        ub_assign(c, n);
-        break;
-    case ND_COND: {
-        Str g = { (char[:]){ 0, 0 } };
-        Var *before = 0;
-
+    case AE_INDEX:
+        chk_index(c, n, n->a, n->b, wr);
         ub_expr(c, n->a, 0);
-        before = vars_clone(c);
-        if (nonnull_test(n->a, &g))
-            mark_nonnull(c, g);          /* `p ? p->f : 0` 的真分支 */
-        if (n->a && n->a->kind == ND_CALL)
-            mark_pred_nonnull(c, n->a);  /* `ok(p) ? p->f : 0` */
         ub_expr(c, n->b, 0);
-        vars_restore(c, before);
-        if (null_test(n->a, &g))
-            mark_nonnull(c, g);          /* `!p ? 0 : p->f` 的假分支 */
+        break;
+    case AE_SLICE:
+        ub_expr(c, n->a, 0);
+        ub_expr(c, n->b, 0);
         ub_expr(c, n->c, 0);
         break;
-    }
-    case ND_CALL: {
-        Node *arg = n->b;
+    case AE_CALL: {
+        AstExpr *arg = n->args;
         Func *cf = 0;
         int trust = 0;
 
-        if (n->a && n->a->kind == ND_IDENT)
+        if (n->a && n->a->kind == AE_IDENT)
             cf = find_func(c->u, n->a->name);
         trust = cf && cf->body ? 1 : 0;   /* 函数体展开过：状态是精确算的 */
         chk_call(c, n);
         for (; arg; arg = arg->next) {
             /* `f(&x)` 且 f 没有函数体（库函数）：x 可能被写，别拿旧状态下结论 */
-            if (!trust && arg && arg->kind == ND_UN && str_is(arg->name, "&")
-                && arg->a && arg->a->kind == ND_IDENT) {
+            if (!trust && arg && arg->kind == AE_UNARY
+                && arg->op == AST_OP_ADDR
+                && arg->a && arg->a->kind == AE_IDENT) {
                 var_forget(c, arg->a->name, ident_type(c, arg->a->name));
                 ub_expr(c, arg->a, 1);
                 continue;
@@ -2338,62 +2378,127 @@ static void ub_expr(Ctx *c, Node *n, int wr)
         c->in_callee--;
         break;
     }
-    case ND_INDEX:
-        chk_index(c, n, wr);
+    case AE_UNARY:
+        chk_un(c, n, wr);
         ub_expr(c, n->a, 0);
+        break;
+    case AE_BINARY: {
+        Str guard = { (char[:]){ 0, 0 } };
+
+        chk_bin(c, n);
+        ub_expr(c, n->a, 0);
+        if (n->op == AST_OP_OROR && null_test(n->a, &guard))
+            mark_nonnull(c, guard);  /* `!p || p->f`：右边 p 一定非空 */
+        else if (n->op == AST_OP_ANDAND && nonnull_test(n->a, &guard))
+            mark_nonnull(c, guard);  /* `p && p->f`：右边 p 一定非空 */
         ub_expr(c, n->b, 0);
+        break;
+    }
+    case AE_ASSIGN:
+        ub_assign(c, n);
+        break;
+    case AE_COND: {
+        Str g = { (char[:]){ 0, 0 } };
+        Var *before = 0;
+
+        ub_expr(c, n->a, 0);
+        before = vars_clone(c);
+        if (nonnull_test(n->a, &g))
+            mark_nonnull(c, g);          /* `p ? p->f : 0` 的真分支 */
+        if (n->a && n->a->kind == AE_CALL)
+            mark_pred_nonnull(c, n->a);  /* `ok(p) ? p->f : 0` */
+        ub_expr(c, n->b, 0);
+        vars_restore(c, before);
+        if (null_test(n->a, &g))
+            mark_nonnull(c, g);          /* `!p ? 0 : p->f` 的假分支 */
         ub_expr(c, n->c, 0);
         break;
-    case ND_MEMBER:
-        chk_member(c, n, wr);
-        ub_expr(c, n->a, 0);
-        break;
-    case ND_CAST:
-        ub_expr(c, n->a, wr);
-        break;
-    case ND_SIZEOF:
-        ub_expr(c, n->a, 0);
-        break;
-    case ND_COMMA:
+    }
+    case AE_COMMA:
         ub_expr(c, n->a, 0);
         ub_expr(c, n->b, 0);
         break;
-    case ND_INIT: {
-        Node *e = n->a;
+    case AE_CAST:
+        ub_expr(c, n->a, wr);
+        break;
+    case AE_SIZEOF:
+    case AE_ALIGNOF:
+        ub_expr(c, n->a, 0);
+        break;
+    case AE_COMPOUND_LIT:
+    case AE_INIT_LIST:
+    case AE_TUPLE_LIT:
+    case AE_ERR: {
+        AstExpr *e = n->args;
 
         for (; e; e = e->next)
             ub_expr(c, e, 0);
         break;
     }
-    case ND_POSTFIX:
+    case AE_DESIGNATED:
+        ub_expr(c, n->a, 0);
+        ub_expr(c, n->b, 0);
+        break;
+    case AE_POSTFIX:
         ub_expr(c, n->a, 1);
         break;
+    case AE_TRY:
+    case AE_AWAIT:
+    case AE_ISERR:
+        ub_expr(c, n->a, 0);
+        break;
+    case AE_CATCH:
+        ub_expr(c, n->a, 0);
+        ub_stmt(c, n->body);
+        break;
+    case AE_FN_LIT:
+        /* 基线迁移：函数字面量体暂不分析（避免把形参/捕获当成外层变量）；
+         * 这里显式跳过，不落 default 静默吞掉 */
+        break;
+    case AE_STMT_EXPR:
+        ub_stmt(c, n->body);
+        break;
     default:
+        /* 所有 AstExprKind 都已显式列出；若 AST 以后新增节点，这里递归子节点，
+         * 不静默吞掉 */
+        ub_expr(c, n->a, 0);
+        ub_expr(c, n->b, 0);
+        ub_expr(c, n->c, 0);
+        {
+            AstExpr *e = n->args;
+            AstFStrPart *p = n->parts;
+
+            for (; e; e = e->next)
+                ub_expr(c, e, 0);
+            for (; p; p = p->next)
+                if (p->kind == AST_FS_EXPR)
+                    ub_expr(c, p->expr, 0);
+        }
+        ub_stmt(c, n->body);
         break;
     }
 }
 
 /* ---- 声明 ---- */
 
-static void chk_string_init(Ctx *c, Sym *y)
+static void chk_string_init(Ctx *c, Sym *y, AstExpr *in)
 {
     Ub *u = c->u;
     Type *t = y->type;
-    Node *in = y->init;
 
     if (!t || t->kind != TY_ARRAY || !t->n_known || t->n_elem < 0 || !in)
         return;
-    if (in->kind != ND_STR)
+    if (in->kind != AE_STR)
         return;
-    if (in->name.s.len + 1 <= t->n_elem)
+    if (in->text.s.len + 1 <= t->n_elem)
         return;
     {
         Str msg = ub_cat4(u->a, ub_s(u->a, "字符串字面量有 "),
-                          ub_i(u->a, in->name.s.len),
+                          ub_i(u->a, in->text.s.len),
                           ub_s(u->a, " 个字符 + 结尾 NUL，"),
                           ub_cat(u->a, ub_cat(u->a, ub_s(u->a, "char["), ub_i(u->a, t->n_elem)),
                                  ub_s(u->a, "] 装不下")));
-        Str size_s = ub_i(u->a, in->name.s.len + 1);
+        Str size_s = ub_i(u->a, in->text.s.len + 1);
         Str text = ub_cat4(u->a, ub_s(u->a, "把 "),
                            ub_cat(u->a, ub_s(u->a, "char["), ub_i(u->a, t->n_elem)),
                            ub_s(u->a, "] 改成 char["),
@@ -2409,16 +2514,31 @@ static void chk_string_init(Ctx *c, Sym *y)
     }
 }
 
-static void ub_decl(Ctx *c, Stmt *s)
+/* 处理一条声明链（AS_DECL / AS_TASK / 解构声明）：类型、初始化器与堆状态 */
+static void ub_decl_chain(Ctx *c, AstDecl *d)
 {
     Ub *u = c->u;
-    Sym *y = s->sym;
 
-    for (; y; y = y->next) {
+    for (; d; d = d->next) {
+        Sym *y = 0;
         Var *v = 0;
+        AstExpr *init = 0;
         i64 size = -1;
         int zeroed = 0;
+        int named = 0;
 
+        if (d->kind != AD_VAR)
+            continue;
+        named = d->name.s.len > 0 && !str_is(d->name, "_");
+        if (!named) {
+            if (d->init)
+                ub_expr(c, d->init, 0);
+            continue;
+        }
+        y = parse_decl_sym(u->prog, d);
+        if (!y)
+            continue;
+        init = d->init ? d->init : y->init;
         if (y->type && y->type->kind == TY_ARRAY && y->type->n_known
             && y->type->n_elem <= 0) {
             Str msg = ub_cat4(u->a, y->name,
@@ -2437,24 +2557,24 @@ static void ub_decl(Ctx *c, Stmt *s)
                     ub_snip(u, 0, y->line), msg,
                     ub_fix(FIX_REPLACE, y->line, text, code));
         }
-        chk_string_init(c, y);
+        chk_string_init(c, y, init);
         v = var_get(c, y->name, y->type);
         v->type = y->type;               /* 同名再声明：以本次的类型为准 */
-        v->is_static = y->is_static;
-        if (y->init) {
-            if (heap_of(c, y->init, &size, &zeroed)) {
+        v->is_static = y->is_static || ((d->flags & AST_DF_STATIC) != 0);
+        if (init) {
+            if (heap_of(c, init, &size, &zeroed)) {
                 v->state = zeroed ? VS_HEAP_ZERO : VS_HEAP;
                 v->size = size;
                 v->line = y->line;
-                realloc_takeover(c, y->name, y->init, y->line);
-            } else if (is_nullish(c, y->init)) {
+                realloc_takeover(c, y->name, init, y->line);
+            } else if (is_nullish(c, init)) {
                 v->state = VS_NULL;
                 v->size = -1;
                 v->line = y->line;
-            } else if (y->init->kind == ND_IDENT) {
-                var_alias(c, y->name, y->init->name, y->type);
-            } else if (y->init->kind == ND_CALL) {
-                v->ret_call = y->init;       /* `int r = f(...)`：留给守卫套契约 */
+            } else if (init->kind == AE_IDENT) {
+                var_alias(c, y->name, init->name, y->type);
+            } else if (call_of(init)) {
+                v->ret_call = call_of(init);  /* `int r = f(...)`：留给守卫套契约 */
                 v->state = VS_UNKNOWN;
                 v->size = -1;
                 v->line = y->line;
@@ -2465,27 +2585,32 @@ static void ub_decl(Ctx *c, Stmt *s)
                 v->line = y->line;
                 v->has_range = 0;
             }
-            ub_expr(c, y->init, 0);
+            ub_expr(c, init, 0);
         }
     }
+}
+
+static void ub_decl(Ctx *c, AstStmt *s)
+{
+    ub_decl_chain(c, s->decls);
 }
 
 /* ---- 语句 -- */
 
 /* `return &local;` / `return local_array;` */
-static void chk_return(Ctx *c, Stmt *s)
+static void chk_return(Ctx *c, AstStmt *s)
 {
     Ub *u = c->u;
-    Node *e = s->cond;
+    AstExpr *e = s->expr;
     Str name = { (char[:]){ 0, 0 } };
     Var *v = 0;
     int escape = 0;
 
     if (!e)
         return;
-    if (e->kind == ND_UN && str_is(e->name, "&") && ident_of(e->a, &name)) {
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR && ident_of(e->a, &name)) {
         escape = 1;
-    } else if (e->kind == ND_IDENT && ident_of(e, &name)) {
+    } else if (e->kind == AE_IDENT && ident_of(e, &name)) {
         v = var_find(c, name);
         if (v && v->type && v->type->kind == TY_ARRAY)
             escape = 1;
@@ -2514,117 +2639,235 @@ static void chk_return(Ctx *c, Stmt *s)
     }
 }
 
-static void ub_stmt(Ctx *c, Stmt *s)
+static void ub_stmt(Ctx *c, AstStmt *s)
 {
     for (; s; s = s->next) {
         switch (s->kind) {
-        case ST_BLOCK:
+        case AS_BLOCK:
             ub_stmt(c, s->body);
             break;
-        case ST_DECL:
+        case AS_DECL:
             ub_decl(c, s);
             break;
-        case ST_EXPR:
-            ub_expr(c, s->cond, 0);
+        case AS_EXPR:
+            ub_expr(c, s->expr, 0);
             break;
-        case ST_IF: {
+        case AS_EMPTY:
+            break;
+        case AS_IF: {
             Var *before = 0;
             Var *then_state = 0;
             Var *else_state = 0;
             Str g = { (char[:]){ 0, 0 } };
 
-            ub_expr(c, s->cond, 0);
+            ub_expr(c, s->expr, 0);
             before = vars_clone(c);
-            if (nonnull_test(s->cond, &g))
+            if (nonnull_test(s->expr, &g))
                 mark_nonnull(c, g);  /* `if (p)` 里面 p 一定非空 */
-            apply_ret_contract(c, s->cond, 1);
+            apply_ret_contract(c, s->expr, 1);
             ub_stmt(c, s->body);
             then_state = vars_clone(c);
             vars_restore(c, before);
             if (s->els) {
-                if (null_test(s->cond, &g))
+                if (null_test(s->expr, &g))
                     mark_nonnull(c, g);   /* `if (!p) ... else { p 非空 }` */
                 ub_stmt(c, s->els);
             }
             else_state = vars_clone(c);
             vars_merge(c, then_state, else_state);
             if (!s->els && stmt_terminates(s->body)) {
-                mark_or_guards(c, s->cond);   /* `if (!p || !q) return;` 之后都非空 */
-                and_guard_forget(c, s->cond); /* 与「别的条件」&& 在一起时不能下结论 */
-                clear_cmp_facts(c, s->cond);  /* `i >= 40` 挡过之后 i 不再是 40 */
-                apply_ret_contract(c, s->cond, 0); /* `if (r == 0) return;` 之后调用成功 */
+                mark_or_guards(c, s->expr);   /* `if (!p || !q) return;` 之后都非空 */
+                and_guard_forget(c, s->expr); /* 与「别的条件」&& 在一起时不能下结论 */
+                clear_cmp_facts(c, s->expr);  /* `i >= 40` 挡过之后 i 不再是 40 */
+                apply_ret_contract(c, s->expr, 0); /* `if (r == 0) return;` 之后调用成功 */
             }
             break;
         }
-        case ST_WHILE: {
+        case AS_WHILE: {
             Str g = { (char[:]){ 0, 0 } };
 
-            ub_expr(c, s->cond, 0);
-            if (nonnull_test(s->cond, &g))
+            ub_expr(c, s->expr, 0);
+            if (nonnull_test(s->expr, &g))
                 mark_nonnull(c, g);
             ub_stmt(c, s->body);
             break;
         }
-        case ST_DO:
+        case AS_DO:
             ub_stmt(c, s->body);
-            ub_expr(c, s->cond, 0);
+            ub_expr(c, s->expr, 0);
             break;
-        case ST_FOR: {
+        case AS_FOR: {
             Str g = { (char[:]){ 0, 0 } };
 
             ub_stmt(c, s->init);
             for_range(c, s);            /* for (i = 0; i < N; i++)：记下 i 的范围 */
-            ub_expr(c, s->cond, 0);
-            if (nonnull_test(s->cond, &g))
+            ub_expr(c, s->expr, 0);
+            if (nonnull_test(s->expr, &g))
                 mark_nonnull(c, g);     /* `for (…; ai; …)` 体内 ai 非空 */
             ub_stmt(c, s->body);
             ub_stmt(c, s->step);
             break;
         }
-        case ST_SWITCH:
-            ub_expr(c, s->cond, 0);
+        case AS_SWITCH:
+            ub_expr(c, s->expr, 0);
             ub_stmt(c, s->body);
             break;
-        case ST_CASE:
-            ub_expr(c, s->cond, 0);
+        case AS_CASE:
+            ub_expr(c, s->expr, 0);
+            ub_expr(c, s->expr2, 0);
             break;
-        case ST_RETURN:
+        case AS_DEFAULT:
+            break;
+        case AS_RETURN:
             chk_return(c, s);
-            ub_expr(c, s->cond, 0);
+            ub_expr(c, s->expr, 0);
             break;
-        case ST_DEFER:
-        case ST_ERRDEFER:
+        case AS_BREAK:
+        case AS_CONTINUE:
+            break;
+        case AS_GOTO:
+            break;
+        case AS_LABEL:
+            ub_stmt(c, s->body);
+            break;
+        case AS_DEFER:
+        case AS_ERRDEFER:
             /* `defer free(p);`：把 p 标成「作用域末尾释放」，
                之后再 free 一次就是 double free */
-            ub_expr(c, s->cond, 0);   /* 先走一遍表达式：这时的 free 还不算执行过 */
-            if (s->cond && s->cond->kind == ND_CALL && s->cond->a
-                && s->cond->a->kind == ND_IDENT
-                && str_is(s->cond->a->name, "free")) {
-                Str name = { (char[:]){ 0, 0 } };
+            if (s->body) {
+                if (s->body->kind == AS_EXPR) {
+                    AstExpr *e = s->body->expr;
 
-                if (ident_of(s->cond->b, &name))
-                    var_set(c, name, ident_type(c, name), VS_FREED_DEFER, -1,
-                            s->line);
+                    ub_expr(c, e, 0);   /* 先走一遍表达式：这时的 free 还不算执行过 */
+                    if (e && e->kind == AE_CALL && e->a
+                        && e->a->kind == AE_IDENT
+                        && str_is(e->a->name, "free")) {
+                        Str name = { (char[:]){ 0, 0 } };
+
+                        if (ident_of(e->args, &name))
+                            var_set(c, name, ident_type(c, name), VS_FREED_DEFER,
+                                    -1, s->line);
+                    }
+                } else {
+                    ub_stmt(c, s->body);
+                }
+            }
+            break;
+        case AS_TRY:
+            ub_expr(c, s->expr, 0);
+            ub_stmt(c, s->body);
+            break;
+        case AS_ERR:
+            ub_expr(c, s->expr, 0);
+            break;
+        case AS_FOREACH: {
+            AstDecl *d = s->decls;
+
+            ub_expr(c, s->expr, 0);
+            ub_expr(c, s->expr2, 0);
+            for (; d; d = d->next) {
+                Sym *y = 0;
+
+                if (d->name.s.len == 0 || str_is(d->name, "_"))
+                    continue;
+                y = parse_decl_sym(c->u->prog, d);
+                if (y)
+                    var_get(c, y->name, y->type);
             }
             ub_stmt(c, s->body);
             break;
-        case ST_TRY:
-            ub_expr(c, s->cond, 0);
-            ub_stmt(c, s->body);
+        }
+        case AS_CO:
+        case AS_SPAWN:
+            ub_expr(c, s->expr, 0);
             break;
-        case ST_FOREACH:
-            ub_expr(c, s->cond, 0);
-            ub_expr(c, s->cond2, 0);
-            if (s->sym)
-                var_get(c, s->sym->name, s->sym->type);
-            ub_stmt(c, s->body);
+        case AS_TASK:
+            ub_decl_chain(c, s->decls);
             break;
-        case ST_GOTO:
-        case ST_LABEL:
-            ub_expr(c, s->cond, 0);
-            ub_stmt(c, s->body);
+        case AS_THREAD: {
+            AstDecl *d = s->decls;
+
+            if (d && d->init == s->expr) {
+                ub_decl_chain(c, d);
+            } else {
+                ub_expr(c, s->expr, 0);
+                for (; d; d = d->next) {
+                    Sym *y = 0;
+
+                    if (d->kind != AD_VAR || d->name.s.len == 0
+                        || str_is(d->name, "_"))
+                        continue;
+                    y = parse_decl_sym(c->u->prog, d);
+                    if (y)
+                        var_get(c, y->name, y->type);
+                    if (d->init)
+                        ub_expr(c, d->init, 0);
+                }
+            }
+            break;
+        }
+        case AS_DESTRUCT: {
+            AstDecl *d = s->decls;
+            int rhs_done = 0;
+
+            if (d && d->init && d->init == s->expr) {
+                ub_decl_chain(c, s->decls);
+                rhs_done = 1;
+            } else {
+                for (; d; d = d->next) {
+                    Sym *y = 0;
+
+                    if (d->kind != AD_VAR || d->name.s.len == 0
+                        || str_is(d->name, "_"))
+                        continue;
+                    if (d->type) {
+                        y = parse_decl_sym(c->u->prog, d);
+                        if (y) {
+                            Var *v = var_get(c, y->name, y->type);
+
+                            v->type = y->type;
+                            v->is_static = y->is_static;
+                        }
+                    } else {
+                        var_forget(c, d->name, ident_type(c, d->name));
+                    }
+                    if (d->init) {
+                        ub_expr(c, d->init, 0);
+                        rhs_done = 1;
+                    }
+                }
+            }
+            if (s->expr && !rhs_done)
+                ub_expr(c, s->expr, 0);
+            {
+                AstExpr *e = s->exprs;
+
+                for (; e; e = e->next)
+                    ub_expr(c, e, 1);
+            }
+            break;
+        }
+        case AS_ASM:
+            /* 汇编原文没有可分析的表达式 */
+            break;
+        case AS_UNKNOWN:
             break;
         default:
+            /* 所有 AstStmtKind 都已显式列出；若 AST 以后新增节点，这里递归
+             * 子节点，不静默吞掉 */
+            ub_expr(c, s->expr, 0);
+            ub_expr(c, s->expr2, 0);
+            {
+                AstExpr *e = s->exprs;
+
+                for (; e; e = e->next)
+                    ub_expr(c, e, 0);
+            }
+            ub_decl_chain(c, s->decls);
+            ub_stmt(c, s->body);
+            ub_stmt(c, s->els);
+            ub_stmt(c, s->init);
+            ub_stmt(c, s->step);
             break;
         }
     }
@@ -2680,9 +2923,11 @@ Ub *ub_open(Arena *a, Str file, Str src, UbOpts opts)
     u->vnull.size = -1;
     u->vnull.line = 0;
     u->vnull.alias = (Str){ (char[:]){ 0, 0 } };
+    u->vnull.ret_call = 0;
     u->vnull.has_val = 0;
     u->vnull.val = 0;
     u->vnull.points_to = (Str){ (char[:]){ 0, 0 } };
+    u->vnull.wrote_target = 0;
     u->vnull.thread_uses = 0;
     u->vnull.has_range = 0;
     u->vnull.lo = 0;
