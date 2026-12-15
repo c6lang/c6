@@ -11,21 +11,34 @@
 
 ```
        源码 ──► lex ──► parse ──► ub ──► 报告（文件:行:列 + 修法 + 代码）
-                 词法      务实 AST    13 类检查
+                 词法      务实 AST    16 类检查
 ```
 
 ## 1. 跑起来
 
 ```sh
-cmake --build build --target std-ub                   # 先编出检查器（build/stdub），并跑内置演示样例
-./build/stdub 你的文件.c6      # 真实文件，可以给多个
-./build/stdub std             # 给目录就**递归**扫里面所有 *.c6（子目录一起）
-./c6c/build/c6c --ub 你的文件.c6   # c6c 原生入口：fork/exec stdub，不编译、不产 .o
-./tcc/c6 --ub 你的文件.c6      # 从 tcc 形态的编译器入口调（需 -DC6_ENABLE_TCC=ON；等价于上面这条）
-./build/stdub -q 你的文件.c6   # --quiet-uncertain：只报「一定」
-./build/stdub -W 你的文件.c6   # --strict：安全门模式（见下）
-./build/stdub -S 你的文件.c6   # --sound：健全模式（证明不了的访问也算失败）
+cmake --build build --target stdub    # 编出完整检查器 c6c/build/stdub（默认构建也会编）
+./c6c/build/stdub 你的文件.c6         # 真实文件，可以给多个
+./c6c/build/stdub std                 # 给目录就**递归**扫里面所有 *.c6（子目录一起）
+./c6c/build/c6c --ub 你的文件.c6      # c6c 入口：转交随 c6c 构建/安装的完整 stdub（不编译、不产 .o）
+./tcc/c6 --ub 你的文件.c6             # tcc 形态入口（需 -DC6_ENABLE_TCC=ON；等价于上面这条）
+./c6c/build/stdub -q 你的文件.c6      # --quiet-uncertain：只报「一定」
+./c6c/build/stdub -W 你的文件.c6      # --strict：安全门模式（见下）
+./c6c/build/stdub -S 你的文件.c6      # --sound：健全模式（证明不了的访问也算失败）
 ```
+
+**c6c 的 `--ub` 入口**：`c6c --ub` 把参数原样转交给**完整 stdub**（`examples/stdub.c6` +
+`std/analysis/*` 编出来的那个），c6c 里没有第二套 UB 检查规则——16 类检查、两档置信度、
+数据流/跨函数分析、`/// c6ub-ignore [UB-XXX]`、`/// c6ub-proven`、`-q`/`-W`/`-S`/`-n N`、
+目录递归和退出码 0/1/2 都以 stdub 为准。
+
+* **默认找到随 c6c 构建/安装的 stdub**：默认构建（`cmake --build build`）会编出
+  `c6c/build/stdub`，`c6c --ub` 按查找顺序 `C6_STDUB`（设了只用它）→ `./build/stdub` →
+  `./stdub`（PATH）→ `<c6c 同目录>/stdub` 找到它；`cmake --install` 也会把 `stdub` 装到
+  c6c 同目录，所以装完不设 `C6_STDUB` 也能直接跑。
+* **`C6_STDUB=/path/to/stdub`**：覆盖查找，强制使用指定的检查器；指错时 c6c 报错 rc=2。
+* **唯一实现**：检查规则只在 `std/analysis/ub.c6` + `parse.c6` + `lex.c6` 里，c6c 不保留
+  内置规则，避免两套判定分叉；`-S`/数据流/跨函数检查不需要回退到别的路径。
 
 **退出码**：
 
@@ -44,8 +57,8 @@ cmake --build build --target std-ub                   # 先编出检查器（bui
 放进 CI 就是一行：
 
 ```sh
-cmake --build build --target std-ub                                   # 先把工具本身编出来
-./build/stdub -W src/*.c6 || exit 1            # 有任何不确定/没看懂就不给过
+cmake --build build --target stdub                             # 先把工具本身编出来
+./c6c/build/stdub -W src/*.c6 || exit 1        # 有任何不确定/没看懂就不给过
 ```
 
 不带 `--strict` 时它是个**建议器**；带 `--strict` 时它是个**门**。
@@ -91,7 +104,7 @@ demo.c6:2:44: 一定 [UB-OOB] 常量下标越界
 
   这条存在的意义是：**「没报」不等于「查过了」**。
 
-## 3. 十五类检查
+## 3. 十六类检查
 
 每条都给「判据 / 什么时候报」和「修法形状」——修法不是散文，是能落地的动作。
 
@@ -113,6 +126,10 @@ demo.c6:2:44: 一定 [UB-OOB] 常量下标越界
 | `UB-BADFREE` | `free(&局部变量)` | free 的实参是栈上变量的地址 | 删掉这次 free（栈内存自动回收） |
 | `UB-UNAUDITED` | 没证明过的内存访问（只在 `--sound` 下报） | 下标/解引用的边界或状态静态上定不下来，且没标 `c6ub-proven` | 补边界判断，或标 `/// c6ub-proven` 承认人工审计 |
 | `UB-RACE` | 跨线程共享可写状态 | 地址被交给**起线程**的 API（`thread_spawn` / `thread_create` / `pthread_create` …）的全局/静态变量；或者同一个局部变量/堆块交给过**两个**线程入口 | 用 `std.os.sync` 的锁或 `std.core.atomic` 的原子量包住；共享缓冲区改成每线程一份（都给到代码行） |
+
+> 上表 16 类全部由同一个完整 stdub 引擎判定；`c6c --ub` 只是把参数原样转交给它，
+> 不再有「c6c 内置只覆盖 9 类」的第二套实现。`UB-UNAUDITED` 需要 `-S`；
+> `UB-RACE`/`UB-UNINIT` 默认是「可能」级（`-W` 下才算失败）。
 
 ## 4. 能追到多远（分析能力清单）
 
@@ -217,7 +234,7 @@ c6 有裸指针、指针算术和 `malloc/free`，「过检」能达到的级别
 |------|------|--------------------|---------------|
 | L0 | 什么都不查 | 无 | — |
 | L1 | 编译期语法 / 类型检查 | 程序能编过 | `c6` 编译器 |
-| L2 | **函数内可判定的 UB**（本工具，第八十四批） | 常量能定死的除零/溢出/移位/越界/空指针/双重释放/释放后使用/返回局部地址…（上面十五类）一个都没有 | `stdub` |
+| L2 | **函数内可判定的 UB**（本工具，第八十四批） | 常量能定死的除零/溢出/移位/越界/空指针/双重释放/释放后使用/返回局部地址…（上面十六类）一个都没有 | `stdub` |
 | L3 | 全程序流敏感 + 别名 + 区间分析 | 变量的实际取值范围、跨函数的数据流都算进来 | 本工具的**一层函数摘要 + 别名 + 循环范围**只覆盖了 L3 的一小块 |
 | L4 | 运行时插桩（ASan / valgrind / `-b`） | **执行到的每一条路径**上越界/UAF/非法访问都会当场炸出来 | `c6 -b`（TCC 内置的 bounds/memory checker） |
 | L5 | 类型系统强制（Rust / Go） | 编译期就排除整类错误（Rust 的 safe 子集**没有** UB） | c6 的语言特性只做了一部分 |
@@ -233,7 +250,7 @@ c6 有裸指针、指针算术和 `malloc/free`，「过检」能达到的级别
 
 所以：
 
-* `stdub -W` 通过 ⇒ 代码里**不存在**上面十五类里任何可静态判定的 UB，
+* `stdub -W` 通过 ⇒ 代码里**不存在**上面十六类里任何可静态判定的 UB，
   并且**没有「没看懂」的区域**（`--strict` 会把没认出来的构造判失败）。
 * 但它**不等于** Rust 级内存安全：Rust 的保证来自「借用检查器在编译期证明所有安全
   代码无 UB」，而 c6 的裸指针让「变量下标的越界、运行期才知道的别名、数据竞争」
@@ -242,7 +259,7 @@ c6 有裸指针、指针算术和 `malloc/free`，「过检」能达到的级别
 **要摸到 Rust 级，得把三层叠起来用**（缺一不可）：
 
 ```sh
-./build/stdub -W src/*.c6          # 1. 静态门：可判定项 + 不许有没看懂的构造
+./c6c/build/stdub -W src/*.c6      # 1. 静态门：可判定项 + 不许有没看懂的构造
 c6 -b -I . -o app src/*.c6         # 2. 运行时门：-b 给每次访问加边界/内存检查
 ./app && cmake --build build --target stdtest              # 3. 跑起来：把路径真的走一遍（含单元测试）
 ```
@@ -342,8 +359,10 @@ async 是单线程协作式，但 `std.os.thread` 共享状态仍需人工保证
 ## 10. 回归
 
 ```sh
-cmake --build build --target std-ub      # 编译并跑 examples/stdub.c6（演示 9 条：一定 8、可能 1）
+cmake --build build --target stdub       # 用 c6c 编出 c6c/build/stdub（无参数直接跑会分析演示样例）
 cmake --build build --target stdtest     # 三个模块的 test 块全绿（349 个模块、0 failure）
+cmake --build build --target ubcli-complete  # c6c --ub 完整 UB 引擎回归（不设 C6_STDUB，36 项）
+cmake --build build --target ubcli       # 外部 stdub 转交路径回归（8 项，用随 c6c 构建的 stdub）
 ```
 
 `std/analysis/ub.c6` 自己的用例覆盖了每类检查的正例和反例，也包括「只报一遍」

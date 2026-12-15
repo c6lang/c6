@@ -88,11 +88,49 @@ c6c_target(tmplcheck ENV C6C=${C6C_BIN} COMMAND ./tests/tmpl-check.sh)
 # c6c/tests/regression-c6c.list）。交付物要能不带 tcc，这批回归就得能只靠 c6c 跑。
 c6c_target(regression-c6c ENV C6C=${C6C_BIN} COMMAND ./tests/regression-c6c.sh)
 c6c_target(bcheck ENV C6C=${C6C_BIN} COMMAND ./tests/bcheck.sh)
-# --ub/-fub 命令行回归（tests/ub-check.sh）。stdub 由 std-ub 用例构到
-# out/tests/std-ub/ 下；默认构建（C6_ENABLE_TCC=OFF）里 std-ub target 只是转发
-# CTest、不产二进制，所以这里不挂 DEPENDS，直接用仓库里已有的那份。
-c6c_target(ubcli ENV C6C=${C6C_BIN} STDUB=${C6C_ROOT}/out/tests/std-ub/stdub
+# --ub/-fub 用的完整 UB 检查器 stdub：用刚编好的 c6c 编译 examples/stdub.c6 +
+# std/analysis/*，输出 c6c/build/stdub。c6c 的 --ub 查找候选里有
+# <c6c 同目录>/stdub，所以不设 C6_STDUB 也能找到；默认构建（ALL）会把它编出来，
+# ubcli / ubcli-complete 也显式依赖它。
+# ast.c6 是 std/analysis 迁移到新 AST 后新增的模块：本 worktree 里还没有时
+# 不硬塞进编译命令（否则当前树直接编不过），文件出现后重新配置即自动加入。
+set(C6C_STDUB "${C6C_BUILD}/stdub")
+set(_C6C_STDUB_SRCS
+  "${C6C_ROOT}/examples/stdub.c6"
+  "${C6C_ROOT}/std/analysis/ub.c6"
+  "${C6C_ROOT}/std/analysis/parse.c6"
+  "${C6C_ROOT}/std/analysis/lex.c6")
+if(EXISTS "${C6C_ROOT}/std/analysis/ast.c6")
+  list(APPEND _C6C_STDUB_SRCS "${C6C_ROOT}/std/analysis/ast.c6")
+endif()
+list(APPEND _C6C_STDUB_SRCS
+  "${C6C_ROOT}/std/core/mem.c6"
+  "${C6C_ROOT}/std/core/types.c6"
+  "${C6C_ROOT}/std/text/str.c6"
+  "${C6C_ROOT}/std/os/fs.c6"
+  "${C6C_ROOT}/std/os/walk.c6"
+  "${C6C_ROOT}/std/os/path.c6")
+add_custom_command(
+  OUTPUT "${C6C_STDUB}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
+  COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env}
+          "${C6C_BIN}" -I "${C6C_ROOT}" -o "${C6C_STDUB}" ${_C6C_STDUB_SRCS}
+  DEPENDS ${_C6C_STDUB_SRCS}
+  COMMENT "c6c: 用 c6c 编出完整 stdub（c6c/build/stdub，16 类 UB 检查）"
+  VERBATIM)
+add_custom_target(stdub ALL DEPENDS "${C6C_STDUB}")
+add_dependencies(stdub c6c)
+set_target_properties(stdub PROPERTIES ADDITIONAL_CLEAN_FILES "${C6C_STDUB}")
+
+# --ub/-fub 命令行回归（tests/ub-check.sh）：用随 c6c 构建的 stdub（不依赖
+# 仓库里 out/tests 下那份开发机产物），脚本仍验 C6_STDUB 覆盖路径。
+c6c_target(ubcli ENV C6C=${C6C_BIN} STDUB=${C6C_STDUB} DEPENDS stdub
   COMMAND ./tests/ub-check.sh)
+# 完整 UB 引擎回归（tests/ub-complete.sh）：不设 C6_STDUB，验证 c6c --ub 通过
+# <c6c 同目录>/stdub 找到完整 stdub，覆盖 16 类检查、两档置信度、抑制注释、
+# -q/-W/-S/-n、退出码、目录递归、不落 .o，以及与直接跑 stdub 的结果对照。
+c6c_target(ubcli-complete ENV C6C=${C6C_BIN} DEPENDS stdub
+  COMMAND ./tests/ub-complete.sh)
 # 原生 bf16：2 字节存储 + RNE 舍入，native / C99 / LLVM 三个后端跑同一份断言；
 # 顺带钉住"`.c` 里 bf16 仍是普通标识符"这条软门控（老代码不能断）。
 c6c_target(dbgcheck ENV C6C=${C6C_BIN} COMMAND ./tests/dbgcheck.sh)
