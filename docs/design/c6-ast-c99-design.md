@@ -413,8 +413,10 @@ C99 源码 ──► 宿主 cc（-std=c99 -pedantic -Wall -Wextra）──► �
 
 - **`examples/c6c99.c6`**（CMake target `c6c99`，产物 `c6c/build/c6c99`）：实现
   §6.3 选项 `--emit-c99`（可省略）、`--single-c`/`--emit-c99-single`、`-o FILE|DIR`、
-  `-I DIR`、`--line-markers`、`--dump-ast`、`--check`、`-h/--help`；未知选项/缺
-  参数/无输入/多输入+`-o` 文件/`--single-c`+`-o` 目录/输出路径冲突 → rc2；
+  `-I DIR`、`--line-markers`、`--c99-runtime=shared|inline|none`、`--no-bounds`、
+  `--dump-ast`、`--check`、`-h/--help`；未知选项/缺
+  参数/无输入/多输入+`-o` 文件/`--single-c`+`-o` 目录/输出路径冲突/`--c99-runtime`
+  非法取值 → rc2；
   解析/发射/写文件错误、单文件多个 `main` → rc1；成功 rc0。不产生 `.o`/临时
   文件，所有输入先解析并发射到内存，失败时一个输出都不写。
 - **输出布局（§6.1）**：有 `module a.b` → `<dir>/a/b.c`；无 module 保留输入相对
@@ -435,11 +437,34 @@ C99 源码 ──► 宿主 cc（-std=c99 -pedantic -Wall -Wextra）──► �
 - **emitc 修正**：对 GCC `-Wparentheses` 会告警的混写优先级组合（如
   `a + b & c`、`a << b + c`、`a & b | c`、`a == b < c`、`a && b || c`）补一对
   括号，保证纯 C 子集在 `-pedantic -Wall -Wextra -Werror` 下 0 warning。
+- **一期 c6 扩展（emitc 内自洽，无 sema）**：
+  - 切片 `T[:]` → `struct c6_slice_T { T *data; size_t len; }`（元素 tag 复用
+    `em_slice_tag`）；数组→切片退化（声明 `int[:] s = a;` 与调用点实参
+    `sum(a)` → `sum((struct c6_slice_i32){ a, N })` 复合字面量）；`s[i]` →
+    `s.data[c6_slice_at(s.len, i)]`；`s[lo:hi]`（含开边界）→
+    `(struct c6_slice_T){ base.data + lo, c6_slice_span(len, lo, hi) }`；切片可作
+    形参/返回/成员。
+  - `foreach` 数组/切片 → 隐藏下标 + `for (; c6feN < len; c6feN++)`，1/2 个绑定
+    分别取值/（下标,值），`_` 跳过；区间 `foreach`（`AST_SF_RANGE`）沿用既有降级。
+  - 方法（规范形态：顶层函数首参为接收者）：调用点 `x.m()`/`p->m()` 与定义点统一
+    mangle 成 `T_m`；指针接收者 `T_m(p)`、值接收者 `T_m(v)`，值调用补 `&`、指针调
+    用值接收者补 `*`。同名不同接收者互不覆盖。
+  - 切片运行时：`s[i]`/`s[lo:hi]` 默认发 `c6_slice_at`/`c6_slice_span`；`shared`
+    逐文件产物 `#include "c6rt.h"` 且 CLI 向输出根目录写 `c6rt.h` + `c6rt.c`（各
+    一次），`inline` 单文件把 `static inline` helper 内联进自包含 `.c`，`none` 不
+    发；`--no-bounds` 关闭边界 helper。名字表/作用域在发射两趟内平衡（函数进出入
+    push/pop，两趟字节一致）。
 - **实测性能门禁**（`python3 c6c/bench/c99perf.py --assert`，本机 gcc）：
-  arith/array/branch/calls/structs 单文件 run_ratio 0.09–0.32、emit_ms 1.4–2.5、
-  cc_ms 42–84、size_ratio 1.56–2.57、warn 0、forbidden 0；逐文件 size_ratio
-  1.39–2.24，全部 PASS。
-- **未落地 / 限制**：`sema.c6`（符号/类型/常量/泛型单态化/方法降级）未做，
-  emitc 对 c6 扩展仍按未支持节点报错；`c6rt.h`/`c6rt.c` 与每模块 `.h` 未生成；
-  `--c99-runtime`、`-test`（单文件测试运行器）、`--ub` 复用 AST 未做；`#define`
-  展开后不进生成 C（宏已展开）；`pp` 不处理 `#include_next`/`__has_include`。
+  arith/array/branch/calls/structs/slice/foreach/methods 单文件 run_ratio 0.05–0.32、
+  emit_ms 1.4–2.5、cc_ms 43–86、size_ratio 1.56–2.91、warn 0、forbidden 0；逐文件
+  size_ratio 1.39–2.64，全部 PASS。
+- **门禁（一期扩展）**：新增 `c6c/tests/c99-ext.sh`（CMake target `c99ext`，已接入
+  `fast` / `check-all-c6c`）：对 `slice`/`foreach`/`methods` 三向差分（native vs
+  逐文件 vs 单文件，退出码 + stdout 一致），加开边界切片、切片切片、值/指针接收者、
+  `--no-bounds`、`shared` 落 `c6rt`、`--c99-runtime=none`、非法取值 rc2；共 9 项。
+- **未落地 / 限制**：`sema.c6`（符号/类型/常量/泛型单态化/接口 vtable/结构体内联
+  方法）仍未做——方法仅支持规范形态（顶层函数 + 点调用糖），`x.m()` 的接收者需可
+  静态判定为具名聚合；元组（`AT_TUPLE`）、闭包、`async`、接口、泛型、迭代器
+  `foreach` 仍按未支持节点报 `emitc_errors` 并退出 1；数组→切片退化只在「数组名
+  （简单式）」这一形态识别；`-test`（单文件测试运行器）、`--ub` 复用 AST 未做；
+  `#define` 展开后不进生成 C（宏已展开）；`pp` 不处理 `#include_next`/`__has_include`。

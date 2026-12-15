@@ -1,5 +1,5 @@
 {
-  "note": "c6c99（c6 -> AST -> 可读 C99）性能门禁阈值（c6c/bench/c99perf.py --assert 用）。语料在 c6c/bench/c99/，纯 C 子集，不含运行时。",
+  "note": "c6c99（c6 -> AST -> 可读 C99）性能门禁阈值（c6c/bench/c99perf.py --assert 用）。语料在 c6c/bench/c99/，含一期扩展（slice.c6/foreach.c6/methods.c6）：单文件模式内联 c6 runtime（自包含，无 c6rt.h），逐文件模式额外发 c6rt.c（作为其中一个 .c 一起严格编译）。",
   "run_ratio_max": 1.5,
   "run_ratio_note": "run_ratio = c99_run_ms / max(native_run_ms, 1)。生成 C 用宿主 cc -O2 编译，不应比原生 c6c 产出的可执行文件慢 1.5 倍以上。",
   "min_abs_ms": 5.0,

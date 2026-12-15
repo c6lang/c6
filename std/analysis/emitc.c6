@@ -105,13 +105,29 @@ enum EmitCLimits {
     EMITC_MAX_SLICES = 32,
     EMITC_INDENT_MAX = 16,
     EMITC_FLOAT_DIGITS = 6,
+    /* 简易名字->类型表（作用域/函数原型/全局变量的推断用） */
+    EMITC_MAX_NAMES = 128,
+};
+
+/* 运行时模式（--c99-runtime=shared|inline|none 的发射层位）：
+ * - EMIT_RT_AUTO：CLI 自己解析成下面三种之一（emitc 内部按 shared 处理）；
+ * - EMIT_RT_SHARED：生成 .c 里 `#include "c6rt.h"`，c6rt.h/c6rt.c 由 CLI 落盘；
+ * - EMIT_RT_INLINE：把用到的 static inline helper 直接内联进生成 .c（自包含）；
+ * - EMIT_RT_NONE：不发运行时（纯 C 子集/自带 runtime）。 */
+enum EmitRuntime {
+    EMIT_RT_AUTO = 0,
+    EMIT_RT_SHARED = 1,
+    EMIT_RT_INLINE = 2,
+    EMIT_RT_NONE = 3,
 };
 
 struct EmitOpts {
     int single_file;      /* 1=单文件合并提示；emitc_program 总是单文件 */
     int line_markers;     /* 1=额外发 #line N "path" */
     int indent_width;     /* 默认 4（<=0 时取 4，>16 时取 16） */
-    int emit_runtime;     /* MVP 保留未用：不内联运行时 */
+    int emit_runtime;     /* 兼容旧字段：1 等价 runtime_mode=EMIT_RT_INLINE */
+    int runtime_mode;     /* EMIT_RT_*；0=AUTO（CLI 决定） */
+    int no_bounds;        /* 1=切片下标/区间不发边界检查（--no-bounds） */
 };
 
 struct EmitC {
@@ -129,6 +145,28 @@ struct EmitC {
     int n_slices;
     int seq;
     char last;
+    /* c6 扩展支持：名字->声明类型表（发射期按作用域维护，供 slice/foreach/method
+     * 的下标降级与接收者推断）。只在一次 unit/program 发射期间有效。 */
+    Str nm_name[EMITC_MAX_NAMES];
+    AstType *nm_type[EMITC_MAX_NAMES];
+    int n_names;
+    Str meth[EMITC_MAX_NAMES];    /* 扫描期：被当作 `x.m()` 调用的方法名集合 */
+    int n_meth;
+    Str plain[EMITC_MAX_NAMES];   /* 扫描期：被当作 `f()` 调用的普通名集合 */
+    int n_plain;
+    /* 顶层函数记录：返回值类型（供 slice 传播）+ 方法信息（接收者结构名/自参指针性） */
+    Str fr_name[EMITC_MAX_NAMES];
+    AstType *fr_ret[EMITC_MAX_NAMES];
+    AstParam *fr_params[EMITC_MAX_NAMES];
+    Str fr_struct[EMITC_MAX_NAMES]; /* 非空=是方法，值为接收者结构名 */
+    int fr_self_ptr[EMITC_MAX_NAMES];
+    int n_fr;
+    int need_runtime;   /* 扫描期发现需要 c6rt（边界检查的切片下标/区间） */
+    int rt_mode;        /* 解析后的 EMIT_RT_*（AUTO 在扫描末尾定案） */
+    int rt_bounds;      /* 1=发边界检查（shared/inline 且未 --no-bounds） */
+    int need_foreach;     /* 扫描期发现用了数组/切片 foreach（迭代器暂不支持） */
+    int scope_mark;       /* 函数发射前 n_names 的水位线，返回时回退 */
+    int in_function;      /* 1=正在发射函数体（局部名表才生效） */
 };
 
 /* ---- 小工具：视图比较 ---- */
@@ -509,6 +547,207 @@ static void em_scan_expr(EmitC *self, AstExpr *e);
 static void em_scan_stmt(EmitC *self, AstStmt *s);
 static void em_scan_decl(EmitC *self, AstDecl *d);
 
+static void em_name_add(EmitC *self, Str name, AstType *t)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return;
+    for (i = 0; i < self->n_names; i++) {
+        if (em_str_eq(self->nm_name[i], name)) {
+            self->nm_type[i] = t;
+            return;
+        }
+    }
+    if (self->n_names < EMITC_MAX_NAMES) {
+        self->nm_name[self->n_names] = name;
+        self->nm_type[self->n_names] = t;
+        self->n_names++;
+    }
+}
+
+static AstType *em_name_lookup(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return 0;
+    for (i = 0; i < self->n_names; i++)
+        if (em_str_eq(self->nm_name[i], name))
+            return self->nm_type[i];
+    return 0;
+}
+
+static void em_name_set_add(Str *arr, int *n, Str name)
+{
+    int i = 0;
+
+    if (name.s.len <= 0 || !name.s.data)
+        return;
+    for (i = 0; i < *n; i++)
+        if (em_str_eq(arr[i], name))
+            return;
+    if (*n < EMITC_MAX_NAMES)
+        arr[(*n)++] = name;
+}
+
+static int em_name_in(Str *arr, int n, Str name)
+{
+    int i = 0;
+
+    for (i = 0; i < n; i++)
+        if (em_str_eq(arr[i], name))
+            return 1;
+    return 0;
+}
+
+/* 若 t 是「具名聚合」类型（struct/union，含 typedef 名），返回其结构名，否则空名 */
+static Str em_named_tag(Str name, int tag_kind)
+{
+    if (tag_kind == AST_TAG_STRUCT || tag_kind == AST_TAG_UNION)
+        return name;
+    return em_empty();
+}
+
+/* 表达式 t 求值为指针/值时其「接收者结构名」（去掉一层指针）；空=不是聚合 */
+static Str em_recv_struct(AstType *t, int *is_ptr)
+{
+    *is_ptr = 0;
+    if (!t)
+        return em_empty();
+    if (t->kind == AT_PTR && t->elem) {
+        if (t->elem->kind == AT_NAMED)
+            { *is_ptr = 1; return t->elem->name; }
+        if (t->elem->kind == AT_STRUCT || t->elem->kind == AT_UNION)
+            { *is_ptr = 1; return t->elem->name; }
+        return em_empty();
+    }
+    if (t->kind == AT_NAMED)
+        return t->name;
+    if (t->kind == AT_STRUCT || t->kind == AT_UNION)
+        return t->name;
+    return em_empty();
+}
+
+/* 表达式求值为切片时返回元素类型；否则 0。识别：切片变量、返回切片的函数调用、
+ * 切片变量的 .data 不是切片（返回 0，交给成员访问原样发）。 */
+static AstType *em_slice_elem(EmitC *self, AstExpr *e)
+{
+    AstType *t = 0;
+
+    if (!self || !e)
+        return 0;
+    if (e->kind == AE_IDENT) {
+        t = em_name_lookup(self, e->name);
+    } else if (e->kind == AE_CALL && e->a && e->a->kind == AE_IDENT) {
+        t = em_name_lookup(self, e->a->name);
+    } else {
+        t = e->type;
+    }
+    if (t && t->kind == AT_SLICE)
+        return t->elem;
+    return 0;
+}
+
+/* 表达式求值为定长数组时，置 *n 为该数组长度并返回元素类型；否则返回 0、*n=-1 */
+static AstType *em_array_elem(EmitC *self, AstExpr *e, i64 *n)
+{
+    AstType *t = 0;
+
+    *n = -1;
+    if (!self || !e || e->kind != AE_IDENT)
+        return 0;
+    t = em_name_lookup(self, e->name);
+    if (t && t->kind == AT_ARRAY && t->has_len && t->n_elem >= 0) {
+        *n = t->n_elem;
+        return t->elem;
+    }
+    return 0;
+}
+
+/* 表达式若求值为结构体（值或指针），返回其结构名并置 *is_ptr；否则空名 */
+static Str em_expr_struct(EmitC *self, AstExpr *e, int *is_ptr)
+{
+    AstType *t = 0;
+
+    *is_ptr = 0;
+    if (!self || !e)
+        return em_empty();
+    if (e->kind == AE_IDENT)
+        t = em_name_lookup(self, e->name);
+    else if (e->kind == AE_CALL && e->a && e->a->kind == AE_IDENT)
+        t = em_name_lookup(self, e->a->name);
+    else
+        t = e->type;
+    if (!t)
+        return em_empty();
+    return em_recv_struct(t, is_ptr);
+}
+
+/* 简单基（无副作用、可安全多次引用）：标识符、成员访问、字面量 */
+static int em_simple(AstExpr *e)
+{
+    if (!e)
+        return 0;
+    return e->kind == AE_IDENT || e->kind == AE_MEMBER || e->kind == AE_INT
+           || e->kind == AE_BOOL || e->kind == AE_CHAR || e->kind == AE_STR;
+}
+
+/* 方法登记：顶层函数记录返回类型（供 slice 传播）；若首参为具名聚合接收者，
+ * 且该函数名出现在点调用集合(meth)而未出现在普通调用(plain)，则登记 mangle。 */
+static void em_func_reg(EmitC *self, AstDecl *d)
+{
+    int sp = 0;
+    Str sname = em_empty();
+
+    if (!self || !d || d->kind != AD_FUNC || d->name.s.len <= 0)
+        return;
+    em_name_add(self, d->name, d->type);   /* 调用返回类型推断 */
+    if (self->n_fr >= EMITC_MAX_NAMES)
+        return;
+    sname = d->params ? em_recv_struct(d->params->type, &sp) : em_empty();
+    self->fr_name[self->n_fr] = d->name;
+    self->fr_ret[self->n_fr] = d->type;
+    self->fr_params[self->n_fr] = d->params;
+    self->fr_struct[self->n_fr] = sname;
+    self->fr_self_ptr[self->n_fr] = sp;
+    self->n_fr++;
+}
+
+/* 调用点按接收者结构名解析方法 mangle：找到同名、接收者匹配的登记项。 */
+/* 调用点按接收者结构名解析方法 mangle：找到同名、接收者匹配的登记项。 */
+static int em_method_for(EmitC *self, Str fname, Str rstruct, Str *out)
+{
+    int i = 0;
+
+    if (rstruct.s.len <= 0 || fname.s.len <= 0)
+        return 0;
+    if (!em_name_in(self->meth, self->n_meth, fname))
+        return 0;
+    if (em_name_in(self->plain, self->n_plain, fname))
+        return 0;
+    for (i = 0; i < self->n_fr; i++) {
+        if (em_str_eq(self->fr_name[i], fname)
+            && em_str_eq(self->fr_struct[i], rstruct)) {
+            if (out)
+                *out = rstruct;
+            return self->fr_self_ptr[i] ? 1 : 2;  /* 1=指针接收者 2=值接收者 */
+        }
+    }
+    return 0;
+}
+
+/* 按函数名取登记的形参链表（供调用点做数组->切片退化）。 */
+static AstParam *em_func_params(EmitC *self, Str fname)
+{
+    int i = 0;
+
+    for (i = 0; i < self->n_fr; i++)
+        if (em_str_eq(self->fr_name[i], fname))
+            return self->fr_params[i];
+    return 0;
+}
+
 static void em_scan_params(EmitC *self, AstParam *p)
 {
     for (; p; p = p->next)
@@ -592,6 +831,14 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
 
     if (!self || !e)
         return;
+    if (e->kind == AE_SLICE) {
+        self->need_runtime = 1;   /* a[lo:hi] 需要 c6rt 区间 helper */
+    } else if (e->kind == AE_CALL && e->a) {
+        if (e->a->kind == AE_MEMBER)
+            em_name_set_add(self->meth, &self->n_meth, e->a->name);
+        else if (e->a->kind == AE_IDENT)
+            em_name_set_add(self->plain, &self->n_plain, e->a->name);
+    }
     em_scan_type(self, e->type);
     em_scan_expr(self, e->a);
     em_scan_expr(self, e->b);
@@ -639,9 +886,28 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
 
 static void em_scan_unit(EmitC *self, AstUnit *u)
 {
+    AstDecl *d = 0;
+
     if (!self || !u)
         return;
+    for (d = u->decls; d; d = d->next) {
+        if (d->kind == AD_FUNC)
+            em_func_reg(self, d);
+        else if (d->kind == AD_VAR)
+            em_name_add(self, d->name, d->type);
+    }
     em_scan_decl(self, u->decls);
+    /* 扫描完（n_slices 定型）后再定 runtime 模式 */
+    self->rt_mode = self->opts.runtime_mode;
+    if (self->rt_mode == EMIT_RT_AUTO) {
+        if (self->n_slices <= 0)
+            self->rt_mode = EMIT_RT_NONE;
+        else
+            self->rt_mode = self->opts.single_file ? EMIT_RT_INLINE : EMIT_RT_SHARED;
+    }
+    self->rt_bounds = (self->rt_mode == EMIT_RT_SHARED || self->rt_mode == EMIT_RT_INLINE)
+                      && !self->opts.no_bounds;
+    self->need_runtime = self->rt_bounds && self->n_slices > 0;
 }
 
 /* ---- 前向声明 ---- */
@@ -1275,6 +1541,27 @@ static void em_init_list(EmitC *self, AstExpr *args)
     em_str(self, " }");
 }
 
+/* 传参：若形参是切片、实参是数组名，退化为切片字面量 { arr, N } */
+static void em_call_arg(EmitC *self, AstExpr *arg, AstParam *param)
+{
+    if (param && param->type && param->type->kind == AT_SLICE) {
+        i64 an = -1;
+        AstType *el = em_array_elem(self, arg, &an);
+        if (el) {
+            em_collect_slice(self, param->type->elem);
+            em_str(self, "(struct ");
+            em_slice_tag(self, param->type->elem);
+            em_str(self, "){ ");
+            em_expr(self, arg);
+            em_str(self, ", ");
+            em_i64(self, an >= 0 ? an : 0);
+            em_str(self, " }");
+            return;
+        }
+    }
+    em_expr(self, arg);
+}
+
 static void em_args(EmitC *self, AstExpr *args)
 {
     AstExpr *a = 0;
@@ -1285,6 +1572,21 @@ static void em_args(EmitC *self, AstExpr *args)
             em_str(self, ", ");
         first = 0;
         em_expr(self, a);
+    }
+}
+
+static void em_args_typed(EmitC *self, AstExpr *args, AstParam *param)
+{
+    AstExpr *a = 0;
+    int first = 1;
+
+    for (a = args; a; a = a->next) {
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        em_call_arg(self, a, param);
+        if (param)
+            param = param->next;
     }
 }
 
@@ -1335,17 +1637,68 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_ident(self, e->name);
         return;
     case AE_INDEX:
+        /* 切片下标：base.data[c6_slice_at(base.len, idx)]（默认边界检查） */
+        if (em_slice_elem(self, e->a)) {
+            em_sub(self, e->a, EP_POSTFIX);
+            em_str(self, ".data[");
+            if (self->rt_bounds) {
+                em_str(self, "c6_slice_at(");
+                em_sub(self, e->a, EP_POSTFIX);
+                em_str(self, ".len, ");
+                em_expr(self, e->b);
+                em_str(self, ")");
+            } else {
+                em_expr(self, e->b);
+            }
+            em_ch(self, ']');
+            return;
+        }
         em_sub(self, e->a, EP_POSTFIX);
         em_ch(self, '[');
         em_expr(self, e->b);
         em_ch(self, ']');
         return;
-    case AE_CALL:
+    case AE_CALL: {
+        AstExpr *cf = e->a;
+        /* 方法调用 x.m(...) / p->m(...)：按登记的接收者降级为 S_m(self,...) */
+        if (cf && cf->kind == AE_MEMBER && cf->name.s.len > 0) {
+            int is_ptr = 0;
+            Str name = cf->name;
+            Str rs = em_expr_struct(self, cf->a, &is_ptr);
+            int form = em_method_for(self, name, rs, 0);
+            if (form) {
+                em_sv(self, rs);
+                em_ch(self, '_');
+                em_ident(self, name);
+                em_ch(self, '(');
+                /* form 1=自参是指针；2=自参是值。据接收者取值类别补 &/。 */
+                if (form == 1 && !is_ptr)
+                    em_ch(self, '&');
+                else if (form == 2 && is_ptr)
+                    em_ch(self, '*');
+                em_sub(self, cf->a, EP_POSTFIX);
+                if (e->args)
+                    em_str(self, ", ");
+                /* 方法：形参去掉首参 self，其余对齐实参做数组->切片退化 */
+                {
+                    AstParam *pp = em_func_params(self, name);
+                    em_args_typed(self, e->args, pp ? pp->next : 0);
+                }
+                em_ch(self, ')');
+                return;
+            }
+        }
         em_sub(self, e->a, EP_POSTFIX);
         em_ch(self, '(');
-        em_args(self, e->args);
+        if (e->a && e->a->kind == AE_IDENT) {
+            AstParam *pp = em_func_params(self, e->a->name);
+            em_args_typed(self, e->args, pp);
+        } else {
+            em_args(self, e->args);
+        }
         em_ch(self, ')');
         return;
+    }
     case AE_UNARY:
         if (e->op != AST_OP_POS && e->op != AST_OP_NEG
             && e->op != AST_OP_NOT && e->op != AST_OP_BNOT
@@ -1457,10 +1810,84 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_todo(self, "AE_FSTRING", e->line);
         em_str(self, " \"\"");
         return;
-    case AE_SLICE:
-        em_todo(self, "AE_SLICE", e->line);
-        em_str(self, " 0");
+    case AE_SLICE: {
+        /* a[lo:hi]（lo/hi 可空=0/len）降级为切片字面量：
+         *   { <data> + lo, c6_slice_span(<len>, lo, hi) }。
+         * 要求 base 为简单式（标识符/成员），避免重复求值。 */
+        AstType *el = em_slice_elem(self, e->a);
+        AstExpr *b = e->b;
+        AstExpr *c = e->c;
+        i64 n = -1;
+        int arr = 0;
+        int i = 0;
+
+        if (!el) {
+            el = em_array_elem(self, e->a, &n);
+            arr = (el != 0);
+        }
+        if (!el || !em_simple(e->a)) {
+            em_todo(self, "AE_SLICE (needs slice/array base)", e->line);
+            em_str(self, " 0");
+            return;
+        }
+        em_collect_slice(self, el);
+        /* 元素类型可能是数组（AT_ARRAY），切片基类型取元素 */
+        (void)i;
+        /* data: 数组退化即数组名，切片取 .data */
+        em_str(self, "((struct ");
+        em_slice_tag(self, el);
+        em_str(self, "){ ");
+        em_sub(self, e->a, EP_POSTFIX);
+        if (!arr)
+            em_str(self, ".data");
+        em_str(self, " + ");
+        if (b)
+            em_expr(self, b);
+        else
+            em_ch(self, '0');
+        em_str(self, ", ");
+        /* len: 有界走 helper；--no-bounds 直接 hi-lo */
+        if (self->rt_bounds) {
+            em_str(self, "c6_slice_span(");
+            if (arr) {
+                em_i64(self, n);
+                em_str(self, ", ");
+            } else {
+                em_sub(self, e->a, EP_POSTFIX);
+                em_str(self, ".len, ");
+            }
+            if (b)
+                em_expr(self, b);
+            else
+                em_ch(self, '0');
+            em_str(self, ", ");
+            if (c)
+                em_expr(self, c);
+            else if (arr)
+                em_i64(self, n);
+            else {
+                em_sub(self, e->a, EP_POSTFIX);
+                em_str(self, ".len");
+            }
+            em_ch(self, ')');
+        } else {
+            if (c)
+                em_expr(self, c);
+            else if (arr)
+                em_i64(self, n);
+            else {
+                em_sub(self, e->a, EP_POSTFIX);
+                em_str(self, ".len");
+            }
+            em_str(self, " - ");
+            if (b)
+                em_expr(self, b);
+            else
+                em_ch(self, '0');
+        }
+        em_str(self, " })");
         return;
+    }
     case AE_TRY:
         em_todo(self, "AE_TRY", e->line);
         em_str(self, " 0");
@@ -1635,10 +2062,31 @@ static void em_var_decl(EmitC *self, AstDecl *d)
     if ((d->flags & AST_DF_CONST) && !type_const)
         em_str(self, "const ");
     em_type_decl(self, d->type, d->name);
-    if (d->init) {
+    if (d->type && d->type->kind == AT_SLICE && d->init) {
+        /* int[:] s = a;  —— 数组退化为切片（init 是数组名的 AE_IDENT） */
+        i64 an = -1;
+        AstType *el = em_array_elem(self, d->init, &an);
+        if (el) {
+            em_collect_slice(self, d->type->elem);
+            em_str(self, " = { ");
+            em_expr(self, d->init);
+            em_str(self, ", ");
+            em_i64(self, an >= 0 ? an : 0);
+            em_str(self, " }");
+        } else if (em_slice_elem(self, d->init)) {
+            em_collect_slice(self, d->type->elem);
+            em_str(self, " = ");
+            em_expr(self, d->init);
+        } else {
+            em_str(self, " = ");
+            em_expr(self, d->init);
+        }
+    } else if (d->init) {
         em_str(self, " = ");
         em_expr(self, d->init);
     }
+    if (self->in_function)
+        em_name_add(self, d->name, d->type);
 }
 
 static void em_struct_decl(EmitC *self, AstDecl *d)
@@ -1694,6 +2142,30 @@ static void em_func_notes(EmitC *self, AstDecl *d)
         em_str(self, "/* fallible */ ");
 }
 
+/* 发射函数名：若该顶层函数是方法（首参具名聚合接收者、且只被点调用过），
+ * mangle 成 `<结构名>_<方法名>`，避免同名方法互相覆盖；否则原样。 */
+static void em_func_name(EmitC *self, AstDecl *d)
+{
+    Str sname = em_empty();
+    int sp = 0;
+    int is_m = 0;
+
+    if (d && d->params && d->name.s.len > 0) {
+        Str s0 = em_recv_struct(d->params->type, &sp);
+        if (s0.s.len > 0 && em_name_in(self->meth, self->n_meth, d->name)
+            && !em_name_in(self->plain, self->n_plain, d->name)) {
+            is_m = 1;
+            sname = s0;
+        }
+    }
+    (void)is_m;
+    if (is_m) {
+        em_sv(self, sname);
+        em_ch(self, '_');
+    }
+    em_ident(self, d ? d->name : em_empty());
+}
+
 static void em_func_head(EmitC *self, AstDecl *d)
 {
     if (d->flags & AST_DF_STATIC)
@@ -1709,8 +2181,23 @@ static void em_func_head(EmitC *self, AstDecl *d)
     em_type_decl(self, d->type, em_empty());
     if (self->last != '*')
         em_ch(self, ' ');
-    em_ident(self, d->name);
+    em_func_name(self, d);
     em_params(self, d->params, 0);
+}
+
+static void em_func_scope_push(EmitC *self, AstParam *p)
+{
+    self->scope_mark = self->n_names;
+    self->in_function = 1;
+    for (; p; p = p->next)
+        if (p->name.s.len > 0)
+            em_name_add(self, p->name, p->type);
+}
+
+static void em_func_scope_pop(EmitC *self)
+{
+    self->n_names = self->scope_mark;
+    self->in_function = 0;
 }
 
 static void em_top_decl(EmitC *self, AstDecl *d)
@@ -1727,9 +2214,11 @@ static void em_top_decl(EmitC *self, AstDecl *d)
         em_func_notes(self, d);
         em_func_head(self, d);
         if (d->body) {
+            em_func_scope_push(self, d->params);
             em_ch(self, '\n');
             em_block_braces(self, d->body);
             em_ch(self, '\n');
+            em_func_scope_pop(self);
         } else {
             em_str(self, ";\n");
         }
@@ -1999,9 +2488,87 @@ static void em_stmt(EmitC *self, AstStmt *s)
         return;
     case AS_FOREACH:
         if (!(s->flags & AST_SF_RANGE)) {
+            /* 数组/切片 foreach：降级为对下标循环；迭代器暂不支持 */
+            AstType *cel = em_slice_elem(self, s->expr);
+            i64 an = -1;
+            int arr = 0;
+            AstDecl *b0 = s->decls;
+            AstDecl *b1 = b0 ? b0->next : 0;
+            AstDecl *vbind = 0;
+            AstDecl *ibind = 0;
+            int k = self->seq;
+
+            if (!cel) {
+                cel = em_array_elem(self, s->expr, &an);
+                arr = (cel != 0);
+            }
+            if (!cel || !em_simple(s->expr)) {
+                em_indent(self);
+                em_todo(self, "AS_FOREACH (iterator unsupported)", s->line);
+                em_str(self, ";\n");
+                return;
+            }
+            if (b1) {
+                ibind = b0;
+                vbind = b1;
+            } else {
+                vbind = b0;
+            }
+            self->seq++;
+            self->need_foreach = 1;
             em_indent(self);
-            em_todo(self, "AS_FOREACH (needs sema)", s->line);
-            em_str(self, ";\n");
+            em_str(self, "{\n");
+            self->indent++;
+            em_indent(self);
+            em_str(self, "size_t c6fe");
+            em_i64(self, k);
+            em_str(self, " = 0;\n");
+            em_indent(self);
+            em_str(self, "for (; c6fe");
+            em_i64(self, k);
+            em_str(self, " < ");
+            if (arr)
+                em_i64(self, an);
+            else {
+                em_sub(self, s->expr, EP_POSTFIX);
+                em_str(self, ".len");
+            }
+            em_str(self, "; c6fe");
+            em_i64(self, k);
+            em_str(self, "++) {\n");
+            self->indent++;
+            if (ibind && ibind->name.s.len > 0 && !em_str_is(ibind->name, "_")) {
+                em_indent(self);
+                em_type_decl(self, ibind->type, ibind->name);
+                em_str(self, " = c6fe");
+                em_i64(self, k);
+                em_str(self, ";\n");
+                em_name_add(self, ibind->name, ibind->type);
+            }
+            if (vbind && vbind->name.s.len > 0 && !em_str_is(vbind->name, "_")) {
+                AstType *ve = vbind->type ? vbind->type : cel;
+                em_indent(self);
+                em_type_decl(self, ve, vbind->name);
+                em_str(self, " = ");
+                if (arr) {
+                    em_sub(self, s->expr, EP_POSTFIX);
+                } else {
+                    em_sub(self, s->expr, EP_POSTFIX);
+                    em_str(self, ".data");
+                }
+                em_str(self, "[c6fe");
+                em_i64(self, k);
+                em_str(self, "];\n");
+                em_name_add(self, vbind->name, ve);
+            }
+            if (s->body)
+                em_stmt(self, s->body);
+            self->indent--;
+            em_indent(self);
+            em_str(self, "}\n");
+            self->indent--;
+            em_indent(self);
+            em_str(self, "}\n");
             return;
         }
         bd = s->decls;
@@ -2075,13 +2642,88 @@ static void em_stmt(EmitC *self, AstStmt *s)
 
 /* ---- 顶层组织：preamble / slice 定义 / 前向原型 / unit 正文 ---- */
 
+/* inline 模式下的运行时：全部 static inline，直接落进生成的 .c。
+ * 越界检查保持冷路径单函数 + 内联快路径，run 开销≈一次可预测分支。 */
+static void em_runtime_inline(EmitC *self)
+{
+    em_str(self, "#include <stdio.h>\n");
+    em_str(self, "#include <stdlib.h>\n");
+    em_str(self, "/* c6 runtime (inline) */\n");
+    em_str(self, "static inline void c6_slice_fail(size_t len, size_t idx)\n");
+    em_str(self, "{\n");
+    self->indent++;
+    em_indent(self);
+    em_str(self, "fprintf(stderr, \"c6: slice index ");
+    em_str(self, "%zu out of range (len %zu)\\n\", idx, len);\n");
+    em_indent(self);
+    em_str(self, "abort();\n");
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+    em_str(self, "static inline size_t c6_slice_at(size_t len, size_t idx)\n");
+    em_str(self, "{\n");
+    self->indent++;
+    em_indent(self);
+    em_str(self, "if (idx >= len) c6_slice_fail(len, idx);\n");
+    em_indent(self);
+    em_str(self, "return idx;\n");
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+    em_str(self, "static inline size_t c6_slice_span(size_t len, size_t lo, size_t hi)\n");
+    em_str(self, "{\n");
+    self->indent++;
+    em_indent(self);
+    em_str(self, "if (lo > len) lo = len;\n");
+    em_indent(self);
+    em_str(self, "if (hi > len) hi = len;\n");
+    em_indent(self);
+    em_str(self, "return hi < lo ? 0 : hi - lo;\n");
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n\n");
+}
+
+/* c6rt.h：仅声明本阶段用到的边界检查 helper（按需写一次）。 */
+static void em_rt_header(EmitC *self)
+{
+    em_str(self, "/* c6rt.h -- c6 shared runtime (generated) */\n");
+    em_str(self, "#ifndef C6RT_H\n#define C6RT_H\n");
+    em_str(self, "#include <stddef.h>\n\n");
+    em_str(self, "size_t c6_slice_at(size_t len, size_t idx);\n");
+    em_str(self, "size_t c6_slice_span(size_t len, size_t lo, size_t hi);\n\n");
+    em_str(self, "#endif /* C6RT_H */\n");
+}
+
+/* c6rt.c：helper 的冷路径实现（越界打印并 abort）。 */
+static void em_rt_source(EmitC *self)
+{
+    em_str(self, "/* c6rt.c -- c6 shared runtime (generated) */\n");
+    em_str(self, "#include \"c6rt.h\"\n");
+    em_str(self, "#include <stdio.h>\n");
+    em_str(self, "#include <stdlib.h>\n\n");
+    em_str(self, "size_t c6_slice_at(size_t len, size_t idx)\n{\n");
+    em_str(self, "    if (idx >= len) {\n");
+    em_str(self, "        fprintf(stderr, \"c6: slice index ");
+    em_str(self, "%zu out of range (len %zu)\\n\", idx, len);\n");
+    em_str(self, "        abort();\n    }\n    return idx;\n}\n\n");
+    em_str(self, "size_t c6_slice_span(size_t len, size_t lo, size_t hi)\n{\n");
+    em_str(self, "    if (lo > len) lo = len;\n");
+    em_str(self, "    if (hi > len) hi = len;\n");
+    em_str(self, "    return hi < lo ? 0 : hi - lo;\n}\n");
+}
+
 static void em_preamble(EmitC *self)
 {
     em_str(self, "/* generated by std.analysis.emitc (readable C99) */\n");
     em_str(self, "#include <stdbool.h>\n");
     em_str(self, "#include <stddef.h>\n");
     em_str(self, "#include <stdint.h>\n");
+    if (self->need_runtime && self->rt_mode == EMIT_RT_SHARED)
+        em_str(self, "#include \"c6rt.h\"\n");
     em_ch(self, '\n');
+    if (self->need_runtime && self->rt_mode == EMIT_RT_INLINE)
+        em_runtime_inline(self);
 }
 
 static void em_slice_defs(EmitC *self)
@@ -2177,11 +2819,34 @@ static void em_proto_decl(EmitC *self, AstDecl *d)
     em_str(self, ";\n");
 }
 
+/* 前向声明 struct/union 标签：原型先于正文出现，参数里引用聚合类型必须先声明，
+ * 否则 C 会把 `struct X` 当成原型内新建的不完整类型，正文处类型冲突。 */
+static void em_fwd_tags(EmitC *self, AstDecl *ds)
+{
+    AstDecl *d = 0;
+    int n = 0;
+
+    for (d = ds; d; d = d->next) {
+        if ((d->kind != AD_STRUCT && d->kind != AD_UNION)
+            || d->name.s.len <= 0)
+            continue;
+        if (self->last != 0 && self->last != '\n' && self->last != ';')
+            em_ch(self, '\n');
+        em_str(self, d->kind == AD_UNION ? "union " : "struct ");
+        em_ident(self, d->name);
+        em_str(self, ";\n");
+        n++;
+    }
+    if (n > 0)
+        em_ch(self, '\n');
+}
+
 static void em_protos_unit(EmitC *self, AstUnit *u)
 {
     AstDecl *d = 0;
     int n = 0;
 
+    em_fwd_tags(self, u->decls);
     for (d = u->decls; d; d = d->next) {
         if (d->kind != AD_FUNC || d->name.s.len <= 0)
             continue;
@@ -2203,6 +2868,7 @@ static void em_protos_program(EmitC *self, AstProgram *p)
     for (u = p->units; u; u = u->next) {
         if (u->path.s.len > 0)
             self->file = u->path;
+        em_fwd_tags(self, u->decls);
         for (d = u->decls; d; d = d->next) {
             if (d->kind != AD_FUNC || d->name.s.len <= 0)
                 continue;
@@ -2394,11 +3060,26 @@ int emitc_unit(EmitC *self, AstUnit *u)
     m.indent = 0;
     m.nerr = 0;
     m.n_slices = 0;
+    m.n_names = 0;
+    m.n_meth = 0;
+    m.n_plain = 0;
+    m.n_fr = 0;
+    m.need_runtime = 0;
+    m.need_foreach = 0;
+    m.rt_mode = 0;
+    m.rt_bounds = 0;
+    m.scope_mark = 0;
+    m.in_function = 0;
     m.last = 0;
     em_unit_all(&m, u, 0);
     if (m.overflow)
         return -1;
     n = m.len;
+    /* 回填扫描得出的 runtime 状态，供 emitc_runtime_needed/header/source 使用 */
+    self->rt_mode = m.rt_mode;
+    self->rt_bounds = m.rt_bounds;
+    self->need_runtime = m.need_runtime;
+    self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
         self->nerr += m.nerr;
@@ -2420,6 +3101,16 @@ int emitc_unit(EmitC *self, AstUnit *u)
     w.indent = 0;
     w.nerr = 0;
     w.n_slices = 0;
+    w.n_names = 0;
+    w.n_meth = 0;
+    w.n_plain = 0;
+    w.n_fr = 0;
+    w.need_runtime = 0;
+    w.need_foreach = 0;
+    w.rt_mode = 0;
+    w.rt_bounds = 0;
+    w.scope_mark = 0;
+    w.in_function = 0;
     w.last = 0;
     em_unit_all(&w, u, 0);
     if (w.overflow || w.len != n) {
@@ -2453,11 +3144,25 @@ int emitc_program(EmitC *self, AstProgram *p)
     m.indent = 0;
     m.nerr = 0;
     m.n_slices = 0;
+    m.n_names = 0;
+    m.n_meth = 0;
+    m.n_plain = 0;
+    m.n_fr = 0;
+    m.need_runtime = 0;
+    m.need_foreach = 0;
+    m.rt_mode = 0;
+    m.rt_bounds = 0;
+    m.scope_mark = 0;
+    m.in_function = 0;
     m.last = 0;
     em_program_all(&m, p);
     if (m.overflow)
         return -1;
     n = m.len;
+    self->rt_mode = m.rt_mode;
+    self->rt_bounds = m.rt_bounds;
+    self->need_runtime = m.need_runtime;
+    self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
         self->nerr += m.nerr;
@@ -2479,6 +3184,16 @@ int emitc_program(EmitC *self, AstProgram *p)
     w.indent = 0;
     w.nerr = 0;
     w.n_slices = 0;
+    w.n_names = 0;
+    w.n_meth = 0;
+    w.n_plain = 0;
+    w.n_fr = 0;
+    w.need_runtime = 0;
+    w.need_foreach = 0;
+    w.rt_mode = 0;
+    w.rt_bounds = 0;
+    w.scope_mark = 0;
+    w.in_function = 0;
     w.last = 0;
     em_program_all(&w, p);
     if (w.overflow || w.len != n) {
@@ -2515,6 +3230,80 @@ int emitc_errors(EmitC *self)
     if (!self)
         return 0;
     return self->nerr;
+}
+
+/* 上一次 unit/program 发射是否需要 c6 共享 runtime（shared 模式据此落 c6rt.h/c6rt.c）。 */
+int emitc_runtime_needed(EmitC *self)
+{
+    if (!self)
+        return 0;
+    return self->need_runtime && self->rt_mode == EMIT_RT_SHARED;
+}
+
+/* 两趟发射固定内容：measure(buf=0) 一次、write 一次；返回字节数或 -1。 */
+static int em_rt_run(EmitC *self, int header)
+{
+    EmitC m = { 0 };
+    EmitC w = { 0 };
+    int n = 0;
+
+    if (!self)
+        return -1;
+    if (self->overflow)
+        return -1;
+    m = *self;
+    m.buf = 0;
+    m.cap = 0;
+    m.len = 0;
+    m.overflow = 0;
+    m.indent = 0;
+    m.nerr = 0;
+    m.last = 0;
+    if (header)
+        em_rt_header(&m);
+    else
+        em_rt_source(&m);
+    if (m.overflow)
+        return -1;
+    n = m.len;
+    if (!self->buf) {
+        self->len += m.len;
+        self->last = m.last;
+        return n;
+    }
+    if (!em_fit(self, n)) {
+        self->overflow = 1;
+        return -1;
+    }
+    w = *self;
+    w.buf = self->buf + self->len;
+    w.cap = self->cap - self->len;
+    w.len = 0;
+    w.overflow = 0;
+    w.indent = 0;
+    w.nerr = 0;
+    w.last = 0;
+    if (header)
+        em_rt_header(&w);
+    else
+        em_rt_source(&w);
+    if (w.overflow || w.len != n) {
+        self->overflow = 1;
+        return -1;
+    }
+    self->len += w.len;
+    self->last = w.last;
+    return n;
+}
+
+int emitc_runtime_header(EmitC *self)
+{
+    return em_rt_run(self, 1);
+}
+
+int emitc_runtime_source(EmitC *self)
+{
+    return em_rt_run(self, 0);
 }
 
 /* ---- 自测 ---- */
@@ -2975,4 +3764,123 @@ test "边界：cap 不足不写半截、未支持节点、空 unit/program、lin
         return err(21, "NULL 参数返回值不对");
     if (emitc_unit(&ec, 0) != -1 || emitc_program(&ec, 0) != -1)
         return err(22, "空 AST 参数应当返回 -1");
+}
+
+test "扩展：切片/foreach/方法降级 + c6rt 共享/内联 + 两趟稳定" {
+    u8 arena_buf[1 << 16] = { 0 };
+    Arena a = arena_make(arena_buf, sizeof arena_buf);
+    AstBuilder b = ast_builder(&a, S("ext.c6"));
+    AstUnit *u = ast_unit(&a, S("ext.c6"));
+    AstDecl *st = 0;
+    AstDecl *fa = 0;
+    AstDecl *fd = 0;
+    AstDecl *fs = 0;
+    AstDecl *fm = 0;
+    AstParam *pa = 0;
+    AstField *f = 0;
+    AstStmt *blk = 0;
+    AstStmt *mb = 0;
+    AstExpr *call = 0;
+    AstExpr *fe = 0;
+    char out[1 << 13] = { 0 };
+    char out2[1 << 13] = { 0 };
+    char inl[1 << 13] = { 0 };
+    EmitOpts sh = { 0, 0, 0, 0, EMIT_RT_SHARED, 0 };
+    EmitOpts in = { 0, 0, 0, 0, EMIT_RT_INLINE, 0 };
+    EmitC ec = { 0 };
+    int n = 0;
+
+    /* struct Circle { int r; }; */
+    st = b.d_struct(S("Circle"), 0);
+    f = b.field_new();
+    f->name = S("r");
+    f->type = b.t_int(32, 0);
+    struct_add_field(st, f);
+    unit_add_decl(u, st);
+    /* int area(struct Circle *self); 指针接收者 */
+    fa = b.d_func(S("area"), b.t_int(32, 0), 0, 0);
+    pa = b.param_new();
+    pa->name = S("self");
+    pa->type = b.t_ptr(b.t_named(S("Circle"), AST_TAG_STRUCT));
+    func_add_param(fa, pa);
+    fa->body = b.s_block();
+    unit_add_decl(u, fa);
+    /* int dbl(struct Circle c); 值接收者 */
+    fd = b.d_func(S("dbl"), b.t_int(32, 0), 0, 0);
+    pa = b.param_new();
+    pa->name = S("c");
+    pa->type = b.t_named(S("Circle"), AST_TAG_STRUCT);
+    func_add_param(fd, pa);
+    fd->body = b.s_block();
+    unit_add_decl(u, fd);
+    /* int sum(int[:] s) —— 切片形参 */
+    fs = b.d_func(S("sum"), b.t_int(32, 0), 0, 0);
+    pa = b.param_new();
+    pa->name = S("s");
+    pa->type = b.t_slice(b.t_int(32, 0));
+    func_add_param(fs, pa);
+    fs->body = b.s_block();
+    unit_add_decl(u, fs);
+    /* main：局部切片 s、下标、区间、foreach、值/指针接收者调用 */
+    fm = b.d_func(S("main"), b.t_int(32, 0), 0, 0);
+    mb = b.s_block();
+    fm->body = mb;
+    unit_add_decl(u, fm);
+    blk = b.s_decl(b.d_var(S("s"), b.t_slice(b.t_int(32, 0)), b.e_ident(S("g"))));
+    block_add(mb, blk);
+    block_add(mb, b.s_decl(b.d_var(S("x"), b.t_int(32, 0),
+        b.e_index(b.e_ident(S("s")), b.e_int(2, 10, 0)))));
+    block_add(mb, b.s_decl(b.d_var(S("y"), b.t_slice(b.t_int(32, 0)),
+        b.e_slice(b.e_ident(S("s")), b.e_int(1, 10, 0), b.e_int(3, 10, 0)))));
+    fe = b.s_foreach(b.d_var(S("v"), b.t_int(32, 0), 0), b.e_ident(S("s")),
+        b.s_block());
+    block_add(mb, fe);
+    call = b.e_call(b.e_member(b.e_ident(S("cv")), S("area"), 0), 0);
+    block_add(mb, b.s_decl(b.d_var(S("cv"), b.t_named(S("Circle"), AST_TAG_STRUCT), 0)));
+    block_add(mb, b.s_expr(call));
+    block_add(mb, b.s_expr(b.e_call(b.e_member(b.e_ident(S("cv")), S("dbl"), 0), 0)));
+    if (!st || !fa || !fd || !fs || !fm || !call || b.oom)
+        return err(1, "工厂失败");
+
+    /* 共享模式：应含 #include "c6rt.h" 且 runtime_needed=1，两趟字节一致 */
+    emitc_open(&ec, out, sizeof out, sh);
+    n = emitc_unit(&ec, u);
+    if (n <= 0 || emitc_finish(&ec) != n)
+        return err(2, "shared 发射失败");
+    if (emitc_errors(&ec) != 0)
+        return err(3, "shared 不该报未支持");
+    if (!emitc_runtime_needed(&ec))
+        return err(4, "shared 应需要 c6rt");
+    if (!strstr(out, "#include \"c6rt.h\""))
+        return err(5, "shared 没发 c6rt.h include");
+    if (!strstr(out, "struct c6_slice_i32 {"))
+        return err(6, "缺切片结构定义");
+    if (!strstr(out, "Circle_area") || !strstr(out, "Circle_dbl"))
+        return err(7, "方法没有 mangle");
+    if (!strstr(out, "Circle_area(&cv)"))
+        return err(8, "指针接收者调用未补 &");
+    if (!strstr(out, "Circle_dbl(cv)"))
+        return err(9, "值接收者调用不该补 *");
+    if (!strstr(out, "c6_slice_at(s.len,"))
+        return err(10, "下标没走边界 helper");
+    if (!strstr(out, "c6_slice_span(s.len,"))
+        return err(11, "区间没走 span helper");
+    if (!strstr(out, "int32_t v = s.data["))
+        return err(12, "foreach 值绑定不对");
+    emitc_open(&ec, out2, sizeof out2, sh);
+    if (emitc_unit(&ec, u) != n || strcmp(out, out2) != 0)
+        return err(13, "shared 两趟输出不一致");
+
+    /* 内联模式：static inline helper 进正文，不发 include，runtime_needed=0 */
+    emitc_open(&ec, inl, sizeof inl, in);
+    if (emitc_unit(&ec, u) <= 0 || emitc_finish(&ec) <= 0)
+        return err(14, "inline 发射失败");
+    if (emitc_runtime_needed(&ec))
+        return err(15, "inline 不该声称需要共享 runtime");
+    if (!strstr(inl, "static inline size_t c6_slice_at"))
+        return err(16, "inline 没内联 helper");
+    if (strstr(inl, "#include \"c6rt.h\""))
+        return err(17, "inline 不该 include c6rt.h");
+    if (emitc_runtime_header(&ec) <= 0)
+        return err(18, "runtime_header 生成失败");
 }
