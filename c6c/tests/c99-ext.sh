@@ -95,10 +95,159 @@ parity() {
     fi
 }
 
-# ---- 1. 三个 bench 语料：切片 / foreach / 方法 ----
+# ---- 1. 五个 bench 语料：切片 / foreach / 方法 / 元组 / 清理 ----
 parity slice   "$BENCH/slice.c6"
 parity foreach "$BENCH/foreach.c6"
 parity methods "$BENCH/methods.c6"
+parity tuple   "$BENCH/tuple.c6"
+parity defer   "$BENCH/defer.c6"
+
+# ---- 1b. f-string / 泛型 struct 单态化 / defer+errdefer+iserr+goto ----
+cat >"$W/fstr.c6" <<'EOF'
+#include <string.h>
+
+static int eqs(const char *a, const char *b) { return 0 == strcmp(a, b); }
+
+static int!error boom(int n) { return err(3, f"bad {n}"); }
+
+static int run_boom(int n)
+{
+    return boom(n) catch e {
+        return e.id + (int)strlen(e.msg);
+    };
+}
+
+int main(void)
+{
+    int n = 42;
+    unsigned u = 7;
+    long long ll = -5;
+    _Bool t = 1;
+    _Bool f = 0;
+    char c = 'Q';
+    const char *s = "abc";
+    char arr[4] = "xy";
+    char[:] sl = "slice";
+    @char m = @f"m{n}";
+    double pi = 3.14159265358979;
+
+    if (!eqs(f"n={n}", "n=42"))
+        return 1;
+    if (!eqs(f"{u}/{ll}", "7/-5"))
+        return 2;
+    if (!eqs(f"{t}{f}", "truefalse"))
+        return 3;
+    if (!eqs(f"{c}/{(int)c}", "Q/81"))
+        return 4;
+    if (!eqs(f"[{s}][{arr}][{sl}][{m}]", "[abc][xy][slice][m42]"))
+        return 5;
+    if (!eqs(f"{n;4}/{n;-5}/{n;05}/{n;.4}/{n;x}/{n;b}",
+             "  42/42   /00042/0042/2a/101010"))
+        return 6;
+    if (!eqs(f"{pi;.2f}/{pi}", "3.14/3.14159"))
+        return 7;
+    if (!eqs(f"{{x}}/{{{n}}}", "{x}/{42}"))
+        return 8;
+    if (run_boom(42) != 9)
+        return 9;
+    return 0;
+}
+EOF
+parity fstr "$W/fstr.c6"
+
+if grep -q 'static inline void c6_err_set' "$W/sf_fstr/x.c" \
+    && grep -q 'static inline void c6_fmt_begin' "$W/sf_fstr/x.c" \
+    && ! grep -q 'c6rt.h' "$W/sf_fstr/x.c"; then
+    ok "单文件 inline runtime 含 c6_err_*/c6_fmt_* 且不引 c6rt.h"
+else
+    bad "单文件 inline runtime 内容不对"
+fi
+
+cat >"$W/gen.c6" <<'EOF'
+struct Vec@T {
+    T *data;
+    int len;
+};
+
+int main(void)
+{
+    int a[3] = { 1, 2, 3 };
+    char c[3] = { 'a', 'b', 'c' };
+    double d[2] = { 1.5, 2.5 };
+    Vec@int vi = { a, 3 };
+    Vec@char vc = { c, 3 };
+    Vec@double vd = { d, 2 };
+    int acc = 0;
+
+    acc += vi.len + vi.data[2];
+    acc += vc.data[1] + vc.len;
+    acc += (int)vd.data[0] + vd.len;
+    return acc & 255;
+}
+EOF
+parity gen "$W/gen.c6"
+if grep -q 'struct Vec_int {' "$W/sf_gen/x.c" \
+    && grep -q 'struct Vec_char {' "$W/sf_gen/x.c" \
+    && grep -q 'struct Vec_double {' "$W/sf_gen/x.c"; then
+    ok "泛型 struct 单态化生成 Vec_int/Vec_char/Vec_double"
+else
+    bad "泛型 struct 单态化名字不对"
+fi
+
+cat >"$W/cleanup.c6" <<'EOF'
+static int logv = 0;
+static int eid = 0;
+
+static int!error f(int bad)
+{
+    defer {
+        if (iserr()) {
+            eid = err().id;
+            logv += 10;
+        } else {
+            logv += 1;
+        }
+    }
+    errdefer { logv += 100; }
+    if (bad)
+        return err(7, "x");
+    return 3;
+}
+
+static int rf(int b)
+{
+    return f(b) catch e {
+        return -1;
+    };
+}
+
+static int g(void)
+{
+    logv = 0;
+    {
+        defer { logv += 2; }
+        if (logv == 0)
+            goto out;
+        logv += 50;
+    }
+out:
+    logv += 4;
+    return logv;
+}
+
+int main(void)
+{
+    if (rf(1) != -1 || logv != 110 || eid != 7)
+        return 1;
+    logv = 0;
+    if (rf(0) != 3 || logv != 1)
+        return 2;
+    if (g() != 6)
+        return 3;
+    return 0;
+}
+EOF
+parity cleanup "$W/cleanup.c6"
 
 # ---- 2. 切片开边界 s[lo:] / s[:hi] / s[lo:hi] ----
 cat >"$W/rng.c6" <<'EOF'
@@ -179,6 +328,48 @@ if [ -f "$W/rt/c6rt.h" ] && [ -f "$W/rt/c6rt.c" ]; then
         || bad "c6rt.h/c6rt.c 内容不含 c6_slice_at"
 else
     bad "逐文件没写出 c6rt.h/c6rt.c"
+fi
+
+# ---- 5b. 只用到 err/fstr 时共享 runtime 按需声明/实现，不带 slice helper ----
+cat >"$W/only_ef.c6" <<'EOF'
+#include <string.h>
+
+static int!error f(int n) { return err(4, f"v={n}"); }
+
+static int run(int n)
+{
+    return f(n) catch e {
+        return e.id + (int)strlen(e.msg);
+    };
+}
+
+int main(void)
+{
+    int n = 3;
+    const char *s = f"n={n}";
+    if (run(n) + (int)strlen(s) != 10)
+        return 1;
+    return 0;
+}
+EOF
+mkdir -p "$W/rt2"
+"$C6C99" --emit-c99 -o "$W/rt2/" "$W/only_ef.c6" >"$W/rt2.emit" 2>&1
+if [ -f "$W/rt2/c6rt.h" ] && [ -f "$W/rt2/c6rt.c" ] \
+    && grep -q 'c6_err_set' "$W/rt2/c6rt.h" \
+    && grep -q 'c6_fmt_begin' "$W/rt2/c6rt.h" \
+    && grep -q 'c6_err_set' "$W/rt2/c6rt.c" \
+    && grep -q 'c6_fmt_begin' "$W/rt2/c6rt.c" \
+    && ! grep -q 'c6_slice_at' "$W/rt2/c6rt.h" \
+    && ! grep -q 'c6_slice_at' "$W/rt2/c6rt.c"; then
+    main2=$(find "$W/rt2" -name '*.c' ! -name 'c6rt.c' | head -1)
+    if strict_cc "$W/rt2/bin" -I "$W/rt2" "$main2" "$W/rt2/c6rt.c" \
+        && "$W/rt2/bin"; then
+        ok "err/fstr 按需 runtime（无 slice helper）可严格编译运行"
+    else
+        bad "err/fstr 共享 runtime 编译/运行失败" "$(head -1 "$W/cc.err")"
+    fi
+else
+    bad "err/fstr 共享 runtime 内容或按需裁剪不对"
 fi
 
 # ---- 6. --c99-runtime=none：不发 include、不内联、不写 c6rt ----

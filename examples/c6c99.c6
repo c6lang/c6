@@ -352,8 +352,9 @@ static int join_path(const char *a, const char *b, char *out, int cap)
     return 0;
 }
 
-/* 共享 runtime 落盘：c6rt.h / c6rt.c 写到输出根目录 root 下（按需，内容固定） */
-static int write_runtime_files(const char *root)
+/* 共享 runtime 落盘：c6rt.h / c6rt.c 写到输出根目录 root 下（按需，内容固定）。
+ * flags 位掩码：1=slice、2=err、4=fstr（emitc_runtime_flags 提供）。 */
+static int write_runtime_files(const char *root, int flags)
 {
     char hp[PATH_CAP] = { 0 };
     char cp[PATH_CAP] = { 0 };
@@ -367,10 +368,16 @@ static int write_runtime_files(const char *root)
     if (join_path(root, "c6rt.c", cp, (int)sizeof cp) != 0)
         return -1;
     emitc_open(&e, buf, (int)sizeof buf, z);
+    e.need_slice_rt = (flags & 1) ? 1 : 0;
+    e.need_err = (flags & 2) ? 1 : 0;
+    e.need_fstr = (flags & 4) ? 1 : 0;
     n = emitc_runtime_header(&e);
     if (n <= 0 || write_file(hp, buf, n) != 0)
         return -1;
     emitc_open(&e, buf, (int)sizeof buf, z);
+    e.need_slice_rt = (flags & 1) ? 1 : 0;
+    e.need_err = (flags & 2) ? 1 : 0;
+    e.need_fstr = (flags & 4) ? 1 : 0;
     n = emitc_runtime_source(&e);
     if (n <= 0 || write_file(cp, buf, n) != 0)
         return -1;
@@ -863,6 +870,7 @@ int main(int argc, char **argv)
     EmitOpts eo = { 0, 0, 0, 0, 0, 0 };
     int had_err = 0;
     int any_rt = 0;
+    int rt_flags = 0;
 
     for (i = 1; i < argc; i++) {
         const char *z = argv[i];
@@ -1252,8 +1260,10 @@ int main(int argc, char **argv)
         free(body);
         it->out_data = final;
         it->out_len = inclen + need;
-        if (emitc_runtime_needed(&e))
+        if (emitc_runtime_needed(&e)) {
             any_rt = 1;
+            rt_flags |= emitc_runtime_flags(&e);
+        }
     }
 
     /* 逐文件写盘：-o 目录时建根目录与映射子目录 */
@@ -1290,7 +1300,7 @@ int main(int argc, char **argv)
             strip_slashes(o.out, root, (int)sizeof root);
         else
             strcpy(root, ".");
-        if (write_runtime_files(root) != 0) {
+        if (write_runtime_files(root, rt_flags) != 0) {
             fprintf(stderr, "c6c99: 写不了共享 runtime（%s/c6rt.h|.c）\n", root);
             return 1;
         }

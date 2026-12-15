@@ -16,7 +16,8 @@
  * API（跨模块自由函数带 emitc_ 前缀，与同目录 lex/parse/ub 风格一致）：
  * - EmitOpts：`single_file`（提示位，emitc_program 本身即单文件合并）、
  *   `line_markers`（1=在函数/语句前额外发 `#line N "path"`）、
- *   `indent_width`（默认 4，最大 16）、`emit_runtime`（MVP 保留未用：不内联运行时）。
+ *   `indent_width`（默认 4，最大 16）、`emit_runtime`（保留位；运行时按
+ *   rt_mode/need_* 按需落）。
  * - EmitC：发射器状态（调用方栈上分配，不 malloc、无全局可变状态）。
  * - emitc_open(self, buf, cap, opts)：绑定输出缓冲；`buf==0` 或 `cap<=0` 进入
  *   **只量长度模式**（不写字节，`emitc_finish` 返回所需长度，便于先量后分配）。
@@ -42,6 +43,8 @@
  *     AT_NAMED（tag_kind）-> struct/union/enum <name>；无关键字 -> <name>；
  *     AT_PTR -> `T *p`；AT_ARRAY -> `T a[N]`（不完整数组 `T a[]`）；
  *     AT_SLICE -> 按用到的元素类型发 `struct c6_slice_<elem> { <elem> *data; size_t len; };`；
+ *     AT_TUPLE -> `struct c6_tuple_<tag> { T0 __c6_t0; ... };`；
+ *     AT_GENERIC -> 按需单态化实例 `struct <name>_<argtag>`；
  *     AT_FUNC -> 函数原型/函数指针声明；AT_MANAGED/WEAK/OWN/SHARED -> `T *`（指针，
  *     计数/GC 不在 MVP）；AT_STRUCT/UNION/ENUM 内联定义原样发 C 结构。
  * - **最小括号**：完整 C99 优先级表 + 结合性；只有子表达式优先级更低（或同优先级
@@ -49,33 +52,37 @@
  *   另外对 GCC `-Wparentheses` 会告警的混写组合（`a + b & c`、`a << b + c`、
  *   `a & b | c`、`a == b < c`、`a && b || c` 等）补一对括号，保证 -Werror 可过。
  * - **结构化控制流**：if/else、while、do、for、switch/case/default、break/continue/
- *   return、goto/label 按源码结构输出；不生成 goto 状态机，不生成临时变量。
+ *   return、goto/label 按源码结构输出；不生成 goto 状态机（`try` 提升用临时量）。
  * - **声明与数据**：struct/union/enum/typedef/全局变量直接发 C 声明与初始化器；
  *   `module`/`import` 发成块注释（`module a.b`、`import x` 各一行）；
  *   `test "..."` 块默认不输出（只留 `test: ...` 注释，见下）。
  * - **注释/行号**：函数/顶层声明前发 `path:line` 块注释（path 取 unit->path，
  *   空则用 open 时的 file）；`opts.line_markers` 时在函数/语句前额外发
  *   `#line N "path"`。不写时间/地址/临时名，同一 AST 两次输出逐字节相同。
- * - **不内联任何运行时 preamble**：只发 3 行标准头（stdbool/stddef/stdint），
- *   不发 c6rt 函数、协程/汇编跳板或字节数组。
- * - **降级策略（MVP 已文档化的取舍）**：
- *     `T!error`/`AST_DF_FALLIBLE`：发普通返回类型，函数前加 `fallible` 块注释；
- *       try/catch/err/iserr 不降级，按未支持节点处理；
- *     `defer`/`errdefer`：发 `defer (MVP: inlined)` 块注释 + 原样内联体（语义
- *       不等价于作用域末尾执行，但保证源码结构可见、输出可读）；
- *     区间 `foreach (T i = lo:hi)` -> `for (T i = lo; i < hi; i++)`；非区间 foreach
- *       需要语义层，按未支持节点处理；
+ * - **按需运行时**：纯 C 子集只发标准头；用到切片边界/错误槽/f-string 时按
+ *   `emitc_runtime_flags`（1=slice 2=err 4=fstr）在 inline 模式内联 `static inline`
+ *   helper，shared 模式发 `#include "c6rt.h"` 由 CLI 另写 c6rt.h/c6rt.c。
+ * - **降级策略**：
+ *     `T!error`/`AST_DF_FALLIBLE` -> 普通返回类型 + 线程局部错误槽；
+ *       `err(id,msg)`/`try`/`catch`/`iserr()` 用 c6_err_* helper，`try` 提升为
+ *       临时变量 + iserr 检查与传播；
+ *     `defer`/`errdefer` -> 块尾 LIFO 清理；早退/`return`/`break`/`continue`/
+ *       `goto` 正确执行，`errdefer` 只在错误路径执行，清理体内 iserr()/err() 折叠；
+ *     元组：字面量复合字面量、`return {a,b}`、解构临时结构体 + 逐字段绑定、
+ *       常量下标 `t[k]` -> 字段；
+ *     f-string/`@f-string` -> 逐 part 求值并调用 `c6_fmt_*`（`@f` 用 dup 副本）；
+ *     简单 `struct Vec@T` -> 按需单态化 `struct Vec_int` 等并去重；
+ *     区间 `foreach` -> C for；数组/切片 foreach -> 隐藏下标循环；
  *     `AD_MACRO`：发 `macro ... (not expanded)` 块注释并 `nerr++`；
  *     `AD_TEST`：默认不输出（只发 `test: ...` 块注释），不执行 test 体；
- *     结构体内联方法：发成 struct 后面的普通函数并注明 `method ...`（没有
- *       隐式 self 形参降级，调用点 `p->m()` 原样保留，需语义层才能落成 `T_m(p)`）。
+ *     结构体内联方法：发成 struct 后面的普通函数并注明 `method ...`。
  * - **未支持节点**：不静默丢弃：输出 `TODO emitc: <kind> @ line` 块注释（表达式
  *   位置再补一个 `0` 占位）并 `nerr++`；`emitc_finish` 返回 -2，调用方据此知道
- *   「这块没翻译」。当前未支持：AE_AWAIT/AE_TRY/AE_CATCH/AE_ISERR/AE_ERR/
- *   AE_FSTRING/AE_FN_LIT/AE_SLICE/AE_TUPLE_LIT/AE_STMT_EXPR/AE_ALIGNOF、
- *   AS_ASM/AS_CO/AS_SPAWN/AS_TASK/AS_THREAD/AS_DESTRUCT/AS_TRY/AS_ERR、
- *   非区间 AS_FOREACH、AD_INTERFACE、AT_GENERIC/AT_TUPLE/AT_CLOSURE/AT_TYPEOF/
- *   AT_AUTO/AT_VALUE/AT_UNKNOWN。
+ *   「这块没翻译」。当前未支持：AE_AWAIT/AE_FN_LIT/AE_SLICE/AE_STMT_EXPR/
+ *   AE_ALIGNOF、闭包/接口/异步、AS_ASM/AS_CO/AS_SPAWN/AS_TASK/AS_THREAD、
+ *   非区间非数组/切片 AS_FOREACH、AD_INTERFACE、复杂/嵌套泛型与函数模板、
+ *   AT_CLOSURE/AT_TYPEOF/AT_AUTO/AT_VALUE/AT_UNKNOWN、嵌套元组类型/`u[0][1]`、
+ *   `t.__c6_t0` 直接成员名等。
  * - **单文件模式**：`emitc_program` 先发公共 preamble + 去重后的 slice 定义 +
  *   跨 unit 去重后的函数原型，再按 `p->units` 顺序发每个 unit 的 module/import
  *   注释与声明/定义；同名函数原型只发一次，同名 struct/union/enum/typedef
@@ -103,10 +110,16 @@ import std.analysis.ast;
 
 enum EmitCLimits {
     EMITC_MAX_SLICES = 32,
+    EMITC_MAX_TUPLES = 32,
     EMITC_INDENT_MAX = 16,
     EMITC_FLOAT_DIGITS = 6,
     /* 简易名字->类型表（作用域/函数原型/全局变量的推断用） */
     EMITC_MAX_NAMES = 128,
+    EMITC_MAX_CLEANUPS = 64,
+    EMITC_MAX_SCOPES = 64,
+    EMITC_MAX_TRY = 16,
+    EMITC_MAX_GEN = 32,
+    EMITC_MAX_GENARGS = 4,
 };
 
 /* 运行时模式（--c99-runtime=shared|inline|none 的发射层位）：
@@ -130,6 +143,13 @@ struct EmitOpts {
     int no_bounds;        /* 1=切片下标/区间不发边界检查（--no-bounds） */
 };
 
+/* defer/errdefer 清理项：按源码顺序登记，退出时逆序展开。 */
+struct EmClean {
+    AstStmt *body;
+    int is_err;
+    int scope;
+};
+
 struct EmitC {
     char *buf;
     int cap;
@@ -143,6 +163,8 @@ struct EmitC {
     EmitOpts opts;
     AstType *slices[EMITC_MAX_SLICES];
     int n_slices;
+    AstType *tuples[EMITC_MAX_TUPLES];
+    int n_tuples;
     int seq;
     char last;
     /* c6 扩展支持：名字->声明类型表（发射期按作用域维护，供 slice/foreach/method
@@ -150,6 +172,13 @@ struct EmitC {
     Str nm_name[EMITC_MAX_NAMES];
     AstType *nm_type[EMITC_MAX_NAMES];
     int n_names;
+    /* struct/union/enum tag -> AstDecl（成员类型推断）与 typedef 名 -> 目标类型 */
+    Str st_name[EMITC_MAX_NAMES];
+    AstDecl *st_decl[EMITC_MAX_NAMES];
+    int n_st;
+    Str td_name[EMITC_MAX_NAMES];
+    AstType *td_type[EMITC_MAX_NAMES];
+    int n_td;
     Str meth[EMITC_MAX_NAMES];    /* 扫描期：被当作 `x.m()` 调用的方法名集合 */
     int n_meth;
     Str plain[EMITC_MAX_NAMES];   /* 扫描期：被当作 `f()` 调用的普通名集合 */
@@ -162,11 +191,48 @@ struct EmitC {
     int fr_self_ptr[EMITC_MAX_NAMES];
     int n_fr;
     int need_runtime;   /* 扫描期发现需要 c6rt（边界检查的切片下标/区间） */
+    int need_slice_rt;  /* 需要切片边界 helper */
+    int need_err;       /* 需要错误槽 helper（T!error/try/catch/err/iserr） */
+    int need_fstr;      /* 需要 f-string 格式化 helper */
     int rt_mode;        /* 解析后的 EMIT_RT_*（AUTO 在扫描末尾定案） */
     int rt_bounds;      /* 1=发边界检查（shared/inline 且未 --no-bounds） */
     int need_foreach;     /* 扫描期发现用了数组/切片 foreach（迭代器暂不支持） */
     int scope_mark;       /* 函数发射前 n_names 的水位线，返回时回退 */
     int in_function;      /* 1=正在发射函数体（局部名表才生效） */
+    /* defer/errdefer：活动清理栈与块作用域栈 */
+    EmClean cl[EMITC_MAX_CLEANUPS];
+    int n_cl;
+    int sc_base[EMITC_MAX_SCOPES];
+    int sc_loop[EMITC_MAX_SCOPES];
+    int sc_depth[EMITC_MAX_SCOPES];
+    int n_sc;
+    int lex_depth;
+    int loop_mark[EMITC_MAX_SCOPES];
+    int n_loop;
+    int stmt_direct;      /* 1=当前语句是块内直接子语句 */
+    /* 当前函数上下文：返回类型 / 可失败 / 函数体（goto 标签深度查表） */
+    AstType *cur_ret;
+    int cur_fallible;
+    AstStmt *cur_body;
+    /* 清理体发射上下文：iserr()/err() 按当前出口折叠 */
+    int in_cleanup;
+    int cleanup_err;
+    /* try/catch 表达式提升：当前语句内 AST 节点 -> 临时量编号 */
+    AstExpr *try_node[EMITC_MAX_TRY];
+    int try_temp[EMITC_MAX_TRY];
+    int n_try;
+    /* 简单 struct 泛型单态化：模板表与实例表（Vec@T -> struct Vec_int） */
+    AstDecl *gt_decl[EMITC_MAX_GEN];
+    int n_gt;
+    AstDecl *gi_decl[EMITC_MAX_GEN];
+    AstType *gi_type[EMITC_MAX_GEN];
+    AstType *gi_a[EMITC_MAX_GEN * EMITC_MAX_GENARGS];
+    int gi_nargs[EMITC_MAX_GEN];
+    int gi_suffix[EMITC_MAX_GEN];
+    int n_gi;
+    /* 当前正在实例化的模板形参/实参（类型替换用；其他时候为空） */
+    AstGenParam *gen_params;
+    AstGenArg *gen_args;
 };
 
 /* ---- 小工具：视图比较 ---- */
@@ -443,53 +509,128 @@ static void em_ident(EmitC *self, Str name)
         em_ch(self, '_');
 }
 
+/* 把类型渲染成稳定 tag 片段：i32、u64、f64、char、bool、struct_Point、
+ * ptr_i32、slice_i32、tuple_i32_i32 等（slice/tuple 结构名共用同一套）。 */
+static int em_gen_find(EmitC *self, AstType *t);
+static void em_gen_emit_name(EmitC *self, int idx);
+static void em_gen_request(EmitC *self, AstType *t);
+static void em_gen_tmpl_add(EmitC *self, AstDecl *d);
+
+/* 当前泛型实例化上下文里，把模板类型形参 T 替换成实参类型。 */
+static AstType *em_gparam_subst(EmitC *self, AstType *t)
+{
+    AstGenParam *gp = 0;
+    AstGenArg *ga = 0;
+
+    if (!self || !t || t->kind != AT_NAMED)
+        return 0;
+    if (!self->gen_params || !self->gen_args)
+        return 0;
+    gp = self->gen_params;
+    ga = self->gen_args;
+    while (gp && ga) {
+        if (!gp->is_value && em_str_eq(gp->name, t->name) && ga->is_type)
+            return ga->type;
+        gp = gp->next;
+        ga = ga->next;
+    }
+    return 0;
+}
+
+static void em_type_tag(EmitC *self, AstType *t)
+{
+    if (!self)
+        return;
+    if (!t) {
+        em_str(self, "unknown");
+        return;
+    }
+    if (t->kind == AT_NAMED) {
+        AstType *st = em_gparam_subst(self, t);
+
+        if (st && st != t) {
+            em_type_tag(self, st);
+            return;
+        }
+    }
+    switch (t->kind) {
+    case AT_VOID: em_str(self, "void"); return;
+    case AT_BOOL: em_str(self, "bool"); return;
+    case AT_CHAR: em_str(self, "char"); return;
+    case AT_INT:
+        if (t->flags & AST_TF_UNSIGNED)
+            em_ch(self, 'u');
+        else
+            em_ch(self, 'i');
+        em_i64(self, t->bits);
+        return;
+    case AT_FLOAT:
+        em_ch(self, 'f');
+        em_i64(self, t->bits);
+        return;
+    case AT_NAMED:
+        if (t->tag_kind == AST_TAG_STRUCT)
+            em_str(self, "struct_");
+        else if (t->tag_kind == AST_TAG_UNION)
+            em_str(self, "union_");
+        else if (t->tag_kind == AST_TAG_ENUM)
+            em_str(self, "enum_");
+        em_sv(self, t->name);
+        return;
+    case AT_PTR:
+        em_str(self, "ptr_");
+        em_type_tag(self, t->elem);
+        return;
+    case AT_SLICE:
+        em_str(self, "slice_");
+        em_type_tag(self, t->elem);
+        return;
+    case AT_ARRAY:
+        em_str(self, "arr_");
+        em_type_tag(self, t->elem);
+        return;
+    case AT_TUPLE: {
+        AstType *e = t->elems;
+
+        em_str(self, "tuple");
+        for (; e; e = e->next) {
+            em_ch(self, '_');
+            em_type_tag(self, e);
+        }
+        return;
+    }
+    case AT_GENERIC: {
+        int gi = em_gen_find(self, t);
+
+        if (gi >= 0) {
+            em_gen_emit_name(self, gi);
+            return;
+        }
+        em_sv(self, t->name);
+        return;
+    }
+    default:
+        em_str(self, "t");
+        em_i64(self, t->kind);
+        return;
+    }
+}
+
 /* 把类型渲染成 slice tag 后缀：c6_slice_int、c6_slice_struct_Point 等 */
 static void em_slice_tag(EmitC *self, AstType *elem)
 {
     if (!self)
         return;
     em_str(self, "c6_slice_");
-    if (!elem) {
-        em_str(self, "unknown");
+    em_type_tag(self, elem);
+}
+
+static void em_tuple_tag(EmitC *self, AstType *t)
+{
+    if (!self)
         return;
-    }
-    switch (elem->kind) {
-    case AT_VOID: em_str(self, "void"); return;
-    case AT_BOOL: em_str(self, "bool"); return;
-    case AT_CHAR: em_str(self, "char"); return;
-    case AT_INT:
-        if (elem->flags & AST_TF_UNSIGNED)
-            em_ch(self, 'u');
-        else
-            em_ch(self, 'i');
-        em_i64(self, elem->bits);
-        return;
-    case AT_FLOAT:
-        em_ch(self, 'f');
-        em_i64(self, elem->bits);
-        return;
-    case AT_NAMED:
-        if (elem->tag_kind == AST_TAG_STRUCT)
-            em_str(self, "struct_");
-        else if (elem->tag_kind == AST_TAG_UNION)
-            em_str(self, "union_");
-        else if (elem->tag_kind == AST_TAG_ENUM)
-            em_str(self, "enum_");
-        em_sv(self, elem->name);
-        return;
-    case AT_PTR:
-        em_str(self, "ptr_");
-        em_slice_tag(self, elem->elem);
-        return;
-    case AT_SLICE:
-        em_str(self, "slice_");
-        em_slice_tag(self, elem->elem);
-        return;
-    default:
-        em_str(self, "t");
-        em_i64(self, elem->kind);
-        return;
-    }
+    em_str(self, "c6_tuple_");
+    em_type_tag(self, t);
 }
 
 /* 结构比较：slice 定义去重用 */
@@ -523,9 +664,229 @@ static int em_type_same(AstType *a, AstType *b)
     case AT_ARRAY:
         return a->has_len == b->has_len && a->n_elem == b->n_elem
                && em_type_same(a->elem, b->elem);
+    case AT_TUPLE: {
+        AstType *x = a->elems;
+        AstType *y = b->elems;
+
+        for (; x && y; x = x->next, y = y->next)
+            if (!em_type_same(x, y))
+                return 0;
+        return x == 0 && y == 0;
+    }
     default:
         return 0;
     }
+}
+
+/* ---- 简单 struct 泛型单态化辅助 ---- */
+
+static void em_gen_buf_ch(char *buf, int cap, int *n, char c)
+{
+    if (*n < cap - 1) {
+        buf[*n] = c;
+        (*n)++;
+        buf[*n] = 0;
+    }
+}
+
+static void em_gen_buf_str(char *buf, int cap, int *n, const char *s)
+{
+    if (!s)
+        return;
+    while (*s)
+        em_gen_buf_ch(buf, cap, n, *s++);
+}
+
+static void em_gen_buf_num(char *buf, int cap, int *n, int v)
+{
+    char tmp[16] = { 0 };
+    int k = 0;
+
+    if (v <= 0) {
+        em_gen_buf_ch(buf, cap, n, '0');
+        return;
+    }
+    while (v > 0 && k < 16) {
+        tmp[k++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (k > 0)
+        em_gen_buf_ch(buf, cap, n, tmp[--k]);
+}
+
+/* 泛型实例名后缀：int/uint/char/double/ptr_...；不支持复杂类型返回 0 */
+static int em_gen_arg_tag(AstType *t, char *buf, int cap, int *n)
+{
+    int i = 0;
+
+    if (!t)
+        return 0;
+    switch (t->kind) {
+    case AT_VOID: em_gen_buf_str(buf, cap, n, "void"); return 1;
+    case AT_BOOL: em_gen_buf_str(buf, cap, n, "bool"); return 1;
+    case AT_CHAR: em_gen_buf_str(buf, cap, n, "char"); return 1;
+    case AT_INT:
+        if (t->bits == 32) {
+            if (t->flags & AST_TF_UNSIGNED)
+                em_gen_buf_str(buf, cap, n, "uint");
+            else
+                em_gen_buf_str(buf, cap, n, "int");
+        } else {
+            em_gen_buf_ch(buf, cap, n,
+                          (t->flags & AST_TF_UNSIGNED) ? 'u' : 'i');
+            em_gen_buf_num(buf, cap, n, t->bits);
+        }
+        return 1;
+    case AT_FLOAT:
+        if (t->bits == 64)
+            em_gen_buf_str(buf, cap, n, "double");
+        else if (t->bits == 32)
+            em_gen_buf_str(buf, cap, n, "float");
+        else {
+            em_gen_buf_ch(buf, cap, n, 'f');
+            em_gen_buf_num(buf, cap, n, t->bits);
+        }
+        return 1;
+    case AT_NAMED:
+        if (t->name.s.len <= 0)
+            return 0;
+        if (t->tag_kind == AST_TAG_STRUCT)
+            em_gen_buf_str(buf, cap, n, "struct_");
+        else if (t->tag_kind == AST_TAG_UNION)
+            em_gen_buf_str(buf, cap, n, "union_");
+        else if (t->tag_kind == AST_TAG_ENUM)
+            em_gen_buf_str(buf, cap, n, "enum_");
+        for (i = 0; i < t->name.s.len; i++)
+            em_gen_buf_ch(buf, cap, n, t->name.s.data[i]);
+        return 1;
+    case AT_PTR:
+        em_gen_buf_str(buf, cap, n, "ptr_");
+        return em_gen_arg_tag(t->elem, buf, cap, n);
+    case AT_ARRAY:
+        em_gen_buf_str(buf, cap, n, "arr_");
+        if (t->has_len && t->n_elem >= 0)
+            em_gen_buf_num(buf, cap, n, (int)t->n_elem);
+        em_gen_buf_ch(buf, cap, n, '_');
+        return em_gen_arg_tag(t->elem, buf, cap, n);
+    case AT_SLICE:
+        em_gen_buf_str(buf, cap, n, "slice_");
+        return em_gen_arg_tag(t->elem, buf, cap, n);
+    case AT_TUPLE: {
+        AstType *e = t->elems;
+
+        em_gen_buf_str(buf, cap, n, "tuple");
+        for (; e; e = e->next) {
+            em_gen_buf_ch(buf, cap, n, '_');
+            if (!em_gen_arg_tag(e, buf, cap, n))
+                return 0;
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+static int em_gen_name_buf(EmitC *self, int idx, char *buf, int cap)
+{
+    int n = 0;
+    int i = 0;
+    int k = 0;
+
+    if (!self || idx < 0 || idx >= self->n_gi)
+        return 0;
+    buf[0] = 0;
+    for (i = 0; i < self->gi_decl[idx]->name.s.len; i++)
+        em_gen_buf_ch(buf, cap, &n, self->gi_decl[idx]->name.s.data[i]);
+    em_gen_buf_ch(buf, cap, &n, '_');
+    for (k = 0; k < self->gi_nargs[idx]; k++) {
+        if (k > 0)
+            em_gen_buf_ch(buf, cap, &n, '_');
+        if (!em_gen_arg_tag(self->gi_a[idx * EMITC_MAX_GENARGS + k],
+                            buf, cap, &n))
+            return 0;
+    }
+    if (self->gi_suffix[idx] > 0) {
+        em_gen_buf_str(buf, cap, &n, "_g");
+        em_gen_buf_num(buf, cap, &n, self->gi_suffix[idx]);
+    }
+    return n;
+}
+
+static void em_gen_tmpl_add(EmitC *self, AstDecl *d)
+{
+    int i = 0;
+
+    if (!self || !d || !d->gparams)
+        return;
+    if (d->kind != AD_STRUCT && d->kind != AD_UNION)
+        return;
+    for (i = 0; i < self->n_gt; i++)
+        if (self->gt_decl[i] == d)
+            return;
+    if (self->n_gt < EMITC_MAX_GEN)
+        self->gt_decl[self->n_gt++] = d;
+}
+
+static AstDecl *em_gen_tmpl_find(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self)
+        return 0;
+    for (i = 0; i < self->n_gt; i++) {
+        if (em_str_eq(self->gt_decl[i]->name, name))
+            return self->gt_decl[i];
+    }
+    return 0;
+}
+
+static int em_gen_find(EmitC *self, AstType *t)
+{
+    AstDecl *tmpl = 0;
+    AstGenArg *g = 0;
+    int nargs = 0;
+    int i = 0;
+    int k = 0;
+
+    if (!self || !t || t->kind != AT_GENERIC)
+        return -1;
+    tmpl = em_gen_tmpl_find(self, t->name);
+    if (!tmpl)
+        return -1;
+    for (g = t->args; g; g = g->next) {
+        if (!g->is_type || !g->type)
+            return -1;
+        nargs++;
+    }
+    if (nargs <= 0 || nargs > EMITC_MAX_GENARGS)
+        return -1;
+    for (i = 0; i < self->n_gi; i++) {
+        if (self->gi_decl[i] != tmpl || self->gi_nargs[i] != nargs)
+            continue;
+        g = t->args;
+        k = 0;
+        while (g && k < nargs) {
+            if (!em_type_same(self->gi_a[i * EMITC_MAX_GENARGS + k], g->type))
+                break;
+            g = g->next;
+            k++;
+        }
+        if (k == nargs && !g)
+            return i;
+    }
+    return -1;
+}
+
+static void em_gen_emit_name(EmitC *self, int idx)
+{
+    char buf[192] = { 0 };
+    int n = em_gen_name_buf(self, idx, buf, (int)sizeof buf);
+
+    if (n > 0)
+        em_str(self, buf);
+    else
+        em_str(self, "c6_generic");
 }
 
 static void em_collect_slice(EmitC *self, AstType *elem)
@@ -539,6 +900,23 @@ static void em_collect_slice(EmitC *self, AstType *elem)
             return;
     if (self->n_slices < EMITC_MAX_SLICES)
         self->slices[self->n_slices++] = elem;
+}
+
+static void em_collect_tuple(EmitC *self, AstType *t)
+{
+    int i = 0;
+    AstType *e = 0;
+
+    if (!self || !t || t->kind != AT_TUPLE)
+        return;
+    for (e = t->elems; e; e = e->next)
+        if (e->kind == AT_TUPLE)
+            em_collect_tuple(self, e);
+    for (i = 0; i < self->n_tuples; i++)
+        if (em_type_same(self->tuples[i], t))
+            return;
+    if (self->n_tuples < EMITC_MAX_TUPLES)
+        self->tuples[self->n_tuples++] = t;
 }
 
 /* 声明/语句/表达式里的类型都可能出现 T[:]：预先扫一遍收集 slice 元素类型 */
@@ -598,6 +976,70 @@ static int em_name_in(Str *arr, int n, Str name)
     for (i = 0; i < n; i++)
         if (em_str_eq(arr[i], name))
             return 1;
+    return 0;
+}
+
+/* ---- struct/union/enum 与 typedef 登记（供成员/表达式类型推断） ---- */
+
+static void em_struct_add(EmitC *self, Str name, AstDecl *d)
+{
+    int i = 0;
+
+    if (!self || !d || name.s.len <= 0 || !name.s.data)
+        return;
+    for (i = 0; i < self->n_st; i++) {
+        if (em_str_eq(self->st_name[i], name)) {
+            self->st_decl[i] = d;
+            return;
+        }
+    }
+    if (self->n_st < EMITC_MAX_NAMES) {
+        self->st_name[self->n_st] = name;
+        self->st_decl[self->n_st] = d;
+        self->n_st++;
+    }
+}
+
+static AstDecl *em_struct_find(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return 0;
+    for (i = 0; i < self->n_st; i++)
+        if (em_str_eq(self->st_name[i], name))
+            return self->st_decl[i];
+    return 0;
+}
+
+static void em_typedef_add(EmitC *self, Str name, AstType *t)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return;
+    for (i = 0; i < self->n_td; i++) {
+        if (em_str_eq(self->td_name[i], name)) {
+            self->td_type[i] = t;
+            return;
+        }
+    }
+    if (self->n_td < EMITC_MAX_NAMES) {
+        self->td_name[self->n_td] = name;
+        self->td_type[self->n_td] = t;
+        self->n_td++;
+    }
+}
+
+static AstType *em_typedef_find(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return 0;
+    for (i = 0; i < self->n_td; i++)
+        if (em_str_eq(self->td_name[i], name))
+            return self->td_type[i];
     return 0;
 }
 
@@ -693,6 +1135,172 @@ static int em_simple(AstExpr *e)
            || e->kind == AE_BOOL || e->kind == AE_CHAR || e->kind == AE_STR;
 }
 
+/* ---- 表达式类型推断（供 f-string 选择 helper 与 tuple 成员访问） ---- */
+
+static AstType *em_expr_type(EmitC *self, AstExpr *e);
+
+static AstType *em_tuple_elem(AstType *t, i64 idx)
+{
+    AstType *x = 0;
+    i64 i = 0;
+
+    if (!t || t->kind != AT_TUPLE || idx < 0)
+        return 0;
+    for (x = t->elems; x; x = x->next, i++)
+        if (i == idx)
+            return x;
+    return 0;
+}
+
+static AstType *em_fields_type(AstField *f, Str name)
+{
+    for (; f; f = f->next)
+        if (em_str_eq(f->name, name))
+            return f->type;
+    return 0;
+}
+
+static AstType *em_struct_field_type(EmitC *self, AstType *t, Str name, int *is_ptr)
+{
+    AstDecl *d = 0;
+    AstType *x = 0;
+
+    *is_ptr = 0;
+    if (!self || !t)
+        return 0;
+    if (t->kind == AT_NAMED && t->tag_kind == AST_TAG_NONE) {
+        x = em_typedef_find(self, t->name);
+        if (x)
+            t = x;
+    }
+    if (t->kind == AT_NAMED && t->tag_kind == AST_TAG_ENUM) {
+        (void)is_ptr;
+        return 0;
+    }
+    if (t->kind == AT_PTR && t->elem) {
+        *is_ptr = 1;
+        t = t->elem;
+        if (t->kind == AT_NAMED && t->tag_kind == AST_TAG_NONE) {
+            x = em_typedef_find(self, t->name);
+            if (x)
+                t = x;
+        }
+    }
+    if (t->kind == AT_STRUCT || t->kind == AT_UNION)
+        return em_fields_type(t->fields, name);
+    if (t->kind == AT_NAMED) {
+        d = em_struct_find(self, t->name);
+        if (d)
+            return em_fields_type(d->fields, name);
+    }
+    return 0;
+}
+
+static AstType *em_expr_type(EmitC *self, AstExpr *e)
+{
+    AstType *t = 0;
+    AstType *x = 0;
+
+    if (!self || !e)
+        return 0;
+    if (e->kind == AE_CAST || e->kind == AE_COMPOUND_LIT)
+        return e->type;
+    if (e->kind == AE_TUPLE_LIT)
+        return e->type;
+    if (e->kind == AE_IDENT)
+        return em_name_lookup(self, e->name);
+    if (e->kind == AE_MEMBER) {
+        int is_ptr = 0;
+
+        t = em_expr_type(self, e->a);
+        if (t && t->kind == AT_TUPLE) {
+            Str nm = e->name;
+            /* __c6_t<N> 字段 */
+            if (nm.s.len > 6 && nm.s.data && nm.s.data[0] == '_') {
+                i64 idx = 0;
+                int i = 0;
+                int ok = 1;
+                if (nm.s.len >= 8 && nm.s.data[0] == '_' && nm.s.data[1] == '_'
+                    && nm.s.data[2] == 'c' && nm.s.data[3] == '6'
+                    && nm.s.data[4] == '_' && nm.s.data[5] == 't') {
+                    for (i = 6; i < nm.s.len; i++) {
+                        if (nm.s.data[i] < '0' || nm.s.data[i] > '9') {
+                            ok = 0;
+                            break;
+                        }
+                        idx = idx * 10 + (nm.s.data[i] - '0');
+                    }
+                    if (ok)
+                        return em_tuple_elem(t, idx);
+                }
+            }
+        }
+        if (t && t->kind == AT_SLICE) {
+            if (em_str_is(e->name, "len"))
+                return 0;
+            if (em_str_is(e->name, "data"))
+                return 0;
+        }
+        return em_struct_field_type(self, t, e->name, &is_ptr);
+    }
+    if (e->kind == AE_INDEX) {
+        t = em_expr_type(self, e->a);
+        if (!t)
+            return 0;
+        if (t->kind == AT_PTR || t->kind == AT_ARRAY || t->kind == AT_SLICE
+            || t->kind == AT_MANAGED || t->kind == AT_WEAK || t->kind == AT_OWN)
+            return t->elem;
+        if (t->kind == AT_TUPLE && e->b && e->b->kind == AE_INT)
+            return em_tuple_elem(t, e->b->ival);
+        return 0;
+    }
+    if (e->kind == AE_CALL) {
+        if (e->a && e->a->kind == AE_IDENT)
+            return em_name_lookup(self, e->a->name);
+        if (e->a && e->a->kind == AE_MEMBER)
+            return em_name_lookup(self, e->a->name);
+        return 0;
+    }
+    if (e->kind == AE_ASSIGN)
+        return em_expr_type(self, e->a);
+    if (e->kind == AE_COND) {
+        t = em_expr_type(self, e->b);
+        if (t)
+            return t;
+        return em_expr_type(self, e->c);
+    }
+    if (e->kind == AE_BINARY) {
+        t = em_expr_type(self, e->a);
+        if (t)
+            return t;
+        return em_expr_type(self, e->b);
+    }
+    if (e->kind == AE_UNARY) {
+        if (em_str_is(e->name, "@")) {
+            x = em_expr_type(self, e->a);
+            return x;
+        }
+        t = em_expr_type(self, e->a);
+        if (t && t->kind == AT_PTR && (e->op == AST_OP_DEREF || e->op == 0))
+            return t->elem;
+        return t;
+    }
+    if (e->kind == AE_TRY || e->kind == AE_CATCH)
+        return em_expr_type(self, e->a);
+    return 0;
+}
+
+static int em_const_index(AstExpr *e, i64 *out)
+{
+    if (!e || e->kind != AE_INT || e->ival < 0)
+        return 0;
+    if (out)
+        *out = e->ival;
+    return 1;
+}
+
+/* 表达式若求值为结构体（值或指针），返回其结构名并置 *is_ptr；否则空名 */
+
 /* 方法登记：顶层函数记录返回类型（供 slice 传播）；若首参为具名聚合接收者，
  * 且该函数名出现在点调用集合(meth)而未出现在普通调用(plain)，则登记 mangle。 */
 static void em_func_reg(EmitC *self, AstDecl *d)
@@ -772,6 +1380,14 @@ static void em_scan_type(EmitC *self, AstType *t)
 {
     if (!self || !t)
         return;
+    if (t->kind == AT_NAMED) {
+        AstType *st = em_gparam_subst(self, t);
+
+        if (st && st != t) {
+            em_scan_type(self, st);
+            return;
+        }
+    }
     switch (t->kind) {
     case AT_SLICE:
         em_scan_type(self, t->elem);
@@ -796,6 +1412,7 @@ static void em_scan_type(EmitC *self, AstType *t)
 
         for (; e; e = e->next)
             em_scan_type(self, e);
+        em_collect_tuple(self, t);
         return;
     }
     case AT_STRUCT:
@@ -814,6 +1431,7 @@ static void em_scan_type(EmitC *self, AstType *t)
             else
                 em_scan_expr(self, g->expr);
         }
+        em_gen_request(self, t);
         return;
     }
     case AT_TYPEOF:
@@ -825,6 +1443,91 @@ static void em_scan_type(EmitC *self, AstType *t)
     }
 }
 
+static int em_gen_name_exists(EmitC *self, const char *buf, int n)
+{
+    int i = 0;
+    int j = 0;
+
+    if (!self || !buf || n <= 0)
+        return 0;
+    for (i = 0; i < self->n_st; i++) {
+        if (self->st_name[i].s.len != n)
+            continue;
+        for (j = 0; j < n; j++)
+            if (self->st_name[i].s.data[j] != buf[j])
+                break;
+        if (j == n)
+            return 1;
+    }
+    return 0;
+}
+
+static void em_gen_request(EmitC *self, AstType *t)
+{
+    AstDecl *tmpl = 0;
+    AstGenArg *g = 0;
+    AstField *f = 0;
+    AstGenParam *oldp = 0;
+    AstGenArg *olda = 0;
+    int nargs = 0;
+    int i = 0;
+    int idx = 0;
+    int n = 0;
+    char buf[192] = { 0 };
+
+    if (!self || !t || t->kind != AT_GENERIC)
+        return;
+    tmpl = em_gen_tmpl_find(self, t->name);
+    if (!tmpl)
+        return;
+    if (tmpl->kind != AD_STRUCT && tmpl->kind != AD_UNION)
+        return;
+    if (em_gen_find(self, t) >= 0)
+        return;
+    for (g = t->args; g; g = g->next) {
+        if (!g->is_type || !g->type)
+            return;
+        nargs++;
+    }
+    if (nargs <= 0 || nargs > EMITC_MAX_GENARGS)
+        return;
+    if (self->n_gi >= EMITC_MAX_GEN)
+        return;
+    g = t->args;
+    for (i = 0; i < nargs; i++, g = g->next) {
+        int dummy = 0;
+
+        if (!em_gen_arg_tag(g->type, buf, (int)sizeof buf, &dummy))
+            return;
+    }
+    idx = self->n_gi;
+    self->gi_decl[idx] = tmpl;
+    self->gi_type[idx] = t;
+    self->gi_nargs[idx] = nargs;
+    self->gi_suffix[idx] = 0;
+    g = t->args;
+    for (i = 0; i < nargs; i++, g = g->next)
+        self->gi_a[idx * EMITC_MAX_GENARGS + i] = g->type;
+    self->n_gi++;
+    n = em_gen_name_buf(self, idx, buf, (int)sizeof buf);
+    while (n > 0 && em_gen_name_exists(self, buf, n)
+           && self->gi_suffix[idx] < 100) {
+        self->gi_suffix[idx]++;
+        n = em_gen_name_buf(self, idx, buf, (int)sizeof buf);
+    }
+    /* 模板字段里的 slice/tuple/嵌套泛型也要扫描到 */
+    oldp = self->gen_params;
+    olda = self->gen_args;
+    self->gen_params = tmpl->gparams;
+    self->gen_args = t->args;
+    for (f = tmpl->fields; f; f = f->next) {
+        em_scan_type(self, f->type);
+        em_scan_expr(self, f->width);
+    }
+    self->gen_params = oldp;
+    self->gen_args = olda;
+}
+
 static void em_scan_expr(EmitC *self, AstExpr *e)
 {
     AstFStrPart *p = 0;
@@ -833,6 +1536,11 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
         return;
     if (e->kind == AE_SLICE) {
         self->need_runtime = 1;   /* a[lo:hi] 需要 c6rt 区间 helper */
+    } else if (e->kind == AE_FSTRING) {
+        self->need_fstr = 1;
+    } else if (e->kind == AE_TRY || e->kind == AE_CATCH
+               || e->kind == AE_ISERR || e->kind == AE_ERR) {
+        self->need_err = 1;
     } else if (e->kind == AE_CALL && e->a) {
         if (e->a->kind == AE_MEMBER)
             em_name_set_add(self->meth, &self->n_meth, e->a->name);
@@ -857,6 +1565,10 @@ static void em_scan_stmt(EmitC *self, AstStmt *s)
 
     if (!self || !s)
         return;
+    if (s->kind == AS_TRY || s->kind == AS_ERR)
+        self->need_err = 1;
+    if (s->kind == AS_DEFER || s->kind == AS_ERRDEFER)
+        self->need_err = 1;
     em_scan_type(self, s->type);
     em_scan_expr(self, s->expr);
     em_scan_expr(self, s->expr2);
@@ -874,6 +1586,11 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
 {
     if (!self || !d)
         return;
+    if ((d->kind == AD_STRUCT || d->kind == AD_UNION || d->kind == AD_ENUM)
+        && d->name.s.len > 0)
+        em_struct_add(self, d->name, d);
+    if (d->kind == AD_TYPEDEF && d->name.s.len > 0)
+        em_typedef_add(self, d->name, d->type);
     em_scan_type(self, d->type);
     em_scan_expr(self, d->init);
     em_scan_stmt(self, d->body);
@@ -890,6 +1607,8 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
 
     if (!self || !u)
         return;
+    for (d = u->decls; d; d = d->next)
+        em_gen_tmpl_add(self, d);
     for (d = u->decls; d; d = d->next) {
         if (d->kind == AD_FUNC)
             em_func_reg(self, d);
@@ -899,15 +1618,19 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     em_scan_decl(self, u->decls);
     /* 扫描完（n_slices 定型）后再定 runtime 模式 */
     self->rt_mode = self->opts.runtime_mode;
+    self->need_slice_rt = (self->n_slices > 0);
     if (self->rt_mode == EMIT_RT_AUTO) {
-        if (self->n_slices <= 0)
+        if (self->n_slices <= 0 && !self->need_err && !self->need_fstr)
             self->rt_mode = EMIT_RT_NONE;
         else
             self->rt_mode = self->opts.single_file ? EMIT_RT_INLINE : EMIT_RT_SHARED;
     }
     self->rt_bounds = (self->rt_mode == EMIT_RT_SHARED || self->rt_mode == EMIT_RT_INLINE)
                       && !self->opts.no_bounds;
-    self->need_runtime = self->rt_bounds && self->n_slices > 0;
+    self->need_slice_rt = self->rt_bounds && self->n_slices > 0;
+    self->need_runtime = (self->need_slice_rt || self->need_err || self->need_fstr)
+                         && (self->rt_mode == EMIT_RT_SHARED
+                             || self->rt_mode == EMIT_RT_INLINE);
 }
 
 /* ---- 前向声明 ---- */
@@ -917,6 +1640,8 @@ static void em_type_name(EmitC *self, AstType *t);
 static void em_expr(EmitC *self, AstExpr *e);
 static void em_stmt(EmitC *self, AstStmt *s);
 static void em_top_decl(EmitC *self, AstDecl *d);
+static int em_has_try(AstExpr *e);
+static void em_hoist_expr(EmitC *self, AstExpr *e);
 
 /* ---- 类型与声明符 ---- */
 
@@ -1057,6 +1782,14 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         em_name_tail(self, name);
         return;
     }
+    if (t->kind == AT_NAMED) {
+        AstType *st = em_gparam_subst(self, t);
+
+        if (st && st != t) {
+            em_type_decl(self, st, name);
+            return;
+        }
+    }
     switch (t->kind) {
     case AT_VOID:
         em_str(self, "void");
@@ -1175,14 +1908,29 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         if (name.s.len > 0)
             em_ident(self, name);
         return;
-    case AT_GENERIC:
+    case AT_GENERIC: {
+        int gi = em_gen_find(self, t);
+
+        if (gi >= 0) {
+            em_quals(self, t->flags);
+            if (self->gi_decl[gi]->kind == AD_UNION)
+                em_str(self, "union ");
+            else
+                em_str(self, "struct ");
+            em_gen_emit_name(self, gi);
+            em_name_tail(self, name);
+            return;
+        }
         em_todo(self, "AT_GENERIC", t->line);
         em_str(self, " int");
         em_name_tail(self, name);
         return;
+    }
     case AT_TUPLE:
-        em_todo(self, "AT_TUPLE", t->line);
-        em_str(self, " int");
+        em_quals(self, t->flags);
+        em_collect_tuple(self, t);
+        em_str(self, "struct ");
+        em_tuple_tag(self, t);
         em_name_tail(self, name);
         return;
     case AT_CLOSURE:
@@ -1244,6 +1992,28 @@ static void em_params(EmitC *self, AstParam *p, int variadic)
 
 /* ---- 表达式：字面量与转义 ---- */
 
+static void em_esc_byte(EmitC *self, unsigned char c)
+{
+    if (c == '"' || c == '\\') {
+        em_ch(self, '\\');
+        em_ch(self, (char)c);
+    } else if (c == '\n') {
+        em_str(self, "\\n");
+    } else if (c == '\r') {
+        em_str(self, "\\r");
+    } else if (c == '\t') {
+        em_str(self, "\\t");
+    } else if (c >= 32 && c < 127) {
+        em_ch(self, (char)c);
+    } else {
+        em_ch(self, '\\');
+        em_ch(self, (char)('0' + ((c >> 6) & 7)));
+        em_ch(self, (char)('0' + ((c >> 3) & 7)));
+        em_ch(self, (char)('0' + (c & 7)));
+    }
+}
+
+/* 词法保留源码转义写法（\"、\\、\n、\xHH、\NNN），这里解码后再规范转义。 */
 static void em_esc_str(EmitC *self, Str body)
 {
     int i = 0;
@@ -1253,23 +2023,70 @@ static void em_esc_str(EmitC *self, Str body)
     for (i = 0; i < body.s.len; i++) {
         unsigned char c = (unsigned char)body.s.data[i];
 
-        if (c == '"' || c == '\\') {
-            em_ch(self, '\\');
-            em_ch(self, (char)c);
-        } else if (c == '\n') {
-            em_str(self, "\\n");
-        } else if (c == '\r') {
-            em_str(self, "\\r");
-        } else if (c == '\t') {
-            em_str(self, "\\t");
-        } else if (c >= 32 && c < 127) {
-            em_ch(self, (char)c);
-        } else {
-            em_ch(self, '\\');
-            em_ch(self, (char)('0' + ((c >> 6) & 7)));
-            em_ch(self, (char)('0' + ((c >> 3) & 7)));
-            em_ch(self, (char)('0' + (c & 7)));
+        if (c == '\\' && i + 1 < body.s.len) {
+            unsigned char n = (unsigned char)body.s.data[i + 1];
+            unsigned char v = 0;
+
+            if (n == 'n') { em_esc_byte(self, '\n'); i++; continue; }
+            if (n == 'r') { em_esc_byte(self, '\r'); i++; continue; }
+            if (n == 't') { em_esc_byte(self, '\t'); i++; continue; }
+            if (n == 'a') { em_esc_byte(self, '\a'); i++; continue; }
+            if (n == 'b') { em_esc_byte(self, '\b'); i++; continue; }
+            if (n == 'f') { em_esc_byte(self, '\f'); i++; continue; }
+            if (n == 'v') { em_esc_byte(self, '\v'); i++; continue; }
+            if (n == '\\' || n == '"' || n == '\'' || n == '?') {
+                em_esc_byte(self, n);
+                i++;
+                continue;
+            }
+            if (n == 'x' && i + 3 < body.s.len) {
+                int k = i + 2;
+                int nd = 0;
+
+                while (k < body.s.len && nd < 2) {
+                    unsigned char h = (unsigned char)body.s.data[k];
+                    int d = -1;
+
+                    if (h >= '0' && h <= '9')
+                        d = h - '0';
+                    else if (h >= 'a' && h <= 'f')
+                        d = h - 'a' + 10;
+                    else if (h >= 'A' && h <= 'F')
+                        d = h - 'A' + 10;
+                    if (d < 0)
+                        break;
+                    v = (unsigned char)(v * 16 + d);
+                    k++;
+                    nd++;
+                }
+                if (nd > 0) {
+                    em_esc_byte(self, v);
+                    i = k - 1;
+                    continue;
+                }
+            }
+            if (n >= '0' && n <= '7') {
+                int k = i + 1;
+                int nd = 0;
+
+                v = 0;
+                while (k < body.s.len && nd < 3) {
+                    unsigned char h = (unsigned char)body.s.data[k];
+
+                    if (h < '0' || h > '7')
+                        break;
+                    v = (unsigned char)(v * 8 + (h - '0'));
+                    k++;
+                    nd++;
+                }
+                em_esc_byte(self, v);
+                i = k - 1;
+                continue;
+            }
+            em_esc_byte(self, c);
+            continue;
         }
+        em_esc_byte(self, c);
     }
 }
 
@@ -1590,6 +2407,368 @@ static void em_args_typed(EmitC *self, AstExpr *args, AstParam *param)
     }
 }
 
+/* 元组初始化列表：按元组元素类型递归发 `{ ... }`（嵌套元组用嵌套花括号） */
+static void em_init_braces_typed(EmitC *self, AstExpr *args, AstType *t)
+{
+    AstExpr *a = 0;
+    AstType *el = (t && t->kind == AT_TUPLE) ? t->elems : 0;
+    int first = 1;
+
+    if (!args) {
+        em_str(self, "{ 0 }");
+        return;
+    }
+    em_str(self, "{ ");
+    for (a = args; a; a = a->next) {
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        if (el && el->kind == AT_TUPLE && a->kind == AE_INIT_LIST)
+            em_init_braces_typed(self, a->args, el);
+        else
+            em_expr(self, a);
+        if (el)
+            el = el->next;
+    }
+    em_str(self, " }");
+}
+
+static void em_tuple_compound(EmitC *self, AstType *t, AstExpr *args)
+{
+    if (!t || t->kind != AT_TUPLE) {
+        em_todo(self, "AE_TUPLE_LIT without tuple type", 0);
+        em_str(self, " 0");
+        return;
+    }
+    em_collect_tuple(self, t);
+    em_str(self, "(struct ");
+    em_tuple_tag(self, t);
+    em_str(self, ")");
+    em_init_braces_typed(self, args, t);
+}
+
+/* 把 f-string 原始文本片段解码成 C 字符串字面量：处理转义与 {{ / }}。 */
+static void em_esc_byte(EmitC *self, int c)
+{
+    unsigned char u = (unsigned char)c;
+
+    if (u == '"' || u == '\\') {
+        em_ch(self, '\\');
+        em_ch(self, (char)u);
+    } else if (u == '\n') {
+        em_str(self, "\\n");
+    } else if (u == '\r') {
+        em_str(self, "\\r");
+    } else if (u == '\t') {
+        em_str(self, "\\t");
+    } else if (u >= 32 && u < 127) {
+        em_ch(self, (char)u);
+    } else {
+        em_ch(self, '\\');
+        em_ch(self, (char)('0' + ((u >> 6) & 7)));
+        em_ch(self, (char)('0' + ((u >> 3) & 7)));
+        em_ch(self, (char)('0' + (u & 7)));
+    }
+}
+
+static int em_hex_digit(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static void em_fstr_text_lit(EmitC *self, Str raw)
+{
+    int i = 0;
+
+    em_ch(self, '"');
+    while (raw.s.data && i < raw.s.len) {
+        unsigned char c = (unsigned char)raw.s.data[i];
+
+        if (c == '\\' && i + 1 < raw.s.len) {
+            char d = raw.s.data[i + 1];
+            i += 2;
+            if (d == 'n') {
+                em_str(self, "\\n");
+            } else if (d == 'r') {
+                em_str(self, "\\r");
+            } else if (d == 't') {
+                em_str(self, "\\t");
+            } else if (d == 'a') {
+                em_str(self, "\\a");
+            } else if (d == 'b') {
+                em_str(self, "\\b");
+            } else if (d == 'f') {
+                em_str(self, "\\f");
+            } else if (d == 'v') {
+                em_str(self, "\\v");
+            } else if (d == '\\' || d == '"' || d == '\'') {
+                em_esc_byte(self, (int)(unsigned char)d);
+            } else if (d == 'x') {
+                int v = 0;
+                int any = 0;
+                while (i < raw.s.len && em_hex_digit((unsigned char)raw.s.data[i]) >= 0) {
+                    v = v * 16 + em_hex_digit((unsigned char)raw.s.data[i]);
+                    any = 1;
+                    i++;
+                }
+                if (any)
+                    em_esc_byte(self, v & 255);
+                else
+                    em_esc_byte(self, 'x');
+            } else if (d >= '0' && d <= '7') {
+                int v = d - '0';
+                int n = 1;
+                while (n < 3 && i < raw.s.len && raw.s.data[i] >= '0'
+                       && raw.s.data[i] <= '7') {
+                    v = v * 8 + (raw.s.data[i] - '0');
+                    i++;
+                    n++;
+                }
+                em_esc_byte(self, v & 255);
+            } else {
+                em_esc_byte(self, (int)(unsigned char)d);
+            }
+            continue;
+        }
+        if (c == '{' && i + 1 < raw.s.len && raw.s.data[i + 1] == '{') {
+            em_esc_byte(self, '{');
+            i += 2;
+            continue;
+        }
+        if (c == '}' && i + 1 < raw.s.len && raw.s.data[i + 1] == '}') {
+            em_esc_byte(self, '}');
+            i += 2;
+            continue;
+        }
+        em_esc_byte(self, (int)c);
+        i++;
+    }
+    em_ch(self, '"');
+}
+
+static void em_fmt_spec(EmitC *self, Str spec)
+{
+    if (!spec.s.data || spec.s.len <= 0) {
+        em_ch(self, '0');
+        return;
+    }
+    em_ch(self, '"');
+    em_esc_str(self, spec);
+    em_ch(self, '"');
+}
+
+static void em_fmt_arg(EmitC *self, AstExpr *e)
+{
+    em_ch(self, '(');
+    em_expr(self, e);
+    em_ch(self, ')');
+}
+
+/* 按插值表达式类型选 c6_fmt_* helper；每个表达式只求值一次。 */
+static void em_fmt_expr(EmitC *self, AstExpr *e, Str spec)
+{
+    AstType *t = 0;
+    AstType *x = 0;
+
+    if (!e) {
+        em_str(self, "c6_fmt_text(\"\")");
+        return;
+    }
+    if (e->kind == AE_FSTRING || e->kind == AE_STR) {
+        em_str(self, "c6_fmt_str((const char *)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    if (e->kind == AE_BOOL) {
+        em_str(self, "c6_fmt_bool((int)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    if (e->kind == AE_CHAR) {
+        em_str(self, "c6_fmt_int((long long)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    if (e->kind == AE_INT) {
+        if (e->flags & AST_TF_UNSIGNED) {
+            em_str(self, "c6_fmt_uint((unsigned long long)");
+            em_fmt_arg(self, e);
+            em_str(self, ", ");
+            em_fmt_spec(self, spec);
+            em_ch(self, ')');
+        } else {
+            em_str(self, "c6_fmt_int((long long)");
+            em_fmt_arg(self, e);
+            em_str(self, ", ");
+            em_fmt_spec(self, spec);
+            em_ch(self, ')');
+        }
+        return;
+    }
+    if (e->kind == AE_FLOAT) {
+        em_str(self, "c6_fmt_dbl((double)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    t = em_expr_type(self, e);
+    if (t && t->kind == AT_NAMED && t->tag_kind == AST_TAG_NONE) {
+        x = em_typedef_find(self, t->name);
+        if (x)
+            t = x;
+    }
+    if (!t) {
+        em_todo(self, "fstring expr type unknown", e->line);
+        em_str(self, "c6_fmt_int((long long)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    if (t->kind == AT_BOOL) {
+        em_str(self, "c6_fmt_bool((int)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    if (t->kind == AT_CHAR) {
+        em_str(self, "c6_fmt_char((int)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    if (t->kind == AT_INT) {
+        if (t->flags & AST_TF_UNSIGNED) {
+            em_str(self, "c6_fmt_uint((unsigned long long)");
+            em_fmt_arg(self, e);
+            em_str(self, ", ");
+            em_fmt_spec(self, spec);
+            em_ch(self, ')');
+        } else {
+            em_str(self, "c6_fmt_int((long long)");
+            em_fmt_arg(self, e);
+            em_str(self, ", ");
+            em_fmt_spec(self, spec);
+            em_ch(self, ')');
+        }
+        return;
+    }
+    if (t->kind == AT_FLOAT) {
+        em_str(self, "c6_fmt_dbl((double)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    if (t->kind == AT_PTR || t->kind == AT_MANAGED || t->kind == AT_WEAK
+        || t->kind == AT_OWN || t->kind == AT_SHARED) {
+        if (t->elem && t->elem->kind == AT_CHAR) {
+            em_str(self, "c6_fmt_str((const char *)");
+            em_fmt_arg(self, e);
+            em_str(self, ", ");
+            em_fmt_spec(self, spec);
+            em_ch(self, ')');
+        } else {
+            em_str(self, "c6_fmt_ptr((const void *)");
+            em_fmt_arg(self, e);
+            em_str(self, ", ");
+            em_fmt_spec(self, spec);
+            em_ch(self, ')');
+        }
+        return;
+    }
+    if (t->kind == AT_ARRAY && t->elem && t->elem->kind == AT_CHAR) {
+        em_str(self, "c6_fmt_str((const char *)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    if (t->kind == AT_SLICE && t->elem && t->elem->kind == AT_CHAR) {
+        if (!em_simple(e))
+            em_todo(self, "fstring slice expr (needs simple base)", e->line);
+        em_str(self, "c6_fmt_slice((const char *)");
+        em_fmt_arg(self, e);
+        em_str(self, ".data, (size_t)");
+        em_fmt_arg(self, e);
+        em_str(self, ".len, ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    if (t->kind == AT_NAMED && t->tag_kind == AST_TAG_ENUM) {
+        em_str(self, "c6_fmt_int((long long)");
+        em_fmt_arg(self, e);
+        em_str(self, ", ");
+        em_fmt_spec(self, spec);
+        em_ch(self, ')');
+        return;
+    }
+    em_todo(self, "fstring expr type unsupported", e->line);
+    em_str(self, "c6_fmt_int((long long)");
+    em_fmt_arg(self, e);
+    em_str(self, ", ");
+    em_fmt_spec(self, spec);
+    em_ch(self, ')');
+}
+
+static int em_try_find(EmitC *self, AstExpr *e)
+{
+    int i = 0;
+
+    if (!self || !e)
+        return -1;
+    for (i = 0; i < self->n_try; i++)
+        if (self->try_node[i] == e)
+            return i;
+    return -1;
+}
+
+static void em_fstring_emit(EmitC *self, AstExpr *e, const char *endfn)
+{
+    AstFStrPart *p = 0;
+
+    em_ch(self, '(');
+    em_str(self, "c6_fmt_begin()");
+    for (p = e->parts; p; p = p->next) {
+        if (p->kind == AST_FS_TEXT) {
+            em_str(self, ", c6_fmt_text(");
+            em_fstr_text_lit(self, p->text);
+            em_ch(self, ')');
+        } else if (p->kind == AST_FS_EXPR) {
+            em_str(self, ", ");
+            em_fmt_expr(self, p->expr, p->spec);
+        }
+    }
+    em_str(self, ", ");
+    em_str(self, endfn);
+    em_ch(self, ')');
+}
+
 static void em_expr(EmitC *self, AstExpr *e)
 {
     int prec = 0;
@@ -1637,6 +2816,31 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_ident(self, e->name);
         return;
     case AE_INDEX:
+        /* 元组下标：t[0] -> t.__c6_t0（要求常量下标） */
+        {
+            AstType *bt = em_expr_type(self, e->a);
+
+            if (bt && bt->kind == AT_TUPLE) {
+                i64 idx = 0;
+
+                if (!em_const_index(e->b, &idx) || !em_tuple_elem(bt, idx)) {
+                    em_todo(self, "tuple index (needs constant in range)", e->line);
+                    em_str(self, " 0");
+                    return;
+                }
+                em_collect_tuple(self, bt);
+                if (e->a && e->a->kind == AE_TUPLE_LIT) {
+                    em_ch(self, '(');
+                    em_expr(self, e->a);
+                    em_ch(self, ')');
+                } else {
+                    em_sub(self, e->a, EP_POSTFIX);
+                }
+                em_str(self, ".__c6_t");
+                em_i64(self, idx);
+                return;
+            }
+        }
         /* 切片下标：base.data[c6_slice_at(base.len, idx)]（默认边界检查） */
         if (em_slice_elem(self, e->a)) {
             em_sub(self, e->a, EP_POSTFIX);
@@ -1700,6 +2904,14 @@ static void em_expr(EmitC *self, AstExpr *e)
         return;
     }
     case AE_UNARY:
+        if (e->op == AST_OP_NONE && em_str_is(e->name, "@")) {
+            /* @f"..."：托管字符串，拷贝到独立缓冲，避免后续格式化覆盖。 */
+            if (e->a && e->a->kind == AE_FSTRING)
+                em_fstring_emit(self, e->a, "c6_fmt_end_dup()");
+            else
+                em_expr(self, e->a);
+            return;
+        }
         if (e->op != AST_OP_POS && e->op != AST_OP_NEG
             && e->op != AST_OP_NOT && e->op != AST_OP_BNOT
             && e->op != AST_OP_ADDR && e->op != AST_OP_DEREF
@@ -1732,13 +2944,20 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_ch(self, ' ');
         em_sub_op(self, e->b, e->op, prec + 1);
         return;
-    case AE_ASSIGN:
+    case AE_ASSIGN: {
+        AstType *lt = em_expr_type(self, e->a);
+
         em_sub(self, e->a, EP_UNARY);
         em_ch(self, ' ');
         em_op_str(self, e->op ? e->op : AST_OP_ASSIGN);
         em_ch(self, ' ');
+        if (lt && lt->kind == AT_TUPLE && e->b && e->b->kind == AE_INIT_LIST) {
+            em_tuple_compound(self, lt, e->b->args);
+            return;
+        }
         em_sub(self, e->b, EP_ASSIGN);
         return;
+    }
     case AE_COND:
         em_sub(self, e->a, EP_OROR);
         em_str(self, " ? ");
@@ -1806,10 +3025,10 @@ static void em_expr(EmitC *self, AstExpr *e)
         else
             em_str(self, "?");
         return;
-    case AE_FSTRING:
-        em_todo(self, "AE_FSTRING", e->line);
-        em_str(self, " \"\"");
+    case AE_FSTRING: {
+        em_fstring_emit(self, e, "c6_fmt_end()");
         return;
+    }
     case AE_SLICE: {
         /* a[lo:hi]（lo/hi 可空=0/len）降级为切片字面量：
          *   { <data> + lo, c6_slice_span(<len>, lo, hi) }。
@@ -1889,23 +3108,36 @@ static void em_expr(EmitC *self, AstExpr *e)
         return;
     }
     case AE_TRY:
-        em_todo(self, "AE_TRY", e->line);
+    case AE_CATCH: {
+        int ti = em_try_find(self, e);
+
+        if (ti >= 0) {
+            if (self->try_temp[ti] >= 0) {
+                em_str(self, "c6_try");
+                em_i64(self, self->try_temp[ti]);
+            } else {
+                em_str(self, "((void)0)");
+            }
+            return;
+        }
+        em_todo(self, e->kind == AE_TRY ? "AE_TRY (unsupported position)"
+                                        : "AE_CATCH (unsupported position)", e->line);
         em_str(self, " 0");
         return;
-    case AE_CATCH:
-        em_todo(self, "AE_CATCH", e->line);
-        em_str(self, " 0");
-        return;
+    }
     case AE_AWAIT:
         em_todo(self, "AE_AWAIT", e->line);
         em_str(self, " 0");
         return;
     case AE_ISERR:
-        em_todo(self, "AE_ISERR", e->line);
-        em_str(self, " 0");
+        em_str(self, "c6_err_iserr()");
         return;
     case AE_ERR:
-        em_todo(self, "AE_ERR", e->line);
+        if (!e->args) {
+            em_str(self, "c6_err_peek()");
+            return;
+        }
+        em_todo(self, "AE_ERR (use return err)", e->line);
         em_str(self, " 0");
         return;
     case AE_FN_LIT:
@@ -1913,8 +3145,12 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_str(self, " 0");
         return;
     case AE_TUPLE_LIT:
-        em_todo(self, "AE_TUPLE_LIT", e->line);
-        em_str(self, " 0");
+        if (!e->type || e->type->kind != AT_TUPLE) {
+            em_todo(self, "AE_TUPLE_LIT without tuple type", e->line);
+            em_str(self, " 0");
+            return;
+        }
+        em_tuple_compound(self, e->type, e->args);
         return;
     case AE_STMT_EXPR:
         em_todo(self, "AE_STMT_EXPR", e->line);
@@ -1956,20 +3192,271 @@ static void em_stmt_marker(EmitC *self, AstStmt *s)
     em_str(self, "\"\n");
 }
 
+/* ---- defer/errdefer 清理与错误传播辅助 ---- */
+
+static void em_emit_cleanup_body(EmitC *self, AstStmt *body, int fold_err)
+{
+    int old_in = self->in_cleanup;
+    int old_err = self->cleanup_err;
+
+    self->in_cleanup = 1;
+    self->cleanup_err = fold_err;
+    if (body)
+        em_stmt(self, body);
+    self->in_cleanup = old_in;
+    self->cleanup_err = old_err;
+}
+
+/* 展开 [0, from) 中 scope >= min_scope 的清理项（逆序）。
+ * include_err=1 时包含 errdefer；fold_err 是清理体里 iserr() 的折叠值。 */
+static void em_run_cleanups_range(EmitC *self, int from, int min_scope,
+                                  int include_err, int fold_err)
+{
+    int i = 0;
+
+    if (!self)
+        return;
+    if (from > self->n_cl)
+        from = self->n_cl;
+    for (i = from - 1; i >= 0; i--) {
+        if (self->cl[i].scope < min_scope)
+            continue;
+        if (self->cl[i].is_err && !include_err)
+            continue;
+        em_emit_cleanup_body(self, self->cl[i].body, fold_err);
+    }
+}
+
+static void em_run_cleanups_all(EmitC *self, int include_err, int fold_err)
+{
+    em_run_cleanups_range(self, self->n_cl, 0, include_err, fold_err);
+}
+
+static void em_run_cleanups_loop(EmitC *self, int fold_err)
+{
+    int min_scope = 0;
+
+    if (self->n_loop > 0)
+        min_scope = self->loop_mark[self->n_loop - 1];
+    em_run_cleanups_range(self, self->n_cl, min_scope, 0, fold_err);
+}
+
+static void em_run_cleanups_goto(EmitC *self, int target_depth)
+{
+    int i = 0;
+
+    for (i = self->n_cl - 1; i >= 0; i--) {
+        if (self->cl[i].is_err)
+            continue;
+        if (self->cl[i].scope < 0 || self->cl[i].scope >= self->n_sc)
+            continue;
+        if (self->sc_depth[self->cl[i].scope] <= target_depth)
+            continue;
+        em_emit_cleanup_body(self, self->cl[i].body, 0);
+    }
+}
+
+static void em_push_scope(EmitC *self)
+{
+    if (!self)
+        return;
+    if (self->n_sc < EMITC_MAX_SCOPES) {
+        self->sc_base[self->n_sc] = self->n_cl;
+        self->sc_loop[self->n_sc] = 0;
+        self->sc_depth[self->n_sc] = self->lex_depth;
+        self->n_sc++;
+    }
+    self->lex_depth++;
+}
+
+static void em_pop_scope(EmitC *self)
+{
+    int idx = 0;
+    int base = 0;
+
+    if (!self)
+        return;
+    if (self->n_sc > 0) {
+        idx = self->n_sc - 1;
+        base = self->sc_base[idx];
+        em_run_cleanups_range(self, self->n_cl, idx, 0, 0);
+        self->n_cl = base;
+        self->n_sc--;
+    }
+    if (self->lex_depth > 0)
+        self->lex_depth--;
+}
+
+/* 错误路径的返回哨兵：整数 -1，浮点/指针/聚合全零，void 直接 return。 */
+static void em_return_sentinel(EmitC *self)
+{
+    AstType *t = self->cur_ret;
+
+    em_indent(self);
+    em_str(self, "return");
+    if (t && t->kind != AT_VOID) {
+        em_ch(self, ' ');
+        if (t->kind == AT_FLOAT) {
+            em_str(self, "0");
+        } else if (t->kind == AT_INT || t->kind == AT_BOOL || t->kind == AT_CHAR) {
+            em_str(self, "-1");
+        } else if (t->kind == AT_NAMED && t->tag_kind == AST_TAG_ENUM) {
+            em_str(self, "-1");
+        } else if (t->kind == AT_TUPLE) {
+            em_collect_tuple(self, t);
+            em_str(self, "(struct ");
+            em_tuple_tag(self, t);
+            em_str(self, "){ 0 }");
+        } else if (t->kind == AT_NAMED
+                   && (t->tag_kind == AST_TAG_STRUCT || t->tag_kind == AST_TAG_UNION)) {
+            em_str(self, t->tag_kind == AST_TAG_UNION ? "(union " : "(struct ");
+            em_ident(self, t->name);
+            em_str(self, "){ 0 }");
+        } else if (t->kind == AT_STRUCT || t->kind == AT_UNION) {
+            em_ch(self, '(');
+            em_type_name(self, t);
+            em_str(self, "){ 0 }");
+        } else {
+            em_str(self, "0");
+        }
+    }
+    em_str(self, ";\n");
+}
+
+/* 查找 goto 标签所在块的词法深度（函数体直接子语句深度 0，嵌套块 +1）。 */
+static int em_label_walk(AstStmt *s, Str name, int depth, int *out)
+{
+    AstStmt *b = 0;
+
+    for (; s; s = s->next) {
+        if (s->kind == AS_LABEL) {
+            if (em_str_eq(s->name, name)) {
+                *out = depth;
+                return 1;
+            }
+            if (s->body) {
+                if (s->body->kind == AS_BLOCK) {
+                    if (em_label_walk(s->body->body, name, depth + 1, out))
+                        return 1;
+                } else if (em_label_walk(s->body, name, depth, out)) {
+                    return 1;
+                }
+            }
+            continue;
+        }
+        if (s->kind == AS_BLOCK) {
+            if (em_label_walk(s->body, name, depth + 1, out))
+                return 1;
+            continue;
+        }
+        if (s->kind == AS_IF) {
+            b = s->body;
+            if (b) {
+                if (b->kind == AS_BLOCK) {
+                    if (em_label_walk(b->body, name, depth + 1, out))
+                        return 1;
+                } else if (em_label_walk(b, name, depth, out)) {
+                    return 1;
+                }
+            }
+            b = s->els;
+            if (b) {
+                if (b->kind == AS_BLOCK) {
+                    if (em_label_walk(b->body, name, depth + 1, out))
+                        return 1;
+                } else if (em_label_walk(b, name, depth, out)) {
+                    return 1;
+                }
+            }
+            continue;
+        }
+        if (s->kind == AS_WHILE || s->kind == AS_DO || s->kind == AS_FOR
+            || s->kind == AS_FOREACH) {
+            b = s->body;
+            if (b) {
+                if (b->kind == AS_BLOCK) {
+                    if (em_label_walk(b->body, name, depth + 1, out))
+                        return 1;
+                } else if (em_label_walk(b, name, depth, out)) {
+                    return 1;
+                }
+            }
+            continue;
+        }
+        if (s->kind == AS_SWITCH) {
+            b = s->body;
+            if (b) {
+                if (b->kind == AS_BLOCK) {
+                    if (em_label_walk(b->body, name, depth + 1, out))
+                        return 1;
+                } else if (em_label_walk(b, name, depth, out)) {
+                    return 1;
+                }
+            }
+            continue;
+        }
+        if (s->kind == AS_CASE || s->kind == AS_DEFAULT) {
+            b = s->body;
+            if (b) {
+                if (b->kind == AS_BLOCK) {
+                    if (em_label_walk(b->body, name, depth + 1, out))
+                        return 1;
+                } else if (em_label_walk(b, name, depth, out)) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int em_goto_target_depth(EmitC *self, Str name, int *out)
+{
+    if (!self || !self->cur_body)
+        return 0;
+    if (self->cur_body->kind == AS_BLOCK)
+        return em_label_walk(self->cur_body->body, name, 0, out);
+    return em_label_walk(self->cur_body, name, 0, out);
+}
+
 static void em_block_braces(EmitC *self, AstStmt *blk)
 {
     AstStmt *s = 0;
 
     em_str(self, "{\n");
     self->indent++;
+    em_push_scope(self);
     if (blk) {
         if (blk->kind == AS_BLOCK) {
-            for (s = blk->body; s; s = s->next)
+            for (s = blk->body; s; s = s->next) {
+                self->stmt_direct = 1;
                 em_stmt(self, s);
+                self->stmt_direct = 0;
+            }
         } else {
             em_stmt(self, blk);
         }
     }
+    em_pop_scope(self);
+    self->indent--;
+    em_indent(self);
+    em_ch(self, '}');
+}
+
+/* 控制体的单条语句展开可能变成多条（return/try/defer 清理等），统一加花括号。 */
+static void em_brace_guarded(EmitC *self, AstStmt *b)
+{
+    if (!b) {
+        em_str(self, "{}");
+        return;
+    }
+    if (b->kind == AS_BLOCK) {
+        em_block_braces(self, b);
+        return;
+    }
+    em_str(self, "{\n");
+    self->indent++;
+    em_stmt(self, b);
     self->indent--;
     em_indent(self);
     em_ch(self, '}');
@@ -1982,63 +3469,40 @@ static void em_stmt_body(EmitC *self, AstStmt *b)
         em_str(self, ";\n");
         return;
     }
-    if (b->kind == AS_BLOCK) {
-        em_ch(self, ' ');
-        em_block_braces(self, b);
-        em_ch(self, '\n');
-        return;
-    }
+    if (self->n_loop < EMITC_MAX_SCOPES)
+        self->loop_mark[self->n_loop++] = self->n_sc;
+    em_ch(self, ' ');
+    em_brace_guarded(self, b);
     em_ch(self, '\n');
-    self->indent++;
-    em_stmt(self, b);
-    self->indent--;
+    if (self->n_loop > 0)
+        self->n_loop--;
 }
 
 static void em_if_core(EmitC *self, AstStmt *s)
 {
-    int then_block = 0;
-
     em_str(self, "if (");
     em_expr(self, s->expr);
     em_ch(self, ')');
-    then_block = s->body && s->body->kind == AS_BLOCK;
-    if (then_block) {
+    if (s->body) {
         em_ch(self, ' ');
-        em_block_braces(self, s->body);
+        em_brace_guarded(self, s->body);
     } else {
-        em_ch(self, '\n');
-        self->indent++;
-        if (s->body)
-            em_stmt(self, s->body);
-        else {
-            em_indent(self);
-            em_str(self, ";\n");
-        }
-        self->indent--;
+        em_str(self, " {}");
     }
     if (s->els) {
-        if (then_block)
-            em_str(self, " else");
-        else {
-            em_indent(self);
-            em_str(self, "else");
-        }
+        em_str(self, " else");
         if (s->els->kind == AS_IF) {
+            if (em_has_try(s->els->expr)) {
+                em_todo(self, "try/catch in else-if condition", s->els->line);
+                em_ch(self, '\n');
+                em_indent(self);
+            }
             em_ch(self, ' ');
             em_if_core(self, s->els);
             return;
         }
-        if (s->els->kind == AS_BLOCK) {
-            em_ch(self, ' ');
-            em_block_braces(self, s->els);
-            em_ch(self, '\n');
-            return;
-        }
-        em_ch(self, '\n');
-        self->indent++;
-        em_stmt(self, s->els);
-        self->indent--;
-        return;
+        em_ch(self, ' ');
+        em_brace_guarded(self, s->els);
     }
     em_ch(self, '\n');
 }
@@ -2066,7 +3530,15 @@ static void em_var_decl(EmitC *self, AstDecl *d)
         /* int[:] s = a;  —— 数组退化为切片（init 是数组名的 AE_IDENT） */
         i64 an = -1;
         AstType *el = em_array_elem(self, d->init, &an);
-        if (el) {
+        if (d->init->kind == AE_STR && d->type->elem
+            && d->type->elem->kind == AT_CHAR) {
+            em_collect_slice(self, d->type->elem);
+            em_str(self, " = { (char *)\"");
+            em_esc_str(self, d->init->text);
+            em_str(self, "\", sizeof(\"");
+            em_esc_str(self, d->init->text);
+            em_str(self, "\") - 1 }");
+        } else if (el) {
             em_collect_slice(self, d->type->elem);
             em_str(self, " = { ");
             em_expr(self, d->init);
@@ -2083,7 +3555,11 @@ static void em_var_decl(EmitC *self, AstDecl *d)
         }
     } else if (d->init) {
         em_str(self, " = ");
-        em_expr(self, d->init);
+        if (d->type && d->type->kind == AT_TUPLE
+            && d->init->kind == AE_INIT_LIST)
+            em_init_braces_typed(self, d->init->args, d->type);
+        else
+            em_expr(self, d->init);
     }
     if (self->in_function)
         em_name_add(self, d->name, d->type);
@@ -2214,11 +3690,27 @@ static void em_top_decl(EmitC *self, AstDecl *d)
         em_func_notes(self, d);
         em_func_head(self, d);
         if (d->body) {
+            AstType *old_ret = self->cur_ret;
+            int old_fall = self->cur_fallible;
+            AstStmt *old_body = self->cur_body;
+
+            self->cur_ret = d->type;
+            self->cur_fallible = ((d->flags & AST_DF_FALLIBLE) != 0)
+                || (d->type && (d->type->flags & AST_TF_FALLIBLE) != 0);
+            self->cur_body = d->body;
+            self->n_cl = 0;
+            self->n_sc = 0;
+            self->lex_depth = 0;
+            self->n_loop = 0;
+            self->n_try = 0;
             em_func_scope_push(self, d->params);
             em_ch(self, '\n');
             em_block_braces(self, d->body);
             em_ch(self, '\n');
             em_func_scope_pop(self);
+            self->cur_ret = old_ret;
+            self->cur_fallible = old_fall;
+            self->cur_body = old_body;
         } else {
             em_str(self, ";\n");
         }
@@ -2237,6 +3729,12 @@ static void em_top_decl(EmitC *self, AstDecl *d)
     case AD_STRUCT:
     case AD_UNION:
         em_decl_marker(self, d);
+        if (d->gparams) {
+            em_str(self, "/* generic template ");
+            em_sv(self, d->name);
+            em_str(self, " (monomorphized on demand) */\n");
+            return;
+        }
         em_struct_decl(self, d);
         return;
     case AD_ENUM:
@@ -2276,6 +3774,8 @@ static void em_decl_stmt(EmitC *self, AstStmt *s)
     AstDecl *d = 0;
 
     for (d = s->decls; d; d = d->next) {
+        if (d->kind == AD_VAR && d->init)
+            em_hoist_expr(self, d->init);
         em_indent(self);
         if (d->kind == AD_VAR) {
             em_var_decl(self, d);
@@ -2299,6 +3799,520 @@ static void em_decl_stmt(EmitC *self, AstStmt *s)
             em_str(self, ";\n");
         }
     }
+}
+
+/* ---- try/catch 表达式提升 ---- */
+
+static int em_has_try(AstExpr *e)
+{
+    AstExpr *a = 0;
+    AstFStrPart *p = 0;
+
+    if (!e)
+        return 0;
+    if (e->kind == AE_TRY || e->kind == AE_CATCH)
+        return 1;
+    if (em_has_try(e->a) || em_has_try(e->b) || em_has_try(e->c))
+        return 1;
+    for (a = e->args; a; a = a->next)
+        if (em_has_try(a))
+            return 1;
+    if (e->kind == AE_FSTRING) {
+        for (p = e->parts; p; p = p->next)
+            if (p->expr && em_has_try(p->expr))
+                return 1;
+    }
+    return 0;
+}
+
+static int em_hoist_safe(AstExpr *e)
+{
+    if (!e)
+        return 1;
+    if (em_simple(e))
+        return 1;
+    if (e->kind == AE_TRY || e->kind == AE_CATCH)
+        return 1;
+    if (e->kind == AE_CAST && em_hoist_safe(e->a))
+        return 1;
+    return 0;
+}
+
+static void em_try_store(EmitC *self, AstExpr *node, int temp)
+{
+    if (self->n_try >= EMITC_MAX_TRY) {
+        em_todo(self, "too many try/catch in one statement", node ? node->line : 0);
+        em_ch(self, '\n');
+        return;
+    }
+    self->try_node[self->n_try] = node;
+    self->try_temp[self->n_try] = temp;
+    self->n_try++;
+}
+
+static void em_hoist_try_node(EmitC *self, AstExpr *e)
+{
+    AstType *t = 0;
+    int temp = -1;
+
+    if (em_has_try(e->a)) {
+        em_todo(self, "nested try/catch in try operand", e->line);
+        em_ch(self, '\n');
+        return;
+    }
+    if (!self->cur_fallible) {
+        em_todo(self, "try in non-fallible function", e->line);
+        em_ch(self, '\n');
+    }
+    em_indent(self);
+    em_str(self, "c6_err_clear();\n");
+    t = em_expr_type(self, e->a);
+    if (t && t->kind == AT_VOID) {
+        em_indent(self);
+        em_expr(self, e->a);
+        em_str(self, ";\n");
+        temp = -1;
+    } else {
+        if (!t) {
+            em_todo(self, "try operand type unknown", e->line);
+            em_ch(self, '\n');
+        }
+        temp = self->seq++;
+        em_indent(self);
+        em_type_decl(self, t, em_empty());
+        em_str(self, " c6_try");
+        em_i64(self, temp);
+        em_str(self, " = ");
+        em_expr(self, e->a);
+        em_str(self, ";\n");
+    }
+    em_try_store(self, e, temp);
+    em_indent(self);
+    em_str(self, "if (c6_err_iserr()) {\n");
+    self->indent++;
+    em_run_cleanups_all(self, 1, 1);
+    em_return_sentinel(self);
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+}
+
+static void em_hoist_catch_node(EmitC *self, AstExpr *e)
+{
+    AstType *t = 0;
+    int temp = -1;
+
+    if (em_has_try(e->a)) {
+        em_todo(self, "nested try/catch in catch operand", e->line);
+        em_ch(self, '\n');
+        return;
+    }
+    em_indent(self);
+    em_str(self, "c6_err_clear();\n");
+    t = em_expr_type(self, e->a);
+    if (t && t->kind == AT_VOID) {
+        em_indent(self);
+        em_expr(self, e->a);
+        em_str(self, ";\n");
+        temp = -1;
+    } else {
+        if (!t) {
+            em_todo(self, "catch operand type unknown", e->line);
+            em_ch(self, '\n');
+        }
+        temp = self->seq++;
+        em_indent(self);
+        em_type_decl(self, t, em_empty());
+        em_str(self, " c6_try");
+        em_i64(self, temp);
+        em_str(self, " = ");
+        em_expr(self, e->a);
+        em_str(self, ";\n");
+    }
+    em_try_store(self, e, temp);
+    em_indent(self);
+    em_str(self, "if (c6_err_iserr()) {\n");
+    self->indent++;
+    if (e->name.s.len > 0 && !em_str_is(e->name, "_")) {
+        em_indent(self);
+        em_str(self, "struct c6_err_info ");
+        em_ident(self, e->name);
+        em_str(self, " = c6_err_take();\n");
+        em_indent(self);
+        em_str(self, "(void)");
+        em_ident(self, e->name);
+        em_str(self, ";\n");
+    } else {
+        em_indent(self);
+        em_str(self, "(void)c6_err_take();\n");
+    }
+    if (e->body)
+        em_stmt(self, e->body);
+    em_indent(self);
+    em_str(self, "c6_catch_fallthrough();\n");
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+}
+
+static void em_hoist_walk(EmitC *self, AstExpr *e)
+{
+    AstExpr *a = 0;
+    AstFStrPart *p = 0;
+    int prev_safe = 1;
+
+    if (!e)
+        return;
+    if (e->kind == AE_TRY) {
+        em_hoist_try_node(self, e);
+        return;
+    }
+    if (e->kind == AE_CATCH) {
+        em_hoist_catch_node(self, e);
+        return;
+    }
+    if (e->kind == AE_FSTRING) {
+        for (p = e->parts; p; p = p->next) {
+            if (p->expr && em_has_try(p->expr)) {
+                em_todo(self, "try/catch inside f-string", p->expr->line);
+                em_ch(self, '\n');
+            }
+        }
+        return;
+    }
+    if (e->kind == AE_CALL) {
+        if (em_has_try(e->a)) {
+            em_todo(self, "try/catch in callee expression", e->line);
+            em_ch(self, '\n');
+        }
+        prev_safe = 1;
+        for (a = e->args; a; a = a->next) {
+            if (em_has_try(a)) {
+                if (!prev_safe) {
+                    em_todo(self, "try/catch after side-effect argument", a->line);
+                    em_ch(self, '\n');
+                }
+                em_hoist_walk(self, a);
+            }
+            if (!em_hoist_safe(a))
+                prev_safe = 0;
+        }
+        return;
+    }
+    if (e->kind == AE_BINARY) {
+        if (em_has_try(e->a))
+            em_hoist_walk(self, e->a);
+        if (em_has_try(e->b)) {
+            if (e->op == AST_OP_ANDAND || e->op == AST_OP_OROR) {
+                em_todo(self, "try/catch in short-circuit rhs", e->line);
+                em_ch(self, '\n');
+            } else if (!em_hoist_safe(e->a)) {
+                em_todo(self, "try/catch after side-effect lhs", e->line);
+                em_ch(self, '\n');
+            } else {
+                em_hoist_walk(self, e->b);
+            }
+        }
+        return;
+    }
+    if (e->kind == AE_ASSIGN) {
+        if (em_has_try(e->a)) {
+            em_todo(self, "try/catch in assignment lhs", e->line);
+            em_ch(self, '\n');
+        }
+        if (em_has_try(e->b)) {
+            if (!em_hoist_safe(e->a)) {
+                em_todo(self, "try/catch after side-effect assignment lhs", e->line);
+                em_ch(self, '\n');
+            } else {
+                em_hoist_walk(self, e->b);
+            }
+        }
+        return;
+    }
+    if (e->kind == AE_COND) {
+        if (em_has_try(e->b) || em_has_try(e->c)) {
+            em_todo(self, "try/catch in conditional branch", e->line);
+            em_ch(self, '\n');
+        }
+        if (em_has_try(e->a))
+            em_hoist_walk(self, e->a);
+        return;
+    }
+    if (e->kind == AE_COMMA) {
+        if (em_has_try(e->a))
+            em_hoist_walk(self, e->a);
+        if (em_has_try(e->b)) {
+            if (!em_hoist_safe(e->a)) {
+                em_todo(self, "try/catch after comma lhs", e->line);
+                em_ch(self, '\n');
+            } else {
+                em_hoist_walk(self, e->b);
+            }
+        }
+        return;
+    }
+    if (e->kind == AE_INDEX) {
+        if (em_has_try(e->a))
+            em_hoist_walk(self, e->a);
+        if (em_has_try(e->b)) {
+            if (!em_hoist_safe(e->a)) {
+                em_todo(self, "try/catch after index base", e->line);
+                em_ch(self, '\n');
+            } else {
+                em_hoist_walk(self, e->b);
+            }
+        }
+        return;
+    }
+    if (e->kind == AE_SLICE) {
+        if (em_has_try(e->a))
+            em_hoist_walk(self, e->a);
+        if (em_has_try(e->b)) {
+            if (!em_hoist_safe(e->a)) {
+                em_todo(self, "try/catch after slice base", e->line);
+                em_ch(self, '\n');
+            } else {
+                em_hoist_walk(self, e->b);
+            }
+        }
+        if (em_has_try(e->c)) {
+            if (!em_hoist_safe(e->a) || !em_hoist_safe(e->b)) {
+                em_todo(self, "try/catch after slice lo", e->line);
+                em_ch(self, '\n');
+            } else {
+                em_hoist_walk(self, e->c);
+            }
+        }
+        return;
+    }
+    if (e->kind == AE_UNARY || e->kind == AE_CAST || e->kind == AE_POSTFIX
+        || e->kind == AE_MEMBER) {
+        if (em_has_try(e->a))
+            em_hoist_walk(self, e->a);
+        return;
+    }
+    if (e->kind == AE_INIT_LIST || e->kind == AE_TUPLE_LIT
+        || e->kind == AE_COMPOUND_LIT) {
+        prev_safe = 1;
+        for (a = e->args; a; a = a->next) {
+            if (em_has_try(a)) {
+                if (!prev_safe) {
+                    em_todo(self, "try/catch after side-effect element", a->line);
+                    em_ch(self, '\n');
+                }
+                em_hoist_walk(self, a);
+            }
+            if (!em_hoist_safe(a))
+                prev_safe = 0;
+        }
+        return;
+    }
+    if (em_has_try(e->a)) {
+        em_todo(self, "try/catch in unsupported expression position", e->line);
+        em_ch(self, '\n');
+    }
+}
+
+static void em_hoist_expr(EmitC *self, AstExpr *e)
+{
+    if (e && em_has_try(e))
+        em_hoist_walk(self, e);
+}
+
+static void em_err_set_call(EmitC *self, AstExpr *e)
+{
+    AstExpr *id = e ? e->args : 0;
+    AstExpr *msg = id ? id->next : 0;
+
+    em_str(self, "c6_err_set(");
+    if (id)
+        em_expr(self, id);
+    else
+        em_ch(self, '0');
+    em_str(self, ", ");
+    if (msg)
+        em_expr(self, msg);
+    else
+        em_str(self, "\"\"");
+    em_ch(self, ')');
+}
+
+static void em_return_stmt(EmitC *self, AstStmt *s)
+{
+    AstExpr *e = s ? s->expr : 0;
+
+    em_hoist_expr(self, e);
+    if (e && e->kind == AE_ERR && e->args) {
+        em_indent(self);
+        em_err_set_call(self, e);
+        em_str(self, ";\n");
+        em_run_cleanups_all(self, 1, 1);
+        em_return_sentinel(self);
+        return;
+    }
+    if (!e || (self->cur_ret && self->cur_ret->kind == AT_VOID)) {
+        if (e && !(e->kind == AE_TRY || e->kind == AE_CATCH)) {
+            em_indent(self);
+            em_expr(self, e);
+            em_str(self, ";\n");
+        }
+        em_run_cleanups_all(self, 0, 0);
+        em_indent(self);
+        em_str(self, "return;\n");
+        return;
+    }
+    if (self->n_cl > 0) {
+        int tid = self->seq++;
+
+        em_indent(self);
+        em_type_decl(self, self->cur_ret, em_empty());
+        em_str(self, " c6_ret");
+        em_i64(self, tid);
+        em_str(self, " = ");
+        if (self->cur_ret && self->cur_ret->kind == AT_TUPLE
+            && e->kind == AE_INIT_LIST)
+            em_tuple_compound(self, self->cur_ret, e->args);
+        else
+            em_expr(self, e);
+        em_str(self, ";\n");
+        em_run_cleanups_all(self, 0, 0);
+        em_indent(self);
+        em_str(self, "return c6_ret");
+        em_i64(self, tid);
+        em_str(self, ";\n");
+        return;
+    }
+    em_indent(self);
+    em_str(self, "return ");
+    if (self->cur_ret && self->cur_ret->kind == AT_TUPLE
+        && e->kind == AE_INIT_LIST)
+        em_tuple_compound(self, self->cur_ret, e->args);
+    else
+        em_expr(self, e);
+    em_str(self, ";\n");
+}
+
+static void em_destruct_stmt(EmitC *self, AstStmt *s)
+{
+    AstExpr *rhs = s ? s->expr : 0;
+    AstDecl *d = 0;
+    AstExpr *lv = 0;
+    AstType *tt = 0;
+    int tid = 0;
+    int idx = 0;
+
+    if (!rhs && s && s->decls)
+        rhs = s->decls->init;
+    em_hoist_expr(self, rhs);
+    if (rhs)
+        tt = em_expr_type(self, rhs);
+    if (!tt || tt->kind != AT_TUPLE) {
+        em_indent(self);
+        em_todo(self, "AS_DESTRUCT (rhs is not tuple)", s ? s->line : 0);
+        em_str(self, ";\n");
+        return;
+    }
+    em_collect_tuple(self, tt);
+    tid = self->seq++;
+    em_indent(self);
+    em_type_decl(self, tt, em_empty());
+    em_str(self, " c6_tup");
+    em_i64(self, tid);
+    em_str(self, " = ");
+    if (rhs->kind == AE_INIT_LIST)
+        em_tuple_compound(self, tt, rhs->args);
+    else
+        em_expr(self, rhs);
+    em_str(self, ";\n");
+    if (s->decls) {
+        for (d = s->decls; d; d = d->next, idx++) {
+            AstType *bt = d->type ? d->type : em_tuple_elem(tt, idx);
+
+            if (!bt) {
+                em_indent(self);
+                em_todo(self, "AS_DESTRUCT (tuple arity mismatch)", d->line);
+                em_str(self, ";\n");
+                continue;
+            }
+            if (d->name.s.len <= 0 || em_str_is(d->name, "_"))
+                continue;
+            em_indent(self);
+            if (!d->type) {
+                /* 已有变量赋值形式 `(a, b) = ...` */
+                em_ident(self, d->name);
+            } else {
+                em_type_decl(self, bt, d->name);
+                if (self->in_function)
+                    em_name_add(self, d->name, bt);
+            }
+            em_str(self, " = c6_tup");
+            em_i64(self, tid);
+            em_str(self, ".__c6_t");
+            em_i64(self, idx);
+            em_str(self, ";\n");
+        }
+    } else if (s->exprs) {
+        for (lv = s->exprs; lv; lv = lv->next, idx++) {
+            if (!em_tuple_elem(tt, idx)) {
+                em_indent(self);
+                em_todo(self, "AS_DESTRUCT (tuple arity mismatch)", lv->line);
+                em_str(self, ";\n");
+                continue;
+            }
+            em_indent(self);
+            em_expr(self, lv);
+            em_str(self, " = c6_tup");
+            em_i64(self, tid);
+            em_str(self, ".__c6_t");
+            em_i64(self, idx);
+            em_str(self, ";\n");
+        }
+    }
+}
+
+static void em_try_stmt(EmitC *self, AstStmt *s)
+{
+    AstExpr *e = s ? s->expr : 0;
+    AstType *t = 0;
+
+    if (!e) {
+        em_indent(self);
+        em_str(self, ";\n");
+        return;
+    }
+    if (em_has_try(e)) {
+        em_indent(self);
+        em_todo(self, "nested try/catch in try statement", s->line);
+        em_str(self, ";\n");
+        return;
+    }
+    if (!self->cur_fallible) {
+        em_indent(self);
+        em_todo(self, "try statement in non-fallible function", s->line);
+        em_ch(self, '\n');
+    }
+    em_indent(self);
+    em_str(self, "c6_err_clear();\n");
+    t = em_expr_type(self, e);
+    if (t && t->kind == AT_VOID) {
+        em_indent(self);
+        em_expr(self, e);
+        em_str(self, ";\n");
+    } else {
+        em_indent(self);
+        em_str(self, "(void)(");
+        em_expr(self, e);
+        em_str(self, ");\n");
+    }
+    em_indent(self);
+    em_str(self, "if (c6_err_iserr()) {\n");
+    self->indent++;
+    em_run_cleanups_all(self, 1, 1);
+    em_return_sentinel(self);
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
 }
 
 static void em_for_part(EmitC *self, AstStmt *s)
@@ -2328,14 +4342,17 @@ static void em_for_part(EmitC *self, AstStmt *s)
     em_todo(self, ast_stmt_kind_name(s->kind), s->line);
 }
 
-static void em_stmt(EmitC *self, AstStmt *s)
+static void em_stmt_core(EmitC *self, AstStmt *s)
 {
     AstStmt *b = 0;
     AstStmt *it = 0;
     AstDecl *bd = 0;
+    int is_direct = 0;
 
     if (!self || !s)
         return;
+    is_direct = self->stmt_direct;
+    self->stmt_direct = 0;
     em_stmt_marker(self, s);
     switch (s->kind) {
     case AS_BLOCK:
@@ -2347,6 +4364,18 @@ static void em_stmt(EmitC *self, AstStmt *s)
         em_decl_stmt(self, s);
         return;
     case AS_EXPR:
+        em_hoist_expr(self, s->expr);
+        if (s->expr && (s->expr->kind == AE_TRY || s->expr->kind == AE_CATCH)) {
+            int ti = em_try_find(self, s->expr);
+
+            if (ti >= 0 && self->try_temp[ti] < 0)
+                return;
+            em_indent(self);
+            em_str(self, "(void)");
+            em_expr(self, s->expr);
+            em_str(self, ";\n");
+            return;
+        }
         em_indent(self);
         em_expr(self, s->expr);
         em_str(self, ";\n");
@@ -2356,6 +4385,7 @@ static void em_stmt(EmitC *self, AstStmt *s)
         em_str(self, ";\n");
         return;
     case AS_IF:
+        em_hoist_expr(self, s->expr);
         em_indent(self);
         em_if_core(self, s);
         return;
@@ -2369,23 +4399,19 @@ static void em_stmt(EmitC *self, AstStmt *s)
     case AS_DO:
         em_indent(self);
         em_str(self, "do");
-        if (s->body && s->body->kind == AS_BLOCK) {
+        if (self->n_loop < EMITC_MAX_SCOPES)
+            self->loop_mark[self->n_loop++] = self->n_sc;
+        if (s->body) {
             em_ch(self, ' ');
-            em_block_braces(self, s->body);
-            em_str(self, " while (");
-            em_expr(self, s->expr);
-            em_str(self, ");\n");
+            em_brace_guarded(self, s->body);
         } else {
-            em_ch(self, '\n');
-            self->indent++;
-            if (s->body)
-                em_stmt(self, s->body);
-            self->indent--;
-            em_indent(self);
-            em_str(self, "while (");
-            em_expr(self, s->expr);
-            em_str(self, ");\n");
+            em_str(self, " {}");
         }
+        em_str(self, " while (");
+        em_expr(self, s->expr);
+        em_str(self, ");\n");
+        if (self->n_loop > 0)
+            self->n_loop--;
         return;
     case AS_FOR:
         em_indent(self);
@@ -2400,6 +4426,7 @@ static void em_stmt(EmitC *self, AstStmt *s)
         em_stmt_body(self, s->body);
         return;
     case AS_SWITCH:
+        em_hoist_expr(self, s->expr);
         em_indent(self);
         em_str(self, "switch (");
         em_expr(self, s->expr);
@@ -2444,29 +4471,29 @@ static void em_stmt(EmitC *self, AstStmt *s)
             em_stmt(self, s->body);
         return;
     case AS_RETURN:
-        em_indent(self);
-        if (s->expr) {
-            em_str(self, "return ");
-            em_expr(self, s->expr);
-            em_str(self, ";\n");
-        } else {
-            em_str(self, "return;\n");
-        }
+        em_return_stmt(self, s);
         return;
     case AS_BREAK:
+        em_run_cleanups_loop(self, 0);
         em_indent(self);
         em_str(self, "break;\n");
         return;
     case AS_CONTINUE:
+        em_run_cleanups_loop(self, 0);
         em_indent(self);
         em_str(self, "continue;\n");
         return;
-    case AS_GOTO:
+    case AS_GOTO: {
+        int depth = 0;
+
+        if (em_goto_target_depth(self, s->name, &depth))
+            em_run_cleanups_goto(self, depth);
         em_indent(self);
         em_str(self, "goto ");
         em_ident(self, s->name);
         em_str(self, ";\n");
         return;
+    }
     case AS_LABEL:
         em_indent(self);
         em_ident(self, s->name);
@@ -2480,11 +4507,19 @@ static void em_stmt(EmitC *self, AstStmt *s)
         return;
     case AS_DEFER:
     case AS_ERRDEFER:
+        if (!self->in_function || !is_direct || self->n_cl >= EMITC_MAX_CLEANUPS) {
+            em_indent(self);
+            em_todo(self, s->kind == AS_DEFER ? "AS_DEFER (needs block scope)"
+                                              : "AS_ERRDEFER (needs block scope)", s->line);
+            em_str(self, ";\n");
+            return;
+        }
+        self->cl[self->n_cl].body = s->body;
+        self->cl[self->n_cl].is_err = (s->kind == AS_ERRDEFER);
+        self->cl[self->n_cl].scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+        self->n_cl++;
         em_indent(self);
-        em_str(self, s->kind == AS_DEFER ? "/* defer (MVP: inlined) */\n"
-                                         : "/* errdefer (MVP: inlined) */\n");
-        if (s->body)
-            em_stmt(self, s->body);
+        em_str(self, s->kind == AS_DEFER ? "/* defer */\n" : "/* errdefer */\n");
         return;
     case AS_FOREACH:
         if (!(s->flags & AST_SF_RANGE)) {
@@ -2561,8 +4596,12 @@ static void em_stmt(EmitC *self, AstStmt *s)
                 em_str(self, "];\n");
                 em_name_add(self, vbind->name, ve);
             }
+            if (self->n_loop < EMITC_MAX_SCOPES)
+                self->loop_mark[self->n_loop++] = self->n_sc;
             if (s->body)
                 em_stmt(self, s->body);
+            if (self->n_loop > 0)
+                self->n_loop--;
             self->indent--;
             em_indent(self);
             em_str(self, "}\n");
@@ -2593,9 +4632,7 @@ static void em_stmt(EmitC *self, AstStmt *s)
         em_stmt_body(self, s->body);
         return;
     case AS_TRY:
-        em_indent(self);
-        em_todo(self, "AS_TRY", s->line);
-        em_str(self, ";\n");
+        em_try_stmt(self, s);
         return;
     case AS_ERR:
         em_indent(self);
@@ -2623,9 +4660,7 @@ static void em_stmt(EmitC *self, AstStmt *s)
         em_str(self, ";\n");
         return;
     case AS_DESTRUCT:
-        em_indent(self);
-        em_todo(self, "AS_DESTRUCT", s->line);
-        em_str(self, ";\n");
+        em_destruct_stmt(self, s);
         return;
     case AS_ASM:
         em_indent(self);
@@ -2640,77 +4675,379 @@ static void em_stmt(EmitC *self, AstStmt *s)
     }
 }
 
+/* 每条语句独立管理 try/catch 提升映射：语句内发射结束后恢复水位线。 */
+static void em_stmt(EmitC *self, AstStmt *s)
+{
+    int base = self ? self->n_try : 0;
+
+    em_stmt_core(self, s);
+    if (self)
+        self->n_try = base;
+}
+
 /* ---- 顶层组织：preamble / slice 定义 / 前向原型 / unit 正文 ---- */
 
 /* inline 模式下的运行时：全部 static inline，直接落进生成的 .c。
  * 越界检查保持冷路径单函数 + 内联快路径，run 开销≈一次可预测分支。 */
-static void em_runtime_inline(EmitC *self)
+/* inline 模式用 static inline，共享模式公开函数用普通链接；内部 helper 用 static。 */
+static void em_rt_pub(EmitC *self, int inl)
 {
-    em_str(self, "#include <stdio.h>\n");
-    em_str(self, "#include <stdlib.h>\n");
-    em_str(self, "/* c6 runtime (inline) */\n");
-    em_str(self, "static inline void c6_slice_fail(size_t len, size_t idx)\n");
-    em_str(self, "{\n");
-    self->indent++;
-    em_indent(self);
-    em_str(self, "fprintf(stderr, \"c6: slice index ");
-    em_str(self, "%zu out of range (len %zu)\\n\", idx, len);\n");
-    em_indent(self);
-    em_str(self, "abort();\n");
-    self->indent--;
-    em_indent(self);
-    em_str(self, "}\n");
-    em_str(self, "static inline size_t c6_slice_at(size_t len, size_t idx)\n");
-    em_str(self, "{\n");
-    self->indent++;
-    em_indent(self);
-    em_str(self, "if (idx >= len) c6_slice_fail(len, idx);\n");
-    em_indent(self);
-    em_str(self, "return idx;\n");
-    self->indent--;
-    em_indent(self);
-    em_str(self, "}\n");
-    em_str(self, "static inline size_t c6_slice_span(size_t len, size_t lo, size_t hi)\n");
-    em_str(self, "{\n");
-    self->indent++;
-    em_indent(self);
-    em_str(self, "if (lo > len) lo = len;\n");
-    em_indent(self);
-    em_str(self, "if (hi > len) hi = len;\n");
-    em_indent(self);
-    em_str(self, "return hi < lo ? 0 : hi - lo;\n");
-    self->indent--;
-    em_indent(self);
-    em_str(self, "}\n\n");
+    if (inl)
+        em_str(self, "static inline ");
 }
 
-/* c6rt.h：仅声明本阶段用到的边界检查 helper（按需写一次）。 */
-static void em_rt_header(EmitC *self)
+static void em_rt_int(EmitC *self, int inl)
 {
-    em_str(self, "/* c6rt.h -- c6 shared runtime (generated) */\n");
-    em_str(self, "#ifndef C6RT_H\n#define C6RT_H\n");
-    em_str(self, "#include <stddef.h>\n\n");
-    em_str(self, "size_t c6_slice_at(size_t len, size_t idx);\n");
-    em_str(self, "size_t c6_slice_span(size_t len, size_t lo, size_t hi);\n\n");
-    em_str(self, "#endif /* C6RT_H */\n");
+    em_str(self, inl ? "static inline " : "static ");
 }
 
-/* c6rt.c：helper 的冷路径实现（越界打印并 abort）。 */
-static void em_rt_source(EmitC *self)
+static void em_rt_slice_impl(EmitC *self, int inl)
 {
-    em_str(self, "/* c6rt.c -- c6 shared runtime (generated) */\n");
-    em_str(self, "#include \"c6rt.h\"\n");
-    em_str(self, "#include <stdio.h>\n");
-    em_str(self, "#include <stdlib.h>\n\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_slice_fail(size_t len, size_t idx)\n{\n");
+    em_str(self, "    fprintf(stderr, \"c6: slice index %zu out of range (len %zu)\\n\", idx, len);\n");
+    em_str(self, "    abort();\n}\n");
+    em_rt_pub(self, inl);
     em_str(self, "size_t c6_slice_at(size_t len, size_t idx)\n{\n");
-    em_str(self, "    if (idx >= len) {\n");
-    em_str(self, "        fprintf(stderr, \"c6: slice index ");
-    em_str(self, "%zu out of range (len %zu)\\n\", idx, len);\n");
-    em_str(self, "        abort();\n    }\n    return idx;\n}\n\n");
+    em_str(self, "    if (idx >= len) c6_slice_fail(len, idx);\n");
+    em_str(self, "    return idx;\n}\n");
+    em_rt_pub(self, inl);
     em_str(self, "size_t c6_slice_span(size_t len, size_t lo, size_t hi)\n{\n");
     em_str(self, "    if (lo > len) lo = len;\n");
     em_str(self, "    if (hi > len) hi = len;\n");
     em_str(self, "    return hi < lo ? 0 : hi - lo;\n}\n");
+}
+
+static void em_rt_err_impl(EmitC *self, int inl)
+{
+    if (inl)
+        em_str(self, "struct c6_err_info { int id; const char *msg; };\n");
+    em_str(self, "static __thread int c6_err_flag;\n");
+    em_str(self, "static __thread int c6_err_id;\n");
+    em_str(self, "static __thread const char *c6_err_msg;\n");
+    em_str(self, "static __thread char c6_err_buf[256];\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_err_set(int id, const char *msg)\n{\n");
+    em_str(self, "    size_t i = 0;\n");
+    em_str(self, "    c6_err_flag = 1;\n");
+    em_str(self, "    c6_err_id = id;\n");
+    em_str(self, "    if (msg) {\n");
+    em_str(self, "        while (msg[i] && i < sizeof c6_err_buf - 1) {\n");
+    em_str(self, "            c6_err_buf[i] = msg[i];\n");
+    em_str(self, "            i++;\n");
+    em_str(self, "        }\n");
+    em_str(self, "    }\n");
+    em_str(self, "    c6_err_buf[i] = 0;\n");
+    em_str(self, "    c6_err_msg = c6_err_buf;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "int c6_err_iserr(void)\n{\n    return c6_err_flag;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_err_clear(void)\n{\n");
+    em_str(self, "    c6_err_flag = 0;\n    c6_err_id = 0;\n    c6_err_msg = 0;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "struct c6_err_info c6_err_take(void)\n{\n");
+    em_str(self, "    struct c6_err_info e;\n");
+    em_str(self, "    e.id = c6_err_id;\n    e.msg = c6_err_msg;\n");
+    em_str(self, "    c6_err_clear();\n    return e;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "struct c6_err_info c6_err_peek(void)\n{\n");
+    em_str(self, "    struct c6_err_info e;\n");
+    em_str(self, "    e.id = c6_err_id;\n    e.msg = c6_err_msg;\n    return e;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_catch_fallthrough(void)\n{\n    abort();\n}\n");
+}
+
+static void em_rt_fstr_impl(EmitC *self, int inl)
+{
+    em_str(self, "struct c6_fmt_slot { char *buf; size_t len; size_t cap; };\n");
+    em_str(self, "static __thread struct c6_fmt_slot c6_fmt_slots[16];\n");
+    em_str(self, "static __thread int c6_fmt_depth;\n");
+    em_str(self, "struct c6_fspec { int left, zero, plus, alt, width, prec, has_prec; char conv; };\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_fmt_put(struct c6_fmt_slot *s, const char *p, size_t n)\n{\n");
+    em_str(self, "    if (s->len + n + 1 > s->cap) {\n");
+    em_str(self, "        size_t nc = s->cap ? s->cap : 64;\n");
+    em_str(self, "        char *nb = 0;\n");
+    em_str(self, "        while (nc < s->len + n + 1) nc *= 2;\n");
+    em_str(self, "        nb = (char *)realloc(s->buf, nc);\n");
+    em_str(self, "        if (!nb) abort();\n");
+    em_str(self, "        s->buf = nb;\n        s->cap = nc;\n    }\n");
+    em_str(self, "    memcpy(s->buf + s->len, p, n);\n");
+    em_str(self, "    s->len += n;\n    s->buf[s->len] = 0;\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "struct c6_fmt_slot *c6_fmt_cur(void)\n{\n");
+    em_str(self, "    if (c6_fmt_depth <= 0) c6_fmt_depth = 1;\n");
+    em_str(self, "    return &c6_fmt_slots[c6_fmt_depth - 1];\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_begin(void)\n{\n");
+    em_str(self, "    if (c6_fmt_depth >= 16) abort();\n");
+    em_str(self, "    c6_fmt_slots[c6_fmt_depth].len = 0;\n");
+    em_str(self, "    c6_fmt_depth++;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "char *c6_fmt_end(void)\n{\n");
+    em_str(self, "    struct c6_fmt_slot *s = 0;\n");
+    em_str(self, "    if (c6_fmt_depth <= 0) return (char *)\"\";\n");
+    em_str(self, "    c6_fmt_depth--;\n    s = &c6_fmt_slots[c6_fmt_depth];\n");
+    em_str(self, "    if (!s->buf) {\n        s->cap = 16;\n");
+    em_str(self, "        s->buf = (char *)malloc(s->cap);\n");
+    em_str(self, "        if (!s->buf) abort();\n        s->buf[0] = 0;\n    }\n");
+    em_str(self, "    return s->buf;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "char *c6_fmt_end_dup(void)\n{\n");
+    em_str(self, "    char *r = c6_fmt_end();\n");
+    em_str(self, "    size_t n = strlen(r) + 1;\n");
+    em_str(self, "    char *d = (char *)malloc(n);\n");
+    em_str(self, "    if (!d) abort();\n");
+    em_str(self, "    memcpy(d, r, n);\n");
+    em_str(self, "    return d;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_text(const char *s)\n{\n");
+    em_str(self, "    if (s) c6_fmt_put(c6_fmt_cur(), s, strlen(s));\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_fmt_parse(const char *sp, struct c6_fspec *f)\n{\n");
+    em_str(self, "    f->left = 0; f->zero = 0; f->plus = 0; f->alt = 0;\n");
+    em_str(self, "    f->width = 0; f->prec = 0; f->has_prec = 0; f->conv = 0;\n");
+    em_str(self, "    if (!sp) return;\n");
+    em_str(self, "    while (*sp == '-' || *sp == '0' || *sp == '+' || *sp == '#') {\n");
+    em_str(self, "        if (*sp == '-') f->left = 1;\n");
+    em_str(self, "        else if (*sp == '0') f->zero = 1;\n");
+    em_str(self, "        else if (*sp == '+') f->plus = 1;\n");
+    em_str(self, "        else f->alt = 1;\n        sp++;\n    }\n");
+    em_str(self, "    while (*sp >= '0' && *sp <= '9') {\n");
+    em_str(self, "        if (f->width < 120) f->width = f->width * 10 + (*sp - '0');\n");
+    em_str(self, "        sp++;\n    }\n");
+    em_str(self, "    if (*sp == '.') {\n        sp++;\n        f->has_prec = 1;\n");
+    em_str(self, "        while (*sp >= '0' && *sp <= '9') {\n");
+    em_str(self, "            if (f->prec < 120) f->prec = f->prec * 10 + (*sp - '0');\n");
+    em_str(self, "            sp++;\n        }\n    }\n");
+    em_str(self, "    if (*sp) f->conv = *sp;\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_fmt_pad(struct c6_fmt_slot *s, int width, int left, const char *p, size_t n)\n{\n");
+    em_str(self, "    int pad = width - (int)n;\n    char sp[128];\n    int i = 0;\n");
+    em_str(self, "    if (pad <= 0) { c6_fmt_put(s, p, n); return; }\n");
+    em_str(self, "    if (pad > (int)sizeof sp) pad = (int)sizeof sp;\n");
+    em_str(self, "    for (i = 0; i < pad; i++) sp[i] = ' ';\n");
+    em_str(self, "    if (left) { c6_fmt_put(s, p, n); c6_fmt_put(s, sp, (size_t)pad); }\n");
+    em_str(self, "    else { c6_fmt_put(s, sp, (size_t)pad); c6_fmt_put(s, p, n); }\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_fmt_str_spec(const char *s, size_t n, const char *sp)\n{\n");
+    em_str(self, "    struct c6_fspec f;\n    struct c6_fmt_slot *sl = c6_fmt_cur();\n");
+    em_str(self, "    c6_fmt_parse(sp, &f);\n");
+    em_str(self, "    if (f.has_prec && (size_t)f.prec < n) n = (size_t)f.prec;\n");
+    em_str(self, "    c6_fmt_pad(sl, f.width, f.left, s, n);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_str(const char *s, const char *spec)\n{\n");
+    em_str(self, "    if (!s) { c6_fmt_str_spec(\"(null)\", 6, spec); return; }\n");
+    em_str(self, "    c6_fmt_str_spec(s, strlen(s), spec);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_slice(const char *s, size_t n, const char *spec)\n{\n");
+    em_str(self, "    if (!s) { s = \"\"; n = 0; }\n");
+    em_str(self, "    c6_fmt_str_spec(s, n, spec);\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_fmt_bin(unsigned long long v, struct c6_fspec *f)\n{\n");
+    em_str(self, "    char digs[80];\n    char out[256];\n");
+    em_str(self, "    int nd = 0, no = 0, i = 0, pad = 0;\n");
+    em_str(self, "    unsigned long long t = v;\n");
+    em_str(self, "    if (t == 0) digs[nd++] = '0';\n");
+    em_str(self, "    while (t) { digs[nd++] = (char)('0' + (int)(t & 1ULL)); t >>= 1; }\n");
+    em_str(self, "    if (f->alt && v != 0) { out[no++] = '0'; out[no++] = 'b'; }\n");
+    em_str(self, "    if (f->plus) out[no++] = '+';\n");
+    em_str(self, "    if (f->has_prec && f->prec > nd)\n");
+    em_str(self, "        for (i = 0; i < f->prec - nd; i++) out[no++] = '0';\n");
+    em_str(self, "    for (i = nd - 1; i >= 0; i--) out[no++] = digs[i];\n");
+    em_str(self, "    pad = f->width - no;\n");
+    em_str(self, "    if (pad > 0 && f->zero && !f->left) {\n");
+    em_str(self, "        int p2 = pad;\n");
+    em_str(self, "        if (p2 > (int)sizeof(out) - no) p2 = (int)sizeof(out) - no;\n");
+    em_str(self, "        memmove(out + p2, out, (size_t)no);\n");
+    em_str(self, "        for (i = 0; i < p2; i++) out[i] = '0';\n");
+    em_str(self, "        no += p2;\n");
+    em_str(self, "        c6_fmt_put(c6_fmt_cur(), out, (size_t)no);\n        return;\n    }\n");
+    em_str(self, "    if (pad > 0 && f->left) {\n");
+    em_str(self, "        c6_fmt_put(c6_fmt_cur(), out, (size_t)no);\n");
+    em_str(self, "        for (i = 0; i < pad; i++) c6_fmt_put(c6_fmt_cur(), \" \", 1);\n");
+    em_str(self, "        return;\n    }\n");
+    em_str(self, "    if (pad > 0 && !f->left)\n");
+    em_str(self, "        for (i = 0; i < pad; i++) c6_fmt_put(c6_fmt_cur(), \" \", 1);\n");
+    em_str(self, "    c6_fmt_put(c6_fmt_cur(), out, (size_t)no);\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_fmt_num(long long sv, unsigned long long uv, int is_signed, const char *sp)\n{\n");
+    em_str(self, "    struct c6_fspec f;\n    char conv = 0;\n    char fmt[32];\n");
+    em_str(self, "    char tmp[128];\n    int k = 0;\n");
+    em_str(self, "    c6_fmt_parse(sp, &f);\n    conv = f.conv;\n");
+    em_str(self, "    if (conv == 0) conv = is_signed ? 'd' : 'u';\n");
+    em_str(self, "    if (conv == 'b') { c6_fmt_bin(uv, &f); return; }\n");
+    em_str(self, "    if (conv == 'd' || conv == 'i') conv = is_signed ? 'd' : 'u';\n");
+    em_str(self, "    fmt[k++] = '%';\n");
+    em_str(self, "    if (f.left) fmt[k++] = '-';\n");
+    em_str(self, "    if (f.zero && !f.left) fmt[k++] = '0';\n");
+    em_str(self, "    if (f.plus) fmt[k++] = '+';\n");
+    em_str(self, "    if (f.alt) fmt[k++] = '#';\n");
+    em_str(self, "    if (f.width > 0) {\n");
+    em_str(self, "        char wd[12]; int wn = 0, w = f.width;\n");
+    em_str(self, "        while (w > 0) { wd[wn++] = (char)('0' + w % 10); w /= 10; }\n");
+    em_str(self, "        while (wn > 0) fmt[k++] = wd[--wn];\n    }\n");
+    em_str(self, "    if (f.has_prec) {\n");
+    em_str(self, "        char wd[12]; int wn = 0, w = f.prec;\n");
+    em_str(self, "        fmt[k++] = '.';\n");
+    em_str(self, "        if (w == 0) wd[wn++] = '0';\n");
+    em_str(self, "        while (w > 0) { wd[wn++] = (char)('0' + w % 10); w /= 10; }\n");
+    em_str(self, "        while (wn > 0) fmt[k++] = wd[--wn];\n    }\n");
+    em_str(self, "    if (conv == 'x' || conv == 'X' || conv == 'o' || conv == 'u') {\n");
+    em_str(self, "        fmt[k++] = 'l'; fmt[k++] = 'l'; fmt[k++] = conv; fmt[k] = 0;\n");
+    em_str(self, "        snprintf(tmp, sizeof tmp, fmt, uv);\n    } else {\n");
+    em_str(self, "        fmt[k++] = 'l'; fmt[k++] = 'l'; fmt[k++] = 'd'; fmt[k] = 0;\n");
+    em_str(self, "        snprintf(tmp, sizeof tmp, fmt, sv);\n    }\n");
+    em_str(self, "    c6_fmt_put(c6_fmt_cur(), tmp, strlen(tmp));\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_int(long long v, const char *spec)\n{\n");
+    em_str(self, "    c6_fmt_num(v, (unsigned long long)v, 1, spec);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_uint(unsigned long long v, const char *spec)\n{\n");
+    em_str(self, "    c6_fmt_num((long long)v, v, 0, spec);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_bool(int b, const char *spec)\n{\n");
+    em_str(self, "    struct c6_fspec f;\n    c6_fmt_parse(spec, &f);\n");
+    em_str(self, "    if (f.conv == 0 || f.conv == 's') {\n");
+    em_str(self, "        if (b) c6_fmt_str_spec(\"true\", 4, spec);\n");
+    em_str(self, "        else c6_fmt_str_spec(\"false\", 5, spec);\n    } else {\n");
+    em_str(self, "        c6_fmt_num((long long)(b ? 1 : 0), (unsigned long long)(b ? 1 : 0), 1, spec);\n    }\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_char(int c, const char *spec)\n{\n");
+    em_str(self, "    struct c6_fspec f;\n    char ch = (char)c;\n    c6_fmt_parse(spec, &f);\n");
+    em_str(self, "    if (f.conv == 0 || f.conv == 'c' || f.conv == 's')\n");
+    em_str(self, "        c6_fmt_str_spec(&ch, 1, spec);\n");
+    em_str(self, "    else c6_fmt_num((long long)c, (unsigned long long)c, 1, spec);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_ptr(const void *p, const char *spec)\n{\n");
+    em_str(self, "    struct c6_fspec f;\n    char tmp[64];\n    char out[80];\n");
+    em_str(self, "    int no = 0, n = 0, i = 0, pad = 0;\n");
+    em_str(self, "    uintptr_t v = (uintptr_t)p;\n    c6_fmt_parse(spec, &f);\n");
+    em_str(self, "    if (f.conv == 'X') snprintf(tmp, sizeof tmp, \"%llX\", (unsigned long long)v);\n");
+    em_str(self, "    else snprintf(tmp, sizeof tmp, \"%llx\", (unsigned long long)v);\n");
+    em_str(self, "    if (f.conv != 'x' && f.conv != 'X') { out[no++] = '0'; out[no++] = 'x'; }\n");
+    em_str(self, "    n = (int)strlen(tmp);\n");
+    em_str(self, "    for (i = 0; i < n; i++) out[no++] = tmp[i];\n");
+    em_str(self, "    pad = f.width - no;\n");
+    em_str(self, "    if (pad > 0 && f.left) {\n");
+    em_str(self, "        c6_fmt_put(c6_fmt_cur(), out, (size_t)no);\n");
+    em_str(self, "        for (i = 0; i < pad; i++) c6_fmt_put(c6_fmt_cur(), \" \", 1);\n");
+    em_str(self, "    } else if (pad > 0 && f.zero) {\n");
+    em_str(self, "        for (i = 0; i < pad; i++) c6_fmt_put(c6_fmt_cur(), \"0\", 1);\n");
+    em_str(self, "        c6_fmt_put(c6_fmt_cur(), out, (size_t)no);\n    } else {\n");
+    em_str(self, "        for (i = 0; i < pad; i++) c6_fmt_put(c6_fmt_cur(), \" \", 1);\n");
+    em_str(self, "        c6_fmt_put(c6_fmt_cur(), out, (size_t)no);\n    }\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_fmt_dbl(double v, const char *spec)\n{\n");
+    em_str(self, "    struct c6_fspec f;\n    char fmt[32];\n    char tmp[128];\n    int k = 0;\n");
+    em_str(self, "    c6_fmt_parse(spec, &f);\n    fmt[k++] = '%';\n");
+    em_str(self, "    if (f.left) fmt[k++] = '-';\n");
+    em_str(self, "    if (f.zero && !f.left) fmt[k++] = '0';\n");
+    em_str(self, "    if (f.plus) fmt[k++] = '+';\n");
+    em_str(self, "    if (f.alt) fmt[k++] = '#';\n");
+    em_str(self, "    if (f.width > 0) {\n");
+    em_str(self, "        char wd[12]; int wn = 0, w = f.width;\n");
+    em_str(self, "        while (w > 0) { wd[wn++] = (char)('0' + w % 10); w /= 10; }\n");
+    em_str(self, "        while (wn > 0) fmt[k++] = wd[--wn];\n    }\n");
+    em_str(self, "    if (f.has_prec) {\n");
+    em_str(self, "        char wd[12]; int wn = 0, w = f.prec;\n");
+    em_str(self, "        fmt[k++] = '.';\n");
+    em_str(self, "        if (w == 0) wd[wn++] = '0';\n");
+    em_str(self, "        while (w > 0) { wd[wn++] = (char)('0' + w % 10); w /= 10; }\n");
+    em_str(self, "        while (wn > 0) fmt[k++] = wd[--wn];\n    }\n");
+    em_str(self, "    fmt[k++] = f.conv ? f.conv : 'g';\n    fmt[k] = 0;\n");
+    em_str(self, "    snprintf(tmp, sizeof tmp, fmt, v);\n");
+    em_str(self, "    c6_fmt_put(c6_fmt_cur(), tmp, strlen(tmp));\n}\n");
+}
+
+static void em_runtime_inline(EmitC *self)
+{
+    int any = 0;
+
+    em_str(self, "#include <stdio.h>\n");
+    em_str(self, "#include <stdlib.h>\n");
+    em_str(self, "#include <string.h>\n");
+    em_str(self, "#include <stdint.h>\n");
+    em_str(self, "/* c6 runtime (inline) */\n");
+    if (self->need_slice_rt) {
+        em_rt_slice_impl(self, 1);
+        any = 1;
+    }
+    if (self->need_err) {
+        em_rt_err_impl(self, 1);
+        any = 1;
+    }
+    if (self->need_fstr) {
+        em_rt_fstr_impl(self, 1);
+        any = 1;
+    }
+    if (any)
+        em_ch(self, '\n');
+}
+
+/* c6rt.h：按需声明本次用到的 helper。 */
+static void em_rt_header(EmitC *self)
+{
+    int sl = self->need_slice_rt;
+    int er = self->need_err;
+    int fs = self->need_fstr;
+
+    if (!sl && !er && !fs)
+        sl = 1;
+    em_str(self, "/* c6rt.h -- c6 shared runtime (generated) */\n");
+    em_str(self, "#ifndef C6RT_H\n#define C6RT_H\n");
+    em_str(self, "#include <stddef.h>\n\n");
+    if (er) {
+        em_str(self, "struct c6_err_info { int id; const char *msg; };\n");
+        em_str(self, "void c6_err_set(int id, const char *msg);\n");
+        em_str(self, "int c6_err_iserr(void);\n");
+        em_str(self, "void c6_err_clear(void);\n");
+        em_str(self, "struct c6_err_info c6_err_take(void);\n");
+        em_str(self, "struct c6_err_info c6_err_peek(void);\n");
+        em_str(self, "void c6_catch_fallthrough(void);\n\n");
+    }
+    if (sl) {
+        em_str(self, "size_t c6_slice_at(size_t len, size_t idx);\n");
+        em_str(self, "size_t c6_slice_span(size_t len, size_t lo, size_t hi);\n\n");
+    }
+    if (fs) {
+        em_str(self, "void c6_fmt_begin(void);\n");
+        em_str(self, "char *c6_fmt_end(void);\n");
+        em_str(self, "char *c6_fmt_end_dup(void);\n");
+        em_str(self, "void c6_fmt_text(const char *s);\n");
+        em_str(self, "void c6_fmt_str(const char *s, const char *spec);\n");
+        em_str(self, "void c6_fmt_slice(const char *s, size_t n, const char *spec);\n");
+        em_str(self, "void c6_fmt_int(long long v, const char *spec);\n");
+        em_str(self, "void c6_fmt_uint(unsigned long long v, const char *spec);\n");
+        em_str(self, "void c6_fmt_bool(int b, const char *spec);\n");
+        em_str(self, "void c6_fmt_char(int c, const char *spec);\n");
+        em_str(self, "void c6_fmt_ptr(const void *p, const char *spec);\n");
+        em_str(self, "void c6_fmt_dbl(double v, const char *spec);\n\n");
+    }
+    em_str(self, "#endif /* C6RT_H */\n");
+}
+
+/* c6rt.c：按需落 helper 实现。 */
+static void em_rt_source(EmitC *self)
+{
+    int sl = self->need_slice_rt;
+    int er = self->need_err;
+    int fs = self->need_fstr;
+
+    if (!sl && !er && !fs)
+        sl = 1;
+    em_str(self, "/* c6rt.c -- c6 shared runtime (generated) */\n");
+    em_str(self, "#include \"c6rt.h\"\n");
+    em_str(self, "#include <stdio.h>\n");
+    em_str(self, "#include <stdlib.h>\n");
+    em_str(self, "#include <string.h>\n");
+    em_str(self, "#include <stdint.h>\n\n");
+    if (sl)
+        em_rt_slice_impl(self, 0);
+    if (er)
+        em_rt_err_impl(self, 0);
+    if (fs)
+        em_rt_fstr_impl(self, 0);
 }
 
 static void em_preamble(EmitC *self)
@@ -2744,6 +5081,76 @@ static void em_slice_defs(EmitC *self)
         em_str(self, " *data;\n");
         em_indent(self);
         em_str(self, "size_t len;\n");
+        self->indent--;
+        em_indent(self);
+        em_str(self, "};\n");
+    }
+    em_ch(self, '\n');
+}
+
+/* 元组按值结构体：struct c6_tuple_<sig> { T0 __c6_t0; T1 __c6_t1; ... }; */
+static void em_tuple_defs(EmitC *self)
+{
+    int i = 0;
+
+    if (!self || self->n_tuples <= 0)
+        return;
+    for (i = 0; i < self->n_tuples; i++) {
+        AstType *t = self->tuples[i];
+        AstType *e = 0;
+        int idx = 0;
+
+        em_str(self, "struct ");
+        em_tuple_tag(self, t);
+        em_str(self, " {\n");
+        self->indent++;
+        for (e = t->elems; e; e = e->next, idx++) {
+            em_indent(self);
+            em_type_decl(self, e, em_empty());
+            em_str(self, " __c6_t");
+            em_i64(self, idx);
+            em_str(self, ";\n");
+        }
+        self->indent--;
+        em_indent(self);
+        em_str(self, "};\n");
+    }
+    em_ch(self, '\n');
+}
+
+/* 按需发出已实例化的泛型 struct/union 定义（Vec@int -> struct Vec_int）。 */
+static void em_gen_defs(EmitC *self)
+{
+    int i = 0;
+
+    if (!self || self->n_gi <= 0)
+        return;
+    for (i = 0; i < self->n_gi; i++) {
+        AstDecl *d = self->gi_decl[i];
+        AstField *f = 0;
+        AstGenParam *oldp = self->gen_params;
+        AstGenArg *olda = self->gen_args;
+
+        em_str(self, d->kind == AD_UNION ? "union " : "struct ");
+        em_gen_emit_name(self, i);
+        em_str(self, " {\n");
+        self->indent++;
+        self->gen_params = d->gparams;
+        self->gen_args = self->gi_type[i]->args;
+        for (f = d->fields; f; f = f->next) {
+            em_indent(self);
+            if (f->type)
+                em_type_decl(self, f->type, f->name);
+            else
+                em_ident(self, f->name);
+            if (f->width) {
+                em_str(self, " : ");
+                em_expr(self, f->width);
+            }
+            em_str(self, ";\n");
+        }
+        self->gen_params = oldp;
+        self->gen_args = olda;
         self->indent--;
         em_indent(self);
         em_str(self, "};\n");
@@ -2828,7 +5235,7 @@ static void em_fwd_tags(EmitC *self, AstDecl *ds)
 
     for (d = ds; d; d = d->next) {
         if ((d->kind != AD_STRUCT && d->kind != AD_UNION)
-            || d->name.s.len <= 0)
+            || d->name.s.len <= 0 || d->gparams)
             continue;
         if (self->last != 0 && self->last != '\n' && self->last != ';')
             em_ch(self, '\n');
@@ -2973,6 +5380,8 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     em_scan_unit(self, u);
     em_preamble(self);
     em_slice_defs(self);
+    em_tuple_defs(self);
+    em_gen_defs(self);
     em_protos_unit(self, u);
     em_unit_body(self, u, 0, 0);
 }
@@ -2980,7 +5389,11 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
 static void em_scan_program(EmitC *self, AstProgram *p)
 {
     AstUnit *u = 0;
+    AstDecl *d = 0;
 
+    for (u = p->units; u; u = u->next)
+        for (d = u->decls; d; d = d->next)
+            em_gen_tmpl_add(self, d);
     for (u = p->units; u; u = u->next)
         em_scan_unit(self, u);
 }
@@ -2995,6 +5408,8 @@ static void em_program_all(EmitC *self, AstProgram *p)
     em_scan_program(self, p);
     em_preamble(self);
     em_slice_defs(self);
+    em_tuple_defs(self);
+    em_gen_defs(self);
     em_protos_program(self, p);
     for (u = p->units; u; u = u->next) {
         if (!first)
@@ -3002,6 +5417,34 @@ static void em_program_all(EmitC *self, AstProgram *p)
         first = 0;
         em_unit_body(self, u, p, 1);
     }
+}
+
+/* 两趟发射时重置每趟的扫描/发射状态（数组内容按计数覆盖，不用清） */
+static void em_pass_reset_extra(EmitC *x)
+{
+    if (!x)
+        return;
+    x->n_tuples = 0;
+    x->n_st = 0;
+    x->n_td = 0;
+    x->need_slice_rt = 0;
+    x->need_err = 0;
+    x->need_fstr = 0;
+    x->n_cl = 0;
+    x->n_sc = 0;
+    x->lex_depth = 0;
+    x->n_loop = 0;
+    x->stmt_direct = 0;
+    x->cur_ret = 0;
+    x->cur_fallible = 0;
+    x->cur_body = 0;
+    x->in_cleanup = 0;
+    x->cleanup_err = 0;
+    x->n_try = 0;
+    x->n_gt = 0;
+    x->n_gi = 0;
+    x->gen_params = 0;
+    x->gen_args = 0;
 }
 
 /* ---- 公共 API ---- */
@@ -3071,6 +5514,7 @@ int emitc_unit(EmitC *self, AstUnit *u)
     m.scope_mark = 0;
     m.in_function = 0;
     m.last = 0;
+    em_pass_reset_extra(&m);
     em_unit_all(&m, u, 0);
     if (m.overflow)
         return -1;
@@ -3079,6 +5523,9 @@ int emitc_unit(EmitC *self, AstUnit *u)
     self->rt_mode = m.rt_mode;
     self->rt_bounds = m.rt_bounds;
     self->need_runtime = m.need_runtime;
+    self->need_slice_rt = m.need_slice_rt;
+    self->need_err = m.need_err;
+    self->need_fstr = m.need_fstr;
     self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
@@ -3112,6 +5559,7 @@ int emitc_unit(EmitC *self, AstUnit *u)
     w.scope_mark = 0;
     w.in_function = 0;
     w.last = 0;
+    em_pass_reset_extra(&w);
     em_unit_all(&w, u, 0);
     if (w.overflow || w.len != n) {
         self->overflow = 1;
@@ -3123,6 +5571,12 @@ int emitc_unit(EmitC *self, AstUnit *u)
     self->last = w.last;
     self->line = w.line;
     self->col = w.col;
+    self->rt_mode = w.rt_mode;
+    self->rt_bounds = w.rt_bounds;
+    self->need_runtime = w.need_runtime;
+    self->need_slice_rt = w.need_slice_rt;
+    self->need_err = w.need_err;
+    self->need_fstr = w.need_fstr;
     return n;
 }
 
@@ -3155,6 +5609,7 @@ int emitc_program(EmitC *self, AstProgram *p)
     m.scope_mark = 0;
     m.in_function = 0;
     m.last = 0;
+    em_pass_reset_extra(&m);
     em_program_all(&m, p);
     if (m.overflow)
         return -1;
@@ -3162,6 +5617,9 @@ int emitc_program(EmitC *self, AstProgram *p)
     self->rt_mode = m.rt_mode;
     self->rt_bounds = m.rt_bounds;
     self->need_runtime = m.need_runtime;
+    self->need_slice_rt = m.need_slice_rt;
+    self->need_err = m.need_err;
+    self->need_fstr = m.need_fstr;
     self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
@@ -3195,6 +5653,7 @@ int emitc_program(EmitC *self, AstProgram *p)
     w.scope_mark = 0;
     w.in_function = 0;
     w.last = 0;
+    em_pass_reset_extra(&w);
     em_program_all(&w, p);
     if (w.overflow || w.len != n) {
         self->overflow = 1;
@@ -3206,6 +5665,12 @@ int emitc_program(EmitC *self, AstProgram *p)
     self->last = w.last;
     self->line = w.line;
     self->col = w.col;
+    self->rt_mode = w.rt_mode;
+    self->rt_bounds = w.rt_bounds;
+    self->need_runtime = w.need_runtime;
+    self->need_slice_rt = w.need_slice_rt;
+    self->need_err = w.need_err;
+    self->need_fstr = w.need_fstr;
     return n;
 }
 
@@ -3238,6 +5703,22 @@ int emitc_runtime_needed(EmitC *self)
     if (!self)
         return 0;
     return self->need_runtime && self->rt_mode == EMIT_RT_SHARED;
+}
+
+/* runtime helper 分组位掩码：1=slice、2=err、4=fstr（供 CLI 写共享 runtime）。 */
+int emitc_runtime_flags(EmitC *self)
+{
+    int f = 0;
+
+    if (!self)
+        return 0;
+    if (self->need_slice_rt)
+        f |= 1;
+    if (self->need_err)
+        f |= 2;
+    if (self->need_fstr)
+        f |= 4;
+    return f;
 }
 
 /* 两趟发射固定内容：measure(buf=0) 一次、write 一次；返回字节数或 -1。 */
@@ -3536,7 +6017,7 @@ test "正常向量：类型/控制流/表达式优先级/转义/注释" {
         return err(21, "切片类型定义/声明不对");
     if (!strstr(out, "int32_t z = add(x, y);"))
         return err(22, "调用表达式输出不对");
-    if (!strstr(out, "/* defer (MVP: inlined) */"))
+    if (!strstr(out, "/* defer */"))
         return err(23, "defer 降级注释缺失");
     if (!strstr(out, "/* test: 样例 (MVP: test block not emitted) */"))
         return err(24, "test 块注释缺失");
@@ -3883,4 +6364,132 @@ test "扩展：切片/foreach/方法降级 + c6rt 共享/内联 + 两趟稳定" 
         return err(17, "inline 不该 include c6rt.h");
     if (emitc_runtime_header(&ec) <= 0)
         return err(18, "runtime_header 生成失败");
+}
+
+test "二期：tuple/defer/err/f-string 降级与 runtime flags" {
+    u8 arena_buf[1 << 16] = { 0 };
+    Arena a = arena_make(arena_buf, sizeof arena_buf);
+    AstBuilder b = ast_builder(&a, S("ext2.c6"));
+    AstUnit *u = ast_unit(&a, S("ext2.c6"));
+    AstDecl *ft = 0;
+    AstDecl *ftup = 0;
+    AstDecl *fm = 0;
+    AstType *t1 = 0;
+    AstType *t2 = 0;
+    AstType *tt = 0;
+    AstStmt *blk = 0;
+    AstStmt *mb = 0;
+    AstStmt *cb = 0;
+    AstExpr *er = 0;
+    AstExpr *lit = 0;
+    AstExpr *a1 = 0;
+    AstExpr *a2 = 0;
+    AstExpr *call = 0;
+    AstExpr *fs = 0;
+    AstFStrPart *p1 = 0;
+    AstFStrPart *p2 = 0;
+    AstDecl *d1 = 0;
+    AstDecl *d2 = 0;
+    AstDecl *vd = 0;
+    AstDecl *vd2 = 0;
+    char out[1 << 15] = { 0 };
+    char out2[1 << 15] = { 0 };
+    EmitOpts o = { 0 };
+    EmitC ec = { 0 };
+    int n = 0;
+    int fl = 0;
+
+    /* int!error f(void) { defer {} return err(7, "bad"); } */
+    ft = b.d_func(S("f"), b.t_int(32, 0), 0, 0);
+    ft->flags |= AST_DF_FALLIBLE;
+    blk = b.s_block();
+    ft->body = blk;
+    block_add(blk, b.s_defer(b.s_block(), 0));
+    er = b.e_err(0);
+    er->args = b.e_int(7, 10, 0);
+    er->args->next = b.e_str(S("bad"));
+    block_add(blk, b.s_return(er));
+    unit_add_decl(u, ft);
+
+    /* (int,int) g(void) { (int q, int r) = ...; return (int,int){1,2}; } */
+    t1 = b.t_int(32, 0);
+    t2 = b.t_int(32, 0);
+    t1->next = t2;
+    tt = b.t_tuple(t1);
+    ftup = b.d_func(S("g"), tt, 0, 0);
+    blk = b.s_block();
+    ftup->body = blk;
+    call = b.e_call(b.e_ident(S("g")), 0);
+    d1 = b.d_var(S("q"), b.t_int(32, 0), 0);
+    d2 = b.d_var(S("r"), b.t_int(32, 0), 0);
+    d1->next = d2;
+    block_add(blk, b.s_destruct(d1, call));
+    a1 = b.e_int(1, 10, 0);
+    a2 = b.e_int(2, 10, 0);
+    a1->next = a2;
+    lit = b.e_tuple_lit(a1);
+    lit->type = tt;
+    block_add(blk, b.s_return(lit));
+    unit_add_decl(u, ftup);
+
+    /* main: f-string、try/catch 提升 */
+    fm = b.d_func(S("main"), b.t_int(32, 0), 0, 0);
+    fm->flags |= AST_DF_FALLIBLE;
+    mb = b.s_block();
+    fm->body = mb;
+    block_add(mb, b.s_decl(b.d_var(S("n"), b.t_int(32, 0),
+        b.e_int(42, 10, 0))));
+    p1 = b.fstr_part_new();
+    p1->kind = AST_FS_TEXT;
+    p1->text = S("n=");
+    p2 = b.fstr_part_new();
+    p2->kind = AST_FS_EXPR;
+    p2->spec = S("3");
+    p2->expr = b.e_ident(S("n"));
+    fs = b.e_fstring(0);
+    fstring_add_part(fs, p1);
+    fstring_add_part(fs, p2);
+    block_add(mb, b.s_expr(fs));
+    call = b.e_call(b.e_ident(S("f")), 0);
+    vd = b.d_var(S("v"), b.t_int(32, 0), b.e_try(call));
+    block_add(mb, b.s_decl(vd));
+    cb = b.s_block();
+    block_add(cb, b.s_return(b.e_int(0, 10, 0)));
+    call = b.e_call(b.e_ident(S("f")), 0);
+    vd2 = b.d_var(S("w"), b.t_int(32, 0),
+                  b.e_catch(call, S("e"), cb));
+    block_add(mb, b.s_decl(vd2));
+    block_add(mb, b.s_return(b.e_int(0, 10, 0)));
+    unit_add_decl(u, fm);
+    if (!ft || !ftup || !fm || !tt || !lit || !fs || b.oom)
+        return err(1, "工厂失败");
+
+    emitc_open(&ec, out, sizeof out, o);
+    n = emitc_unit(&ec, u);
+    if (n <= 0)
+        return err(2, "发射失败 n<=0");
+    if (emitc_finish(&ec) != n)
+        return err(3, "发射失败 finish");
+    if (emitc_errors(&ec) != 0)
+        return err(4, "发射失败 errors");
+    if (!strstr(out, "struct c6_tuple_tuple_i32_i32 {"))
+        return err(3, "tuple 结构体定义缺失");
+    if (!strstr(out, "/* defer */") || !strstr(out, "c6_err_set(7, \"bad\")"))
+        return err(4, "defer/err 降级缺失");
+    if (!strstr(out, "c6_try") || !strstr(out, " = f();")
+        || !strstr(out, "c6_err_iserr()"))
+        return err(5, "try 提升缺失");
+    if (!strstr(out, "c6_err_take()") || !strstr(out, "c6_catch_fallthrough()"))
+        return err(6, "catch 降级缺失");
+    if (!strstr(out, "c6_fmt_begin()") || !strstr(out, "c6_fmt_int(")
+        || !strstr(out, "\"3\""))
+        return err(7, "f-string 降级缺失");
+    fl = emitc_runtime_flags(&ec);
+    if ((fl & 2) == 0 || (fl & 4) == 0)
+        return err(8, "runtime flags 缺 err/fstr 位");
+    if (!strstr(out, "#include \"c6rt.h\""))
+        return err(9, "shared 模式缺 c6rt.h include");
+    emitc_open(&ec, out2, sizeof out2, o);
+    if (emitc_unit(&ec, u) != n || strcmp(out, out2) != 0)
+        return err(10, "两趟输出不一致");
 }
