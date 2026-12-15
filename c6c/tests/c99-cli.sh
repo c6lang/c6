@@ -357,7 +357,124 @@ else
     bad "单文件多个 main" "rc=$rc $(head -1 "$W/mm.err")"
 fi
 
-# ---- 10. 不产生 .o / 临时文件残留 ----
+# ---- 10. c6 裸 tag 名（§3.7）：struct/union/enum 自动 typedef ----
+# 源码按 c6 惯例写：struct/union/enum 的 tag 名本身就是类型名，原型/成员/
+# 局部变量/返回值和形参里都可以不带关键字裸用。生成的 C99 必须补同名
+# typedef，且与源码里手写的 `typedef struct Box Box;` 不重复。
+cat >"$W/baretag.c6" <<'EOF'
+/* c6 惯用写法：tag 名本身就是类型名（grammar §3.7），struct/union/enum 三种
+ * 都要能在原型、成员、局部变量、返回值、形参里裸用。 */
+#include <stdio.h>
+
+struct Point {
+    int x;
+    double[:] v;
+};
+
+struct Box {
+    int w;
+    int h;
+};
+typedef struct Box Box;         /* 手写恒等 typedef：产物里不能再补一条 */
+
+union Word {
+    unsigned int u;
+    int i;
+};
+
+enum Color {
+    RED = 1,
+    GREEN = 2,
+    BLUE = 4
+};
+
+int norm(Point *self)
+{
+    int i = 0;
+    double total = 0.0;
+    for (i = 0; i < (int)self->v.len; i++)
+        total += self->v.data[i];
+    return (int)total;
+}
+
+Point make_point(int x, double[:] v)
+{
+    Point p = { 0 };
+    p.x = x;
+    p.v = v;
+    return p;
+}
+
+int area(Box *self) { return self->w * self->h; }
+int bits(Word *self) { return self->i; }
+Color next_color(Color c) { return (Color)((int)c + 1); }
+
+int main(void)
+{
+    double arr[2] = { 3.0, 4.0 };
+    Point p = make_point(7, arr);
+    Point *q = &p;
+    Box b = { 3, 5 };
+    Box b2 = { 2, 4 };
+    Word w = { 0 };
+    Color c = GREEN;
+
+    w.i = 9;
+    printf("%d %d %d %d\n", p.x, q->norm(), (&b)->area(), b2.area());
+    printf("%d %f %d\n", w.bits(), (double)p.x, (int)next_color(c));
+    return 0;
+}
+EOF
+"$C6C99" --emit-c99 --single-c -o "$W/baretag.c" "$W/baretag.c6" \
+    >"$W/bt.emit.out" 2>"$W/bt.emit.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -f "$W/baretag.c" ]; then
+    ok "裸 tag 名（struct/union/enum）单文件发射"
+else
+    bad "裸 tag 名单文件发射" "rc=$rc $(head -1 "$W/bt.emit.err")"
+fi
+n_pt=$(grep -c -x 'typedef struct Point Point;' "$W/baretag.c")
+n_box=$(grep -c -x 'typedef struct Box Box;' "$W/baretag.c")
+n_wd=$(grep -c -x 'typedef union Word Word;' "$W/baretag.c")
+n_cl=$(grep -c -x 'typedef enum Color Color;' "$W/baretag.c")
+if [ "$n_pt" = 1 ] && [ "$n_box" = 1 ] && [ "$n_wd" = 1 ] && [ "$n_cl" = 1 ]; then
+    ok "§3.7 自动 typedef：struct/union/enum 各一条且与手写 typedef 不重复"
+else
+    bad "§3.7 自动 typedef 条数" \
+        "Point=$n_pt Box=$n_box Word=$n_wd Color=$n_cl"
+fi
+tline=$(grep -n -x 'typedef struct Point Point;' "$W/baretag.c" | cut -d: -f1)
+uline=$(grep -n '^Point make_point(' "$W/baretag.c" | head -1 | cut -d: -f1)
+if [ -n "$tline" ] && [ -n "$uline" ] && [ "$tline" -lt "$uline" ] \
+    && grep -q '^int32_t Point_norm(Point \*self);$' "$W/baretag.c" \
+    && grep -q '^int32_t Word_bits(Word \*self);$' "$W/baretag.c" \
+    && grep -q '^Color next_color(Color c);$' "$W/baretag.c"; then
+    ok "§3.7 裸名作形参/返回值，且 typedef 在使用点之前"
+else
+    bad "§3.7 裸名用法/发射次序" "typedef=$tline use=$uline"
+fi
+if strict_cc "$W/bin/baretag_c99" "$W/baretag.c"; then
+    ok "裸 tag 名产物严格 cc 编译+链接"
+else
+    bad "裸 tag 名产物严格 cc" "$(head -2 "$W/cc.err")"
+fi
+"$W/bin/baretag_c99" >"$W/bt.c99.out" 2>&1
+crc=$?
+"$C6C" -o "$W/bin/baretag_native" "$W/baretag.c6" \
+    >"$W/bt.nat.out" 2>"$W/bt.nat.err"
+if [ $? != 0 ]; then
+    bad "native 裸 tag 名编译" "$(head -1 "$W/bt.nat.err")"
+else
+    "$W/bin/baretag_native" >"$W/bt.native.out" 2>&1
+    nrc=$?
+    if [ "$crc" = "$nrc" ] && cmp -s "$W/bt.c99.out" "$W/bt.native.out"; then
+        ok "裸 tag 名运行输出+退出码与 native 一致（$crc）"
+    else
+        bad "裸 tag 名运行" "c99=$crc native=$nrc $(head -1 "$W/bt.c99.out")"
+    fi
+fi
+
+# ---- 11. 不产生 .o / 临时文件残留 ----
 (
     cd "$W/noobj" || exit 1
     "$C6C99" --single-c -o one.c "$BENCH/arith.c6" >/dev/null 2>&1

@@ -1,0 +1,327 @@
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:157:1: error: unknown type name ‘u32’
+  157 | u32 Str_hash(Str *self);
+      | ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:169:61: error: unknown type name ‘u32’
+  169 | /* fallible */ int32_t Str_to_base(Str *self, int32_t base, u32 *out);
+      |                                                             ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:171:46: error: unknown type name ‘u64’
+  171 | /* fallible */ int32_t Str_to_u64(Str *self, u64 *out);
+      |                                              ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_at’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:227:24: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  227 |     return i >= 0 && i < self->s.len ? self->s[i] : 0;
+      |                        ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:227:47: error: subscripted value is neither array nor pointer nor vector
+  227 |     return i >= 0 && i < self->s.len ? self->s[i] : 0;
+      |                                               ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘get’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:236:20: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  236 |     if (i < 0 || i >= self->s.len) {
+      |                    ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:239:19: error: subscripted value is neither array nor pointer nor vector
+  239 |     *out = self->s[i];
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_take’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:252:11: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  252 |     if (k > self->s.len) {
+      |           ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_drop’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:268:11: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  268 |     if (k > self->s.len) {
+      |           ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_sub’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:285:15: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  285 |     if (start > self->s.len) {
+      |               ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:291:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  291 |     if (start + n > self->s.len) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_cmp’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:306:20: error: subscripted value is neither array nor pointer nor vector
+  306 |         if (self->s[i] != o.data[c6_slice_at(o.len, i)]) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:307:27: error: subscripted value is neither array nor pointer nor vector
+  307 |             return self->s[i] < o.data[c6_slice_at(o.len, i)] ? -1 : 1;
+      |                           ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_find’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:338:23: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  338 |         for (j = 0; j < needle.len; j++) {
+      |                       ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:339:24: error: subscripted value is neither array nor pointer nor vector
+  339 |             if (self->s[i + j] != needle.data[c6_slice_at(needle.len, j)]) {
+      |                        ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:343:15: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  343 |         if (j == needle.len) {
+      |               ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_find_char’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:356:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  356 |     for (i = 0; i < self->s.len; i++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:357:20: error: subscripted value is neither array nor pointer nor vector
+  357 |         if (self->s[i] == c) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_starts_with’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:373:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  373 |     for (i = 0; i < p.len; i++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:374:20: error: subscripted value is neither array nor pointer nor vector
+  374 |         if (self->s[i] != p.data[c6_slice_at(p.len, i)]) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_ends_with’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:391:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  391 |     for (i = 0; i < p.len; i++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:392:20: error: subscripted value is neither array nor pointer nor vector
+  392 |         if (self->s[off + i] != p.data[c6_slice_at(p.len, i)]) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_last_find’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:421:23: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  421 |         for (j = 0; j < needle.len; j++) {
+      |                       ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:422:24: error: subscripted value is neither array nor pointer nor vector
+  422 |             if (self->s[i + j] != needle.data[c6_slice_at(needle.len, j)]) {
+      |                        ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:426:15: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  426 |         if (j == needle.len) {
+      |               ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_last_find_char’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:440:20: error: subscripted value is neither array nor pointer nor vector
+  440 |         if (self->s[i] == c) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_count_char’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:454:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  454 |     for (i = 0; i < self->s.len; i++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:455:20: error: subscripted value is neither array nor pointer nor vector
+  455 |         if (self->s[i] == c) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_count_sub’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:474:23: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  474 |         for (j = 0; j < needle.len; j++) {
+      |                       ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:475:24: error: subscripted value is neither array nor pointer nor vector
+  475 |             if (self->s[i + j] != needle.data[c6_slice_at(needle.len, j)]) {
+      |                        ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:479:15: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  479 |         if (j == needle.len) {
+      |               ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_trim_left’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:500:14: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  500 |     while (b < self->s.len && is_space(self->s[b])) {
+      |              ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:500:47: error: subscripted value is neither array nor pointer nor vector
+  500 |     while (b < self->s.len && is_space(self->s[b])) {
+      |                                               ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_trim_right’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:513:37: error: subscripted value is neither array nor pointer nor vector
+  513 |     while (e > 0 && is_space(self->s[e - 1])) {
+      |                                     ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_trim’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:527:37: error: subscripted value is neither array nor pointer nor vector
+  527 |     while (b < e && is_space(self->s[b])) {
+      |                                     ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:530:37: error: subscripted value is neither array nor pointer nor vector
+  530 |     while (e > b && is_space(self->s[e - 1])) {
+      |                                     ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: At top level:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:538:1: error: unknown type name ‘u32’
+  538 | u32 Str_hash(Str *self)
+      | ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_hash’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:541:5: error: unknown type name ‘u32’
+  541 |     u32 h = 2166136261u;
+      |     ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:543:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  543 |     for (i = 0; i < self->s.len; i++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:544:19: error: ‘u32’ undeclared (first use in this function)
+  544 |         h = (h ^ (u32)(u8)self->s[i]) * 16777619u;
+      |                   ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:544:19: note: each undeclared identifier is reported only once for each function it appears in
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:544:24: error: ‘u8’ undeclared (first use in this function)
+  544 |         h = (h ^ (u32)(u8)self->s[i]) * 16777619u;
+      |                        ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:544:27: error: expected ‘)’ before ‘self’
+  544 |         h = (h ^ (u32)(u8)self->s[i]) * 16777619u;
+      |             ~             ^~~~
+      |                           )
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_copy_upper’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:570:13: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  570 |     if (cap <= self->s.len) {
+      |             ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:573:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  573 |     for (i = 0; i < self->s.len; i++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:574:36: error: subscripted value is neither array nor pointer nor vector
+  574 |         dst[i] = upper_char(self->s[i]);
+      |                                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_copy_lower’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:587:13: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  587 |     if (cap <= self->s.len) {
+      |             ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:590:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  590 |     for (i = 0; i < self->s.len; i++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:591:36: error: subscripted value is neither array nor pointer nor vector
+  591 |         dst[i] = lower_char(self->s[i]);
+      |                                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_to_int’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:612:13: error: subscripted value is neither array nor pointer nor vector
+  612 |     if (p->s[0] == '-' || p->s[0] == '+') {
+      |             ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:612:31: error: subscripted value is neither array nor pointer nor vector
+  612 |     if (p->s[0] == '-' || p->s[0] == '+') {
+      |                               ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:613:19: error: subscripted value is neither array nor pointer nor vector
+  613 |         neg = p->s[0] == '-';
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:616:14: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  616 |     for (; i < p->s.len; i++) {
+      |              ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:617:17: error: subscripted value is neither array nor pointer nor vector
+  617 |         if (p->s[i] < '0' || p->s[i] > '9') {
+      |                 ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:617:34: error: subscripted value is neither array nor pointer nor vector
+  617 |         if (p->s[i] < '0' || p->s[i] > '9') {
+      |                                  ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:621:27: error: subscripted value is neither array nor pointer nor vector
+  621 |         v = v * 10 + (p->s[i] - '0');
+      |                           ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: At top level:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:637:61: error: unknown type name ‘u32’
+  637 | /* fallible */ int32_t Str_to_base(Str *self, int32_t base, u32 *out)
+      |                                                             ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:688:46: error: unknown type name ‘u64’
+  688 | /* fallible */ int32_t Str_to_u64(Str *self, u64 *out)
+      |                                              ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_strip_prefix’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:756:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  756 |     for (i = 0; i < p.len; i++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:757:20: error: subscripted value is neither array nor pointer nor vector
+  757 |         if (self->s[i] != p.data[c6_slice_at(p.len, i)]) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_strip_suffix’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:776:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  776 |     for (i = 0; i < p.len; i++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:777:20: error: subscripted value is neither array nor pointer nor vector
+  777 |         if (self->s[b + i] != p.data[c6_slice_at(p.len, i)]) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_find_at’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:795:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  795 |     for (j = 0; j < needle.len; j++) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:796:20: error: subscripted value is neither array nor pointer nor vector
+  796 |         if (self->s[from + j] != needle.data[c6_slice_at(needle.len, j)]) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_replace’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:821:14: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  821 |     while (i < self->s.len) {
+      |              ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:824:56: error: comparison of integer expressions of different signedness: ‘size_t’ {aka ‘long unsigned int’} and ‘int32_t’ {aka ‘int’} [-Werror=sign-compare]
+  824 |             if (k + n + (self->s.len - i - needle.len) >= cap) {
+      |                                                        ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:828:45: error: ‘usize’ undeclared (first use in this function)
+  828 |                 memcpy(dst + k, repl.data, (usize)n);
+      |                                             ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:828:51: error: expected ‘)’ before ‘n’
+  828 |                 memcpy(dst + k, repl.data, (usize)n);
+      |                       ~                           ^
+      |                                                   )
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:833:47: error: comparison of integer expressions of different signedness: ‘size_t’ {aka ‘long unsigned int’} and ‘int32_t’ {aka ‘int’} [-Werror=sign-compare]
+  833 |             if (k + 1 + (self->s.len - i - 1) >= cap) {
+      |                                               ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:836:31: error: subscripted value is neither array nor pointer nor vector
+  836 |             dst[k++] = self->s[i++];
+      |                               ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_copy_to’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:866:13: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  866 |     if (cap <= self->s.len) {
+      |             ^~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:869:32: error: ‘usize’ undeclared (first use in this function)
+  869 |     memcpy(dst, self->s.data, (usize)self->s.len);
+      |                                ^~~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:869:38: error: expected ‘)’ before ‘self’
+  869 |     memcpy(dst, self->s.data, (usize)self->s.len);
+      |           ~                          ^~~~
+      |                                      )
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘has’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:889:22: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  889 |     while (self->pos < self->s.len) {
+      |                      ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:890:20: error: subscripted value is neither array nor pointer nor vector
+  890 |         if (self->s[self->pos] != self->sep) {
+      |                    ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘next’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:904:22: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  904 |     while (self->pos < self->s.len && self->s[self->pos] != self->sep) {
+      |                      ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:904:46: error: subscripted value is neither array nor pointer nor vector
+  904 |     while (self->pos < self->s.len && self->s[self->pos] != self->sep) {
+      |                                              ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:908:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  908 |     if (self->pos < self->s.len) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: At top level:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:924:9: error: conflicting types for ‘has’; have ‘int32_t(Lines *)’ {aka ‘int(Lines *)’}
+  924 | int32_t has(Lines *self)
+      |         ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:886:9: note: previous definition of ‘has’ with type ‘int32_t(Split *)’ {aka ‘int(Split *)’}
+  886 | int32_t has(Split *self)
+      |         ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘has’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:927:22: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  927 |     return self->pos < self->s.len;
+      |                      ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: At top level:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:931:5: error: conflicting types for ‘next’; have ‘Str(Lines *)’
+  931 | Str next(Lines *self)
+      |     ^~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:899:5: note: previous definition of ‘next’ with type ‘Str(Split *)’
+  899 | Str next(Split *self)
+      |     ^~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘next’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:936:22: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  936 |     while (self->pos < self->s.len && self->s[self->pos] != '\n') {
+      |                      ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:936:46: error: subscripted value is neither array nor pointer nor vector
+  936 |     while (self->pos < self->s.len && self->s[self->pos] != '\n') {
+      |                                              ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:940:19: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  940 |     if (self->pos < self->s.len) {
+      |                   ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘join’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:976:23: error: comparison of integer expressions of different signedness: ‘int32_t’ {aka ‘int’} and ‘size_t’ {aka ‘long unsigned int’} [-Werror=sign-compare]
+  976 |         for (j = 0; j < parts[i].s.len; j++) {
+      |                       ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: At top level:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:988:9: error: conflicting types for ‘has’; have ‘int32_t(Fields *)’ {aka ‘int(Fields *)’}
+  988 | int32_t has(Fields *self)
+      |         ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:886:9: note: previous definition of ‘has’ with type ‘int32_t(Split *)’ {aka ‘int(Split *)’}
+  886 | int32_t has(Split *self)
+      |         ^~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘has’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:992:45: error: subscripted value is neither array nor pointer nor vector
+  992 |     while (self->pos < n && is_space(self->s[self->pos])) {
+      |                                             ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: At top level:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:999:5: error: conflicting types for ‘next’; have ‘Str(Fields *)’
+  999 | Str next(Fields *self)
+      |     ^~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:899:5: note: previous definition of ‘next’ with type ‘Str(Split *)’
+  899 | Str next(Split *self)
+      |     ^~~~
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘next’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:1005:45: error: subscripted value is neither array nor pointer nor vector
+ 1005 |     while (self->pos < n && is_space(self->s[self->pos])) {
+      |                                             ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:1009:46: error: subscripted value is neither array nor pointer nor vector
+ 1009 |     while (self->pos < n && !is_space(self->s[self->pos])) {
+      |                                              ^
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c: In function ‘Str_at’:
+/media/winger/_dde_data/superc/.git/dsh-worktrees/session-04bbc483-fed1-43c2-ad1d-4a051b31/.vtmp/str.c:228:1: error: control reaches end of non-void function [-Werror=return-type]
+  228 | }
+      | ^
+cc1: all warnings being treated as errors
