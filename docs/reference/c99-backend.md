@@ -124,3 +124,77 @@ cmp stage3.o stage4.o                    # 自举不动点
 
 导入的 libc 名字靠「私有标识符 + `__asm__` 标签」绕开宿主头文件；tcc 也支持 asm 标签，
 所以只有 `alias` 属性需要额外那条路。
+
+## 新 C99 后端（c6c99）性能门禁
+
+`docs/design/c6-ast-c99-design.md` 的新 AST → 可读 C99 路径由独立工具 `c6c99`
+实现（二进制约定 `c6c/build/c6c99`）。它的人类可读性、体积与运行性能由
+`c6c/bench/c99perf.py` + `c6c/bench/c99-thresholds.json` 守住；旧 `--emit-c`
+（内联运行时、字节数组、1.2 MB C）是这条门禁明确要挡住的回退形态。
+
+### 语料与 CLI 约定
+
+- 语料在 `c6c/bench/c99/*.c6`：`arith` / `array` / `calls` / `structs` / `branch`，
+  纯 C 子集、无 c6 扩展、所有局部变量带初始化器（C19），`int main(void)` 返回
+  确定性校验和（0-255）；每个 native 实测约 70–230 ms。
+- 单文件模式：`c6c99 --emit-c99 --single-c -o out.c bench.c6`，生成 C 经宿主
+  `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror` 编译+链接后运行。
+- 逐文件模式：`c6c99 --emit-c99 -o outdir/ bench.c6`，检查生成的 `.c` 存在、
+  总字节数与可读性禁忌，并逐个严格 `-c` 编译一次（不计时，单文件模式已测
+  `cc_ms`）。
+
+### 指标与口径
+
+- `native_build_ms` / `native_run_ms`：`c6c -o native bench.c6` 的编译耗时，
+  以及原生可执行文件跑 `--runs` 次取最快（先 warmup 一次，不计时）。
+- `emit_ms` / `emit_rss_mb`：`c6c99` 发射耗时与峰值 RSS（best-of-N，`os.wait4`
+  的 `ru_maxrss`，每个子进程独立）。
+- `cc_ms`：宿主 cc 严格编译+链接单文件生成 C 的耗时（best-of-N）。
+- `c99_run_ms`：生成的可执行文件跑 `--runs` 次取最快；与原生比较退出码和 stdout。
+- `run_ratio = c99_run_ms / max(native_run_ms, 1)`；`native_run_ms < min_abs_ms`
+  时改用绝对差 `c99_run_ms <= native_run_ms + min_abs_ms`，避免毫秒噪声放大比值。
+- `size_ratio = 生成单文件 C 字节 / 源字节`；逐文件模式另有 `perfile_size_ratio`。
+- `forbidden_hits`：生成 C 中 `R(`、`FR[`、`__c99_`、`__asm__`、`D[`、`c6_ld`/
+  `c6_st`、`c6c_init_data`、`__c6_co_` 的命中数（纯 C 子集应为 0）。
+- `strict_warnings`：宿主 cc 严格编译的告警数（`-Werror` 默认开启，`--allow-warnings`
+  仅供自测）；`total_ms = emit_ms + cc_ms + c99_run_ms`。
+
+### 阈值与命令
+
+阈值文件：`c6c/bench/c99-thresholds.json`（带 note 说明）。默认门槛：
+`run_ratio_max=1.5`、`min_abs_ms=5`、`cc_ms_max=2000`、`emit_ms_max=1000`、
+`emit_rss_mb_max=256`、`size_ratio_max=8`、`perfile_size_ratio_max=8`、
+`forbidden_hits_max=0`、`strict_warnings_max=0`。
+
+```sh
+# 直接跑（默认 both 模式；缺工具/门槛超限的退出码见下）
+python3 c6c/bench/c99perf.py --assert
+python3 c6c/bench/c99perf.py --mode single --filter arith --json /tmp/c99perf.json --assert
+
+# 薄封装（自动定位仓库根，默认 C6C99=c6c/build/c6c99、C6C=c6c/build/c6c）
+c6c/tests/c99-perf.sh
+
+# CMake / CTest
+cmake --build build --target c99perf
+cmake --build build --target check-all-perf     # 全量验收 + 性能门禁
+ctest --test-dir build -L perf                  # c6c-bench + c6c-c99perf
+ctest --test-dir build -LE perf                 # 常规回归排除性能门禁
+```
+
+退出码：0 通过；1 `--assert` 下任一门槛超限或行为不一致；2 用法错误或工具
+（`c6c99` / `c6c` / `cc`）缺失。`c99perf` 不在 `fast` / `check-all-c6c` 里，
+只进 `check-all-perf` 与 CTest `perf` 标签。当前 `c6c99` 的 CMake target 尚未
+落地，`c99perf` 不挂 `DEPENDS c6c99`，由脚本运行期检查 `${C6C_BUILD}/c6c99`
+可执行（缺失即退出 2）；target 落地后再补依赖。
+
+### 加 bench / 调阈值
+
+- 加 bench：在 `c6c/bench/c99/` 放一个纯 C 子集 `.c6`（15–40 行，所有局部变量
+  必须带初始化器，避免有符号溢出等 UB，`int main(void)` 返回 0–255 校验和或
+  固定输出；native 耗时做到 ≥30 ms，最好 50–300 ms）。脚本按文件名自动发现，
+  不需要改 CMake。
+- 调阈值：只改 `c6c/bench/c99-thresholds.json` 的数值，并在对应 `*_note` 写明
+  实测基线与放宽/收紧理由；不要把 `forbidden_hits_max` / `strict_warnings_max`
+  当成临时放水口，它们对应设计文档 §4.2 的 R1/R5。
+- 自测脚本本身：可写临时 shim 模拟 `c6c99`（把纯 C 子集原样 `cat` 成 `.c`），
+  用 `--allow-warnings` 与临时阈值文件验证超限判定；不要改正式阈值。

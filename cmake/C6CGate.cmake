@@ -26,7 +26,7 @@ add_custom_target(check-all-c6c
   COMMENT "c6c: check-all-c6c（全量验收：fixpoint / 全部后端 / wasm32 直出 / 语料 / 编出 tcc + 第三代 selfhost + c6c .o 链接 vmlinux 启动）")
 
 add_custom_target(check-all-perf
-  DEPENDS check-all-c6c bench-c6c
+  DEPENDS check-all-c6c bench-c6c c99perf
   COMMENT "c6c: check-all-perf（全量验收 + 性能/内存硬指标）")
 
 # ---------------------------------------------------------------------------
@@ -93,6 +93,12 @@ if(BUILD_TESTING)
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target bench-c6c)
   set_tests_properties(c6c-bench PROPERTIES LABELS "perf" TIMEOUT 1800)
+
+  # 新 C99 后端性能门禁（c6c99 缺失时脚本报错退出 2，用例为红而不是静默跳过）。
+  add_test(NAME c6c-c99perf
+           COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+                   --target c99perf)
+  set_tests_properties(c6c-c99perf PROPERTIES LABELS "perf" TIMEOUT 900)
 
   # 一条命令的入口（和仓库里 `check-install` 同一个风格）：
   #   cmake --build build --target check-c6c       验收 (1)(2)(3) + 上游 tests1/tests2
