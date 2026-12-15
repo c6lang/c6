@@ -1,0 +1,326 @@
+# C99 后端替换失败归因清单 — `c6c --emit-c` → `c6c99`（`std/analysis/emitc.c6`）
+
+生成：2026-12-15。基线：本 worktree `main`，`cmake --build build -j 40` 通过。
+
+**只读诊断声明**：本文是本次任务唯一新增的文件。`std/analysis/emitc.c6`、`std/analysis/parse.c6`、`c6c/tests/c99-cli.sh`、`c6c/src/c99.c6` 均未改动（`std/analysis/emitc.c6` / `c6c/tests/c99-cli.sh` 由并行任务负责修复）。所有探针（`probe.c6`、`probe2.c6`）与中间产物放在 `/tmp/parity/`，不进仓库。
+
+## 复现口径
+
+三种组合（下表 A/B/C）：
+
+| 组合 | 命令 | 说明 |
+|---|---|---|
+| A | `c6c99 -I . --c99-runtime=inline --single-c -o out.c tests/<f>.c6` | 单文件 TU + 内联运行时 |
+| B | `c6c99 -I . --c99-runtime=inline -o . tests/<f>.c6` | 逐文件 + 内联运行时 |
+| C | `c6c99 -I . --c99-runtime=shared -o . tests/<f>.c6` | 逐文件 + 共享 c6rt.c/h |
+
+产物用 `cc -std=c99 -w -c` 编译。三态判定：
+
+- `OK` —— 发射成功且每个 `.c` 都编过；
+- `CC_FAIL` —— 发射成功，C 编译失败；
+- `EMIT_FAIL` —— `c6c99` 退出非 0（解析错误或 `发射失败：有 N 处未支持构造`）。
+
+判定函数是 CLI 侧的 `emitc_finish` 返回值（`examples/c6c99.c6`），`nerr>0 → -2`。
+
+> **为什么需要探针**：CLI（`examples/c6c99.c6:1112`）只打印「发射失败：有 N 处未支持构造」，把 `em_todo` 缓冲的 C 整个丢掉；解析错误在 `examples/c6c99.c6:789-797` 被折叠成「解析器没认出这个构造」，连 `parse.c6` 里 `ps_err` 记下的真实文本（`prog->first_err`）也不打印。诊断用一个 /tmp 内的补丁版 CLI（把失败时的缓冲 `emitc_program` 再发一次并 `write_file`）+ 一个只打印 `first_err` 与错误位置源码行的探针（`probe2.c6`），才拿到逐构造证据。
+
+## 结论
+
+`tests/*.c6` 共 51 个文件。新后端（c6c99）在 A 组合下 **17 个能发射且能编、9 个发射成功但编不过、25 个发射失败**；B/C 各 16 OK / 10 CC_FAIL / 25 EMIT_FAIL。**B 与 C 在全部 51 个文件上逐个相同** —— `--c99-runtime=inline|shared` 不是变量，差异只来自 `--single-c` vs 逐文件。旧后端（`c6c --emit-c`）是 39 OK / 11 CC_FAIL / 1 EMIT_FAIL，**旧后端也不是全绿**：它失败的 11 个文件几乎全是同一类病（见「旧后端为什么也会失败」）。
+
+35 个失败文件按四类归因（一文件可兼两类，此处取主类）：
+
+| 归因类别 | 数量 | 文件 |
+|---|---|---|
+| **真没实现**（该构造在 parse/emitc 里就没有对应路径，走 `em_todo` 或解析拒绝） | **22** | async, async_frame, async_highfd, async_state, closure, enum_scope, foreach, foreach_iter, fn_lit, gc, gc_async, gc_drop, gc_return, generic, generic_fn, method, module, task_method, thread, thread_handle, tuple, tuple_async |
+| **实现了但有 bug** | **5** | defer_scope, err_ids, slice, try, tuple_error |
+| **只缺类型登记（自动 typedef）** | **7** | gc_chain, gc_field, gc_own, gc_thread, gc_type, typename, weak |
+| **模式相关**（`--single-c` 能过、逐文件过不了） | **1** | iface_agg（兼有 bug：去重被关掉） |
+
+按规模（小 = 改一处判定 / 中 = 新增一类发射或解析 / 大 = 动运行时 ABI）：
+
+| 规模 | 数量 | 文件 |
+|---|---|---|
+| 小 | 11 | gc_chain, gc_field, gc_own, gc_thread, gc_type, weak, slice, iface_agg, try, tuple_error, defer_scope |
+| 中 | 15 | typename, enum_scope, closure, fn_lit, generic, generic_fn, method, module, tuple, tuple_async, err_ids, foreach_iter, gc, gc_drop, gc_return |
+| 大 | 9 | async, async_frame, async_highfd, async_state, gc_async, foreach, task_method, thread, thread_handle |
+
+**三件事必须先说清楚，否则 17 个 OK 会严重误导：**
+
+1. **所有 test 块体被丢弃**。`AD_TEST` 在 `std/analysis/emitc.c6:4967` 只发 `/* test: ... (MVP: test block not emitted) */` 注释。16 个「三组合全 OK」的文件里共 **123 个 test 块体（0 行代码）**；旧后端对同一批文件发出 **353 处 `s_c6test_*` 引用**（约 117 个真函数 + runner）。也就是说：这 17 个「能编」是**浅编译**，行为等价性为 0。
+2. **module 名字空间丢了**。新后端把 module 里的符号原样发出（`int32_t twice(int32_t a);`，无前缀），旧后端按 `s_<module>__<name>` 变换（`c6c/src/c99.c6:175` `c99_sym`）。用两个不同 module 各定义一个 `shared_name` 实测：新后端两个 `.o` 链接时报 `multiple definition of 'shared_name'`。grammar §2.1 要求的 `mod__` 前缀在 emitc 里没有对应实现（`emitc.c6:7110-7129` 只发注释）。`module_single.c6`「通过」只因为它单 TU 无冲突。
+3. **旧后端不是全绿**，它失败 11 个文件，全部是「引用了本 TU 未定义的符号、但不发前向声明」：`s_tu_boom`（fstr）、`s_tu_tail/s_tu_sum`（slice）、`s_tu_pair_sum`（tuple）、`s_tu_scale`（typename）、`s_tu_add`（thread）、`s_area`（interface）、`s_has/s_next`（foreach_iter）、`s_depth/s_vec_scale`（method）、`s_vat_int/s_vat_long`（generic_fn）、`s_btotal_int_long`（generic）、`s_c6c_clos_thunk_0`（closure）。机制在 `c6c/src/c99.c6:270` `c99_emit_ext_protos` —— 它只给 `c99_ext_add_sym`（`:197`）登记的 **libc/外部符号** 发 `uint64_t nm(uint64_t, ...);` 原型，c6 侧跨 TU 引用的符号不进这张表。这与新后端 `err_ids.c6` 里把 `tu.err_ids.fail_a()` 原样发射是同一类病（跨 TU / module 限定引用），只是发病部位不同。
+
+### 51 行总表
+
+| 文件 | A | B | C | 模式特异 | 归因类别 | 规模 | 一句话 |
+|---|---|---|---|---|---|---|---|
+| data_zero | OK | OK | OK | — | （通过） | — | ⚠ test 块 4 个全被丢弃 |
+| defer | OK | OK | OK | — | （通过） | — | ⚠ test 11 个全被丢弃 |
+| defer_iserr | OK | OK | OK | — | （通过） | — | ⚠ test 全被丢弃 |
+| defer_reent | OK | OK | OK | — | （通过） | — | ⚠ test 全被丢弃 |
+| defer_thread | OK | OK | OK | — | （通过） | — | ⚠ test 3 个全被丢弃 |
+| err | OK | OK | OK | — | （通过） | — | ⚠ test 18 个全被丢弃 |
+| foreach_head | OK | OK | OK | — | （通过） | — | ⚠ test 9 个全被丢弃 |
+| foreach_module | OK | OK | OK | — | （通过） | — | ⚠ test 全被丢弃；module 前缀缺失 |
+| fstr | OK | OK | OK | — | （通过） | — | ⚠ test 15 个全被丢弃 |
+| generic_scope | OK | OK | OK | — | （通过） | — | ⚠ test 全被丢弃 |
+| interface | OK | OK | OK | — | （通过） | — | ⚠ test 11 个全被丢弃（**与用户口径不符，见备注**） |
+| macro | OK | OK | OK | — | （通过） | — | ⚠ test 11 个全被丢弃 |
+| module_single | OK | OK | OK | — | （通过） | — | ⚠ 无 `mod__` 前缀（单 TU 不显病） |
+| struct_copy | OK | OK | OK | — | （通过） | — | ⚠ test 1 个被丢弃 |
+| test-block | OK | OK | OK | — | **（通过但有 bug）** | — | 测试框架文件本身：8 个 test 体 0 行代码 |
+| tuple_thread | OK | OK | OK | — | （通过） | — | ⚠ test 4 个全被丢弃 |
+| iface_agg | OK | CC_FAIL | CC_FAIL | **是** | 模式相关 + 有bug | 小 | 逐文件模式不去重 → `struct P{}` 空重定义 |
+| enum_scope | CC_FAIL | CC_FAIL | CC_FAIL | — | 真没实现 | 中 | c6 作用域枚举 → C 裸枚举符同 TU 撞名 |
+| gc_chain | CC_FAIL | CC_FAIL | CC_FAIL | — | 只缺类型登记 | 小 | 无 `typedef struct A1 A1;` |
+| gc_field | CC_FAIL | CC_FAIL | CC_FAIL | — | 只缺类型登记 | 小 | 同上（`Node`） |
+| gc_own | CC_FAIL | CC_FAIL | CC_FAIL | — | 只缺类型登记 | 小 | 同上（`Node`/`Tree`） |
+| gc_thread | CC_FAIL | CC_FAIL | CC_FAIL | — | 只缺类型登记 | 小 | 同上（`Node`） |
+| gc_type | CC_FAIL | CC_FAIL | CC_FAIL | — | 只缺类型登记 | 小 | 同上（`Node`） |
+| slice | CC_FAIL | CC_FAIL | CC_FAIL | — | 有bug | 小 | 自动 `c6_slice_Row` 排在用户 `typedef int32_t Row[3]` **之前** |
+| typename | CC_FAIL | CC_FAIL | CC_FAIL | — | 只缺类型登记 | 中 | struct/union/enum 三种 tag 全缺 typedef |
+| weak | CC_FAIL | CC_FAIL | CC_FAIL | — | 只缺类型登记 | 小 | 同上（`Node`） |
+| async | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | async×25, await×18, task×6, co×1 |
+| async_frame | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | async×10, await×9, new×2 |
+| async_highfd | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | async×1, await×1 |
+| async_state | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | async×6, await×5, new×1 |
+| closure | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | `va_arg(ap,int)` 解析不认 |
+| defer_scope | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 有bug | 小 | defer 只在函数体顶层作用域实现，嵌套块拒绝 |
+| err_ids | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 有bug | 中 | catch 操作数类型未知 + `tu.err_ids.fail_a()` 原样发射 |
+| fn_lit | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | 匿名 fn 字面量作语句 + 嵌套函数定义 + va_arg |
+| foreach | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | foreach 本体 OK；文件里含 async/await |
+| foreach_iter | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | 迭代器 `for` + `new` + async |
+| gc | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | `new T`（×2）无发射路径 |
+| gc_async | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | async×8, new×5, await×2 |
+| gc_drop | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | `new`×1 |
+| gc_return | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | `new`×4 |
+| generic | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | 表达式位置泛型实参 `total@(4)(raw)` 不认 |
+| generic_fn | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | `vat@T(...)` 函数值泛型应用 + 单态化 |
+| method | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | `vat@int(&v,0)`（与 generic 同根因） |
+| module | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | `tu.module.Point p` 多段限定类型名不认 |
+| task_method | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | async×3, await×1 |
+| thread | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | async×1, spawn×1 |
+| thread_handle | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 大 | `thread T f()` 语句（AS_THREAD） |
+| try | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 有bug | 小 | `catch (e)` 带括号绑定解析不认（`catch e` OK） |
+| tuple | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 + 有bug | 中 | 元组类型嵌套/指针元素/`_` 解构/标识符开头元组字面量 |
+| tuple_async | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 真没实现 | 中 | `(_, int b) = await ...` |
+| tuple_error | EMIT_FAIL | EMIT_FAIL | EMIT_FAIL | — | 有bug | 小 | 顶层非 static `struct P!error f(...)` 被当变量声明 |
+
+**与用户口径的两处出入（如实记录）：**
+- 「`interface.c6 --single-c` 发射失败、逐文件能发射」**在本基线上不复现**：interface.c6 三组合全 OK。真正模式特异的是 `iface_agg.c6`，且方向相反 —— `--single-c` OK、逐文件 CC_FAIL。可能与用户测的是旧 `--emit-c`（旧后端 interface.c6 确实 CC_FAIL，`s_area` 未声明）或混了这两个文件名。
+- 「17/51 能编、26/51 发射成功」与本基线一致（A 组合 17 OK；51−25=26 发射成功）。
+
+## 逐条明细
+
+### 0. 通过组（16 个三组合全 OK + iface_agg 的 A 组合）的等价性 caveat
+
+上表已列。唯一要展开的是 **test 块丢弃**：
+
+| 文件 | 源码 test 块数 | 新后端发出的 test 标记 | 旧后端发出的 `s_c6test_*` 引用 |
+|---|---|---|---|
+| defer | 11 | 11 条注释（0 代码） | 33 |
+| fstr | 15 | 15 | 45 |
+| interface | 11 | 11 | 33 |
+| foreach_head | 9 | 9 | 27 |
+| err | 18 | 18 | 54 |
+| macro | 11 | 11 | 33 |
+| 其余 11 个 | … | 每个源块 1 条注释 | 每个源块 3 处引用 |
+
+合计 123 个 test 体在新后端下变成 0 行代码。**结论：这 17 个文件不能计入「等价迁移完成」。**
+
+### 1. CC_FAIL 组（9 个）
+
+| 文件 | 报错原文（首个 cc 错误） | 归因 | 旧后端为何过 |
+|---|---|---|---|
+| gc_chain | `out.c:62:5: error: unknown type name 'A1'` | `em_struct_decl`（emitc.c6:4740）只发 `struct A0 { A1 *next; };`，**不发 `typedef struct A1 A1;`** → c6 的裸 tag 名拼写 `A1` 无对应 C 类型名 | 旧后端不产生任何用户 struct 声明；全部走 `uint64_t` + 帧槽 `R(i)`，`c6_st4/c6_ld4` 按 24 字节 IR 记录的 `IR_FIELDS` 布局 memcpy（c99.c6:957 `#define R(i)`）。没有 C tag 名要解析 |
+| gc_field | `out.c:64:5: error: unknown type name 'Node'` | 同上 | 同上 |
+| gc_own | 同上 | 同上（`em_type_decl` 2903-2911 把 AT_OWN 发成 `T *`） | 同上 |
+| gc_thread | `out.c:75:16: error: unknown type name 'Node'` | 同上 | 同上 |
+| gc_type | `out.c:67:5: error: unknown type name 'Node'` | 同上 | 同上 |
+| weak | `out.c:67:5: error: unknown type name 'Node'` | 同上（AT_WEAK → `T *`） | 同上 |
+| typename | `out.c:80:5: error: unknown type name 'Vec'` | 同上，且 **struct/union/enum 三种 tag 全缺**：`struct Vec`(out.c:91)、`union Word`(101)、`enum Color`(106) 都发了，typedef 一个没发；连 `typedef Vec VecAlias;`(118) 也原样发射失败 | 同上 |
+| slice | `out.c:91:5: error: unknown type name 'Row'` | **不同根因（有bug）**：自动生成的 `struct c6_slice_Row { Row *data; }` 发在 out.c:91，而用户的 `typedef int32_t Row[3];` 在 out.c:101 —— **声明顺序反了**。类型登记是有的，只是排错了位置 | 同上（旧后端 slice 用 `c6_slice_at/c6_slice_span` helper + 位模式搬移，无聚合类型名） |
+| enum_scope | `out.c:68:5: error: redeclaration of enumerator 'RED'` | `em_inline_items`（emitc.c6:2728）把枚举成员发成 C 裸名字（`RED = 1,` / `RED = 10,`）→ 同 TU 两个作用域枚举撞名。c6 的 `Color.RED` 限定访问语义需要成员改名（如 `Color_RED`）+ 常量表映射 | 旧后端枚举在 IR 里已是 `IR_CONST` 整数（前端 `parse_const.c6` 折叠），不产生 C 枚举符 |
+
+**只缺类型登记组的修复点**：`em_struct_decl`（4740-4780）、`em_union_decl`、`em_enum_decl`（4959/5007 调 `em_inline_items`）三处各补一条 `typedef struct X X;`。**与并行任务（emitc.c6 自动 typedef）完全重合，此处 7 个文件预期由该任务直接修复，不另开工作项。**（enum_scope 不在此列，它是独立问题。）
+
+### 2. 模式相关（1 个）
+
+**iface_agg.c6** — A=OK，B=CC_FAIL，C=CC_FAIL
+
+- 报错原文（B 组合首个 cc 错误）：`iface_agg.c:92:8: error: redefinition of 'struct P'`
+- 证据链：B 产物里 `struct P { int32_t x; int32_t y; };`（:77）与 `struct P { };`（:92，**空体**）重复定义；后者的注释指向 `iface_agg.c6:25/:35`（接口方法声明）。A 产物里 `struct P {` 只有 1 处。
+- 归因：`emitc_unit` 逐文件路径调 `em_type_defs_unit(self, u, 0)`（emitc.c6:7192，**p=0**），而单文件路径走 `:7227` 传真 `p`；`em_type_dup_program`（:6994）只在 `p != 0` 时做跨 unit 去重（:6511、:7170 同条件）。**p=0 把去重整个关掉了。**
+- 类别：模式相关 + 有bug。规模：小（把逐文件模式也带上 unit 集合，或对单个 unit 内部去重）。
+- 旧后端为何过：单 TU 全 IR、符号经 `c99_sym` 变换且 `C99_SEEN_FI`（c99.c6:380-396）做函数级去重；无重复 struct 概念。
+
+### 3. 发射失败 —— 解析层拦下（10 个）
+
+这 10 个**根本没走到 emitc**，卡在 `std/analysis/parse.c6`。`ps_err`（parse.c6:1052）只存行/列与第一条消息；真实文本用 /tmp 探针读 `prog->first_err` 拿到。
+
+| 文件 | 真实解析错误（first_err）与位置 | 卡住的构造 | 归因点位 | 类别 / 规模 | 旧后端为何过 |
+|---|---|---|---|---|---|
+| closure | `expected an expression` @184:28 | `va_arg(ap, int)` | parse.c6:5065 `ps_primary` 兜底 | 真没实现 / 小+中 | 旧后端 IR 有 `IR_VASTART/IR_VAARG/IR_VAEND`，c99.c6:780-789 发 `__builtin_va_start/va_arg` |
+| fn_lit | `expected ';' after a declaration` @62:17 | `void(int x){ ... }(4);`（匿名 fn 字面量作语句）+ 函数内嵌套 `int f(int x){...}` | parse.c6:4768 `ps_try_fn_lit` 只在**表达式位置**被调用（5042/5060），语句位置走声明分支（5750/7000） | 真没实现 / 中 | 旧后端：闭包→thunk + env（`c6c/src/parse_expr.c6:1987` `clos_thunk`、`:2054` `clos_alloc`），IR_CALL |
+| generic | `expected a punctuator` @325:14 | `total@(4)(raw)`、`btotal@(int, 4)(&b)` | parse.c6:1133 `ps_expect`；`ps_generic_app` 只在**类型位置**接 `@`（3127 `ps_type_atom`、3942 `ps_typespec_raw`），表达式后缀链没有 `@` 分支 | 真没实现 / 中 | 旧后端泛型在前端单态化成 `s_total_long` 等具体符号，IR_CALL 直接调 |
+| generic_fn | `expected ';' after an expression statement` @36:22 | `vat@T(self, i)`、`vat@int` 作为函数值 | 同上（同一根因）；另需函数模板单态化 | 真没实现 / 大 | 同上（`s_vat_int`/`s_vat_long`） |
+| method | `expected a punctuator` @297:24 | `vat@int(&v, 0)`（与 generic 同根因；方法本身 `v.vat(0)` 不在报错列） | 同上 | 真没实现 / 中 | 同上 |
+| module | `expected ';' after an expression statement` @45:21 | `tu.module.Point p = {4, 6};` 多段限定类型名 | parse.c6:3130 `ps_type_atom` 裸 IDENT → `t_named(nm, AST_TAG_NONE)` 只吃一段；`.` 后即断 | 真没实现 / 中 | 旧后端 `s_tu__module__Point_area` 式符号变换 + 跨 TU 原型（**但旧后端本身在这类跨 TU 场景也常失败**，见结论第 3 点） |
+| try | `expected '{' after catch` @129:28 | `fetch(n) catch (e) { ... }` | parse.c6:5175-5190：只接受 `catch IDENT {`，`(` 不是 `TK_IDENT` → 跳过绑定名 → `ps_at("{")` 失败 → 5190 报错 | **有bug** / 小 | 旧后端 try/catch 前端已降级成错误槽检查序列 |
+| tuple | `expected a type` @28:1 | 四个子问题：① 嵌套元组类型 `((int,int),int)`；② 元组元素带指针 `(char*,int)`/`(int,char*)`；③ 解构绑定 `_`；④ 标识符开头的元组字面量 `(x, 1)` | parse.c6:3146 `ps_tuple_type_ahead`：3155 显式拒绝 `(` 开头 → ①；3177 `ps_tuple_type` 对元素只调 `ps_typespec` 不接 `ps_post_type` → ②；③④ 是 **3159** 的误判：`x` 是 IDENT → `ps_typespec` 吃掉 → 看到 `,` → 把 `(x, 1)` 误判成**元组类型**而非元组字面量（实测 `(x*2, 1)` OK、`(x, 1)` FAIL，`(int,int) t = f();` OK、`(char*,int) t = f();` FAIL，佐证此判定） | 真没实现（①②）+ 有bug（③④）/ 中 | 旧后端元组在前端降成 IR 聚合 + `IR_FIELDS` 布局 + `c6_tuple_tuple_i32_i32` 命名 |
+| tuple_async | `expected an expression` @35:9 | `(_, int b) = await a_pair(7);` | parse.c6:3146（`_` 绑定）+ 5065（`await`） | 真没实现 / 中 | 同上 + async 降级 |
+| tuple_error | `expected ';' after a declaration` @25:20 | 顶层**非 static** `struct Point!error point(int ok)` | parse.c6:5750/7000：`struct X!error f(...)` 不带 `static` 时顶层声明分派器把它当成变量声明，`(` 处即断。实测：`static struct P!error f(...)` OK、`P!error f(...)` OK、`struct P f(...)` OK —— 只有这三者**同时成立**才触发 | **有bug** / 小 | 旧后端顶层函数一律走同一分派路径，无此歧义 |
+
+### 4. 发射失败 —— emitc `em_todo`（15 个）
+
+每格的「×N」来自探针 dump 里 `TODO emitc: <kind> @ <line>` 的计数。
+
+| 文件 | em_todo 计数 | 归因点位（emitc.c6） | 类别 / 规模 | 旧后端为何过 |
+|---|---|---|---|---|
+| async | async×25, AE_AWAIT×18, AS_TASK×6, AS_CO×1 | async 函数：4785 `em_func_notes` 与 7020（两处都拦）；AE_AWAIT 4250；AS_TASK 5889；AS_CO 5879 | 真没实现 / **大** | 旧后端 async 是**完整实现**：任务体签名固定 `(task, frame, resume)`（c99.c6:386 `C99_FNNP = f->is_async_body ? 3 : f->nparams`；:406-417 `if (p2) goto L%u` 恢复分发，标签号 `f->async_dispatch`）；运行时 `__c6_co_new2/launch2/gate2/restore/suspend/finish/arg2/await2/io_wait/rev/wait/destroy/run` 全套原型在 `c99_prologue`（c99.c6:885-916） |
+| async_frame | async×10, AE_AWAIT×9, AE_UNARY×2（`new`） | 4785/4250/3998 | 真没实现 / 大 | 同上 |
+| async_highfd | async×1, AE_AWAIT×1 | 4785/4250 | 真没实现 / 大 | 同上 |
+| async_state | async×6, AE_AWAIT×5, AE_UNARY×1 | 4785/4250/3998 | 真没实现 / 大 | 同上 |
+| gc_async | async×8, AE_UNARY×5, AE_AWAIT×2 | 4785/3998/4250 | 真没实现 / 大 | 同上 + GC |
+| foreach | async×2, AE_AWAIT×1 | 4785/4250（foreach 本体区间/数组形式是实现的） | 真没实现 / 大 | 同上 |
+| task_method | async×3, AE_AWAIT×1 | 4785/4250 | 真没实现 / 大 | 同上 |
+| thread | async×1, AS_SPAWN×1 | 4785；AS_SPAWN 5884 | 真没实现 / 大 | 旧后端线程用 `__asm__` 汇编 trampoline：`s___c6_th_spawn`（clone syscall 56）+ `s___c6_swapstack` + `s___c6_tsl`/`s___c6_unlock_`/`s___c6_atomic_inc|dec`（c99.c6:824 `c99_blobs` 生成） |
+| thread_handle | AS_THREAD×1 | AS_THREAD 5894 | 真没实现 / 大 | 同上 |
+| foreach_iter | AS_FOREACH (iterator unsupported)×3, AE_UNARY×2（`new`）, async×2 | AS_FOREACH 迭代器形式 5777（区间/数组形式 5851 另有报错位）；3998；4785 | 真没实现 / 中 | 旧后端迭代器 `for` 前端降成 `while (has(&it)) { next(&it) }` 调用链（IR_CALL `s_has`/`s_next`）—— 但旧后端 foreach_iter.c6 也 CC_FAIL（`s_has` 未声明） |
+| gc | AE_UNARY×2 | AE_UNARY 3998：`new T`（parse 产 `AE_UNARY` op=NONE name="new"，parse.c6:69 注释、4924/4961 实现）；emitc 的 AE_UNARY 只特判 `name=="@"`，其余落到 op 表查不到 → todo | 真没实现 / 中 | 旧后端 `new` 前端直接换成 `__c6_gc_new`/`__c6_gc_new_arr` 调用（`c6c/src/parse_types.c6:1513`）；托管局部量的 retain/release 由 `parse_expr.c6:2358/2363` 插桩；弱槽 `__c6_gc_weak`（:2411） |
+| gc_drop | AE_UNARY×1 | 3998 | 真没实现 / 中 | 同上 |
+| gc_return | AE_UNARY×4 | 3998 | 真没实现 / 中 | 同上 |
+| defer_scope | AS_DEFER (needs block scope)×1 | AS_DEFER 5743-5748 | **有bug** / 小 | 旧后端 defer 前端把清理体挂在每条退出边（IR_BR/IR_RET 前插），无作用域限制；旧后端 defer_scope.c6 OK |
+
+**err_ids.c6（有bug / 中）单独说明** —— 它有两个独立病灶，探针 dump 同时抓到：
+
+1. `/* TODO emitc: catch operand type unknown @ 28 */`（emitc.c6:5134）：`int v = plain() catch e { ... }`，`plain` 是本 TU 内 `int!error` 函数，类型推断没跟上。
+2. **`int c6_try1 = tu.err_ids.fail_a();` 被原样发射成非法 C** —— module 限定调用（`tu.err_ids.fail_a()`）没有任何改写路径。这与结论第 2 点（module 前缀缺失）同根：emitc 对 `module` / `import` 只发注释（emitc.c6:7110-7129），不发前缀、不发跨 TU 原型。
+
+## op 覆盖差集
+
+### 5.1 旧后端：55/55 IR opcode 全覆盖
+
+旧后端的「55-op 表」是 `c6c/src/ir.c6` 的 opcode 枚举（`IRK_N = 55`，ir.c6:17），`c99_emit_fn` 的 switch（c99.c6:466-798）**恰好覆盖全部 55 个**，没有遗漏。需要澄清一个易错点：在 `ir.c6` 里还有一批 `IR_` 前缀的**表和常量**（`IR_NAME`/`IR_FIELDS`/`IR_LABELS` 是元数据表、`IR_REC = 24` 是记录字节数、`IR_LINES`/`IR_OPT_LEVEL` 是开关、`IR_OVERFLOW`/`IR_ON_OVERFLOW` 是标志、`IR_VOID` 其实是类型码 `IRT_VOID`），grep 时容易误算成「9 个 op 未处理」。**那 9 个不是 opcode。**
+
+结构性结论：**旧后端加特性从不改 `c99.c6`** —— 前端（`c6c/src/parse_*.c6`）把一切降成 IR，c99.c6 只按 24 字节记录翻译。这意味着旧后端的「op 差集」为空，但它把能力上限锁死在前端降级器上。
+
+### 5.2 新后端：AST 构造级差集
+
+新后端按 AST 节点发射（`em_expr`/`em_stmt_core`/`em_type_*`），覆盖面用「节点种类是否出现 + 是否纯 todo」衡量：
+
+- `AE_*` 33 种全部出现；`AS_*` 28 种中 27 种出现（**AS_UNKNOWN 缺**）；`AT_*` 24 种中 22 种出现（**AT_AUTO / AT_VALUE 缺**）；`AD_*` 缺 AD_UNKNOWN。
+- `em_todo` 调用点共 **62 处**，其中纯拦截（无任何降级实现）的有：AD_INTERFACE、AD_MACRO、AE_AWAIT、AE_ALIGNOF、AE_ERR、AE_STMT_EXPR、AE_UNKNOWN、AS_ASM、AS_CO、AS_ERR、AS_ERRDEFER、AS_SPAWN、AS_TASK、AS_THREAD、AT_TYPEOF，以及 AT_CLOSURE/AE_BINARY/AE_CAST/AE_TUPLE_LIT 的部分分支。
+- 头注释（emitc.c6:89-96）自述的未支持清单与实测 51 文件命中完全一致：`async/await/GC`、函数模板与复杂/嵌套泛型、`AS_ASM/AS_CO/AS_SPAWN/AS_TASK/AS_THREAD`、非区间非数组/切片 `AS_FOREACH`、`AT_TYPEOF/AT_AUTO/AT_VALUE/AT_UNKNOWN`、嵌套元组类型、`AD_MACRO`、`AD_TEST` 默认不输出。
+
+**旧后端有、新后端无对应发射路径的语义差集**（不是 IR op 级，而是能力级）：
+
+| 能力 | 旧后端机制 | 新后端状态 | 实测证据 |
+|---|---|---|---|
+| `va_arg` / 变参 | `IR_VASTART/VAARG/VAEND` → `__builtin_va_*`（c99.c6:780-789） | **无路径**（parse 就拒绝 `va_arg`） | closure.c6:184、fn_lit.c6:146 |
+| 计算 goto（`&&label` / `goto *p`） | `IR_LABELADDR` / `IR_JMPIND` → C 标签地址 + 间接 goto（c99.c6:790-795） | **无路径**（无 AST 节点、emitc 无分支） | `tests/*.c6` 无用例 —— **未测，不算回归，只是迁移后能力缺口** |
+| `new` / 托管分配 + GC 插桩 | 前端 → `__c6_gc_new(_arr)`（parse_types.c6:1513）、retain/release（parse_expr.c6:2358/2363）、weak（:2411） | **无路径**（AE_UNARY 3998 todo；c6rt 只有 err/slice/fstr 三组 helper，`EMIT_RT_*` 位标志 emitc.c6:266-269 无 GC 位） | gc*.c6 8 个文件 |
+| async / await / spawn / task / thread / co | 完整：任务体 3 参 ABI + 恢复分发 + `__c6_co_*` 12 个符号 + `__asm__` trampoline | **无路径**（7 种语句/表达式 todo） | async*.c6 4 个、thread*.c6 2 个、task_method、foreach |
+| 迭代器 `for` | 前端 → `while(has) { next }` | **无路径**（AS_FOREACH 5777） | foreach_iter.c6 |
+| VLA | `IR_ALLOCA`/`IR_SETRSP`（c99.c6:555） | **有**（AT_ARRAY 直接发 `T v[n]`，换机制但覆盖） | 无失败 |
+| 边界检查 / 陷阱 | `IR_TRAP`（c99.c6:726） | **有**（`--no-bounds` 可关） | 无失败 |
+| slice 运行时 | `c6_slice_at/span` | **有**（emitc.c6:6223 起，3 组 helper：err/slice/fstr） | slice.c6 因声明顺序失败，不是缺 helper |
+| bf16（f16） | 无独立 op（按位模式搬移） | **仅 2 字节占位，无 RNE helper**（emitc.c6:42、2669 自述） | `tests/*.c6` 无用例 —— **未测** |
+| module 名字空间 | `c99_sym`（c99.c6:175）`s_<module>__<name>` | **缺失**（无前缀、无跨 TU 原型） | 实测两 module 同名 → `multiple definition` |
+| test 块 | 前端 → `s_c6test_N` 函数 + runner | **丢弃**（AD_TEST 4967 只发注释） | 123 个 test 体变 0 行 |
+| 接口 / vtable | 前端 → vtable 结构 + IR_CALL 间接 | **有**（`((s).vt->m)((s).obj, ...)`，emitc.c6:79 自述） | interface.c6 三组合 OK |
+
+### 5.3 三条结论
+
+1. **op 级差集不存在**（旧 55/55），真实差集在**语义/能力级**：async·GC·va_arg·计算 goto·迭代器 for·module 名字空间·test 块，共 7 项。
+2. 新后端的「节点出现 ≠ 支持」必须靠 `em_todo` 分支清单衡量（62 处），头注释的 8 行清单（emitc.c6:89-96）与实测 51 文件命中完全吻合，可作为后续回归基线。
+3. 两项差集（计算 goto、bf16）在 `tests/*.c6` 里**没有用例**，本文对它们只标「能力缺口，未测」，不下回归结论。
+
+## 建议的补齐顺序
+
+按「修一个文件能救几条 + 是否动 ABI + 与并行任务冲突面」排序。**注意：`std/analysis/emitc.c6` 与 `c6c/tests/c99-cli.sh` 由并行任务持有，下面凡标 ⚠ 的步骤都落在那两个文件里，本文只列内容不落改动。**
+
+### 批次 1 —— 只缺类型登记（7 文件，小）⚠ emitc.c6
+
+`em_struct_decl`(4740)、union、enum 声明三处补 `typedef struct X X;`（含 `union`/`enum` tag）。
+救活：gc_chain, gc_field, gc_own, gc_thread, gc_type, typename, weak。
+无跨文件冲突、无 ABI 改动、无运行时依赖。**与并行任务重合，直接等它。**
+
+### 批次 2 —— 声明顺序 + 单文件去重（2 文件，小）⚠ emitc.c6
+
+1. slice：把自动 `c6_slice_*` helper 结构体挪到用户 typedef 之后（或对 `Row` 这类别名先登记再发 helper）。
+2. iface_agg：逐文件路径把 `em_type_defs_unit(self, u, 0)`（7192）改为带上去重集合（同 7227 的口径），或至少做单 unit 内去重。
+救活：slice, iface_agg。
+
+### 批次 3 —— 解析层小修（3 文件，小-中）⚠ parse.c6
+
+按收益排：
+1. `catch (e)` 带括号绑定（parse.c6:5183-5190，加一个 `( IDENT )` 分支）→ try
+2. 顶层 `struct X!error f(...)` 不带 `static` 的分派歧义（5750/7000 上游的类型/函数判定）→ tuple_error
+3. defer 嵌套块作用域（emitc.c6:5743-5748，把 defer 记录表从「函数体一份」改成「每块一份，块出口逆序清」）→ defer_scope
+救活：try, tuple_error, defer_scope。
+
+### 批次 4 —— 解析层中改（5 文件，中）⚠ parse.c6 + emitc.c6
+
+1. **元组**：`ps_tuple_type_ahead`(3146) ① 允许 `((`递归、② 元素走 `ps_post_type` 以支持 `char *`、③ **修正 ③④ 误判**（IDENT 开头时先查是否已声明变量名再决定类型/字面量）、④ `_` 解构绑定。→ tuple, tuple_async
+2. **表达式位置泛型应用** `f@T(...)` / `f@(4)(...)`（在 `ps_expr_fin` 后缀链加 `@` 分支，复用 `ps_generic_app` 的判定）→ generic, generic_fn, method
+   - 注意：generic_fn 需要**函数模板单态化**，那是新工作量，先只修解析（报错从「解析器没认出」变成「发射失败」，便于继续归因）。
+3. **多段限定类型名** `a.b.C`（`ps_type_atom` 3130 允许 `.` 链，配合 module 表）→ module
+4. `va_arg`（`ps_primary` 加关键字，emitc 侧映射 `__builtin_va_arg`）→ closure
+救活：tuple, tuple_async, generic, method, module, closure（6 文件）；generic_fn 只改善报错。
+
+### 批次 5 —— `new` / 托管分配 + GC（4 文件，中）⚠ emitc.c6 + c6rt
+
+`new T` 在 AE_UNARY(3998) 接 `name=="new"` 分支；需要：
+- c6rt 新增 GC helper 组（`EMIT_RT_*` 加 GC 位，emitc.c6:266-269、6223/6265 各扩一组），
+- 与 `c6c/lib/rt.c6:594` `__c6_gc_new(sz, desc)` 的 C6GcDesc 布局对齐（这是**跨 ABI 对齐点**，动之前必须先冻结 desc 布局），
+- 托管局部量 retain/release 插桩（对应 `c6c/src/parse_expr.c6:2322-2411` 那套语义）。
+救活：gc, gc_drop, gc_return（gc_async 还要等批次 6）。
+
+### 批次 6 —— async / await / spawn / task / thread / co（9 文件，大）⚠ emitc.c6 + c6rt + rt.c6
+
+最大一块，也是唯一动 **运行时 ABI** 的批次。必须复刻旧后端契约：
+- 任务体签名固定 `(task, frame, resume)` 三字（c99.c6:386、406-417 的恢复分发语义，标签号对应旧 `f->async_dispatch`）；
+- `__c6_co_new2(body, tsize, fsz, env, run, val_off)` / `launch2` / `gate2` / `restore` / `suspend(task, kind, site)` / `finish` / `arg2` / `await2` / `io_wait` / `rev` / `wait` / `destroy` / `run` —— 契约文档在 `c6c/lib/rt.c6:1043-1044`；
+- 线程走 `__asm__` trampoline：`s___c6_th_spawn`（clone 56）、`s___c6_swapstack`、`s___c6_tsl`/`s___c6_unlock_`/`s___c6_atomic_*`（旧由 c99.c6:824 `c99_blobs` 生成；新后端可改成独立 `c6rt.S` 或继续内联 `__asm__` 字符串）。
+救活：async, async_frame, async_highfd, async_state, gc_async, foreach, task_method, thread, thread_handle（9 文件，其中 5 个还需批次 5 的 GC）。
+**建议拆成三步验收**：先 `async` 单层（无 await）→ 再 `await` 挂起点 → 最后 spawn/thread。
+
+### 批次 7 —— 迭代器 for（1 文件，中）⚠ emitc.c6
+
+`AS_FOREACH` 迭代器形式（5777）降成 `while (has(&it)) { next(&it) }`（与旧后端同形）。
+救活：foreach_iter（其 async 部分依赖批次 6）。
+
+### 批次 8 —— 匿名 fn 字面量作语句 / 嵌套函数定义（1 文件，中）⚠ parse.c6 + emitc.c6
+
+`ps_try_fn_lit` 提到语句分派入口（把 5750/7000 的声明分支先试一次 fn-literal）；嵌套函数定义走闭包降级（复用 `AE_FN_LIT` 现有路径）。
+救活：fn_lit。
+
+### 批次 9 —— 名字空间与 test 块（横切，中-大）⚠ emitc.c6 + c6rt
+
+这两项**不在 35 个失败文件里显式出现**，但决定「替换后能不能真跑起来」：
+1. module 前缀（`mod__`/`s_<module>__<name>` 同口径）+ 跨 TU 原型表 —— 否则多 TU 链接必炸（已实测复现 `multiple definition`）；顺带修 `err_ids.c6` 的 `tu.err_ids.fail_a()`。
+2. `AD_TEST` 真正发出 test 函数 + runner —— 否则 123 个 test 体继续为 0，任何「迁移完成」的宣称都站不住。
+
+### 批次 10 —— 暂不排（能力缺口，未测）
+
+计算 goto（`&&label` / `goto *p`）、bf16 RNE helper：`tests/*.c6` 无用例，等有用例再排。
+
+### 冲突面小结
+
+| 批次 | 触碰文件 | 与并行任务的冲突 |
+|---|---|---|
+| 1 | emitc.c6 | **⚠ 重合**（并行任务正在做） |
+| 2, 5, 6, 7, 9 | emitc.c6 / c6rt / parse.c6 | ⚠ emitc.c6 部分需等并行任务合入 |
+| 3, 4, 8 | parse.c6（+emitc.c6 少量） | 无冲突（emitc.c6 侧改动很小） |
+
+批次 1-4 合计救活 **18/35**（51%，其中 generic_fn 只改善报错、不算救活）且几乎不动 ABI；批次 5-7 才进入运行时 ABI 区，是「替换能否交付」的真正门槛。
+
+## 附录：诊断工具（/tmp，不入库）
+
+- `/tmp/parity/run.sh` —— 51 文件 × 3 组合扫描，产出 `/tmp/parity/matrix.txt`。
+- `/tmp/parity/probe.c6` —— 补丁版 c6c99 CLI：发射失败时把 `em_todo` 缓冲的 C 落盘再返回 0（`/tmp/parity/pw/*.c`）。
+- `/tmp/parity/probe2.c6` —— 打印 `parse.c6` 的 `prog->first_err` 真实文本 + 每个错误位置的源码行。
+- `/tmp/parity/w/<b>_{A,B,C}/` —— 新后端三组合产物与 cc.log；`/tmp/parity/old/<b>/` —— 旧后端产物与 cc.log。
+- `/tmp/parity/repro/` —— 最小复现片段（元组类型/泛型应用/`struct X!error`/`catch (e)`/`new`/fn-literal 各一组）。
