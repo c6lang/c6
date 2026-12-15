@@ -506,3 +506,18 @@ c6c/build/c6c99 -I . -I c6c/tests/c --emit-c99 --single-c --c99-runtime=inline -
 | `fn_lit.c6` 旧后端 | 发射失败（唯一一条） | 解析层 `expected ';' after a declaration`；旧后端也发不出，无对比基线 |
 | 弱参照用例 | 5 条 | C 语料可比集里 native 参照是「空 stdout + rc 0」的有 5 条，这几条的 `SAME` 判定信息量低（其余 98 条参照有非空输出或非 0 rc） |
 
+---
+
+## 复测更新：横切批次 9 合入后（2026-12-15，我在本分支 HEAD 实测）
+
+本档上面那两张表是**批次 9 之前**的快照，`AD_TEST 不发射`、`module 前缀缺失` 两条当时都记为「确认缺失」，现已落地，复测数如下（尺子不变，`--c99-runtime=inline --single-c`，逐条与 native 对拍 stdout 逐字节 + rc）：
+
+| 口径 | 发射成功 | 可链接 | 与 native 行为一致 |
+|---|---|---|---|
+| 不带 `-test`（本档原口径） | **32 / 51**（原 30） | 1 | 1 |
+| 带 `-test`（批次 9 新增可测面） | 16 / 51 | **8** | **8**（此前 **0**） |
+
+- 「可执行入口」这件事的真相与本文 §不可测清单里写的一致：**不带 `-test` 时 c6 语料本来就不该有入口**（test 块不是 `main`），所以那一列的 1 条不是退步而是口径本身的上限。批次 9 的意义在于 **`-test` 现在会发 runner**：产物里实测 `int32_t main(`，`tests/test-block.c6` 含 **14** 个 `c6test_` 函数、`tests/interface.c6` 含 **22** 个，跑出的 `N test(s), M failure(s)` 判定与 `c6c -test` 一致。
+- 取数教训（我在这轮自己踩了两次，写下来免得下次又照抄错数）：① 入口符号是 **`int32_t main`**，`grep 'int main'` 匹配不到，会得出「产物无入口」的假结论；② 给全部 51 份无差别加 `-test` 会把「本就没有 test 块 / test 体仍含未支持构造」的文件算进发射失败，16 与 32 的差是**口径差不是退步**。
+- 未闭的账（不在本批）：`tests/method.c6`、`tests/async.c6` 在 `-test` 下仍发射失败（test 体内的点方法调用 / async 构造），分别归 跨 TU 点方法 与 批次 6；`complex`、`is_constexpr` 两条值不符仍在，已单独派工清零。
+

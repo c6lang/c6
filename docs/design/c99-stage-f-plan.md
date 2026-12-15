@@ -199,7 +199,7 @@ C 语料普查：**发射 95/110、严格零告警 72**（本轮起点 73/55）�
 
 1. **危险类 2 条**（`complex` rc 0≠3、`is_constexpr` rc 42≠9）——静默错计数回到 2，先清这两条再谈别的；落点大概率在 `std/analysis/emitc.c6` 的复数算术与 `sizeof(void)` 折叠；
 2. **10 条显式发射失败**：6 条真缺口（`cleanup_attr` 作用域退出调用、`generic_array_decay`/`glob_addr_paren`/`packed_size` 的数组退化与 packed `sizeof`、`ternary_npc`、`typeof_*`）+ `trigraph` 的 CLI `has_directive` 一行 + 2 条内联汇编（`invlpg`/`ltr_clflush`，旧后端同样做不到，见 §8 坑 4）；
-3. **横切两项**：module 前缀与跨 TU 原型表（多 TU 链接实测 `multiple definition`）、`AD_TEST` 未发 test 函数与 runner（**123 个 test 体在新后端上是 0**；基线复测证实 51 语料里 29 份产物没有可执行入口就是这个原因，c6 语料的「行为一致」这把尺子实际只测到 1 条，旧后端测到 44 条）——**这是当前最大的覆盖面缺口**，工人已在做；
+3. **横切两项**：module 前缀与跨 TU 原型表（多 TU 链接实测 `multiple definition`）、`AD_TEST` 未发 test 函数与 runner（**123 个 test 体在新后端上是 0**；基线复测证实 51 语料里 29 份产物没有可执行入口就是这个原因，c6 语料的「行为一致」这把尺子实际只测到 1 条，旧后端测到 44 条）——**这是当前最大的覆盖面缺口**；**已完成（2026-12-15，横切批次 9）**：模块前缀（`aa/util.c6` 的 `shared_name` → `aa__util__shared_name`）+ 跨 TU `extern` 原型/类型表 + `AD_TEST` 发 `c6test_N` 与 runner `main`（实测产物入口为 `int32_t main(`；`test-block.c6` 14 个、`interface.c6` 22 个 test 函数），逐文件模式 + `-test` 显式 rc=2、不静默发无 runner 产物。我复测的覆盖面账：不带 `-test` 发射 **32/51**、可链 1、行为一致 1；带 `-test` 发射 16/51、**8 份能链能跑且 PASS/FAIL 判定与 native 一致（此前 0）**。`c99cli` 70→**75/0**（新增用例真断言前缀符号 + 跨 TU extern 表 + 严格 cc 多 TU 链接运行与 native 一致）。数字与取数陷阱记在 `c99-parity-baseline.md` 末尾「复测更新」；
 4. **大块语法面**：`new`/`@managed`+GC（须先冻结 `C6GcDesc` 布局；`docs/design/c99-runtime-contract.md`
    已冻结：`BIT_GC=8`/`BIT_CO=16`、`C6GcDesc` 24B / `C6GcHdr` 40B、任务结构偏移不许动、13 个协程入口、9 个 GC 入口）、async 任务帧 9 文件（须复刻 `__c6_co_*` 契约，且发射器要剥成无 `rt` 的纯函数入口）、匿名 fn 字面量作语句；
 5. **类型保真度第二批**（第一批已合入但余量在 `parse.c6` 的 qflags：`addr_of_global` 指针目标 const、`realworld` 二维数组形参、`c99-semantics`/`is_constexpr` 归属差、`/* fallthrough */` 注释）。
