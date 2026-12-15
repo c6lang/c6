@@ -3946,6 +3946,24 @@ static AstType *ps_enum_spec(Parser *self)
 
 /* ---- 类型说明符 ---- */
 
+/* 说明符循环里攒下的限定符要落到**返回的那个类型节点**上。发射层对
+ * AT_NAMED / AT_STRUCT / AT_UNION / AT_ENUM 都会先打 em_quals
+ * （emitc.c6 em_type_decl），缺的只是解析层这面旗：记录/枚举分支以前直接
+ * return，`const struct ops *mp` 的 const 就在这层没了，产物写成
+ * `struct ops *mp`——那不只是少一条告警，是**指针目标类型被磨平**
+ * （c6c/tests/c/addr_of_global.c:40、const_array_typedef_member.c:15/24、
+ * realworld.c:15）。
+ * 挂旗是安全的：这些分支返回的都是本次新建的 AstType（type_new / t_named
+ * 每次都在 arena 上取新节点，没有按 tag 缓存），所以 `const struct S a`
+ * 不会把 S 变成全局 const；语义层 parse_type_of 走 SYM_TAG 返回的是规范
+ * Type，本来就不在这儿施加限定符（施加了才会污染同名类型的全部用处）。 */
+static AstType *ps_tq_apply(AstType *t, int qflags)
+{
+    if (t && qflags)
+        t->flags |= qflags;
+    return t;
+}
+
 static AstType *ps_typespec_raw(Parser *self)
 {
     int l = self->tok.line;
@@ -4163,11 +4181,11 @@ static AstType *ps_typespec_raw(Parser *self)
         return ps_post_type(self, t);
     }
     if (ps_at_kw(self, KW_STRUCT))
-        return ps_post_type(self, ps_struct_spec(self, 0));
+        return ps_post_type(self, ps_tq_apply(ps_struct_spec(self, 0), qflags));
     if (ps_at_kw(self, KW_UNION))
-        return ps_post_type(self, ps_struct_spec(self, 1));
+        return ps_post_type(self, ps_tq_apply(ps_struct_spec(self, 1), qflags));
     if (ps_at_kw(self, KW_ENUM))
-        return ps_post_type(self, ps_enum_spec(self));
+        return ps_post_type(self, ps_tq_apply(ps_enum_spec(self), qflags));
     if (ps_at(self, "(") && ps_tuple_type_ahead(self))
         return ps_post_type(self, ps_tuple_type(self));
     if (self->tok.kind == TK_IDENT) {
@@ -4579,6 +4597,12 @@ static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
              * 所以产物要真对还得发射层补打印。 */
             if (last_ptr)
                 last_ptr->flags |= qf;
+            else if (t && qf != AST_TF_RESTRICT)
+                /* 还没有 `*` 时这个限定符属于**基础类型**（`struct S const x`、
+                 * `typeof(int) const x`、`Point const *p`），挂到 t 上；丢掉就是
+                 * `Point const *p` 发成 `struct Point *p`（-Wdiscarded-qualifiers）。
+                 * restrict 不挂：没指针时它无意义，挂上产物反而多一面旗。 */
+                t->flags |= qf;
             ps_adv(self);
             continue;
         }
@@ -4684,9 +4708,12 @@ static void ps_abstract_decl(Parser *self, AstType *base, AstType **type)
             if (!qf)
                 break;
             /* 同 ps_decl：`(int *restrict)` 这种抽象声明符里指针层的限定符
-             * 也要保住，不然类型兼容/sizeof 少信息。 */
+             * 也要保住，不然类型兼容/sizeof 少信息。没有 `*` 时（`(Point const *)`
+             * 的后半、`(struct S const x)` 这类形状）限定符属于基础类型。 */
             if (last_ptr)
                 last_ptr->flags |= qf;
+            else if (t && qf != AST_TF_RESTRICT)
+                t->flags |= qf;
             ps_adv(self);
             continue;
         }
