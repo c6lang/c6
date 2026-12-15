@@ -612,7 +612,63 @@ static void scan_includes(IncludeSet *set, const char *file_name,
     }
 }
 
-/* 行首（允许前导空白）有 '#' 就算有预处理行 */
+/* C99 6.4.6 / 翻译阶段第 1 步的三字符组表（与 std/analysis/pp.c6 的
+ * pp_tri_char 同一张尺子；那边是 static，CLI 拿不到，故本地镜像一份）。
+ * 只有 `??=` 会换成 '#'。 */
+static char cli_tri_char(char c)
+{
+    switch (c) {
+    case '=':  return '#';
+    case '/':  return '\\';
+    case '\'': return '^';
+    case '(':  return '[';
+    case ')':  return ']';
+    case '<':  return '{';
+    case '>':  return '}';
+    case '!':  return '|';
+    case '-':  return '~';
+    default:   return 0;
+    }
+}
+
+/* 认「行首（允许前导空白）的第一个**逻辑**字符」：先按阶段 1 把三字符组当成
+ * 单个字符看（从左到右贪心，一个三字符组跨 3 格），再跳空白。空白只可能来自
+ * 真正的空格/制表符——没有任何三字符组会换成空白——所以逐逻辑字符跳空白即可，
+ * 不需要整行替换、也不改原文（替换本身仍由 pp 在展开前做）。
+ * 命中时 *out_next 指向该逻辑字符之后一位（`??=` 之后是第 3 格，不是第 1 格）。
+ * 行内没有非空白逻辑字符返回 0。 */
+static char logical_first_char(const char *src, int le, int ls, int *out_next)
+{
+    int q = ls;
+
+    while (q < le) {
+        char c = src[q];
+        int w = 1;
+
+        if (c == '?' && q + 2 < le && src[q + 1] == '?') {
+            char m = cli_tri_char(src[q + 2]);
+
+            if (m) {
+                c = m;
+                w = 3;
+            }
+        }
+        if (c != ' ' && c != '\t') {
+            if (out_next)
+                *out_next = q + w;
+            return c;
+        }
+        q += w;
+    }
+    if (out_next)
+        *out_next = le;
+    return 0;
+}
+
+/* 行首（允许前导空白）有 '#' 就算有预处理行——'#' 也算三字符组写法 `??=`，
+ * 因为阶段 1 先于指令识别（tests/c/trigraph.c 的 `??=define ARR_N 3`）。
+ * 只放宽「行首第一个逻辑字符是 '#'」这一条：`???=` 按标准是 '?' + '#'，
+ * 行首不是 '#'，照样不当指令。 */
 static int has_directive(const char *src, int len)
 {
     int i = 0;
@@ -626,9 +682,7 @@ static int has_directive(const char *src, int len)
         le = i;
         if (i < len)
             i++;
-        while (q < le && (src[q] == ' ' || src[q] == '\t'))
-            q++;
-        if (q < le && src[q] == '#')
+        if (logical_first_char(src, le, q, 0) == '#')
             return 1;
     }
     return 0;
