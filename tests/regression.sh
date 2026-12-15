@@ -952,7 +952,7 @@ ubcheck)
   $C6_OUT/stdub -W std > "$C6_TMP/ub.out" 2> "$C6_TMP/ub.err" || rc=$?
   cat "$C6_TMP/ub.out"; cat "$C6_TMP/ub.err"
   if [ "$rc" -ne 0 ]; then echo "ubcheck: std/ 没通过安全检查（退出码 $rc）"; exit 1; fi
-  echo "ubcheck: std/ 全部通过（十五类可判定 UB 0 条、无「没看懂」构造）"
+  echo "ubcheck: std/ 全部通过（二十七类可判定 UB 0 条、无「没看懂」构造）"
   ;;
 
 safegate)
