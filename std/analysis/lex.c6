@@ -331,24 +331,37 @@ static Token lx_ident(Lexer *self)
         lx_adv(self);
     t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
     text = t.text;
-    /* f"..."：把插值字符串整个当一个字符串字面量，插值里的表达式不切词 */
-    if (text.s.len == 1 && text.s.data[0] == 'f' && lx_byte(self, 0) == '"') {
-        t.kind = TK_STR;
-        lx_adv(self);
-        while (!lx_done(self)) {
-            if (lx_byte(self, 0) == '\\') {
-                lx_adv(self);
-                lx_adv(self);
-                continue;
-            }
-            if (lx_byte(self, 0) == '"') {
-                lx_adv(self);
-                break;
-            }
+    /* 带前缀的字符串字面量必须切成**一个** token：`f"…"` 是 c6 的插值串，
+     * `L"…"`（C99 6.4.5）与 `u"…"`/`U"…"`/`u8"…"`（C11）是宽串——否则前缀
+     * 会被当成一个标识符，串另起一个 token，`(const int *)L"abc"` 就散了。
+     * text 留源文本（含前缀与引号），前缀含义在语法层判。 */
+    {
+        int ispre = 0;
+
+        if (text.s.len == 1
+            && (text.s.data[0] == 'f' || text.s.data[0] == 'L'
+                || text.s.data[0] == 'U' || text.s.data[0] == 'u'))
+            ispre = 1;
+        else if (text.s.len == 2 && text.s.data[0] == 'u' && text.s.data[1] == '8')
+            ispre = 1;
+        if (ispre && lx_byte(self, 0) == '"') {
+            t.kind = TK_STR;
             lx_adv(self);
+            while (!lx_done(self)) {
+                if (lx_byte(self, 0) == '\\') {
+                    lx_adv(self);
+                    lx_adv(self);
+                    continue;
+                }
+                if (lx_byte(self, 0) == '"') {
+                    lx_adv(self);
+                    break;
+                }
+                lx_adv(self);
+            }
+            t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
+            return t;
         }
-        t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
-        return t;
     }
     t.kw = lx_keyword(t.text);
     if (t.kw != KW_NONE)
@@ -507,22 +520,35 @@ static Token lx_char(Lexer *self)
     int col = self->col;
     int start = self->pos;
     Token t = { TK_CHAR, 0, line, col, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    i64 v = 0;
+    int nch = 0;
 
     lx_adv(self);                /* 开引号 */
-    if (lx_byte(self, 0) == '\\') {
-        t.ival = lx_escape(self);
-    } else if (!lx_done(self) && lx_byte(self, 0) != '\'') {
-        t.ival = lx_byte(self, 0);
-        lx_adv(self);
-    } else {
-        self->nerr++;
+    while (!lx_done(self) && lx_byte(self, 0) != '\'') {
+        int cv = 0;
+
+        if (lx_byte(self, 0) == '\\')
+            cv = lx_escape(self);
+        else {
+            cv = lx_byte(self, 0);
+            lx_adv(self);
+        }
+        /* 多字符常量按 GCC 语义逐字节左移拼接（C99 里是实现定义，
+         * `'ab'` = 0x6162；tests/c/widecharlit.c 就依赖这个值） */
+        v = (v << 8) | (i64)(cv & 0xff);
+        nch++;
     }
-    while (!lx_done(self) && lx_byte(self, 0) != '\'')
-        lx_adv(self);            /* 多字符字面量：剩下的丢掉 */
     if (!lx_done(self))
-        lx_adv(self);
+        lx_adv(self);            /* 闭引号 */
     else
         self->nerr++;
+    /* 单字符常量先按 `char` 求值再转 int（C99 6.4.4.4p10）：本平台 char
+     * 是 signed，所以 `'\377'` 是 -1、`'\x80'` 是 -128（不是 255/128）。
+     * 多字符常量保持拼接值，不做符号扩展。 */
+    if (nch == 1 && (v & 0x80))
+        v |= ~((i64)0xff);
+    t.ival = v;
+    t.nlong = nch;               /* TK_CHAR：拼了几个字节（多字符常量要摊开） */
     t.text.s = (char[:]){ self->src.s.data + start, self->pos - start };
     return t;
 }
