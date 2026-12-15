@@ -562,15 +562,20 @@ static int PA_TYPE_ATOM;
 
 /* __attribute__((constructor)) 收集表：进程入口在 main 之前按序调用 */
 /* c6 的 `test "名字" { … }` 块：编成一个 int(void) 函数，失败返回非 0。
- * 名字进表里，-test / 合成的测试入口按顺序调用。 */
-static u32 TESTS[512];
-static const char *TEST_NAMES[512];    /* "test:描述"（旧版 FAIL 行用） */
-static const char *TEST_DESCS[512];    /* 只有描述：-test 的 PASS/FAIL/过滤用 */
+ * 名字进表里，-test / 合成的测试入口按顺序调用。
+ * 容量口径：工程级 `c6c test` 一次登记整个 import 闭包的 test 块（模块被多个
+ * importer 文本内联时还会各来一份），512 早就是天花板——超出即报错而不是静默
+ * 丢弃（见 parse_data.c6 的登记处）。放到 2048 给工程留增长空间；表本身只有
+ * 指针与 u32，静态占用 2048*(4+8*4+4) ≈ 80KB，全在 BSS，不影响产物大小。 */
+#define C6_TEST_MAX 2048
+static u32 TESTS[C6_TEST_MAX];
+static const char *TEST_NAMES[C6_TEST_MAX];    /* "test:描述"（旧版 FAIL 行用） */
+static const char *TEST_DESCS[C6_TEST_MAX];    /* 只有描述：-test 的 PASS/FAIL/过滤用 */
 /* 去重键 =（源文件路径，`test` 关键字的偏移）。模块是文本内联的，同一个模块被
  * import 多次会得到多个 owned=1 的 SrcFile（编号不同），所以不能按 Tok.file 去重；
  * 路径和改写后文本的偏移才是稳定的身份。 */
-static const char *TEST_KPATH[512];
-static u32 TEST_KOFF[512];
+static const char *TEST_KPATH[C6_TEST_MAX];
+static u32 TEST_KOFF[C6_TEST_MAX];
 static u32 NTESTS;
 
 static u32 CTORS[256];

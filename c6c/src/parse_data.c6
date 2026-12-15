@@ -1548,7 +1548,7 @@ static void pa_parse_tu(void)
                 s = sym_add(td.name, td.nlen, td.type, SC_GLOBAL);
                 s->is_func = 1;
                 s->val = (i64)x64_sym(&X64, emit_name(td.name));
-                if (NTESTS < 512) {
+                if (NTESTS < C6_TEST_MAX) {
                     TESTS[NTESTS] = (u32)s->val;
                     TEST_NAMES[NTESTS] = arena_strdup(&A_main, nm);
                     /* 报告行/过滤用描述本身（"test:" 前缀和引号已经去掉） */
@@ -1558,7 +1558,7 @@ static void pa_parse_tu(void)
                     NTESTS++;
                 } else {
                     /* 不再静默丢弃：超出登记表就明确报错，避免 -test 少跑却显示全过 */
-                    pa_error("test 块太多（上限 512），无法登记：%s", nm);
+                    pa_error("test 块太多（上限 %d），无法登记：%s", C6_TEST_MAX, nm);
                 }
                 pa_func_def(s, &td);
             }
