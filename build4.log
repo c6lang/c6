@@ -1,0 +1,12 @@
+[0/2] Re-checking globbed directories...
+[1/4] tcc: 检查并同步 config.mak / config.h / config.texi
+[1/4] tcc: 构建 c6 / libtcc.a / libtcc1.a（EXTRA-DEFS=-DC6_EXT）
+gmake: 进入目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc”
+(skipping tcc-doc.html - no makeinfo)
+(skipping tcc-doc.info - no makeinfo)
+gmake[1]: 进入目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc/lib”
+gmake[1]: 对“all”无需做任何事。
+gmake[1]: 离开目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc/lib”
+gmake: 离开目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc”
+[3/4] c6c: 用 c6c 编出完整 stdub（c6c/build/stdub，27 类 UB 检查）
+c6c: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/c6c/build/stdub（5325828 字节，16747 个符号）

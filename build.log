@@ -1,0 +1,66 @@
+[0/2] Re-checking globbed directories...
+[1/11] tcc: 检查并同步 config.mak / config.h / config.texi
+-- tcc: 同步 config.mak
+-- tcc: 同步 config.h
+-- tcc: 同步 config.texi
+-- tcc: 配置变化，清理旧目标文件
+gmake: 进入目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc”
+gmake: 离开目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc”
+[1/11] tcc: 构建 c6 / libtcc.a / libtcc1.a（EXTRA-DEFS=-DC6_EXT）
+gmake: 进入目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc”
+/usr/bin/cc -o tcc.o -c tcc.c -DC6_EXT -I. -DONE_SOURCE=0 -DCONFIG_EMBED_C99 -DCONFIG_EMBED_LLVM -DTCC_GITHASH="\"2026-12-15 dsh/session-4e93fcda-fc8f-44f5-8beb-8266f659@04e5740\"" -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -o libtcc.o -c libtcc.c -DC6_EXT -I. -DONE_SOURCE=0 -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -DC2STR conftest.c -o c2str.exe
+/usr/bin/cc -o tccgen.o -c tccgen.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -o tccdbg.o -c tccdbg.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -o tccelf.o -c tccelf.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -o tccasm.o -c tccasm.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -o tccrun.o -c tccrun.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -o x86_64-gen.o -c x86_64-gen.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -o x86_64-link.o -c x86_64-link.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -o i386-asm.o -c i386-asm.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "    \"%s\\n\"\n", $0 }' c99-rt.inc > c99-rt_.h
+perl ./texi2pod.pl tcc-doc.texi tcc-doc.pod
+(skipping tcc-doc.html - no makeinfo)
+(skipping tcc-doc.info - no makeinfo)
+pod2man --section=1 --center="Tiny C Compiler" --release="0.9.28rc" tcc-doc.pod >tcc.1
+./c2str.exe include/tccdefs.h tccdefs_.h
+/usr/bin/cc -o tccpp.o -c tccpp.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+/usr/bin/cc -o tcc-c99.o -DONE_SOURCE=1 -DTCC_TARGET_C99 -DC6_EXT -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result -c tcc.c
+/usr/bin/cc -o tcc-llvm.o -DONE_SOURCE=1 -DTCC_TARGET_LLVM -DC6_EXT -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result -c tcc.c
+/usr/bin/ar rcs libtcc.a libtcc.o tccpp.o tccgen.o tccdbg.o tccelf.o tccasm.o tccrun.o x86_64-gen.o x86_64-link.o i386-asm.o
+cp tcc-c99.o tcc-c99-p.o
+/usr/bin/objcopy --redefine-sym main=c99_main --keep-global-symbol=c99_main tcc-c99-p.o
+cp tcc-llvm.o tcc-llvm-p.o
+/usr/bin/objcopy --redefine-sym main=llvm_main --keep-global-symbol=llvm_main tcc-llvm-p.o
+/usr/bin/cc -o c6 tcc.o libtcc.a tcc-c99-p.o tcc-llvm-p.o -lm -ldl -lpthread
+gmake[1]: 进入目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc/lib”
+../c6 -c libtcc1.c -o libtcc1.o -B.. -I..
+../c6 -c stdatomic.c -o stdatomic.o -B.. -I..
+../c6 -c atomic.S -o atomic.o -B.. -I..
+../c6 -c builtin.c -o builtin.o -B.. -I..
+../c6 -c alloca.S -o alloca.o -B.. -I..
+../c6 -c alloca-bt.S -o alloca-bt.o -B.. -I..
+../c6 -c tcov.c -o tcov.o -B.. -I..
+../c6 -c va_list.c -o va_list.o -B.. -I..
+../c6 -c dsohandle.c -o dsohandle.o -B.. -I..
+../c6 -c runmain.c -o ../runmain.o -B.. -I..
+../c6 -c bt-exe.c -o ../bt-exe.o -B.. -I..
+../c6 -c bt-log.c -o ../bt-log.o -B.. -I..
+../c6 -c bcheck.c -o ../bcheck.o -B.. -I.. -bt
+../c6 -c bcheck.c -o ../bcheck_run.o -B.. -I..  -bt -DBCHECK_RUN
+../c6 -ar rcs ../libtcc1.a libtcc1.o stdatomic.o atomic.o builtin.o alloca.o alloca-bt.o tcov.o va_list.o dsohandle.o
+gmake[1]: 离开目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc/lib”
+gmake: 离开目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc”
+[3/11] c6c: 用 /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc/c6 编出自举编译器 (c6c/build/c6c)
+[4/11] c6c: 用 c6c 自编译 ar（去 binutils 阶段 4）
+c6c: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/c6c/build/ar（54152 字节，671 个符号）
+[5/11] c6c: 用 c6c 自编译 objcopy（去 binutils 阶段 4）
+c6c: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/c6c/build/objcopy（52079 字节，655 个符号）
+[6/11] c6c: 用 c6c 编出新 C99 后端 CLI（c6c/build/c6c99）
+c6c: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/c6c/build/c6c99（3041880 字节，12691 个符号）
+[7/11] c6c: 用 c6c 编出完整 stdub（c6c/build/stdub，16 类 UB 检查）
+c6c: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/c6c/build/stdub（5325471 字节，16744 个符号）
+[8/11] c6c: 编出嵌入库对象 libc6c.o（宿主 C 编译器，-DC6C_NO_MAIN）
+[9/11] c6c: 归档 libc6c.a（复用 libc6c.o）
+[10/11] c6c: 链接 libc6c.so（复用 libc6c.o，不再重编源码）

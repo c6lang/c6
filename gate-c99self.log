@@ -1,0 +1,162 @@
+Internal ctest changing into directory: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build
+UpdateCTestConfiguration  from :/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build/DartConfiguration.tcl
+Parse Config file:/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build/DartConfiguration.tcl
+UpdateCTestConfiguration  from :/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build/DartConfiguration.tcl
+Parse Config file:/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build/DartConfiguration.tcl
+Test project /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 14
+    Start 14: c6-c99-selftest
+
+14: Test command: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tests/run-tests.sh
+14: Working Directory: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659
+14: Environment variables: 
+14:  C6_TCC_DIR=tcc
+14:  C6_MAKE=/usr/bin/gmake
+14:  C6_SELFTEST=tests/run-tests.sh
+14:  C6_ERRBASE=tests/run-errbase.sh
+14:  C6_HOSTCC=gcc
+14:  C6_CFLAGS=-g -O0 -Wall -Wno-unused-result
+14:  C6_LLVMCC=
+14:  C6_NODE=
+14:  C6_WASM_TRIPLE=
+14:  TCC=/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc/c6
+14:  C99TCC=/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc/c6
+14:  BACKEND=c99
+14: Test timeout computed to be: 1800
+14: ok   async: 22 test(s), 0 failure(s)
+14: ok   async_frame: 9 test(s), 0 failure(s)
+14: ok   async_highfd: 1 test(s), 0 failure(s)
+14: ok   async_state: 5 test(s), 0 failure(s)
+14: ok   closure: 16 test(s), 0 failure(s)
+14: ok   data_zero: 4 test(s), 0 failure(s)
+14: ok   defer: 11 test(s), 0 failure(s)
+14: ok   defer_iserr: 7 test(s), 0 failure(s)
+14: ok   defer_reent: 5 test(s), 0 failure(s)
+14: ok   defer_scope: 9 test(s), 0 failure(s)
+14: ok   defer_thread: 3 test(s), 0 failure(s)
+14: ok   enum_scope: 8 test(s), 0 failure(s)
+14: ok   err: 18 test(s), 0 failure(s)
+14: ok   err_ids: 5 test(s), 0 failure(s)
+14: ok   fn_lit: 16 test(s), 0 failure(s)
+14: ok   foreach: 15 test(s), 0 failure(s)
+14: ok   foreach_head: 9 test(s), 0 failure(s)
+14: ok   foreach_iter: 21 test(s), 0 failure(s)
+14: ok   foreach_module: 5 test(s), 0 failure(s)
+14: ok   fstr: 15 test(s), 0 failure(s)
+14: ok   gc: 11 test(s), 0 failure(s)
+14: ok   gc_async: 7 test(s), 0 failure(s)
+14: ok   gc_chain: 1 test(s), 0 failure(s)
+14: ok   gc_drop: 6 test(s), 0 failure(s)
+14: ok   gc_field: 6 test(s), 0 failure(s)
+14: ok   gc_own: 4 test(s), 0 failure(s)
+14: ok   gc_return: 6 test(s), 0 failure(s)
+14: ok   gc_thread: 4 test(s), 0 failure(s)
+14: ok   gc_type: 4 test(s), 0 failure(s)
+14: ok   generic: 26 test(s), 0 failure(s)
+14: ok   generic_fn: 9 test(s), 0 failure(s)
+14: ok   generic_scope: 5 test(s), 0 failure(s)
+14: ok   iface_agg: 4 test(s), 0 failure(s)
+14: FAIL: interface
+14:       /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tests/interface.c6:208: error: cannot convert 'struct Circle *' to 'struct Shape'
+14:       
+14: ok   macro: 11 test(s), 0 failure(s)
+14: ok   method: 22 test(s), 0 failure(s)
+14: ok   module: 10 test(s), 0 failure(s)
+14: ok   module_single: 2 test(s), 0 failure(s)
+14: ok   slice: 15 test(s), 0 failure(s)
+14: ok   struct_copy: 1 test(s), 0 failure(s)
+14: ok   task_method: 6 test(s), 0 failure(s)
+14: ok   test-block: 7 test(s), 0 failure(s)
+14: ok   thread: 15 test(s), 0 failure(s)
+14: ok   thread_handle: 5 test(s), 0 failure(s)
+14: ok   try: 22 test(s), 0 failure(s)
+14: ok   tuple: 11 test(s), 0 failure(s)
+14: ok   tuple_async: 6 test(s), 0 failure(s)
+14: ok   tuple_error: 4 test(s), 0 failure(s)
+14: ok   tuple_thread: 4 test(s), 0 failure(s)
+14: ok   typename: 16 test(s), 0 failure(s)
+14: ok   weak: 6 test(s), 0 failure(s)
+14: ok   c6ext/basic: 3 test(s), 0 failure(s)
+14: ok   c6ext/c6mod: 3 test(s), 0 failure(s)
+14: ok   c6ext/pick: 1 test(s), 0 failure(s)
+14: ok   errors/async: 19 个诊断片段
+14: ok   errors/closure_capture: 2 个诊断片段
+14: ok   errors/closure_capture_type: 5 个诊断片段
+14: ok   errors/closure_convert: 5 个诊断片段
+14: ok   errors/closure_cross: 2 个诊断片段
+14: ok   errors/closure_cycle: 1 个诊断片段
+14: ok   errors/closure_opaque: 4 个诊断片段
+14: ok   errors/closure_signature: 4 个诊断片段
+14: ok   errors/defer: 7 个诊断片段
+14: ok   errors/defer_query: 4 个诊断片段
+14: ok   errors/drop_bad: 8 个诊断片段
+14: ok   errors/enum_scope: 8 个诊断片段
+14: ok   errors/err_code: 2 个诊断片段
+14: ok   errors/err_usage: 7 个诊断片段
+14: ok   errors/fn_lit: 9 个诊断片段
+14: ok   errors/foreach: 13 个诊断片段
+14: ok   errors/foreach_head: 10 个诊断片段
+14: ok   errors/foreach_iter: 16 个诊断片段
+14: ok   errors/fstr: 20 个诊断片段
+14: ok   errors/gc: 12 个诊断片段
+14: ok   errors/gc_borrow: 6 个诊断片段
+14: ok   errors/gc_cycle: 4 个诊断片段
+14: ok   errors/gc_cycle_cross_tu: 1 个诊断片段
+14: ok   errors/gc_cycle_iface: 3 个诊断片段
+14: ok   errors/gc_move: 9 个诊断片段
+14: ok   errors/gc_type: 2 个诊断片段
+14: ok   errors/generic: 26 个诊断片段
+14: ok   errors/iface: 7 个诊断片段
+14: ok   errors/init: 9 个诊断片段
+14: ok   errors/loc: 1 个诊断片段
+14: ok   errors/macro: 13 个诊断片段
+14: ok   errors/method: 5 个诊断片段
+14: ok   errors/module: 4 个诊断片段
+14: ok   errors/module_import: 8 个诊断片段
+14: ok   errors/slice: 13 个诊断片段
+14: ok   errors/spawn: 10 个诊断片段
+14: ok   errors/thread_handle: 2 个诊断片段
+14: ok   errors/try: 17 个诊断片段
+14: ok   errors/tuple: 13 个诊断片段
+14: ok   errors/typename: 8 个诊断片段
+14: ok   exit/closure_global: 退出码 0
+14: ok   exit/drop_exit: 退出码 0
+14: ok   exit/go_join: 退出码 7
+14: ok   exit/return: 退出码 42
+14: ok   abi/closure: 退出码 0
+14: ok   abi/fn_lit: 退出码 0
+14: ok   abi/generic: 退出码 0
+14: ok   abi/method: 退出码 0
+14: ok   abi/module: 退出码 0
+14: ok   abi/sret12: 退出码 0
+14: ok   abi/tuple: 退出码 0
+14: ok   c99/c99test: 退出码 0
+14: ok   c99/closure: 退出码 0
+14: ok   c99/deadcode: 退出码 0
+14: ok   c99/generic: 退出码 0
+14: ok   c99/generic_fn: 退出码 0
+14: ok   c99/sret_fnptr: 退出码 0
+14: ok   c99/cli: 每个 TU 一个 .c，退出码 7
+14: 
+14: run-tests: 111 通过, 1 失败
+14: run-tests: 失败: interface
+1/1 Test #14: c6-c99-selftest ..................***Failed   41.02 sec
+
+0% tests passed, 1 tests failed out of 1
+
+Label Time Summary:
+daily    =  41.02 sec*proc (1 test)
+
+Total Test time (real) =  41.03 sec
+
+The following tests FAILED:
+	 14 - c6-c99-selftest (Failed)                          daily
+Errors while running CTest
+Output from these tests are in: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build/Testing/Temporary/LastTest.log
+Use "--rerun-failed --output-on-failure" to re-run the failed cases verbosely.

@@ -1,0 +1,15 @@
+### daily
+100% tests passed, 0 tests failed out of 5
+### c6c -LE perf
+1/7 Test #3: c6c-check-all ....................   Passed  883.62 sec
+2/7 Test #7: c6c-pm ...........................   Passed   10.00 sec
+3/7 Test #6: c6c-wasmcheck ....................   Passed    4.75 sec
+4/7 Test #4: c6c-tests2 .......................   Passed    2.46 sec
+5/7 Test #5: c6c-tests1 .......................   Passed    0.43 sec
+6/7 Test #1: c6c-build ........................   Passed    0.07 sec
+7/7 Test #2: c6c-lint .........................   Passed    0.09 sec
+100% tests passed, 0 tests failed out of 7
+### regression -LE aux
+100% tests passed, 0 tests failed out of 114
+### aux
+100% tests passed, 0 tests failed out of 4

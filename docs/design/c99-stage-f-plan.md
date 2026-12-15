@@ -158,7 +158,21 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
    `void` 数组 `sizeof`）与**头文件可见性**（`ssize_t`、`strnlen` 需 `_POSIX_C_SOURCE`）；
 3. **横切两项**：module 前缀与跨 TU 原型表（多 TU 链接实测 `multiple definition`）、
    `AD_TEST` 未发 test 函数与 runner（**123 个 test 体在新后端上是 0**）；
-4. **大块语法面**：`new`/`@managed`+GC（须先冻结 `C6GcDesc` 布局）、async 任务帧 9 文件
-   （须复刻 `__c6_co_*` 契约，且发射器要剥成无 `rt` 的纯函数入口）、匿名 fn 字面量作语句。
+4. **大块语法面**：`new`/`@managed`+GC（须先冻结 `C6GcDesc` 布局；`docs/design/c99-runtime-contract.md`
+   正在做这件事）、async 任务帧 9 文件（须复刻 `__c6_co_*` 契约，且发射器要剥成无 `rt` 的纯函数入口）、
+   匿名 fn 字面量作语句。
+
+### 删除前的耦合归零（进行中）
+
+`c99.c6` 不能一删了之，它还有一批**被别的后端读**的东西：
+
+| 耦合点 | 位置 | 处置 |
+|---|---|---|
+| 数据段内部重定位表 `C99_RLOFF[]`/`C99_RLTGT[]`/`C99_NRL` | 原在 `c99.c6:38-68`，被 `obj.c6:1173`（native `.o` 的 `R_X86_64_64`）、`obj.c6:1537-1563`、`llvm.c6:1117,1137-1142` 消费 | **已完成**：搬到 `c6c/src/datareloc.c6`，改名 `DR_OFF[]`/`DR_TGT[]`/`dr_reloc_add()`/`dr_reloc_drop_range()`；旧符号在 `c99.c6` 内彻底消失，不留 `#define` 别名 |
+| `c99_wasm_mode()`（读 `C6C_LLVM_WASM`），被 `parse_data.c6:3117,3161,3194` 调用 | 原在 `c99.c6:153-157` | **已完成**：搬到 `c6c/src/env.c6` 的 `env_llvm_wasm()`，环境变量名与判定语义不变 |
+| `C99_MODE` 13 处被外部引用（最硬 `wasm.c6:2480`）、`llvm.c6:964,1259` 裸 `getenv` | `c6c/src/**` | **进行中**：归口到唯一发射模式查询口，目标是外部模块不再认识 `C99_MODE` 这个符号 |
+
+搬家是否无害的判据（均已实测）：旧 `--emit-c` 产物逐字节 0 差异、`c99test` 一致 103 / 不一致 0 / 跳过 1、
+`selfhost` 的 `c6c2 == c6c3` 逐字节相同（3,494,160 字节）、`c6c-objcopy`/`c6c-ar` rc=0、`daily` 5/5。
 
 目标仍是 §3 的门槛：可比集行为一致回到 **103/103**，且 `tests/*.c6` 上「产物能编」不低于旧后端。

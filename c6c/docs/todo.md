@@ -3496,7 +3496,7 @@ freestanding，`_start` 直接调 main），所以"一个源文件一个 `.o`、
 | `X64.fix[]` | 代码里的 rel32（call / lea rip+disp32） | `R_X86_64_PC32`；目标未定义时 `PLT32`（和 gcc 一个口径） |
 | `X64.labs_patch[]` | 代码里的 `&&label` imm64 | `R_X86_64_64`（`.text` 段符号 + 加数） |
 | `DFIX[]` | 数据里的符号地址（`&f`、`p = "x"`、`&a[3]`） | `R_X86_64_64` + 符号 + 解析期算好的加数 |
-| `C99_RLOFF[]` | 数据里指向数据段内部的裸偏移（字符串字面量） | `R_X86_64_64`（有名字用符号，没名字挂 `.data` 段符号） |
+| `DR_OFF[]` / `DR_TGT[]` | 数据里指向数据段内部的裸偏移（字符串字面量）；住在 `c6c/src/datareloc.c6`，三后端共用 | `R_X86_64_64`（有名字用符号，没名字挂 `.data` 段符号） |
 | `CLBL[]` | 数据里的 `&&label` | `R_X86_64_64`（`.text` 段符号） |
 
 段表：`.text` / `.data` / `.rela.text` / `.rela.data` / `.symtab` / `.strtab` /

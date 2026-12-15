@@ -1,0 +1,33 @@
+[0/2] Re-checking globbed directories...
+[1/3] tcc: 检查并同步 config.mak / config.h / config.texi
+[1/3] tcc: 构建 c6 / libtcc.a / libtcc1.a（EXTRA-DEFS=-DC6_EXT）
+gmake: 进入目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc”
+/usr/bin/cc -o tccgen.o -c tccgen.c -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result
+(skipping tcc-doc.html - no makeinfo)
+/usr/bin/cc -o tcc-c99.o -DONE_SOURCE=1 -DTCC_TARGET_C99 -DC6_EXT -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result -c tcc.c
+/usr/bin/cc -o tcc-llvm.o -DONE_SOURCE=1 -DTCC_TARGET_LLVM -DC6_EXT -DC6_EXT -I. -g -O0 -Wall -Wno-unused-result -c tcc.c
+(skipping tcc-doc.info - no makeinfo)
+/usr/bin/ar rcs libtcc.a libtcc.o tccpp.o tccgen.o tccdbg.o tccelf.o tccasm.o tccrun.o x86_64-gen.o x86_64-link.o i386-asm.o
+cp tcc-llvm.o tcc-llvm-p.o
+/usr/bin/objcopy --redefine-sym main=llvm_main --keep-global-symbol=llvm_main tcc-llvm-p.o
+cp tcc-c99.o tcc-c99-p.o
+/usr/bin/objcopy --redefine-sym main=c99_main --keep-global-symbol=c99_main tcc-c99-p.o
+/usr/bin/cc -o c6 tcc.o libtcc.a tcc-c99-p.o tcc-llvm-p.o -lm -ldl -lpthread
+gmake[1]: 进入目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc/lib”
+../c6 -c libtcc1.c -o libtcc1.o -B.. -I..
+../c6 -c stdatomic.c -o stdatomic.o -B.. -I..
+../c6 -c atomic.S -o atomic.o -B.. -I..
+../c6 -c builtin.c -o builtin.o -B.. -I..
+../c6 -c alloca.S -o alloca.o -B.. -I..
+../c6 -c alloca-bt.S -o alloca-bt.o -B.. -I..
+../c6 -c tcov.c -o tcov.o -B.. -I..
+../c6 -c va_list.c -o va_list.o -B.. -I..
+../c6 -c dsohandle.c -o dsohandle.o -B.. -I..
+../c6 -c runmain.c -o ../runmain.o -B.. -I..
+../c6 -c bt-exe.c -o ../bt-exe.o -B.. -I..
+../c6 -c bt-log.c -o ../bt-log.o -B.. -I..
+../c6 -c bcheck.c -o ../bcheck.o -B.. -I.. -bt
+../c6 -c bcheck.c -o ../bcheck_run.o -B.. -I..  -bt -DBCHECK_RUN
+../c6 -ar rcs ../libtcc1.a libtcc1.o stdatomic.o atomic.o builtin.o alloca.o alloca-bt.o tcov.o va_list.o dsohandle.o
+gmake[1]: 离开目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc/lib”
+gmake: 离开目录“/media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/tcc”

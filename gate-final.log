@@ -1,0 +1,66 @@
+### daily ###
+1/5 Test #13: c6-tests2 ........................   Passed    2.27 sec
+2/5 Test #12: c6-errcheck ......................   Passed    4.63 sec
+3/5 Test #11: c6-selftest ......................   Passed    4.87 sec
+4/5 Test #15: c6-c99tcc-selftest ...............   Passed    6.38 sec
+5/5 Test #14: c6-c99-selftest ..................   Passed   40.52 sec
+100% tests passed, 0 tests failed out of 5
+### c6c (fixpoint/三后端/语料/wasm/ub/c99) ###
+Test project /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build
+    Start 2: c6c-lint
+1/7 Test #2: c6c-lint .........................   Passed    0.09 sec
+    Start 1: c6c-build
+2/7 Test #1: c6c-build ........................   Passed    0.07 sec
+    Start 3: c6c-check-all
+3/7 Test #3: c6c-check-all ....................   Passed  898.68 sec
+    Start 4: c6c-tests2
+4/7 Test #4: c6c-tests2 .......................   Passed    2.52 sec
+    Start 5: c6c-tests1
+5/7 Test #5: c6c-tests1 .......................   Passed    0.44 sec
+    Start 6: c6c-wasmcheck
+6/7 Test #6: c6c-wasmcheck ....................   Passed    4.92 sec
+    Start 7: c6c-pm
+7/7 Test #7: c6c-pm ...........................   Passed   10.29 sec
+
+100% tests passed, 0 tests failed out of 7
+
+Label Time Summary:
+c6c    = 917.02 sec*proc (7 tests)
+
+Total Test time (real) = 917.03 sec
+### regression ###
+114/114 Test #126: c99test ..........................   Passed   40.56 sec
+
+99% tests passed, 1 tests failed out of 114
+
+Label Time Summary:
+backend         =  46.89 sec*proc (2 tests)
+core            =  66.03 sec*proc (108 tests)
+freestanding    =  23.06 sec*proc (9 tests)
+parallel        = 111.02 sec*proc (19 tests)
+regression      = 134.81 sec*proc (114 tests)
+selfhost        =  29.57 sec*proc (4 tests)
+source-tree     =  15.86 sec*proc (5 tests)
+std             =  23.79 sec*proc (95 tests)
+tests2          =   2.23 sec*proc (1 test)
+
+Total Test time (real) =  41.15 sec
+
+The following tests FAILED:
+	101 - std-ub (Failed)                                   core regression std
+Errors while running CTest
+Output from these tests are in: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build/Testing/Temporary/LastTest.log
+Use "--rerun-failed --output-on-failure" to re-run the failed cases verbosely.
+### aux ###
+Label Time Summary:
+aux           =  83.43 sec*proc (4 tests)
+bench         =  82.57 sec*proc (1 test)
+regression    =  83.43 sec*proc (4 tests)
+
+Total Test time (real) =  82.58 sec
+
+The following tests FAILED:
+	115 - ubcheck (Failed)                                  aux regression
+Errors while running CTest
+Output from these tests are in: /media/winger/_dde_data/superc/.git/dsh-worktrees/session-4e93fcda-fc8f-44f5-8beb-8266f659/build/Testing/Temporary/LastTest.log
+Use "--rerun-failed --output-on-failure" to re-run the failed cases verbosely.
