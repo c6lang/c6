@@ -574,7 +574,7 @@ std-async5)
 
 std-ub)
   mkdir -p "$C6_OUT"
-  "$C6_CC" -B "$C6_TCC_DIR" -I . -o $C6_OUT/stdub examples/stdub.c6 std/analysis/ub.c6 std/analysis/parse.c6 std/analysis/ast.c6 std/analysis/lex.c6 std/analysis/cfg.c6 std/core/mem.c6 std/core/types.c6 std/text/str.c6 std/os/fs.c6 std/os/walk.c6 std/os/path.c6
+  "$C6_CC" -B "$C6_TCC_DIR" -I . -o $C6_OUT/stdub examples/stdub.c6 std/analysis/ub.c6 std/analysis/pp.c6 std/analysis/parse.c6 std/analysis/ast.c6 std/analysis/lex.c6 std/analysis/cfg.c6 std/core/mem.c6 std/core/types.c6 std/text/str.c6 std/os/fs.c6 std/os/walk.c6 std/os/path.c6
   $C6_OUT/stdub || test $? -le 1
   ;;
 

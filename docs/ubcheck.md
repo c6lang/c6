@@ -10,8 +10,8 @@
 接粘回源码的代码**。
 
 ```
-       源码 ──► lex ──► parse ──► ub ──► 报告（文件:行:列 + 修法 + 代码）
-                 词法      务实 AST    16 类检查
+   源码 ──► pp ──► lex ──► parse ──► ub ──► 报告（原始 文件:行:列 + 修法 + 代码）
+             宏/包含   词法     务实 AST   16 类检查   └ pp_locate 映射回原文
 ```
 
 ## 1. 跑起来
@@ -25,7 +25,22 @@ cmake --build build --target stdub    # 编出完整检查器 c6c/build/stdub（
 ./c6c/build/stdub -q 你的文件.c6      # --quiet-uncertain：只报「一定」
 ./c6c/build/stdub -W 你的文件.c6      # --strict：安全门模式（见下）
 ./c6c/build/stdub -S 你的文件.c6      # --sound：健全模式（证明不了的访问也算失败）
+./c6c/build/stdub -I inc 你的文件.c6  # 本地 #include "..." 的搜索目录（可重复给多个）
 ```
+
+**预处理/宏**：分析前先过一遍 `std/analysis/pp.c6` —— 对象宏/函数宏展开、
+`#include "..."` 内联、`#if`/`#ifdef`/`#else` 条件编译、`#pragma once` 与 include
+guard 去重、`expr`/`stmt` 等**角色宏**展开，宏生成的代码**同样在检查视野里**。
+发现的问题再用 `pp_locate` 映射回**原始**位置打印：主行 `path:line:col:` 与贴出的
+源码行都是原文（`return a[N];` 而不是展开后的 `return a[(4)];`），命中位置确实出自
+某个宏时附加一行 `经宏 | NAME 定义于 file:line`。口径：
+
+* `-I DIR` 只管 `#include "..."` 的搜索，顺序是「当前文件所在目录 → `-I` 给的目录」；
+  **本地** include 找不到算预处理错误（stderr 点名文件与行列），`--strict` 下 rc=2——
+  没展开的区域没被检查，不能算通过；
+* 系统头 `#include <...>` 保持 **opaque**：不展开、不要求文件存在、也不记错；
+* `/// c6ub-ignore [UB-XXX]` / `/// c6ub-proven` 按**原始行**判定，展开过的文件照样生效；
+* 没有任何 `#` 指令、也没有角色宏的文件走快路（不进预处理，文本原样分析）。
 
 **c6c 的 `--ub` 入口**：`c6c --ub` 把参数原样转交给**完整 stdub**（`examples/stdub.c6` +
 `std/analysis/*` 编出来的那个），c6c 里没有第二套 UB 检查规则——16 类检查、两档置信度、
@@ -46,7 +61,7 @@ cmake --build build --target stdub    # 编出完整检查器 c6c/build/stdub（
 |----|------|
 | `0` | 干净（或只剩「可能」级） |
 | `1` | 至少一条「一定」级问题 |
-| `2` | 用法错误 / 文件读不出来 / `--strict` 下存在「没看懂」的构造 |
+| `2` | 用法错误 / 文件读不出来 / `--strict` 下存在「没看懂」的构造或预处理错误 |
 
 **`--strict`（安全门）** 是把「没报」变成「查过了」的开关：在这个模式下
 
@@ -356,8 +371,11 @@ async 是单线程协作式，但 `std.os.thread` 共享状态仍需人工保证
    都能参与越界判定；两端或区间跨度拿不准时退回「可能 / unproven」（`-S` 报
    `UB-UNAUDITED`），不静默跳过、也不猜成 0。整段越界只报「一定」，边界值确实落在
    循环可达区间内时才报「一定」。
-5. **不展开宏、预处理和 `#include`**：看的是文本层面能认出来的 c6 构造；宏生成
-   的代码不在视野里。
+5. **预处理已接入，系统头仍是盲区**：`#define` 对象宏/函数宏、`#include "..."`、
+   条件编译与角色宏生成的代码现在都会被展开并检查（位置映射回原始文件与行列，
+   见 §1）。剩下的限制：`#include <...>` 保持 opaque——只有展开后文本里出现的
+   构造才参与分析，定义在系统头里的宏生成的代码看不到；命令行 `-D` 预定义没有，
+   条件编译只按文件里已有的宏算；本地 include 找不到按预处理错误算（见 §1）。
 6. **类型模型**：`parse.c6` 的语义类型层已按 x86-64 SysV 给出基础宽度/对齐、
    struct/union/位域/packed/aligned/数组/tuple/泛型实例/enum 布局，并提供
    `type_align_of`/`type_size_of`/`type_find_field`/`type_alias_compatible`
@@ -382,6 +400,7 @@ cmake --build build --target stdub       # 用 c6c 编出 c6c/build/stdub（无�
 cmake --build build --target stdtest     # 三个模块的 test 块全绿（349 个模块、0 failure）
 cmake --build build --target ubcli-complete  # c6c --ub 完整 UB 引擎回归（不设 C6_STDUB，36 项）
 cmake --build build --target ubcli       # 外部 stdub 转交路径回归（8 项，用随 c6c 构建的 stdub）
+cmake --build build --target ubpp        # stdub 预处理接入回归（tests/ub-pp.sh，19 项：宏/#include/-I/角色宏/opaque/抑制注释）
 ```
 
 `std/analysis/ub.c6` 自己的用例覆盖了每类检查的正例和反例，也包括「只报一遍」
