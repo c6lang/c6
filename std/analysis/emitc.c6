@@ -45,7 +45,9 @@
  *     AT_FUNC -> 函数原型/函数指针声明；AT_MANAGED/WEAK/OWN/SHARED -> `T *`（指针，
  *     计数/GC 不在 MVP）；AT_STRUCT/UNION/ENUM 内联定义原样发 C 结构。
  * - **最小括号**：完整 C99 优先级表 + 结合性；只有子表达式优先级更低（或同优先级
- *   但结合性要求）时才加括号，`a + b * c` 不加多余括号，`(a + b) * c` 保留括号。
+ *   但结合性要求）时才加括号，`a + b * c` 不加多余括号，`(a + b) * c` 保留括号；
+ *   另外对 GCC `-Wparentheses` 会告警的混写组合（`a + b & c`、`a << b + c`、
+ *   `a & b | c`、`a == b < c`、`a && b || c` 等）补一对括号，保证 -Werror 可过。
  * - **结构化控制流**：if/else、while、do、for、switch/case/default、break/continue/
  *   return、goto/label 按源码结构输出；不生成 goto 状态机，不生成临时变量。
  * - **声明与数据**：struct/union/enum/typedef/全局变量直接发 C 声明与初始化器；
@@ -1200,6 +1202,60 @@ static void em_sub(EmitC *self, AstExpr *e, int ctx)
     }
 }
 
+/* GCC/Clang 的 -Wparentheses 会对「优先级虽正确、但混着写容易看错」的组合
+ * 报错（-Werror 下直接失败），例如 `a + b & c`、`a << b + c`、`a & b | c`、
+ * `a == b < c`、`a && b || c`。语义本来就对，这里只在这些组合上补括号，
+ * 其它仍保持最小括号（`a + b * c` 不加）。 */
+static int em_warn_paren(int parent_op, int child_op)
+{
+    if (parent_op == AST_OP_NONE || child_op == AST_OP_NONE)
+        return 0;
+    switch (parent_op) {
+    case AST_OP_BAND:
+    case AST_OP_BXOR:
+    case AST_OP_BOR:
+        return child_op == AST_OP_ADD || child_op == AST_OP_SUB
+            || child_op == AST_OP_MUL || child_op == AST_OP_DIV
+            || child_op == AST_OP_MOD || child_op == AST_OP_SHL
+            || child_op == AST_OP_SHR || child_op == AST_OP_BAND
+            || child_op == AST_OP_BXOR || child_op == AST_OP_BOR
+            || child_op == AST_OP_LT || child_op == AST_OP_GT
+            || child_op == AST_OP_LE || child_op == AST_OP_GE
+            || child_op == AST_OP_EQ || child_op == AST_OP_NE;
+    case AST_OP_SHL:
+    case AST_OP_SHR:
+        return child_op == AST_OP_ADD || child_op == AST_OP_SUB;
+    case AST_OP_EQ:
+    case AST_OP_NE:
+        return child_op == AST_OP_LT || child_op == AST_OP_GT
+            || child_op == AST_OP_LE || child_op == AST_OP_GE;
+    case AST_OP_ANDAND:
+    case AST_OP_OROR:
+        return child_op == AST_OP_ANDAND || child_op == AST_OP_OROR;
+    default:
+        return 0;
+    }
+}
+
+static void em_sub_op(EmitC *self, AstExpr *e, int parent_op, int ctx)
+{
+    int need = 0;
+
+    if (!e)
+        return;
+    if (em_expr_prec(e) < ctx)
+        need = 1;
+    if (e->kind == AE_BINARY && em_warn_paren(parent_op, e->op))
+        need = 1;
+    if (need) {
+        em_ch(self, '(');
+        em_expr(self, e);
+        em_ch(self, ')');
+    } else {
+        em_expr(self, e);
+    }
+}
+
 static void em_init_list(EmitC *self, AstExpr *args)
 {
     AstExpr *a = 0;
@@ -1317,11 +1373,11 @@ static void em_expr(EmitC *self, AstExpr *e)
             em_str(self, " 0");
             return;
         }
-        em_sub(self, e->a, prec);
+        em_sub_op(self, e->a, e->op, prec);
         em_ch(self, ' ');
         em_op_str(self, e->op);
         em_ch(self, ' ');
-        em_sub(self, e->b, prec + 1);
+        em_sub_op(self, e->b, e->op, prec + 1);
         return;
     case AE_ASSIGN:
         em_sub(self, e->a, EP_UNARY);

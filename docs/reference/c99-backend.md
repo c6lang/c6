@@ -125,12 +125,65 @@ cmp stage3.o stage4.o                    # 自举不动点
 导入的 libc 名字靠「私有标识符 + `__asm__` 标签」绕开宿主头文件；tcc 也支持 asm 标签，
 所以只有 `alias` 属性需要额外那条路。
 
-## 新 C99 后端（c6c99）性能门禁
+## 新 C99 后端（c6c99：c6 -> AST -> 可读 C99）
 
 `docs/design/c6-ast-c99-design.md` 的新 AST → 可读 C99 路径由独立工具 `c6c99`
 实现（二进制约定 `c6c/build/c6c99`）。它的人类可读性、体积与运行性能由
 `c6c/bench/c99perf.py` + `c6c/bench/c99-thresholds.json` 守住；旧 `--emit-c`
 （内联运行时、字节数组、1.2 MB C）是这条门禁明确要挡住的回退形态。
+
+### CLI 与输出布局（`c6c99` / `c6c --emit-c99`）
+
+新后端的 CLI 是 `c6c99`（`examples/c6c99.c6`，二进制约定 `c6c/build/c6c99`，
+由 CMake target `c6c99` 构建）。`c6c --emit-c99 ...` 只是把参数原样 `fork/exec`
+转交给 `c6c99`（查找顺序 `C6_C99`（设了只用它）→ `<c6c 同目录>/c6c99` →
+`build/c6c99` → `c6c99`），不编译、不产 `.o`，退出码透传；找不到时退出 2 并给
+安装提示。
+
+```sh
+# 单文件合并
+./c6c/build/c6c99 --emit-c99 --single-c -o /tmp/one.c c6c/bench/c99/arith.c6
+cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -o /tmp/one /tmp/one.c && /tmp/one
+
+# 逐文件（默认；一个源文件一个 .c）
+./c6c/build/c6c99 --emit-c99 -o /tmp/c99out/ c6c/bench/c99/arith.c6 c6c/bench/c99/array.c6
+
+# c6c 入口等价
+./c6c/build/c6c --emit-c99 --single-c -o /tmp/one.c c6c/bench/c99/arith.c6
+```
+
+选项：`--emit-c99`（可省略，默认就是新后端）、`--single-c`（别名
+`--emit-c99-single`）、`-o FILE|DIR`、`-I DIR`（可重复，传给预处理/头搜索）、
+`--line-markers`（`EmitOpts.line_markers=1`，额外发 `#line N "path"`）、
+`--dump-ast`（打印每个 unit 的 `ast_dump` 后退出 0）、`--check`（只解析+语义
+检查，不写 `.c`）、`-h/--help`。未知选项 / 缺参数 / 无输入退出 2。
+
+逐文件输出布局（设计 §6.1）：
+
+- 有 `module a.b;` → `<dir>/a/b.c`；
+- 无 `module` → 保留输入相对路径 `foo/bar.c6 -> <dir>/foo/bar.c`；
+- 绝对路径 / 越出 cwd → `<dir>/<basename>.c`；
+- 映射出的子目录自动 `mkdir -p`；`-o` 根目录不存在时也会按 `mkdir -p` 创建，
+  创建失败退出 2；
+- 不给 `-o` → 当前目录 `<basename>.c`；单文件模式不给 `-o` 写 `a.c`；
+- 单输入 + `-o out.c`（逐文件模式）写该文件；多输入 + `-o out.c` 且没有
+  `--single-c` 退出 2（提示用 `-o <dir>/` 或 `--single-c`）；`--single-c` +
+  `-o <dir>/` 退出 2；两个输入映射同一输出路径退出 2 并报出两个输入；
+- 单文件模式所有输入中至多一个 `main`，多个退出 1。
+
+流程与错误口径：读源文件 → 若含预处理行则调用 `std.analysis.pp`（引号 include
+按当前目录/`-I` 预读进虚拟文件表，系统头 opaque，解析诊断用 `pp_locate` 反查
+原文件行号；展开后仍保留的系统 `#include` 行会原样放到生成 `.c` 顶部）→
+`parse_program_file(&a, path, src)` → `Program.ast/unit` → 逐文件
+`emitc_open/emitc_unit/emitc_finish` 或单文件 `emitc_program`。所有输入先全部
+解析并发射到内存，任何解析/发射错误都退出 1 且**一个输出文件都不写**；写文件
+失败退出 1。不产生 `.o` 或临时文件。
+
+已知限制（MVP）：AST/emitc 只覆盖纯 C 子集与部分 c6 构造（切片、元组、闭包、
+`async`、接口、泛型等按未支持节点报 `emitc_errors` 并退出 1）；不生成
+`c6rt.h`/`c6rt.c` 或每模块 `.h`；`test` 块默认不输出；`-test`、`--c99-runtime`
+尚未实现；`#define` 由预处理展开后不进生成 C（宏已展开），c6 角色宏按 pp 口径
+展开。
 
 ### 语料与 CLI 约定
 
@@ -183,9 +236,10 @@ ctest --test-dir build -LE perf                 # 常规回归排除性能门禁
 
 退出码：0 通过；1 `--assert` 下任一门槛超限或行为不一致；2 用法错误或工具
 （`c6c99` / `c6c` / `cc`）缺失。`c99perf` 不在 `fast` / `check-all-c6c` 里，
-只进 `check-all-perf` 与 CTest `perf` 标签。当前 `c6c99` 的 CMake target 尚未
-落地，`c99perf` 不挂 `DEPENDS c6c99`，由脚本运行期检查 `${C6C_BUILD}/c6c99`
-可执行（缺失即退出 2）；target 落地后再补依赖。
+只进 `check-all-perf` 与 CTest `perf` 标签；CMake target `c99perf` 已挂
+`DEPENDS c6c99`（`c6c99` 随默认构建编到 `c6c/build/c6c99`，安装时与 c6c 同目录）。
+CLI 回归是 `cmake --build build --target c99cli`（`c6c/tests/c99-cli.sh`，36 项），
+已接入 `fast` / `check-all-c6c`。
 
 ### 加 bench / 调阈值
 

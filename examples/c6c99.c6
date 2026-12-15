@@ -1,0 +1,1233 @@
+/* c6c99：c6 -> AST -> 人类可读 C99 的命令行工具（新 C99 后端）。
+ *
+ * 定位：std/analysis/parse 产出 AstUnit/AstProgram，std/analysis/emitc 发射
+ * 可读 C99；本 CLI 负责命令行、预处理（std.analysis.pp）、输出路径映射与
+ * 严格失败（解析/发射错误不写半截输出）。
+ *
+ * 编译（import 只带声明，模块正文要一起列出来）：
+ *
+ *     ./c6c/build/c6c -I . -o c6c/build/c6c99 examples/c6c99.c6 \
+ *         std/analysis/parse.c6 std/analysis/emitc.c6 std/analysis/ast.c6 \
+ *         std/analysis/lex.c6 std/analysis/pp.c6 \
+ *         std/core/mem.c6 std/core/types.c6 std/core/err.c6 std/text/str.c6 \
+ *         std/os/fs.c6 std/os/path.c6
+ *
+ * 用法：
+ *     c6c99 --emit-c99 [选项] 文件.c6 ...
+ *     c6c99 --emit-c99 --single-c -o out.c a.c6 b.c6
+ *     c6c99 --emit-c99 -o outdir/ a.c6 b.c6      # 每源文件一个 .c
+ *
+ * 输出布局（逐文件模式，严格按 docs/design/c6-ast-c99-design.md §6.1）：
+ *   - 有 `module a.b;`：<dir>/a/b.c；
+ *   - 无 module：保留输入相对路径 foo/bar.c6 -> <dir>/foo/bar.c；
+ *   - 绝对路径 / 越出 cwd：<dir>/<basename>.c；
+ *   - 不给 -o：写当前目录 <basename>.c（多输入同名冲突报 rc2）；
+ *   - 单文件模式不给 -o：写 a.c；`--single-c` 配 `-o <dir>/` 报 rc2。
+ *   - <dir> 不存在时按 mkdir -p 创建（建不了报 rc2）；映射出的子目录自动建。
+ *
+ * 退出码：0 成功；1 源码/解析/发射/写文件错误；2 用法错误。
+ * 不产生 .o、不落临时文件；解析或发射有任何错误时一个输出文件都不写。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+import std.core.types;
+import std.core.err;
+import std.core.mem;
+import std.text.str;
+import std.analysis.ast;
+import std.analysis.parse;
+import std.analysis.pp;
+import std.analysis.emitc;
+import std.os.fs;
+
+#define MAX_IN 256
+#define MAX_INCDIRS 32
+#define MAX_COMP 64
+#define MAX_PP_FILES 48
+#define PATH_CAP 1024
+
+struct Opts {
+    int single_c;
+    int line_markers;
+    int dump_ast;
+    int check;
+    const char *out;
+    const char *incdirs[MAX_INCDIRS];
+    int nincdirs;
+    const char *files[MAX_IN];
+    int nfiles;
+};
+
+struct Item {
+    const char *input;
+    char *src;
+    int src_len;
+    char *text;
+    int text_len;
+    int pp_active;
+    PpResult *pp;
+    Program *prog;
+    AstUnit *unit;
+    char *out_path;
+    char *out_data;
+    int out_len;
+};
+
+struct IncludeSet {
+    char *names[MAX_PP_FILES];
+    char *data[MAX_PP_FILES];
+    int lens[MAX_PP_FILES];
+    int n;
+};
+
+static Item g_items[MAX_IN];
+
+static void usage(FILE *out)
+{
+    fprintf(out,
+            "用法: c6c99 [选项] 文件.c6 ...\n"
+            "\n"
+            "把 c6 源码经 AST 发射为人类可读的 C99（新 C99 后端）。\n"
+            "\n"
+            "  --emit-c99            选新后端（可省略；默认就是它）\n"
+            "  --single-c            合并所有输入成一个 .c（别名 --emit-c99-single）\n"
+            "  -o FILE|DIR           输出文件或目录；逐文件模式给目录时每源文件一个 .c\n"
+            "  -I DIR                预处理/头文件搜索目录（可多次）\n"
+            "  --line-markers        额外发 #line N \"path\"\n"
+            "  --dump-ast            打印每个 unit 的 ast_dump 后退出\n"
+            "  --check               只解析+语义检查，不写 .c\n"
+            "  -h, --help            这份帮助\n"
+            "\n"
+            "输出布局（逐文件模式）：有 module a.b 写 <dir>/a/b.c；否则保留输入相对\n"
+            "路径 foo/bar.c6 -> <dir>/foo/bar.c；绝对路径/越出 cwd 用 <dir>/<basename>.c。\n"
+            "不给 -o 写当前目录 <basename>.c；单文件模式不给 -o 写 a.c。\n"
+            "退出码：0 成功，1 源码/发射/写文件错误，2 用法错误。\n");
+}
+
+/* ---- 文件读写（stdlib stdio；路径用 C 字符串） ---- */
+
+static char *read_file(const char *path, int *out_len)
+{
+    FILE *f = 0;
+    long n = 0;
+    char *buf = 0;
+
+    *out_len = 0;
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    n = ftell(f);
+    if (n < 0 || n > (long)(1 << 26)) {
+        fclose(f);
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    buf = (char *)malloc((size_t)n + 1);
+    if (!buf) {
+        fclose(f);
+        return 0;
+    }
+    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        fclose(f);
+        return 0;
+    }
+    buf[n] = 0;
+    *out_len = (int)n;
+    fclose(f);
+    return buf;
+}
+
+static int write_file(const char *path, const char *data, int len)
+{
+    FILE *f = fopen(path, "wb");
+
+    if (!f)
+        return -1;
+    if (len > 0 && fwrite(data, 1, (size_t)len, f) != (size_t)len) {
+        fclose(f);
+        return -1;
+    }
+    if (fclose(f) != 0)
+        return -1;
+    return 0;
+}
+
+/* ---- 路径小工具（只认 '/'，不分配） ---- */
+
+static int ends_slash(const char *s)
+{
+    int n = (int)strlen(s);
+
+    return n > 0 && s[n - 1] == '/';
+}
+
+static const char *base_ptr(const char *p)
+{
+    const char *s = strrchr(p, '/');
+
+    return s ? s + 1 : p;
+}
+
+static int str_is_c(Str s, const char *z)
+{
+    int n = (int)strlen(z);
+
+    if (s.s.len != n)
+        return 0;
+    if (n == 0)
+        return 1;
+    return memcmp(s.s.data, z, (size_t)n) == 0;
+}
+
+/* basename 去扩展名后接 .c（扩展名按最后一个点，开头的点不算） */
+static int make_base_c(const char *input, char *out, int cap)
+{
+    const char *b = base_ptr(input);
+    int n = (int)strlen(b);
+    int cut = n;
+    int i = 0;
+
+    for (i = n - 1; i > 0; i--) {
+        if (b[i] == '.') {
+            cut = i;
+            break;
+        }
+    }
+    if (cut + 3 > cap)
+        return -1;
+    memcpy(out, b, (size_t)cut);
+    out[cut] = '.';
+    out[cut + 1] = 'c';
+    out[cut + 2] = 0;
+    return 0;
+}
+
+/* 词法归一相对路径：折叠 "//"、"."，能消的 ".." 消掉；绝对路径或最终
+ * 越出 cwd（以 ".." 开头）返回 0，由调用方退回 basename。 */
+static int normalize_rel(const char *input, char *out, int cap)
+{
+    int starts[MAX_COMP] = { 0 };
+    int lens[MAX_COMP] = { 0 };
+    int ncomp = 0;
+    int i = 0;
+    int o = 0;
+    int n = (int)strlen(input);
+
+    if (n == 0 || input[0] == '/')
+        return 0;
+    while (i < n) {
+        int s = 0;
+        int l = 0;
+
+        while (i < n && input[i] == '/')
+            i++;
+        s = i;
+        while (i < n && input[i] != '/')
+            i++;
+        l = i - s;
+        if (l == 0)
+            continue;
+        if (l == 1 && input[s] == '.')
+            continue;
+        if (l == 2 && input[s] == '.' && input[s + 1] == '.') {
+            if (ncomp > 0
+                && !(lens[ncomp - 1] == 2
+                     && memcmp(input + starts[ncomp - 1], "..", 2) == 0)) {
+                ncomp--;
+            } else {
+                if (ncomp >= MAX_COMP)
+                    return 0;
+                starts[ncomp] = s;
+                lens[ncomp] = l;
+                ncomp++;
+            }
+            continue;
+        }
+        if (ncomp >= MAX_COMP)
+            return 0;
+        starts[ncomp] = s;
+        lens[ncomp] = l;
+        ncomp++;
+    }
+    if (ncomp == 0)
+        return 0;
+    if (lens[0] == 2 && memcmp(input + starts[0], "..", 2) == 0)
+        return 0;
+    for (i = 0; i < ncomp; i++) {
+        if (i > 0) {
+            if (o + 1 >= cap)
+                return 0;
+            out[o++] = '/';
+        }
+        if (o + lens[i] >= cap)
+            return 0;
+        memcpy(out + o, input + starts[i], (size_t)lens[i]);
+        o += lens[i];
+    }
+    out[o] = 0;
+    return 1;
+}
+
+/* 把相对路径的最后一个扩展名换成 .c（没有扩展名就追加） */
+static int replace_ext_c(const char *rel, char *out, int cap)
+{
+    int n = (int)strlen(rel);
+    int slash = -1;
+    int dot = -1;
+    int i = 0;
+
+    for (i = 0; i < n; i++)
+        if (rel[i] == '/')
+            slash = i;
+    for (i = n - 1; i > slash + 1; i--) {
+        if (rel[i] == '.') {
+            dot = i;
+            break;
+        }
+    }
+    if (dot < 0)
+        dot = n;
+    if (dot + 3 > cap)
+        return -1;
+    memcpy(out, rel, (size_t)dot);
+    out[dot] = '.';
+    out[dot + 1] = 'c';
+    out[dot + 2] = 0;
+    return 0;
+}
+
+/* module a.b -> a/b.c；返回 1 成功、0 空模块名、-1 缓冲不够 */
+static int module_to_path(Str m, char *out, int cap)
+{
+    int i = 0;
+    int o = 0;
+
+    if (m.s.len <= 0)
+        return 0;
+    for (i = 0; i < m.s.len; i++) {
+        if (o + 3 >= cap)
+            return -1;
+        out[o++] = m.s.data[i] == '.' ? '/' : m.s.data[i];
+    }
+    out[o++] = '.';
+    out[o++] = 'c';
+    out[o] = 0;
+    return 1;
+}
+
+static int join_path(const char *a, const char *b, char *out, int cap)
+{
+    int al = (int)strlen(a);
+    int bl = (int)strlen(b);
+    int o = 0;
+
+    if (al == 0) {
+        if (bl + 1 > cap)
+            return -1;
+        memcpy(out, b, (size_t)bl + 1);
+        return 0;
+    }
+    if (al + 1 + bl + 1 > cap)
+        return -1;
+    memcpy(out, a, (size_t)al);
+    o = al;
+    if (out[o - 1] != '/')
+        out[o++] = '/';
+    memcpy(out + o, b, (size_t)bl + 1);
+    return 0;
+}
+
+static void strip_slashes(const char *in, char *out, int cap)
+{
+    int n = (int)strlen(in);
+
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(out, in, (size_t)n);
+    out[n] = 0;
+    while (n > 1 && out[n - 1] == '/')
+        out[--n] = 0;
+}
+
+/* 返回 1 有目录并写进 out、0 没有 '/'、-1 缓冲不够 */
+static int dirname_of(const char *path, char *out, int cap)
+{
+    const char *s = strrchr(path, '/');
+    int n = 0;
+
+    if (!s)
+        return 0;
+    n = (int)(s - path);
+    if (n == 0) {
+        if (cap < 2)
+            return -1;
+        out[0] = '/';
+        out[1] = 0;
+        return 1;
+    }
+    if (n + 1 > cap)
+        return -1;
+    memcpy(out, path, (size_t)n);
+    out[n] = 0;
+    return 1;
+}
+
+/* ---- std.os.fs 的小包装（错误码折成 0/-1） ---- */
+
+static int mkdir_p_wrap(const char *path)
+{
+    char buf[PATH_CAP] = { 0 };
+
+    if (strlen(path) >= sizeof buf)
+        return -1;
+    strcpy(buf, path);
+    fs_mkdir_p(buf, 0755) catch e { return -1; };
+    return 0;
+}
+
+static int is_dir_c(const char *path)
+{
+    char buf[PATH_CAP] = { 0 };
+
+    if (strlen(path) >= sizeof buf)
+        return 0;
+    strcpy(buf, path);
+    return fs_is_dir(buf);
+}
+
+static int ensure_parent_dirs(const char *path)
+{
+    char dir[PATH_CAP] = { 0 };
+    int r = dirname_of(path, dir, (int)sizeof dir);
+
+    if (r < 0)
+        return -1;
+    if (r == 0 || strcmp(dir, ".") == 0)
+        return 0;
+    return mkdir_p_wrap(dir);
+}
+
+/* ---- 预处理接入：有预处理行时走 std.analysis.pp ---- */
+
+static int inc_find(IncludeSet *set, const char *name)
+{
+    int i = 0;
+
+    for (i = 0; i < set->n; i++)
+        if (strcmp(set->names[i], name) == 0)
+            return i;
+    return -1;
+}
+
+static int inc_add(IncludeSet *set, const char *name, char *data, int len)
+{
+    int n = 0;
+
+    if (set->n >= MAX_PP_FILES)
+        return -1;
+    n = (int)strlen(name);
+    set->names[set->n] = (char *)malloc((size_t)n + 1);
+    if (!set->names[set->n])
+        return -1;
+    memcpy(set->names[set->n], name, (size_t)n + 1);
+    set->data[set->n] = data;
+    set->lens[set->n] = len;
+    set->n++;
+    return 0;
+}
+
+static void inc_free(IncludeSet *set)
+{
+    int i = 0;
+
+    for (i = 0; i < set->n; i++) {
+        free(set->names[i]);
+        free(set->data[i]);
+    }
+    set->n = 0;
+}
+
+/* 预读引号 include：pp 的 include 解析只查虚拟文件表，真实文件由这里读进来。
+ * 文件名按 pp_resolve_include 会构造的候选名登记（当前文件目录 → incdirs），
+ * 这样 pp 解析时能直接命中。系统头（<...>）保持 opaque，不预读。 */
+static void scan_includes(IncludeSet *set, const char *file_name,
+                          const char *src, int len, const char **incdirs,
+                          int ninc, int depth)
+{
+    int i = 0;
+
+    if (depth > 16)
+        return;
+    while (i < len) {
+        int ls = i;
+        int le = 0;
+        int q = 0;
+        int s = 0;
+        int found = 0;
+        int k = 0;
+        char name[PATH_CAP] = { 0 };
+        char cand[PATH_CAP] = { 0 };
+        char dir[PATH_CAP] = { 0 };
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        if (i < len)
+            i++;
+        q = ls;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q >= le || src[q] != '#')
+            continue;
+        q++;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q + 7 > le || memcmp(src + q, "include", 7) != 0)
+            continue;
+        q += 7;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q >= le || src[q] != '"')
+            continue;
+        q++;
+        s = q;
+        while (q < le && src[q] != '"')
+            q++;
+        if (q >= le || q - s <= 0 || q - s >= (int)sizeof name)
+            continue;
+        memcpy(name, src + s, (size_t)(q - s));
+        name[q - s] = 0;
+        /* 1) 当前文件目录 */
+        {
+            const char *sl = strrchr(file_name, '/');
+
+            if (sl) {
+                int dl = (int)(sl - file_name) + 1;
+                int rl = 0;
+                char *rd = 0;
+
+                if (dl + (int)strlen(name) + 1 < (int)sizeof dir) {
+                    memcpy(dir, file_name, (size_t)dl);
+                    dir[dl] = 0;
+                    if (join_path(dir, name, cand, (int)sizeof cand) == 0) {
+                        if (inc_find(set, cand) >= 0) {
+                            found = 1;
+                        } else {
+                            rd = read_file(cand, &rl);
+                            if (rd && inc_add(set, cand, rd, rl) == 0) {
+                                found = 1;
+                                scan_includes(set, cand, rd, rl, incdirs,
+                                              ninc, depth + 1);
+                            } else if (rd) {
+                                free(rd);
+                            }
+                        }
+                    }
+                }
+            } else if ((int)strlen(name) < (int)sizeof cand) {
+                int rl = 0;
+                char *rd = 0;
+
+                strcpy(cand, name);
+                if (inc_find(set, cand) >= 0) {
+                    found = 1;
+                } else {
+                    rd = read_file(cand, &rl);
+                    if (rd && inc_add(set, cand, rd, rl) == 0) {
+                        found = 1;
+                        scan_includes(set, cand, rd, rl, incdirs, ninc,
+                                      depth + 1);
+                    } else if (rd) {
+                        free(rd);
+                    }
+                }
+            }
+        }
+        /* 2) -I 目录 */
+        for (k = 0; !found && k < ninc; k++) {
+            int rl = 0;
+            char *rd = 0;
+
+            if (join_path(incdirs[k], name, cand, (int)sizeof cand) != 0)
+                continue;
+            if (inc_find(set, cand) >= 0) {
+                found = 1;
+                break;
+            }
+            rd = read_file(cand, &rl);
+            if (rd && inc_add(set, cand, rd, rl) == 0) {
+                found = 1;
+                scan_includes(set, cand, rd, rl, incdirs, ninc, depth + 1);
+            } else if (rd) {
+                free(rd);
+            }
+        }
+    }
+}
+
+/* 行首（允许前导空白）有 '#' 就算有预处理行 */
+static int has_directive(const char *src, int len)
+{
+    int i = 0;
+
+    while (i < len) {
+        int q = i;
+        int le = 0;
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        if (i < len)
+            i++;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q < le && src[q] == '#')
+            return 1;
+    }
+    return 0;
+}
+
+/* 从（展开后的）源码里收集要原样重发的 #include 行（系统头 opaque 保留；
+ * 引号 include 若被 pp 展开就已不在文本里，不会重复发）。 */
+static char *collect_includes(const char *src, int len, int *out_len)
+{
+    char *buf = 0;
+    int cap = 0;
+    int o = 0;
+    int i = 0;
+
+    *out_len = 0;
+    if (len < 0)
+        len = 0;
+    cap = len + 128;
+    buf = (char *)malloc((size_t)cap + 1);
+    if (!buf)
+        return 0;
+    while (i < len) {
+        int ls = i;
+        int le = 0;
+        int q = 0;
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        if (i < len)
+            i++;
+        q = ls;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q + 8 > le || memcmp(src + q, "#include", 8) != 0)
+            continue;
+        if (q + 8 < le) {
+            char c = src[q + 8];
+
+            if (c != ' ' && c != '\t' && c != '"' && c != '<')
+                continue;
+        }
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (o + (le - q) + 2 > cap) {
+            char *nb = 0;
+            int ncap = cap * 2 + (le - q) + 128;
+
+            nb = (char *)realloc(buf, (size_t)ncap + 1);
+            if (!nb) {
+                free(buf);
+                return 0;
+            }
+            buf = nb;
+            cap = ncap;
+        }
+        memcpy(buf + o, src + q, (size_t)(le - q));
+        o += le - q;
+        buf[o++] = '\n';
+    }
+    buf[o] = 0;
+    *out_len = o;
+    return buf;
+}
+
+static int preprocess(Arena *a, const char *path, const char *src, int len,
+                      const char **incdirs, int ninc, PpResult **out_pp,
+                      char **out_text, int *out_len)
+{
+    Str incs[MAX_INCDIRS] = { { (char[:]){ 0, 0 } } };
+    PpOpts o = pp_opts_default();
+    IncludeSet set = { { 0 }, { 0 }, { 0 }, 0 };
+    PpFile pf[MAX_PP_FILES] = {
+        { { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } } }
+    };
+    PpFiles files = { 0, 0, 0 };
+    Str pstr = { (char[:]){ 0, 0 } };
+    Str sstr = { (char[:]){ 0, 0 } };
+    PpResult *r = 0;
+    int i = 0;
+    int k = 0;
+
+    *out_pp = 0;
+    *out_text = (char *)src;
+    *out_len = len;
+    if (!has_directive(src, len))
+        return 0;
+    for (i = 0; i < ninc; i++)
+        incs[i] = (Str){ (char[:]){ (char *)incdirs[i],
+                                   (int)strlen(incdirs[i]) } };
+    o.incdirs = incs;
+    o.n_incdirs = ninc;
+    o.keep_line = 1;
+    o.missing_include_opaque = 0;
+    o.expand_system = 0;
+    if (o.max_output < len * 8 + 4096)
+        o.max_output = len * 8 + 4096;
+    scan_includes(&set, path, src, len, incdirs, ninc, 0);
+    pp_files_init(&files, pf, MAX_PP_FILES);
+    for (i = 0; i < set.n; i++) {
+        Str nm = { (char[:]){ set.names[i], (int)strlen(set.names[i]) } };
+        Str ct = { (char[:]){ set.data[i], set.lens[i] } };
+
+        pp_add_file(&files, nm, ct);
+    }
+    pstr.s = (char[:]){ (char *)path, (int)strlen(path) };
+    sstr.s = (char[:]){ (char *)src, len };
+    r = pp_expand(a, pstr, sstr, &o, &files);
+    inc_free(&set);
+    if (!r) {
+        fprintf(stderr, "c6c99: %s: 预处理失败（内存不够？）\n", path);
+        return -1;
+    }
+    if (r->nerr > 0) {
+        int show = r->nerrl;
+
+        if (show > 32)
+            show = 32;
+        for (k = 0; k < show; k++)
+            fprintf(stderr, "%s:%d:%d: error: 预处理失败\n", path,
+                    r->errl[k], r->errc[k]);
+        if (r->nerr > show)
+            fprintf(stderr, "%s: 共 %d 处预处理错误\n", path, r->nerr);
+        return -1;
+    }
+    *out_pp = r;
+    *out_text = r->text.s.data;
+    *out_len = r->text.s.len;
+    return 0;
+}
+
+/* 解析错误统一按 `文件:行:列: error: ...` 报；有源码映射时反查原文件行号 */
+static void report_parse_errors(const char *path, Program *p, PpResult *pp)
+{
+    int k = 0;
+    int show = p->nerrl;
+
+    if (show > 32)
+        show = 32;
+    for (k = 0; k < show; k++) {
+        int line = p->errl[k];
+        int col = p->errc[k];
+        PpLoc loc = {
+            { (char[:]){ 0, 0 } }, 0, 0, 0,
+            { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } }
+        };
+        int mapped = 0;
+
+        if (line < 1)
+            line = 1;
+        if (col < 1)
+            col = 1;
+        if (pp && pp_locate(pp, line, col, &loc) && loc.line > 0) {
+            mapped = 1;
+            line = loc.line;
+            col = loc.col;
+            if (loc.file.s.len > 0 && loc.file.s.data)
+                fprintf(stderr, "%.*s:%d:%d: error: 解析器没认出这个构造\n",
+                        loc.file.s.len, loc.file.s.data, line, col);
+            else
+                fprintf(stderr, "%s:%d:%d: error: 解析器没认出这个构造\n",
+                        path, line, col);
+        }
+        if (!mapped)
+            fprintf(stderr, "%s:%d:%d: error: 解析器没认出这个构造\n", path,
+                    line, col);
+    }
+    if (p->nerr > show)
+        fprintf(stderr, "%s: 共 %d 处解析错误\n", path, p->nerr);
+}
+
+static int dump_unit(AstUnit *u)
+{
+    int cap = 1 << 16;
+    char *buf = 0;
+    int n = 0;
+
+    while (cap <= (1 << 26)) {
+        buf = (char *)malloc((size_t)cap);
+        if (!buf)
+            return -1;
+        n = ast_dump(u, buf, cap);
+        if (n >= 0) {
+            printf("%s\n", buf);
+            free(buf);
+            return 0;
+        }
+        free(buf);
+        cap *= 2;
+    }
+    return -1;
+}
+
+/* ---- 输出路径映射 ---- */
+
+static int compute_out_path(const Opts *o, int outdir, Item *it, char *out,
+                            int cap)
+{
+    char modp[PATH_CAP] = { 0 };
+    char rel[PATH_CAP] = { 0 };
+    char relc[PATH_CAP] = { 0 };
+    char base[PATH_CAP] = { 0 };
+
+    if (o->out == 0)
+        return make_base_c(it->input, out, cap);
+    if (!outdir) {
+        if ((int)strlen(o->out) >= cap)
+            return -1;
+        strcpy(out, o->out);
+        return 0;
+    }
+    if (it->unit && it->unit->module.s.len > 0) {
+        if (module_to_path(it->unit->module, modp, (int)sizeof modp) <= 0)
+            return -1;
+        return join_path(o->out, modp, out, cap);
+    }
+    if (normalize_rel(it->input, rel, (int)sizeof rel)
+        && replace_ext_c(rel, relc, (int)sizeof relc) == 0)
+        return join_path(o->out, relc, out, cap);
+    if (make_base_c(it->input, base, (int)sizeof base) != 0)
+        return -1;
+    return join_path(o->out, base, out, cap);
+}
+
+/* ---- 主流程 ---- */
+
+int main(int argc, char **argv)
+{
+    Opts o = { 0, 0, 0, 0, 0, { 0 }, 0, { 0 }, 0 };
+    int outdir = 0;
+    int i = 0;
+    int j = 0;
+    long total = 0;
+    long total_text = 0;
+    long cap_l = 0;
+    u8 *arena_buf = 0;
+    Arena a = { 0, 0, 0 };
+    AstProgram *ap = 0;
+    EmitOpts eo = { 0, 0, 0, 0 };
+    int had_err = 0;
+
+    for (i = 1; i < argc; i++) {
+        const char *z = argv[i];
+
+        if (strcmp(z, "-h") == 0 || strcmp(z, "--help") == 0) {
+            usage(stdout);
+            return 0;
+        }
+        if (strcmp(z, "--emit-c99") == 0)
+            continue;
+        if (strcmp(z, "--single-c") == 0
+            || strcmp(z, "--emit-c99-single") == 0) {
+            o.single_c = 1;
+            continue;
+        }
+        if (strcmp(z, "--line-markers") == 0) {
+            o.line_markers = 1;
+            continue;
+        }
+        if (strcmp(z, "--dump-ast") == 0) {
+            o.dump_ast = 1;
+            continue;
+        }
+        if (strcmp(z, "--check") == 0) {
+            o.check = 1;
+            continue;
+        }
+        if (strcmp(z, "-o") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "c6c99: -o 需要一个文件或目录路径\n");
+                return 2;
+            }
+            o.out = argv[++i];
+            continue;
+        }
+        if (strcmp(z, "-I") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "c6c99: -I 需要一个目录\n");
+                return 2;
+            }
+            if (o.nincdirs >= MAX_INCDIRS) {
+                fprintf(stderr, "c6c99: -I 太多（最多 %d 个）\n",
+                        MAX_INCDIRS);
+                return 2;
+            }
+            o.incdirs[o.nincdirs++] = argv[++i];
+            continue;
+        }
+        if (z[0] == '-' && z[1] == 'I' && z[2] != 0) {
+            if (o.nincdirs >= MAX_INCDIRS) {
+                fprintf(stderr, "c6c99: -I 太多（最多 %d 个）\n",
+                        MAX_INCDIRS);
+                return 2;
+            }
+            o.incdirs[o.nincdirs++] = z + 2;
+            continue;
+        }
+        if (z[0] == '-' && z[1] != 0) {
+            fprintf(stderr, "c6c99: 不认识的选项 %s\n", z);
+            usage(stderr);
+            return 2;
+        }
+        if (o.nfiles >= MAX_IN) {
+            fprintf(stderr, "c6c99: 输入文件太多（最多 %d 个）\n", MAX_IN);
+            return 2;
+        }
+        o.files[o.nfiles++] = z;
+    }
+    if (o.nfiles == 0) {
+        fprintf(stderr, "c6c99: 需要至少一个源文件\n");
+        usage(stderr);
+        return 2;
+    }
+    outdir = o.out ? (ends_slash(o.out) || is_dir_c(o.out)) : 0;
+    if (o.single_c && outdir) {
+        fprintf(stderr, "c6c99: --single-c 不能配 -o 目录（请给 .c 文件路径）\n");
+        return 2;
+    }
+    if (!o.single_c && o.out && !outdir && o.nfiles > 1) {
+        fprintf(stderr,
+                "c6c99: 多输入 + -o 文件需要 --single-c（或用 -o <dir>/ 逐文件输出）\n");
+        return 2;
+    }
+
+    /* 1) 读入全部源文件 */
+    for (i = 0; i < o.nfiles; i++) {
+        int len = 0;
+        char *src = read_file(o.files[i], &len);
+
+        if (!src) {
+            fprintf(stderr, "c6c99: 读不了 %s\n", o.files[i]);
+            return 1;
+        }
+        g_items[i].input = o.files[i];
+        g_items[i].src = src;
+        g_items[i].src_len = len;
+        total += len;
+    }
+
+    /* 2) 一次分配 Arena：AST + 预处理中间结果都从它出（不 malloc 节点） */
+    cap_l = total * 512 + (1 << 23);
+    if (cap_l > (1 << 29))
+        cap_l = 1 << 29;
+    if (cap_l < (1 << 23))
+        cap_l = 1 << 23;
+    arena_buf = (u8 *)malloc((size_t)cap_l);
+    if (!arena_buf) {
+        fprintf(stderr, "c6c99: 内存不够\n");
+        return 1;
+    }
+    a = arena_make(arena_buf, (int)cap_l);
+    if (o.single_c) {
+        ap = ast_program(&a);
+        if (!ap) {
+            fprintf(stderr, "c6c99: 内存不够（AstProgram）\n");
+            return 1;
+        }
+    }
+
+    /* 3) 预处理 + 解析全部输入；任何一个失败都不写输出 */
+    for (i = 0; i < o.nfiles; i++) {
+        Item *it = &g_items[i];
+        PpResult *ppr = 0;
+        char *text = 0;
+        int tlen = 0;
+        Str pstr = { (char[:]){ 0, 0 } };
+        Str sstr = { (char[:]){ 0, 0 } };
+        Program *p = 0;
+
+        if (preprocess(&a, it->input, it->src, it->src_len, o.incdirs,
+                       o.nincdirs, &ppr, &text, &tlen) != 0) {
+            had_err = 1;
+            continue;
+        }
+        it->pp = ppr;
+        it->text = text;
+        it->text_len = tlen;
+        it->pp_active = ppr ? 1 : 0;
+        total_text += tlen;
+        pstr.s = (char[:]){ (char *)it->input, (int)strlen(it->input) };
+        sstr.s = (char[:]){ text ? text : (char *)"", tlen };
+        p = parse_program_file(&a, pstr, sstr);
+        if (!p) {
+            fprintf(stderr, "c6c99: %s: 解析失败（内存不够？）\n",
+                    it->input);
+            had_err = 1;
+            continue;
+        }
+        it->prog = p;
+        it->unit = p->unit;
+        if (parse_errors(p) > 0) {
+            report_parse_errors(it->input, p, ppr);
+            had_err = 1;
+        }
+        if (o.single_c && it->unit)
+            program_add_unit(ap, it->unit);
+    }
+    if (had_err) {
+        fprintf(stderr, "c6c99: 有错误，未写任何输出\n");
+        return 1;
+    }
+
+    /* 单文件模式：所有输入中至多一个 main（多个是语义冲突，rc1） */
+    if (o.single_c) {
+        int nmain = 0;
+        AstUnit *u = ap ? ap->units : 0;
+
+        for (; u; u = u->next) {
+            AstDecl *d = u->decls;
+
+            for (; d; d = d->next)
+                if (d->kind == AD_FUNC && d->body
+                    && str_is_c(d->name, "main"))
+                    nmain++;
+        }
+        if (nmain > 1) {
+            fprintf(stderr,
+                    "c6c99: error: 单文件模式最多只能有一个 main（发现 %d 个）\n",
+                    nmain);
+            return 1;
+        }
+    }
+
+    if (o.dump_ast) {
+        for (i = 0; i < o.nfiles; i++) {
+            if (!g_items[i].unit || dump_unit(g_items[i].unit) != 0) {
+                fprintf(stderr, "c6c99: %s: ast_dump 失败\n",
+                        g_items[i].input);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (o.check)
+        return 0;
+
+    eo.single_file = o.single_c ? 1 : 0;
+    eo.line_markers = o.line_markers ? 1 : 0;
+    eo.indent_width = 4;
+    eo.emit_runtime = 0;
+
+    if (o.single_c) {
+        EmitC e = { 0 };
+        int need = 0;
+        int r = 0;
+        int got = 0;
+        char *body = 0;
+        char *inc = 0;
+        int inclen = 0;
+        char *final = 0;
+        int finallen = 0;
+        const char *outpath = o.out ? o.out : "a.c";
+
+        emitc_open(&e, 0, 0, eo);
+        r = emitc_program(&e, ap);
+        need = emitc_finish(&e);
+        if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
+            fprintf(stderr, "c6c99: error: 发射失败：有 %d 处未支持构造\n",
+                    emitc_errors(&e));
+            return 1;
+        }
+        body = (char *)malloc((size_t)need + 1);
+        if (!body) {
+            fprintf(stderr, "c6c99: 内存不够\n");
+            return 1;
+        }
+        emitc_open(&e, body, need + 1, eo);
+        r = emitc_program(&e, ap);
+        got = emitc_finish(&e);
+        if (got != need || r < 0 || emitc_errors(&e) > 0) {
+            free(body);
+            fprintf(stderr, "c6c99: error: 发射失败（两趟长度不一致）\n");
+            return 1;
+        }
+        inc = (char *)malloc((size_t)total_text + 64 * o.nfiles + 1);
+        if (!inc) {
+            free(body);
+            fprintf(stderr, "c6c99: 内存不够\n");
+            return 1;
+        }
+        for (i = 0; i < o.nfiles; i++) {
+            int ilen = 0;
+            char *one = collect_includes(g_items[i].text,
+                                         g_items[i].text_len, &ilen);
+
+            if (!one) {
+                free(inc);
+                free(body);
+                fprintf(stderr, "c6c99: 内存不够\n");
+                return 1;
+            }
+            if (ilen > 0) {
+                memcpy(inc + inclen, one, (size_t)ilen);
+                inclen += ilen;
+            }
+            free(one);
+        }
+        final = (char *)malloc((size_t)inclen + (size_t)need + 1);
+        if (!final) {
+            free(inc);
+            free(body);
+            fprintf(stderr, "c6c99: 内存不够\n");
+            return 1;
+        }
+        if (inclen > 0)
+            memcpy(final, inc, (size_t)inclen);
+        if (need > 0)
+            memcpy(final + inclen, body, (size_t)need);
+        finallen = inclen + need;
+        final[finallen] = 0;
+        free(inc);
+        free(body);
+        if (write_file(outpath, final, finallen) != 0) {
+            fprintf(stderr, "c6c99: 写不了 %s\n", outpath);
+            return 1;
+        }
+        free(final);
+        return 0;
+    }
+
+    /* 逐文件模式：先算全部输出路径并查冲突（冲突是用法错 rc2） */
+    for (i = 0; i < o.nfiles; i++) {
+        char buf[PATH_CAP] = { 0 };
+        int n = 0;
+        char *copy = 0;
+
+        if (compute_out_path(&o, outdir, &g_items[i], buf,
+                             (int)sizeof buf) != 0) {
+            fprintf(stderr, "c6c99: 输出路径太长：%s\n", g_items[i].input);
+            return 2;
+        }
+        n = (int)strlen(buf);
+        copy = (char *)malloc((size_t)n + 1);
+        if (!copy) {
+            fprintf(stderr, "c6c99: 内存不够\n");
+            return 1;
+        }
+        memcpy(copy, buf, (size_t)n + 1);
+        g_items[i].out_path = copy;
+        for (j = 0; j < i; j++) {
+            if (strcmp(g_items[j].out_path, g_items[i].out_path) == 0) {
+                fprintf(stderr,
+                        "c6c99: 输出路径冲突：'%s' 与 '%s' 都映射到 '%s'\n",
+                        g_items[j].input, g_items[i].input,
+                        g_items[i].out_path);
+                return 2;
+            }
+        }
+    }
+
+    /* 先全部发射到内存（任何一处失败都不写文件） */
+    eo.single_file = 0;
+    for (i = 0; i < o.nfiles; i++) {
+        Item *it = &g_items[i];
+        EmitC e = { 0 };
+        int need = 0;
+        int r = 0;
+        int got = 0;
+        char *body = 0;
+        char *inc = 0;
+        int inclen = 0;
+        char *final = 0;
+
+        emitc_open(&e, 0, 0, eo);
+        r = emitc_unit(&e, it->unit);
+        need = emitc_finish(&e);
+        if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
+            fprintf(stderr, "%s: error: 发射失败：有 %d 处未支持构造\n",
+                    it->input, emitc_errors(&e));
+            return 1;
+        }
+        body = (char *)malloc((size_t)need + 1);
+        if (!body) {
+            fprintf(stderr, "c6c99: 内存不够\n");
+            return 1;
+        }
+        emitc_open(&e, body, need + 1, eo);
+        r = emitc_unit(&e, it->unit);
+        got = emitc_finish(&e);
+        if (got != need || r < 0 || emitc_errors(&e) > 0) {
+            free(body);
+            fprintf(stderr, "%s: error: 发射失败（两趟长度不一致）\n",
+                    it->input);
+            return 1;
+        }
+        inc = collect_includes(it->text, it->text_len, &inclen);
+        if (!inc) {
+            free(body);
+            fprintf(stderr, "c6c99: 内存不够\n");
+            return 1;
+        }
+        final = (char *)malloc((size_t)inclen + (size_t)need + 1);
+        if (!final) {
+            free(inc);
+            free(body);
+            fprintf(stderr, "c6c99: 内存不够\n");
+            return 1;
+        }
+        if (inclen > 0)
+            memcpy(final, inc, (size_t)inclen);
+        if (need > 0)
+            memcpy(final + inclen, body, (size_t)need);
+        final[inclen + need] = 0;
+        free(inc);
+        free(body);
+        it->out_data = final;
+        it->out_len = inclen + need;
+    }
+
+    /* 逐文件写盘：-o 目录时建根目录与映射子目录 */
+    if (outdir) {
+        char root[PATH_CAP] = { 0 };
+
+        strip_slashes(o.out, root, (int)sizeof root);
+        if (!is_dir_c(root) && mkdir_p_wrap(root) != 0) {
+            fprintf(stderr, "c6c99: 输出目录 '%s' 无法创建\n", o.out);
+            return 2;
+        }
+        if (!is_dir_c(root)) {
+            fprintf(stderr, "c6c99: 输出目录 '%s' 不是目录\n", o.out);
+            return 2;
+        }
+    }
+    for (i = 0; i < o.nfiles; i++) {
+        if (outdir && ensure_parent_dirs(g_items[i].out_path) != 0) {
+            fprintf(stderr, "c6c99: 建不了输出目录（%s）\n",
+                    g_items[i].out_path);
+            return 1;
+        }
+        if (write_file(g_items[i].out_path, g_items[i].out_data,
+                       g_items[i].out_len) != 0) {
+            fprintf(stderr, "c6c99: 写不了 %s\n", g_items[i].out_path);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
