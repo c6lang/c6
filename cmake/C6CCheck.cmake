@@ -98,6 +98,7 @@ set(C6C_STDUB "${C6C_BUILD}/stdub")
 set(_C6C_STDUB_SRCS
   "${C6C_ROOT}/examples/stdub.c6"
   "${C6C_ROOT}/std/analysis/ub.c6"
+  "${C6C_ROOT}/std/analysis/pp.c6"
   "${C6C_ROOT}/std/analysis/parse.c6"
   "${C6C_ROOT}/std/analysis/lex.c6"
   "${C6C_ROOT}/std/analysis/cfg.c6")
@@ -161,6 +162,12 @@ c6c_target(ubcli ENV C6C=${C6C_BIN} STDUB=${C6C_STDUB} DEPENDS stdub
 # -q/-W/-S/-n、退出码、目录递归、不落 .o，以及与直接跑 stdub 的结果对照。
 c6c_target(ubcli-complete ENV C6C=${C6C_BIN} DEPENDS stdub
   COMMAND ./tests/ub-complete.sh)
+# stdub 的预处理接入回归（tests/ub-pp.sh）：宏/#include/条件编译/角色宏生成的代码
+# 也能被 UB 检查，且报告位置映射回原始文件与行列；脚本自己找 c6c/build/stdub，
+# 这里显式传 STDUB 并依赖 stdub target，保证跑的是本次构建的产物。
+c6c_target(ubpp ENV C6C=${C6C_BIN} STDUB=${C6C_STDUB} DEPENDS stdub
+  COMMAND "${C6C_ROOT}/tests/ub-pp.sh"
+  COMMENT "c6c: ubpp（stdub 预处理/宏/#include 接入回归）")
 # 原生 bf16：2 字节存储 + RNE 舍入，native / C99 / LLVM 三个后端跑同一份断言；
 # 顺带钉住"`.c` 里 bf16 仍是普通标识符"这条软门控（老代码不能断）。
 c6c_target(dbgcheck ENV C6C=${C6C_BIN} COMMAND ./tests/dbgcheck.sh)

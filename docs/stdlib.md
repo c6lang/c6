@@ -537,7 +537,7 @@
 | `examples/stdmesh.c6` | （无模块） | 第八十一批（三维网格）的拼装示例（`cmake --build build --target std-mesh`）：OBJ 四面体（顶点/面游标 + 包围盒）、STL ASCII 与二进制（面积）、PLY 四边形面、MTL 材质查表 |
 | `examples/stdhttps.c6` | （无模块） | 第八十二批的拼装示例（`cmake --build build --target std-https`）：密钥调度对参考值、同步/异步 HTTPS 明文与加密往返、以及 async 框架开销指标 |
 | `examples/stdasync5.c6` | （无模块） | 第八十三批的拼装示例（`cmake --build build --target std-async5`）：额度、任务组、预算、协作取消四个横切面各一节，最后打框架开销指标 |
-| `examples/stdub.c6` | （无模块） | 第八十四批（静态分析三件套）的拼装示例（`cmake --build build --target std-ub`）：用 lex/parse/ub 分析一段 9 处 UB 的演示源码，按 `文件:行:列: 一定/可能 [UB-XXX] 标题` 打印，每条附「修法」与可直接粘贴的「代码」 |
+| `examples/stdub.c6` | （无模块） | 第八十四批（静态分析三件套）的拼装示例（`cmake --build build --target std-ub`）：先用 `std.analysis.pp` 展开宏/`#include "..."`/角色宏（`-I DIR` 给搜索目录，系统头 `<...>` 保持 opaque），再用 lex/parse/ub 分析一段 9 处 UB 的演示源码，按 `文件:行:列: 一定/可能 [UB-XXX] 标题` 打印（位置经 `pp_locate` 映射回**原始**文件与行列，命中处出自宏时附一行「经宏 | NAME 定义于 file:line」），每条附「修法」与可直接粘贴的「代码」；`--strict` 下预处理错误也算失败（rc=2） |
 | `examples/stdsec.c6` | （无模块） | 第八十五批（密钥交换 + 安全策略）的拼装示例（`cmake --build build --target std-sec`）：X25519 握手、HSTS 策略库、robots 许可、base45 指纹各一节，最后串成一条「响应头 → 策略 → 许可 → 指纹」的流水线（75 条检查） |
 | `examples/stdmw.c6` | （无模块） | 第八十六批（服务端中间件语义）的拼装示例（`cmake --build build --target std-mw`）：限流、缓存、邮件编码、模糊匹配各一节，最后串成「限流 → 缓存 → 回源」的请求路径（60 条检查） |
 | `examples/stdproto4.c6` | （无模块） | 第八十七批（发现与配置协议）的拼装示例（`cmake --build build --target std-proto4`）：CoAP/DHCP/SSDP 三个报文层各一节 + 文本折叠，最后串成「发现 → 取数 → 写日志」（56 条检查） |
@@ -4490,8 +4490,10 @@ cmake --build build --target std-ub                 # 不带参数：分析内�
 ./build/stdub 你的文件.c6    # 带参数：分析真实文件
 ```
 
-`stdub` 是 lex/parse/ub 三件套的命令行：先 `read_file` 读进内存，`parse_program`
-建 AST 并报告「没认出来的构造」，再 `ub_run` 跑检查，最后按下面的形状打印——
+`stdub` 是 pp/lex/parse/ub 四件套的命令行：先 `read_file` 读进内存，`pp_expand`
+展开宏与 `#include "..."`（系统头 `<...>` 保持 opaque，搜索目录用 `-I DIR` 给），
+`parse_program` 建 AST 并报告「没认出来的构造」，再 `ub_run` 跑检查，最后用
+`pp_locate` 把每条发现映射回**原始**文件与行列按下面的形状打印——
 **每一条都带具体修法和一整行可直接粘回源码的代码**：
 
 ```
@@ -5480,8 +5482,10 @@ preface 拒绝（49 条检查）。
 * `cmake --build build --target std-https`：`examples/stdhttps.c6`，第八十二批（同步/异步 HTTPS + 性能指标）
   模块的拼装示例（自带自检与实测指标）。
 * `cmake --build build --target std-async5`：`examples/stdasync5.c6`，第八十三批（预算/任务组/额度/取消）
-* `cmake --build build --target std-ub`：`examples/stdub.c6`，第八十四批（lex/parse/ub 静态分析三件套，
-  `ub.c6` 引擎自带 116 个 test；含字段敏感 points-to 别名、符号堆大小/区间、realloc 全别名失效）
+* `cmake --build build --target std-ub`：`examples/stdub.c6`，第八十四批（pp/lex/parse/ub
+  静态分析，`ub.c6` 引擎自带 116 个 test；含字段敏感 points-to 别名、符号堆大小/区间、
+  realloc 全别名失效，以及接入 `std.analysis.pp` 后的宏/`#include`/角色宏展开与
+  「映射回原始行列」；预处理接入的回归另见 `cmake --build build --target ubpp`）
 * `std/net/inet.c6` 的「RFC 5952 压缩」用例：8 组输入对 8 组期望输出，含
   `2001:db8:0:0:1:0:0:1`、同长零段取第一个（`1:0:0:2:0:0:3:4`）、
   单组零不压（`2001:db8:0:1:1:1:1:1`）与只有单零段的 `0:0:1::`。
