@@ -3978,6 +3978,15 @@ static void ps_struct_body(Parser *self, AstDecl *d, AstType *at, int is_union,
         base = ps_typespec(self);
         mflags = self->spec_flags;
         mfall = self->fallible_seen;
+        /* 批次 16（E-1）：`__thread` 只能挂**对象**（C11 6.7.1p2），成员不是
+         * 对象，GCC 在这里报「expected specifier-qualifier-list」。新前端的
+         * 成员发射走 em_struct_decl→em_type_decl，读不到 AD_VAR 的位，所以不
+         * 会把 `__thread` 发进 struct 里；但**悄悄吃掉**这个说明符等于把一份
+         * 本来就编不过的源收下来，这里落一条显式诊断，不做沉默降级。 */
+        if (mflags & AST_DF_THREAD_LOCAL) {
+            ps_err(self, "'__thread'/'_Thread_local' 不能修饰结构体/联合体成员");
+            mflags &= ~AST_DF_THREAD_LOCAL;
+        }
         for (guard = 0; guard < 64; guard++) {
             int dl = self->tok.line;
             int dc = self->tok.col;
@@ -4534,6 +4543,30 @@ static AstType *ps_typespec_raw(Parser *self)
         }
         if (ps_is_ident(self, "__volatile") || ps_is_ident(self, "__volatile__")) {
             qflags |= AST_TF_VOLATILE;
+            ps_adv(self);
+            continue;
+        }
+        /* 批次 16（E-1）：线程局部存储说明符。旧前端认这两个拼写
+         * （c6c/src/parse_expr.c6:464-471 的 `PA_TLS`），新前端此前**一条都不
+         * 认**：`AST_DF_THREAD_LOCAL`（ast.c6:250）自定义起 0 处写点，emitc 里
+         * 那个 em_todo("thread-local") 出口于是永远是死路，tests/c/tls_atomic.c
+         * 在 parse 期就炸（「解析器没认出这个构造」×4，产物一字不写）。
+         * 这里只落位，怎么发在 emitc（拼写口径 `__thread` 的理由写在那边）。 */
+        if (ps_is_ident(self, "__thread") || ps_is_ident(self, "_Thread_local")) {
+            self->spec_flags |= AST_DF_THREAD_LOCAL;
+            ps_adv(self);
+            continue;
+        }
+        /* `_Atomic`（C11 限定符位，AST_TF_ATOMIC 也早有定义、同样 0 处写点）：
+         * 新后端是 **C99** 发射器，`_Atomic` 这个拼写本身在 `cc -std=c99
+         * -pedantic` 下是被拒的，em_quals 只发 const/volatile/restrict ——
+         * 记下的位落不成产物里的任何文本，等于**按 C99 口径丢掉这个限定符**
+         * （单线程程序里原子量读写与普通量同值；旧前端同一处理：
+         * c6c/src/parse_expr.c6:351 在限定符位置直接吃掉）。
+         * 带括号的形式 `_Atomic(T)` **本批不认**：落到「没认出这个构造」那条
+         * 显式诊断上（发不出来就报错），不做「认一半」的半实现。 */
+        if (ps_is_ident(self, "_Atomic")) {
+            qflags |= AST_TF_ATOMIC;
             ps_adv(self);
             continue;
         }
@@ -7486,6 +7519,16 @@ static int ps_is_decl(Parser *self)
     if (self->tok.kind != TK_IDENT)
         return 0;
     if (ps_is_ident(self, "typeof") || ps_is_ident(self, "__typeof__"))
+        return 1;
+    /* 批次 16（E-1）：`__thread int *p = &a;` 写在函数体里时，下面那条
+     * 「下一个 token 是标识符就算声明开头」的判据看不到类型名——`__thread`
+     * 后面跟的是 `int` **关键字**，于是整条语句被当表达式语句吃掉，报
+     * 「解析器没认出这个构造」（tests/c/tls_atomic.c:11 就死在这）。
+     * 这三个拼写不在 lex.c6 的关键字表里（`__thread` 是 GNU 扩展、
+     * `_Thread_local`/`_Atomic` 是 C11，宿主口径 c99 也不认它们是关键字），
+     * 只能在这里点名；真正的处理在 ps_typespec。 */
+    if (ps_is_ident(self, "__thread") || ps_is_ident(self, "_Thread_local")
+        || ps_is_ident(self, "_Atomic"))
         return 1;
     if ((ps_is_ident(self, "shared") || ps_is_ident(self, "weak")
          || ps_is_ident(self, "own"))

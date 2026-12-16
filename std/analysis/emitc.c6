@@ -4827,6 +4827,15 @@ static void em_extern_var(EmitC *self, AstUnit *u, AstDecl *d)
     pfx_keep = em_pfx_enter(self, d);
     em_decl_marker(self, d);
     em_str(self, "extern ");
+    /* 批次 16（E-1）：外来全局的 TLS 声明必须与定义同形。宿主 cc 把
+     * `extern __thread int g;` 与 `__thread int g = 1;` 当成**同一个**线程局部
+     * 量；漏掉这里的 `__thread`，声明侧是普通对象、定义侧是 TLS，链接期
+     * 报 「version node ... requires TLS」/「common of `g' conflicts with ...」
+     * 之类的错（更糟的是某些形状下 cc 只给告警，`-Werror` 才拦得住）。
+     * 拼写/位置口径与 em_var_decl 那条完全一致（`__thread`，存储类之后、
+     * 类型之前），两边走同一个字面量，别在这一侧写成 `_Thread_local`。 */
+    if (d->flags & AST_DF_THREAD_LOCAL)
+        em_str(self, "__thread ");
     if (d->type)
         em_type_decl(self, d->type, d->name);
     else
@@ -7854,15 +7863,67 @@ static void em_if_core(EmitC *self, AstStmt *s)
     em_ch(self, '\n');
 }
 
-static void em_var_decl(EmitC *self, AstDecl *d)
+/* 声明初值的右部（` = <降级后的初值>`）。拆成独立函数是为了让函数作用域的
+ * 裸 `__thread` 能把「声明 + 赋值」发成两条语句（理由见 em_var_decl 里
+ * 批次 16 那段）：两处必须共用同一套降级（接口转换、闭包包装、
+ * 函数字面量→普通函数指针、元组花括号），少一条就是另一份口径。 */
+static void em_var_init_rhs(EmitC *self, AstDecl *d)
+{
+    AstDecl *ifc = d->type ? em_iface_of_type(self, d->type) : 0;
+    AstType *cct = d->type ? em_closure_resolve(self, d->type) : 0;
+
+    em_str(self, " = ");
+    if (ifc && em_iface_needed(self, ifc, d->init))
+        em_iface_conv_expr(self, ifc, d->init, d->line);
+    else if (cct && em_expr_is_fnval(self, d->init))
+        em_closure_wrap_expr(self, d->type, d->init, d->line);
+    else if (em_fnlit_to_plain_fnptr(self, d->type, d->init, d->line)) {
+        /* 批次 F-0（止血）：`int (*cb)(int) = int (int x) { ... };` —— 目标
+         * 是普通 C 函数指针，发出去的是 closure env 对象地址，调它必段错误。 */
+    } else if (d->type && d->type->kind == AT_TUPLE
+        && d->init->kind == AE_INIT_LIST)
+        em_init_braces_typed(self, d->init->args, d->type);
+    else {
+        /* 花括号里的成员/元素同样查一遍（`struct Box b = { lit };`） */
+        (void)em_scan_fnlit_init(self, d->type, d->init, d->line);
+        em_expr(self, d->init);
+    }
+}
+
+static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
 {
     int type_const = d->type && (d->type->flags & AST_TF_CONST);
     int pfx_keep = em_pfx_enter(self, d);
+    /* 批次 16（E-1）：函数作用域里没写存储类的 `__thread`。宿主 cc 的三条实测
+     * （本批语料在 tmp-probe/tls16/e1/）：
+     *   `__thread int *p = &a;`          error: function-scope 'p' implicitly
+     *                                    auto and declared '__thread'
+     *   `static __thread int *p = &a;`   error: initializer element is not
+     *                                    constant（TLS 地址不是链接期常量）
+     *   `static __thread int *p; p = &a;` 合法，`-std=c99 -pedantic -Wall
+     *                                    -Wextra -Werror` 零告警
+     * 而 native 对这种写法的语义是**每次进入都重新初始化**（实测：循环里
+     * `__thread int x = n;` 得 13 而不是 6；`__thread int q;` 不自增初值时
+     * 得 1 而不是 3）。C 的 `static __thread T x = init;` 是「只初始化一次」，
+     * 照发就是静默给错值——所以发成两条语句：声明不带初值，紧跟一条赋值
+     * （无初值时发 `= 0`，对齐 native 的每次清零）。
+     * 拼不出这个形状的场景（不是语句上下文、闭包体里的声明、花括号初值、
+     * 数组/切片/元组/函数类型）一律显式 em_todo，绝不发个将错的形状。 */
+    int tls_auto = self && d && (d->flags & AST_DF_THREAD_LOCAL)
+                   && self->in_function
+                   && !(d->flags & (AST_DF_STATIC | AST_DF_EXTERN));
+    int tls_split = 0;
 
-    if (d->flags & AST_DF_THREAD_LOCAL) {
-        em_todo(self, "thread-local", d->line);
-        em_ch(self, ' ');
+    if (tls_auto) {
+        tls_split = stmt && !self->in_closure && d->type
+            && d->type->kind != AT_ARRAY && d->type->kind != AT_SLICE
+            && d->type->kind != AT_TUPLE && d->type->kind != AT_FUNC
+            && (!d->init || d->init->kind != AE_INIT_LIST);
+        if (!tls_split)
+            em_todo(self, "thread-local declarator (no legal C99 spelling)",
+                    d->line);
     }
+
     /* 存储类：parse.c6 的 `static_seen` 对 `static` 和 `extern` 都置位
      * （std/analysis/parse.c6:4001-4002），所以一条 `extern int gi;` 的
      * AD_VAR 上 STATIC|EXTERN 两位同时亮。原先两位都发，产物是
@@ -7874,6 +7935,32 @@ static void em_var_decl(EmitC *self, AstDecl *d)
         em_str(self, "extern ");
     else if (d->flags & AST_DF_STATIC)
         em_str(self, "static ");
+    /* 批次 16（E-1）：函数作用域里没写存储类的 `__thread` —— C 要求线程局部
+     * 对象必须 static/extern 之一（宿主实测：`__thread int x = 3;` 在函数里
+     * error: function-scope 'x' implicitly auto and declared '__thread'），
+     * 这里补上；语义缺口（native 是每次进入都初始化）由上面的 tls_split
+     * 用「声明 + 赋值」两条语句补齐。 */
+    else if (tls_auto)
+        em_str(self, "static ");
+    /* 批次 16（E-1）：线程局部存储。原来这里是一条死的 thread-local 待办出口
+     * （`AST_DF_THREAD_LOCAL` 在 parse 期 0 处写点），
+     * c6c/tests/c/tls_atomic.c 只能在 native-only.txt 里整条排除。现在
+     * parse 落位（见 parse.c6 ps_typespec 里 `__thread` 那段），这里照发。
+     * 三条纪律，一条都不能破：
+     * 1) 拼写是 `__thread`，不是 `_Thread_local`。宿主口径是
+     *    `cc -std=c99 -pedantic -Wall -Wextra -Werror`，`_Thread_local` 是
+     *    C11 说明符，在这个口径下被拒（C-B/C-A 定的纪律：新后端统一发
+     *    GNU 拼写——`__alignof__`/`__thread`——就是这个原因；`__thread`
+     *    两个下划线开头，-pedantic 不为它出告警）。
+     * 2) 位置在存储类之后、类型之前：C11 6.7.1p2 要求存储类说明符在声明
+     *    说明符的开头，`static __thread int32_t a`、`extern __thread int g`
+     *    是与定义/声明两处都能对上的唯一形状；而且 `extern` 声明路径
+     *    （em_extern_var）必须发同一拼写，否则宿主报类型不匹配。
+     * 3) 只挂对象：本函数只服务 AD_VAR（顶层/局部变量），成员走
+     *    em_struct_decl→em_type_decl，函数走 em_proto_decl/em_func_def，
+     *    都读不到这个位；parse 侧对成员已显式拒绝。 */
+    if (d->flags & AST_DF_THREAD_LOCAL)
+        em_str(self, "__thread ");
     if (d->flags & AST_DF_REGISTER)
         em_str(self, "register ");
     if (d->flags & AST_DF_INLINE)
@@ -7915,29 +8002,26 @@ static void em_var_decl(EmitC *self, AstDecl *d)
             em_str(self, " = ");
             em_expr(self, d->init);
         }
-    } else if (d->init) {
-        AstDecl *ifc = d->type ? em_iface_of_type(self, d->type) : 0;
-        AstType *cct = d->type ? em_closure_resolve(self, d->type) : 0;
-
-        em_str(self, " = ");
-        if (ifc && em_iface_needed(self, ifc, d->init))
-            em_iface_conv_expr(self, ifc, d->init, d->line);
-        else if (cct && em_expr_is_fnval(self, d->init))
-            em_closure_wrap_expr(self, d->type, d->init, d->line);
-        else if (em_fnlit_to_plain_fnptr(self, d->type, d->init, d->line)) {
-            /* 批次 F-0（止血）：`int (*cb)(int) = int (int x) { ... };` —— 目标
-             * 是普通 C 函数指针，发出去的是 closure env 对象地址，调它必段错误。 */
-        } else if (d->type && d->type->kind == AT_TUPLE
-            && d->init->kind == AE_INIT_LIST)
-            em_init_braces_typed(self, d->init->args, d->type);
-        else {
-            /* 花括号里的成员/元素同样查一遍（`struct Box b = { lit };`） */
-            (void)em_scan_fnlit_init(self, d->type, d->init, d->line);
-            em_expr(self, d->init);
-        }
+    } else if (d->init && !tls_split) {
+        em_var_init_rhs(self, d);
     }
     if (self->in_function)
         em_name_add(self, d->name, d->type);
+    /* 批次 16（E-1）：函数作用域裸 `__thread` 的初值发成紧跟声明的一条赋值
+     * （调用方补的那条 `;` 正好收在这句尾，见 em_block/em_top_decl 的 AD_VAR
+     * 分支）。无初值时发 `= 0`：native 是每次进入清零（实测循环 3 次得 1，
+     * 不是持久语义的 3），发成「只声明」会让下一轮读到上一轮的值。
+     * 名字走 em_ident：函数内的定义名与引用名同源（em_name_tail→em_def_name
+     * →in_function 时也是 em_ident），两处的改名口径必须一致。 */
+    if (tls_split) {
+        em_str(self, ";\n");
+        em_indent(self);
+        em_ident(self, d->name);
+        if (d->init)
+            em_var_init_rhs(self, d);
+        else
+            em_str(self, " = 0");
+    }
 }
 
 static void em_struct_decl(EmitC *self, AstDecl *d)
@@ -8425,7 +8509,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
         return;
     case AD_VAR:
         em_decl_marker(self, d);
-        em_var_decl(self, d);
+        em_var_decl(self, d, 1);
         em_str(self, ";\n");
         return;
     case AD_TYPEDEF:
@@ -8509,7 +8593,7 @@ static void em_decl_stmt(EmitC *self, AstStmt *s)
             em_hoist_expr(self, d->init);
         em_indent(self);
         if (d->kind == AD_VAR) {
-            em_var_decl(self, d);
+            em_var_decl(self, d, 1);
             em_str(self, ";\n");
         } else if (d->kind == AD_TYPEDEF) {
             em_typedef_decl(self, d, 0);
@@ -9082,7 +9166,10 @@ static void em_for_part(EmitC *self, AstStmt *s)
                 em_str(self, ", ");
             first = 0;
             if (d->kind == AD_VAR) {
-                em_var_decl(self, d);
+                /* for-init 是表达式位置（`,` 连接、后面还有两个子句），拆不出
+                 * 「声明 + 赋值」两条语句；裸 `__thread` 落到这里就显式 em_todo
+                 * （em_var_decl 的 stmt=0 分支），不发将错的形状。 */
+                em_var_decl(self, d, 0);
             } else {
                 em_todo(self, ast_decl_kind_name(d->kind), d->line);
             }
