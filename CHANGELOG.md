@@ -175,6 +175,53 @@
   `closure`），进 `fast` 与 `check-all-c6c`；`c99perf` 另加 `tuple`/`defer`/`iface`/
   `closure` bench 语料。代表性提交 `1dfb301`、`bd5f112`、`4cf0e29`、`7099dcb`。
 
+### 新后端（AST → 可读 C99）追平旧 IR 后端：移植四刀与三批修复
+
+**本节所有数字都是 monitor 在自己树上按 CI 口径实测的（`dash` 跑 `c6c/tests/*.sh`），
+且默认后端仍是旧 IR 后端**——新后端目前经 `c6c99` / `c6c --emit-c99` /
+`C6_EMIT_BACKEND=ast` 使用，切换与删除另排阶段 F，本节是它的前置账。
+
+- **B1 移植四刀：`std/analysis/*` 进 c6c 单 TU**。`lex.c6`、`ast.c6`+`cfg.c6`、`pp.c6`、
+  `parse.c6` 四个模块已搬进 c6c 自身的编译单元（桥文件 `c6c/src/{stdlex,stdast,stdpp,stdparse}.c6`，
+  配方是 std 侧「双口径」+ c6c 侧桥 + 移植期脚手架）。取证在**无 tcc 的 `C6_ENABLE_TCC=OFF` 树**上做：
+  stage0 由 `/usr/bin/cc` 编出（1,617,552 B，`nm -u` 无 libtcc、`ldd` 无 tcc），该二进制的
+  `--pp-dump` / `--parse-dump` 是**真进程内**（`execve=1`、`clone=fork=vfork=0`；
+  `--parse-dump std/analysis/parse.c6` 输出 5,988 行）。`--*-dump` 四个都是移植期脚手架，
+  第五刀（`emitc.c6`）搬完后随 `c6c99`、`--emit-c99`、`C6_C99` 一并摘除。
+- **横切批次 9：名字空间与 test 块**（此前 c6 语料在新后端上「行为一致」只有 1 条，根因就是这两件）。
+  模块前缀（`aa/util.c6` 的 `shared_name` → `aa__util__shared_name`）解决多 TU 链接期
+  `multiple definition`；跨 TU `extern` 原型/类型表；`AD_TEST` 现在真发 `c6test_N` 与 runner
+  （产物入口是 `int32_t main(`，`test-block.c6` 14 个、`interface.c6` 22 个 test 函数），
+  逐文件模式 + `-test` 在无 test 块时显式 rc=2、不静默发没有 runner 的产物。
+  实测覆盖面：带 `-test` 有 **8 份**语料能链能跑且 PASS/FAIL 判定与 native 一致（此前 **0**）。
+- **两条「静默错值」危险类清零**（这是比语法缺口更硬的账——产物编得过、跑得出，但值是错的）：
+  `complex` 复数目标类型被磨平（改按拼写发 `long double _Complex`）、`is_constexpr` 的 ICE 三目
+  折叠丢掉空指针常量的类型合成。三向实测 native / 新后端 / 旧后端 = `complex` **0/0/0**、
+  `is_constexpr` **42/42/42**。
+- **批次 11：用户 `__asm__` 发射**。新后端把 asm 语句**原文逐字节透传**进产物（模板串/约束串/
+  操作数表达式/相邻字符串拼接都不重写），只把 `asm`/`volatile` 归一成 `__asm__`/`__volatile__`
+  以过 `cc -std=c99 -pedantic`；保不住原文的场景**退回 `em_todo` 显式失败**。凭据是机器码而不是
+  stdout（那两条语料的 asm 不参与输出）：ast 产物 objdump 得 `0f 01 3f invlpg (%rdi)`，
+  字节扫描 `0F 01`+reg=/7 命中 native 1 处、新产物 2 处。
+- **顺带审出旧后端的一处静默丢弃**（`docs/design/c99-parity-baseline.md` §尺子可信度限定）：
+  旧 IR 后端 `c6c/src/c99.c6:695` 的 `case IR_COMMENT:` 分支**把用户 `__asm__` 整段丢弃**、
+  且不报错——`invlpg` 旧产物里 `__asm__` 恒 13 处全是运行库跳板、用户 asm 0 处，因此它在
+  「只比 stdout + rc」的尺子上照样全绿。同时更正一处早先写错的账：旧后端**能**发射并跑对
+  `async` 任务体（`examples/stdasync.c6` 旧产物 2,012,665 B、与 native stdout 逐字节相同
+  「25 check(s), 0 failure(s)」）。结论是「一致 103 / 不一致 0」只能读作可观测输出不分裂，
+  **不能**读作语义正确。
+
+尺子账（新后端 `C6_EMIT_BACKEND=ast`，可比集 103）：`94 / 9 / 1` → **`99 / 4 / 1`**，
+余 4 条**全部是显式发射失败**（`cleanup_attr`、`generic_array_decay`、`packed_size`、
+`ternary_npc`，已按行号级根因排成 C-A/C-B/C-C 三批），旧后端同尺 **103 / 0 / 1** 一字节未动。
+C 语料普查：发射 **105 / 110**、严格零告警 **81**（本轮起点 73 / 55）。
+门禁：`c99cli` **101 / 0**（新增 26 条回归防护，每条都做过「改坏→变红→还原」的反向验证）、
+`c99ext` **25 / 0**、`c99suite` 150 条中**语言层 100%**（149 通过 / 超出口径 1）、`-L daily` **5/5**、
+`std-ub`/`ubcheck`/`c6c-lint` **3/3**、`-L c6c -LE perf` **7/7**、`-L regression -LE aux` **114/114**、
+`selfhost` **`c6c2 == c6c3` 逐字节相同**、`C6_ENABLE_TCC=OFF` 那棵树 `-L c6c -LE perf` **99/99**。
+性能账见 `docs/design/c99-in-c6c-port-plan.md` §2.1 的线性度更正块：新后端发射阶段确有
+O(N²) 点（逐声明全程序去重回扫、无哈希符号链表），已各自开单，**不是**靠调阈值过去。
+
 ### 运行时与多线程：每线程状态 + 任务块复用
 
 - **每线程运行时状态**：调度器、epoll fd、错误槽、`errno`、临时缓冲原先是进程级全局——一个
@@ -288,8 +335,11 @@
 
 细节见各条与设计稿（`docs/design/c6-ast-c99-design.md`、`docs/design/ub-complete-design.md`、
 `docs/design/ub-ast-migration.md`、`docs/ubcheck.md`、`docs/reference/c99-backend.md`、
-`c6c/docs/wasm32-locals.md`）；逐条提交用 `git log v0.7.0..v0.8.0` 查（74 个提交、73 个文件、
-+48,696 / −3,619）。
+`c6c/docs/wasm32-locals.md`，以及新后端替换通道那一组的 `docs/design/c99-in-c6c-port-plan.md`、
+`docs/design/c99-stage-f-plan.md`、`docs/design/c99-emitc-parity.md`、
+`docs/design/c99-parity-baseline.md`、`docs/design/c99-legacy-removal.md`）；
+逐条提交用 `git log v0.7.0..v0.8.0` 查（**157 个提交、117 个文件、+62,232 / −3,943**，
+本节撰写时实测；发版当天按最终 tag 区间重算）。
 
 ## 0.7.0 — 2026-12-07
 
