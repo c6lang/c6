@@ -248,14 +248,30 @@ native/旧后端 `range 100 100 100 0 0 100` vs 新后端 `range 100 0 0 0 0 0`�
 **无原型实参**（`qsort` 这类）/ return / cast / 初始化表逐成员六个位点；
 parse 侧恢复 `an iterator yields only a value…` 与 `variable 'cs' must be initialized` 两条原文）。
 止血**刻意不接 ABI**——真修（把 `c6_fnwrap_*` 跳板接进调用点）另开 F-1。
-**同族还剩两处**（F-0b 在跑）：`static __thread int *p = &g;`（取另一个 TLS 量的地址作初值）
-新后端 emit rc=0 而产物非法 C（宿主 `initializer element is not constant`），native 前端是响亮拒绝且
-文案精确；直接调用字面量 `int(int x){…}(41)` 产物发成 `c6_clos_new(…)(41)`，宿主报
-`called object is not a function`（native 与旧后端都能跑出 42）。
-C 语料普查：**发射 110 / 110（C-C 后首次全绿）**、严格零告警 **84**（本轮起点 73 / 55 → C-B 后 108/83 →
-批次 16 后 109/84 → **C-C 后 110/84**；严格红 26 份里 `cleanup_attr` 那份卡在
-发射层把 `continue` 之后的块尾清理重发一遍（不可达死代码），宿主报
-`this statement may fall through`，F-0c 修掉后应到 85。
+**同族那两处也已止血**（批次 F-0b/F-0c，`891a4e2`）：`static __thread int *p = &g;`
+（取另一个 TLS 量的地址作初值）新后端从「emit rc=0 发非法 C」改成
+**rc=1 + `thread-local static initializer is not a link-time constant` + 不落盘**
+（孪生形状 `__thread char buf[16]="abc"`、`__thread int *q = &gg`（gg 非 TLS）、
+`static __thread int v = 5` 全部未误伤，仍 rc=0 且跑出 `abc 7 5`）；直接调用字面量 `int(int x){…}(41)` 产物发成 `c6_clos_new(…)(41)`、宿主报
+`called object is not a function`（native 与旧后端都能跑出 42），现改成
+**rc=1 + `direct call of a function literal (closure ABI not wired)`**（止血层次是 `AE_CALL`
+的 callee 闸；真跳板 `c6_fnwrap_*` 归 F-1）。
+**还带上一处 C-C 遗留**：控制流已被 `continue`/`break`/`return`/`goto` 终结时，
+块尾 cleanup 会**重发一遍**留下不可达死代码（并让宿主严格口径报
+`this statement may fall through`）——改法是 `EmitC.flow_dead` 标志，
+`em_pop_scope` 见终结态跳过清理发射但仍回退计数；
+修好 `cleanup_attr` 的严格口径由红转绿（行为 md5 不变）。
+CLI 侧 `report_parse_errors` 不再把解析诊断折叠成「解析器没认出这个构造」，
+改成透传 `ps_err` 原文（`file:line:col: error: <原文>`）——
+原先像 `'__thread'/'_Thread_local' 不能修饰结构体/联合体成员` 这种只能在
+`--parse-dump` 里看见的用户级诊断，现在终端就能读。
+C 语料普查：**发射 110 / 110（C-C 后首次全绿）**、严格零告警 **85**（本轮起点 73 / 55 → C-B 后 108/83 →
+批次 16 后 109/84 → C-C 后 110/84 → **F-0b/F-0c 后 110/85**；严格红名单由 26 份缩到 25 份——
+`cleanup_attr` 那份卡在发射层把 `continue` 之后的块尾清理重发一遍（不可达死代码），
+宿主因此报 `this statement may fall through`；F-0c 用 `EmitC.flow_dead` 修掉后转绿，
+而它的行为 md5 一字未变（**改的是产物形状，不是语义**）。
+余下 25 份：21 份是语料自身的账（GNU 拼写 / 初始化写法 / 语料语义），
+4 份带新后端独有告警，归「严格口径告警」批。
 严格口径的唯一权威命令是 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`，
 去掉 `-O2` 会变 82/106，差额恰好 `sym_sub_const` 的 `-Warray-bounds`）。
 批次 **C-A（packed / `_Alignas` 镜像 + `__alignof__`）**已合入：属性原先只活在 `parse.c6`
@@ -427,7 +443,7 @@ pp 展开宏使告警可见）；**因此本版 `c99-out-of-scope.txt` 生效行
   `selfhost` **`c6c2 == c6c3` 逐字节相同（4,243,680 字节）**、
   两把尺子 **旧后端 104/0/1 / 新后端 104/0/1（可比集 104 = 110 − 5 条 asm 豁免
   − 1 条 compile-only；两边完全齐平）**、
-  C 语料普查 **发射 110/110、严格零告警 84**、
+  C 语料普查 **发射 110/110、严格零告警 85**、
   `std-parity` smoke **PASS 220 / FAIL 0 / SKIP 4**。
   发版当天按最终 HEAD 重跑覆写这些数字。
 - 两条**本地门禁的口径盲区**（本版靠人工补齐，尚未进 CI，见

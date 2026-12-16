@@ -576,6 +576,33 @@ monitor 自己树的凭据（不采信工人自报）：
 ⇒ `cleanup_attr` 在普查严格那一口径仍红（84 而非 85）。行为不受影响（三方 stdout 相同），
 但这是发射层的形状缺陷，修法：终结路径上跳过块尾清理的发射。
 
+### 批次 F-0b / F-0c 的落地记录（2026-12-16，`891a4e2` 合入）
+
+F-0（`90525a7`）只做了「静默 → 响亮」，这一笔补上它剩下的两处 + C-C 的产物形状缺陷 + CLI 折叠文案：
+
+| 项 | 改前（我树实测） | 改后 |
+|---|---|---|
+| ① TLS 非常量初值 | `static __thread int *p = &g;` emit **rc=0 写产物** → 宿主 `error: initializer element is not constant` | **rc=1、不落盘**，`thread-local static initializer is not a link-time constant @ 2` |
+| ② 直接调用字面量 | `int(int x){…}(41)` emit rc=0 发 `c6_clos_new(…)(41)` → 宿主 `called object is not a function or function pointer`（native/旧后端都能跑出 42） | **rc=1、不落盘**，`direct call of a function literal (closure ABI not wired) @ 4`；止血层次是 `case AE_CALL` 的 **callee 闸**（不是 `AE_FN_LIT` 表达式位置） |
+| ③ 块尾重复清理 | `case 0: { …; continue; done_int(&inner); }` —— 控制流终结后又发一遍清理，留不可达死代码，宿主严格口径报 `this statement may fall through` ⇒ `cleanup_attr` 在普查严格那一口径**红** | 加 `EmitC.flow_dead`：`AS_RETURN/AS_BREAK/AS_CONTINUE/AS_GOTO` 发射后置 1，`em_pop_scope` 见 1 **跳过清理发射但仍回退 `n_cl` 计数**；`case/default/label` 入口与各循环出口清 0 ⇒ 死清理 **0 处**、严格 **rc=0 告警 0**、**行为 md5 仍是 `a7b090a7…`** |
+| ④ CLI 折叠诊断 | `report_parse_errors` 三处硬编码「解析器没认出这个构造」，真实 `ps_err` 文案只能在 `--parse-dump` 看见 | 透传原文成 `file:line:col: error: <ps_err 消息>`；空槽/空串保留旧字面量兜底；`pp_locate` 的完整映射留给 N1-b |
+
+**③ 里有一个次序陷阱，值得单独记**（写工单时我没想到、工人踩对了）：
+**`AS_FOR` 的 `flow_dead` 清零必须排在 hoist 块的 `em_pop_scope` 之前** ——
+否则 for-init 声明的 cleanup 会因为在清零前就弹出作用域而被**整体跳过**，
+表现是「条件自然变假」那条正常退出路径上漏清（静默资源泄漏，比原缺陷更难查）。
+
+凭据（我树）：两把尺子仍 **104/0/1 与 104/0/1 齐平**；普查 **发射 110/110**（没有任何语料被新出口打死）、
+**严格 84 → 85**；**20 份无关语料产物逐字节全等**；`--parse-dump` 6 份里只有被改的 `emitc.c6` 自己变；
+`c99cli` 101/0、`c99ext` 25/0、unit **21/0/0** 与 **16/5/0**（清单逐字不变）、ctest **7/7**、daily **5/5**、
+selfhost **`c6c2 == c6c3` 逐字节 4,243,680**；出口计数 `em_todo(self` **104→106**、`ps_err(self` 40 不变。
+
+**① 的圈定是保守的**（别误读成「TLS 初值全查了」）：只拦本批复现的形状
+（取址/直读/调用等），`static __thread int v = gg;`（静态存储期初值读普通全局）
+与非 ICE 的二元/三元初值**仍放行**；**③ 的可达性取「标号即入口清零」的保守口径**，
+跨函数/循环回跳的真 CFG 可达性属后续批次。**② 的真跳板 `c6_fnwrap_*` 接进调用点是 F-1**
+（sub-067 在跑）。
+
 ### 冲突面小结
 
 | 批次 | 触碰文件 | 与并行任务的冲突 |
