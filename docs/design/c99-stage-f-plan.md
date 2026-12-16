@@ -594,7 +594,16 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
    （只发 `__thread`、必须发在存储类之后、`em_extern_var` 也得带上）见 `c99-emitc-parity.md` 批次 16。
    大块语法面仍是 GC（批次 5，须先冻结 `C6GcDesc` 布局，已在 `c99-runtime-contract.md` 冻结）
    与 async（批次 6，任务帧 + 剥 `rt` 的纯函数入口），以及 **N1 位置出口 = 硬门槛 2**
-   （91 处 `em_todo` 全部缺 file/col，4 处还传输出游标 `self->line`）。
+   （**口径已按 sub-076 取证更正**：`em_todo` 定义在 `emitc.c6:763` 而非 `:712`；调用点 **106** 处而非 91；
+   分类是 **A=0 / B=101 / C=5**——**没有任何一处拿到原文件行号**，
+   `->line` 存的是 **pp 展开缓冲坐标**（我实测：带 `#include` + 宏的真语料，源文件第 5 行的
+   `spawn` 报成 `AS_SPAWN @ 7`，漂移 +2）；**列号其实一直在手**（10 类节点 `line`/`col` 成对拷贝），
+   只是 `em_todo` 不打；4 处传产物游标 `self->line` + 1 处字面 `0`（`:7091`）属 C 档。
+   接线现状：`pp_locate`（`pp.c6:3522`）在 `emitc.c6` 命中 **0**、在 `examples/c6c99.c6` 命中 2
+   （F-0b 的错误路径已接，发射路径完全没接）。
+   **两条省事的结论**：① 改文案**不破尺子**——`c99-cli.sh`/`c99-ext.sh` 里 `TODO emitc` **0 命中**，
+   真断言在 `emitc.c6:13626`/`:14024` 的 `strstr` **前缀**，保留 `TODO emitc: <kind>` 前缀即可；
+   ② **不需要给 AST 补位置字段**。成本 = 补 col 约 120 行机械 diff + 接 `pp_locate` 约 40–60 行新增。）
 5. **类型保真度第二批**：第一批已合入，余量除 `parse.c6` qflags（`addr_of_global` 指针目标 const、
    `realworld` 二维数组形参、`/* fallthrough */` 注释）之外，**批次 C-A 有意没覆盖的属性形态
    要一并接走**：成员级 packed 挂具名字段类型、变量级 packed 无写入点、`_Alignas` 关键字不进捕获链、
