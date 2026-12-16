@@ -31,8 +31,25 @@ bad=0
 skip=0
 badlist=""
 # 只有 native 后端能跑的用例（`native-only.txt` 一行一个文件名）：
-# 目前是 `__thread`——C99/LLVM 后端还没发"构造函数里调 c6c_tls_setup()"那条，
-# 跑起来会踩空 %fs 基址。等三后端都支持了就把这个文件删掉。
+# 账面（批次 16 `7abd858` + 摘行 `fec5cb3` 之后）—— 现在**只剩 5 条**，全是内核内联
+# 汇编：`btc_bitops` / `cmpxchg16b` / `mmio_readasm` / `xadd_btsimm` / `xchg_matching`，
+# 卡在文本后端（asmout）没实现那些操作数形式（"m" 内存输入、"0" 数字匹配约束、固定
+# 寄存器、@cc 条件码输出、立即数 bts/btr/btc），与 TLS 无关。
+# 原第 6 条 `tls_atomic` 的豁免行**已摘**。注意摘行的凭据是 **C99 尺子**上的实测：新后端
+# （`C6_EMIT_BACKEND=ast`）从 `7abd858` 起真发 `__thread`，三向 run rc=33 与 native 逐字节
+# 一致、严格口径 0 告警。本尺子（LLVM）同一份表、今天照旧把 `tls_atomic` 纳入比对，
+# 实测 **一致 104 / 不一致 0 / 跳过 1**（跳过那条是 compile-only 的 `builtin_memcpy`，
+# `llvm-only.txt` 当前没有生效行；记分板那句"跳过 N 条（llvm-only.txt）"是代码行的旧措辞，
+# 本批只改 `#` 行，不动它）。
+# **LLVM 后端的 TLS 现状本批未复核，不在此下结论**：上面那句只证明它跑出来与 native
+# 同 stdout + rc，**没证明**产物真发了 `thread_local`。旧后端那笔反向账正是反例——它的
+# `--emit-c` 产物 `grep -c '__thread'` = **0**，TLS 变量声明整段丢弃，靠单线程用例恰好
+# 同 rc 过的尺（`c6c/src/header.c6:1386` 还硬拒 TLS 出头）⇒ 同一形状在这条线上完全可能
+# 是「丢得干净」而不是「做得到」。要给 LLVM 的 TLS 定性，得另做三向对拍 + 产物核查。
+# 拼写纪律（C99 侧已实测）：产物只发 `__thread` —— `_Thread_local` / `_Atomic` / `_Alignof`
+# 在宿主口径 `cc -std=c99 -pedantic -Wall -Wextra -Werror` 下被 gcc 直接拒。
+# 命中这里是整条 `continue`、连 `跳过` 都不计（与 c99-diff.sh 同口径）。
+# 等文本后端补齐上面那些操作数形式、LLVM 侧 TLS 也复核过，就把这个文件删掉。
 for f in "$CORPUS"/*.c; do
     name=$(basename "$f" .c)
     if [ -f "$CORPUS/llvm-only.txt" ] && grep -qx "$name" "$CORPUS/llvm-only.txt"; then

@@ -52,8 +52,21 @@ fi
 ooslist=""
 : >"$TMP/c99-oos.txt"
 # 只有 native 后端能跑的用例（`native-only.txt` 一行一个文件名）：
-# 目前是 `__thread`——C99/LLVM 后端还没发"构造函数里调 c6c_tls_setup()"那条，
-# 跑起来会踩空 %fs 基址。等三后端都支持了就把这个文件删掉。
+# 账面（批次 16 `7abd858` + 摘行 `fec5cb3` 之后实测）—— 现在**只剩 5 条**，全部是
+# 内核内联汇编：`btc_bitops` / `cmpxchg16b` / `mmio_readasm` / `xadd_btsimm` /
+# `xchg_matching`，卡在文本后端（asmout）没实现那些操作数形式（"m" 内存输入、
+# "0" 数字匹配约束、固定寄存器、@cc 条件码输出、立即数 bts/btr/btc），与 TLS 无关。
+# 原第 6 条 `tls_atomic` 的豁免行**已摘**：新后端（`C6_EMIT_BACKEND=ast`）从 `7abd858`
+# 起真发 `__thread`，产物 run rc=33 与 native 逐字节一致、严格口径 0 告警。
+# 反向账（摘行的理由，必须留着）：旧后端 `--emit-c` 产物里 `grep -c '__thread'` = **0**，
+# TLS 变量声明整段丢弃，靠单线程用例恰好同 rc 才过的尺（`c6c/src/header.c6:1386` 还硬拒
+# TLS 出头）⇒ 旧后端不是「做不到」，是「丢得干净」；新后端是第一个真发 `__thread` 的
+# 文本后端。拼写纪律：产物只发 `__thread` —— `_Thread_local` / `_Atomic` / `_Alignof`
+# 在宿主口径 `cc -std=c99 -pedantic -Wall -Wextra -Werror` 下被 gcc 直接拒（实测）。
+# 命中这里是整条 `continue`、连 `跳过` 都不计 ⇒ 可比集 104 = 110 条语料 − 5 条 asm 豁免
+# − 1 条 compile-only（`builtin_memcpy`）；实测 legacy 一致 104 / 不一致 0 / 跳过 1，
+# ast 一致 103 / 不一致 1 / 跳过 1（不一致只有 `cleanup_attr`）。
+# 等文本后端补齐上面那些操作数形式，就把这个文件删掉。
 for f in "$CORPUS"/*.c; do
     name=$(basename "$f" .c)
     if [ -f "$CORPUS/native-only.txt" ] && grep -qx "$name" "$CORPUS/native-only.txt"; then
