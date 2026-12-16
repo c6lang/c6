@@ -125,6 +125,12 @@ enum AstTypeFlag {
     AST_TF_VARIADIC = 32,
     AST_TF_FALLIBLE = 64,
     AST_TF_INCOMPLETE = 128,
+    /* 布局属性 `__attribute__((packed))`：与 `align` 字段配对，**只给发射层**
+     * （emitc 重建 struct/声明时读它）。语义层（--parse-dump 的类型布局、
+     * sizeof 折叠、UB 引擎）读的是 parse.c6 的属性 side table，两边同源、
+     * 由 parse.c6 的 attr_record 调用点在旁边同步写入。
+     * 避让：128 是现有最高位，256 未占用；不改任何现有位的数值。 */
+    AST_TF_PACKED = 256,
 };
 
 /* AT_NAMED 的 tag_kind：0=typedef/无关键字，1=struct，2=union，3=enum */
@@ -229,6 +235,11 @@ enum AstDeclFlag {
     AST_DF_THREAD_LOCAL = 64,
     AST_DF_REGISTER = 128,
     AST_DF_AUTO = 256,
+    /* 布局属性（`__attribute__((packed))` / `aligned(N)`）**写在声明上**：
+     * `struct P { ... };` 这条 AD_STRUCT/AD_UNION 的 packed 只能从这里进发射层
+     * （具名聚合的定义节点是 AstDecl，AST_TF_PACKED 挂在它旁边的 AstType 上，
+     * 两处同源写入）。避让：256 是现有最高位，512 未占用；不改现有位数值。 */
+    AST_DF_PACKED = 512,
 };
 
 enum AstMacroRole {
@@ -338,6 +349,7 @@ struct AstFStrPart {
 struct AstType {
     int kind;                /* AstTypeKind */
     int flags;               /* AST_TF_* 位掩码 */
+    int align;               /* `aligned(N)` 的 N；0=源码未指定（发射层读，见 AST_TF_PACKED） */
     int size;                /* 字节；未知 -1 */
     int bits;                /* AT_INT/AT_FLOAT 的位宽 */
     int tag_kind;            /* AT_NAMED：AST_TAG_* */
@@ -418,6 +430,7 @@ struct AstStmt {
 struct AstDecl {
     int kind;                /* AstDeclKind */
     int flags;               /* AST_DF_* 位掩码 */
+    int align;               /* `aligned(N)` 的 N；0=源码未指定（发射层读，见 AST_DF_PACKED） */
     int role;                /* AD_MACRO：AST_MROLE_* */
     int line, col;
     Str name;
