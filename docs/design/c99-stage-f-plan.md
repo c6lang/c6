@@ -183,6 +183,24 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
 断言后由 job-6 复跑一次仍 7/7）、
 `aux` **4/4**（`-L regression -LE aux` 在批次 9 之前为 114/114，之后未完整复跑，重验排在
 sub-037 的双树复核里）；`c99perf` PASS（`size_ratio ≤4.03`、`run_ratio ≤0.33`，阈值文件未动）。
+
+**`-L c6c -LE perf` 的条数随 configure 变，别把两种报数当矛盾**（2026-12-16 sub-047 预演实测）：
+monitor 自己那棵（`-DC6_ENABLE_TCC=ON` + Ninja，cache 2026-12-15 23:14）注册 **7 条**，
+`-N` 复核 `Total Tests: 7`（全量 134 条）；而 CI 形态那棵（`-DC6_ENABLE_TCC=OFF` +
+**Unix Makefiles** + gcc）是 **99 条** = 7 门禁 + 92 条 `c6c-regression/*`
+（`cmake/C6Testing.cmake:232-257` 的 `elseif(BUILD_TESTING)` 分支把
+`c6c/tests/regression-c6c.list` 也打上了 `c6c` 标签）。两边都是全绿，
+但**账面必须同时写条数与 configure**，否则「7/7」和「99/99」看起来像互相打脸。
+
+**两条被证伪的辨版判据**（本文件早先与发版 skill 都写过，已更正）：
+`nm -u c6c/build/c6c | grep -c libtcc` 与 `ldd | grep -c tcc` 在 ON/OFF 两棵树上**都是 0**
+——链 libtcc 的是 `tcc/c6`，c6c 本体根本不链，**毫无区分力**。可靠判据只有
+① stage0 日志文案（`用 /usr/bin/cc 编出自举编译器` = OFF / `用 <repo>/tcc/c6 编出` = ON）
+② 产物大小与 sha（本机 OFF 1,617,552 B、ON 4,952,079 B 级）。
+另有一条**CI 特有的假绿面**：CI 的 runner 不写 `-G`，默认 **Unix Makefiles**，而 make 对自定义
+命令**只比时间戳不比内容**——把 `/bin/true` 拷成 `c6c/build/c6c` 并把 mtime 拨到未来，
+`make -C build c6c` 照样 `[100%] Built target c6c` rc=0 且不重写冒充者；
+Ninja 会 re-check glob → 重跑 CMake → 重做，所以**本地 Ninja 永远复演不出这个坑**。
 套件：`c99cli` **101/0**（bash 与 dash 双口径同绿；批次 11 之前是 75/0，sub-041 补的 26 条
 防回归断言每条都有「改坏→变红→还原」的反向凭据）、`c99ext` **25/0**、
 `c99suite` **149 通过 / 语言层失败 0 / 超出口径 1（共 150）/ 闸门绿**。
@@ -279,6 +297,21 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
    规矩：**调 `--emit-c` 一律显式给 `-o` 且路径落在 `$TMPDIR`**，跑完 `git status --porcelain` 看一眼。
    附带一条待办：仓库里跟踪着 `a.out` 这种构建残渣本身就是坑，值得单独一笔 `chore` 清掉（本轮不做，
    避免与并行工人冲突）。
+5. **发版预演抓到一个真回归，而且现有门禁全绿抓不到它**（2026-12-16，sub-047 按 ci.yml 逐链预演，
+   monitor 在自己树复现）：`std/data/pe.c6` 的 **native** 产物运行期 **SIGSEGV（rc=139）**——
+   `c6c -I . -test -o $T/pe.bin std/data/pe.c6` 编译 rc=0（119,885 B），跑起来在 27 个 PASS
+   （末条 `PASS: PE：PE32+ 头、节表与 RVA 映射`）之后、进第 28 块「PE：PE32 与坏头」时死。
+   二分（`git archive` + 单文件 gcc，不碰仓库）收敛到首个坏提交 **`09b26aa`**
+   「rt: 每线程运行时状态（调度器/epfd/错误槽/errno/临时缓冲挂 %fs 块）」，**只改 `c6c/lib/rt.c6`
+   （+388/−117）**，父提交 `d20c026` 复验 rc=0。2×2 交叉：`origin 编译器+origin 库=0`、
+   `HEAD 编译器+origin 库=139`，且 `std/data/pe.c6`/`std/text/str.c6`/`std/core/types.c6`
+   在 `origin/main..HEAD` **零改动** ⇒ 锅在编译器/运行时侧。
+   **为什么 `daily 5/5`、`regression 114/114`、`-L c6c 99/99`、两把尺子全绿却漏它**：
+   `c6c/tests/std-tests.sh:1-2` 逐模块是 `-fsyntax-only`（**只编不跑**，从不执行 test 块），
+   全 CI 只有 wasm32 作业的 `c6c/tests/wasm/std-parity.sh` 真跑 `c6c -test`。
+   上次绿 run（`47984695648`，2026-12-08）该步骤是 `PASS 220, FAIL 0, SKIP 4`。
+   **教训（已写进发版 skill）**：本地门禁必须补跑 std-parity smoke，
+   「只编不跑」的 std 覆盖等于没有覆盖。禁止用往 `std-parity-skip.txt` 塞 pe 的方式换绿。
 
 ### 剩余门槛（按危险度）
 
