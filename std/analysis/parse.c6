@@ -24,6 +24,12 @@
  *   变量/函数原型），`Func` 链含顶层函数定义与 `test` 块；局部变量/形参/foreach
  *   绑定也建 `Sym`（缓存在 `Program.dsyms`，不进全局表），用
  *   `parse_decl_sym()` / `parse_func_param()` / `parse_local_find()` 查。
+ *   全局表**只增不删、头插**（`prog_add` 是唯一入表口），因此「从表头往后第一个
+ *   同名节点」恒等于「最后插入的那个」—— 同名 shadow 就是后声明覆盖先声明。
+ *   查找另挂一张 name 分桶索引（`Program.shash` + `Sym.inext`，见 `prog_index_add`）
+ *   把单 TU 大工程的二次查找压成近似线性；桶链与 `syms` 链逐节点同序，命中结果
+ *   与线性扫完全一致，`syms` 链本身一字未改（发射/遍历侧按表序走：`ub.c6` 的
+ *   全局初始化调用序列、`--parse-dump` 的 Y 行）。
  *   语义类型层（`Type`/`TypeField`）按 **x86-64 Linux SysV C ABI + c6** 给出完整
  *   的宽度/对齐/布局，供 `ub.c6` 的 `UB-ALIGN`/`UB-STRICTALIAS` 与全程序分析用：
  *   - 基础宽度/对齐：char/signed char/unsigned char 1/1、bool 1/1、short 2/2、
@@ -271,6 +277,7 @@ struct Sym {
     AstExpr *init;           /* 声明点的初始化器（可为 0） */
     AstDecl *decl;           /* 对应的 AST 声明（可为 0） */
     Sym *next;               /* 声明链 / 参数链 */
+    Sym *inext;              /* 名字索引链（见 prog_index_add，只给查找加速） */
 };
 
 /* ---- 函数与程序 ---- */
@@ -291,6 +298,7 @@ struct TypeCache {
     AstType *at;
     Type *ty;
     TypeCache *next;
+    TypeCache *inext;          /* 指针分桶索引链（见 tycache_index_add） */
 };
 
 struct DeclSym {
@@ -324,6 +332,12 @@ struct Program {
     GenCache *gcache;        /* 内部：泛型实例缓存（模板名+实参签名 -> Type） */
     GenEnv *genv;            /* 内部：当前泛型实参环境（仅实例化期间非空） */
     Func *curfunc;           /* 内部：正在解析体的函数（typeof/sizeof 查局部名） */
+    Sym **shash;             /* 内部：syms 的 name 分桶索引（链序同 syms），可为 0 */
+    int snbucket;            /* 内部：shash 桶数（2 的幂；0 = 索引没建，走线性扫） */
+    int snsym;               /* 内部：表内符号数（决定何时建索引/扩容） */
+    TypeCache **thash;       /* 内部：tcache 的 AstType* 分桶索引（链序同 tcache） */
+    int tnbucket;            /* 内部：thash 桶数（2 的幂；0 = 索引没建） */
+    int tn;                  /* 内部：tcache 条数（决定何时建索引/扩容） */
 };
 
 /* ---- 解析器 ---- */
@@ -346,6 +360,12 @@ struct Parser {
     Func *curfunc;           /* 正在解析体的函数（软关键字查局部名） */
     int attr_packed;         /* 当前类型说明符前捕获到的 packed 属性 */
     int attr_aligned;        /* 当前类型说明符前捕获到的 aligned(N) */
+    Str *macnames;           /* 内部：本文件 `#define` 出的宏名（见 ps_is_macro_name） */
+    int *machead;            /* 内部：宏名哈希桶（存下标 + 1；0 = 空） */
+    int *maclink;            /* 内部：同桶链 */
+    int nmac;                /* 内部：宏名个数 */
+    int macbucket;           /* 内部：宏名桶数（2 的幂） */
+    int macbuilt;            /* 内部：源码是否已经扫过（扫过就不重扫） */
 };
 
 /* ---- 公开接口前向声明 ---- */
@@ -436,50 +456,157 @@ static Str ps_lit(const char *z)
     return (Str){ LXS((char *)z, (int)strlen(z)) };
 }
 
-/* 当前名字是不是本文件 `#define` 定义过的宏？（词法层整行跳过预处理指令，
- * 但语句位置的无分号宏调用 `AW_BEGIN(j)` 需要认得出来，不能瞎猜所有大写名） */
-static int ps_is_macro_name(Parser *self, Str name)
+static int ps_name_hash(Str name);
+
+/* `# define NAME` 行的宏名切片：`#` 前只允许空白，`define` 后必须紧跟空白，名字
+ * 取 [ns, ne)。判定条件是从原 ps_is_macro_name 的行循环里逐字搬过来的，没动过 */
+static int ps_define_name(Str src, int ls, int le, int *ns, int *ne)
+{
+    int q = ls;
+    int s = 0;
+
+    while (q < le && (src.s.data[q] == ' ' || src.s.data[q] == '\t'))
+        q++;
+    if (q >= le || src.s.data[q] != '#')
+        return 0;
+    q++;
+    while (q < le && (src.s.data[q] == ' ' || src.s.data[q] == '\t'))
+        q++;
+    if (q + 6 > le || memcmp(src.s.data + q, "define", 6) != 0)
+        return 0;
+    q += 6;
+    if (q >= le || !(src.s.data[q] == ' ' || src.s.data[q] == '\t'))
+        return 0;
+    while (q < le && (src.s.data[q] == ' ' || src.s.data[q] == '\t'))
+        q++;
+    s = q;
+    while (q < le && ((src.s.data[q] >= 'A' && src.s.data[q] <= 'Z')
+                      || (src.s.data[q] >= 'a' && src.s.data[q] <= 'z')
+                      || (src.s.data[q] >= '0' && src.s.data[q] <= '9')
+                      || src.s.data[q] == '_'))
+        q++;
+    if (q <= s)
+        return 0;
+    *ns = s;
+    *ne = q;
+    return 1;
+}
+
+/* 旧口径：整篇源码逐行重扫。只在宏名集合建不起来（Arena 不够）时兜底 */
+static int ps_macro_line_scan(Parser *self, Str name)
 {
     Str src = self->lx.src;
     int i = 0;
 
-    if (!name.s.len)
-        return 0;
     while (i < src.s.len) {
         int ls = i;
         int le = 0;
-        int q = 0;
         int ns = 0;
+        int ne = 0;
 
         while (i < src.s.len && src.s.data[i] != '\n')
             i++;
         le = i;
         if (i < src.s.len)
             i++;
-        q = ls;
-        while (q < le && (src.s.data[q] == ' ' || src.s.data[q] == '\t'))
-            q++;
-        if (q >= le || src.s.data[q] != '#')
-            continue;
-        q++;
-        while (q < le && (src.s.data[q] == ' ' || src.s.data[q] == '\t'))
-            q++;
-        if (q + 6 > le || memcmp(src.s.data + q, "define", 6) != 0)
-            continue;
-        q += 6;
-        if (q >= le || !(src.s.data[q] == ' ' || src.s.data[q] == '\t'))
-            continue;
-        while (q < le && (src.s.data[q] == ' ' || src.s.data[q] == '\t'))
-            q++;
-        ns = q;
-        while (q < le && ((src.s.data[q] >= 'A' && src.s.data[q] <= 'Z')
-                          || (src.s.data[q] >= 'a' && src.s.data[q] <= 'z')
-                          || (src.s.data[q] >= '0' && src.s.data[q] <= '9')
-                          || src.s.data[q] == '_'))
-            q++;
-        if (q > ns && q - ns == name.s.len
+        if (ps_define_name(src, ls, le, &ns, &ne)
+            && ne - ns == name.s.len
             && memcmp(src.s.data + ns, name.s.data, name.s.len) == 0)
             return 1;
+    }
+    return 0;
+}
+
+/* 首次用到时把本文件的 `#define` 名字一次性收进哈希集，之后按名字查。
+ * 等价性：命中的定义是「存在一行 `#define 同名`」，只看集合的**成员**、不看顺序，
+ * 所以「集合里查不到」≡「逐行扫到文件尾都没命中」；切片仍取同一处 `#` 行的同
+ * 一段字节，比较仍是同长度 + memcmp。
+ * 为什么必须收：每个以标识符开头的表达式语句都会调 ps_is_macro_name（见 ps_stmt
+ * 里的 macro_call），旧写法的代价是 ∝ 源码字节数 × 调用次数 —— 单 TU 大工程里
+ * 这是第二个二次项（perf 实测占 B7041 的 12%）。多文件形态每篇都短，看不出来。
+ * 建集失败时 macbuilt 记 2，之后一律退回逐行重扫，行为与旧版一字不差。 */
+static void ps_macro_collect(Parser *self)
+{
+    Str src = self->lx.src;
+    Str *nm = 0;
+    int *hd = 0;
+    int *lk = 0;
+    int cap = 16;
+    int nb = 16;
+    int n = 0;
+    int i = 0;
+
+    self->macbuilt = 2;                  /* 先按失败记，全程成功才改 1 */
+    nm = (Str *)ARENA_ALLOC(self->arena, cap * (int)sizeof(Str), 8);
+    if (!nm)
+        return;
+    while (i < src.s.len) {
+        int ls = i;
+        int le = 0;
+        int ns = 0;
+        int ne = 0;
+
+        while (i < src.s.len && src.s.data[i] != '\n')
+            i++;
+        le = i;
+        if (i < src.s.len)
+            i++;
+        if (!ps_define_name(src, ls, le, &ns, &ne))
+            continue;
+        if (n >= cap) {
+            Str *bigger = 0;
+            int bcap = cap * 2;
+
+            bigger = (Str *)ARENA_ALLOC(self->arena, bcap * (int)sizeof(Str), 8);
+            if (!bigger)
+                return;
+            memcpy(bigger, nm, n * (int)sizeof(Str));
+            nm = bigger;
+            cap = bcap;
+        }
+        nm[n].s = LXS(src.s.data + ns, ne - ns);
+        n++;
+    }
+    while (nb < n * 2 && nb < 4096)
+        nb *= 2;
+    hd = (int *)ARENA_ALLOC(self->arena, nb * (int)sizeof(int), 8);
+    lk = (int *)ARENA_ALLOC(self->arena, (n > 0 ? n : 1) * (int)sizeof(int), 8);
+    if (!hd || !lk)
+        return;
+    memset(hd, 0, nb * (int)sizeof(int));
+    for (i = 0; i < n; i++) {
+        int b = ps_name_hash(nm[i]) & (nb - 1);
+
+        lk[i] = hd[b];
+        hd[b] = i + 1;
+    }
+    self->macnames = nm;
+    self->machead = hd;
+    self->maclink = lk;
+    self->nmac = n;
+    self->macbucket = nb;
+    self->macbuilt = 1;
+}
+
+/* 当前名字是不是本文件 `#define` 定义过的宏？（词法层整行跳过预处理指令，
+ * 但语句位置的无分号宏调用 `AW_BEGIN(j)` 需要认得出来，不能瞎猜所有大写名） */
+static int ps_is_macro_name(Parser *self, Str name)
+{
+    int i = 0;
+
+    if (!name.s.len)
+        return 0;
+    if (!self->macbuilt)
+        ps_macro_collect(self);
+    if (self->macbuilt == 1) {
+        for (i = self->machead[ps_name_hash(name) & (self->macbucket - 1)];
+             i; i = self->maclink[i - 1])
+            if (self->macnames[i - 1].s.len == name.s.len
+                && memcmp(self->macnames[i - 1].s.data, name.s.data,
+                          name.s.len) == 0)
+                return 1;
+    } else if (ps_macro_line_scan(self, name)) {
+        return 1;
     }
     /* 来自被 import 头文件的宏（如 std.async.await 的 AW_BEGIN）不在本文件
      * 文本里；全大写+下划线命名是 C 预处理宏的约定，只在这类名字上放行 */
@@ -1027,6 +1154,7 @@ static Sym *sym_new_at(Program *p, Str name, int kind, Type *type, int line,
     s->init = 0;
     s->decl = decl;
     s->next = 0;
+    s->inext = 0;
     return s;
 }
 
@@ -1048,12 +1176,117 @@ static Func *fn_new(Parser *self, Str name, Type *ret, int line, int col,
     return f;
 }
 
+/* ---- 全局符号表的 name 分桶索引 ----
+ *
+ * 为什么要它：`p->syms` 是无哈希的头插单链表，`prog_find`/`prog_is_typename`
+ * 都从表头线性扫全表；`prog_is_typename` 更是每个软关键字/每个类型出现都要调
+ * 一次（见 4118/5953/6787/6868/6933/7296 等）。单 TU 大工程里表长就是行数，
+ * parse 阶段因此是二次的（实测 441→7041 行：每行成本 6 倍）。多文件形态每
+ * 文件一张表，表长不随总量涨，所以只有单 TU 中招。
+ *
+ * 怎么保证语义一字不变：
+ * - `p->syms` 链本身**一行不改**（发射/遍历侧依赖它的顺序：`ub.c6:10005` 按表
+ *   序给 SYM_GLOBAL 生成初始化调用，`c6c/src/stdparse.c6:543` 的 --parse-dump
+ *   按表序打 Y 行）。索引只**另挂**一条 `inext` 链，不碰 `next`。
+ * - 不变量：**桶链顺序 == `p->syms` 链顺序在该桶上的限制**。入表只有 `prog_add`
+ *   一处（头插），没有任何删除/搬动（全仓 grep `->syms` 只有这一处赋值）。于
+ *   是「沿桶链扫、按 name+kind 过滤」与「沿 syms 扫、按 name+kind 过滤」在同一
+ *   位置遇到同一批节点，第一个命中必然相同 —— 含同名 shadow（后声明覆盖先声明）
+ *   与 kind 过滤（同名不同 kind 时，「最新节点」并不是任意 kind 的胜者，所以索
+ *   引存的是桶链而不是单个节点）。
+ * - 建索引/扩容都**沿 `p->syms` 整表重挂**：从表头（最新）往表尾走、逐桶尾插，
+ *   得到的桶链与增量头插同序，但少一套分支。
+ * - 分配失败即退回旧口径：`shash` 为 0 时两个查找函数走原来的线性扫，结果一致。
+ *
+ * 口径参数（写死成字面量：本文件的 #define 惯例只出现在顶部两套口径段里）：
+ *   128  —— 表内少于这么多个符号不建索引（小文件零固定成本），首次也建 128 桶；
+ *   ×8   —— 每次扩容倍数（保持桶数是 2 的幂，下标只用与运算取）；
+ *   4096 —— 桶数上限：4096 × 8 字节 × 2 个数组 = 64 KB，不把 Arena 吃出新常数项。
+ */
+
+/* 名字哈希：只用移位/异或/加法并每步掩码，全程不超 i64 范围（乘法回绕在 C 里是
+ * UB，两口径不许有差异），出值只当下标用，不参与任何语义判断 */
+static int ps_name_hash(Str name)
+{
+    i64 h = 5381;
+    char *d = name.s.data;
+    int i = 0;
+
+    for (i = 0; i < name.s.len; i++)
+        h = ((h << 5) + h + (i64)d[i]) & 0x3fffffff;
+    return (int)h;
+}
+
+/* 整表重挂到 nbucket 个桶；成功给 1。失败发生在动任何节点之前，旧表不受影响 */
+static int prog_index_build(Program *p, int nbucket)
+{
+    Sym **arr = 0;
+    Sym **tail = 0;
+    Sym *s = 0;
+    int bytes = nbucket * (int)sizeof(Sym *);
+    int n = 0;
+
+    if (!p || !p->arena || nbucket <= 0 || (nbucket & (nbucket - 1)) != 0)
+        return 0;
+    arr = (Sym **)ps_palloc(p, bytes);
+    tail = (Sym **)ps_palloc(p, bytes);
+    if (!arr || !tail)
+        return 0;
+    memset(arr, 0, bytes);
+    memset(tail, 0, bytes);
+    for (s = p->syms; s; s = s->next) {
+        int b = ps_name_hash(s->name) & (nbucket - 1);
+
+        if (tail[b])
+            tail[b]->inext = s;
+        else
+            arr[b] = s;
+        tail[b] = s;
+        s->inext = 0;
+        n++;
+    }
+    p->shash = arr;
+    p->snbucket = nbucket;
+    p->snsym = n;
+    return 1;
+}
+
+/* prog_add 之后调用：s 已经在 `p->syms` 表头，这里把它挂进桶链 */
+static void prog_index_add(Program *p, Sym *s)
+{
+    int nb = 0;
+    int b = 0;
+
+    if (!p || !s)
+        return;
+    if (!p->shash) {
+        if (p->snsym < 128) {
+            p->snsym++;
+            return;
+        }
+        prog_index_build(p, 128);   /* 失败：下次 prog_add 再整表重挂 */
+        return;
+    }
+    if (p->snsym >= p->snbucket && p->snbucket < 4096) {
+        nb = p->snbucket * 8;
+        if (nb > 4096)
+            nb = 4096;
+        if (prog_index_build(p, nb))
+            return;                 /* 扩容已把 s 一并挂上 */
+    }
+    b = ps_name_hash(s->name) & (p->snbucket - 1);
+    s->inext = p->shash[b];
+    p->shash[b] = s;
+    p->snsym++;
+}
+
 static void prog_add(Parser *self, Sym *s)
 {
     if (!self || !self->prog || !s)
         return;
     s->next = self->prog->syms;
     self->prog->syms = s;
+    prog_index_add(self->prog, s);
 }
 
 static void ps_push_func(Parser *self, Func *f)
@@ -1069,12 +1302,25 @@ static void ps_push_func(Parser *self, Func *f)
     self->prog->nfunc++;
 }
 
-/* 在程序符号表里找名字：KIND 为 0 表示任意种类；找不到给 0 */
+/* 在程序符号表里找名字：KIND 为 0 表示任意种类；找不到给 0。
+ * 命中的是「从表头往后第一个同名（且同种类）节点」—— 走桶链与走全表逐位同序，
+ * 见 prog_index_add 的不变量说明。 */
 Sym *prog_find(Program *p, Str name, int kind)
 {
-    Sym *s = p ? p->syms : 0;
+    Sym *s = 0;
 
-    for (; s; s = s->next) {
+    if (!p)
+        return 0;
+    if (p->shash) {
+        for (s = p->shash[ps_name_hash(name) & (p->snbucket - 1)]; s; s = s->inext) {
+            if (kind && s->kind != kind)
+                continue;
+            if (str_eq(s->name, name))
+                return s;
+        }
+        return 0;
+    }
+    for (s = p->syms; s; s = s->next) {
         if (kind && s->kind != kind)
             continue;
         if (str_eq(s->name, name))
@@ -1085,9 +1331,18 @@ Sym *prog_find(Program *p, Str name, int kind)
 
 int prog_is_typename(Program *p, Str name)
 {
-    Sym *s = p ? p->syms : 0;
+    Sym *s = 0;
 
-    for (; s; s = s->next)
+    if (!p)
+        return 0;
+    if (p->shash) {
+        for (s = p->shash[ps_name_hash(name) & (p->snbucket - 1)]; s; s = s->inext)
+            if ((s->kind == SYM_TYPEDEF || s->kind == SYM_TAG)
+                && str_eq(s->name, name))
+                return 1;
+        return 0;
+    }
+    for (s = p->syms; s; s = s->next)
         if ((s->kind == SYM_TYPEDEF || s->kind == SYM_TAG) && str_eq(s->name, name))
             return 1;
     return 0;
@@ -1095,11 +1350,99 @@ int prog_is_typename(Program *p, Str name)
 
 /* ---- 缓存 ---- */
 
+/* ---- tcache 的 AstType* 分桶索引 ----
+ *
+ * `p->tcache` 与 `p->syms` 同病：头插单链表 + 从链头线性扫，而 `parse_type_of`
+ * 开头就要扫一次（`tycache_get`）—— 实测占单 TU B7041 parse 时间的 66%，是最大
+ * 的那个二次项（`ps_is_macro_name` 12%、`prog_find`/`prog_is_typename` 是原诊断
+ * 点名的那一项）。
+ * 口径与 prog_index_* 完全一样：**桶链顺序 == tcache 链顺序在该桶上的限制**，
+ * 命中结果一字不变。指针在这里只当**下标**用，不参与任何判定（判定还是
+ * `c->at == at`），所以两套口径里地址不同不影响结果，只影响快慢。
+ * 取指针整数只做移位/异或：`(i64)ptr` 在 c6 与宿主 C 里都合法（实测 c6c 自举
+ * 编得过、跑得出），移位对正地址良定义，无乘法回绕。 */
+static int ps_ptr_hash(void *k)
+{
+    i64 v = (i64)k;
+
+    return (int)(((v >> 3) ^ (v >> 17)) & 0x3fffffff);
+}
+
+/* 整表重挂到 nbucket 个桶；失败只发生在动任何节点之前，旧表不受影响 */
+static int tycache_index_build(Program *p, int nbucket)
+{
+    TypeCache **arr = 0;
+    TypeCache **tail = 0;
+    TypeCache *c = 0;
+    int bytes = nbucket * (int)sizeof(TypeCache *);
+    int n = 0;
+
+    if (!p || !p->arena || nbucket <= 0 || (nbucket & (nbucket - 1)) != 0)
+        return 0;
+    arr = (TypeCache **)ps_palloc(p, bytes);
+    tail = (TypeCache **)ps_palloc(p, bytes);
+    if (!arr || !tail)
+        return 0;
+    memset(arr, 0, bytes);
+    memset(tail, 0, bytes);
+    for (c = p->tcache; c; c = c->next) {
+        int b = ps_ptr_hash(c->at) & (nbucket - 1);
+
+        if (tail[b])
+            tail[b]->inext = c;
+        else
+            arr[b] = c;
+        tail[b] = c;
+        c->inext = 0;
+        n++;
+    }
+    p->thash = arr;
+    p->tnbucket = nbucket;
+    p->tn = n;
+    return 1;
+}
+
+static void tycache_index_add(Program *p, TypeCache *c)
+{
+    int nb = 0;
+    int b = 0;
+
+    if (!p || !c)
+        return;
+    if (!p->thash) {
+        if (p->tn < 128) {
+            p->tn++;
+            return;
+        }
+        tycache_index_build(p, 128);   /* 失败：下次 set 再整表重挂 */
+        return;
+    }
+    if (p->tn >= p->tnbucket && p->tnbucket < 4096) {
+        nb = p->tnbucket * 8;
+        if (nb > 4096)
+            nb = 4096;
+        if (tycache_index_build(p, nb))
+            return;                    /* 扩容已把 c 一并挂上 */
+    }
+    b = ps_ptr_hash(c->at) & (p->tnbucket - 1);
+    c->inext = p->thash[b];
+    p->thash[b] = c;
+    p->tn++;
+}
+
 static Type *tycache_get(Program *p, AstType *at)
 {
-    TypeCache *c = p ? p->tcache : 0;
+    TypeCache *c = 0;
 
-    for (; c; c = c->next)
+    if (!p)
+        return 0;
+    if (p->thash) {
+        for (c = p->thash[ps_ptr_hash(at) & (p->tnbucket - 1)]; c; c = c->inext)
+            if (c->at == at)
+                return c->ty;
+        return 0;
+    }
+    for (c = p->tcache; c; c = c->next)
         if (c->at == at)
             return c->ty;
     return 0;
@@ -1116,8 +1459,10 @@ static void tycache_set(Program *p, AstType *at, Type *t)
         return;
     c->at = at;
     c->ty = t;
+    c->inext = 0;
     c->next = p->tcache;
     p->tcache = c;
+    tycache_index_add(p, c);
 }
 
 static Sym *declsym_get(Program *p, AstDecl *d)
