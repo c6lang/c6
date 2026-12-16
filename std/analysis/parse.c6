@@ -94,8 +94,10 @@
  * - `asm`/`__asm__`（含 `__volatile__` 与冒号形态）→ `AS_ASM.text` 保存从
  *   `asm` 到配对右括号的原文；`__attribute__((...))` 在类型/声明/语句开头被
  *   跳过（不进 AST）；`_Static_assert(...)` 解析成空节点不记错；
- *   `_Generic(...)` 在表达式里跳过并返回 `AE_UNKNOWN`（AstExprKind 无此节点，
- *   文件头在此列明）。
+ *   `_Generic(...)` 与 `__builtin_choose_expr(...)` 解析成 `AE_GENERIC`：控制
+ *   表达式进 `a`、关联表进 `gens`（复用泛型实参的 `AstGenArg`，`is_type=1` 是
+ *   `类型: 值`、`is_type=0` 是 `default:` 或 choose_expr 的候选支）；只有读不成
+ *   形时才退回「整段 `ps_skip_parens` + `AE_UNKNOWN`」的旧口径。
  * - 预处理行 `#include`/`#define`/... 由 `lex.c6` 整行跳过，不产生 token，
  *   解析器不展开宏（原文未进 AST）；为不把真实源码里的宏写法误记成错误：
  *   语句位置全大写（或本文件 `#define` 过）的宏调用缺分号时按 `AS_EXPR` 收下，
@@ -6315,7 +6317,101 @@ static AstExpr *ps_primary(Parser *self)
     if (self->tok.kind == TK_IDENT
         && (ps_is_ident(self, "_Generic") || ps_is_ident(self, "__builtin_choose_expr"))
         && tok_is(PS_TOKP(&self->lx, 0), "(")) {
-        /* AstExprKind 里没有 _Generic：整段跳过，保留未知节点（不记账） */
+        /* C11 6.5.1.1 `_Generic(E, T1: v1, ..., default: vd)` 与 GNU
+         * `__builtin_choose_expr(C, v1, v2)`：旧口径整段 ps_skip_parens 丢成
+         * AE_UNKNOWN（控制表达式与关联表不进 AST，发射层只能发 0 + 记 TODO）。
+         * 现在建 AE_GENERIC，关联表**复用**泛型实参的 AstGenArg：
+         *   `T: v`   -> is_type=1、type=T、expr=v
+         *   `default: v` -> is_type=0、type=0、expr=v
+         *   choose_expr 的两支 -> is_type=0、expr=v，靠 AST_GEF_CHOOSE 区分
+         * 「怎么选那一支」是发射层的事（em_generic_pick：控制表达式先做左值转换）。
+         * 认不成形（既不是类型名也不是 default）时**整段退回旧口径**：quiet 试解析
+         * + `*self = save` 回卷 + ps_skip_parens，绝不留半棵树、也不多记一条错。 */
+        Parser save = *self;
+        int q = self->quiet;
+        int choose = ps_is_ident(self, "__builtin_choose_expr");
+        AstGenArg *head = 0;
+        AstGenArg *tail = 0;
+        AstExpr *ctrl = 0;
+        int guard = 0;
+        int ok = 1;
+
+        self->quiet = q + 1;
+        ps_adv(self);                /* 关键字 */
+        ps_adv(self);                /* '(' */
+        ctrl = ps_assign(self);
+        if (!ctrl)
+            ok = 0;
+        while (ok && guard < 64 && ps_accept(self, ",")) {
+            AstGenArg *g = gen_arg_new(&self->b);
+
+            guard++;
+            if (!g) {
+                ok = 0;
+                break;
+            }
+            if (choose) {
+                g->is_type = 0;
+                g->expr = ps_assign(self);
+                if (!g->expr)
+                    ok = 0;
+            } else if (ps_at_kw(self, KW_DEFAULT)
+                       && tok_is(PS_TOKP(&self->lx, 0), ":")) {
+                ps_adv(self);        /* default */
+                ps_adv(self);        /* ':' */
+                g->is_type = 0;
+                g->type = 0;
+                g->expr = ps_assign(self);
+                if (!g->expr)
+                    ok = 0;
+            } else if (ps_type_start(self)) {
+                /* 关联类型：与强制转写 `(T) x` 同一套读法（typespec + 抽象声明符），
+                 * 这样 `int (*)[4]`、`struct attribute **`、`const int *const *`
+                 * 这些带星号/数组/函数的写法不用另写一份语法。 */
+                AstType *base = ps_typespec(self);
+                AstType *at = 0;
+
+                ps_abstract_decl(self, base, &at);
+                if (!at || !ps_accept(self, ":")) {
+                    ok = 0;
+                } else {
+                    g->is_type = 1;
+                    g->type = at;
+                    g->expr = ps_assign(self);
+                    if (!g->expr)
+                        ok = 0;
+                }
+            } else {
+                ok = 0;
+            }
+            if (!ok)
+                break;
+            if (tail)
+                tail->next = g;
+            else
+                head = g;
+            tail = g;
+        }
+        /* choose_expr 只吃两个支；`_Generic` 的关联表可以多条 */
+        if (ok && choose && guard != 2)
+            ok = 0;
+        if (ok && !ps_at(self, ")") && self->tok.kind != TK_EOF)
+            ok = 0;
+        if (ok) {
+            ps_expect(self, ")");
+            self->quiet = q;
+            set_pos(&self->b, l, c);
+            e = e_generic(&self->b, ctrl, head);
+            if (e && choose)
+                e->flags |= AST_GEF_CHOOSE;
+            if (e)
+                return ps_expr_fin(self, e, l, c, start);
+            /* builder OOM 折返：掉进下面的旧口径 */
+            *self = save;
+        }
+        /* 旧口径兜底：整段跳过、返回 AE_UNKNOWN（不记账） */
+        self->quiet = q;
+        *self = save;
         ps_adv(self);
         ps_skip_parens(self);
         set_pos(&self->b, l, c);
@@ -6931,6 +7027,10 @@ static int ps_pure_expr(Program *p, AstExpr *e)
     case AE_ISERR:
     case AE_ERR:
     case AE_UNKNOWN:
+    case AE_GENERIC:
+        /* AE_GENERIC 只有**被选中的那一支**会被求值，但选中哪支要看控制表达式的
+         * 类型（语义层的 Type 没有发射层那套左值转换比较），这里保守判「不纯」：
+         * 少折一次没有正确性代价，误判成纯则可能把带副作用的支重复求值。 */
     case AE_FN_LIT:
     case AE_STMT_EXPR:
     case AE_COMPOUND_LIT:

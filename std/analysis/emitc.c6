@@ -209,6 +209,15 @@ enum EmitRuntime {
     EMIT_RT_NONE = 3,
 };
 
+/* em_generic_pick 的返回值（放在文件前段：c6c 的 legacy 编译器按**源码顺序**处理，
+ * 写在 em_expr_type 之后的常量/宏在那儿还不可见）。0=选中支已放进 *out。 */
+enum EmGenericPick {
+    EM_GOK = 0,
+    EM_GOK_TYPE = 1,      /* 控制表达式的类型 / choose_expr 的条件值拿不准 */
+    EM_GOK_NOMATCH = 2,   /* 关联表里没有匹配的分支，也没有 default */
+    EM_GOK_AMBIG = 3,     /* 两条以上关联类型互相兼容：C11 6.5.1.1p2 是约束违例 */
+};
+
 struct EmitOpts {
     int single_file;      /* 1=单文件合并提示；emitc_program 总是单文件 */
     int line_markers;     /* 1=额外发 #line N "path" */
@@ -294,6 +303,16 @@ struct EmitC {
     int n_meth;
     Str plain[EMITC_MAX_NAMES];   /* 扫描期：被当作 `f()` 调用的普通名集合 */
     int n_plain;
+    /* 扫描期：`_Generic`/choose_expr 外壳丢掉时可能跟着一起消失的名字（控制表达式
+     * 的所有名字 + 各关联支的名字）。C11 6.5.1.1p2 控制表达式**不求值**，本批又只
+     * 发选中支，源里那处唯一引用到产物里就没有了 —— 文件作用域 `static const int
+     * cval = 7;` 于是变成「defined but not used」，严格口径 -Werror 直接打红
+     * （generic_array_decay.c 的 cval）。这类声明补 `__attribute__((unused))`：
+     * 与本文件已经在发的 packed/aligned 同一 GNU 口径，宿主 `-std=c99 -pedantic`
+     * 静默接受；名字其实还在用时该属性是惰性的，所以宁可多记、不能漏记。
+     * 必须在扫描趟记（文件作用域变量声明发在引用它的函数体之前，发射趟再记就晚了）。 */
+    Str ge_dead[EMITC_MAX_NAMES];
+    int n_ge_dead;
     /* 顶层函数记录：返回值类型（供 slice 传播）+ 方法信息（接收者结构名/自参指针性） */
     AstDecl *fr_decl[EMITC_MAX_NAMES];
     Str fr_name[EMITC_MAX_NAMES];
@@ -1863,6 +1882,10 @@ static int em_simple(AstExpr *e)
 static AstType *em_expr_type(EmitC *self, AstExpr *e);
 static AstType *em_resolve_td(EmitC *self, AstType *t);
 static AstDecl *em_iface_member_find(AstDecl *iface, Str name);
+/* 条件表达式的类型合成（C11 6.5.15p6）与 AE_GENERIC 的选支：定义在 em_ptr_typed
+ * 之后（要用 em_ptr_void/em_ptr_typed），但 em_expr_type 自己就要用它们。 */
+static AstType *em_cond_type(EmitC *self, AstExpr *e);
+static int em_generic_pick(EmitC *self, AstExpr *e, AstExpr **out);
 
 static AstType *em_tuple_elem(AstType *t, i64 idx)
 {
@@ -2026,10 +2049,18 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
     if (e->kind == AE_ASSIGN)
         return em_expr_type(self, e->a);
     if (e->kind == AE_COND) {
-        t = em_expr_type(self, e->b);
-        if (t)
-            return t;
-        return em_expr_type(self, e->c);
+        /* 类型合成走 em_cond_type（6.5.15p6），不再裸取 b 支——
+         * `_Generic(0 ? (long*)0 : (void*)0, long *: ..)` 靠这一条对上分支 */
+        return em_cond_type(self, e);
+    }
+    if (e->kind == AE_GENERIC) {
+        AstExpr *sel = 0;
+
+        /* 整个 `_Generic(...)` 的类型 = 被选中那一支的类型（外壳不发射，
+         * 未选中的支连类型都不参与——与 C11 6.5.1.1 一致） */
+        if (em_generic_pick(self, e, &sel) != EM_GOK || !sel)
+            return 0;
+        return em_expr_type(self, sel);
     }
     if (e->kind == AE_BINARY) {
         t = em_expr_type(self, e->a);
@@ -2214,6 +2245,616 @@ static int em_ptr_void(AstType *t)
 static int em_ptr_typed(AstType *t)
 {
     return t && t->kind == AT_PTR && t->elem && t->elem->kind != AT_VOID;
+}
+
+/* ================= `_Generic` / `__builtin_choose_expr`（AE_GENERIC）=================
+ *
+ * 以前 parse.c6 把 `_Generic(` 整段 ps_skip_parens 丢成 AE_UNKNOWN，控制表达式与
+ * 关联表根本不进 AST，这里只能 em_todo 发个 0。节点进来之后，C11 6.5.1.1 要求
+ * 发射层做三件事，缺一支都算错：
+ *   ① em_lvalue_conv —— 控制表达式**先做左值转换**再取类型：数组退化成「指向元素
+ *      的指针」、函数指示符退化成函数指针、剥掉顶层限定符。内核
+ *      include/linux/sysfs.h 的 ATTRIBUTE_GROUPS 就是靠 `struct attribute *[]`
+ *      退化成 `struct attribute **` 才命中分支的（tests/c/generic_array_decay.c）。
+ *   ② em_type_same_generic —— 关联类型匹配，忽略顶层限定符；`int (*)[4]` 与
+ *      `int (*)[]` 算兼容（gcc 在 _Generic 里也这么比）。
+ *   ③ em_generic_pick —— 选出唯一一支，**只发那一支的表达式**：外壳（`_Generic(`、
+ *      关联类型、逗号）一个字节都不许落进产物。留着外壳等于把活儿推给宿主编译器，
+ *      而 `cc -std=c99 -pedantic` 判 `_Generic` 不支持——这条红线卡的就是懒实现。
+ */
+
+/* em_generic_pick 的返回值见文件前段的 enum EmGenericPick（0=选中支已放进 *out）。 */
+
+/* 左值转换后的「等价类型」。EmitC 里没有 AstBuilder/arena，不能凭空造节点，所以
+ * **借调用方栈上的一格 scratch** 拼出指针类型：elem 直接指回原 AST 节点，既不复制
+ * 子树也不改原节点（改原节点会把 `const` 洗掉，别的比较还要用）。返回值要么是原
+ * 节点（没发生转换），要么是指向 sc 的指针——**只在本次比较内有效**，不得存储、
+ * 不得发射。sc 为空而确实需要转换时返回 0（调用方按「类型未知」处理）。 */
+static AstType *em_lvalue_conv(AstType *t, AstType *sc)
+{
+    int q = 0;
+
+    if (!t)
+        return 0;
+    q = t->flags & (AST_TF_CONST | AST_TF_VOLATILE | AST_TF_RESTRICT
+                    | AST_TF_ATOMIC);
+    if (t->kind == AT_ARRAY) {
+        /* `T a[N]` -> `T *`：元素自己的限定符**留着**（`const int a[3]` 退化成
+         * `const int *`，不是 `int *`——只有顶层限定符才被左值转换丢掉）。 */
+        if (!sc)
+            return 0;
+        *sc = *t;
+        sc->kind = AT_PTR;
+        sc->elem = t->elem;
+        sc->flags = 0;
+        sc->size = 8;
+        sc->has_len = 0;
+        sc->n_elem = -1;
+        return sc;
+    }
+    if (t->kind == AT_FUNC) {
+        /* 函数指示符 -> 函数指针（generic_array_decay 的 `target_fn` 那条） */
+        if (!sc)
+            return 0;
+        *sc = *t;
+        sc->kind = AT_PTR;
+        sc->elem = t;
+        sc->flags = 0;
+        sc->size = 8;
+        return sc;
+    }
+    if (!q)
+        return t;
+    if (!sc)
+        return 0;
+    *sc = *t;
+    sc->flags = t->flags & ~q;
+    return sc;
+}
+
+/* `_Generic` 控制表达式的「比较用类型」（已经过左值转换）。两条来源：
+ *
+ * 1. em_expr_type —— 具名变量/强转/成员/调用这些**登记过**的形状。但它不是通用
+ *    类型推导（只服务 tuple 成员、f-string 选 helper、接口/闭包判定），对字面量
+ *    直接返回 0：`_Generic(1, int: 5, default: 0)` 因此一度被判「类型未知」。
+ * 2. 字面量/取址现推 —— 在这里补，且**只借调用方给的两格栈上 scratch**（sc 放
+ *    转换结果、sc2 放需要被子引用的合成节点：函数类型、char 元素类型）。EmitC 没有
+ *    builder/arena，也不许占用 em_tof_slot 那个 32 格的池（那是 typeof 缓存的预算，
+ *    一次 _Generic 比较要问好几次类型，会把池吃穿）。
+ *
+ * 函数指示符单独一条：名字表里函数名登记的是**返回类型**（em_func_reg 供调用点
+ * 推返回值），而 `_Generic(target_fn, int (*)(void): target_fn)` 要的是函数类型
+ * 本身，所以按 em_typeof_expr 同一口径从 AD_FUNC 拼 AT_FUNC，再退化成 AT_PTR
+ * （generic_array_decay.c:54 那条）。 */
+static AstType *em_generic_ctrl(EmitC *self, AstExpr *e, AstType *sc, AstType *sc2)
+{
+    AstType *t = 0;
+    AstDecl *fd = 0;
+
+    if (!self || !e || !sc || !sc2)
+        return 0;
+    /* 函数指示符**先判**（与 em_typeof_expr 同一顺序）：名字表里函数名登记的是
+     * 返回类型（em_func_reg 的 em_name_add 供调用点推返回值），所以
+     * `_Generic(target_fn, int (*)(void): target_fn)` 若先走 em_expr_type 会拿到
+     * `int`，两个分支都对不上——这正是 generic_array_decay.c:54 的病根。 */
+    if (e->kind == AE_IDENT)
+        fd = em_func_decl_of(self, e->name);
+    if (fd && fd->kind == AD_FUNC) {
+        sc2->kind = AT_FUNC;
+        sc2->flags = fd->flags & AST_TF_VARIADIC;
+        sc2->size = -1;
+        sc2->name = e->name;
+        sc2->ret = fd->type;
+        sc2->params = fd->params;
+        sc2->params_tail = fd->params_tail;
+        return em_lvalue_conv(sc2, sc);
+    }
+    /* 取址必须排在 em_expr_type **前面**（复验缺陷 1）。em_expr_type 对 AE_UNARY
+     * 是透明的（emitc.c6:2070-2077 直接 `return t`，返回的是**被指类型**），所以
+     * 先走它会把 `&a` 拿成 `int`：`_Generic(&a, int *: "pi", default: ...)` 两条
+     * 关联都判不相交 → 静默落到 default，rc=0 无诊断（比响亮失败更危险，因为它
+     * 是**选错支**）。`&arr` 更糟：拿到 AT_ARRAY 之后还要被 em_lvalue_conv 退化，
+     * `int (*)[4]` 变成 `int *`（复验 r6，native 取 `int (*)[4]:` 支）。
+     * 两条都不许退化——`&x` 已经是右值，左值转换对它是恒等映射。 */
+    if (e->kind == AE_UNARY && e->op == AST_OP_ADDR && e->a) {
+        AstExpr *op = e->a;
+        AstDecl *ofd = 0;
+
+        if (op->kind == AE_IDENT)
+            ofd = em_func_decl_of(self, op->name);
+        if (ofd && ofd->kind == AD_FUNC) {
+            /* `&f` 与 `f` 同型（6.5.3.2p4：结果是「指向该函数的指针」） */
+            sc2->kind = AT_FUNC;
+            sc2->flags = ofd->flags & AST_TF_VARIADIC;
+            sc2->size = -1;
+            sc2->name = op->name;
+            sc2->ret = ofd->type;
+            sc2->params = ofd->params;
+            sc2->params_tail = ofd->params_tail;
+            sc->kind = AT_PTR;
+            sc->flags = 0;
+            sc->size = 8;
+            sc->elem = sc2;
+            return sc;
+        }
+        t = em_expr_type(self, op);
+        if (!t)
+            return 0;
+        sc->kind = AT_PTR;
+        sc->flags = 0;
+        sc->size = 8;
+        sc->has_len = 0;
+        sc->n_elem = -1;
+        sc->elem = t;
+        return sc;
+    }
+    t = em_expr_type(self, e);
+    if (t)
+        return em_lvalue_conv(t, sc);
+    switch (e->kind) {
+    case AE_INT:
+        sc->kind = AT_INT;
+        sc->bits = e->bits > 0 ? e->bits : 32;
+        sc->flags = e->flags & AST_TF_UNSIGNED;
+        sc->size = sc->bits / 8;
+        return sc;
+    case AE_CHAR:
+        sc->kind = AT_CHAR;
+        sc->flags = e->flags & AST_TF_UNSIGNED;
+        sc->bits = 8;
+        sc->size = 1;
+        return sc;
+    case AE_FLOAT:
+        sc->kind = AT_FLOAT;
+        sc->bits = e->bits > 0 ? e->bits : 64;
+        sc->flags = 0;
+        sc->size = sc->bits / 8;
+        return sc;
+    case AE_STR:
+        /* 字符串字面量在 C99 是 `char[N]`，左值转换后是 `char *`（直接给退化形） */
+        sc2->kind = AT_CHAR;
+        sc2->flags = 0;
+        sc2->bits = 8;
+        sc2->size = 1;
+        sc->kind = AT_PTR;
+        sc->flags = 0;
+        sc->size = 8;
+        sc->elem = sc2;
+        return sc;
+    case AE_SIZEOF:
+    case AE_ALIGNOF:
+        /* sizeof/alignof 的结果是 size_t；本项目口径 = `unsigned long`（64 位无符） */
+        sc->kind = AT_INT;
+        sc->bits = 64;
+        sc->flags = AST_TF_UNSIGNED;
+        sc->size = 8;
+        return sc;
+    default:
+        return 0;
+    }
+}
+
+/* `_Generic` 关联类型匹配的递归体：**只做结构比较，不再退化**。
+ * 退化只能在最外层做一次（C11 6.5.1.1p1：数组/函数类型名调整成指针，调整的是
+ * 「关联表里的那个类型名」本身）。若在递归里也调 em_lvalue_conv，比 AT_FUNC 时
+ * 两边会先各自变成「指向函数类型的指针」再往下比 elem，而 elem 又是 AT_FUNC，
+ * 于是无限递归把栈打爆——实测段错误就是这个来源。
+ * 不复用 em_type_same：那是 slice 定义去重的结构比较，顶层限定符与不完整数组的
+ * 账要另算，混在一起会把去重那侧的判定改绿/改红。 */
+/* 顶层限定符集合（CONST/VOLATILE/RESTRICT/ATOMIC） */
+static int em_type_quals(AstType *t)
+{
+    if (!t)
+        return 0;
+    return t->flags & (AST_TF_CONST | AST_TF_VOLATILE | AST_TF_RESTRICT
+                       | AST_TF_ATOMIC);
+}
+
+/* typedef 名解到底：`typedef int myint;` 的 myint **就是** int（6.5.1.1p2 按兼容
+ * 类型匹配）。复验 r8：控制变量声明成 myint、关联写 `int:` 时 gcc 命中
+ * `int:` 支，而按名字比会落空到 default —— 又是一次静默选错支。带 tag 的 AT_NAMED
+ * （`struct P`）不是 typedef，不许解（否则 `struct P` 会与同名 typedef 混起来）；
+ * 最多 8 层，防自引用。 */
+static AstType *em_gen_resolve(EmitC *self, AstType *t)
+{
+    int g = 0;
+
+    while (t && t->kind == AT_NAMED && t->tag_kind == AST_TAG_NONE && g < 8) {
+        AstType *u = em_typedef_find(self, t->name);
+
+        if (!u || u == t)
+            break;
+        t = u;
+        g++;
+    }
+    return t;
+}
+
+/* 关联表那一侧的调整：**只做数组/函数退化，不剥顶层限定符**。
+ * C11 6.5.1.1 的剥限定符只发生在控制表达式那一侧（左值转换）；关联类型名按书写
+ * 保留。复验 r5：控制是 `const int` 变量、关联表同时写 `const int:` 与 `int:` 时 gcc 选
+ * `int:`（控制侧转成 int 之后与 `const int` 不同型），两边都剥会把先写的那支判成
+ * 命中——限定符顺序决定选支，属于静默错。 */
+static AstType *em_assoc_conv(AstType *t, AstType *sc)
+{
+    if (!t)
+        return 0;
+    if (t->kind == AT_ARRAY || t->kind == AT_FUNC)
+        return em_lvalue_conv(t, sc);
+    return t;
+}
+
+static int em_gen_cmp(EmitC *self, AstType *a, AstType *b)
+{
+    AstParam *pa = 0;
+    AstParam *pb = 0;
+
+    if (a == b)
+        return 1;
+    if (!a || !b)
+        return 0;
+    a = em_gen_resolve(self, a);
+    b = em_gen_resolve(self, b);
+    if (a == b)
+        return 1;
+    if (!a || !b)
+        return 0;
+    if (a->kind != b->kind)
+        return 0;
+    /* 限定符集合不同的类型**不兼容**（C11 6.2.7：指针的被指类型限定符不同就是
+     * 不同类型）。少了这条，`int *` 与 `const int *` 会被判成同一支，命中谁全看
+     * 关联表的书写顺序（复验 r3/c2 那组：gcc 稳定选 `const int *`）。
+     * 顶层那一层的差异已经在两侧各自的调整里处理掉了：控制侧剥、关联侧留。 */
+    if (em_type_quals(a) != em_type_quals(b))
+        return 0;
+    switch (a->kind) {
+    case AT_VOID:
+    case AT_BOOL:
+    case AT_CHAR:
+        return 1;
+    case AT_INT:
+        return a->bits == b->bits
+               && ((a->flags & AST_TF_UNSIGNED) == (b->flags & AST_TF_UNSIGNED));
+    case AT_FLOAT:
+        return a->bits == b->bits;
+    case AT_NAMED:
+        return a->tag_kind == b->tag_kind && em_str_eq(a->name, b->name);
+    case AT_ENUM:
+    case AT_STRUCT:
+    case AT_UNION:
+        /* 具名才可比；匿名内联定义（`struct { int i; }`）保守判不匹配 */
+        return a->name.s.len > 0 && em_str_eq(a->name, b->name);
+    case AT_PTR:
+    case AT_MANAGED:
+    case AT_WEAK:
+    case AT_OWN:
+    case AT_SHARED:
+    case AT_SLICE:
+        if (!a->elem || !b->elem)
+            return a->elem == b->elem;
+        return em_gen_cmp(self, a->elem, b->elem);
+    case AT_ARRAY:
+        if (!a->elem || !b->elem)
+            return 0;
+        if (!em_gen_cmp(self, a->elem, b->elem))
+            return 0;
+        /* 只有「两边都折出了常量长度且不相等」才算不同：`int []` 与 `int [4]`
+         * 兼容（gcc 对 `int (*)[]` 与 `int (*)[4]` 也是这么判的）。 */
+        if (a->has_len && b->has_len)
+            return a->n_elem == b->n_elem;
+        return 1;
+    case AT_FUNC:
+    case AT_CLOSURE:
+        if (a->ret || b->ret) {
+            if (!a->ret || !b->ret || !em_gen_cmp(self, a->ret, b->ret))
+                return 0;
+        }
+        pa = a->params;
+        pb = b->params;
+        while (pa && pb) {
+            if (!em_gen_cmp(self, pa->type, pb->type))
+                return 0;
+            pa = pa->next;
+            pb = pb->next;
+        }
+        if (pa || pb)
+            return 0;
+        return (a->flags & AST_TF_VARIADIC) == (b->flags & AST_TF_VARIADIC);
+    default:
+        return em_type_same(a, b);
+    }
+}
+
+/* `_Generic` 关联类型匹配：两边先各做一次左值转换（数组/函数退化 + 剥顶层限定符），
+ * 之后交给不退化的 em_gen_cmp 递归。退化用调用方栈上的两格 scratch，不新建节点、
+ * 不占 em_tof_slot 那个池。 */
+static int em_type_same_generic(EmitC *self, AstType *a, AstType *b)
+{
+    AstType sa = { 0 };
+    AstType sb = { 0 };
+    AstType *x = 0;
+    AstType *y = 0;
+
+    if (a == b)
+        return 1;
+    if (!self || !a || !b)
+        return 0;
+    x = em_lvalue_conv(a, &sa);
+    y = em_assoc_conv(b, &sb);
+    if (!x || !y)
+        return 0;
+    return em_gen_cmp(self, x, y);
+}
+
+/* 带顶层限定符的结构比较：em_type_same 整条不看 flags（slice 去重要的是「元素类型
+ * 相同就行」），而 ICE 折叠那侧要判「合成类型与被选中支的类型是不是同一个」——
+ * 差一个 const 就得把三目整条交回宿主，否则发出去的产物少了限定符，严格口径下
+ * 会踩 -Wdiscarded-qualifiers。 */
+static int em_type_same_quals(AstType *a, AstType *b)
+{
+    int qa = 0;
+    int qb = 0;
+
+    if (!em_type_same(a, b))
+        return 0;
+    if (!a || !b)
+        return 1;
+    qa = a->flags & (AST_TF_CONST | AST_TF_VOLATILE | AST_TF_RESTRICT
+                     | AST_TF_ATOMIC);
+    qb = b->flags & (AST_TF_CONST | AST_TF_VOLATILE | AST_TF_RESTRICT
+                     | AST_TF_ATOMIC);
+    return qa == qb;
+}
+
+/* 整型常量折值（结构保守：折不动就返回 0，绝不猜）。两处要用：
+ * - `__builtin_choose_expr(C, x, y)` 的条件必须按整型常量判真假；
+ * - 空指针常量判定（「值为 0 的整型常量表达式」）。
+ * 与 parse.c6 ps_const_int 同一套算子表，但**不查符号表**：发射层看不到枚举常量，
+ * 少折几条只会让能折的写法走运行期分支（值一样），比误判成常量安全。 */
+static int em_cexpr_val(EmitC *self, AstExpr *e, i64 *out)
+{
+    AstType *st = 0;
+    i64 x = 0;
+    i64 y = 0;
+
+    if (!e || !out)
+        return 0;
+    switch (e->kind) {
+    case AE_INT:
+    case AE_CHAR:
+    case AE_BOOL:
+        *out = e->ival;
+        return 1;
+    case AE_SIZEOF:
+        /* `sizeof(T)` / `sizeof e` 折成数字：值直接取 AstType.size（ast.c6 的构造器
+         * 一路都填了：标量 bits/8、指针 8、数组 elem*n，见 ast.c6:798-977）。
+         * size<=0（聚合没算布局、柔性数组、不完整）就**折不动**，交回调用方记
+         * TODO，绝不猜。
+         * 复验缺陷 2：`__builtin_choose_expr(sizeof(long)==8, 11, 22)` 先前报的是
+         * "non-constant condition"——那是误导型诊断，它当然是常量表达式；旧后端
+         * 与源码都给 11，本批必须跟上。 */
+        st = e->type ? e->type : em_expr_type(self, e->a);
+        if (!st || st->size <= 0)
+            return 0;
+        *out = st->size;
+        return 1;
+    case AE_CALL:
+        /* `__builtin_constant_p(x)` 复用 em_expr 里那条**同一定值口径**（见
+         * emitc.c6:6653 的注释与 em_cexpr_const）：同一个表达式在 choose 条件里
+         * 和在产物文本里不能判成两样。它的真值本身随宿主优化等级变（实测
+         * gcc -O1/-O2 对 `int y=5;` 折 1、对未初始化变量折 0、对形参看内联与否），
+         * 所以这里不另立规则，只与发射期保持一致。
+         * AE_ALIGNOF **不折**：对齐值不等于 size，算错就是选错支。 */
+        if (e->a && e->a->kind == AE_IDENT && e->args && !e->args->next
+            && em_str_is(e->a->name, "__builtin_constant_p")) {
+            *out = em_cexpr_const(e->args);
+            return 1;
+        }
+        return 0;
+    case AE_CAST:
+        if (!e->type || e->type->kind == AT_FLOAT)
+            return 0;
+        return em_cexpr_val(self, e->a, out);
+    case AE_UNARY:
+        if (!em_cexpr_val(self, e->a, &x))
+            return 0;
+        if (e->op == AST_OP_NEG) {
+            *out = -x;
+            return 1;
+        }
+        if (e->op == AST_OP_POS || e->op == AST_OP_NONE) {
+            *out = x;
+            return 1;
+        }
+        if (e->op == AST_OP_NOT) {
+            *out = x == 0;
+            return 1;
+        }
+        if (e->op == AST_OP_BNOT) {
+            *out = ~x;
+            return 1;
+        }
+        return 0;
+    case AE_BINARY:
+        if (!em_cexpr_val(self, e->a, &x) || !em_cexpr_val(self, e->b, &y))
+            return 0;
+        switch (e->op) {
+        case AST_OP_ADD: *out = x + y; return 1;
+        case AST_OP_SUB: *out = x - y; return 1;
+        case AST_OP_MUL: *out = x * y; return 1;
+        case AST_OP_DIV: if (y == 0) return 0; *out = x / y; return 1;
+        case AST_OP_MOD: if (y == 0) return 0; *out = x % y; return 1;
+        case AST_OP_SHL: *out = x << (y & 63); return 1;
+        case AST_OP_SHR: *out = x >> (y & 63); return 1;
+        case AST_OP_BAND: *out = x & y; return 1;
+        case AST_OP_BOR: *out = x | y; return 1;
+        case AST_OP_BXOR: *out = x ^ y; return 1;
+        case AST_OP_LT: *out = x < y; return 1;
+        case AST_OP_GT: *out = x > y; return 1;
+        case AST_OP_LE: *out = x <= y; return 1;
+        case AST_OP_GE: *out = x >= y; return 1;
+        case AST_OP_EQ: *out = x == y; return 1;
+        case AST_OP_NE: *out = x != y; return 1;
+        case AST_OP_ANDAND: *out = (x != 0) && (y != 0); return 1;
+        case AST_OP_OROR: *out = (x != 0) || (y != 0); return 1;
+        default: return 0;
+        }
+    default:
+        return 0;
+    }
+}
+
+/* 空指针常量（C11 6.3.2.3p3）：值为 0 的整型常量表达式，或它强转到 `void *`。
+ * **`(long *)0` 不是**空指针常量——它是「有类型的空指针」，正是 6.5.15p6 要把
+ * 空指针常量规则排在最前面判的原因（ternary_npc 的第一条 `0 ? (long*)0 : (void*)0`
+ * 取 `long *`，不是 `void *`）。 */
+static int em_is_npc(EmitC *self, AstExpr *e)
+{
+    i64 v = 0;
+
+    if (!e)
+        return 0;
+    if (e->kind == AE_CAST && em_ptr_void(e->type))
+        return em_cexpr_val(self, e->a, &v) && v == 0;
+    return em_cexpr_val(self, e, &v) && v == 0;
+}
+
+/* 「指向数组的指针」折出的常量长度；不是这个形状、或数组不完整 -> -1 */
+static int em_ptr_arr_len(AstType *t)
+{
+    AstType *e = 0;
+
+    if (!t || t->kind != AT_PTR || !t->elem)
+        return -1;
+    e = t->elem;
+    if (e->kind != AT_ARRAY)
+        return -1;
+    return e->has_len ? (int)e->n_elem : -1;
+}
+
+/* 两个「指向数组的指针」的元素是否同类（不看长度：补全规则只看元素类型） */
+static int em_ptr_arr_same(EmitC *self, AstType *a, AstType *b)
+{
+    if (!a || !b || !a->elem || !b->elem)
+        return 0;
+    if (a->elem->kind != AT_ARRAY || b->elem->kind != AT_ARRAY)
+        return 0;
+    return em_type_same_generic(self, a->elem->elem, b->elem->elem);
+}
+
+/* C11 6.5.15p6 的条件表达式类型合成。is_constexpr 那次只补了**发射文本**分支
+ * （em_expr 里的 in_ice 特判），类型推导这边 `em_expr_type` 一直在裸取 b 支，
+ * `_Generic(0 ? (long*)0 : (void*)0, long *: 1, ...)` 因此对不上分支——本函数
+ * 同时供两处（em_expr_type 的 AE_COND、em_expr 的 in_ice 折叠判定）。规则顺序：
+ *   ① 空指针常量先判：一支 npc、另一支具型指针 -> 取**具型**那支；
+ *   ② 指向不完整数组的指针向完整的补全：`int(*)[]` : `int(*)[4]` -> `int(*)[4]`；
+ *   ③ 一支 `void *`、一支对象指针 -> 取 `void *` 那支；
+ *   ④ 兜底取 b 支——与改造前逐字节一致，锁住旧行为（合成不出来时不许改口径）。
+ * GNU `a ?: b`（中间操作数省略）取条件支，与 ps_expr_type 那条注释一致。 */
+static AstType *em_cond_type(EmitC *self, AstExpr *e)
+{
+    AstType *bt = 0;
+    AstType *ct = 0;
+    int bn = 0;
+    int cn = 0;
+
+    if (!self || !e || e->kind != AE_COND)
+        return 0;
+    if (!e->b)
+        return em_expr_type(self, e->a);
+    bt = em_expr_type(self, e->b);
+    ct = em_expr_type(self, e->c);
+    if (!bt)
+        return ct;
+    if (!ct)
+        return bt;
+    bn = em_is_npc(self, e->b);
+    cn = em_is_npc(self, e->c);
+    if (bt->kind == AT_PTR && ct->kind == AT_PTR) {
+        if (bn && !cn)
+            return ct;
+        if (cn && !bn)
+            return bt;
+        if (!bn && !cn) {
+            if (em_ptr_void(bt) && em_ptr_typed(ct))
+                return bt;
+            if (em_ptr_void(ct) && em_ptr_typed(bt))
+                return ct;
+            /* ② 补全：一支指向不完整数组、另一支指向同类完整数组 -> 取完整的 */
+            if (em_ptr_arr_len(bt) < 0 && em_ptr_arr_len(ct) >= 0
+                && em_ptr_arr_same(self, bt, ct))
+                return ct;
+            if (em_ptr_arr_len(ct) < 0 && em_ptr_arr_len(bt) >= 0
+                && em_ptr_arr_same(self, bt, ct))
+                return bt;
+        }
+    }
+    return bt;
+}
+
+/* `_Generic` / `__builtin_choose_expr` 选支。**不记账**：em_expr_type 推类型时也要
+ * 用它，而一次发射会走扫描趟 + 两趟发射，TODO 只能在真发文本的那一处记一次。 */
+static int em_generic_pick(EmitC *self, AstExpr *e, AstExpr **out)
+{
+    AstType sc = { 0 };
+    AstType sc2 = { 0 };
+    AstType *ct = 0;
+    AstGenArg *g = 0;
+    AstGenArg *def = 0;
+    AstExpr *sel = 0;
+    int hits = 0;
+    i64 v = 0;
+
+    if (out)
+        *out = 0;
+    if (!self || !e || e->kind != AE_GENERIC || !out)
+        return EM_GOK_TYPE;
+    if (e->flags & AST_GEF_CHOOSE) {
+        /* choose_expr：条件按整型常量判，第 1 条=真支、第 2 条=假支 */
+        if (!em_cexpr_val(self, e->a, &v))
+            return EM_GOK_TYPE;
+        g = v != 0 ? e->gens : (e->gens ? e->gens->next : 0);
+        if (!g || !g->expr)
+            return EM_GOK_TYPE;
+        *out = g->expr;
+        return EM_GOK;
+    }
+    /* C11 6.5.1.1p2：控制表达式经过左值转换之后才取类型（数组退化、函数退化、
+     * 剥顶层限定符）；取址、字面量、函数指示符这三类 em_expr_type 给不出可用答案
+     * 的形状由 em_generic_ctrl 自己现推（顺序见那里的注释：取址必须排第一，
+     * 因为 em_expr_type 对 AE_UNARY 是透明的）。 */
+    ct = em_generic_ctrl(self, e->a, &sc, &sc2);
+    if (!ct)
+        return EM_GOK_TYPE;
+    /* 关联表**全扫**数命中条数，不能第一条命中就返回：两条兼容的关联类型在
+     * C11 6.5.1.1p2 是约束违例（gcc: `_Generic specifies two compatible types'，
+     * 复验 d3），产物到了宿主那边一定编不过 —— 宿主口径带 -Werror，所以这里
+     * 交回 EM_GOK_AMBIG 记一条显式 TODO，而不是按书写顺序静默挑一支。 */
+    for (g = e->gens; g; g = g->next) {
+        if (!g->is_type) {
+            if (!def)
+                def = g;          /* default 只兜底，不算匹配 */
+            continue;
+        }
+        if (em_type_same_generic(self, ct, g->type)) {
+            hits++;
+            if (!sel)
+                sel = g->expr;
+        }
+    }
+    if (hits > 1)
+        return EM_GOK_AMBIG;
+    if (hits == 1) {
+        if (!sel)
+            return EM_GOK_TYPE;
+        *out = sel;
+        return EM_GOK;
+    }
+    if (def && def->expr) {
+        *out = def->expr;
+        return EM_GOK;
+    }
+    return def ? EM_GOK_TYPE : EM_GOK_NOMATCH;
 }
 
 /* 表达式若求值为结构体（值或指针），返回其结构名并置 *is_ptr；否则空名 */
@@ -2458,9 +3099,36 @@ static void em_gen_request(EmitC *self, AstType *t)
     self->gen_args = olda;
 }
 
+/* 收集一条表达式里出现的所有标识符名（给 EmitC.ge_dead 用）。
+ * 只走表达式树本身，不进 AE_FN_LIT 的函数体（体是语句，且闭包字面量出现在
+ * `_Generic` 控制式里不是这批支持的形态）。 */
+static void em_ge_walk(EmitC *self, AstExpr *e)
+{
+    AstExpr *x = 0;
+
+    if (!self || !e)
+        return;
+    if (e->kind == AE_IDENT) {
+        if (e->name.s.len > 0)
+            em_name_set_add(self->ge_dead, &self->n_ge_dead, e->name);
+        return;
+    }
+    if (e->kind == AE_CALL) {
+        em_ge_walk(self, e->a);
+        for (x = e->args; x; x = x->next)
+            em_ge_walk(self, x);
+        return;
+    }
+    em_ge_walk(self, e->a);
+    em_ge_walk(self, e->b);
+    em_ge_walk(self, e->c);
+    em_ge_walk(self, e->args);
+}
+
 static void em_scan_expr(EmitC *self, AstExpr *e)
 {
     AstFStrPart *p = 0;
+    AstGenArg *g = 0;
 
     if (!self || !e)
         return;
@@ -2507,6 +3175,17 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
     }
     for (p = e->parts; p; p = p->next)
         em_scan_expr(self, p->expr);
+    /* AE_GENERIC 的关联表**全扫**（含未被选中的支）：扫描趟跑在名字表建齐之前，
+     * 这时 em_generic_pick 不一定定得出支；而漏扫的代价是「某支里引用的外来符号
+     * 拿不到声明 → 产物引用未定义符号」，多扫的代价只是几条用不上的声明。 */
+    if (e->kind == AE_GENERIC) {
+        em_ge_walk(self, e->a);      /* 控制表达式：只求类型、不求值 */
+        for (g = e->gens; g; g = g->next) {
+            em_scan_type(self, g->type);
+            em_scan_expr(self, g->expr);
+            em_ge_walk(self, g->expr);   /* 选中支扫描期还定不出，全支一起记 */
+        }
+    }
 }
 
 static void em_scan_stmt(EmitC *self, AstStmt *s)
@@ -6291,25 +6970,26 @@ static void em_expr(EmitC *self, AstExpr *e)
          * 常带函数调用；照原样发出去，宿主编译器会因为那个调用把整个
          * 维度判成非常量（数组变成 file-scope VLA，直接编译不过）。
          * 折叠与 GCC/native 的**求值**结果一致，但**类型**不总是一致：
-         * C99 6.5.15 规定一支是空指针常量、另一支是具型指针时，条件
+         * C99/C11 6.5.15 规定一支是空指针常量、另一支是具型指针时，条件
          * 表达式的类型取具型指针那支——内核 `__is_constexpr(x)` 正是靠
          * `sizeof(*(8 ? (void *)((long)x * 0l) : (int *)8))` 里这个类型合成
          * 区分编译期常量与运行期值。折成 `void *` 那一支后宿主算的是
          * `sizeof(*(void *))`（GCC 给 1），常量支被判成假 → 维度从 4 变 9
          * （tests/c/is_constexpr.c，native rc=42 / 发射 rc=9 那条值不符）。
-         * 所以：被选中支是 `void *`、另一支是具型指针，且**两支都是发射期
-         * 可判常量**时，照原样发整个三目——两支都常量化，宿主编译器照样把
-         * 它当 ICE（不会退化成 VLA），空指针常量的类型合成交回给它做。
-         * 被选中支不是常量形状（带调用/变量）时它必然不是空指针常量，
-         * 结果类型本来就是 `void *`，折叠依旧成立。 */
+         * 所以：**合成类型 ≠ 被选中支类型**（判定走 em_cond_type，与
+         * em_expr_type 同一份 6.5.15p6 口径——这条分支当年只补了发射文本，
+         * 类型推导那侧漏了）且**两支都是发射期可判常量**时，照原样发整个
+         * 三目——两支都常量化，宿主编译器照样把它当 ICE（不会退化成 VLA），
+         * 空指针常量的类型合成交回给它做。合成类型与选中支一致（含非常量
+         * 形状的 `void *` 兜底）时折叠依旧成立。 */
         if (self->in_ice && e->a
             && (e->a->kind == AE_INT || e->a->kind == AE_CHAR || e->a->kind == AE_BOOL)) {
             AstExpr *sel = e->a->ival != 0 ? e->b : e->c;
             AstExpr *oth = e->a->ival != 0 ? e->c : e->b;
+            AstType *mt = em_cond_type(self, e);
             AstType *st = em_expr_type(self, sel);
-            AstType *ot = em_expr_type(self, oth);
 
-            if (sel && oth && em_ptr_void(st) && em_ptr_typed(ot)
+            if (sel && oth && mt && st && !em_type_same_quals(mt, st)
                 && em_cexpr_const(sel) && em_cexpr_const(oth)) {
                 em_sub(self, e->a, EP_OROR);
                 em_str(self, " ? ");
@@ -6400,6 +7080,34 @@ static void em_expr(EmitC *self, AstExpr *e)
         }
         em_ch(self, ')');
         return;
+    case AE_GENERIC: {
+        /* 只发**选中的那一支**的表达式，外壳一个字节都不落（红线：产物里出现
+         * `_Generic(` 会被 `cc -std=c99 -pedantic` 判不支持）。未选中的支不发射、
+         * 不扫描、不提升——C11 6.5.1.1 只求值控制表达式与被选中的支。 */
+        AstExpr *sel = 0;
+        int gok = em_generic_pick(self, e, &sel);
+
+        if (gok == EM_GOK) {
+            /* 支是 assignment-expression：按 EP_UNARY 交给 em_sub，逗号/赋值/
+             * 条件这些弱于后缀的支会自己带上括号，其余保持最小括号 */
+            em_sub(self, sel, EP_UNARY);
+            return;
+        }
+        if (gok == EM_GOK_NOMATCH) {
+            em_todo(self, "_Generic has no matching association", e->line);
+        } else if (gok == EM_GOK_AMBIG) {
+            em_todo(self, "ambiguous _Generic association", e->line);
+        } else if (e->flags & AST_GEF_CHOOSE) {
+            /* 措辞要准：**折不动 != 源码写得非常量**。`sizeof(long)==8` 这类
+             * 之前也被报成 "non-constant condition"，那是误导型诊断。 */
+            em_todo(self, "__builtin_choose_expr condition not foldable by emitc",
+                    e->line);
+        } else {
+            em_todo(self, "_Generic controlling type unknown", e->line);
+        }
+        em_str(self, " 0");
+        return;
+    }
     case AE_COMPOUND_LIT:
         em_ch(self, '(');
         em_type_name(self, e->type);
@@ -6991,6 +7699,8 @@ static void em_var_decl(EmitC *self, AstDecl *d)
     em_layout_attrs(self, (d->flags & AST_DF_PACKED) != 0, d->align);
     em_type_decl(self, d->type, d->name);
     em_pfx_leave(self, pfx_keep);
+    if (d->name.s.len > 0 && em_name_in(self->ge_dead, self->n_ge_dead, d->name))
+        em_str(self, " __attribute__((unused))");
     if (d->type && d->type->kind == AT_SLICE && d->init) {
         /* int[:] s = a;  —— 数组退化为切片（init 是数组名的 AE_IDENT） */
         i64 an = -1;
@@ -7877,6 +8587,18 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
         }
         if (em_has_try(e->a))
             em_hoist_walk(self, e->a);
+        return;
+    }
+    if (e->kind == AE_GENERIC) {
+        /* 控制表达式一定求值；关联支只有**被选中的那条**会进产物。未选中的支
+         * 连同里面的 try/catch 一起被丢掉——不许给它提升临时量（那会在产物里
+         * 留一段永远用不上的语句），也不必记账。 */
+        AstExpr *sel = 0;
+
+        if (em_has_try(e->a))
+            em_hoist_walk(self, e->a);
+        if (em_generic_pick(self, e, &sel) == EM_GOK && sel && em_has_try(sel))
+            em_hoist_walk(self, sel);
         return;
     }
     if (e->kind == AE_COMMA) {

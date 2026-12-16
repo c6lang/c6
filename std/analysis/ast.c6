@@ -172,6 +172,21 @@ enum AstExprKind {
     AE_FN_LIT,               /* type=返回类型、params、body */
     AE_TUPLE_LIT,            /* args */
     AE_STMT_EXPR,            /* ({ body }) */
+    /* C11 `_Generic(控制表达式, 关联表)` 与 GNU `__builtin_choose_expr`：
+     * 控制表达式在 a、关联表在 gens（复用 AT_GENERIC 的 AstGenArg，不造平行结构）。
+     * 发射层只发**选中的那一支**，外壳在产物里必须消失——留着 `_Generic(` 会被
+     * `cc -std=c99 -pedantic` 判成「ISO C99 does not support '_Generic'」。
+     * 见 emitc.c6 的 em_lvalue_conv / em_type_same_generic / em_generic_pick。
+     * 追加在枚举**末尾**：现有各 kind 的数值一个都不动。 */
+    AE_GENERIC,              /* a=控制表达式、gens=关联表；flags 含 AST_GEF_CHOOSE 时是 choose_expr */
+};
+
+/* AE_GENERIC 写在 AstExpr.flags 上的位（与 AST_TF_* 无关——那些是 AstType.flags） */
+enum AstGenericFlag {
+    /* 1=GNU `__builtin_choose_expr(c, x, y)`：条件按**整型常量**判真假，关联表是
+     * 两条候选支（gens 第 1 条=真支、第 2 条=假支），不是类型匹配。与 `_Generic`
+     * 共用节点：两者的发射动作完全一样（折成一支），差别只在「怎么选那一支」。 */
+    AST_GEF_CHOOSE = 1,
 };
 
 enum AstOp {
@@ -396,6 +411,11 @@ struct AstExpr {
     AstExpr *c;              /* hi / 假分支 */
     AstExpr *args;           /* 实参 / 初始化元素 / 元组元素链 */
     AstExpr *args_tail;
+    AstGenArg *gens;         /* AE_GENERIC 的关联表链（复用 AT_GENERIC 的 AstGenArg）：
+                              * is_type=1 -> `类型: 表达式` 分支；is_type=0 -> `default:` 分支
+                              * （type 留空、expr 是值）。AST_GEF_CHOOSE 时是候选支：
+                              * 第 1 条=真支、第 2 条=假支，都走 expr。 */
+    AstGenArg *gens_tail;
     AstExpr *next;           /* 兄弟链 */
     AstStmt *body;           /* 函数字面量体 / catch 处理块 / 语句表达式 */
     AstParam *params;        /* 函数字面量形参链 */
@@ -1157,6 +1177,25 @@ AstExpr *e_cond(AstBuilder *self, AstExpr *cond, AstExpr *th, AstExpr *el)
     e->a = cond;
     e->b = th;
     e->c = el;
+    return e;
+}
+
+/* `_Generic` / `__builtin_choose_expr` 节点。关联表**复用**泛型实参的 AstGenArg：
+ * `_Generic` 的一条 `T: v` 与 `Vect@T` 的一条类型实参形状相同（type + 一个值），
+ * 再造一个 AstGenericArm 只会多一套要同步维护的链表样板（generic_add_arg 那类）。
+ * 约定（emitc.c6 em_generic_pick 按此读）：
+ *   is_type=1 -> 类型分支（type 是关联类型、expr 是该分支的值）
+ *   is_type=0 -> `default:` 分支（type 为空、expr 是值）
+ *   flags 含 AST_GEF_CHOOSE -> 候选支按位置取（1=真支、2=假支），与类型无关 */
+AstExpr *e_generic(AstBuilder *self, AstExpr *controlling, AstGenArg *args)
+{
+    AstExpr *e = expr_new(self, AE_GENERIC);
+
+    if (!e)
+        return 0;
+    e->a = controlling;
+    e->gens = args;
+    e->gens_tail = gen_arg_last(args);
     return e;
 }
 
@@ -1997,6 +2036,7 @@ const char *ast_expr_kind_name(int kind)
     case AE_FN_LIT: return "AE_FN_LIT";
     case AE_TUPLE_LIT: return "AE_TUPLE_LIT";
     case AE_STMT_EXPR: return "AE_STMT_EXPR";
+    case AE_GENERIC: return "AE_GENERIC";
     default: return "?";
     }
 }
@@ -2454,6 +2494,8 @@ static void du_expr_list(AstDump *d, AstExpr *e, int depth)
 
 static void du_expr(AstDump *d, AstExpr *e, int depth)
 {
+    AstGenArg *g = 0;
+
     if (!e) {
         dw_s(d, "_");
         return;
@@ -2566,6 +2608,27 @@ static void du_expr(AstDump *d, AstExpr *e, int depth)
         du_expr(d, e->b, depth + 1);
         dw_sp(d);
         du_expr(d, e->c, depth + 1);
+        dw_end(d);
+        return;
+    case AE_GENERIC:
+        /* 头名区分两种入口：`generic` = C11 _Generic（按类型匹配），
+         * `choose` = GNU __builtin_choose_expr（按整型常量选支）。
+         * 关联表按 AstGenArg 原样打：type 分支打 (type <T> <v>)，
+         * default 分支与 choose 候选支打 (value <v>)。 */
+        dw_head(d, (e->flags & AST_GEF_CHOOSE) ? "choose" : "generic");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        for (g = e->gens; g; g = g->next) {
+            dw_sp(d);
+            dw_head(d, g->is_type ? "type" : "value");
+            if (g->is_type) {
+                dw_sp(d);
+                du_type(d, g->type, depth + 1);
+            }
+            dw_sp(d);
+            du_expr(d, g->expr, depth + 1);
+            dw_end(d);
+        }
         dw_end(d);
         return;
     case AE_COMMA:
