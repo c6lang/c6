@@ -100,3 +100,11 @@ typedef int64_t i64;
  * （bump 池替身），只是重新 #define 一轮别名，替身本体不复制第二份。
  * parse/emitc 整体搬完后连本行带 src/stdpp.c6 一起摘。 */
 #include "stdpp.c6"
+/* B1 移植：std/analysis/parse —— 语法解析 + 语义层的桥（宿主 C 口径，含移植期脚手架
+ * --parse-dump）。同样只追加到块尾（这张清单是共享文件，块尾冲突面最小），所以
+ * main.c6 在它前面，那边给 std_parse_dump 留了一条 static 原型。必须排在
+ * stdlex.c6（词法器、LxSlice/LxStr、str_is/str_eq、TK_* 别名）与 stdast.c6
+ * （StdArena/stdx_arena_alloc、14 个 Ast* typedef）与 stdpp.c6 之后：本桥只重新
+ * #define 一轮别名，替身本体不复制第二份。emitc 搬完后连本行带 src/stdparse.c6
+ * 一起摘。 */
+#include "stdparse.c6"
