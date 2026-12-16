@@ -471,6 +471,14 @@ struct AstDecl {
     AstGenParam *gparams_tail;
     AstMacroParam *mparams;
     AstMacroParam *mparams_tail;
+    /* 批次 C-C（parity 批次 14）：`__attribute__((cleanup(fn)))` 的清理函数名
+     * （源码拼写，空=没有）。**只新增字段**：`kind`/`flags` 的取值、既有字段的
+     * 顺序与偏移一个都没动，`ab_new` 把整个节点 memset 清零，所以所有旧构造点
+     * 天然拿到空串。记在声明符自己的 AstDecl 上，正是为了区分两种写法：属性挂在
+     * 说明符上（`__attribute__((cleanup(f))) int a = 1, b = 2;`）时 parse.c6 把
+     * 同一份名字复制给这条声明的**每个** AD_VAR；挂在声明符自己身上
+     * （`char *p __attribute__((cleanup(f))) = x;`）时只有那一个非空。 */
+    Str cleanup;
 };
 
 /* ---- 文件 / 程序级 ---- */

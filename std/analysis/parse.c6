@@ -362,6 +362,13 @@ struct Parser {
     Func *curfunc;           /* 正在解析体的函数（软关键字查局部名） */
     int attr_packed;         /* 当前类型说明符前捕获到的 packed 属性 */
     int attr_aligned;        /* 当前类型说明符前捕获到的 aligned(N) */
+    /* 批次 C-C：`__attribute__((cleanup(fn)))` 的清理函数名（说明符侧槽位）。
+     * 两个写入点（ps_stmt 的语句开头、ps_typespec_raw 的说明符位置）都只在
+     * `cleanup_arm` 为真时回填，未武装的位置照旧走 ps_cleanup_note 的报错分支；
+     * 读取点是 ps_decl_stmt，它认领会立刻清空，所以这个字段从不超过一条声明
+     * 的寿命——初值 0（Parser 由 arena 清零 + ps_program 现场构造）。 */
+    Str cleanup_spec;
+    int cleanup_arm;         /* 1=当前正在解析一条对象声明的说明符 */
     Str *macnames;           /* 内部：本文件 `#define` 出的宏名（见 ps_is_macro_name） */
     int *machead;            /* 内部：宏名哈希桶（存下标 + 1；0 = 空） */
     int *maclink;            /* 内部：同桶链 */
@@ -412,7 +419,7 @@ static AstExpr *ps_comma_expr(Parser *self);
 static AstType *ps_typespec(Parser *self);
 static AstType *ps_post_type(Parser *self, AstType *t);
 static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
-                    AstParam **params);
+                    AstParam **params, Str *cleanup);
 static AstStmt *ps_stmt(Parser *self);
 static AstStmt *ps_block(Parser *self);
 static void ps_resync(Parser *self);
@@ -420,7 +427,8 @@ static void ps_skip_braces(Parser *self);
 static void ps_skip_parens(Parser *self);
 static int ps_is_typename(Parser *self);
 static void ps_skip_attrs(Parser *self);
-static void ps_skip_attrs_ex(Parser *self, int *packed, int *aligned);
+static void ps_skip_attrs_ex(Parser *self, int *packed, int *aligned,
+                             Str *cleanup);
 static int ps_skip_pragma(Parser *self);
 static int ps_const_int(Program *p, AstExpr *n, i64 *out);
 static Type *ps_expr_type(Program *p, AstExpr *n);
@@ -1841,9 +1849,40 @@ static void ps_attr_aligned_val(Parser *self, int *aligned)
         *aligned = n;
 }
 
+/* 把刚认下的 `cleanup(fn)` 交出去。`slot` 是调用点的槽位，0 = 这个语法位置还没接。
+ * 三条下场，没有一条是静默的（批次 C-C）：
+ *   1) 有槽位 → 回填函数名，发射层在作用域退出时生 `fn(&var);`；
+ *   2) 没槽位（参数 / 结构成员 / typedef / 文件作用域…）→ 报错，与旧口径相同；
+ *   3) 形状不对（括号里不是标识符）或同一条声明挂了两个 cleanup → 报错。
+ * `quiet > 0`（试解析探测）时**一律不填也不报错**：for-init 那段「属性前置探测」
+ * 要在认不出时整段退回，填了就会把不是声明的东西判成声明。 */
+static void ps_cleanup_note(Parser *self, Str *slot, Str fn)
+{
+    if (self->quiet > 0)
+        return;
+    if (fn.s.len <= 0) {
+        ps_err(self, "__attribute__((cleanup(fn)))：清理函数要是一个标识符");
+        return;
+    }
+    if (!slot) {
+        ps_err(self, "__attribute__((cleanup(fn)))：这个语法位置没有清理槽位"
+                     "（说明符 / 声明符 / for-init 三处已接到发射层，其余位置仍不支持）");
+        return;
+    }
+    if (slot->s.len > 0) {
+        ps_err(self, "同一条声明挂了两个 __attribute__((cleanup(fn)))："
+                     "gcc 会按逆序逐个调，AstDecl 只有一份槽位");
+        return;
+    }
+    *slot = fn;
+}
+
 /* 跳过 `__attribute__((...))` / `__declspec(...)`（可连续多个）；同时把
- * packed / aligned(N) 记到 `*packed` / `*aligned`（传 0 表示只跳过不关心） */
-static void ps_skip_attrs_ex(Parser *self, int *packed, int *aligned)
+ * packed / aligned(N) 记到 `*packed` / `*aligned`、把 cleanup(fn) 的函数名回填到
+ * `*cleanup`（传 0 表示这个位置没有槽位：packed/aligned 只跳过不关心，cleanup
+ * 则按 ps_cleanup_note 的规则报错，绝不悄悄丢掉一条清理） */
+static void ps_skip_attrs_ex(Parser *self, int *packed, int *aligned,
+                             Str *cleanup)
 {
     int guard = 0;
 
@@ -1877,16 +1916,33 @@ static void ps_skip_attrs_ex(Parser *self, int *packed, int *aligned)
                 ps_attr_aligned_val(self, aligned);
             } else if (ps_is_ident(self, "cleanup")
                        || ps_is_ident(self, "__cleanup__")) {
+                /* `cleanup(fn)`：摘出括号里那个标识符，括号里剩下的东西（多写
+                 * 的项、嵌套括号）与语法无关，按平衡括号吃到本属性收尾。 */
+                Str fn = ps_empty();
+
                 ps_adv(self);
-                if (ps_at(self, "("))
-                    ps_skip_parens(self);
-                /* 语法到此为止。属性的**语义**（离开作用域、break/goto 时调
-                 * fn(&var)，按声明逆序）是发射层的活；这里静默丢掉的话，产物
-                 * 只是少了清理调用，跟 native 行为不一致又没人报错，所以明确
-                 * 报错（试解析时 quiet>0，ps_err 自己不算错）。
-                 * tests/c/cleanup_attr.c 就是这条的边界表。 */
-                ps_err(self, "__attribute__((cleanup(fn)))：语法认得，"
-                             "但作用域退出调用要发射层补（emitc 需按声明逆序生 fn(&var)）");
+                if (ps_at(self, "(")) {
+                    int dep = 1;
+
+                    ps_adv(self);
+                    if (self->tok.kind == TK_IDENT) {
+                        fn = self->tok.text;
+                        ps_adv(self);
+                    }
+                    while (!(self->tok.kind == TK_EOF) && dep > 0) {
+                        if (ps_at(self, "("))
+                            dep++;
+                        else if (ps_at(self, ")")) {
+                            dep--;
+                            if (dep <= 0)
+                                break;      /* 收尾的 ')' 在循环外统一吃 */
+                        }
+                        ps_adv(self);
+                    }
+                    if (ps_at(self, ")"))
+                        ps_adv(self);
+                }
+                ps_cleanup_note(self, cleanup, fn);
             } else if (ps_at(self, "(")) {
                 ps_skip_parens(self);
             } else if (ps_at(self, ",")) {
@@ -1902,7 +1958,7 @@ static void ps_skip_attrs_ex(Parser *self, int *packed, int *aligned)
 
 static void ps_skip_attrs(Parser *self)
 {
-    ps_skip_attrs_ex(self, 0, 0);
+    ps_skip_attrs_ex(self, 0, 0, 0);
 }
 
 /* `_Pragma("...")`（C99 6.10.9）：整条吞掉，不进 AST。操作数常常不是字面量而
@@ -3960,10 +4016,18 @@ static void ps_struct_body(Parser *self, AstDecl *d, AstType *at, int is_union,
                            AstGenParam *gps)
 {
     AstGenParam *saveg = self->gparams;
+    int arm = 0;
     int guard = 0;
 
-    if (!ps_accept(self, "{"))
+    /* 批次 C-C：结构成员没有清理槽位。外层声明正在 armed 解析时钻进成员语法，
+     * 必须把武装摘掉——否则成员说明符上的 `cleanup(fn)` 会被记到外层那个变量
+     * 头上（静默错绑，比报错严重）；摘了之后该位置走 ps_cleanup_note 的报错分支。 */
+    arm = self->cleanup_arm;
+    self->cleanup_arm = 0;
+    if (!ps_accept(self, "{")) {
+        self->cleanup_arm = arm;
         return;
+    }
     self->gparams = gps;
     while (!(self->tok.kind == TK_EOF) && !ps_at(self, "}")) {
         int before_pos = self->lx.pos;
@@ -3998,12 +4062,12 @@ static void ps_struct_body(Parser *self, AstDecl *d, AstType *at, int is_union,
             int ap2 = 0;
             int aa2 = 0;
 
-            ps_skip_attrs_ex(self, &ap, &aa);
+            ps_skip_attrs_ex(self, &ap, &aa, 0);
             self->fallible_seen = mfall;
-            ps_decl(self, base, &mname, &mtype, &mparams);
+            ps_decl(self, base, &mname, &mtype, &mparams, 0);
             if (!mtype)
                 mtype = base;
-            ps_skip_attrs_ex(self, &ap2, &aa2);
+            ps_skip_attrs_ex(self, &ap2, &aa2, 0);
             if (ap2)
                 ap = 1;
             if (aa2 > aa)
@@ -4070,6 +4134,7 @@ static void ps_struct_body(Parser *self, AstDecl *d, AstType *at, int is_union,
     }
     ps_accept(self, "}");
     self->gparams = saveg;
+    self->cleanup_arm = arm;
 }
 
 static AstDecl *ps_struct_decl(Parser *self, int is_union, AstType **out_type)
@@ -4090,7 +4155,7 @@ static AstDecl *ps_struct_decl(Parser *self, int is_union, AstType **out_type)
     self->attr_packed = 0;
     self->attr_aligned = 0;
     ps_adv(self);                /* struct / union */
-    ps_skip_attrs_ex(self, &ap, &aa);
+    ps_skip_attrs_ex(self, &ap, &aa, 0);
     if (ap)
         packed = 1;
     if (aa > aligned)
@@ -4099,7 +4164,7 @@ static AstDecl *ps_struct_decl(Parser *self, int is_union, AstType **out_type)
         tag = self->tok.text;
         ps_adv(self);
     }
-    ps_skip_attrs_ex(self, &ap, &aa);
+    ps_skip_attrs_ex(self, &ap, &aa, 0);
     if (ap)
         packed = 1;
     if (aa > aligned)
@@ -4140,7 +4205,7 @@ static AstDecl *ps_struct_decl(Parser *self, int is_union, AstType **out_type)
         ps_struct_body(self, d, at, is_union, gps);
         ap = 0;
         aa = 0;
-        ps_skip_attrs_ex(self, &ap, &aa);
+        ps_skip_attrs_ex(self, &ap, &aa, 0);
         if (ap)
             packed = 1;
         if (aa > aligned)
@@ -4195,7 +4260,7 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
     self->attr_packed = 0;
     self->attr_aligned = 0;
     ps_adv(self);                /* struct / union */
-    ps_skip_attrs_ex(self, &ap, &aa);
+    ps_skip_attrs_ex(self, &ap, &aa, 0);
     if (ap)
         packed = 1;
     if (aa > aligned)
@@ -4204,7 +4269,7 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
         tag = self->tok.text;
         ps_adv(self);
     }
-    ps_skip_attrs_ex(self, &ap, &aa);
+    ps_skip_attrs_ex(self, &ap, &aa, 0);
     if (ap)
         packed = 1;
     if (aa > aligned)
@@ -4265,7 +4330,7 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
         ps_struct_body(self, tmp, at, is_union, gps);
         ap = 0;
         aa = 0;
-        ps_skip_attrs_ex(self, &ap, &aa);
+        ps_skip_attrs_ex(self, &ap, &aa, 0);
         if (ap)
             packed = 1;
         if (aa > aligned)
@@ -4512,7 +4577,8 @@ static AstType *ps_typespec_raw(Parser *self)
         int ap = 0;
         int aa = 0;
 
-        ps_skip_attrs_ex(self, &ap, &aa);
+        ps_skip_attrs_ex(self, &ap, &aa,
+                         self->cleanup_arm ? &self->cleanup_spec : 0);
         if (ap)
             self->attr_packed = 1;
         if (aa > self->attr_aligned)
@@ -4910,7 +4976,7 @@ static AstParam *ps_params(Parser *self, int *variadic)
         save_fall = self->fallible_seen;
         self->fallible_seen = 0;
         base = ps_typespec(self);
-        ps_decl(self, base, &pname, &ptype, &nestedp);
+        ps_decl(self, base, &pname, &ptype, &nestedp, 0);
         if (!ptype)
             ptype = base;
         ps_skip_attrs(self);
@@ -4934,10 +5000,15 @@ static AstParam *ps_params(Parser *self, int *variadic)
     return head;
 }
 
+/* 声明符后缀（`[]` / `()` / 切片）。`cleanup` 是**声明符自己**的清理槽位：
+ * `char *name __attribute__((cleanup(done_str))) = "x";` 的属性就吃在这里第一句
+ * （名字之后、后缀之前），以及 `int a[3] __attribute__((cleanup(f)));` 递归进去
+ * 之后的那一处。传 0 = 本调用点没有槽位（抽象声明符、括号声明符的组后后缀…），
+ * 该位置的 cleanup 属性照旧响亮报错。 */
 static AstType *ps_decl_suffix(Parser *self, AstType *t, AstParam **params,
-                               int *is_func)
+                               int *is_func, Str *cleanup)
 {
-    ps_skip_attrs(self);
+    ps_skip_attrs_ex(self, 0, 0, cleanup);
     if (ps_at(self, "[")) {
         int l = self->tok.line;
         int c = self->tok.col;
@@ -4975,14 +5046,14 @@ static AstType *ps_decl_suffix(Parser *self, AstType *t, AstParam **params,
                 sl->line = l;
                 sl->col = c;
             }
-            return ps_decl_suffix(self, sl, params, is_func);
+            return ps_decl_suffix(self, sl, params, is_func, cleanup);
         }
         if (ps_at(self, "]")) {
             AstType *elem = 0;
             AstType *arr = 0;
 
             ps_adv(self);
-            elem = ps_decl_suffix(self, t, params, is_func);
+            elem = ps_decl_suffix(self, t, params, is_func, cleanup);
             set_pos(&self->b, l, c);
             arr = t_array(&self->b, elem, -1);
             if (arr) {
@@ -4998,7 +5069,7 @@ static AstType *ps_decl_suffix(Parser *self, AstType *t, AstParam **params,
             i64 v = 0;
 
             ps_expect(self, "]");
-            elem = ps_decl_suffix(self, t, params, is_func);
+            elem = ps_decl_suffix(self, t, params, is_func, cleanup);
             set_pos(&self->b, l, c);
             arr = t_array_expr(&self->b, elem, e);
             if (arr) {
@@ -5100,8 +5171,13 @@ static int ps_ptr_qual_flags(Parser *self)
     return 0;
 }
 
+/* 一条声明符（名字 + `*`/`[]`/`()` 后缀）。`cleanup` 是这个声明符自己的
+ * cleanup(fn) 槽位：`char *p __attribute__((cleanup(f))) = x;` 里属性写在
+ * 声明符尾巴上，只作用于它（说明符上的那份由调用点复制给每个声明符）。
+ * 传 0 = 本调用点没有清理槽位（参数 / 成员 / typedef / 文件作用域…），
+ * 声明符位置的 cleanup 属性照旧响亮报错。 */
 static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
-                    AstParam **params)
+                    AstParam **params, Str *cleanup)
 {
     AstType *t = base;
     AstType *last_ptr = 0;
@@ -5111,7 +5187,7 @@ static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
     if (params)
         *params = 0;
     for (guard = 0; guard < 64; guard++) {
-        ps_skip_attrs(self);
+        ps_skip_attrs_ex(self, 0, 0, cleanup);
         if (ps_at(self, "*") || ps_at(self, "@")) {
             int is_at = ps_at(self, "@");
             int pl = self->tok.line;
@@ -5176,7 +5252,7 @@ static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
 
             if (!ps_at(self, "(") && !ps_at(self, "["))
                 break;
-            nx = ps_decl_suffix(self, t, params, &is_func);
+            nx = ps_decl_suffix(self, t, params, &is_func, 0);
             if (!nx || self->lx.pos <= at)
                 break;
             t = nx;
@@ -5184,7 +5260,7 @@ static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
         after = *self;
         *self = gsave;
         ps_adv(self);
-        ps_decl(self, t, name, type, 0);
+        ps_decl(self, t, name, type, 0, cleanup);
         ps_expect(self, ")");
         *self = after;
         t = *type;
@@ -5194,7 +5270,7 @@ static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
             ps_adv(self);
             self->fallible_seen = 1;
         }
-        ps_skip_attrs(self);
+        ps_skip_attrs_ex(self, 0, 0, cleanup);
         *type = t;
         return;
     }
@@ -5207,7 +5283,7 @@ static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
     {
         int is_func = 0;
 
-        t = ps_decl_suffix(self, t, params, &is_func);
+        t = ps_decl_suffix(self, t, params, &is_func, cleanup);
     }
     if (ps_at(self, "!") && lx_peek(&self->lx, 0).kind == TK_IDENT
         && str_is(lx_peek(&self->lx, 0).text, "error")) {
@@ -5220,7 +5296,7 @@ static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
             && (t->elem->kind == AT_FUNC || t->elem->kind == AT_CLOSURE))
             t->elem->flags |= AST_TF_FALLIBLE;
     }
-    ps_skip_attrs(self);
+    ps_skip_attrs_ex(self, 0, 0, cleanup);
     *type = t;
 }
 
@@ -5284,7 +5360,7 @@ static void ps_abstract_decl(Parser *self, AstType *base, AstType **type)
 
             if (!ps_at(self, "(") && !ps_at(self, "["))
                 break;
-            nx = ps_decl_suffix(self, t, 0, &is_func);
+            nx = ps_decl_suffix(self, t, 0, &is_func, 0);
             if (!nx || self->lx.pos <= at)
                 break;
             t = nx;
@@ -5298,7 +5374,7 @@ static void ps_abstract_decl(Parser *self, AstType *base, AstType **type)
     } else {
         int is_func = 0;
 
-        t = ps_decl_suffix(self, t, 0, &is_func);
+        t = ps_decl_suffix(self, t, 0, &is_func, 0);
     }
     if (ps_at(self, "!") && lx_peek(&self->lx, 0).kind == TK_IDENT
         && str_is(lx_peek(&self->lx, 0).text, "error")) {
@@ -7660,11 +7736,31 @@ static AstStmt *ps_decl_stmt(Parser *self)
     AstDecl *tail = 0;
     int guard = 0;
     AstStmt *s = 0;
+    /* 批次 C-C：说明符侧的 cleanup(fn) 有两个来源——语句开头（ps_stmt 跳属性时
+     * 认下后寄在 cleanup_spec 里）与声明说明符中间（ps_typespec_raw 现填，靠
+     * cleanup_arm 武装）。属性挂在**说明符**上时这条声明的**每个**声明符都要清
+     * （tests/c/cleanup_attr.c 语义坑 ①），所以这里收一份 spec_cl，下面逐个
+     * 声明符复制；声明符自己尾巴上那份（ps_decl 的 cleanup 出口）覆盖它。
+     * 出这条声明一律清空，免得串到下一条声明头上。 */
+    Str spec_cl = ps_empty();
 
     self->spec_flags = 0;
     self->fallible_seen = 0;
     self->static_seen = 0;
+    self->cleanup_arm = 0;
+    spec_cl = self->cleanup_spec;
+    self->cleanup_spec = ps_empty();
+    self->cleanup_arm = 1;
     base = ps_typespec(self);
+    self->cleanup_arm = 0;
+    if (self->cleanup_spec.s.len > 0) {
+        if (spec_cl.s.len > 0)
+            ps_err(self, "同一条声明挂了两个 __attribute__((cleanup(fn)))："
+                         "gcc 会按逆序逐个调，AstDecl 只有一份槽位");
+        else
+            spec_cl = self->cleanup_spec;
+        self->cleanup_spec = ps_empty();
+    }
     sflags = self->spec_flags;
     is_static = self->static_seen;
     for (guard = 0; guard < 128; guard++) {
@@ -7675,8 +7771,9 @@ static AstStmt *ps_decl_stmt(Parser *self)
         AstParam *params = 0;
         AstExpr *init = 0;
         AstDecl *d = 0;
+        Str cl = spec_cl;
 
-        ps_decl(self, base, &name, &type, &params);
+        ps_decl(self, base, &name, &type, &params, &cl);
         if (!type)
             type = base;
         if (ps_accept(self, "="))
@@ -7708,6 +7805,7 @@ static AstStmt *ps_decl_stmt(Parser *self)
                 d->line = dl;
                 d->col = dc;
                 d->flags = sflags | (is_static ? AST_DF_STATIC : 0);
+                d->cleanup = cl;      /* 批次 C-C：发射层按作用域逆序生 fn(&name) */
             }
             ps_decl_link(&head, &tail, d);
             {
@@ -7720,6 +7818,10 @@ static AstStmt *ps_decl_stmt(Parser *self)
                     declsym_set(self->prog, d, sym);
                 }
             }
+        } else if (cl.s.len > 0 && self->quiet == 0) {
+            /* 认下了清理函数却没有声明符可绑（名字没吃出来）。宁可想报错也别让
+             * 这条清理静默消失——丢了就是资源泄漏，比报错严重。 */
+            ps_err(self, "__attribute__((cleanup(fn)))：这条声明没有声明符可绑");
         }
         if (!ps_accept(self, ","))
             break;
@@ -7772,7 +7874,7 @@ static AstStmt *ps_tuple_decl(Parser *self)
             AstType *type = 0;
             AstParam *params = 0;
 
-            ps_decl(self, base, &name, &type, &params);
+            ps_decl(self, base, &name, &type, &params, 0);
             if (!type)
                 type = base;
             set_pos(&self->b, dl, dc);
@@ -7908,8 +8010,29 @@ static AstStmt *ps_stmt(Parser *self)
     int c = 0;
     int start = 0;
     int before_pos = self->lx.pos;
+    Str pre_cl = ps_empty();
 
-    ps_skip_attrs(self);
+    /* 批次 C-C：语句开头的 `__attribute__((cleanup(fn)))` 属于紧随其后的那条
+     * 声明（tests/c/cleanup_attr.c:29/61/79/84 全是这个写法），所以这里给它一个
+     * 槽位；其余位置（说明符尾巴、声明符之后）各有自己的出口。 */
+    ps_skip_attrs_ex(self, 0, 0, &pre_cl);
+    if (pre_cl.s.len > 0) {
+        Parser save = *self;
+        int isd = 0;
+
+        /* 探测在 quiet 下做：认不出声明时不记账也不回填（quiet > 0 时
+         * ps_cleanup_note 一律不填），ps_is_decl 本身只 peek 不吃 token。 */
+        self->quiet++;
+        ps_skip_attrs(self);
+        isd = ps_is_decl(self) && !ps_at_kw(self, KW_TYPEDEF);
+        *self = save;
+        if (!isd) {
+            ps_err(self, "__attribute__((cleanup(fn))) 写在一条不是对象声明的语句前面："
+                         "没有变量可绑");
+        } else {
+            self->cleanup_spec = pre_cl;   /* ps_decl_stmt 认领并清空 */
+        }
+    }
     l = self->tok.line;
     c = self->tok.col;
     start = ps_tok_start(self);
@@ -8276,7 +8399,7 @@ static AstStmt *ps_stmt(Parser *self)
             if (!ps_is_decl(self))
                 break;
             base = ps_typespec(self);
-            ps_decl(self, base, &nm, &ty, &pp);
+            ps_decl(self, base, &nm, &ty, &pp, 0);
             if (!ty)
                 ty = base;
             set_pos(&self->b, dl, dc);
@@ -8603,7 +8726,7 @@ static AstDecl *ps_typedef(Parser *self)
         AstParam *params = 0;
         AstDecl *d = 0;
 
-        ps_decl(self, base, &name, &type, &params);
+        ps_decl(self, base, &name, &type, &params, 0);
         if (!type)
             type = base;
         if (name.s.len) {
@@ -8691,7 +8814,7 @@ static AstDecl *ps_interface(Parser *self)
 
             ps_skip_attrs(self);
             self->fallible_seen = mfall;
-            ps_decl(self, base, &nm, &ty, &pp);
+            ps_decl(self, base, &nm, &ty, &pp, 0);
             if (!ty)
                 ty = base;
             ps_skip_attrs(self);
@@ -8935,7 +9058,7 @@ static void ps_toplevel_after_base(Parser *self, AstType *base, int is_static,
         int fall = 0;
 
         self->fallible_seen = base_fall;
-        ps_decl(self, base, &name, &type, &params);
+        ps_decl(self, base, &name, &type, &params, 0);
         if (!type)
             type = base;
         fall = base_fall || self->fallible_seen;
@@ -9060,7 +9183,7 @@ static void ps_toplevel(Parser *self)
     self->spec_flags = 0;
     self->fallible_seen = 0;
     self->static_seen = 0;
-    ps_skip_attrs_ex(self, &pre_packed, &pre_aligned);
+    ps_skip_attrs_ex(self, &pre_packed, &pre_aligned, 0);
     if (ps_skip_pragma(self)) {
         ps_accept(self, ";");
         return;

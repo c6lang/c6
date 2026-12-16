@@ -234,11 +234,25 @@ struct EmitOpts {
     AstProgram *peers;    /* 逐文件模式：本次一起链接的全部 unit（跨 TU 原型表用） */
 };
 
-/* defer/errdefer 清理项：按源码顺序登记，退出时逆序展开。 */
+/* 清理项种类。defer/errdefer 带 body；cleanup(fn) 的对象声明不带 body，
+ * 退出时发 `fn(&var);`。 */
+enum EmCleanKind {
+    EM_CL_DEFER = 0,         /* defer / errdefer（body != 0） */
+    EM_CL_VAR,               /* 块内声明的 `__attribute__((cleanup(fn)))` */
+    EM_CL_FOR_INIT           /* 同上，但挂在为这条 for 现搭的合成块里 */
+};
+
+/* defer/errdefer/cleanup 清理项：按源码顺序登记，退出时逆序展开。 */
 struct EmClean {
-    AstStmt *body;
+    AstStmt *body;           /* defer 体；cleanup(fn) 是 0 */
     int is_err;
     int scope;
+    /* 批次 C-C：`__attribute__((cleanup(fn)))` 的三件套。var/fn 都存
+     * **登记时那份拼写**（d->name / 解析出的 C 名），发射时走 em_ident——
+     * 与声明点同串。绝不用 em_name_lookup 反查：同名 shadow 会清错变量。 */
+    Str fn;
+    Str var;
+    int kind;                /* EmCleanKind */
 };
 
 struct EmitC {
@@ -390,6 +404,13 @@ struct EmitC {
     int lex_depth;
     int loop_mark[EMITC_MAX_SCOPES];
     int n_loop;
+    /* 批次 C-C：break 屏障栈。循环与 switch 都把 `self->n_sc` 压进来，`break`
+     * 只清理 scope >= 栈顶 的 **cleanup 变量**（defer 项仍按 loop_mark 的老口径，
+     * 行为逐字节不变）。没有这一层，`switch` 里的 break 会把外层循环体的
+     * 清理变量提前清掉（tests/c/cleanup_attr.c 的 sw(1)：default 分支 break 后
+     * `body` 还得活到本轮结束）。 */
+    int brk_mark[EMITC_MAX_SCOPES];
+    int n_brk;
     int stmt_direct;      /* 1=当前语句是块内直接子语句 */
     /* 当前函数上下文：返回类型 / 可失败 / 函数体（goto 标签深度查表） */
     AstType *cur_ret;
@@ -7563,10 +7584,26 @@ static void em_emit_cleanup_body(EmitC *self, AstStmt *body, int fold_err)
     self->cleanup_err = old_err;
 }
 
+/* 批次 C-C：`__attribute__((cleanup(fn)))` 的一条清理调用 `fn(&var);`。
+ * fn/var 都是**登记时**那份串（见 EmClean 注释），拼写口径与声明点一致：
+ * em_ident 是「引用一个名字」的唯一入口（`c6_` 前缀改写、C 关键字加下划线
+ * 都只发生在这里），所以 `fn(&var)` 与 `int var` 两处必然同名。 */
+static void em_cleanup_call(EmitC *self, Str fn, Str var)
+{
+    em_indent(self);
+    em_ident(self, fn);
+    em_str(self, "(&");
+    em_ident(self, var);
+    em_str(self, ");\n");
+}
+
 /* 展开 [0, from) 中 scope >= min_scope 的清理项（逆序）。
- * include_err=1 时包含 errdefer；fold_err 是清理体里 iserr() 的折叠值。 */
+ * include_err=1 时包含 errdefer；fold_err 是清理体里 iserr() 的折叠值。
+ * skip_forinit=1 用于 break/continue：for 的 init 声明属于 for 自己的作用域，
+ * continue 还在这一轮里、break 之后由那条 for 的合成块收尾发（cleanup_attr.c 坑 ②）。 */
 static void em_run_cleanups_range(EmitC *self, int from, int min_scope,
-                                  int include_err, int fold_err)
+                                  int include_err, int fold_err,
+                                  int skip_forinit)
 {
     int i = 0;
 
@@ -7579,13 +7616,18 @@ static void em_run_cleanups_range(EmitC *self, int from, int min_scope,
             continue;
         if (self->cl[i].is_err && !include_err)
             continue;
-        em_emit_cleanup_body(self, self->cl[i].body, fold_err);
+        if (skip_forinit && self->cl[i].kind == EM_CL_FOR_INIT)
+            continue;
+        if (self->cl[i].body)
+            em_emit_cleanup_body(self, self->cl[i].body, fold_err);
+        else
+            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
     }
 }
 
 static void em_run_cleanups_all(EmitC *self, int include_err, int fold_err)
 {
-    em_run_cleanups_range(self, self->n_cl, 0, include_err, fold_err);
+    em_run_cleanups_range(self, self->n_cl, 0, include_err, fold_err, 0);
 }
 
 static void em_run_cleanups_loop(EmitC *self, int fold_err)
@@ -7594,7 +7636,35 @@ static void em_run_cleanups_loop(EmitC *self, int fold_err)
 
     if (self->n_loop > 0)
         min_scope = self->loop_mark[self->n_loop - 1];
-    em_run_cleanups_range(self, self->n_cl, min_scope, 0, fold_err);
+    em_run_cleanups_range(self, self->n_cl, min_scope, 0, fold_err, 1);
+}
+
+/* AS_BREAK：defer 项照旧按最近的循环层为界（这条线批次 C-C 之前就是如此，
+ * 产物逐字节不变）；cleanup 变量按最近的 **break 屏障** 为界——switch 也是屏障，
+ * 于是 switch 里的 break 不会把外层循环体的清理变量提前清掉。 */
+static void em_run_cleanups_break(EmitC *self)
+{
+    int lfloor = self->n_loop > 0 ? self->loop_mark[self->n_loop - 1] : 0;
+    int bfloor = self->n_brk > 0 ? self->brk_mark[self->n_brk - 1] : lfloor;
+    int i = 0;
+
+    if (!self)
+        return;
+    for (i = self->n_cl - 1; i >= 0; i--) {
+        int floor = 0;
+
+        if (self->cl[i].is_err)
+            continue;
+        floor = self->cl[i].body ? lfloor : bfloor;
+        if (self->cl[i].scope < floor)
+            continue;
+        if (self->cl[i].kind == EM_CL_FOR_INIT)
+            continue;
+        if (self->cl[i].body)
+            em_emit_cleanup_body(self, self->cl[i].body, 0);
+        else
+            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+    }
 }
 
 static void em_run_cleanups_goto(EmitC *self, int target_depth)
@@ -7608,7 +7678,10 @@ static void em_run_cleanups_goto(EmitC *self, int target_depth)
             continue;
         if (self->sc_depth[self->cl[i].scope] <= target_depth)
             continue;
-        em_emit_cleanup_body(self, self->cl[i].body, 0);
+        if (self->cl[i].body)
+            em_emit_cleanup_body(self, self->cl[i].body, 0);
+        else
+            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
     }
 }
 
@@ -7635,12 +7708,68 @@ static void em_pop_scope(EmitC *self)
     if (self->n_sc > 0) {
         idx = self->n_sc - 1;
         base = self->sc_base[idx];
-        em_run_cleanups_range(self, self->n_cl, idx, 0, 0);
+        em_run_cleanups_range(self, self->n_cl, idx, 0, 0, 0);
         self->n_cl = base;
         self->n_sc--;
     }
     if (self->lex_depth > 0)
         self->lex_depth--;
+}
+
+/* ---- break 屏障（批次 C-C）：循环与 switch 各压一层，break 只清屏障之下的
+ * cleanup 变量；defer 项的老口径（按最近循环层）不受它影响。 ---- */
+static void em_push_break_barrier(EmitC *self)
+{
+    if (!self)
+        return;
+    if (self->n_brk < EMITC_MAX_SCOPES)
+        self->brk_mark[self->n_brk++] = self->n_sc;
+}
+
+static void em_pop_break_barrier(EmitC *self)
+{
+    if (!self)
+        return;
+    if (self->n_brk > 0)
+        self->n_brk--;
+}
+
+/* 批次 C-C：把一条 `__attribute__((cleanup(fn)))` 的对象声明登记进清理栈，
+ * 与 defer/errdefer 共用同一份数组、同一个作用域栈，所以 return / goto /
+ * break / 作用域收尾走的是同一套 em_run_cleanups_*。
+ * 变量名用**声明时那份写法**（d->name → em_ident，与 em_type_decl 发声明符
+ * 同一条口径），不从 em_name_lookup 反查——同名 shadow 时反查会清错变量。
+ * 函数名按 em_func_name 的同一套符号表口径解析成 C 名（查不到就按源码拼写发，
+ * 与 static 函数「不进符号表」的口径一致）。
+ * 发不出来的形状（文件作用域声明、没有名字、表满）一律 em_todo——
+ * 静默丢掉一条清理就是资源泄漏，比报错严重。 */
+static void em_cleanup_var(EmitC *self, AstDecl *d, int for_init, int is_direct)
+{
+    int si = 0;
+
+    if (!self || !d || d->cleanup.s.len <= 0)
+        return;
+    if (!self->in_function || d->name.s.len <= 0 || self->n_cl >= EMITC_MAX_CLEANUPS
+        || (!for_init && !is_direct)) {
+        em_todo(self,
+                !self->in_function
+                    ? "__attribute__((cleanup(fn))) at file scope"
+                    : (d->name.s.len <= 0
+                           ? "__attribute__((cleanup(fn))) on an anonymous declarator"
+                           : (self->n_cl >= EMITC_MAX_CLEANUPS
+                                  ? "__attribute__((cleanup(fn))) (cleanup stack full)"
+                                  : "__attribute__((cleanup(fn))) (needs block scope)")),
+                d->line);
+        return;
+    }
+    self->cl[self->n_cl].body = 0;
+    self->cl[self->n_cl].is_err = 0;
+    self->cl[self->n_cl].scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+    self->cl[self->n_cl].kind = for_init ? EM_CL_FOR_INIT : EM_CL_VAR;
+    self->cl[self->n_cl].var = d->name;
+    si = em_sym_find(self, d->cleanup, (1 << EM_SYM_FUNC));
+    self->cl[self->n_cl].fn = si >= 0 ? em_sym_cname(self, si) : d->cleanup;
+    self->n_cl++;
 }
 
 /* 错误路径的返回哨兵：整数 -1，浮点/指针/聚合全零，void 直接 return。 */
@@ -7827,9 +7956,11 @@ static void em_stmt_body(EmitC *self, AstStmt *b)
     }
     if (self->n_loop < EMITC_MAX_SCOPES)
         self->loop_mark[self->n_loop++] = self->n_sc;
+    em_push_break_barrier(self);       /* 循环本身是一层 break 屏障（批次 C-C） */
     em_ch(self, ' ');
     em_brace_guarded(self, b);
     em_ch(self, '\n');
+    em_pop_break_barrier(self);
     if (self->n_loop > 0)
         self->n_loop--;
 }
@@ -8312,6 +8443,7 @@ static void em_test_func(EmitC *self, int n, AstDecl *d)
     int old_sc = self->n_sc;
     int old_lex = self->lex_depth;
     int old_loop = self->n_loop;
+    int old_brk = self->n_brk;
     int old_try = self->n_try;
 
     vt.kind = AT_VOID;
@@ -8328,6 +8460,7 @@ static void em_test_func(EmitC *self, int n, AstDecl *d)
     self->n_sc = 0;
     self->lex_depth = 0;
     self->n_loop = 0;
+    self->n_brk = 0;
     self->n_try = 0;
     em_func_scope_push(self, 0);
     em_ch(self, '\n');
@@ -8343,6 +8476,7 @@ static void em_test_func(EmitC *self, int n, AstDecl *d)
     self->n_sc = old_sc;
     self->lex_depth = old_lex;
     self->n_loop = old_loop;
+    self->n_brk = old_brk;
     self->n_try = old_try;
 }
 
@@ -8494,6 +8628,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
             self->n_sc = 0;
             self->lex_depth = 0;
             self->n_loop = 0;
+            self->n_brk = 0;
             self->n_try = 0;
             em_func_scope_push(self, d->params);
             em_ch(self, '\n');
@@ -8572,7 +8707,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
     }
 }
 
-static void em_decl_stmt(EmitC *self, AstStmt *s)
+static void em_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
 {
     AstDecl *d = 0;
 
@@ -8595,6 +8730,13 @@ static void em_decl_stmt(EmitC *self, AstStmt *s)
         if (d->kind == AD_VAR) {
             em_var_decl(self, d, 1);
             em_str(self, ";\n");
+            /* 批次 C-C：`__attribute__((cleanup(fn)))` 登记在声明之后、同一个
+             * 作用域里。em_decl_stmt 逐个声明符发一条语句，登记顺序 == 源码顺序，
+             * em_run_cleanups_* 逆序展开就是 C 要的「按声明逆序清理」。
+             * is_direct 沿 defer 的老口径：不是块的直接子语句（`case 0:` 后面裸
+             * 写一条声明、`if (c) int x = 1;` 这类）就没有自己的作用域可登记，
+             * 宁可 em_todo 也不发一个会清错时机/清错次数的调用。 */
+            em_cleanup_var(self, d, 0, is_direct);
         } else if (d->kind == AD_TYPEDEF) {
             em_typedef_decl(self, d, 0);
         } else if (d->kind == AD_STRUCT || d->kind == AD_UNION) {
@@ -9149,6 +9291,43 @@ static void em_try_stmt(EmitC *self, AstStmt *s)
     em_str(self, "}\n");
 }
 
+/* for-init 里有没有带 cleanup 的声明？只有「有」才给这条 for 合成块
+ * （AS_FOR 分支的注释），所以现有语料的 for 产物一字不变。 */
+static int em_for_init_has_cleanup(AstStmt *init)
+{
+    AstDecl *d = 0;
+
+    if (!init || init->kind != AS_DECL)
+        return 0;
+    for (d = init->decls; d; d = d->next)
+        if (d->kind == AD_VAR && d->cleanup.s.len > 0)
+            return 1;
+    return 0;
+}
+
+/* 合成块里的声明语句序列：把 `for (T a = 1, b = 2; ...)` 拆成一条一个声明符的
+ * 语句（与 em_decl_stmt 同形，em_var_decl 每次自己带类型）。登记走
+ * em_cleanup_var 的 EM_CL_FOR_INIT 支，作用域 = 刚 push 的那个合成块。 */
+static void em_for_init_decls(EmitC *self, AstStmt *init)
+{
+    AstDecl *d = 0;
+
+    for (d = init ? init->decls : 0; d; d = d->next) {
+        if (d->kind != AD_VAR) {
+            em_indent(self);
+            em_todo(self, ast_decl_kind_name(d->kind), d->line);
+            em_str(self, ";\n");
+            continue;
+        }
+        if (d->init)
+            em_hoist_expr(self, d->init);
+        em_indent(self);
+        em_var_decl(self, d, 1);
+        em_str(self, ";\n");
+        em_cleanup_var(self, d, 1, 1);
+    }
+}
+
 static void em_for_part(EmitC *self, AstStmt *s)
 {
     AstDecl *d = 0;
@@ -9169,6 +9348,13 @@ static void em_for_part(EmitC *self, AstStmt *s)
                 /* for-init 是表达式位置（`,` 连接、后面还有两个子句），拆不出
                  * 「声明 + 赋值」两条语句；裸 `__thread` 落到这里就显式 em_todo
                  * （em_var_decl 的 stmt=0 分支），不发将错的形状。 */
+                if (d->cleanup.s.len > 0) {
+                    /* 带 cleanup 的 for-init 由 AS_FOR 合块提升走了，落这里是
+                     * 拼不出合法 C 的形状。宁可想也不静默丢清理。 */
+                    em_todo(self, "__attribute__((cleanup(fn))) in a for-init "
+                                  "declarator that cannot be hoisted", d->line);
+                    continue;
+                }
                 em_var_decl(self, d, 0);
             } else {
                 em_todo(self, ast_decl_kind_name(d->kind), d->line);
@@ -9355,8 +9541,10 @@ static int em_foreach_iter(EmitC *self, AstStmt *s)
     }
     if (self->n_loop < EMITC_MAX_SCOPES)
         self->loop_mark[self->n_loop++] = self->n_sc;
+    em_push_break_barrier(self);       /* foreach 也是 break 屏障（批次 C-C） */
     if (s->body)
         em_stmt(self, s->body);
+    em_pop_break_barrier(self);
     if (self->n_loop > 0)
         self->n_loop--;
     self->indent--;
@@ -9757,7 +9945,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_ch(self, '\n');
         return;
     case AS_DECL:
-        em_decl_stmt(self, s);
+        em_decl_stmt(self, s, is_direct);
         return;
     case AS_EXPR:
         em_hoist_expr(self, s->expr);
@@ -9826,6 +10014,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_str(self, "do");
         if (self->n_loop < EMITC_MAX_SCOPES)
             self->loop_mark[self->n_loop++] = self->n_sc;
+        em_push_break_barrier(self);   /* do-while 同样是一层 break 屏障 */
         if (s->body) {
             em_ch(self, ' ');
             em_brace_guarded(self, s->body);
@@ -9835,21 +10024,56 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_str(self, " while (");
         em_expr(self, s->expr);
         em_str(self, ");\n");
+        em_pop_break_barrier(self);
         if (self->n_loop > 0)
             self->n_loop--;
         return;
-    case AS_FOR:
-        em_indent(self);
-        em_str(self, "for (");
-        em_for_part(self, s->init);
-        em_str(self, "; ");
+    case AS_FOR: {
+        /* 批次 C-C：for 的 init 声明带 `__attribute__((cleanup(fn)))` 时，为这条
+         * for 现搭一个块，把声明**提升**到块里、循环头留空：
+         *
+         *     { int32_t fi = 10;
+         *       for (; i < 3; i++) { ... }
+         *       done_int(&fi);      <- em_pop_scope 发的
+         *     }
+         *
+         * 非要在外面搭块不可：C 里 for-init 声明的作用域就是这条 for，循环一结束
+         * 名字就没了，清理调用发在循环之后引用不到。提升后的形状与 C 等价
+         * （初值同样只求值一次，循环变量也只在循环内被改）。于是四条出口各自对上：
+         *   正常结束 / break  -> 落到块尾，发 fn(&fi)
+         *   continue          -> 块作用域低于 loop_mark，不发（变量还在这一轮里）
+         *   return / goto 跳出 -> em_run_cleanups_all / _goto 按登记逆序发
+         * **只有确实有 cleanup 才搭这个块**：现有语料里 for 循环的产物必须一字不变。 */
+        int hoist = em_for_init_has_cleanup(s->init);
+
+        if (hoist) {
+            em_indent(self);
+            em_str(self, "{\n");
+            self->indent++;
+            em_push_scope(self);
+            em_for_init_decls(self, s->init);
+            em_indent(self);
+            em_str(self, "for (; ");
+        } else {
+            em_indent(self);
+            em_str(self, "for (");
+            em_for_part(self, s->init);
+            em_str(self, "; ");
+        }
         if (s->expr)
             em_expr(self, s->expr);
         em_str(self, "; ");
         em_for_part(self, s->step);
         em_ch(self, ')');
         em_stmt_body(self, s->body);
+        if (hoist) {
+            em_pop_scope(self);
+            self->indent--;
+            em_indent(self);
+            em_str(self, "}\n");
+        }
         return;
+    }
     case AS_SWITCH:
         em_hoist_expr(self, s->expr);
         em_indent(self);
@@ -9857,6 +10081,9 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_expr(self, s->expr);
         em_str(self, ") {\n");
         self->indent++;
+        /* 批次 C-C：switch 是一层 break 屏障——`switch` 里的 `break` 只跳出
+         * switch，外层循环体那一层的 cleanup 变量这一轮还得活着。 */
+        em_push_break_barrier(self);
         b = s->body;
         if (b && b->kind == AS_BLOCK)
             it = b->body;
@@ -9865,6 +10092,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         /* 批次 15：case/default 标号统一交给 em_switch_cases——它对无区间的
          * switch 保持逐字节不变的老口径，对 GNU 区间 case 做展开 / 响亮 TODO。 */
         em_switch_cases(self, it);
+        em_pop_break_barrier(self);
         self->indent--;
         em_indent(self);
         em_str(self, "}\n");
@@ -9929,7 +10157,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_return_stmt(self, s);
         return;
     case AS_BREAK:
-        em_run_cleanups_loop(self, 0);
+        em_run_cleanups_break(self);
         em_indent(self);
         em_str(self, "break;\n");
         return;
@@ -10072,8 +10300,10 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             }
             if (self->n_loop < EMITC_MAX_SCOPES)
                 self->loop_mark[self->n_loop++] = self->n_sc;
+            em_push_break_barrier(self);   /* foreach 区间形也是 break 屏障 */
             if (s->body)
                 em_stmt(self, s->body);
+            em_pop_break_barrier(self);
             if (self->n_loop > 0)
                 self->n_loop--;
             self->indent--;
@@ -11205,6 +11435,7 @@ static void em_closure_def(EmitC *self, int li)
     int old_nsc = self->n_sc;
     int old_lex = self->lex_depth;
     int old_loop = self->n_loop;
+    int old_brk = self->n_brk;
     int old_try = self->n_try;
 
     if (!e || l->unsupported || l->sig < 0 || l->sig >= self->n_csig)
@@ -11258,6 +11489,7 @@ static void em_closure_def(EmitC *self, int li)
     self->n_sc = 0;
     self->lex_depth = 0;
     self->n_loop = 0;
+    self->n_brk = 0;
     self->n_try = 0;
 
     em_push_scope(self);
@@ -11287,6 +11519,7 @@ static void em_closure_def(EmitC *self, int li)
     self->n_sc = old_nsc;
     self->lex_depth = old_lex;
     self->n_loop = old_loop;
+    self->n_brk = old_brk;
     self->n_try = old_try;
     self->n_names = self->bk_n;
     for (i = 0; i < self->bk_n && i < EMITC_MAX_NAMES; i++) {
@@ -11786,6 +12019,7 @@ static void em_pass_reset_extra(EmitC *x)
     x->n_sc = 0;
     x->lex_depth = 0;
     x->n_loop = 0;
+    x->n_brk = 0;
     x->stmt_direct = 0;
     x->cur_ret = 0;
     x->cur_fallible = 0;
