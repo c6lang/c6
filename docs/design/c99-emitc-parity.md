@@ -459,6 +459,93 @@ for-init 不建块）。6 处报错覆盖 3 个不同语法位置（块内声明
 
 批次 1-4 合计救活 **18/35**（51%，其中 generic_fn 只改善报错、不算救活）且几乎不动 ABI；批次 5-7 才进入运行时 ABI 区，是「替换能否交付」的真正门槛。
 
+### 批次 16（E-1）—— `__thread` 上行：缺口只在**前端一层**（2 文件，小，运行时零改动）
+
+**这条推翻了我先前写在 `c99-legacy-removal.md` 门槛 4 的结论**（原话是「挡箭牌从三类缩到一类，
+只剩 `__thread`」）。sub-048 实测 + **我在自己树上逐条复现**：
+
+| 用例 | native | 旧后端 `--emit-c` 产物 | 新后端（ast） |
+|---|---|---|---|
+| `c6c/tests/c/tls_atomic.c` | **rc=33** ✔ | 发射 rc=0、1,203,835 B、`cc -w -O1` 编译过、**运行 rc=33** ✔ | **rc=1、无产物**，四处 `error: 解析器没认出这个构造`（5:21 / 6:15 / 7:13 / 11:14） |
+| 两线程读写同一 `__thread`（sub-048 探针） | rc=55 | rc=55 | 无产物 |
+| 块内 `__thread` 存储期 | rc=2 | rc=2 | 无产物 |
+
+把 `tls_atomic` 摘出 `native-only.txt` 后跑整轮尺子：**legacy `一致 104 / 不一致 0 / 跳过 1`**、
+ast `99 / 5 / 1`（红名单多出的就是 `tls_atomic(c99-emit)`）。
+⇒ 按登记表自己的口径（「旧后端在同一把尺子上也过不了」才可登记），**`__thread` 不够格进
+out-of-scope，它是新后端真缺口**。旧后端唯一的 TLS 死角是 `-emit-header`（`c6c/src/header.c6:1386-1387`
+硬拒，因为 native 的 TLS 影像是手写 `%fs` 方案不是 ELF TLS）——**切到新后端在这块不倒退，反而变简单**
+（新后端发的是宿主真 TLS，头文件里 `__thread` 是普通声明）。所以门槛 4 上最后一类挡箭牌也撤了。
+
+**根因不是基址注册、不是初始化落地、不是链接可见性**（三个候选缺因全部排除，见下），
+而是 `std/analysis` 前端**根本不认识这三个词**：`grep -c '__thread' std/analysis/lex.c6` = 0、
+`std/analysis/parse.c6` = 0（关键字表 `lex.c6:186-205` 无、说明符循环 `parse.c6:4052-4060` 无），
+于是 `__thread` 落进 `parse.c6:4249` 的 `TK_IDENT → t_named()` 兜底被当**类型名**，声明被拆坏
+（变量名错取成 `int`、`init=0` 初值丢失），报 `expected ';' after a declaration`
+（`parse.c6:7130`/`:8425`），CLI 折叠成「解析器没认出这个构造」后 rc=1 不写产物
+（`examples/c6c99.c6:876-883`）。`_Atomic` 在同文件是第二个缺口（`ast.c6:123 AST_TF_ATOMIC`
+全仓 0 写点），`tls_atomic.c:7` 当场炸——**这两个必须同批修**，否则 tls_atomic 整条绿不了。
+
+排除三个候选缺因的实证：新后端今天能过的产物里 `static int32_t a = 11;` 手工改成
+`static __thread int32_t a = 11;`，严格 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror`
+rc=0、运行 rc=15 与 native 一致；再按 tls_atomic 完整形状（含块内 `__thread int *p = &a;`）造的
+探针同样严格编译 rc=0、运行 **rc=33** ⇒ 宿主 cc/glibc 自己就把初值、基址、跨 TU 可见性全包了，
+**运行时（`c6c/lib/rt.c6`、c6rt）需要改 0 行**，不依赖批次 5（GC）也不依赖批次 6（async/thread）。
+
+**落点（行号级）**：
+1. `std/analysis/parse.c6:4058`（`ps_typespec_raw` 说明符循环，`KW_EXTERN` 之后）加
+   `__thread` / `_Thread_local` / `thread_local` → `spec_flags |= AST_DF_THREAD_LOCAL;
+   static_seen = 1; ps_adv; continue;`（仿 `:4061-4065` 的 `__inline` 形状）。
+   `static_seen = 1` 借现成通路解决「块内必须 static」：块内 `:7106`、顶层 `:8405` 的
+   `is_static ? AST_DF_STATIC` 自动落位。**不加新字段**——`ast.c6:229 AST_DF_THREAD_LOCAL` 已存在，
+   透传通路（`d->flags = spec_flags | ...`）也是现成的。
+2. 同一循环加 `_Atomic` → `qflags |= AST_TF_ATOMIC; ps_adv; continue;`。发射层
+   `em_quals`（`emitc.c6:4451-4459`）只认 const/volatile/restrict，天然不发它 —— 与旧后端
+   `c6c/src/parse_expr.c6:351`「接受并丢弃」同口径。
+3. `std/analysis/emitc.c6:6900-6904`：删掉 `em_todo(self, "thread-local", d->line)`，改在
+   storage-class 发完之后（`:6912-6921` 段末）、`:6922 em_type_decl` 之前补
+   `if (d->flags & AST_DF_THREAD_LOCAL) em_str(self, "__thread ");`。
+4. `std/analysis/emitc.c6:4132-4150 em_extern_var`（`extern ` 在 4146）**也要发 `__thread`**，
+   否则多 unit 与 `:10297` 分支的产物当场 TLS mismatch（同 TU 报
+   `non-thread-local declaration of 'g' follows thread-local declaration`；跨 TU 是
+   `ld: TLS definition ... mismatches non-TLS reference`，两条都实测）。
+5. 块内形状（本批唯一非平凡处，≈8–12 行）：`em_var_decl` 的 `:6951-6963` 初值分支前加
+   「`in_function && AST_DF_THREAD_LOCAL` ⇒ 只发 `static __thread T n;`，初值由调用点
+   `:7531-7536` 的 AS_DECL 循环补发独立一句 `n = init;`」。依据：块内 `__thread` 的语义是
+   **每次执行重新初始化**（native/旧产物 rc=2；发成声明内静态初始化得 3，值对拍当场红），
+   且 `__thread int *p = &a;` 的 `&a` 本来就不许进静态初始化（gcc `initializer element is not
+   constant`；native 侧 `c6c/src/parse_stmt.c6:941-944` 同样硬拒）。
+
+**三条实测红线**（宿主当场拒的形状，写在这里防懒实现）：
+- 拼写只能发 `__thread`：`gcc -std=c99 -pedantic -Wall -Wextra -Werror` 下 `__thread` **过**
+  （gcc 对 `__` 前缀扩展不做 pedantic 告警，clang 19 同口径也过），而 `_Thread_local` 报
+  `ISO C99 does not support '_Thread_local'`、`_Atomic` 报
+  `ISO C99 does not support the '_Atomic' qualifier` ⇒ **两个都不许发进产物**
+  （和批次 12 的 `__alignof__` vs `_Alignof` 是同一条纪律）。
+- **顺序**：`__thread static int a;` → `error: '__thread' before 'static'` ⇒ 必须发在存储类之后。
+- **每条声明都得带**：见第 4 点。
+
+**规模与风险**：`parse.c6` 6–10 行、`emitc.c6` 10–16 行，合计 **16–26 行**。风险面是
+`static_seen = 1` 会顺带亮 STATIC 位 ⇒ 回归重点是现有绿条产物文本逐字节不变（只有真写
+`__thread` 的源码才走新路径）。**sub-046 判 `emitc.c6:6902` 是死分支这件事复核成立**
+（全仓 `AST_DF_THREAD_LOCAL` 只有定义 + 一处读、无写点），但理由要说准：不是「静默发成普通
+static」，而是 parse 期就 2 条错、rc=1 无产物；真补时若只加 flag 不修声明拆坏，会造出更糟的
+**静默错**（变量名取成 `int`、初值丢失）——本批的危险类注意事项在此。
+
+**验收**：可比集 **103 → 104**（`native-only.txt` 摘掉 `tls_atomic`）；legacy 期望
+`104 / 0 / 1`（sub-048 已实测）；ast 在 C-A 之后是 `100/3/1`，本批后 **`101/3/1`**
+（分母 +1，红名单不变）；`llvm-diff.sh` 期望 +1 一致；`c99cli` 101/0、`c99ext` 25/0；
+值对拍三方 stdout+rc 逐字节（native 33 / 旧 33 / 新 33），并核产物
+`grep -c '_Thread_local\|_Atomic' = 0`、`grep -c '__thread static' = 0`。
+**建议同时补 2 条语料**（现语料只盖单线程 + 一个局部指针）：两线程各自读写同一 `__thread`
+变量（native/旧 55）、块内 `__thread` 的重初始化次序（native/旧 2）——按补语料工单一起走，
+避免中途改分母。
+表侧由 monitor 改：`native-only.txt:17` 行删 + `:4-5` 理由重写、
+`c99-diff.sh:54-56` 与 `llvm-diff.sh:33-35` 的同款抄写、
+`c99-out-of-scope.txt:52-53,103` 里「旧后端同样做不到」的定性**撤回**（那是照抄没跑三向）。
+另记一处账本勘误：`emitc.c6` 从来不在 `c6c/src/`（它在 `std/analysis/`），登记表与本仓若干
+文档里 `c6c/src/emitc.c6:8905` 这类写法要改。
+
 ## 出口盘点：91 处 `em_todo` 与后续批次 N1–N9（2026-12-15，sub-046 只读普查，monitor 复核）
 
 全仓 `em_todo(self, …)` 调用点 **91 处**（`grep -c em_todo` = 96 行里 1 处是函数定义、4 处是注释）。

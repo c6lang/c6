@@ -86,7 +86,7 @@
 1. `:41` `$C6C --emit-c "$f" -o "$TMP/$name.c"` → `$C6C --emit-c "$f" -o "$TMP/$name.c"` **可以整行不变**，只要 `--emit-c` 这个名字被新发射器承接（见 §6.3 的语义迁移）。若走 `--emit-c99`，则改成 `--emit-c99 --single-c -o ...`（新后端逐文件模式对 `-o` 文件路径的规则不同：`docs/reference/c99-backend.md:164-175`）。
 2. `:44` `$CC -w -O1` → **必须**收紧成 `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror`，理由：新后端已经由 `c99perf` 的 `strict_warnings_max=0`（`c6c/bench/c99-thresholds.json`）承诺严格 0 告警，差分脚本继续 `-w` 等于把新后端最好的一条性质扔掉不测。
 3. `:38-40` 的 `native-cc` 分支不变（native 仍是 oracle）。
-4. `:24-26` 注释里「C99/LLVM 后端还没发构造函数里调 `c6c_tls_setup()`」这条对 `__thread` 的口径要重述：新后端不发构造函数补丁，而是靠宿主 libc 的 `_Thread_local`（C11）或显式报错（`docs/design/c6-ast-c99-design.md:304`），所以 `tls_atomic` 该留在 `native-only.txt` 里，但注释要说清「新后端也不支持」而不是「还没发」。
+4. `:24-26` 注释里「C99/LLVM 后端还没发构造函数里调 `c6c_tls_setup()`」这条对 `__thread` 的口径要**整段重写**（2026-12-16 实测更正）：新后端**不需要**任何构造函数补丁——它发的是宿主 cc/glibc 的真 TLS，初值、`%fs` 基址、跨 TU 可见性全由宿主负责（`c6c/lib/rt.c6` 那套 `c6c_tls_setup`/`__c6_fsbase` 镜像方案是 native 后端的私事，与 C99 路无关）。真正的拦路是**前端不认识关键字**：`std/analysis/lex.c6:186-205` 关键字表与 `parse.c6:4052-4060` 说明符循环都没有 `__thread`/`_Thread_local`/`thread_local`（各 0 命中），于是 `__thread` 落进 `parse.c6:4249` 的 AT_NAMED 兜底被当类型名、声明被拆坏。所以这条注释不该说成「新后端也不支持」，而该说成「**旧后端能过、新后端缺前端识别**」（`c6c/tests/c/tls_atomic.c` 三向 native 33 / 旧产物 33 / 新后端 rc=1，见 `c99-emitc-parity.md` 批次 16）。拼写纪律：产物只发 `__thread`——`_Thread_local` 与 `_Atomic` 在宿主口径 `-std=c99 -pedantic -Werror` 下被 gcc 直接拒（实测），与批次 12 的 `__alignof__` vs `_Alignof` 同条红线。
 
 **会失去意义的断言**：
 
@@ -373,9 +373,19 @@
      与文本/LVM 路（`asmout.c6:261`）都会发——**只有 `--emit-c` 这条 C99 路不分 `AX_MARK`**。
      所以准确说法不是「旧后端做不到汇编」，而是「**旧后端做都不做、且不报错**」：实测旧产物里
      `__asm__` 恒 13 处全是 rt 跳板、用户 asm 0 处，`invlpg` 字样 3 处全是函数名。
-   - 真正仍属「旧后端也做不到」的只剩 **`__thread`**（`native-only.txt:4-11`，踩空 `%fs`）。
-   - **结论：门槛从「三类挡箭牌」缩到「一类」**。删旧后端时不许再拿 async / asm 当「旧后端也不行」，
-     这两条恰恰是新后端必须补齐的账（asm 已排 `c99-emitc-parity.md` 批次 11）。
+  - ~~真正仍属「旧后端也做不到」的只剩 **`__thread`**~~ —— **这条也错了，2026-12-16 实测推翻**：
+    `tls_atomic.c` 三向对拍 native **rc=33**、旧后端 `--emit-c` 产物（1,203,835 B）`cc -w -O1`
+    编译过且**运行 rc=33**、旧 `--emit-llvm` 路同样 rc=33；把 `tls_atomic` 摘出豁免后整轮
+    legacy 尺子是 **`104 / 0 / 1`**（monitor 在自己树逐条复现）。新后端则是 **rc=1 无产物**，
+    四处 `解析器没认出这个构造`——根因只在 **std/analysis 前端不认识 `__thread`/`_Atomic`**
+    （`lex.c6`/`parse.c6` 各 0 命中），不是基址注册、不是初始化落地、不是链接可见性
+    （三者均已排除：把已过严格口径的产物手工改成 `static __thread` 形状，宿主 cc 全包了）。
+    修复约 **16–26 行、运行时 0 行**，规格见 `c99-emitc-parity.md` 批次 16（E-1）。
+    旧后端唯一的 TLS 死角是 `-emit-header`（`c6c/src/header.c6:1386-1387` 硬拒，因为它的 TLS 是
+    手写 `%fs` 影像而非 ELF TLS）——**切到新后端在这块不倒退**（新后端发宿主真 TLS）。
+  - **结论：三类挡箭牌全部撤销**——`async` 记错（旧后端能做对）、asm 是静默丢弃（不是做不到）、
+    `__thread` 旧后端实测能过。删旧后端时**一类都不许再拿来当「旧后端也不行」**；
+    这三条恰恰都是新后端必须补齐的账（asm 已落地=批次 11，`__thread`+`_Atomic`=批次 16）。
 5. **性能不回退**：`c99perf` 的 `size_ratio_max=8` / `cc_ms_max=2000`（`c6c/bench/c99-thresholds.json`）已经在挡旧形态，切默认后要求这两条继续绿；同时注意 `emit_ms_max=1000` 量的是 `c6c99` 进程耗时，搬进 c6c 之后这个数会包含 c6c 自身启动成本（`c6c/bench/bench.py` 的编译耗时口径，`C6CCheck.cmake:294-303`），阈值可能要重标。另外旧产物是 1.2 MB 级、新产物是 KB 级，`cc_ms` 会**大幅下降**——阈值要重标而不是照抄（旧后端实测单文件 `arith_conv` = 1,210,815 B、`struct_return` = 1,228,994 B）。
 
 ## 7. 回滚方案与提交切分
