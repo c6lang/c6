@@ -315,12 +315,50 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
 
 ### 剩余门槛（按危险度）
 
-1. **危险类 2 条**（`complex` rc 0≠3、`is_constexpr` rc 42≠9）——静默错计数回到 2，先清这两条再谈别的；落点大概率在 `std/analysis/emitc.c6` 的复数算术与 `sizeof(void)` 折叠；
-2. **10 条显式发射失败**：6 条真缺口（`cleanup_attr` 作用域退出调用、`generic_array_decay`/`glob_addr_paren`/`packed_size` 的数组退化与 packed `sizeof`、`ternary_npc`、`typeof_*`）+ `trigraph` 的 CLI `has_directive` 一行 + 2 条内联汇编（`invlpg`/`ltr_clflush`，旧后端同样做不到，见 §8 坑 4）；
-3. **横切两项**：module 前缀与跨 TU 原型表（多 TU 链接实测 `multiple definition`）、`AD_TEST` 未发 test 函数与 runner（**123 个 test 体在新后端上是 0**；基线复测证实 51 语料里 29 份产物没有可执行入口就是这个原因，c6 语料的「行为一致」这把尺子实际只测到 1 条，旧后端测到 44 条）——**这是当前最大的覆盖面缺口**；**已完成（2026-12-15，横切批次 9）**：模块前缀（`aa/util.c6` 的 `shared_name` → `aa__util__shared_name`）+ 跨 TU `extern` 原型/类型表 + `AD_TEST` 发 `c6test_N` 与 runner `main`（实测产物入口为 `int32_t main(`；`test-block.c6` 14 个、`interface.c6` 22 个 test 函数），逐文件模式 + `-test` 显式 rc=2、不静默发无 runner 产物。我复测的覆盖面账：不带 `-test` 发射 **32/51**、可链 1、行为一致 1；带 `-test` 发射 16/51、**8 份能链能跑且 PASS/FAIL 判定与 native 一致（此前 0）**。`c99cli` 70→**75/0**（新增用例真断言前缀符号 + 跨 TU extern 表 + 严格 cc 多 TU 链接运行与 native 一致）。数字与取数陷阱记在 `c99-parity-baseline.md` 末尾「复测更新」；
-4. **大块语法面**：`new`/`@managed`+GC（须先冻结 `C6GcDesc` 布局；`docs/design/c99-runtime-contract.md`
-   已冻结：`BIT_GC=8`/`BIT_CO=16`、`C6GcDesc` 24B / `C6GcHdr` 40B、任务结构偏移不许动、13 个协程入口、9 个 GC 入口）、async 任务帧 9 文件（须复刻 `__c6_co_*` 契约，且发射器要剥成无 `rt` 的纯函数入口）、匿名 fn 字面量作语句；
-5. **类型保真度第二批**（第一批已合入但余量在 `parse.c6` 的 qflags：`addr_of_global` 指针目标 const、`realworld` 二维数组形参、`c99-semantics`/`is_constexpr` 归属差、`/* fallthrough */` 注释）。
+> 本段 2026-12-16 重写：早先版本还写着「危险类 2 条 + 10 条显式发射失败 + invlpg/ltr 旧后端也做不到」，
+> 那是批次 9/11/12 之前的账，已按下面的实测数替掉。
+
+0. **发版阻断（不属于 c99 的账，但挡在 tag 前面）**：`std/data/pe.c6` native 产物运行期 SIGSEGV
+   （rc=139），由未推提交 `09b26aa`（只改 `c6c/lib/rt.c6` 每线程 `%fs` 块）引入，
+   见 §事故记录 5；sub-052 在修。**这条不修，推上去 `wasm32` 作业必红。**
+1. ~~危险类 2 条（`complex`、`is_constexpr`）~~ **已清**（批次「显式发射三项清理」+ 26 条防回归断言）：
+   三向实测 `complex` native/新/旧 = `0/0/0`、`is_constexpr` = `42/42/42`，
+   两条正控值已写进 `c99cli` 断言，改坏立刻变红（反向凭据齐全）。
+   **注意派工单里的期望方向我写反过一次**，sub-041 实测纠回并记在 `c99-emitc-parity.md` 批次 13 末尾。
+2. **尺子上剩 3 条显式发射失败**（可比集 103，`一致 100 / 不一致 3 / 跳过 1`）：
+   `generic_array_decay` + `ternary_npc` → **批次 C-B（sub-049 在跑）**，
+   `cleanup_attr` → **批次 C-C**。三条都是同根因的两层账（`_Generic` 整段被 `ps_skip_parens`
+   跳过、C11 三目类型合成、声明属性→作用域退出调用）。
+   已由旧账清掉的：`packed_size`（批次 C-A，2026-12-16 合入）、`invlpg`/`ltr_clflush`（批次 11 asm）、
+   `typeof_func`/`typeof_qualifier`/`glob_addr_paren`/`trigraph`（前几批）。
+   **`invlpg`/`ltr_clflush` 的旧定性已撤销**——它们不是「旧后端也做不到」，而是旧后端
+   **把用户 `__asm__` 整段丢弃且不报错**（`c6c/src/c99.c6:695` 的 `case IR_COMMENT`），
+   详见 `c99-legacy-removal.md` 门槛 4 与 `c99-parity-baseline.md` 的「尺子可信度限定」。
+3. ~~横切两项~~ **已完成**（批次 9）：module 前缀 + 跨 TU `extern` 原型/类型表 +
+   `AD_TEST` 发 `c6test_N` 与 runner `main`。覆盖面账：带 `-test` 8 份能链能跑且
+   PASS/FAIL 判定与 native 一致（此前 0），`c99cli` 70→**101/0**（含 sub-041 的 26 条）。
+   **现在真正的覆盖面缺口换了两处**：
+   ① **8 条「无出口静默错」**（`emitc.c6` 的 91 处出口之外，`emitc_errors` 不计数、尺子看不见），
+   其中 `case 1 ... 5:` 区间是我唯一亲手复现的「旧后端算对、新后端算错值」
+   （native/gcc/旧产物 `15` vs 新产物 `1`）→ **批次 15（危险类，排在 C-C 之前）**；
+   ② 普查严格口径只有 **81/110**（25 份产物过不了 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror`），
+   根因分类与「哪些够格进登记表」由 sub-051 在盘。
+4. **`__thread` 已从前置研究转为可排批次**：批次 **16（E-1）**，`parse.c6` + `emitc.c6` 共
+   **16–26 行、运行时 0 行**（三个候选缺因基址注册/初始化落地/链接可见性全部实测排除）。
+   旧后端在同一把尺子上**能过**（`tls_atomic` rc=33，摘出豁免后 legacy `104/0/1`）⇒
+   **不够格进 out-of-scope，门槛 4 上最后一类挡箭牌撤销**。规格、三条实测红线
+   （只发 `__thread`、必须发在存储类之后、`em_extern_var` 也得带上）见 `c99-emitc-parity.md` 批次 16。
+   大块语法面仍是 GC（批次 5，须先冻结 `C6GcDesc` 布局，已在 `c99-runtime-contract.md` 冻结）
+   与 async（批次 6，任务帧 + 剥 `rt` 的纯函数入口），以及 **N1 位置出口 = 硬门槛 2**
+   （91 处 `em_todo` 全部缺 file/col，4 处还传输出游标 `self->line`）。
+5. **类型保真度第二批**：第一批已合入，余量除 `parse.c6` qflags（`addr_of_global` 指针目标 const、
+   `realworld` 二维数组形参、`/* fallthrough */` 注释）之外，**批次 C-A 有意没覆盖的属性形态
+   要一并接走**：成员级 packed 挂具名字段类型、变量级 packed 无写入点、`_Alignas` 关键字不进捕获链、
+   `__declspec`/`#pragma pack` 无捕获点、非常量 `aligned(N)` 回落 16 是猜测值、
+   20 处丢弃型 `ps_skip_attrs` 吞属性——逐条见 `c99-emitc-parity.md` 批次 12 落地记录。
+6. **构建图与测量环境的三处地基问题**（都会让人「全绿但没测到东西」）：
+   `cmake/C6C.cmake:54` 的 `C6C_SRCS` 不含 `std/**.c6`（sub-050 在修）；
+   CI 用 Makefiles 时自定义命令只比时间戳；`std-tests.sh` 只 `-fsyntax-only` 不跑 test 块。
 
 ### 删除前的耦合归零（进行中）
 
@@ -336,4 +374,7 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
 搬家是否无害的判据（均已实测）：旧 `--emit-c` 产物逐字节 0 差异、`c99test` 一致 103 / 不一致 0 / 跳过 1、
 `selfhost` 的 `c6c2 == c6c3` 逐字节相同（3,494,160 字节）、`c6c-objcopy`/`c6c-ar` rc=0、`daily` 5/5。
 
-目标仍是 §3 的门槛：可比集行为一致回到 **103/103**，且 `tests/*.c6` 上「产物能编」不低于旧后端。
+目标仍是 §3 的门槛：可比集行为一致回到 **0 不一致**。但**分母本身正在被扩**，别把 103 当常数：
+批次 11 之后可回收 5 条 asm 豁免（→108，卡在尺子不分后端，见 `c99-emitc-parity.md` 批次 11 落地记录）、
+批次 16 之后可回收 `tls_atomic`（→109，legacy 已实测 `104/0/1`）。
+所以「103/103」这句要读成：**在回收后的最终可比集上，新后端与旧后端行为一致且旧后端红线不动**。
