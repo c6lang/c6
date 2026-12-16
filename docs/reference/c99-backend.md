@@ -235,19 +235,34 @@ parse 阶段即拒绝）、嵌套/依赖型复杂泛型与泛型函数、`async`
 
 **无出口静默错（比显式失败更危险：产物编得过、跑得出、结果错或是非法 C，`emitc_errors` 不计数）**：
 
-| 构造 | 表现 | 三向对拍（monitor 复核过第 1 行） |
-|---|---|---|
-| GNU 区间 case `case 1 ... 5:` | `... 5` 在 **parse 阶段**就没进 AST，产物退化成 `case 1:` | **native 15 / gcc 15 / 旧后端产物 15 / 新后端产物 1**，`rc=0` 无诊断——唯一一条「旧对、新错值」 |
-| 元组字面量赋元组变量 `(int,int) t = (1,2);` | 解析成**逗号表达式**（非 `AE_TUPLE_LIT`），产物 `struct c6_tuple_… t = 1, 2;` | `cc: invalid initializer` |
-| 闭包临时值调用 `mk()(3)` | 声明顺序错：`k` 排在使用它的 `c6_fn_0` 之后 | `cc: 'k' undeclared` |
-| 变参函数指针→闭包 | 静默包 thunk、ABI 凑巧对；**旧后端会明确报错** | 比旧后端退步 + 丢一条已有诊断 |
-| 非 async 函数里裸 `co;` | 原样透传 | `cc: 'co' undeclared`（旧后端报「未声明的标识符」） |
-| 临时值接收者 `pick(2).area()` | 产物 `Circle_area(&pick(2))` | 对临时值取地址，非法 C |
-| 全局闭包初始化 | 产物是非常量初始化器 | 编译失败（旧后端同限制） |
-| 结构体内联方法的 `this` | 产物引用未声明的 `this` | 编译失败 |
+下表 2026-12-16 由 sub-053 用 `c6c99 --emit-c99 --single-c`（新）/ `c6c --emit-c`（旧）
+两路真产物 + native 三方对拍逐条重做，monitor 抽验后**推翻了原表的四处描述**（见每行 ⚠ 与表下注）：
 
-另有两处 **parse 直接拒**而旧后端能过，按登记口径（旧后端能过 ⇒ 真缺口）要补：
-计算 goto（`&&lab` / `goto *p`）、`typeof(类型)`（`typeof(expr)` 已通）。
+| 构造 | 表现 | 三向对拍 |
+|---|---|---|
+| GNU 区间 case `case 1 ... 5:` | ⚠ **根因不在 parse**：`parse.c6:7863-7875` 确实把上界解析进 `AS_CASE.expr2`（`:9599` 还有自测保证非空），是 **`emitc.c6:8703` 的 `case AS_CASE:` 只发 `s->expr`、从不读 `expr2`** → 产物退化成 `case 1:`。误导来源是 dumper：`ast.c6:2816` 打印 AS_CASE 时也只 `du_expr(s->expr)` | **静默值错，唯一一条**：`s1a` native `range 100 100 100 0 0 100` / 旧产物同 / **新产物 `range 100 0 0 0 0 0`**，`rc=0` 无诊断。三个变体同根因（`s1b` 重叠区间 `10 10 20`→`0 0 0`、`s1c` 区间+fallthrough `3 2 -1`→`-1 2 -1`、`s1d` 区间在 default 后 `99 7`→`7 7`），**没有第二种错法** |
+| 元组字面量赋元组变量 `(int,int) t = (1,2);` | 解析成**逗号表达式**（非 `AE_TUPLE_LIT`），产物 `struct c6_tuple_… t = 1, 2;` | `cc: invalid initializer`。对照：花括号写法 `(int,int) u = {3,4};` **三后端都对**（`3 4`） |
+| 闭包临时值调用 `mk()(3)` | ⚠ 不是「`k` 声明顺序错」——env 与声明顺序都正常（产物里是合法的 `c6_cenv->k`）。真因：**调用点没过闭包跳板**，`mk` 返回 `void *` 却被原样发成 `mk()(3)` | `cc: called object is not a function`（native/旧产物都是 `clostemp 43`） |
+| 非 async 函数里裸 `co;` | 原样透传成 `co;` | `cc: 'co' undeclared`。注意 native 与旧后端**都先显式报错**（native 报「未声明的标识符」），所以这条尺子结构上量不到（走 `native-cc` 分支） |
+| 临时值接收者 `pick(2).area()` | 产物 `Circle_area(&pick(2))` | 对临时值取地址，非法 C（`lvalue required`）；native/旧产物都是 `temprecv 6` |
+| 全局闭包初始化 | 产物是非常量初始化器 `void *g = c6_clos_new(...)` | `cc: initializer element is not constant`。旧后端同限制**但给的是干净的 c6 错误** ⇒ 新后端是「把一条好诊断退化成 cc 错」 |
+| 结构体内联方法 `struct Box { int len; int size(){…} };` | ⚠ 产物引用的不是 `this` 而是**裸字段名**：`emitc.c6:7009` 的 MVP 把方法发成 `int32_t Box_size(void) { return len + 1; }`（丢接收者形参），且调用点 `b.size()` 未 mangle | `cc: 'len' undeclared` + 成员不存在。native/旧后端都先明确拒绝「不能在 struct 内定义函数」 |
+
+⚠ **从本表删除的一行**：「变参函数指针→闭包 = 静默包 thunk、ABI 凑巧对、比旧后端退步」——
+实测新后端**显式报错**（`发射失败：有 2 处未支持构造 / variadic closure type @ 11 /
+closure from function pointer (variadic/unknown)`），旧后端同样明确拒绝
+（`a variadic function pointer cannot be wrapped into a closure`），
+**属显式 `em_todo` 且与旧后端持平**，不是静默错。
+
+另有**一处真退步**（按登记口径「旧后端能过 ⇒ 新后端真缺口」，不许进 out-of-scope）：
+**计算 goto**（`void *p = &&lab; goto *p;`）——native 与旧后端产物都正常跑出
+`cgoto 111 222`（旧后端有 `IR_LABELADDR`/`IR_JMPIND`），新后端在 **parse 层**就没这个
+AST 节点，直接显式拒（`解析器没认出这个构造 @ 4`）。
+⚠ 原表把 `typeof(类型)` 也列成「parse 直接拒而旧后端能过」，**方向完全写反**：
+实测 `typeof(P)` / `typeof(struct P)` 是**新后端能过（rc=0）、旧后端与 native 报错**
+（`variable 'p' must be initialized`）；`typeof(int)` / `typeof(变量)` 三后端都通；
+真正还不通的是 `typeof(算术表达式)`（`typeof(3+4)`），且它走的是 **emitc 层 `AT_TYPEOF`
+的 `em_todo`（显式报错）**，不是 parse 拒。
 
 切片边界检查与 `c6rt` 运行时：默认对 `s[i]` 发 `c6_slice_at(len, i)`、对区间
 `s[lo:hi]` 发 `c6_slice_span(len, lo, hi)`（越界打印并 `abort`）。错误槽

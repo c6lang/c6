@@ -312,13 +312,36 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
    「rt: 每线程运行时状态（调度器/epfd/错误槽/errno/临时缓冲挂 %fs 块）」，**只改 `c6c/lib/rt.c6`
    （+388/−117）**，父提交 `d20c026` 复验 rc=0。2×2 交叉：`origin 编译器+origin 库=0`、
    `HEAD 编译器+origin 库=139`，且 `std/data/pe.c6`/`std/text/str.c6`/`std/core/types.c6`
-   在 `origin/main..HEAD` **零改动** ⇒ 锅在编译器/运行时侧。
+   在 `origin/main..HEAD` **零改动**。
+   ⚠ **我当场下的结论「锅在编译器/运行时侧」是错的**，sub-052 用 gdb 现场推翻：
+   真因是 `std/data/pe.c6` 里**长期潜伏的越界写**——`mk_pe`（`:291-293`）填 `.text` 节时写
+   `buf[0x400..0x5FF]` 并 `return 0x600`，而三个调用方（`:297/:345/:368`）给的都是
+   `static char [1024]` ⇒ **每次调用无条件越界 512 字节**。崩不崩只取决于「最后一个 static
+   尾部到页边界还剩多少」：`d20c026` 时余量 1016 B 被零填页吸收，`09b26aa` 把 bss 顶高到只剩
+   376 B ⇒ 跨进未映射页。这也解释了那条**不对称指纹**（单跑第 28 块 rc=0、全量跑崩：
+   单跑时前 26 块 static 不进镜像，bss 小、余量 3432 B）。旁证：`FS=0` 证明崩的是普通 bss store
+   与 `%fs` 块无关；给 rt.c6 再加 16 KB 静态数组**仍 rc=139**（越界跟着 bss 尾走）——
+   **靠改 rt.c6 让它变绿纯属再掷一次骰子**。修法见 `ee240a4` 之后的 pe 批次（缓冲 1024→0x600，
+   不动任何断言/期望值/skip）。
+   **教训加一条**：`09b26aa..HEAD` 零改动 ≠ 无罪；越界写只有撞上布局变化才现形，
+   「哪个提交引入的」和「哪个文件有 bug」可以不是同一个。
    **为什么 `daily 5/5`、`regression 114/114`、`-L c6c 99/99`、两把尺子全绿却漏它**：
    `c6c/tests/std-tests.sh:1-2` 逐模块是 `-fsyntax-only`（**只编不跑**，从不执行 test 块），
    全 CI 只有 wasm32 作业的 `c6c/tests/wasm/std-parity.sh` 真跑 `c6c -test`。
    上次绿 run（`47984695648`，2026-12-08）该步骤是 `PASS 220, FAIL 0, SKIP 4`。
    **教训（已写进发版 skill）**：本地门禁必须补跑 std-parity smoke，
    「只编不跑」的 std 覆盖等于没有覆盖。禁止用往 `std-parity-skip.txt` 塞 pe 的方式换绿。
+   **顺带一次 401 模块横扫的既有账**（sub-052，native `-test` 真跑 + `timeout 60`，
+   rc=0: 372 / SIGSEGV 139: 15 / 其他非零: 14；全部拿 `d20c026` 的 rt.c6 重跑交叉）：
+   只有 `std/data/pe.c6` 随 rt 版本翻转（139↔0），**其余全部既有、与 `%fs` 块无关**——
+   `std/net/*` 10 个模块 rc=139（h3c/h3conn/h3d/httpsa/https/quicconn/quicd/quictls/tlsclient/tlsrec，
+   wild-pointer load 或先 `FAIL: CTR 的 SP 800-38A…` 再 wild-read）、
+   `container/chan` 143 / `data/stl` 与 `os/resource` 137（挂死被 kill）、
+   `container/map|pqueue|set` 与 `encoding/aead` 139（= `std-parity-skip.txt` 已登记的 4 项）、
+   `container/span` 5 / `os/sync` 3 / `os/env` 2 / `core/geo, half` 等 rc=1（断言失败，部分依赖环境/libm）。
+   **两个后果**：① native `-test` 真跑**今天任何 CI 都不覆盖**，真要加进门禁会先撞出这十几个红
+   ⇒ 登记为阶段 F 之后的独立批次（先修 net/* 那批再加门禁，别用 skip 把它们合法化）；
+   ② 本轮 pe 修完后的横扫对照表要存档，作为「没有把既有问题弄得更糟」的凭据。
 
 ### 剩余门槛（按危险度）
 
@@ -345,9 +368,18 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
    `AD_TEST` 发 `c6test_N` 与 runner `main`。覆盖面账：带 `-test` 8 份能链能跑且
    PASS/FAIL 判定与 native 一致（此前 0），`c99cli` 70→**101/0**（含 sub-041 的 26 条）。
    **现在真正的覆盖面缺口换了两处**：
-   ① **8 条「无出口静默错」**（`emitc.c6` 的 91 处出口之外，`emitc_errors` 不计数、尺子看不见），
-   其中 `case 1 ... 5:` 区间是我唯一亲手复现的「旧后端算对、新后端算错值」
-   （native/gcc/旧产物 `15` vs 新产物 `1`）→ **批次 15（危险类，排在 C-C 之前）**；
+   ① **无出口静默错**（`emitc.c6` 的 91 处出口之外，`emitc_errors` 不计数、尺子看不见）——
+   **2026-12-16 sub-053 逐条复证后账本重记**（原记 8 条，实测 **1 条真静默值错 + 6 条静默坏产物 +
+   1 条与旧后端持平（原账面写错）+ 2 条方向写反**，详见 `c99-backend.md` 的表）：
+   `case 1 ... 5:` 区间仍是**唯一一条「旧对、新错值」**（我复证 `s1a`：native/旧产物
+   `range 100 100 100 0 0 100` vs 新产物 `range 100 0 0 0 0 0`，`rc=0`），但**根因在
+   `emitc.c6:8703` 不读 `AS_CASE.expr2`，不在 parse**（`parse.c6:7863-7875` 早就存了上界；
+   我被 `ast.c6:2816` 的 dumper 只打 `expr` 骗了一次）⇒ **批次 15 从「前端重写」缩成
+   emitc 一处 + dumper 一行**，排在 C-C 之前。
+   另有两处被推翻：变参 fnptr→闭包其实是**显式 em_todo 且与旧后端持平**（不是静默 thunk）；
+   `typeof(类型)` 的强弱方向**反了**（新后端 `typeof(P)` 能过、旧后端与 native 报错）。
+   新增一条**真退步**（旧后端能过 ⇒ 按口径不许进 out-of-scope）：**计算 goto**
+   `void *p = &&lab; goto *p;`——native/旧产物都跑出 `cgoto 111 222`，新后端 parse 层无此节点直接拒。
    ② 普查严格口径只有 **81/110**（25 份产物过不了 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror`），
    根因分类**已盘完（sub-051，2026-12-16，monitor 用真 ast 口径复证）**：
    A 摞 4 份 = 已知发射失败（`cleanup_attr` 走批次 14、`generic_array_decay`+`ternary_npc` 走批次 13、
