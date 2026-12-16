@@ -2877,6 +2877,10 @@ static void du_stmt(AstDump *d, AstStmt *s, int depth)
         dw_head(d, "case");
         dw_sp(d);
         du_expr(d, s->expr, depth + 1);
+        if (s->expr2) {
+            dw_sp(d);
+            du_expr(d, s->expr2, depth + 1);
+        }
         if (s->body) {
             dw_sp(d);
             du_stmt(d, s->body, depth + 1);

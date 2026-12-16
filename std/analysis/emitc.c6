@@ -160,6 +160,9 @@ enum EmitCLimits {
     EMITC_MAX_REQS = 160,    /* 本 TU 引用到的外来符号条目上限 */
     EMITC_MAX_TESTS = 256,   /* -test：test 块条目上限（native 的表是 512） */
     EMITC_POOL = 16384,      /* 「模块前缀 + 原名」的最终名常量池 */
+    /* 批次 15：GNU 区间 case `case lo ... hi:` 的发射约束。 */
+    EMITC_CASE_MAX_SPAN = 256, /* 跨度上限：hi-lo+1 超过它就不展开，显式 TODO（防产出行数爆炸的 C） */
+    EMITC_CASE_MAX = 128,      /* 单 switch 内为重叠检测而登记的 case 分支上限 */
 };
 
 /* 模块符号表条目的种类；em_sym_find 的 kinds 是 (1 << 本枚举值) 的掩码 */
@@ -9279,6 +9282,185 @@ static int em_asm_stmt(EmitC *self, Str t)
     return 0;
 }
 
+/* ================= GNU 区间 case `case lo ... hi:`（批次 15）=================
+ *
+ * parse.c6 早就把上界存进 AS_CASE.expr2（ps_case 里 `if (ps_accept(self,"...")) expr2 = ps_cond(self);`），
+ * 但发射层两个口（AS_SWITCH 的内联标号扫描 / em_stmt 的独立 AS_CASE）都只读
+ * `expr`、从不看 `expr2`，产物退化成 `case lo:` 一个标号——「旧后端算对、新后端
+ * 算错且不吭声」的静默值错（s1a native 100 100 100 0 0 100 / 新产物 100 0 0 0 0 0）。
+ *
+ * 修复口径（四条硬约束）：
+ * 1. 上下界都能折成整数字面量常量且 hi-lo+1 ≤ EMITC_CASE_MAX_SPAN 时，展开成
+ *    `case lo: case lo+1: … case hi:` 后接**同一份 body**——body 是 switch 块的
+ *    兄弟语句，多发的只是标号行，body 不复制；
+ * 2. 跨度超限 / 界折不动（枚举、浮点、非常量等怪形态）→ 显式 `em_todo`，
+ *    **任何情况下都不许退回「只发下界」的静默路径**；nerr>0 时 emitc_finish
+ *    返回 -2，CLI 报「发射失败：有 N 处未支持构造」并不落盘；
+ * 3. 重叠检测：`case 1 ... 6` 与 `case 4 ... 9` 各自展开会出现重复标号，cc 直接
+ *    error: duplicate case value → 产出非法 C。发射前在同一 switch 内汇总各分支
+ *    可折叠的值域（区间按 [lo,hi]、单值按 [v,v]），两两求交，相交即整对分支都
+ *    显式 `em_todo`（"overlapping case range"）。native/c6 前端对重叠区间宽松
+ *    （s1b native 10 10 20），本批改为响亮失败——这是有意的行为变化；
+ * 4. 不含区间 case 的 switch 走**逐字节不变**的老路径（em_ice_expr 原字面量写法
+ *    也保留），tests/c 里没有区间语料，所以尺子数不应被本批推动。
+ */
+static void em_switch_cases(EmitC *self, AstStmt *it)
+{
+    AstStmt *seg_s[EMITC_CASE_MAX] = { 0 };  /* 对应的 AS_CASE 语句 */
+    int seg_range[EMITC_CASE_MAX] = { 0 };   /* expr2 非空 = 区间 case */
+    int seg_fold[EMITC_CASE_MAX] = { 0 };    /* 上下界（或单值）都能折成整型常量 */
+    int seg_bad[EMITC_CASE_MAX] = { 0 };     /* 0 正常 / 1 界折不动 / 2 过宽 / 3 重叠 / 4 空区间 */
+    i64 seg_lo[EMITC_CASE_MAX] = { 0 };
+    i64 seg_hi[EMITC_CASE_MAX] = { 0 };      /* 折叠后的值域（seg_range=0 时 lo==hi） */
+    AstStmt *t = 0;
+    int n = 0;
+    int has_range = 0;
+    int truncated = 0;
+    int i = 0;
+    int j = 0;
+    int idx = -1;
+    i64 lo = 0;
+    i64 hi = 0;
+    i64 v = 0;
+    i64 w = 0;
+    const char *why = 0;
+
+    if (!self)
+        return;
+    /* 预扫：本 switch 是否真的有区间 case。没有就走逐字节不变的老路径。 */
+    for (t = it; t; t = t->next) {
+        if (t->kind == AS_CASE && t->expr2) {
+            has_range = 1;
+            break;
+        }
+    }
+    if (!has_range) {
+        for (t = it; t; t = t->next) {
+            if (t->kind == AS_CASE) {
+                em_indent(self);
+                em_str(self, "case ");
+                em_ice_expr(self, t->expr);   /* case 标号是 ICE */
+                em_str(self, ":\n");
+            } else if (t->kind == AS_DEFAULT) {
+                em_indent(self);
+                em_str(self, "default:\n");
+            } else {
+                self->indent++;
+                em_stmt(self, t);
+                self->indent--;
+            }
+        }
+        return;
+    }
+    /* 登记：每个 AS_CASE 一条 seg，折叠值域。普通单值 case 折不动不改口径
+     * （em_ice_expr 本来就支持枚举成员等 ICE），只有**区间**折不动才显式 TODO。 */
+    for (t = it; t; t = t->next) {
+        if (t->kind != AS_CASE)
+            continue;
+        if (n >= EMITC_CASE_MAX) {
+            truncated = 1;
+            break;
+        }
+        lo = 0;
+        hi = 0;
+        seg_s[n] = t;
+        seg_range[n] = (t->expr2 != 0);
+        seg_bad[n] = 0;
+        seg_fold[n] = 0;
+        seg_lo[n] = 0;
+        seg_hi[n] = 0;
+        if (!em_cexpr_val(self, t->expr, &lo)) {
+            seg_bad[n] = seg_range[n] ? 1 : 0;
+        } else if (t->expr2) {
+            if (!em_cexpr_val(self, t->expr2, &hi))
+                seg_bad[n] = 1;
+            else {
+                /* 先判空区间（hi<lo），再判跨度。跨度用 w = hi-lo 且比较
+                 * w > SPAN-1，不用 hi-lo+1（两端一正一负极大时会溢出）；
+                 * hi>=lo 但 w 仍为负 => 真跨度溢出 i64，必然远超上限。 */
+                seg_fold[n] = 1;
+                seg_lo[n] = lo;
+                seg_hi[n] = hi;
+                w = hi - lo;
+                if (hi < lo)
+                    seg_bad[n] = 4;
+                else if (w < 0 || w > EMITC_CASE_MAX_SPAN - 1)
+                    seg_bad[n] = 2;
+            }
+        } else {
+            seg_fold[n] = 1;
+            seg_lo[n] = lo;
+            seg_hi[n] = lo;
+        }
+        n++;
+    }
+    /* 重叠检测：两个可折叠分支的值域相交即冲突。区间按 [lo,hi]、单值按 [v,v]，
+     * 相交的**整对**分支都记 bad=3（不许静默挑一支，也不许产出编不过的 C）。 */
+    for (i = 0; i < n; i++) {
+        if (!seg_fold[i])
+            continue;
+        for (j = i + 1; j < n; j++) {
+            if (!seg_fold[j])
+                continue;
+            if (seg_lo[i] <= seg_hi[j] && seg_lo[j] <= seg_hi[i]) {
+                seg_bad[i] = 3;
+                seg_bad[j] = 3;
+            }
+        }
+    }
+    if (truncated) {
+        /* 分支太多登记不下：重叠检测保证不了，宁可响亮失败（极端规模才走到）。 */
+        em_indent(self);
+        em_todo(self, "case range switch too large to check overlap", it ? it->line : 0);
+        em_str(self, ";\n");
+        return;
+    }
+    /* 发射：bad 分支显式 TODO；好区间展开成 case lo..hi 一排标号；单值 case 保持
+     * 老口径 em_ice_expr（原字面量写法不变）。body 是后续兄弟语句，天然共享一份。 */
+    for (t = it; t; t = t->next) {
+        if (t->kind == AS_CASE) {
+            idx = -1;
+            for (i = 0; i < n; i++) {
+                if (seg_s[i] == t) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx >= 0 && seg_bad[idx]) {
+                why = seg_bad[idx] == 1
+                          ? "case range bound not a constant"
+                          : seg_bad[idx] == 2
+                                ? "case range too wide to expand"
+                                : seg_bad[idx] == 3
+                                      ? "overlapping case range"
+                                      : "case range empty (hi < lo)";
+                em_indent(self);
+                em_todo(self, why, t->line);
+                em_str(self, ";\n");
+            } else if (idx >= 0 && seg_range[idx]) {
+                for (v = seg_lo[idx]; v <= seg_hi[idx]; v++) {
+                    em_indent(self);
+                    em_str(self, "case ");
+                    em_i64(self, v);
+                    em_str(self, ":\n");
+                }
+            } else {
+                em_indent(self);
+                em_str(self, "case ");
+                em_ice_expr(self, t->expr);   /* case 标号是 ICE */
+                em_str(self, ":\n");
+            }
+        } else if (t->kind == AS_DEFAULT) {
+            em_indent(self);
+            em_str(self, "default:\n");
+        } else {
+            self->indent++;
+            em_stmt(self, t);
+            self->indent--;
+        }
+    }
+}
+
 static void em_stmt_core(EmitC *self, AstStmt *s)
 {
     AstStmt *b = 0;
@@ -9403,26 +9585,56 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             it = b->body;
         else
             it = b;
-        for (; it; it = it->next) {
-            if (it->kind == AS_CASE) {
-                em_indent(self);
-                em_str(self, "case ");
-                em_ice_expr(self, it->expr);   /* case 标号是 ICE */
-                em_str(self, ":\n");
-            } else if (it->kind == AS_DEFAULT) {
-                em_indent(self);
-                em_str(self, "default:\n");
-            } else {
-                self->indent++;
-                em_stmt(self, it);
-                self->indent--;
-            }
-        }
+        /* 批次 15：case/default 标号统一交给 em_switch_cases——它对无区间的
+         * switch 保持逐字节不变的老口径，对 GNU 区间 case 做展开 / 响亮 TODO。 */
+        em_switch_cases(self, it);
         self->indent--;
         em_indent(self);
         em_str(self, "}\n");
         return;
     case AS_CASE:
+        /* 批次 15：独立 AS_CASE（不在 switch 兄弟链里的退化形态）。无区间时保持
+         * 逐字节不变的老口径；有区间按 expr2 展开成 case lo..hi，界折不动 / 过宽 /
+         * 空区间一律显式 em_todo——绝不退回「只发下界」的静默路径。此路径没有
+         * switch 上下文，重叠检测由 em_switch_cases 负责，这里不重复。 */
+        if (s->expr2) {
+            i64 lo = 0;
+            i64 hi = 0;
+            i64 v = 0;
+            i64 w = 0;
+            int bad = 0;
+            const char *why = 0;
+            int ok = em_cexpr_val(self, s->expr, &lo);
+            if (ok)
+                ok = em_cexpr_val(self, s->expr2, &hi);
+            if (!ok)
+                bad = 1;
+            else if (hi < lo)
+                bad = 4;
+            else {
+                w = hi - lo;
+                if (w < 0 || w > EMITC_CASE_MAX_SPAN - 1)
+                    bad = 2;
+            }
+            if (bad) {
+                why = bad == 1 ? "case range bound not a constant"
+                     : bad == 2 ? "case range too wide to expand"
+                                : "case range empty (hi < lo)";
+                em_indent(self);
+                em_todo(self, why, s->line);
+                em_str(self, ";\n");
+            } else {
+                for (v = lo; v <= hi; v++) {
+                    em_indent(self);
+                    em_str(self, "case ");
+                    em_i64(self, v);
+                    em_str(self, ":\n");
+                }
+                if (s->body)
+                    em_stmt(self, s->body);
+            }
+            return;
+        }
         em_indent(self);
         em_str(self, "case ");
         em_expr(self, s->expr);
