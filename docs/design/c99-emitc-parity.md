@@ -532,7 +532,9 @@ for-init 不建块）。6 处报错覆盖 3 个不同语法位置（块内声明
 别用 `em_name_lookup` 反查——同名 shadow 会错）；**for-init 只在真有 cleanup 时合成块**
 （零变化红线：现有 97 条 for 的产物文本不许变）。`return`/`goto` 路径已走 `em_run_cleanups_*`，
 是回归重点（cleanup 与 defer 共用同一个数组与 scope 栈）。
-验收：尺子 `102/1/1 → 103/0/1`；`cleanup_attr` 的 32 行 stdout 与 gcc **逐字节一致**
+验收：尺子 `103/1/1 → **104/0/1**`（**口径已更新**：本批原写 `102/1/1 → 103/0/1`，那是
+`tls_atomic` 还在 `native-only.txt` 时的分母 103；批次 16 摘行后可比集变 **104**，
+见提交 `fec5cb3`）；`cleanup_attr` 的 32 行 stdout 与 gcc **逐字节一致**
 （md5 `a7b090a7bb23048e753d819fcd7514ab`）；`c99ext` 的 defer/errdefer 25 条不许动。
 语料未覆盖需补测的两条：cleanup 作用域内 `return`、`goto` 跨 cleanup 作用域。
 

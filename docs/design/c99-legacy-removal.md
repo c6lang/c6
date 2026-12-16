@@ -283,7 +283,10 @@
 > 严格零告警数与行为一致数正在由基线复测重新出数，届时以
 > `docs/design/c99-parity-baseline.md` 为准，本表只作历史对照。
 
-先说口径差异：并行的「39/51 vs 17/51」里那个 **51 是历史语料数**（`CHANGELOG.md:1806`：`c6c/tests/c/` 当年「扩到 51 条」；`c6c/docs/acceptance.md:109` 与 `c6c/README.md:123` 的「51/51」同源）。语料现在是 **110 个 `.c`**（`ls c6c/tests/c/*.c | wc -l`），可比集是 **103**（减 `native-only.txt` 6 条 + `compile-only` 1 条，见 `c6c/tests/c99-diff.sh:29-37`）。以下数字来自本 worktree 实测（`cmake -S . -B build -DC6_ENABLE_TCC=OFF` → `cmake --build build --target c6c c6c99`，`gcc` 宿主）：
+先说口径差异：并行的「39/51 vs 17/51」里那个 **51 是历史语料数**（`CHANGELOG.md:1806`：`c6c/tests/c/` 当年「扩到 51 条」；`c6c/docs/acceptance.md:109` 与 `c6c/README.md:123` 的「51/51」同源）。语料现在是 **110 个 `.c`**（`ls c6c/tests/c/*.c | wc -l`），可比集现在是 **104**
+（减 `native-only.txt` **5** 条 + `compile-only` 1 条，见 `c6c/tests/c99-diff.sh:29-37`；
+**本节撰写时是 103** —— 那时 `tls_atomic` 还在豁免表里，批次 16（`7abd858`）后摘行，
+提交 `fec5cb3`。以下数字来自本 worktree 实测（`cmake -S . -B build -DC6_ENABLE_TCC=OFF` → `cmake --build build --target c6c c6c99`，`gcc` 宿主）：
 
 | 指标 | 旧 `--emit-c` | 新 `--emit-c99`（`--single-c`） |
 |---|---|---|
