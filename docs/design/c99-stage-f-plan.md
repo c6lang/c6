@@ -284,6 +284,79 @@ lex **62,452** / ast **10,736** / pp **9,533** / parse **5,988** 行——B1 四
   ast 侧的账全靠手工尺子（本文件里所有 ast 数字都是我手跑 `C6_EMIT_BACKEND=ast` 得到的）。
   详见 `c99-legacy-removal.md` §6.4c。
 
+### 切默认批的真实成本（2026-12-16 两路取证：sub-072 桥接依赖面 + sub-073 import 闭包；六条我都自己复验过）
+
+**先给结论**：「把 `emitc.c6` 桥进 c6c 单 TU」**技术上没有阻塞**（零撞名、不用改 cmake），
+但「切默认」不是一个批，而是 **4 个子批**，而且中途会撞上一条**我们所有尺子都照不到的盲区**（见下）。
+
+#### 1) 桥接本身：可行，且比预想小
+
+| 事实 | 我的复验 |
+|---|---|
+| `emitc.c6` 的顶层名与 c6c 原生名**交集为空**（321 × 1567 求交） | `emitc` 的函数名全带 `em_`/`emitc_`/`cl_` 前缀、tag 全带 `Em`/`Emit` 前缀，天然避让；**一个 alias 都不需要** |
+| **含 emitc 桥的完整单 TU 能用宿主 cc 编过** | 我在 sub-072 留下的探针上重跑：`gcc -x c -fsyntax-only c6c/src/c6c.c6` → **rc=0、0 error、1 warning**；`gcc -O0 -c` 出的 `.o` 里 `nm` 见 **5** 个 `emitc_*`（open/unit/program/finish/errors）——真编进去了，不是被静默跳过 |
+| 桥 `emitc` **不需要改 cmake** | `cmake/C6C.cmake:54` 是 `file(GLOB src/*.c6 CONFIGURE_DEPENDS)`，`:80-81` 已经把 `${C6C_ROOT}/std/analysis/*.c6` 整个 glob 进 `C6C_SRCS`（上一批为「改 std 不触发重编」补的那条） |
+| `emitc.c6` 的 `C6C_STD_C` 双口径分支数 = **0** | `grep -c C6C_STD_C std/analysis/emitc.c6` → 0（对照 `pp.c6` = 6、`parse.c6` = 6）⇒ 双口径**完全没开工**，但机械可解（它那 4 个 `#endif` 全在发射出去的字符串字面量里，别被骗） |
+| `c6c.lock` 不是连带负担 | CI 里 `c6c lock` / `--locked` **0 命中**；锁本身在 `be68a8b` 上就已陈旧（31 条 vs 实际闭包 61 条），**别把它混进这批**（重生成会把工程外的 `../std/analysis/*.c6` 写进锁，那是独立卫生决策） |
+
+子批切分（每批都能单独验证、都不改默认行为）：
+**B-a 纯桥** ~150–200 行 → **B-b 进程内脚手架** `--emit-c-dump` ~450 行 →
+**import 批**（见 §3）~193 行 → **B-c CLI 语义补齐** ~300–500 行 → **B-d 切默认** ~100 行 + 记分板复核。
+
+#### 2) ⚠ 真盲区：**我们的尺子一条都照不到 import**
+
+`grep -rl '^import ' --include='*.c6'` 实测：`c6c/tests` **0 条**、`c6c/bench` **0 条**、`tests/unit/cases` **0 条**；
+而 `std` + `examples` 下有 **494 条**。
+⇒ 可比集 104 那条尺子、`c99ext` 的 25 条、unit 的 21 条**全部是单 unit 语料**，
+`C6_EMIT_BACKEND=ast` 分支**永远碰不到** import 闭包这条路径。
+账面那句「新后端与旧后端完全齐平」**只覆盖单 unit 语义**，不覆盖多模块工程。
+
+#### 3) import 缺口：真实存在，但成本已定量（推翻了「无法定量」）
+
+我复现的凭据（`std/container/bag.c6`，`:28-29` import `std.core.types` / `std.text.str`）：
+
+| 做法 | 宿主结果 |
+|---|---|
+| `c6c99 --emit-c99 --single-c` 单发 `bag.c6` | **18 error**：`unknown type name 'i64'`×16、`'u32'`×2；产物里 `Str` **0 次**（基线 sha256 `610bde1f…` 可复现） |
+| 命令行再追加 `std/text/str.c6` | 更糟（工人实测 **129 error**）⇒「多列几个文件」这条路是死的，原因见下面的前缀塌陷 |
+| 旧后端 `c6c --emit-c` 同一份 | `-Wall -Wextra` 下 **0 error / 1608 warning**（全是 `unused-label`）；**注意：我先前记的「旧后端 0 error」只在无告警口径成立**，加 `-Werror` 它自己就 1608 |
+
+根因（三条都我树核过）：
+- `std/analysis` 六文件 `fopen` **全 0** ⇒ 这层**零文件 IO 是设计边界**（`pp.c6` 的 `#include` 只查调用方注入的虚拟文件表）；
+- `parse.c6:9317-9321` 的 `ps_import_decl` **只记名字**（`unit_add_import` + `AD_IMPORT` 节点），不加载、不报错、不忽略；
+- `emitc.c6:8779-8782` `case AD_MODULE: case AD_IMPORT: case AD_EMPTY: return;` ⇒ **import 在 C 产物里一个字节都不产**。
+
+外加一条**独立真 bug**：`em_program_all` 的四个 per-unit 循环里**只有 `em_unit_body` 那趟复位 `cur_unit`**
+（全文 `self->cur_unit = ` 只有 3 个赋值点：`:3780` / `:4326` / `:12096`）。
+⇒ 合并模式下所有 unit 的**定义**都按「最后扫到的那个 unit」的模块前缀发，而**引用**按真 owner 前缀发
+⇒ **定义与引用两套名**。单 unit 语料下这条恒等，所以现有尺子也照不到它。
+
+**最小修法（原型已在 `be68a8b` 上跑通）**：
+- **A**：`emitc.c6` `em_program_all` 三个共享定义趟各加 `self->cur_unit = u; self->ctx_unit = 0;` —— **+22 行（12 条真语句）**；
+- **B**：驱动层补闭包（`examples/c6c99.c6`，将来随 CLI 搬进 main）—— **+171 行**（5 个函数 + main 里 ~30 行接线），
+  用 **DFS 后序**天然把依赖排前面，环靠「先记账再递归终止」+ `AST_MAX_IMPORTS=64` 兜底；
+- **A/B 缺一不行**（只 B：bag 仍 149 error；只 A 手工列 unit：149）。
+  合上之后：人造 `m1/m2` 单文件 → 宿主 `-pedantic -Wall -Wextra -Werror` **0 error 0 warning**；
+  `bag.c6` → `unknown type name` **18 → 0**、`Str` **0 → 114**、三级前缀正确。
+- **出口判据用 `grep -c 'unknown type name' == 0`**（这才是 import 的尺子）；
+  总 error 允许 > 0，但必须逐项等于「依赖模块单独发射的 error 集」——
+  补上闭包会**暴露**各模块自身的发射缺陷（`str.c6` 43、`ini.c6` 45、`ass.c6` 43、`json.c6` 97、`map.c6` 泛型形参 4、
+  `path.c6` 三级可见性 3、`analysis/ast.c6` 定义点漏前缀 252），**那些是另外的账，别混进 import 这条**。
+- **「桥进 c6c 就白拿」不成立**：c6c 认 `import` 靠 `src.c6:163 c6_rewrite_modules()` 把
+  `import a.b.c;` **文本改写成 `#include`**，AST 侧是它**自己的 `Sym`/`type`/`ir`**，运行期从不构造 `AstProgram`
+  （`grep -rn 'AstProgram|emitc_program' c6c/src/*.c6` 只命中 `stdast.c6:317` 的 `--ast-dump` 脚手架）。
+  但**文件层可以白拿**：`src_load`/`find_include`（`-I`、include-once、路径缓存）与
+  `pm.c6:1540-1613` 那份「扫 import→建依赖→拓扑排序→报环」的实现可直接复用。
+  ⚠ 反例已实测封死：把 `import` 手写成 `#include` 内联成单 unit **能编过但语义错**
+  （全部符号前缀塌成最后一个 module 名；真语料 `bag` 里出现 `typedef int64_t std__text__str__i64;` 这种东西）。
+
+#### 4) 因此排期上的两条硬约束
+
+1. **A 与 sub-068 改的是同一个文件、正是 `em_program_all` 那几个循环** ⇒ import-A 必须排在 F-1 **之后**，
+   不能并行（本会话 std/analysis 互斥纪律的具体体现）。
+2. **L0 import 门禁批要先立**（`core/mem`、`core/err`、`container/heap`、`encoding/base64` + 人造 `m1/m2`）：
+   否则切完默认，多模块这条路径仍然是**没有回归保护**的状态——今天 494 份真语料全靠「调用方自己按拓扑序把文件名列在命令行上」这个隐式约定。
+
 ### B1 移植进度（`std/analysis/*` → c6c 单 TU；配方＝std 侧双口径 + c6c 侧桥文件 + 移植期脚手架）
 
 | 刀 | 模块 | 桥文件 | 脚手架 | 状态（均含两路 stage0 + 进程内取证） |
