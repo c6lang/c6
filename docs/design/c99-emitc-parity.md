@@ -404,6 +404,32 @@
 `emitc.c6` 仅在位真置起时发属性。回归重点：`aligned_string_global`、`elvis_op` 今天绿是靠
 「自然布局恰好一致」，最容易被顺手改坏。验收：尺子 `99/4/1 → 100/3/1`。
 
+**批次 12 落地记录（2026-12-16，sub-044 交付、我树 job-7 复验）：已合入，`100 / 3 / 1`**。
+min1 探针 native `5 14 7 5` == 改后产物 `5 14 7 5`（改前 `8 16 16 8`），严格口径编译过、
+产物里 `packed` 属性 3 处；`packed_size` 产物 6 处 `__alignof__`、0 处 `_Alignof`、运行 rc=0；
+三条绿条 stdout 逐字节不变；`--parse-dump` 65 份无属性语料 0 差异；普查 105/80 → **106/81**；
+selfhost `c6c2 == c6c3` 逐字节 4,219,096 B。改动只落 3 文件 +134/−8。
+
+**本批有意未覆盖的属性形态（真账，别当已修）**：
+1. **成员级 packed 挂在具名字段类型上**（`struct Outer { struct __attribute__((packed)) Inner in; };`
+   且 `Inner` 无独立定义）：parse 已在 `parse.c6:3582` 镜像到 `mtype`，但发射层走 `AT_NAMED`
+   分支刻意不发属性（避免与 `em_record_type` 重复挂文本）→ 定义处没写、字段处写了会少一份属性。
+2. **变量级 packed**（`__attribute__((packed)) char buf[10];`）：`em_var_decl` 会读
+   `AST_DF_PACKED`，但**没有任何写入点**——前导属性在 `ps_typespec` 落类型节点（`:4393`）
+   而非声明节点，`AST_DF_PACKED` 只有 `ps_struct_decl`/`ps_struct_spec` 两处写。**宁可不发也不猜**。
+3. **`_Alignas` 关键字路径**：`ps_skip_attrs_ex` 只认 `packed|__packed__` / `aligned|__aligned__`
+   两种 `__attribute__` 拼写，`_Alignas(T)`/`_Alignas(N)` 根本不进捕获链，`align` 保持 0
+   → 与改前行为一致（未新增风险，也未覆盖）。
+4. **`__declspec` / `#pragma pack`**：解析层无捕获点。
+5. **非编译期常量的 `aligned(N)`**：`ps_attr_aligned_val` 折不出常量时**回落到 16**，镜像继承同一个
+   16 —— 语义层与发射层同源，但那 16 本身是猜测值（要修得动 `ps_attr_aligned_val`，属语义层）。
+6. **20 处丢弃型 `ps_skip_attrs(self)` 调用点**（实测计数）：这些位置的属性被直接吞掉，
+   连 side table 都不写，镜像无从谈起。
+7. 附带挖出一个**构建图漏洞**（不在本批可改文件内）：`cmake/C6C.cmake:54` 的 `C6C_SRCS`
+   只 GLOB `c6c/src/*.c6`，不含 `std/analysis/*.c6` → 改 std/analysis 后 `c6c` 目标**不会重编**，
+   取证会拿到旧二进制（本批工人第一次跑 dump 全 0 就是这个原因，不是镜像失效）。
+   现绕法是 `touch c6c/src/c6c.c6`，属人肉依赖；已另派 sub-050 修依赖图（要求产物体逐字节不变）。
+
 ### 批次 13（C-B）—— `generic_array_decay` + `ternary_npc`：`_Generic` 落地（3 文件，中-大）⚠ ast.c6 + parse.c6 + emitc.c6
 
 **两条同根因，不许拆批**：`_Generic(...)`（含 `__builtin_choose_expr`）在 `parse.c6` 里被
