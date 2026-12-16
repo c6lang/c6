@@ -221,6 +221,16 @@
 尺子账（新后端 `C6_EMIT_BACKEND=ast`，可比集 103）：`94 / 9 / 1` → **`102 / 1 / 1`**，
 余 1 条**显式发射失败**（`cleanup_attr`，批次 C-C），
 旧后端同尺 **103 / 0 / 1** 一字节未动。
+**危险类（静默给错值）已清零**：批次 15 让 `case X ... Y:` 区间在发射期展开成
+共用 body 的一串 `case` 标号（跨度 >256、非常量界、`hi < lo`、以及**同一 switch 内区间重叠**
+一律显式 `em_todo` —— 重叠若各自展开会发出重复标号，宿主 `cc` 直接
+`error: duplicate case value`，那就是产出非法 C）。改前是三方里唯一错值的一条：
+native/旧后端 `range 100 100 100 0 0 100` vs 新后端 `range 100 0 0 0 0 0`（`rc=0` 无诊断）。
+根因**不在 parse**（`parse.c6` 早已把上界存进 `AS_CASE.expr2`），而在发射层只读 `expr`、
+且 `ast.c6` 的 dumper 也只打 `expr` —— 取证脚手架本身骗了我一次，dumper 已一并补上。
+另有三条「`rc=0` 零诊断的坏产物」已实测入账、正在止血：`goto *ptr` 发成
+未定义标号 `goto _;`、单层 `fn` 字面量把 closure 环境地址当函数指针（产物编得过、
+跑 `rc=139` 段错误）、以及两处 parse 期精确诊断被降级成发射层 todo。
 C 语料普查：发射 **108 / 110**、严格零告警 **83**（本轮起点 73 / 55；
 严格口径的唯一权威命令是 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`，
 去掉 `-O2` 会变 82/106，差额恰好 `sym_sub_const` 的 `-Warray-bounds`）。
