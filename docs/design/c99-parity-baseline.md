@@ -519,5 +519,32 @@ c6c/build/c6c99 -I . -I c6c/tests/c --emit-c99 --single-c --c99-runtime=inline -
 
 - 「可执行入口」这件事的真相与本文 §不可测清单里写的一致：**不带 `-test` 时 c6 语料本来就不该有入口**（test 块不是 `main`），所以那一列的 1 条不是退步而是口径本身的上限。批次 9 的意义在于 **`-test` 现在会发 runner**：产物里实测 `int32_t main(`，`tests/test-block.c6` 含 **14** 个 `c6test_` 函数、`tests/interface.c6` 含 **22** 个，跑出的 `N test(s), M failure(s)` 判定与 `c6c -test` 一致。
 - 取数教训（我在这轮自己踩了两次，写下来免得下次又照抄错数）：① 入口符号是 **`int32_t main`**，`grep 'int main'` 匹配不到，会得出「产物无入口」的假结论；② 给全部 51 份无差别加 `-test` 会把「本就没有 test 块 / test 体仍含未支持构造」的文件算进发射失败，16 与 32 的差是**口径差不是退步**。
-- 未闭的账（不在本批）：`tests/method.c6`、`tests/async.c6` 在 `-test` 下仍发射失败（test 体内的点方法调用 / async 构造），分别归 跨 TU 点方法 与 批次 6；`complex`、`is_constexpr` 两条值不符仍在，已单独派工清零。
+- 未闭的账（不在本批）：`tests/method.c6`、`tests/async.c6` 在 `-test` 下仍发射失败（test 体内的点方法调用 / async 构造），分别归 跨 TU 点方法 与 批次 6；`complex`、`is_constexpr` 两条值不符**已清零**（2026-12-15 复测 `complex` rc=3、`is_constexpr` rc=42，与 native 同值）。
+
+---
+
+## 尺子可信度限定（2026-12-15，旧后端静默丢弃审计之后补）
+
+本档「旧 `--emit-c` 同口径参照 **103/103、不一致 0**」那一行**不能**读成「旧后端语义正确」。
+审计（工单 sub-042）加我自己的复验坐实这把尺子有**两个结构性盲区**：
+
+| 盲区 | 机理 | 我复验到的事实（合入树上，2026-12-15） |
+|---|---|---|
+| **只比 stdout + rc**，且只比 native vs 旧产物 | 无输出副作用的构造被**整段丢弃**时两个产物打印一样，尺子读作「一致」 | `invlpg_old.c` 里 `__asm__` 命中 **13** 处，逐条看**全是 rt 跳板**（`s___c6_th_spawn`/`s___c6_swapstack`/`s___c6_tsl`/`s___c6_unlock_`/`s___c6_co_spawn`/`s___c6_atomic_inc`），**用户 asm 一条没进**；`grep invlpg` 的 3 处命中是函数名 `s_c6c_invlpg_compile_only`，**不是指令** |
+| **从不与真正的 C 编译器对拍** | 前端类型降级会**同时**污染 native 与旧产物，两边一起偏离 gcc，尺子按构造看不见 | `p_int128`：`gcc rc=1` / `native rc=0` / `旧产物 rc=0` / **新后端 rc=1**（新后端反而对）；`p_ldouble2`：`gcc rc=1` / `native rc=0` / `旧产物 rc=0` / 新后端 rc=0 |
+
+三条使用规范：
+
+1. **`103/0/1` 只表示「旧后端与 native 在这 103 条的可观测输出上不分裂」**，不是语义正确性的证明。
+   新后端切默认后这条判据继续用，但必须同时靠 `c99cli`/`c99ext` 的值级断言与 `-test` 覆盖面兜着。
+2. **`native-only.txt` 里那 5 条 asm 豁免不是「尺子安全」**，是「会红所以被请进跳过」
+   （`btc_bitops`/`cmpxchg16b`/`mmio_readasm`/`xadd_btsimm`/`xchg_matching`）；新后端 asm 落地后应收回。
+3. **引入第三方 ground truth**：`gcc -O1` 直接编原始 C 语料，做 native/旧/新 **三向**对拍。
+   四类能暴露盲区的语料已开进补语料工单：去 `getenv` 守卫的 invlpg/ltr 版（实测 native 与 gcc 都
+   `rc=139` 真执行了特权指令、旧产物 `rc=0`）、asm 输出喂 printf 版、`long double` 精度版、`__int128` 位宽版。
+
+顺带一条与本档直接相关的账：`p_ldouble2` 说明**新后端同样继承了 `long double`→`double` 的前端降级**
+（`c6c/src/parse_expr.c6` 的 `ir_ty_of` 把 `TY_LDOUBLE` 折成 `IRT_F64`）。这不是旧后端私产，
+**删旧后端不会自动消掉**；`__int128` 那条新后端已经发对（因为发射走真 C 类型、由宿主编译器算）。
+需要单开一批「前端类型宽度保真」的账。
 

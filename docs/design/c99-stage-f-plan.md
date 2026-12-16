@@ -245,6 +245,13 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
    取证必须：`rm -f c6c/build/c6c` → `cmake --build build-off --target c6c` → 看日志出现
    `用 /usr/bin/cc 编出自举编译器`、`nm -u | grep -c libtcc` 为 0、`ldd | grep -c tcc` 为 0；
    验完**记得再 `cmake --build build` 把 ON 版盖回去**，否则后续门禁用的是无 tcc 的产物。
+4. **`--emit-c` 不带 `-o` 会把 C 源写进 `a.out`，而 `a.out`/`a.out.fn` 在这个仓库里是被跟踪的文件。**
+   monitor 复验 async 那笔账时按 `--emit-c <src> > out.c` 的直觉调用了一次，结果 stdout 只拿到
+   44 字节提示、真正的 C 源写进了工作树的 `a.out`，`git status` 当场出现 ` M a.out` / ` D a.out.fn`。
+   已 `git checkout -- a.out a.out.fn` 还原，并逐棵树确认六位工人没有被同样污染（各自只有预期改动）。
+   规矩：**调 `--emit-c` 一律显式给 `-o` 且路径落在 `$TMPDIR`**，跑完 `git status --porcelain` 看一眼。
+   附带一条待办：仓库里跟踪着 `a.out` 这种构建残渣本身就是坑，值得单独一笔 `chore` 清掉（本轮不做，
+   避免与并行工人冲突）。
 
 ### 剩余门槛（按危险度）
 

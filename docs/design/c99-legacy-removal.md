@@ -350,7 +350,21 @@
    - **`invlpg`/`ltr_clflush` 不得进 out-of-scope 清单**（原门槛 4 曾把它们算作「旧后端也不行」）：三向对拍实测 native 与旧后端产物**行为一致**（`invlpg` 两边 `rc=0 out=ok=7`；`ltr_clflush` 两边 `out=ok=9`），只是旧后端过的方式是**把用户 `__asm__` 整段丢弃**，新后端是 `em_todo("AS_ASM")` 显式报错退出。按本文件自己定的登记口径——「旧后端能过 ⇒ 是新后端真缺口 ⇒ 不许登记」——它们属补齐 asm 发射的账，靠登记绕过去等于把两条真红藏起来。
 2. **诊断必须先能定位**：`c6c99` 现在对发射期未支持只报总数（`c6c99: error: 发射失败：有 N 处未支持构造`，`examples/c6c99.c6:1113`），**不给 file:line:col**。删旧后端之前必须补位置（`em_todo` 带节点 `line/col`，`docs/design/c6-ast-c99-design.md:143` 已要求节点带位置），否则线上一旦有用户程序落到未支持分支，没人知道是哪一行。这条是硬门槛，成本最低、收益最大。
 3. **c6 扩展的未支持清单要显式化**：把 `docs/reference/c99-backend.md:219-224` 的「仍未支持」搬进 `c6c/tests/c99-out-of-scope.txt` 同格式的清单，让「不支持」是**登记过的**，不是测试红的。
-4. **`__thread`/内联汇编/`async` 明确划出旧后端的账**：这三类旧后端也做不到（`native-only.txt:4-11` 记录了 `__thread` 会踩空 `%fs`、内联汇编在文本后端被整段丢弃；`docs/design/c6c-async-state-machine-design.md:357-358` 说 async 只在 native x64 实现，`--emit-c` 遇到 async body 直接 rc=1）。它们**不该挡**删除，但必须在文档里写「删除后仍然只有 native 支持」，以免被读成「新后端补齐了」。
+4. **`__thread`/内联汇编/`async` 这笔账要重算——原文有两条记错了（2026-12-15 我在合入树上复验）**：
+   - **`async` 更正**：原写「`--emit-c` 遇到 async body 直接 rc=1」是**错的**。实测
+     `./c6c/build/c6c -I . --emit-c -o $TMP/async.c examples/stdasync.c6` → **rc=0、2,012,665 B**，
+     `cc -w -O1 -lm` 通过，跑出来 **「25 check(s), 0 failure(s)」与 native 二进制 stdout 逐字节相同**。
+     旧后端有完整的协程/任务发射路径（`c99.c6:184-188` 那张 `s___c6_co_*` 入口表就是它的痕迹）。
+     所以 async **不属于**「旧后端也做不到」，它是旧后端**已经做对**、新后端**还没做**的账（归批次 6）。
+     `docs/design/c6c-async-state-machine-design.md:357-358` 那句「只在 native x64 实现」需按此复核。
+   - **内联汇编更正**：丢弃点精确在 **`c99.c6:695` 的 `case IR_COMMENT:`**（该分支无差别把 IR 节点
+     发成 `/* %u */` 注释）。上游 `parse_asm.c6` 已把整条 asm 正确落成带 `AX_MARK` 的节点，native 路
+     与文本/LVM 路（`asmout.c6:261`）都会发——**只有 `--emit-c` 这条 C99 路不分 `AX_MARK`**。
+     所以准确说法不是「旧后端做不到汇编」，而是「**旧后端做都不做、且不报错**」：实测旧产物里
+     `__asm__` 恒 13 处全是 rt 跳板、用户 asm 0 处，`invlpg` 字样 3 处全是函数名。
+   - 真正仍属「旧后端也做不到」的只剩 **`__thread`**（`native-only.txt:4-11`，踩空 `%fs`）。
+   - **结论：门槛从「三类挡箭牌」缩到「一类」**。删旧后端时不许再拿 async / asm 当「旧后端也不行」，
+     这两条恰恰是新后端必须补齐的账（asm 已排 `c99-emitc-parity.md` 批次 11）。
 5. **性能不回退**：`c99perf` 的 `size_ratio_max=8` / `cc_ms_max=2000`（`c6c/bench/c99-thresholds.json`）已经在挡旧形态，切默认后要求这两条继续绿；同时注意 `emit_ms_max=1000` 量的是 `c6c99` 进程耗时，搬进 c6c 之后这个数会包含 c6c 自身启动成本（`c6c/bench/bench.py` 的编译耗时口径，`C6CCheck.cmake:294-303`），阈值可能要重标。另外旧产物是 1.2 MB 级、新产物是 KB 级，`cc_ms` 会**大幅下降**——阈值要重标而不是照抄（旧后端实测单文件 `arith_conv` = 1,210,815 B、`struct_return` = 1,228,994 B）。
 
 ## 7. 回滚方案与提交切分
