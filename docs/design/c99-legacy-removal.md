@@ -76,7 +76,12 @@
 ### 2.1 `c6c/tests/c99-diff.sh`（唯一真消费产物的一条）
 
 - **语料**：`CORPUS=${CORPUS:-tests/c}`（`:11`），由 target 注入 `c6c/tests/c`，共 **110** 个 `.c`。
-- **排除口径**：`native-only.txt` 精确名匹配跳过（`:29-31`，当前 6 条：`native-only.txt:12-17`（5 条内核内联汇编 + `tls_atomic`），理由见 `:4-11`）；带 `/* compile-only */` 的计入 SKIP（`:34-37`，1 条）。→ **可比用例 103 条**。
+- **排除口径**：`native-only.txt` 精确名匹配跳过（`:29-31`，**当前 5 条**：都是内核内联汇编
+  `btc_bitops` `cmpxchg16b` `mmio_readasm` `xadd_btsimm` `xchg_matching`（`native-only.txt:9-13`）。
+  原第 6 条 `tls_atomic` 的豁免行**已摘掉**——批次 16（`7abd858`）让新后端真发 `__thread`，
+  摘行后两把尺子复跑实测 legacy **104/0/1**、ast **103/1/1**，提交 `fec5cb3`；
+  理由与反向账见 `c6c/tests/c99-out-of-scope.txt` 门槛 4①）；
+  带 `/* compile-only */` 的计入 SKIP（`:34-37`，1 条）。→ **可比用例 104 条**。
 - **差分对象**：**native 后端是参照物**，被测的是「`--emit-c` 出来的 C 经宿主 cc 编出来的程序」（`:47-54` 比退出码 + stdout 逐字节）。不是拿旧产物当尺子。
 - **宿主编译口径**：`$CC -w -O1`（`:44`）——**故意关掉所有告警**，因为旧产物过不了 `-Werror`（`docs/design/c6-ast-c99-design.md:69`：1,096 条 warning，主要是 `-Wunused-label`）。
 - **没有 golden**：产物只在 `$TMP` 里比行为，不落盘、不校验和（`:16-18` trap 删除）。

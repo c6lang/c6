@@ -21,7 +21,10 @@
 | 旧 `--emit-c`（同口径参照） | 50 / 51 | 0 | 0 | 0 | 46 | 44 | **2** |
 
 **尺子二：`c6c/tests/c/*.c` 语料 110 个 → 可比集 103**（可比集口径 = `c99-diff.sh:29-37,44`：
-减 `native-only.txt` 6 条（`btc_bitops` `cmpxchg16b` `mmio_readasm` `tls_atomic` `xadd_btsimm` `xchg_matching`）+ compile-only 1 条（`builtin_memcpy`）。native 参照 103/103 编好）
+减 `native-only.txt` 5 条（`btc_bitops` `cmpxchg16b` `mmio_readasm` `xadd_btsimm` `xchg_matching`；
+原第 6 条 `tls_atomic` 的豁免行已随批次 16 摘掉 —— 新后端自 `7abd858` 起真发 `__thread`，
+摘行后实测 legacy 104/0/1、ast 103/1/1，见提交 `fec5cb3`）+ compile-only 1 条（`builtin_memcpy`）
+⇒ **可比集 104**（本文件早先写的 103 与「native 参照 103/103」是摘行前的口径，保留作历史）。
 
 | 组合 | 发射成功 | 严格编译全过 | +`-Wno-unused-function` | 现行门禁 `cc -w -O1` | 行为一致 | **行为不符** |
 |---|---|---|---|---|---|---|
