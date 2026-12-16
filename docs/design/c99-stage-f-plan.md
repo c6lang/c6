@@ -254,6 +254,36 @@ lex **62,452** / ast **10,736** / pp **9,533** / parse **5,988** 行——B1 四
   `__asm__`** 过尺子，新后端是显式报错。按登记口径它们属真缺口，归 `c99-emitc-parity.md`
   **批次 11（用户 `__asm__` 发射）**，不进 out-of-scope。
 
+### CI 形态预演（发版前，2026-12-16，基线 `f11e606`）
+
+发版走「先推 main 盯 CI 绿，再打 tag」，所以推之前必须在**和 Actions 同形态**的树上量一次，
+而不是只信我这棵 `C6_ENABLE_TCC=ON` + Ninja 的开发树。两棵独立树（sub-070 一棵、我自己一棵）互相印证：
+
+- **configure/build**：`cmake -S <仓库根> -B <新目录> -DC6_ENABLE_TCC=OFF -DCMAKE_BUILD_TYPE=Release`
+  （⚠ **入口是仓库根**，`c6c/` 下没有 `CMakeLists.txt`；我第一版写 `-S c6c` 直接 configure 失败）。
+  生成器不写 `-G` ⇒ **Unix Makefiles**（与 CI 一致；Ninja 复演不出 make 只比时间戳那个坑）。
+- **stage0 文案是唯一的辨版凭据**：我这棵打出
+  `c6c: 用 /usr/bin/cc 编出自举编译器 (c6c/build/c6c，stage0 = 宿主 CC)` ⇒ 确为 OFF 形态。
+  （`nm -u | grep libtcc`、`ldd | grep tcc` 在两棵树上都是 0，**没有区分力**。）
+- **`-L c6c -LE perf` 的条数在两种形态下不同，且都对**：开发树（ON + Ninja）注册 **7 条**，
+  CI 形态（OFF + Makefiles + gcc）注册 **99 条** = 7 条门禁 + 92 条 `c6c-regression/*`
+  （分叉在 `cmake/C6Testing.cmake:232-257` 的 `elseif(BUILD_TESTING)` 分支）。
+  sub-070 实测 **99/99 通过（944.93s）**；我自己那棵跑完 952.10s 后
+  `Testing/Temporary/` 里**没有 `LastTestsFailed.log`**（ctest 只在存在失败时才写这个文件），
+  且 `c6c-wasmcheck` 在 `LastTest.log` 里是 `Test Passed.`。
+  两个数不同**不是矛盾**，报数时必须带上 configure 口径。
+- **`package` 作业的三条身份断言（`ci.yml:405-434`）我逐条实跑**：
+  ① `VERSION` == `C6C_VERSION` == tcc `C6_VERSION` → **绿**（三处都是 `0.8.0`）；
+  ② `grep -q "^## 0.8.0 — " CHANGELOG.md` → **绿**（破折号逐字节核过是 U+2014，不是连字符）；
+  ③ 存在主题**完全等于** `c6 0.8.0` 且正文非空的提交 → **红：`git log --format=%s | grep -cxF 'c6 0.8.0'` = 0**。
+  ⇒ 这就是发版链上**唯一**的红点，而且是「还没写那笔版本提交」，不是缺陷。
+  注意连带后果：`release` 作业 `needs: package`，③ 不放行时 Release **整体 skipped** 而不是红。
+- **⚠ 一条容易被误读的口径**：`grep -rn 'EMIT_BACKEND' .github/` = **0 命中** ⇒
+  CI 今天那五条 `--emit-c` 链**全部跑 legacy**，新后端在 CI 里**零覆盖**。
+  所以「切默认之后 CI 变绿」才第一次构成对新后端的 CI 验证；在那之前，
+  ast 侧的账全靠手工尺子（本文件里所有 ast 数字都是我手跑 `C6_EMIT_BACKEND=ast` 得到的）。
+  详见 `c99-legacy-removal.md` §6.4c。
+
 ### B1 移植进度（`std/analysis/*` → c6c 单 TU；配方＝std 侧双口径 + c6c 侧桥文件 + 移植期脚手架）
 
 | 刀 | 模块 | 桥文件 | 脚手架 | 状态（均含两路 stage0 + 进程内取证） |
