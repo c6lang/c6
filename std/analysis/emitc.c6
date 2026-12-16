@@ -85,6 +85,9 @@
  *     f-string/`@f-string` -> 逐 part 求值并调用 `c6_fmt_*`（`@f` 用 dup 副本）；
  *     简单 `struct Vec@T` -> 按需单态化 `struct Vec_int` 等并去重；
  *     区间 `foreach` -> C for；数组/切片 foreach -> 隐藏下标循环；
+ *     用户 `asm`/`__asm__` 语句（AS_ASM）-> 原文逐字节透传（模板串/约束串/操作数
+ *       表达式/相邻串拼接都不重写），只把 `asm`/`volatile` 归一成 `__asm__`/
+ *       `__volatile__`；原文不完整或操作数名会被改名时退回 TODO，不学旧后端丢弃；
  *     接口 `interface I` -> 两指针值 `struct I { void *obj; const struct I_vt *vt; }`；
  *       按用到的 `(I, 结构体)` 对发 `static const struct I_vt c6_vt_I_S` 与
  *       `static inline` 包装函数；赋值/实参/返回/`(I)c`/`&c` 插入转换；
@@ -103,7 +106,7 @@
  *   「这块没翻译」。当前未支持：AE_AWAIT/AE_STMT_EXPR/AE_ALIGNOF 等、
  *   变参/可失败闭包与嵌套/托管捕获闭包、非 sizeof 数组捕获、接口缺失 vtable
  *   的转换、`async`/`await`/GC、函数模板与复杂/嵌套泛型、AD_MACRO、
- *   AS_ASM/AS_CO/AS_SPAWN/AS_TASK/AS_THREAD、非区间非数组/切片 AS_FOREACH、
+ *   AS_CO/AS_SPAWN/AS_TASK/AS_THREAD、非区间非数组/切片 AS_FOREACH、
  *   AT_TYPEOF/AT_AUTO/AT_VALUE/AT_UNKNOWN、嵌套元组类型/`u[0][1]`、
  *   `t.__c6_t0` 直接成员名等。
  * - **单文件模式**：`emitc_program` 先发公共 preamble + 去重后的 slice 定义 +
@@ -8289,6 +8292,197 @@ static int em_foreach_iter(EmitC *self, AstStmt *s)
     return 1;
 }
 
+/* ---- 用户 asm 语句（AS_ASM）：原文透传 ----
+ *
+ * parse.c6 把 `asm`/`__asm__`/`__asm` 语句存成 `AS_ASM.text` = 从 asm 关键字到
+ * 配对右括号的**源码原文切片**（含 `volatile`、模板串、相邻字符串字面量拼接、
+ * 输出/输入/clobber 三段、命名操作数 `[p]`、数字匹配约束 `"0"`、`%%`/`$`/`\n`
+ * 转义）。发射侧把它原样回发即可：指令编码交给宿主 cc，我们不再自建
+ * mini-assembler。旧后端的做法是**整段丢弃用户 asm**（`invlpg` 三向对拍见
+ * docs/design/c99-emitc-parity.md 批次 11），那是静默错编，本模块不许学它——
+ * 所以只在**能保住原文**时透传，保不住就退回 em_todo 显式失败。
+ * 透传前后只做两件必要的事：
+ *  1) **拼写归一**：源里写 `asm` / `__asm` / `volatile` 的，产物统一发
+ *     `__asm__` / `__volatile__`。理由：产物要过 `cc -std=c99 -pedantic`，严格
+ *     C99 下宿主 cc 不认裸 `asm` 关键字（实测 gcc 12.3：`error: 'asm'
+ *     undeclared`），双下划线才是 -pedantic 收下的扩展拼写。源里**没有**
+ *     volatile 时不补 volatile——它会改变调度语义（禁止删除/重排）。
+ *  2) **改名守卫**：em_ident 把 `c6_`/`__c6_`/`__tcc_` 前缀改写成 `c6u_…`，
+ *     而操作数表达式里的名字必须与产物里的声明同名，否则透传会引用一个不存在
+ *     的名字。左括号之后（字符串字面量与注释之外）出现这类标识符 ⇒ 不猜，退回
+ *     TODO。
+ * 返回 0 = 已发出语句主体（不含结尾 `;`）；-1 = 不满足透传前提。 */
+
+static int em_asm_ws(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
+        || c == '\v';
+}
+
+static int em_asm_ident_ch(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* 跳过空白与注释：`asm` 与 `volatile`、`volatile` 与 `(` 之间源码里可能有注释 */
+static int em_asm_skip_ws(Str t, int i)
+{
+    while (i >= 0 && i < t.s.len) {
+        char c = t.s.data[i];
+
+        if (em_asm_ws(c)) {
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < t.s.len && t.s.data[i + 1] == '/') {
+            i += 2;
+            while (i < t.s.len && t.s.data[i] != '\n')
+                i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < t.s.len && t.s.data[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < t.s.len
+                   && !(t.s.data[i] == '*' && t.s.data[i + 1] == '/'))
+                i++;
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+/* t[i..] 恰好是标识符 w（后面不能再跟标识符字符）：命中返回 w 的长度，否则 0 */
+static int em_asm_word(Str t, int i, const char *w)
+{
+    int n = 0;
+
+    if (!t.s.data || i < 0 || i >= t.s.len || !w)
+        return 0;
+    while (w[n]) {
+        if (i + n >= t.s.len || t.s.data[i + n] != w[n])
+            return 0;
+        n++;
+    }
+    if (n <= 0)
+        return 0;
+    if (i + n < t.s.len && em_asm_ident_ch(t.s.data[i + n]))
+        return 0;
+    return n;
+}
+
+/* [from,to) 这段原文里（字符串/字符字面量与注释之外）是否出现了 em_ident 会
+ * 改写的标识符；命中即不可透传 */
+static int em_asm_has_rename(Str t, int from, int to)
+{
+    int i = from;
+
+    if (!t.s.data || from < 0)
+        return 0;
+    if (to > t.s.len)
+        to = t.s.len;
+    while (i < to) {
+        char c = t.s.data[i];
+
+        if (c == '"' || c == '\'') {
+            char q = c;
+
+            i++;
+            while (i < to && t.s.data[i] != q) {
+                if (t.s.data[i] == '\\' && i + 1 < to)
+                    i++;
+                i++;
+            }
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < to
+            && (t.s.data[i + 1] == '/' || t.s.data[i + 1] == '*')) {
+            int line = t.s.data[i + 1] == '/';
+
+            i += 2;
+            while (i < to) {
+                if (line && t.s.data[i] == '\n')
+                    break;
+                if (!line && t.s.data[i] == '*' && i + 1 < to
+                    && t.s.data[i + 1] == '/') {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            i++;
+            continue;
+        }
+        if (em_asm_ident_ch(c) && !(c >= '0' && c <= '9')) {
+            int s0 = i;
+            Str id = em_empty();
+
+            while (i < to && em_asm_ident_ch(t.s.data[i]))
+                i++;
+            id.s = (char[:]){ t.s.data + s0, i - s0 };
+            if (em_str_has_prefix(id, "c6_") || em_str_has_prefix(id, "__c6_")
+                || em_str_has_prefix(id, "__tcc_"))
+                return 1;
+            continue;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static int em_asm_stmt(EmitC *self, Str t)
+{
+    int i = 0;
+    int n = 0;
+    int vol = 0;
+    int is_goto = 0;
+
+    if (!self || t.s.len <= 0 || !t.s.data)
+        return -1;
+    i = em_asm_skip_ws(t, 0);
+    n = em_asm_word(t, i, "__asm__");
+    if (!n)
+        n = em_asm_word(t, i, "__asm");
+    if (!n)
+        n = em_asm_word(t, i, "asm");
+    if (!n)
+        return -1;                         /* 原文不是从 asm 关键字起：不猜 */
+    i = em_asm_skip_ws(t, i + n);
+    for (;;) {
+        n = em_asm_word(t, i, "__volatile__");
+        if (!n)
+            n = em_asm_word(t, i, "__volatile");
+        if (!n)
+            n = em_asm_word(t, i, "volatile");
+        if (n) {
+            vol = 1;
+            i = em_asm_skip_ws(t, i + n);
+            continue;
+        }
+        if (em_asm_word(t, i, "goto")) {
+            is_goto = 1;
+            i = em_asm_skip_ws(t, i + 4);
+            continue;
+        }
+        break;
+    }
+    if (i < 0 || i >= t.s.len || t.s.data[i] != '(')
+        return -1;                         /* 没有配对左括号：原文不完整 */
+    if (em_asm_has_rename(t, i, t.s.len))
+        return -1;                         /* 操作数名字会被 em_ident 改写 */
+    em_str(self, "__asm__");
+    if (vol)
+        em_str(self, " __volatile__");
+    if (is_goto)
+        em_str(self, " goto");
+    for (; i < t.s.len; i++)
+        em_ch(self, t.s.data[i]);
+    return 0;
+}
+
 static void em_stmt_core(EmitC *self, AstStmt *s)
 {
     AstStmt *b = 0;
@@ -8649,7 +8843,8 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         return;
     case AS_ASM:
         em_indent(self);
-        em_todo(self, "AS_ASM", s->line);
+        if (em_asm_stmt(self, s->text) != 0)
+            em_todo(self, "AS_ASM", s->line);
         em_str(self, ";\n");
         return;
     default:
@@ -11462,4 +11657,83 @@ test "批次9：-test 发 c6test_N 与 runner main（不开 -test 只留注释�
     emitc_open(&ec, out, sizeof out, o);
     if (emitc_unit(&ec, u) != n || strcmp(out, out2) != 0)
         return err(14, "开 -test 后两趟输出不一致");
+}
+
+/* 批次 11：用户 `__asm__` 透传。口径见 em_asm_stmt 上方的注释——保原文、只归一
+ * 关键字拼写；两种「保不住原文」的情形必须显式 TODO，不许静默丢（旧后端丢 asm 的
+ * 错编就是本批要结掉的账）。 */
+test "批次11：AS_ASM 原文透传/拼写归一/两处退回 TODO" {
+    u8 arena_buf[1 << 16] = { 0 };
+    Arena a = arena_make(arena_buf, sizeof arena_buf);
+    AstBuilder b = ast_builder(&a, S("asm11.c6"));
+    AstUnit *u = ast_unit(&a, S("asm11.c6"));
+    AstUnit *bad = ast_unit(&a, S("asm11bad.c6"));
+    AstDecl *fn = 0;
+    AstDecl *bfn = 0;
+    AstStmt *blk = 0;
+    char out[1 << 14] = { 0 };
+    char out2[1 << 14] = { 0 };
+    EmitOpts o = { 0 };
+    EmitC ec = { 0 };
+    int n = 0;
+
+    if (!u || !bad || b.oom)
+        return err(1, "工厂失败");
+
+    /* void f(void) { 四条 asm：verbatim / 拼写归一 / 不补 volatile / 相邻串拼接 } */
+    b.set_pos(3, 1);
+    fn = b.d_func(S("f"), b.t_void(), 0, 0);
+    unit_add_decl(u, fn);
+    blk = b.s_block();
+    fn->body = blk;
+    block_add(blk, b.s_asm(S(
+        "__asm__ __volatile__(\"lock xaddq %0,%1\":\"=r\"(old1),\"+m\"(m):\"0\"(r1):\"memory\")")));
+    block_add(blk, b.s_asm(S("asm volatile(\"ltr %w0\" : : \"r\"(sel))")));
+    block_add(blk, b.s_asm(S("__asm__(\"movq %1,%0\" : \"=r\"(y) : \"r\"(x))")));
+    block_add(blk, b.s_asm(S(
+        "__asm__ __volatile__(\"cmpq %2,%1\\n\\t\"\n\"sbbq %3,%0\"\n"
+        ": \"=r\"(a), \"+r\"(b) : \"r\"(x), \"r\"(g) : \"cc\")")));
+    block_add(blk, b.s_return(b.e_int(0, 10, 0)));
+
+    o.indent_width = 4;
+    emitc_open(&ec, out, sizeof out, o);
+    n = emitc_unit(&ec, u);
+    if (n <= 0 || emitc_finish(&ec) != n)
+        return err(2, "含 asm 的 unit 发射失败");
+    if (emitc_errors(&ec) != 0)
+        return err(3, "asm 透传不该记未支持构造");
+    /* 1) 数字匹配约束 `"0"`、命名模板、clobber 全串逐字节保住 */
+    if (!strstr(out, "__asm__ __volatile__(\"lock xaddq %0,%1\":\"=r\"(old1),"
+                     "\"+m\"(m):\"0\"(r1):\"memory\")"))
+        return err(4, "扩展 asm 原文没逐字节透传");
+    /* 2) `asm volatile` → `__asm__ __volatile__`（-std=c99 -pedantic 只认双下划线） */
+    if (!strstr(out, "    __asm__ __volatile__(\"ltr %w0\" : : \"r\"(sel))"))
+        return err(5, "asm 关键字拼写没归一");
+    /* 3) 源里没有 volatile 就不补：它会禁止删除/重排，语义不同 */
+    if (!strstr(out, "__asm__(\"movq %1,%0\" : \"=r\"(y) : \"r\"(x))"))
+        return err(6, "非 volatile 的 asm 被加了 volatile");
+    /* 4) 相邻字符串字面量拼接 + 换行原样保留（多模板串语料靠这条活着） */
+    if (!strstr(out, "\"cmpq %2,%1\\n\\t\"\n\"sbbq %3,%0\"\n"
+                     ": \"=r\"(a), \"+r\"(b) : \"r\"(x), \"r\"(g) : \"cc\")"))
+        return err(7, "多段模板串拼接没保住");
+    if (strstr(out, "TODO emitc: AS_ASM") != 0)
+        return err(8, "透传成功却还留 TODO");
+
+    /* 退回 TODO 的两种情形：原文不是完整 asm 语句；操作数名字会被 em_ident 改名 */
+    b.set_pos(9, 1);
+    bfn = b.d_func(S("g"), b.t_void(), 0, 0);
+    unit_add_decl(bad, bfn);
+    blk = b.s_block();
+    bfn->body = blk;
+    block_add(blk, b.s_asm(S("nop")));
+    block_add(blk, b.s_asm(S("__asm__ __volatile__(\"movq %0,%%rax\" : : \"r\"(c6_v))")));
+    emitc_open(&ec, out2, sizeof out2, o);
+    if (emitc_unit(&ec, bad) <= 0)
+        return err(9, "退回 TODO 的 unit 也应产出可读缓冲");
+    if (emitc_errors(&ec) != 2)
+        return err(10, "两处不可透传各记一次 nerr");
+    if (emitc_finish(&ec) != -2)
+        return err(11, "nerr>0 时 finish 应当返回 -2");
+    if (strstr(out2, "c6_v") != 0 || strstr(out2, "nop;") != 0)
+        return err(12, "不可透传的原文漏进了产物");
 }
