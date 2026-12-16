@@ -272,6 +272,59 @@
 - `cmake/C6CInstall.cmake:50-51`（安装）、`cmake/C6CGate.cmake:97`（注释）、`c6c/bench/c99perf.py`、`c6c/bench/c99-thresholds.json`（阈值里的 `emit_ms_max` 量的就是这个进程的耗时，见 §6.5 门槛 5）。
 - 好消息：`cmake/C6CheckInstall.cmake`、`cmake/c6-check-install.cmake.in`、`c6c/tests/pkgcheck.sh`、`cmake/C6Packaging.cmake` 里**都没有** `c6c99` 字样（`grep -n c6c99` 无命中），所以取消安装它不会让安装契约检查变红。
 
+### 6.4b 移除面复核（2026-12-16，基线 `f11e606`；上面 §6.4 的行号是早期基线，以本节为准）
+
+sub-069 只读盘点 + **我逐条在自己树上复验**（每条给命令）：
+
+| 结论 | 我的复验命令与结果 |
+|---|---|
+| **`emitc.c6` 还没桥进 `c6c` 单 TU** —— 已桥的只有 lex / pp / ast / cfg / parse | `grep -rn '#include.*emitc' --include='*.c6' c6c/src/` → **0**；`grep -n '#include "../../std/analysis' c6c/src/std*.c6` → `stdast.c6:107,108`（ast/cfg）、`stdlex.c6:70`、`stdparse.c6:157`、`stdpp.c6:72` |
+| ⇒ **「切默认」这一批本身还不存在**，它是删 `c99.c6` 的前置，不能跳 | 今天 `c6c --emit-c` 走的仍是旧 IR 后端：`grep -n 'c99_set_mode' c6c/src/main.c6` → `:1122`；可读 C99 只存在于独立程序 `examples/c6c99.c6`（`:42 import std.analysis.emitc`） |
+| **wasm32 不依赖旧后端**（删除顺序不必先解 wasm） | `grep -c 'c99_' c6c/src/wasm.c6` → **0**；`--target=wasm32` 的置位入口是 `main.c6` 的 `wasm_set_mode()`，且与 `--emit-c` 互斥 |
+| 旧后端本体规模与**唯一**跨文件 include 点 | `wc -l c6c/src/c99.c6` → **942 行**；`grep -rn '"c99.c6"' c6c/src/*.c6` → **只有 `c6c.c6:59`**（不是早先记的 `:48`） |
+| 跨文件残余比 §6.4 记的少：**18 处真函数调用 + 15 处 `C99_*` 全局直读，集中在 4 个文件** | `grep -n '\bc99_[a-z_]*(' c6c/src/*.c6 \| grep -v 'src/c99.c6:'`；`grep -n '\bC99_[A-Z]' c6c/src/*.c6 \| grep -v 'src/c99.c6:'`（`main.c6:1122`、`parse_core.c6:42`、`llvm.c6:1322-1323`、`parse_data.c6:352-399 / 2859-2871 / 3100-3245`） |
+| 早先记的三笔「搬家」**已确认完成**：重定位表 → `datareloc.c6`、`c99_wasm_mode` → `env.c6`、`C99_MODE` → `emitmode.c6` | `grep -n 'EM_C99\|env_llvm_wasm' c6c/src/emitmode.c6 c6c/src/env.c6` |
+| **`EM_C99` 这个位不是删除对象**（26 处非 `c99.c6` 消费者是「我在发 C 文本」的前端 ABI 契约） | 消费点在 `parse_{gc,gen,expr,decl,toplevel,data}.c6` 与 `main.c6` 的 `-run/-test/-emit-header/--target=wasm32` 互斥守卫；切默认批只改**写入方是谁** |
+| `c6c99` 确实会被装进交付包 | `cmake/C6CInstall.cmake:51-52` 的 `install(PROGRAMS "${C6C_BUILD}/c6c99")`；CPack 复用同一份 install 清单（`cmake/C6Packaging.cmake:2-3`）⇒ **删 target 必须同批删 install**，否则 `cmake --install` 报 file-not-found |
+| 打包作业不会因删除而红（也不会有人发现） | `grep -n 'c6c99' .github/workflows/ci.yml` → **0**；两条清单断言只**正向** `grep -q 'usr/bin/c6c'`（子串匹配，`c6c99` 在不在都不影响） |
+
+### 6.4c 一条必须写死的口径：**CI 今天对新后端零覆盖**
+
+`grep -rn 'EMIT_BACKEND' .github/` → **0 命中**。也就是说 `ci.yml` 里那五条 `--emit-c` 链
+**全部跑 legacy**；`C6_EMIT_BACKEND=ast` 只存在于手工运行（我这棵树的实测数都是手工切出来的）。
+
+⇒ 两个后果，别混：
+1. **「切默认之后 CI 变绿」不等于「新后端被 CI 验过」**——切默认那一批做完，CI 的 `--emit-c`
+   链才**第一次**开始跑新发射器；那一刻的绿/红才是它的真实覆盖面。
+2. 反过来说，今天新后端的红点也不会红 CI——所以**删旧后端之前必须先把 ast 侧账跑平**
+   （可比集 104 上两把尺子都是 `一致 104 / 不一致 0 / 跳过 1`，`3e6d6a2` 已达成），
+   否则切完默认 CI 直接红，而且红的是一批从未在 CI 里跑过的路径。
+
+### 6.4d 删除后的门禁基线（推荐方案，含一个已核对的前提）
+
+先纠一处常见误读：**`c99-diff.sh` 的 oracle 从来不是旧后端，而是 native ELF**
+（脚本 `:91` 用 `c6c <f> -o n` 编 native，`:99-103` 用文本后端产物 → 宿主 cc → 跑，`:107` 比 stdout+rc；
+`C6_EMIT_BACKEND` 只换「被测的那条文本后端」）。
+⇒ **删掉 legacy 不会拆掉这把尺子的 oracle**，切默认后 `c6c --emit-c` 直接顶上被测腿。
+真正消失的只有「legacy 在同一把尺子上的记分」，它当前承担两个角色：
+
+1. **登记表准入判据**（`c99-out-of-scope.txt` 表头：「旧后端同一把尺子也过不了 ⇒ 才许写生效行」）
+   ⇒ 换锚到 **native**：改成「native 也过不了（语言层限制，走 `native-only.txt`）
+   或该构造属 parity 文档已登记的缺口」。现成的 `native-only.txt` 就是这个机制，删除对它零影响。
+2. `c99-parity-baseline.md` 的对等基线 ⇒ 可选地在删除前跑一轮 legacy 记分**存档**当快照；
+   但**不能**拿它当准入判据——legacy 的绿里已知含反向账
+   （`invlpg`/`ltr_clflush` 靠丢弃用户 asm、`tls_atomic` 靠丢弃 `__thread` 恰好同 rc，见 §门槛 4①②），
+   用它当准许等于把「静默丢弃」洗成合法跳过。
+3. **不要**冻结 104 份新后端产物的校验和当基线：产物拼写在 parity 批次里持续演化，
+   校验和天天红，且与「本仓库 golden 文件为零」的现状冲突（`c99-legacy-removal.md:146-149` 自查过）。
+
+**删除前的硬性先后**（顺序错了就量不到东西）：
+① 语言面门槛结清（**已完成**：`3e6d6a2` 后两把尺子 `104/0/1` 齐平）→
+② **切默认批**（桥 `emitc` 进 c6c + `--emit-c` 改路由 + `examples/c6c99.c6` 的 CLI 逻辑并入 `main.c6`）→
+③ 登记表换锚 + （可选）legacy 记分存档 → ④ 才轮到删 `c99.c6` 本体与残余调用点 →
+⑤ 删 `c6c99` 程序（cmake target、`C6CInstall.cmake:51-52`、`main.c6:1940-1998/2046-2047/240-242`、
+三个测试脚本默认值与 §8 转交断言、`c99perf.py`、`emit-backend.inc` 退化）→ ⑥ 文档与 `c6c lock` 重生成。
+
 ### 6.5 语言面门槛（我自己复核的数，不用别人的 39/51）
 
 > **本节数字是 2026-12-15 上午的初始基线，之后已经被修掉一批，别照它判定 go/no-go。**
