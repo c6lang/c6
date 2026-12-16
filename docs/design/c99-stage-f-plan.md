@@ -204,11 +204,11 @@ Ninja 会 re-check glob → 重跑 CMake → 重做，所以**本地 Ninja 永�
 套件：`c99cli` **101/0**（bash 与 dash 双口径同绿；批次 11 之前是 75/0，sub-041 补的 26 条
 防回归断言每条都有「改坏→变红→还原」的反向凭据）、`c99ext` **25/0**、
 `c99suite` **149 通过 / 语言层失败 0 / 超出口径 1（共 150）/ 闸门绿**。
-C 语料普查：**发射 109/110、严格零告警 84**（本轮起点 73/55 → 批次 9 后 95/72 →
+C 语料普查：**发射 110/110（C-C 后首次全绿）、严格零告警 84**（本轮起点 73/55 → 批次 9 后 95/72 →
 pp/parse 两刀后 98/74 → 批次 11 asm 后 105/81 → C-A 后 106/81 → **C-B 后 108/83** →
-**批次 16 后 109/84**；发射红只剩 `cleanup_attr`（批次 C-C）。
-sub-055 自报「严格 82」，我逐份核 25 条严格红名单后是 **83**——C-B 那一笔以本文件为准，
-批次 16 之后又加回 `tls_atomic` 一份成 84（`7abd858` 态实测）。
+**批次 16 后 109/84** → **C-C 后 110/84**；
+严格红 26 份与改前逐字相同（其中 `cleanup_attr` 卡在发射层的不可达块尾清理，
+宿主报 `this statement may fall through`，F-0c 修掉应到 85）。
 普查口径的唯一权威命令：`gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`（sub-051 已核对
 `c99perf.py:443-447/535-541` 与 `c99-cli.sh:55/134`、`c99-ext.sh:41` 的旗子集与此一致，
 差别只在编译+链接 vs 只编，不影响告警集合）。
@@ -217,8 +217,9 @@ sub-055 自报「严格 82」，我逐份核 25 条严格红名单后是 **83**�
 ——那是 `c99test` 的宿主编译口径与手工三步示例，**不是普查口径，别互相冒充**，
 所以这里不改那两条命令，只把口径差异写死在这里。
 可比集 **104**（批次 16 摘掉 `tls_atomic` 豁免行之后；`C6_EMIT_BACKEND=ast`）：
-**一致 103 / 不一致 1 / 跳过 1**（不一致只剩
-`cleanup_attr`）；同尺旧后端 **103/0/1** 逐字节不变（C-B 合入当天我复跑过）。
+**一致 104 / 不一致 0 / 跳过 1** —— 批次 C-C（`3e6d6a2`）把最后一条 `cleanup_attr`
+追平后，**新后端与同尺旧后端完全齐平**（旧后端红线 104/0/1 逐字节未动；摘行前口径是
+legacy 103/0/1、ast 102/1/1，C-B 合入当天我复跑过，留作历史）。
 自举两条线都在：`C6_ENABLE_TCC=OFF` 强制重编 stage0（`用 /usr/bin/cc 编出自举编译器`，
 产物 1,617,552 B，`nm -u` 无 libtcc、`ldd` 无 tcc）；
 `--target selfhost` → **`c6c2 == c6c3` 逐字节相同**（4,218,152 B）。
@@ -386,8 +387,20 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
    三向实测 `complex` native/新/旧 = `0/0/0`、`is_constexpr` = `42/42/42`，
    两条正控值已写进 `c99cli` 断言，改坏立刻变红（反向凭据齐全）。
    **注意派工单里的期望方向我写反过一次**，sub-041 实测纠回并记在 `c99-emitc-parity.md` 批次 13 末尾。
-2. **尺子上只剩 1 条显式发射失败**（可比集 **104**，`一致 103 / 不一致 1 / 跳过 1`）：
-   `cleanup_attr` → **批次 C-C**。
+2. ~~**尺子上剩 N 条显式发射失败**~~ **已结清（`3e6d6a2`，批次 C-C）**：
+   可比集 **104**，两把尺子**都是** `一致 104 / 不一致 0 / 跳过 1` ——
+   **新后端与旧后端在同一把尺子上完全齐平**（这是门槛 2 的完成判据）。
+   最后一条 `cleanup_attr` 的凭据不是尺子分而是行为 oracle：
+   stdout md5 `a7b090a7bb23048e753d819fcd7514ab`（gcc 原生 / native / 新产物三方逐字节相同），
+   加上我自补的 cleanup+提前 `return`、cleanup+`goto` 跳出两条（语料未覆盖）也三方逐字节；
+   **109 份不含 cleanup 的既有语料产物改前/改后逐字节全等**（for-init 只在真有 cleanup 时合成块）。
+   遗留（另开 F-0c）：**控制流已终结时块尾又重发一遍 cleanup**
+   （`continue;` 之后还有 `done_int(&inner);`，不可达死代码），
+   它正是 `cleanup_attr` 产物在严格口径报 `this statement may fall through` 的原因
+   ⇒ 普查严格那一口径还差这一份（84，见 §门禁状态）。
+   已由旧账清掉的：`generic_array_decay`/`ternary_npc`（C-B `2ff5ccf`）、`packed_size`（C-A）、
+   `invlpg`/`ltr_clflush`（批次 11 `ce582c6`）、`typeof_func`/`typeof_qualifier`/
+   `glob_addr_paren`/`trigraph`（前几批）。
    ~~`generic_array_decay` + `ternary_npc`~~ 由 **批次 C-B 结掉**（本文件撰写后的 `2ff5ccf`：
    发射层三段式 `em_lvalue_conv`/`em_generic_ctrl`/`em_generic_pick` 把 `_Generic` 与
    `__builtin_choose_expr` 在发射期解掉、产物外壳零残留；我复验 ast **102/1/1**、

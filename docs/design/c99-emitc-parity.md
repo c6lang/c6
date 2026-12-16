@@ -542,6 +542,40 @@ for-init 不建块）。6 处报错覆盖 3 个不同语法位置（块内声明
 > 叠上 `native-only.txt` 那 5 条 asm 行的回收（批次 11 已具备发射能力，正在实测），
 > 可比集还可能从 103 扩到 108。**这是「可以删旧后端」的核心凭据**。
 
+### 批次 14（C-C）的落地记录（2026-12-16，`3e6d6a2` 合入）
+
+**这是可比集上的最后一条：新后端 ast 尺子由 `103/1/1` 追平到 `104/0/1`，与旧后端完全齐平。**
+
+改动分三层（规格里判断的三层缺口全部成立，不是「发射层不认」一句话）：
+`ast.c6` `AstDecl` 加 `Str cleanup`；`parse.c6` 的 `ps_skip_attrs_ex` 加第 4 个出口参数回填
+（**`quiet>0` 试解析时一律不填**，否则 for-init 那段属性前置探测会被污染），并删掉
+「语法认得，但作用域退出调用要发射层补」那 6 处 `ps_err`（改前 `cleanup_attr.c` 的
+`--parse-dump` 就是 **nerr=6**，改后 **nerr=0**）；`emitc.c6` 的 `EmClean` 加 `fn/var/kind`、
+`em_run_cleanups_range` 在 `body==0` 时发 `fn(&var);`，**for-init 只在真有 cleanup 时合成块**。
+
+monitor 自己树的凭据（不采信工人自报）：
+- **行为 oracle**：`c6c/tests/c/cleanup_attr.c` stdout md5 **`a7b090a7bb23048e753d819fcd7514ab`**，
+  **gcc 原生 / c6c native / 新后端产物三方逐字节相同**；语料文件头列的三个坑
+  （说明符属性作用于每个声明符、for-init 的 `continue` 不清 / `break` 清、
+  `continue` 目标是外层循环而 switch 层与循环体层的 cleanup 都要跑）全对。
+- **两条语料没覆盖、我自补的**：cleanup 作用域内提前 `return`（`clean 2 n=0|clean 1 n=1|ret=7 n=2`）
+  与 `goto` 跨 cleanup 作用域跳出（`clean 1 n=0|clean 2 n=1|done n=2 r=2`）——
+  **都是三方逐字节相同**（逆序清理与跳出清理的形状正确）。
+- **零变化红线**：**109 份**不含 cleanup 的既有语料，改前/改后 `--emit-c99 --single-c` 产物
+  **逐字节全等 109/109**（合成块没有污染既有 for 的产物文本）。
+- 尺子 legacy **104/0/1** 一字未动、ast **104/0/1**；普查 **发射 110/110**、严格 **84/110**；
+  `c99cli` 101/0、`c99ext` **25/0**（defer/errdefer 与 cleanup 共用同一个 `EmClean` 数组与 scope 栈，
+  这 25 条是本批最重要的回归防护）；unit 尺 21/0/0 与 16/5/0、失败清单逐字不变；
+  `ctest -L c6c -LE perf` 7/7、`-L daily` 5/5；selfhost **c6c2 == c6c3 逐字节 4,243,680**。
+- 出口计数：`em_todo(self` **101→104**、`ps_err(self` **35→40**。
+
+**遗留（我抓到、工人没报，另开 F-0c）**：控制流已被 `continue`/`break`/`return`/`goto` 终结时，
+块尾 cleanup **又重发了一遍** —— `sw()` 的 `case 0:` 里 `… continue;` 之后还跟着一条
+`done_int(&inner);`（不可达死代码），宿主严格口径因此报
+`error: this statement may fall through [-Werror=implicit-fallthrough=]`
+⇒ `cleanup_attr` 在普查严格那一口径仍红（84 而非 85）。行为不受影响（三方 stdout 相同），
+但这是发射层的形状缺陷，修法：终结路径上跳过块尾清理的发射。
+
 ### 冲突面小结
 
 | 批次 | 触碰文件 | 与并行任务的冲突 |

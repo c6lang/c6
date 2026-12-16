@@ -220,8 +220,18 @@
 
 尺子账（新后端 `C6_EMIT_BACKEND=ast`，**可比集 104** = 110 条语料 − `native-only.txt` 5 条
 内联汇编豁免 − 1 条 compile-only；`tls_atomic` 的豁免行随批次 16 已摘，见下）：
-`94 / 9 / 1` → **`103 / 1 / 1`**，余 1 条**显式发射失败**（`cleanup_attr`，批次 C-C），
-旧后端同尺 **104 / 0 / 1** 一字节未动。
+`94 / 9 / 1` → **`104 / 0 / 1`**，**与旧后端在同一把尺子上完全齐平**
+（旧后端同尺 **104 / 0 / 1** 一字节未动）。
+批次 **C-C（`__attribute__((cleanup(fn)))`）**是最后一条：`AstDecl` 加 `cleanup` 槽、
+`ps_skip_attrs_ex` 由「认得却直接 `ps_err`」改成回填（`quiet>0` 时不填，免得污染 for-init 的
+属性前置探测）、`EmClean` 加 `fn/var/kind` 让 `em_run_cleanups_range` 能发 `fn(&var);`，
+**for-init 只在真有 cleanup 时合成块**。凭据不是尺子分而是行为 oracle：
+`cleanup_attr.c` 的 stdout md5 **`a7b090a7bb23048e753d819fcd7514ab`**，
+gcc 原生 / c6c native / 新后端产物**三方逐字节相同**（说明符属性作用到每个声明符、
+for-init 的 `continue` 不清 / `break` 清、`continue` 目标是外层循环而 switch 层与循环体层的
+cleanup 都要跑，三个坑全对）；我另外自补了两条语料未覆盖的形状——
+**cleanup 作用域内提前 `return`** 与 **`goto` 跨 cleanup 作用域跳出**——也是三方逐字节相同。
+**零变化红线**：109 份**不含 cleanup** 的既有语料产物改前/改后**逐字节全等 109/109**。
 **危险类（静默给错值）已清零**：批次 15 让 `case X ... Y:` 区间在发射期展开成
 共用 body 的一串 `case` 标号（跨度 >256、非常量界、`hi < lo`、以及**同一 switch 内区间重叠**
 一律显式 `em_todo` —— 重叠若各自展开会发出重复标号，宿主 `cc` 直接
@@ -229,11 +239,23 @@
 native/旧后端 `range 100 100 100 0 0 100` vs 新后端 `range 100 0 0 0 0 0`（`rc=0` 无诊断）。
 根因**不在 parse**（`parse.c6` 早已把上界存进 `AS_CASE.expr2`），而在发射层只读 `expr`、
 且 `ast.c6` 的 dumper 也只打 `expr` —— 取证脚手架本身骗了我一次，dumper 已一并补上。
-另有三条「`rc=0` 零诊断的坏产物」已实测入账、正在止血：`goto *ptr` 发成
-未定义标号 `goto _;`、单层 `fn` 字面量把 closure 环境地址当函数指针（产物编得过、
-跑 `rc=139` 段错误）、以及两处 parse 期精确诊断被降级成发射层 todo。
-C 语料普查：**发射 109 / 110**、严格零告警 **84**（本轮起点 73 / 55 → C-B 后 108/83 →
-批次 16 后 109/84；发射红只剩 `cleanup_attr`。
+另有三条「`rc=0` 零诊断的坏产物」已实测入账：`goto *ptr` 发成未定义标号 `goto _;`、
+单层 `fn` 字面量把 closure 环境地址当函数指针（产物编得过、跑 `rc=139` 段错误）、
+两处 parse 期精确诊断被降级成发射层 todo。
+**批次 F-0（`90525a7`）已把这三条止成响亮失败**（`goto *ptr` 从 `rc=0 有产物` 变
+`rc=1 + file:line:col + 不写产物`；`fn` 字面量新增
+`closure assigned to plain function pointer (ABI not wired)` 覆盖 decl-init / 赋值 / 有原型实参 /
+**无原型实参**（`qsort` 这类）/ return / cast / 初始化表逐成员六个位点；
+parse 侧恢复 `an iterator yields only a value…` 与 `variable 'cs' must be initialized` 两条原文）。
+止血**刻意不接 ABI**——真修（把 `c6_fnwrap_*` 跳板接进调用点）另开 F-1。
+**同族还剩两处**（F-0b 在跑）：`static __thread int *p = &g;`（取另一个 TLS 量的地址作初值）
+新后端 emit rc=0 而产物非法 C（宿主 `initializer element is not constant`），native 前端是响亮拒绝且
+文案精确；直接调用字面量 `int(int x){…}(41)` 产物发成 `c6_clos_new(…)(41)`，宿主报
+`called object is not a function`（native 与旧后端都能跑出 42）。
+C 语料普查：**发射 110 / 110（C-C 后首次全绿）**、严格零告警 **84**（本轮起点 73 / 55 → C-B 后 108/83 →
+批次 16 后 109/84 → **C-C 后 110/84**；严格红 26 份里 `cleanup_attr` 那份卡在
+发射层把 `continue` 之后的块尾清理重发一遍（不可达死代码），宿主报
+`this statement may fall through`，F-0c 修掉后应到 85。
 严格口径的唯一权威命令是 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`，
 去掉 `-O2` 会变 82/106，差额恰好 `sym_sub_const` 的 `-Warray-bounds`）。
 批次 **C-A（packed / `_Alignas` 镜像 + `__alignof__`）**已合入：属性原先只活在 `parse.c6`
@@ -402,10 +424,10 @@ pp 展开宏使告警可见）；**因此本版 `c99-out-of-scope.txt` 生效行
   `ctest -L daily` **5/5**、`c6c-lint`/`std-ub`/`ubcli` **3/3**、`-L regression -LE aux` **114/114**、
   `-L aux -E bench-async` **4/4**、`check-install` 15 项 + `pkgcheck` 12 项、
   `c99cli` **101/0**、`c99ext` **25/0**、`c99suite` **149/0**（语言层全过、超出口径 1）、
-  `selfhost` **`c6c2 == c6c3` 逐字节相同（4,239,400 字节）**、
-  两把尺子 **旧后端 104/0/1（红线不动）/ 新后端 103/1/1**（可比集 104 = 110 − 5 条 asm 豁免
-  − 1 条 compile-only；`tls_atomic` 豁免随批次 16 摘掉）、
-  C 语料普查 **发射 109/110、严格零告警 84**、
+  `selfhost` **`c6c2 == c6c3` 逐字节相同（4,243,680 字节）**、
+  两把尺子 **旧后端 104/0/1 / 新后端 104/0/1（可比集 104 = 110 − 5 条 asm 豁免
+  − 1 条 compile-only；两边完全齐平）**、
+  C 语料普查 **发射 110/110、严格零告警 84**、
   `std-parity` smoke **PASS 220 / FAIL 0 / SKIP 4**。
   发版当天按最终 HEAD 重跑覆写这些数字。
 - 两条**本地门禁的口径盲区**（本版靠人工补齐，尚未进 CI，见
