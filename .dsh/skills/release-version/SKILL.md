@@ -89,6 +89,15 @@ printf '0.6.8\n' > VERSION
 > **段落标题里的破折号必须是 em dash `—`（U+2014）**，不是 `-` 也不是 en dash `–`：
 > CI 的断言是 `grep -q "^## ${_ver} — "`（按字节比），写成别的横线当场红。
 > 日期部分 workflow **不校验格式**，但按约定写发版当天。
+>
+> **规模/提交数一律发版当天现算，别抄上一次记的数**。本仓库实测教训：
+> 0.8.0 那节的「157 提交」是写完后再没更新过的死数，隔天预演已是 159，
+> 到 2026-12-16 中午是 **173**（`git rev-list --count v0.7.0..HEAD`、
+> `git diff --shortstat v0.7.0..HEAD` 给 files/insertions/deletions）。
+> 同一条命令顺手复核版本身份四处：
+> `cat VERSION` / `grep -n 'C6C_VERSION "' c6c/src/c6c.c6` / `grep -n "^## ${_ver} — " CHANGELOG.md` /
+> `grep -n C6_VERSION tcc/config.h`，外加 `./c6c/build/c6c -v` 应回显
+> `GNU ld (c6c <VERSION>) 2.42`；`tcc/VERSION` 是上游号（本轮 0.9.28rc）**禁改**。
 
 ### 3. 本地门禁先绿（推之前，必须）
 
