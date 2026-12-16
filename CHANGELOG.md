@@ -211,17 +211,26 @@
   「25 check(s), 0 failure(s)」）。结论是「一致 103 / 不一致 0」只能读作可观测输出不分裂，
   **不能**读作语义正确。
 
-尺子账（新后端 `C6_EMIT_BACKEND=ast`，可比集 103）：`94 / 9 / 1` → **`100 / 3 / 1`**，
-余 3 条**全部是显式发射失败**（`cleanup_attr`、`generic_array_decay`、`ternary_npc`，
-已按行号级根因排成 C-B/C-C 两批；第 4 条 `packed_size` 由批次 C-A 结掉），
+尺子账（新后端 `C6_EMIT_BACKEND=ast`，可比集 103）：`94 / 9 / 1` → **`102 / 1 / 1`**，
+余 1 条**显式发射失败**（`cleanup_attr`，批次 C-C），
 旧后端同尺 **103 / 0 / 1** 一字节未动。
-C 语料普查：发射 **106 / 110**、严格零告警 **81**（本轮起点 73 / 55；
+C 语料普查：发射 **108 / 110**、严格零告警 **83**（本轮起点 73 / 55；
 严格口径的唯一权威命令是 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`，
 去掉 `-O2` 会变 82/106，差额恰好 `sym_sub_const` 的 `-Warray-bounds`）。
 批次 **C-A（packed / `_Alignas` 镜像 + `__alignof__`）**已合入：属性原先只活在 `parse.c6`
 的私有 side table，发射层看不见 ⇒ 结构体尺寸静默算错（`min1` 用例 `8/16/16/8`，
 修后 `5/14/7/5` 与 native 一致）。发射拼写统一走 `__alignof__`/`__thread`
 （宿主口径 `cc -std=c99 -pedantic` 拒 `_Alignof`/`_Thread_local`/`_Atomic`，实测过）。
+批次 **C-B（C11 `_Generic` / `__builtin_choose_expr`）**也已合入：这两类构造原先在 parse
+就被 `ps_skip_parens` 跳过 → 发射层报 `AE_UNKNOWN` 显式失败；现在发射层三段式
+（`em_lvalue_conv` 先做左值转换 → `em_generic_ctrl` 现推控制表达式形状 →
+`em_generic_pick` 只发选中那支，`em_ge_walk` 兜住被丢弃支引用到的符号），
+**产物里不留任何 `_Generic` 外壳**（`cc -std=c99 -pedantic` 会判
+「ISO C99 does not support '_Generic'」）。本批退回过一轮：v1 把「显式失败」换成了
+「静默选错支」（根因是 `em_expr_type` 对 `AE_UNARY` 透明，`&a` 被拿成 `int`），
+v2 把取址排在它之前修好。遗留：typedef 歧义改成显式 `ambiguous _Generic association`
+（与 gcc 拒编同向），但**限定符并集**、**匿名聚合判匹配**、**嵌套 `_Generic`** 未做，
+已记在 `docs/design/c99-emitc-parity.md` 批次 13 的落地记录。
 **严格口径那 25 份不过的账已盘完**：其中 **21 份是语料自身的账**（GNU 拼写 6、初始化写法 4、
 语料语义 11，拿宿主 gcc 直接编原语料同尺复证），只有 4 份带新后端独有告警
 （丢 `/* fallthrough */` 注释、typeof 看穿后 unused-variable、匿名聚合成员不穿透、
@@ -360,9 +369,9 @@ pp 展开宏使告警可见）；**因此本版 `c99-out-of-scope.txt` 生效行
   `ctest -L daily` **5/5**、`c6c-lint`/`std-ub`/`ubcli` **3/3**、`-L regression -LE aux` **114/114**、
   `-L aux -E bench-async` **4/4**、`check-install` 15 项 + `pkgcheck` 12 项、
   `c99cli` **101/0**、`c99ext` **25/0**、`c99suite` **149/0**（语言层全过、超出口径 1）、
-  `selfhost` **`c6c2 == c6c3` 逐字节相同（4,230,024 字节）**、
-  两把尺子 **旧后端 103/0/1（红线不动）/ 新后端 100/3/1**、
-  C 语料普查 **发射 106/110、严格零告警 81**、
+  `selfhost` **`c6c2 == c6c3` 逐字节相同（4,234,184 字节）**、
+  两把尺子 **旧后端 103/0/1（红线不动）/ 新后端 102/1/1**、
+  C 语料普查 **发射 108/110、严格零告警 83**、
   `std-parity` smoke **PASS 220 / FAIL 0 / SKIP 4**。
   发版当天按最终 HEAD 重跑覆写这些数字。
 - 两条**本地门禁的口径盲区**（本版靠人工补齐，尚未进 CI，见

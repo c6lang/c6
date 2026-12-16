@@ -632,7 +632,7 @@ static」，而是 parse 期就 2 条错、rc=1 无产物；真补时若只加 f
 
 | # | 构造 | 三向对拍（monitor 已复核第 1 条） | 判定 |
 |---|---|---|---|
-| **1** | **`case 1 ... 5:` GNU 区间** | **native `ok=15` / gcc `ok=15` / 旧后端产物 `ok=15` / 新后端产物 `ok=1`**，`rc=0` 无诊断 | **静默值错**——`... 5` 在 **parse 阶段就没进 AST**（`--ast-dump` 只有 `(case (int 1))`），产物退化成 `case 1:` |
+| **1** | **`case 1 ... 5:` GNU 区间** | **native `ok=15` / gcc `ok=15` / 旧后端产物 `ok=15` / 新后端产物 `ok=1`**，`rc=0` 无诊断 | **静默值错**——根因**不在 parse**（我早先在这里写「`... 5` 在 parse 阶段就没进 AST」是**错的**：`parse.c6:7863-7875` 已把上界解析并存进 `AS_CASE.expr2`，`:9599` 还有自测断言说它非空）。真正两处：`emitc.c6:8703` 的 `case AS_CASE:` 只发 `s->expr` **从不读 `expr2`**（`expr2` 全文件只出现在 `:2524`/`:2962`/`:8881`），而 `ast.c6:2816` 的 dumper 也只打 `expr` ⇒ **骗过了我用来取证的脚手架本身**（我据此把批次 15 估成前端重写）。产物退化成 `case 1:` |
 | 2 | 元组字面量赋给元组变量 `(int,int) t = (1,2);` | 产物 `struct c6_tuple_… t = 1, 2;` → `cc: invalid initializer` | 静默坏产物：被解析成**逗号表达式**而非 `AE_TUPLE_LIT`，所以 `6535` 那个出口根本不触发 |
 | 3 | 闭包临时值调用 `mk()(3)` | 产物里 `static int32_t k` 声明在使用它的 `c6_fn_0` **之后** → `'k' undeclared` | 静默坏产物（声明顺序），`6113` 的 `em_simple` 守卫没拦住 |
 | 4 | 变参函数指针→闭包 | **静默包 thunk、ABI 凑巧对**；而旧后端**明确报错** `a variadic function pointer cannot be wrapped into a closure` | **比旧后端退步 + 丢一条已有诊断**：`4373` 的守卫看的是**目标闭包签名**而非**源函数签名**，永远拦不住 |
@@ -645,7 +645,35 @@ static」，而是 parse 期就 2 条错、rc=1 无产物；真补时若只加 f
 （p01 与 gcc 一致 ok=111；typeof 结构体指针 ok=9）——按登记口径「旧后端能过 ⇒ 真缺口」，
 批次 10 把计算 goto 记成「语料无用例暂不排」是**站不住的**，已撤销该定性。
 
-### 批次 15（D-1）：`case X ... Y` 区间——危险类，优先级高于 C-B/C-C
+### 批次 13 的落地记录（2026-12-16，`2ff5ccf` 合入；v1 退回、v2 通过）
+
+**v1（sub-049）退回的三条，v2（sub-055）全部修好**——关键是第一条踩的是本阶段反复写死的红线：
+
+| v1 的问题 | 我复验的实测 | v2 的做法 |
+|---|---|---|
+| **把「显式发射失败」换成「静默选错支」** | `_Generic(&a, int *: "pi", default: buf)` 改前 `rc=1` 报 `未支持构造: AE_UNKNOWN`；v1 变 `rc=0` 且产物打 `[]`（源码真值 `[pi]`） | `em_generic_ctrl` 里**把取址排在 `em_expr_type` 之前**：`em_expr_type` 对 `AE_UNARY` 是透明的（`emitc.c6:2070-2077` 直接 `return t` 返回**被指类型**），先走它就把 `&a` 拿成 `int` → 两条关联都不相交 → 静默落 default。`&x` 已是右值，左值转换对它是恒等映射；`&arr` 另挡一层，防 `int (*)[4]` 被 `em_lvalue_conv` 退化成 `int *`；`&f` 按 6.5.3.2p4 与 `f` 同型 |
+| **`__builtin_choose_expr` 条件折叠缺 `sizeof`** | v1 报 `未支持构造: __builtin_choose_expr with non-constant condition`；**根因不是漏了折叠入口**——`em_cexpr_val` 已覆盖 `AE_INT/CHAR/BOOL/CAST(非浮点)/UNARY(NEG/POS/NOT/BNOT)/BINARY(算术·移位·位运算·关系)`，未知节点一律 `return 0`（**不会静默折成 0**），只缺 `AE_SIZEOF` 一类 | 补 `AE_SIZEOF` 两处折叠 + `__builtin_constant_p` **复用 `em_expr` 里那条同一定值口径**（不另起一套判据） |
+| **typedef 等价误判静默选支** | v1 对 `typedef int myint; _Generic(v, myint:"my", int:"i", ...)` 静默选一支 | 新增 `EM_GOK_AMBIG`，重叠时报**显式** `ambiguous _Generic association`（源程序 gcc 同样拒编，方向一致） |
+
+**monitor 在自己树的复验凭据**（不采信工人自报）：
+两把尺子 **ast `102/1/1`（只剩 `cleanup_attr`）/ legacy 红线 `103/0/1` 一字节未动**；
+十条正控值对拍全对（`&a`→`[pi]`、default 换串仍 `[pi]`、`sizeof(long)==8`→`11`、
+`__builtin_constant_p(x)`→`22`、`_Generic(&a, int (*)[4]:)`→`[pa4]`、`&buf` 取 `char (*)[8]:`→`[pa8]`、
+`(char)1`→`[c]`、字符串字面量→`[ps]`、typedef 歧义→显式 ambiguous）；
+产物外壳 grep `_Generic`/`__builtin_choose_expr` 三份均 **0**；
+`--parse-dump` 9 份改前/改后**逐字节 0 差异**；`c99cli` **101/0**、`c99ext` **25/0**、
+`-L c6c -LE perf` **7/7**、`-L daily` **5/5**、`selfhost` **`c6c2 == c6c3` 逐字节相同（4,234,184 B）**；
+C 语料普查 **发射 108/110、严格 83/110**（工人自报 82，我逐份核 25 条严格红名单后是 83）。
+
+**v2 自己交代的未收项**（别当已解决，已排进后续批次）：被丢弃支里 `static` 函数唯一引用会触
+`-Wunused-function`；关联表兼容但不同类型现在报 ambiguous，但**限定符并集**与**匿名聚合判匹配**
+未实现；**嵌套 `_Generic` 未实测**；`ub.c6` 不 walk `gens`（少报不误报）；
+`ps_pure_expr` 对 `AE_GENERIC` 一律判不纯（少折，保守方向）。
+新加的 `_Generic` 正控语料 r1–r9/s1–s10 留在 `$TMPDIR/rb/`，属「补语料工单」范围——
+**纯 C 的进 `tests/c/` 走尺子，c6 专有构造只能进 `c6c/tests/c99/*.c6` 走 `c99test`**
+（尺子只遍历 `tests/c/*.c`，往那里放 `.c6` 会静默不进账）。
+
+### 批次 15（D-1）：`case X ... Y` 区间——危险类，优先级高于 C-C（C-B 已合入）
 
 第 1 条不是「新后端少支持一个构造」，而是**同一段构造在旧后端算对、在新后端算错且不吭声**，
 且今天没有任何语料覆盖它 → 两把尺子都看不见。
