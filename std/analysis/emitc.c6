@@ -159,6 +159,7 @@ enum EmitCLimits {
     EMITC_MAX_SYMS = 320,    /* 符号表条目上限（全部 peer 的文件作用域外部符号） */
     EMITC_MAX_REQS = 160,    /* 本 TU 引用到的外来符号条目上限 */
     EMITC_MAX_TESTS = 256,   /* -test：test 块条目上限（native 的表是 512） */
+    EMITC_MAX_TLS = 64,      /* 批次 F-0b（止血①）：文件作用域 `__thread` 变量名表上限 */
     EMITC_POOL = 16384,      /* 「模块前缀 + 原名」的最终名常量池 */
     /* 批次 15：GNU 区间 case `case lo ... hi:` 的发射约束。 */
     EMITC_CASE_MAX_SPAN = 256, /* 跨度上限：hi-lo+1 超过它就不展开，显式 TODO（防产出行数爆炸的 C） */
@@ -466,6 +467,18 @@ struct EmitC {
     int ts_sel[EMITC_MAX_TESTS];
     int n_ts;
     int test_emitted;                   /* 1=本次发射已发过 runner */
+    /* 批次 F-0b（止血①）：文件作用域 `__thread` 变量名单独登记。su 表只收
+     * 外部符号（em_sym_external 把 static 挡在外面），而 TLS 初值的「链接期
+     * 常量」判定必须连 `static __thread int g;` 这样的也认出来。 */
+    Str tls_g[EMITC_MAX_TLS];
+    int n_tls_g;
+    /* 批次 F-0b（止血③）：1=当前块里最后发射的语句已经终结控制流
+     * （return/break/continue/goto）。em_pop_scope 见它置位就不重发块尾
+     * cleanup——终结语句自己早按作用域发过一遍，块尾再发就是发死代码，
+     * strict 口径 -Wimplicit-fallthrough 会把「continue; 之后的调用」判成
+     * 「this statement may fall through」（cleanup_attr.c 的红正是这条）。
+     * 标号/分支汇合/循环出口这些「新入口」把它清回 0。 */
+    int flow_dead;
 };
 
 /* 批次 9 用到的内部接口先声明（定义在文件后面的「批次 9」段里）：
@@ -3772,8 +3785,14 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     for (d = u->decls; d; d = d->next) {
         if (d->kind == AD_FUNC)
             em_func_reg(self, d);
-        else if (d->kind == AD_VAR)
+        else if (d->kind == AD_VAR) {
             em_name_add(self, d->name, d->type);
+            /* 批次 F-0b（止血①）：登记文件作用域 `__thread` 变量名（含 static，
+             * su 表装不下它们），给 em_var_decl 的 TLS 非常量初值判定用 */
+            if ((d->flags & AST_DF_THREAD_LOCAL) && d->name.s.len > 0
+                && self->n_tls_g < EMITC_MAX_TLS)
+                self->tls_g[self->n_tls_g++] = d->name;
+        }
         else if (d->kind == AD_TEST)
             em_test_register(self, d);
     }
@@ -6993,6 +7012,21 @@ static void em_expr(EmitC *self, AstExpr *e)
             em_ch(self, em_cexpr_const(e->args) ? '1' : '0');
             return;
         }
+        /* 批次 F-0b（止血②）：直接调用 fn 字面量——`printf("%d\n",
+         * int(int x){return x+1;}(41));`。AE_FN_LIT 发出来是 `c6_clos_new(...)`
+         * 返回的**环境对象地址**（首字才是 code 指针），不是可调用实体；
+         * 照发 `c6_clos_new(...)(41)` 宿主 cc 报 called object is not a function
+         * or function pointer，此前 rc=0 交货。跳板 `c6_fnwrap_*` 的接通排在
+         * 批次 F-1。止血所在层：**调用点的 callee 判定**（em_call 侧），不是
+         * AE_FN_LIT 表达式位置标记——字面量本身仍许发射（赋值/返回走闭包
+         * 包装那条路），只有「就地调用合成出来的 closure 值」落显式 em_todo：
+         * nerr++ ⇒ emitc_finish -2 ⇒ CLI 报「有 N 处未支持构造」且不落盘。 */
+        if (cf && em_rval_is_fnlit(cf)) {
+            em_todo(self, "direct call of a function literal (closure ABI not wired)",
+                    e->line);
+            em_str(self, " 0");
+            return;
+        }
         /* 接口方法调用 s.m(...)：降级为 s.vt->m(s.obj, ...) */
         if (cf && cf->kind == AE_MEMBER && cf->name.s.len > 0) {
             AstType *rt = em_expr_type(self, cf->a);
@@ -7606,9 +7640,14 @@ static void em_run_cleanups_range(EmitC *self, int from, int min_scope,
                                   int skip_forinit)
 {
     int i = 0;
+    int dead_keep = 0;
 
     if (!self)
         return;
+    /* 批次 F-0b（止血③）：清理体是经 em_stmt 发射的普通语句序列，其内部的
+     * 流状态（比如 defer 体末尾写了 return）不许泄漏到外层直线代码——进前
+     * 存、出后还，块尾判定只认真实语句。 */
+    dead_keep = self->flow_dead;
     if (from > self->n_cl)
         from = self->n_cl;
     for (i = from - 1; i >= 0; i--) {
@@ -7623,6 +7662,7 @@ static void em_run_cleanups_range(EmitC *self, int from, int min_scope,
         else
             em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
     }
+    self->flow_dead = dead_keep;
 }
 
 static void em_run_cleanups_all(EmitC *self, int include_err, int fold_err)
@@ -7647,9 +7687,11 @@ static void em_run_cleanups_break(EmitC *self)
     int lfloor = self->n_loop > 0 ? self->loop_mark[self->n_loop - 1] : 0;
     int bfloor = self->n_brk > 0 ? self->brk_mark[self->n_brk - 1] : lfloor;
     int i = 0;
+    int dead_keep = 0;
 
     if (!self)
         return;
+    dead_keep = self->flow_dead;    /* 批次 F-0b（止血③）：清理体不泄漏流状态 */
     for (i = self->n_cl - 1; i >= 0; i--) {
         int floor = 0;
 
@@ -7665,12 +7707,15 @@ static void em_run_cleanups_break(EmitC *self)
         else
             em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
     }
+    self->flow_dead = dead_keep;
 }
 
 static void em_run_cleanups_goto(EmitC *self, int target_depth)
 {
     int i = 0;
+    int dead_keep = 0;
 
+    dead_keep = self->flow_dead;    /* 批次 F-0b（止血③）：清理体不泄漏流状态 */
     for (i = self->n_cl - 1; i >= 0; i--) {
         if (self->cl[i].is_err)
             continue;
@@ -7683,6 +7728,7 @@ static void em_run_cleanups_goto(EmitC *self, int target_depth)
         else
             em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
     }
+    self->flow_dead = dead_keep;
 }
 
 static void em_push_scope(EmitC *self)
@@ -7708,7 +7754,14 @@ static void em_pop_scope(EmitC *self)
     if (self->n_sc > 0) {
         idx = self->n_sc - 1;
         base = self->sc_base[idx];
-        em_run_cleanups_range(self, self->n_cl, idx, 0, 0, 0);
+        /* 批次 F-0b（止血③）：块里最后一条语句已经 return/break/continue/goto
+         * 终结了流向——终结点自己早按作用域把该区间的 cleanup 发过一遍（LIFO、
+         * 口径同这里），块尾再发就是 unreachable 的死调用；且它紧贴块尾的 `}`，
+         * 宿主严格口径（-Werror=implicit-fallthrough）会把「continue; 之后的
+         * 调用」判成 fall-through 警告（cleanup_attr.c 的红正是这条）。计数照旧
+         * 回退：本层作用域到此结束。 */
+        if (!self->flow_dead)
+            em_run_cleanups_range(self, self->n_cl, idx, 0, 0, 0);
         self->n_cl = base;
         self->n_sc--;
     }
@@ -7994,6 +8047,100 @@ static void em_if_core(EmitC *self, AstStmt *s)
     em_ch(self, '\n');
 }
 
+/* ---- 批次 F-0b（止血①）：TLS 静态存储期初值的「非常量」判定 ----
+ * native 实测（tmp-probe/f0b/repro/ 五份形状）：`__thread int g; static
+ * __thread int *p = &g;` 它拒编（"'g' 是 __thread 变量：线程局部量的地址要
+ * 运行期才算"；`&局部` 同理报 "'&a' 不是地址常量"）。新后端此前照发
+ * `static __thread int32_t *p = &g;`——宿主 cc 报 initializer element is
+ * not constant，我们 rc=0 交货，等于发了一份编不过的 C。C99 对静态存储期
+ * （文件作用域、函数内 `static __thread`）的初值要求链接期常量：`__thread`
+ * 对象取址/读值、函数局部量取址/读值、运行期调用，三者都不是。挪不动
+ * （文件作用域没有能挂赋值语句的位置；函数内显式 static 的「只初始化一次」
+ * 语义挪成每次赋值会改行为）→ em_var_decl 落显式 em_todo。
+ * 保守面（红线：别改坏今天合法的形状）：只咬命名到这三类的引用；
+ *   `__thread char buf[16] = "abc";`（字符串→AE_STR，字面量合法）、
+ *   `__thread int *q = &gg;`（普通全局取址是链接期常量，实测今天就能过）、
+ *   枚举成员/函数名（不在名字表里）——一律放行，产物一字不变。
+ * 普通全局的**取值**（`static int v = gg;`，含非 TLS 的同类老洞）不在本批
+ * 口径内：判定只在 THREAD_LOCAL 声明上跑，其余声明零影响。 */
+static int em_tls_name_is_tls(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (name.s.len <= 0 || !name.s.data)
+        return 0;
+    for (i = 0; i < self->n_tls_g; i++)
+        if (em_str_eq(self->tls_g[i], name))
+            return 1;
+    return 0;
+}
+
+/* addr=1：e 处在「取址」位置（&x）；addr=0：读值位置。两类都要求名字不是
+ * `__thread`、也不是当前函数的局部/形参（em_sym_is_local 只看 scope_mark
+ * 之后的条目，文件作用域名字与函数无关，两分支天然不误伤）。 */
+static int em_tls_name_bad(EmitC *self, Str name, int addr)
+{
+    if (em_tls_name_is_tls(self, name))
+        return 1;
+    if (self->in_function && em_sym_is_local(self, name))
+        return 1;   /* 当前函数的形参/局部：取址（'&a' 不是地址常量）与读值
+                     * （初值里读局部 = 非常量）都拼不出合法的静态初值 */
+    return 0;
+}
+
+static int em_tls_init_bad(EmitC *self, AstExpr *e, int addr, int depth)
+{
+    AstExpr *p = 0;
+
+    if (!self || !e || depth > 24)
+        return 0;
+    switch (e->kind) {
+    case AE_INT:
+    case AE_CHAR:
+    case AE_FLOAT:
+    case AE_BOOL:
+    case AE_STR:
+    case AE_SIZEOF:
+    case AE_ALIGNOF:
+        return 0;
+    case AE_IDENT:
+        return em_tls_name_bad(self, e->name, addr);
+    case AE_UNARY:
+        if (e->op == AST_OP_ADDR && e->a && e->a->kind == AE_IDENT)
+            return em_tls_name_bad(self, e->a->name, 1);
+        return em_tls_init_bad(self, e->a, 0, depth + 1);
+    case AE_CAST:
+        return em_tls_init_bad(self, e->a, addr, depth + 1);
+    case AE_MEMBER:
+    case AE_INDEX:
+        return em_tls_init_bad(self, e->a, addr, depth + 1)
+            || em_tls_init_bad(self, e->b, 0, depth + 1);
+    case AE_BINARY:
+    case AE_ASSIGN:
+    case AE_COND:
+    case AE_COMMA:
+        return em_tls_init_bad(self, e->a, 0, depth + 1)
+            || em_tls_init_bad(self, e->b, 0, depth + 1);
+    case AE_CALL:
+        for (p = e->args; p; p = p->next)
+            if (em_tls_init_bad(self, p, 0, depth + 1))
+                return 1;
+        return 1;           /* 运行期调用进不了静态存储期的初值 */
+    case AE_INIT_LIST:
+    case AE_TUPLE_LIT:
+    case AE_COMPOUND_LIT:
+        for (p = e->args; p; p = p->next)
+            if (em_tls_init_bad(self, p, 0, depth + 1))
+                return 1;
+        return 0;
+    default:
+        /* 其它形状（AE_DESIGNATED 的值、AE_ERR……）继续往里找一层；
+         * 认不出的保守放行，不扩网。 */
+        return em_tls_init_bad(self, e->a, addr, depth + 1)
+            || em_tls_init_bad(self, e->b, 0, depth + 1);
+    }
+}
+
 /* 声明初值的右部（` = <降级后的初值>`）。拆成独立函数是为了让函数作用域的
  * 裸 `__thread` 能把「声明 + 赋值」发成两条语句（理由见 em_var_decl 里
  * 批次 16 那段）：两处必须共用同一套降级（接口转换、闭包包装、
@@ -8044,6 +8191,8 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
                    && self->in_function
                    && !(d->flags & (AST_DF_STATIC | AST_DF_EXTERN));
     int tls_split = 0;
+    /* 批次 F-0b（止血①）：1=静态存储期的 TLS 初值不是链接期常量，见下 */
+    int tls_nc = 0;
 
     if (tls_auto) {
         tls_split = stmt && !self->in_closure && d->type
@@ -8054,6 +8203,18 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
             em_todo(self, "thread-local declarator (no legal C99 spelling)",
                     d->line);
     }
+
+    /* 批次 F-0b（止血①）：静态存储期（文件作用域，或函数内显式
+     * static/extern）的 `__thread` 声明，初值里引用了 `__thread` 对象或
+     * 当前函数的局部——C99 里这不是链接期常量，发出去就是宿主 cc 报
+     * "initializer element is not constant" 的非法 C（此前 rc=0 交货）。
+     * 函数作用域裸 `__thread`（tls_auto）不受影响：它的初值本来就被
+     * tls_split 挪成运行期赋值，合法。这里挪不动 → 置 tls_nc 标记，
+     * 发初值处落显式 em_todo（nerr++ ⇒ CLI 不落盘）。 */
+    tls_nc = self && d && !tls_auto && (d->flags & AST_DF_THREAD_LOCAL)
+             && d->init
+             && (!self->in_function || (d->flags & (AST_DF_STATIC | AST_DF_EXTERN)))
+             && em_tls_init_bad(self, d->init, 0, 0);
 
     /* 存储类：parse.c6 的 `static_seen` 对 `static` 和 `extern` 都置位
      * （std/analysis/parse.c6:4001-4002），所以一条 `extern int gi;` 的
@@ -8134,7 +8295,14 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
             em_expr(self, d->init);
         }
     } else if (d->init && !tls_split) {
-        em_var_init_rhs(self, d);
+        /* 批次 F-0b（止血①）：初值挪不动又不是链接期常量——发 TODO 注释
+         * 而不是初值（nerr++ ⇒ CLI 不落盘）。声明本身照发（不带初值），
+         * 反正产物不写盘，形状只为让后续发射继续可走。 */
+        if (tls_nc)
+            em_todo(self, "thread-local static initializer is not a link-time constant",
+                    d->line);
+        else
+            em_var_init_rhs(self, d);
     }
     if (self->in_function)
         em_name_add(self, d->name, d->type);
@@ -8323,6 +8491,7 @@ static void em_func_scope_push(EmitC *self, AstParam *p)
 {
     self->scope_mark = self->n_names;
     self->in_function = 1;
+    self->flow_dead = 0;   /* 批次 F-0b（止血③）：函数体从「活着」起步 */
     for (; p; p = p->next)
         if (p->name.s.len > 0)
             em_name_add(self, p->name, p->type);
@@ -9801,6 +9970,10 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
     }
     if (!has_range) {
         for (t = it; t; t = t->next) {
+            /* 批次 F-0b（止血③）：case/default 标号是控制流的新入口——上一支
+             * 哪怕以终结语句收尾（死），从这条标号进来的流是活的，清标记。 */
+            if (t->kind == AS_CASE || t->kind == AS_DEFAULT)
+                self->flow_dead = 0;
             if (t->kind == AS_CASE) {
                 em_indent(self);
                 em_str(self, "case ");
@@ -9883,6 +10056,9 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
     /* 发射：bad 分支显式 TODO；好区间展开成 case lo..hi 一排标号；单值 case 保持
      * 老口径 em_ice_expr（原字面量写法不变）。body 是后续兄弟语句，天然共享一份。 */
     for (t = it; t; t = t->next) {
+        /* 批次 F-0b（止血③）：同上——区间路径的标号也是新入口，清死标记。 */
+        if (t->kind == AS_CASE || t->kind == AS_DEFAULT)
+            self->flow_dead = 0;
         if (t->kind == AS_CASE) {
             idx = -1;
             for (i = 0; i < n; i++) {
@@ -10001,6 +10177,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_hoist_expr(self, s->expr);
         em_indent(self);
         em_if_core(self, s);
+        self->flow_dead = 0;   /* 批次 F-0b（止血③）：if 汇合后流是活的 */
         return;
     case AS_WHILE:
         em_indent(self);
@@ -10008,6 +10185,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_expr(self, s->expr);
         em_ch(self, ')');
         em_stmt_body(self, s->body);
+        self->flow_dead = 0;   /* 批次 F-0b（止血③）：循环出口流是活的 */
         return;
     case AS_DO:
         em_indent(self);
@@ -10027,6 +10205,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_pop_break_barrier(self);
         if (self->n_loop > 0)
             self->n_loop--;
+        self->flow_dead = 0;   /* 批次 F-0b（止血③）：循环出口流是活的 */
         return;
     case AS_FOR: {
         /* 批次 C-C：for 的 init 声明带 `__attribute__((cleanup(fn)))` 时，为这条
@@ -10066,6 +10245,11 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_for_part(self, s->step);
         em_ch(self, ')');
         em_stmt_body(self, s->body);
+        /* 批次 F-0b（止血③）：清标记必须在 hoist 块的 em_pop_scope **之前**——
+         * 循环体以 continue/break 收尾时标记为 1，但 for-init 那层 cleanup 在
+         * 「循环条件自然变假走到 hoist 块尾」这条路径上还得发（_loop/_break 都
+         * 刻意跳过 EM_CL_FOR_INIT，正是留给这里）；若让它被闸吞掉就是漏清。 */
+        self->flow_dead = 0;
         if (hoist) {
             em_pop_scope(self);
             self->indent--;
@@ -10096,12 +10280,14 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         self->indent--;
         em_indent(self);
         em_str(self, "}\n");
+        self->flow_dead = 0;   /* 批次 F-0b（止血③）：switch 出口流汇合、是活的 */
         return;
     case AS_CASE:
         /* 批次 15：独立 AS_CASE（不在 switch 兄弟链里的退化形态）。无区间时保持
          * 逐字节不变的老口径；有区间按 expr2 展开成 case lo..hi，界折不动 / 过宽 /
          * 空区间一律显式 em_todo——绝不退回「只发下界」的静默路径。此路径没有
          * switch 上下文，重叠检测由 em_switch_cases 负责，这里不重复。 */
+        self->flow_dead = 0;   /* 批次 F-0b（止血③）：case 标号 = 新入口 */
         if (s->expr2) {
             i64 lo = 0;
             i64 hi = 0;
@@ -10148,6 +10334,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             em_stmt(self, s->body);
         return;
     case AS_DEFAULT:
+        self->flow_dead = 0;   /* 批次 F-0b（止血③）：default 标号 = 新入口 */
         em_indent(self);
         em_str(self, "default:\n");
         if (s->body)
@@ -10155,16 +10342,22 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         return;
     case AS_RETURN:
         em_return_stmt(self, s);
+        /* 批次 F-0b（止血③）：return 终结流向（上面的 em_return_stmt 已按作用域
+         * 发过 cleanup）。em_return_stmt 内部的 em_run_cleanups_* 已存还 flow_dead，
+         * 到这里置 1 是安全的。 */
+        self->flow_dead = 1;
         return;
     case AS_BREAK:
         em_run_cleanups_break(self);
         em_indent(self);
         em_str(self, "break;\n");
+        self->flow_dead = 1;   /* 批次 F-0b（止血③）：同上 */
         return;
     case AS_CONTINUE:
         em_run_cleanups_loop(self, 0);
         em_indent(self);
         em_str(self, "continue;\n");
+        self->flow_dead = 1;   /* 批次 F-0b（止血③）：同上 */
         return;
     case AS_GOTO: {
         int depth = 0;
@@ -10185,9 +10378,11 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_str(self, "goto ");
         em_ident(self, s->name);
         em_str(self, ";\n");
+        self->flow_dead = 1;   /* 批次 F-0b（止血③）：goto 也终结流向；目标块处清回 */
         return;
     }
     case AS_LABEL:
+        self->flow_dead = 0;   /* 批次 F-0b（止血③）：标号 = 新入口（goto 可跳入） */
         em_indent(self);
         em_ident(self, s->name);
         em_str(self, ":\n");
@@ -10232,8 +10427,10 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             }
             if (!cel) {
                 /* 既不是切片也不是定长数组：试迭代器协议 has()/next() */
-                if (em_foreach_iter(self, s))
+                if (em_foreach_iter(self, s)) {
+                    self->flow_dead = 0;   /* 批次 F-0b（止血③）：循环出口流是活的 */
                     return;
+                }
                 em_indent(self);
                 em_todo(self, "AS_FOREACH (iterator unsupported)", s->line);
                 em_str(self, ";\n");
@@ -10312,6 +10509,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             self->indent--;
             em_indent(self);
             em_str(self, "}\n");
+            self->flow_dead = 0;   /* 批次 F-0b（止血③）：循环出口流是活的 */
             return;
         }
         bd = s->decls;
@@ -10334,9 +10532,11 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_ident(self, bd->name);
         em_str(self, "++)");
         em_stmt_body(self, s->body);
+        self->flow_dead = 0;   /* 批次 F-0b（止血③）：循环出口流是活的 */
         return;
     case AS_TRY:
         em_try_stmt(self, s);
+        self->flow_dead = 0;   /* 批次 F-0b（止血③）：try/catch 出口流汇合、保守当活 */
         return;
     case AS_ERR:
         em_indent(self);
@@ -11491,6 +11691,7 @@ static void em_closure_def(EmitC *self, int li)
     self->n_loop = 0;
     self->n_brk = 0;
     self->n_try = 0;
+    self->flow_dead = 0;   /* 批次 F-0b（止血③）：闭包体从「活着」起步 */
 
     em_push_scope(self);
     if (e->body) {
@@ -12027,6 +12228,7 @@ static void em_pass_reset_extra(EmitC *x)
     x->in_cleanup = 0;
     x->cleanup_err = 0;
     x->n_try = 0;
+    x->flow_dead = 0;   /* 批次 F-0b（止血③）：两段式/临时实例同样从「活着」起步 */
     x->n_gt = 0;
     x->n_gi = 0;
     x->gen_params = 0;

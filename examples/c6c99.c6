@@ -858,12 +858,22 @@ static void report_parse_errors(const char *path, Program *p, PpResult *pp)
     for (k = 0; k < show; k++) {
         int line = p->errl[k];
         int col = p->errc[k];
+        /* 批次 F-0b（止血④）：ps_err 把原文按同槽位记进 p->errm[k]
+         * （parse.c6 ps_err：与 errl/errc 并排写；直传的字面量本就 NUL 终止，
+         * ps_err_noinit 走 ps_str_join 在 arena 里拼的也带终止 0——生命周期
+         * 都到进程退出，CLI 打印期安全）。原先这里把真话吞了，一律印
+         * 「解析器没认出这个构造」，用户分不清是括号没配对还是没支持的
+         * 操作符。改为透传原文；槽位为空只作防御兜底。pp_locate 的
+         * 文件/行列反查映射保持原样（N1-b 的全量接线另批做）。 */
+        const char *msg = p->errm[k];
         PpLoc loc = {
             { (char[:]){ 0, 0 } }, 0, 0, 0,
             { (char[:]){ 0, 0 } }, { (char[:]){ 0, 0 } }
         };
         int mapped = 0;
 
+        if (!msg || msg[0] == 0)
+            msg = "解析器没认出这个构造";
         if (line < 1)
             line = 1;
         if (col < 1)
@@ -873,15 +883,13 @@ static void report_parse_errors(const char *path, Program *p, PpResult *pp)
             line = loc.line;
             col = loc.col;
             if (loc.file.s.len > 0 && loc.file.s.data)
-                fprintf(stderr, "%.*s:%d:%d: error: 解析器没认出这个构造\n",
-                        loc.file.s.len, loc.file.s.data, line, col);
+                fprintf(stderr, "%.*s:%d:%d: error: %s\n",
+                        loc.file.s.len, loc.file.s.data, line, col, msg);
             else
-                fprintf(stderr, "%s:%d:%d: error: 解析器没认出这个构造\n",
-                        path, line, col);
+                fprintf(stderr, "%s:%d:%d: error: %s\n", path, line, col, msg);
         }
         if (!mapped)
-            fprintf(stderr, "%s:%d:%d: error: 解析器没认出这个构造\n", path,
-                    line, col);
+            fprintf(stderr, "%s:%d:%d: error: %s\n", path, line, col, msg);
     }
     if (p->nerr > show)
         fprintf(stderr, "%s: 共 %d 处解析错误\n", path, p->nerr);
