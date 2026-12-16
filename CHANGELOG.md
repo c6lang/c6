@@ -211,16 +211,40 @@
   「25 check(s), 0 failure(s)」）。结论是「一致 103 / 不一致 0」只能读作可观测输出不分裂，
   **不能**读作语义正确。
 
-尺子账（新后端 `C6_EMIT_BACKEND=ast`，可比集 103）：`94 / 9 / 1` → **`99 / 4 / 1`**，
-余 4 条**全部是显式发射失败**（`cleanup_attr`、`generic_array_decay`、`packed_size`、
-`ternary_npc`，已按行号级根因排成 C-A/C-B/C-C 三批），旧后端同尺 **103 / 0 / 1** 一字节未动。
-C 语料普查：发射 **105 / 110**、严格零告警 **81**（本轮起点 73 / 55）。
+尺子账（新后端 `C6_EMIT_BACKEND=ast`，可比集 103）：`94 / 9 / 1` → **`100 / 3 / 1`**，
+余 3 条**全部是显式发射失败**（`cleanup_attr`、`generic_array_decay`、`ternary_npc`，
+已按行号级根因排成 C-B/C-C 两批；第 4 条 `packed_size` 由批次 C-A 结掉），
+旧后端同尺 **103 / 0 / 1** 一字节未动。
+C 语料普查：发射 **106 / 110**、严格零告警 **81**（本轮起点 73 / 55；
+严格口径的唯一权威命令是 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`，
+去掉 `-O2` 会变 82/106，差额恰好 `sym_sub_const` 的 `-Warray-bounds`）。
+批次 **C-A（packed / `_Alignas` 镜像 + `__alignof__`）**已合入：属性原先只活在 `parse.c6`
+的私有 side table，发射层看不见 ⇒ 结构体尺寸静默算错（`min1` 用例 `8/16/16/8`，
+修后 `5/14/7/5` 与 native 一致）。发射拼写统一走 `__alignof__`/`__thread`
+（宿主口径 `cc -std=c99 -pedantic` 拒 `_Alignof`/`_Thread_local`/`_Atomic`，实测过）。
+**严格口径那 25 份不过的账已盘完**：其中 **21 份是语料自身的账**（GNU 拼写 6、初始化写法 4、
+语料语义 11，拿宿主 gcc 直接编原语料同尺复证），只有 4 份带新后端独有告警
+（丢 `/* fallthrough */` 注释、typeof 看穿后 unused-variable、匿名聚合成员不穿透、
+pp 展开宏使告警可见）；**因此本版 `c99-out-of-scope.txt` 生效行仍是 0 条**——
+「旧后端同口径也过不了」这条判据在严格口径下不携带信息（旧后端产物是寄存器转写，
+110 份**无一**过严格编译，bits.c 一份就 728 条告警），只能用在行为尺子口径上。
+**性能账已修一处、留一处**：`parse` 的符号表/类型缓存/宏名查表由链表线扫改为分桶索引后，
+单 TU 每行成本 **6.36× → 0.95×**（B7041 从 9,107 ms 降到 1,123 ms；441→14,081 行
+每行耗时平坦在 0.163–0.168 ms，无超线性），凭据是 40 份 `--parse-dump` 逐字节 0 差异；
+`emitc` 侧的逐声明去重回扫与 `EMITC_MAX_SYMS=320` 定长表（超限静默丢符号）另开单，
+**不是**靠调阈值过去。
+**构建图洞已补**（`ee240a4`）：宿主 `cc` 走文本 include（`c6c/src/c6c.c6` 的四个桥块
+`#include ../../std/analysis/<x>.c6`，闭包实测 61 个 `.c6` = 56 个 `c6c/src` + 5 个 `std/analysis`），
+而 CMake 原先只声明命令行上那一个源文件 ⇒ 改 `std/analysis` 不触发 `c6c` 重编，
+自举 fixpoint 与 dump 对拍会「全绿但没测到改动」。补丁只往 `DEPENDS` 追加
+（另补 `objcopy`/`ar` 的 `c6c/lib/rt.c6`、`stdub` 的 `std/core/err.c6`），
+产物体逐字节不变。
 门禁：`c99cli` **101 / 0**（新增 26 条回归防护，每条都做过「改坏→变红→还原」的反向验证）、
 `c99ext` **25 / 0**、`c99suite` 150 条中**语言层 100%**（149 通过 / 超出口径 1）、`-L daily` **5/5**、
-`std-ub`/`ubcheck`/`c6c-lint` **3/3**、`-L c6c -LE perf` **7/7**、`-L regression -LE aux` **114/114**、
-`selfhost` **`c6c2 == c6c3` 逐字节相同**、`C6_ENABLE_TCC=OFF` 那棵树 `-L c6c -LE perf` **99/99**。
-性能账见 `docs/design/c99-in-c6c-port-plan.md` §2.1 的线性度更正块：新后端发射阶段确有
-O(N²) 点（逐声明全程序去重回扫、无哈希符号链表），已各自开单，**不是**靠调阈值过去。
+`std-ub`/`ubcli`/`c6c-lint` **3/3**、`-L c6c -LE perf` **7/7**、`-L regression -LE aux` **114/114**、
+`selfhost` **`c6c2 == c6c3` 逐字节相同（4,230,024 字节）**、`C6_ENABLE_TCC=OFF` 那棵树
+`-L c6c -LE perf` **99/99**（99 = 7 条门禁 + 92 条 `c6c-regression/*`，
+条数随 configure 变，见 `docs/design/c99-stage-f-plan.md`）。
 
 ### 运行时与多线程：每线程状态 + 任务块复用
 
@@ -331,15 +355,34 @@ O(N²) 点（逐声明全程序去重回扫、无哈希符号链表），已各�
   本版新增 `ubcli` / `ubcli-complete` / `ubpp` / `c99cli` / `c99ext`）；`ctest -R '^c6c-lint$'`。
   性能门槛（`c99perf`、`bench-c6c`）只进 `check-all-perf` / CTest `perf` 标签——共享 runner
   抖动大，不进交付门禁。
-- （门禁实测数字由发版者在本地跑完后填写。）
+- 本节撰写时（2026-12-16）在最终提交态上跑过一轮全链，逐项为：`build` rc=0、
+  `ctest -L c6c -LE perf` **7/7**（`C6_ENABLE_TCC=OFF` 那棵树是 **99/99**，条数随 configure 变）、
+  `ctest -L daily` **5/5**、`c6c-lint`/`std-ub`/`ubcli` **3/3**、`-L regression -LE aux` **114/114**、
+  `-L aux -E bench-async` **4/4**、`check-install` 15 项 + `pkgcheck` 12 项、
+  `c99cli` **101/0**、`c99ext` **25/0**、`c99suite` **149/0**（语言层全过、超出口径 1）、
+  `selfhost` **`c6c2 == c6c3` 逐字节相同（4,230,024 字节）**、
+  两把尺子 **旧后端 103/0/1（红线不动）/ 新后端 100/3/1**、
+  C 语料普查 **发射 106/110、严格零告警 81**、
+  `std-parity` smoke **PASS 220 / FAIL 0 / SKIP 4**。
+  发版当天按最终 HEAD 重跑覆写这些数字。
+- 两条**本地门禁的口径盲区**（本版靠人工补齐，尚未进 CI，见
+  `docs/design/c99-stage-f-plan.md` §事故记录 5）：① `std-tests.sh` 逐模块是
+  `-fsyntax-only`（**只编不跑**，从不执行 `test` 块），所以 native 运行期崩溃在
+  `daily`/`regression`/两把尺子上**全绿也看不见**；② `std-parity.sh` 的口径是
+  native 与 wasm **对拍**，native 自己崩/挂只要两侧一致就算过——脚本会打
+  「native 自己就有失败块（对拍仍算过）」并列 `span(5)`/`geohash(1)`/`maidenhead(1)`/
+  `mtl(1)`/`diff(1)`（均为既有账，本版未触碰、未加 skip）。
+  本版发版阻断项 `std/data/pe.c6` 的 native SIGSEGV（`mk_pe` 越界写，见上）就是这么溜过来的。
 
 细节见各条与设计稿（`docs/design/c6-ast-c99-design.md`、`docs/design/ub-complete-design.md`、
 `docs/design/ub-ast-migration.md`、`docs/ubcheck.md`、`docs/reference/c99-backend.md`、
 `c6c/docs/wasm32-locals.md`，以及新后端替换通道那一组的 `docs/design/c99-in-c6c-port-plan.md`、
 `docs/design/c99-stage-f-plan.md`、`docs/design/c99-emitc-parity.md`、
 `docs/design/c99-parity-baseline.md`、`docs/design/c99-legacy-removal.md`）；
-逐条提交用 `git log v0.7.0..v0.8.0` 查（**157 个提交、117 个文件、+62,232 / −3,943**，
-本节撰写时实测；发版当天按最终 tag 区间重算）。
+逐条提交用 `git log v0.7.0..v0.8.0` 查（**规模数发版当天现算**：本节撰写时
+`git rev-list --count v0.7.0..HEAD` = **178**、`git diff --shortstat v0.7.0..HEAD` =
+119 文件 +63,335 −3,950；早先写死的「157 提交 / 117 文件 / +62,232 / −3,943」是
+撰写后再没回刷的死数，实际一直在涨——别抄旧数）。
 
 ## 0.7.0 — 2026-12-07
 
