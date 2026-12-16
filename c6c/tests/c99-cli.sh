@@ -1419,6 +1419,542 @@ else
     fi
 fi
 
+# ============ 18–21：本轮已落地能力的回归防护（值级 + 文本级） ============
+# 这批条目守的是「产物编得过、跑得出、**值错**」那一类（docs/design/c99-stage-f-plan.md
+# 的危险类账：complex rc 0≠3、is_constexpr rc 42≠9）。只断言「发射 rc=0 / 宿主 cc
+# 编得过」抓不到它们，所以每条都比 rc + 标准输出，并把已知的历史错值写进断言当反例。
+#
+# 两把宿主编译尺子的分工（口径唯一来源见 tests/emit-backend.inc 与本脚本顶部）：
+#   strict_cc —— `-std=c99 -O2 -pedantic -Wall -Wextra -Werror`（本脚本既有 helper）；
+#   ruler_cc  —— `-w -O1`，与 C6_EMIT_BACKEND=ast 的 c99-diff.sh（EMIT_CC_C99DIFF）
+#                是同一把尺子，记分板能对上（ast 那侧 97/6/1）。
+# 只有 is_constexpr 与 typeof_qualifier 走 ruler_cc：它们在「C 普查·严格零告警」里
+# 本来就落在告警桶（sizeof(*(void *)) 触发 -Werror=pointer-arith；typeof 看穿后原
+# 表达式里的用户变量不再被引用，触发 -Werror=unused-variable）。那是告警记账、不是
+# 值不符，别让它冒充成一条红，更不许为此去放宽 strict_cc 的定义。
+ruler_cc() {
+    _rcc_out=$1
+    shift
+    "$CC" -w -O1 -o "$_rcc_out" "$@" >"$W/ruler.out" 2>"$W/ruler.err"
+}
+
+# value_case <标签> <源文件> <期望 rc> <历史错值(-1=无)> <严格口径 1/0> [期望 stdout 首行]
+# 一条断言 = 四道闸：native 编得过 → 新后端发射 rc=0 且产物非空 → 按选定尺子编得过
+# → rc 与 stdout 与 native 逐字相同；再叠加「等于写死的期望值」与「不是历史错值」。
+# 产物留在 $W/<标签>.99.c，调用方还能对它追加文本级断言（text_pin）。
+CORPUSD=${CORPUS:-$HERE/c}
+value_case() {
+    vc_label=$1
+    vc_src=$2
+    vc_exp=$3
+    vc_bad=$4
+    vc_strict=$5
+    vc_vout=${6-}
+    if [ ! -f "$vc_src" ]; then
+        bad "回归防护 $vc_label 源文件缺失" "$vc_src（缺文件就是红，不许跳过）"
+        return 1
+    fi
+    "$C6C" -o "$W/bin/${vc_label}_nat" "$vc_src" >"$W/$vc_label.nat.cb" 2>&1
+    if [ $? != 0 ]; then
+        bad "回归防护 $vc_label native 编译" "$(head -1 "$W/$vc_label.nat.cb")"
+        return 1
+    fi
+    "$W/bin/${vc_label}_nat" >"$W/$vc_label.nat.out" 2>&1
+    vc_nrc=$?
+    "$C6C99" --emit-c99 --single-c -o "$W/$vc_label.99.c" "$vc_src" \
+        >"$W/$vc_label.em.out" 2>"$W/$vc_label.em.err"
+    vc_erc=$?
+    if [ "$vc_erc" != 0 ] || [ ! -s "$W/$vc_label.99.c" ]; then
+        bad "回归防护 $vc_label 显式发射失败" "rc=$vc_erc $(head -1 "$W/$vc_label.em.err")"
+        return 1
+    fi
+    if [ "$vc_strict" = 1 ]; then
+        if ! strict_cc "$W/bin/${vc_label}_99" "$W/$vc_label.99.c"; then
+            bad "回归防护 $vc_label 产物严格 cc 编不过" "$(head -2 "$W/cc.err")"
+            return 1
+        fi
+    else
+        if ! ruler_cc "$W/bin/${vc_label}_99" "$W/$vc_label.99.c"; then
+            bad "回归防护 $vc_label 产物尺子口径(-w -O1)编不过" "$(head -2 "$W/ruler.err")"
+            return 1
+        fi
+    fi
+    "$W/bin/${vc_label}_99" >"$W/$vc_label.99.out" 2>&1
+    vc_crc=$?
+    if [ "$vc_crc" != "$vc_nrc" ] || ! cmp -s "$W/$vc_label.99.out" "$W/$vc_label.nat.out"; then
+        bad "回归防护 $vc_label 静默错值" \
+            "ast=$vc_crc:$(head -1 "$W/$vc_label.99.out") native=$vc_nrc:$(head -1 "$W/$vc_label.nat.out")"
+        return 1
+    fi
+    if [ "$vc_bad" != -1 ] && [ "$vc_crc" = "$vc_bad" ]; then
+        bad "回归防护 $vc_label 退回历史错值 rc=$vc_bad" \
+            "见 docs/design/c99-stage-f-plan.md 的危险类那一条"
+        return 1
+    fi
+    if [ "$vc_crc" != "$vc_exp" ]; then
+        bad "回归防护 $vc_label rc 与写死的期望不符" "rc=$vc_crc 期望 $vc_exp"
+        return 1
+    fi
+    if [ -n "$vc_vout" ] && [ "$(head -1 "$W/$vc_label.99.out")" != "$vc_vout" ]; then
+        bad "回归防护 $vc_label stdout 与写死的期望不符" \
+            "得=$(head -1 "$W/$vc_label.99.out") 期望=$vc_vout"
+        return 1
+    fi
+    vc_ccname=rulercc-w-O1
+    [ "$vc_strict" = 1 ] && vc_ccname=严格cc
+    ok "回归防护 $vc_label 发射+$vc_ccname+运行与 native 逐字一致（rc=$vc_crc$( [ -n "$vc_vout" ] && printf '，stdout=%s' "$vc_vout")）"
+    return 0
+}
+
+# text_pin <标签> <产物> <说明> [正例...] [!:负例...]   —— 负例必须整体加引号写成一项
+text_pin() {
+    tp_label=$1
+    tp_file=$2
+    tp_desc=$3
+    shift 3
+    for tp_pat in "$@"; do
+        case "$tp_pat" in
+        '!:'*)
+            if grep -Fq "${tp_pat#!:}" "$tp_file"; then
+                bad "回归防护 $tp_label 文本特征：$tp_desc" \
+                    "产物里出现了不该有的 ${tp_pat#!:}"
+                return 1
+            fi
+            ;;
+        *)
+            if ! grep -Fq "$tp_pat" "$tp_file"; then
+                bad "回归防护 $tp_label 文本特征：$tp_desc" "产物里找不到 $tp_pat"
+                return 1
+            fi
+            ;;
+        esac
+    done
+    ok "回归防护 $tp_label 文本特征：$tp_desc"
+    return 0
+}
+
+# ---- 18. 批次 9 回归防护（一）：模块名字空间前缀的链接期证据 + 跨 TU 值一致 ----
+# §17 已钉「产物文本里有前缀名 + 链得上 + rc 一致」。这里补它没覆盖的四件事：
+#   1) 两个模块**真的导出同名符号**时的链接证据（改动前：multiple definition）；
+#   2) 最终**符号表**里两个前缀名都在、裸名一个都没有（nm 口径，不信产物文本）；
+#   3) 跨 TU 引用发的是**前缀名 extern 原型**（发裸名就会链到另一个模块那一份）；
+#   4) 运行**值**：stdout 逐字 + rc 与 native 一致，且等于写死的预期值——同 TU 内
+#      自调用、跨 TU 调用、函数内 static 的累计状态三样都在预期值里。
+# 同名 dup_sym 为什么只比链接不比值：native 后端自己对跨模块同名函数的限定解析就会
+# 挑错实现（§17 记过这条口径），所以两条 dup_sym 只被各自 TU 的 wrapper 引用、main
+# 不直接调它们；「链得上 + 符号表两个前缀名俱在」才是这条能力的完整断言。
+mkdir -p "$W/ns18/src/aa" "$W/ns18/src/bb"
+cat >"$W/ns18/src/aa/util.c6" <<'EOF'
+module aa.util;
+
+int dup_sym(int x)
+{
+    return x + 1;
+}
+
+/* 引用同名函数：不加模块前缀，两份 dup_sym 在链接期直接撞车 */
+int aa_keep(int x)
+{
+    return dup_sym(x) + 100;
+}
+
+int util_only2(int x)
+{
+    return x * 3;
+}
+EOF
+cat >"$W/ns18/src/bb/other.c6" <<'EOF'
+module bb.other;
+
+int dup_sym(int x)
+{
+    return x + 2;
+}
+
+int bb_keep(int x)
+{
+    return dup_sym(x) + 200;
+}
+
+/* 函数内 static：累计状态只有本模块这一份，不能被别的模块串台 */
+int other_acc(int x)
+{
+    static int g_acc;
+
+    g_acc += x;
+    return g_acc;
+}
+EOF
+cat >"$W/ns18/src/main.c6" <<'EOF'
+#include <stdio.h>
+import aa.util;
+import bb.other;
+
+int main(void)
+{
+    int a = aa.util.util_only2(4);
+    int b = bb.other.other_acc(10);
+    int c = bb.other.other_acc(5);
+    int bad = 0;
+
+    if (a != 12)
+        bad += 1;
+    if (b != 10)
+        bad += 2;
+    if (c != 15)
+        bad += 4;
+    printf("ns18 %d %d %d\n", a, b, c);
+    return bad == 0 ? 6 : 1;
+}
+EOF
+rm -rf "$W/ns18/out"
+"$C6C99" --emit-c99 -o "$W/ns18/out/" "$W/ns18/src/aa/util.c6" \
+    "$W/ns18/src/bb/other.c6" "$W/ns18/src/main.c6" \
+    >"$W/ns18.emit.out" 2>"$W/ns18.emit.err"
+rc=$?
+if [ "$rc" != 0 ]; then
+    bad "批次9 前缀加强：多 TU 发射" "rc=$rc $(head -1 "$W/ns18.emit.err")"
+else
+    ns18u="$W/ns18/out/aa/util.c"
+    ns18o="$W/ns18/out/bb/other.c"
+    ns18m="$W/ns18/out/main.c"
+    ns18c=$(find "$W/ns18/out" -name '*.c' ! -name 'c6rt.c' | sort)
+    ns18rt="$W/ns18/out/c6rt.c"
+    [ -f "$ns18rt" ] || ns18rt=""
+    if [ ! -s "$ns18u" ] || [ ! -s "$ns18o" ] || [ ! -s "$ns18m" ]; then
+        bad "批次9 前缀加强：逐文件产物布局不对" "缺 aa/util.c / bb/other.c / main.c"
+    elif ! grep -Fq 'int32_t aa__util__dup_sym(int32_t x)' "$ns18u" \
+            || ! grep -Fq 'int32_t bb__other__dup_sym(int32_t x)' "$ns18o"; then
+        bad "批次9 前缀加强：同名函数没各自加前缀" \
+            "aa__util__dup_sym / bb__other__dup_sym 缺一"
+    else
+        ok "批次9 前缀加强：两个模块的同名 dup_sym 各发成 aa__util__/bb__other__ 前缀名"
+    fi
+    # 裸名必须一处不剩（只在定义处加前缀、调用点漏掉的话，由这条抓）
+    if [ -n "$ns18c" ] && grep -Eq '(^|[^_[:alnum:]])dup_sym[[:space:]]*\(' $ns18c; then
+        bad "批次9 前缀加强：产物里还有裸 dup_sym" \
+            "$(grep -En '(^|[^_[:alnum:]])dup_sym[[:space:]]*\(' $ns18c | head -1)"
+    else
+        ok "批次9 前缀加强：产物里没有任何裸 dup_sym 声明/定义（前缀没漏半边）"
+    fi
+    if grep -Fq 'int32_t aa__util__util_only2(int32_t x);' "$ns18m" \
+            && grep -Fq 'int32_t bb__other__other_acc(int32_t x);' "$ns18m"; then
+        ok "批次9 跨 TU 原型表加强：main.c 收到的是前缀名 extern 原型"
+    else
+        bad "批次9 跨 TU 原型表加强：main.c 没有前缀名 extern 原型" "两个 extern 声明缺一"
+    fi
+    if ! strict_cc "$W/ns18/bin99" -I "$W/ns18/out" $ns18c $ns18rt; then
+        bad "批次9 前缀加强：多 TU 严格 cc -Wall -Wextra -Werror 编译链接不过" \
+            "$(head -3 "$W/cc.err")"
+    else
+        NM=${NM:-nm}
+        ns18sym=$("$NM" "$W/ns18/bin99" 2>/dev/null | awk '{print $NF}')
+        if [ -z "$ns18sym" ]; then
+            bad "批次9 前缀加强：nm 读不到符号表" "$NM 对 $W/ns18/bin99 无输出"
+        elif [ "$(printf '%s\n' "$ns18sym" | grep -c '_dup_sym$')" != 2 ] \
+                || printf '%s\n' "$ns18sym" | grep -qx 'dup_sym'; then
+            bad "批次9 前缀加强：链接后符号表不符合前缀口径" \
+                "前缀 dup_sym 个数=$(printf '%s\n' "$ns18sym" | grep -c '_dup_sym$') 裸名个数=$(printf '%s\n' "$ns18sym" | grep -cx 'dup_sym')"
+        else
+            ok "批次9 前缀加强：符号表里两个前缀 dup_sym 俱在、无裸名（改动前是 multiple definition）"
+        fi
+        "$C6C" -o "$W/ns18/binn" -I "$W/ns18/src" "$W/ns18/src/main.c6" \
+            "$W/ns18/src/aa/util.c6" "$W/ns18/src/bb/other.c6" \
+            >"$W/ns18.nat.log" 2>&1
+        if [ $? != 0 ]; then
+            bad "批次9 前缀加强：native 多 TU 编译" "$(tail -1 "$W/ns18.nat.log")"
+        else
+            "$W/ns18/bin99" >"$W/ns18.99.out" 2>&1
+            p99=$?
+            "$W/ns18/binn" >"$W/ns18.nat.out" 2>&1
+            pnat=$?
+            if [ "$p99" != "$pnat" ] || ! cmp -s "$W/ns18.99.out" "$W/ns18.nat.out"; then
+                bad "批次9 前缀加强：多 TU 运行值与 native 不一致" \
+                    "ast=$p99:$(head -1 "$W/ns18.99.out") native=$pnat:$(head -1 "$W/ns18.nat.out")"
+            else
+                ok "批次9 前缀加强：多 TU 运行 rc+stdout 与 native 逐字一致（rc=$p99 $(head -1 "$W/ns18.99.out")）"
+                if [ "$p99" = 6 ] && [ "$(head -1 "$W/ns18.99.out")" = "ns18 12 10 15" ]; then
+                    ok "批次9 前缀加强：跨 TU 值等于写死的预期（rc=6、ns18 12 10 15，含函数内 static 累计）"
+                else
+                    bad "批次9 前缀加强：跨 TU 值与预期不符" \
+                        "rc=$p99 out=$(head -1 "$W/ns18.99.out")（期望 rc=6 / ns18 12 10 15）"
+                fi
+            fi
+        fi
+    fi
+fi
+
+# ---- 19. 批次 9 回归防护（二）：AD_TEST 的 runner 产物特征 ----
+# 入口是 int32_t main(void)——**grep 'int main' 匹配不到**（c6 的整型是 int32_t），
+# 口径见 std/analysis/emitc.c6 的 em_test_runner。这里钉五件事：runner main 恰好
+# 一个、AD_TEST 逐块发成 c6test_N、每块按描述登记、不开 -test 时一条 c6test_ 都不发、
+# 以及逐文件 + -test 必须显式 rc=2（§17 那条用的是无 test 块的源，这里补另一半）。
+cat >"$W/rt19.c6" <<'EOF'
+int add(int a, int b)
+{
+    return a + b;
+}
+
+test "r19 加法" {
+    if (add(1, 2) != 3)
+        return err(1, "1+2 不等于 3");
+    return 0;
+}
+
+test "r19 必败" {
+    if (add(2, 2) != 5)
+        return err(2, "2+2 不等于 5");
+    return 0;
+}
+
+test "r19 恒过" {
+    return 0;
+}
+
+/* 用户的 main：开 -test 时要让位改名，入口归合成的 runner */
+int main(void)
+{
+    return add(1, 1);
+}
+EOF
+"$C6C" -test -o "$W/rt19.nat" "$W/rt19.c6" >"$W/rt19.nat.log" 2>&1
+if [ $? != 0 ]; then
+    bad "批次9 runner 加强：native -test 编译" "$(tail -1 "$W/rt19.nat.log")"
+else
+    "$W/rt19.nat" >"$W/rt19.nat.out" 2>"$W/rt19.nat.err"
+    rt_nrc=$?
+    rm -f "$W/rt19.c"
+    "$C6C99" --emit-c99 --single-c -test -o "$W/rt19.c" "$W/rt19.c6" \
+        >"$W/rt19.em.out" 2>"$W/rt19.em.err"
+    rt_erc=$?
+    if [ "$rt_erc" != 0 ] || [ ! -s "$W/rt19.c" ]; then
+        bad "批次9 runner 加强：-test 发射" "rc=$rt_erc $(head -1 "$W/rt19.em.err")"
+    else
+        # 入口：int32_t main( 恰好一处（runner），且不是 int main
+        rt_mains=$(grep -c 'int32_t main(' "$W/rt19.c")
+        rt_naive=$(grep -c 'int main' "$W/rt19.c")
+        if [ "$rt_mains" != 1 ] || [ "$rt_naive" != 0 ]; then
+            bad "批次9 runner 加强：-test 产物入口不是唯一 int32_t main(" \
+                "int32_t main( 个数=$rt_mains，int main 个数=$rt_naive"
+        else
+            ok "批次9 runner 加强：-test 产物有且仅有一个 int32_t main( 入口（runner），且无 int main"
+        fi
+        if ! grep -Fq 'int32_t c6_user_main(void)' "$W/rt19.c"; then
+            bad "批次9 runner 加强：用户 main 没让位改名" "产物里没有 c6_user_main"
+        else
+            ok "批次9 runner 加强：用户 main 改名让位给 runner（c6_user_main）"
+        fi
+        rt_nf=$(grep -c '^void c6test_' "$W/rt19.c")
+        rt_nr=$(grep -c 'c6_test_run("' "$W/rt19.c")
+        if [ "$rt_nf" != 3 ] || ! grep -Fq 'void c6test_0(void)' "$W/rt19.c" \
+                || ! grep -Fq 'void c6test_1(void)' "$W/rt19.c" \
+                || ! grep -Fq 'void c6test_2(void)' "$W/rt19.c"; then
+            bad "批次9 runner 加强：AD_TEST 没逐块发成 c6test_N" \
+                "c6test_ 函数个数=$rt_nf（期望 3）"
+        elif [ "$rt_nr" != 3 ]; then
+            bad "批次9 runner 加强：runner 没逐块登记描述" "c6_test_run 调用数=$rt_nr（期望 3）"
+        else
+            ok "批次9 runner 加强：三块 AD_TEST 发成 c6test_0/1/2 且逐块按描述登记进 runner"
+        fi
+        if ! strict_cc "$W/rt19.bin" "$W/rt19.c"; then
+            bad "批次9 runner 加强：-test 产物严格 cc 编不过" "$(head -2 "$W/cc.err")"
+        else
+            "$W/rt19.bin" >"$W/rt19.out" 2>"$W/rt19.err"
+            rt_src=$?
+            grep -hE '^(PASS|FAIL|[0-9]+ test)' "$W/rt19.nat.out" "$W/rt19.nat.err" \
+                | sort >"$W/rt19.nat.set"
+            grep -hE '^(PASS|FAIL|[0-9]+ test)' "$W/rt19.out" "$W/rt19.err" \
+                | sort >"$W/rt19.set"
+            if ! cmp -s "$W/rt19.nat.set" "$W/rt19.set"; then
+                bad "批次9 runner 加强：PASS/FAIL/汇总行与 native 不同" \
+                    "native=$(tr '\n' '|' <"$W/rt19.nat.set") new=$(tr '\n' '|' <"$W/rt19.set")"
+            elif [ "$rt_src" != "$rt_nrc" ]; then
+                bad "批次9 runner 加强：runner 退出码与 native 不一致" \
+                    "native=$rt_nrc new=$rt_src"
+            else
+                ok "批次9 runner 加强：runner 报告与退出码与 native 逐字一致（rc=$rt_src，含 3 test(s), 1 failure(s)）"
+            fi
+        fi
+    fi
+fi
+# 不开 -test：一条 c6test_ 都不发（「静默发一份没有 runner 的产物」的反面）
+rm -f "$W/rt19x.c"
+"$C6C99" --emit-c99 --single-c -o "$W/rt19x.c" "$W/rt19.c6" \
+    >"$W/rt19x.em.out" 2>"$W/rt19x.em.err"
+rc=$?
+if [ "$rc" != 0 ] || [ ! -s "$W/rt19x.c" ]; then
+    bad "批次9 runner 加强：不开 -test 的发射" "rc=$rc $(head -1 "$W/rt19x.em.err")"
+elif grep -Eq 'c6test_|c6_test_run\(' "$W/rt19x.c"; then
+    bad "批次9 runner 加强：不开 -test 却发了 test 函数/runner" "产物里出现 c6test_"
+else
+    ok "批次9 runner 加强：不开 -test 时 c6test_/runner 一条都不发"
+fi
+# 单文件 + -test 但源里**一块 test 都没有**：runner 照发——入口仍是合成的
+# int32_t main，用户 main 让位成 c6_user_main（零块时没人调它，这是 -test 的既定
+# 口径）。这条钉的是「不许静默发一份没有 runner 的产物」：产物必须有入口、必须
+# 编得过链得上、必须真去跑 runner 并打汇总行。
+cat >"$W/rt19n.c6" <<'EOF'
+int add(int a, int b)
+{
+    return a + b;
+}
+
+int main(void)
+{
+    return add(1, 1);
+}
+EOF
+rm -f "$W/rt19n.c"
+"$C6C99" --emit-c99 --single-c -test -o "$W/rt19n.c" "$W/rt19n.c6" \
+    >"$W/rt19n.em.out" 2>"$W/rt19n.em.err"
+rc=$?
+if [ "$rc" != 0 ] || [ ! -s "$W/rt19n.c" ]; then
+    bad "批次9 runner 加强：无 test 块 + -test 的发射" "rc=$rc $(head -1 "$W/rt19n.em.err")"
+elif [ "$(grep -c 'int32_t main(' "$W/rt19n.c")" != 1 ] \
+        || ! grep -Fq 'int32_t c6_user_main(void)' "$W/rt19n.c" \
+        || grep -q 'c6test_' "$W/rt19n.c" \
+        || [ "$(grep -c 'c6_test_run("' "$W/rt19n.c")" != 0 ]; then
+    bad "批次9 runner 加强：无 test 块时 runner 入口口径不对" \
+        "int32_t main( 个数=$(grep -c 'int32_t main(' "$W/rt19n.c") c6_user_main=$(grep -c 'int32_t c6_user_main(void)' "$W/rt19n.c") c6test=$(grep -c 'c6test_' "$W/rt19n.c") 登记=$(grep -c 'c6_test_run("' "$W/rt19n.c")"
+else
+    ok "批次9 runner 加强：无 test 块 + -test 仍合成 runner 入口（不发没有 runner 的产物），且零块登记"
+    # 这里走尺子口径而不是 strict_cc：`-test` 打开但一块 test 都没有时，runner 的
+    # 判定 helper `static int c6_test_run(...)` 照样发出来却没人调 → 严格口径撞
+    # -Werror=unused-function。那是发射器的记账缺口（已记进本轮 REMAINING：应当
+    # 只在真有 AD_TEST 时发 helper），不是值错，别用它冒充一条红。
+    if ! ruler_cc "$W/rt19n.bin" "$W/rt19n.c"; then
+        bad "批次9 runner 加强：无 test 块的 -test 产物尺子口径编不过/链不上" \
+            "$(head -2 "$W/ruler.err")"
+    else
+        "$W/rt19n.bin" >"$W/rt19n.out" 2>&1
+        nnrc=$?
+        "$C6C" -test -o "$W/rt19n.nat" "$W/rt19n.c6" >"$W/rt19n.nat.log" 2>&1
+        if [ $? != 0 ]; then
+            bad "批次9 runner 加强：无 test 块的 native -test 编译" "$(tail -1 "$W/rt19n.nat.log")"
+        else
+            "$W/rt19n.nat" >"$W/rt19n.nat.out" 2>&1
+            nnnrc=$?
+            # 退出码与 native 比；标准输出**不**与 native 比：native 零块时一个字都不打，
+            # 新后端打汇总行 `0 test(s), 0 failure(s)`。这条口径差不是值错，已记进本轮
+            # REMAINING（要么 native 侧补汇总行，要么发射器零块时不发汇总行），这里先
+            # 把新后端自己的行为钉住，防止哪天退化成「发一份 runner 不做事的产物」。
+            if [ "$nnrc" != "$nnnrc" ]; then
+                bad "批次9 runner 加强：无 test 块的 -test 退出码与 native 不符" \
+                    "new=$nnrc native=$nnnrc"
+            elif [ "$(head -1 "$W/rt19n.out")" != "0 test(s), 0 failure(s)" ]; then
+                bad "批次9 runner 加强：无 test 块时 runner 汇总行不符" \
+                    "得=[$(head -1 "$W/rt19n.out")] 期望=[0 test(s), 0 failure(s)]"
+            else
+                ok "批次9 runner 加强：无 test 块的 -test 产物能链能跑，rc=$nnrc 与 native 一致、汇总行钉死为 0 test(s), 0 failure(s)"
+            fi
+        fi
+    fi
+fi
+# 逐文件 + -test（**源里有 test 块**）：必须显式 rc=2，不许静默发一份没有 runner 的产物
+rm -rf "$W/rt19pf"
+"$C6C99" --emit-c99 -test -o "$W/rt19pf/" "$W/rt19.c6" \
+    >"$W/rt19pf.out" 2>"$W/rt19pf.err"
+rc=$?
+rt19pf=$(find "$W/rt19pf" -type f 2>/dev/null | head -1)
+if [ "$rc" = 2 ] && grep -q '需要 --single-c' "$W/rt19pf.err" && [ -z "$rt19pf" ]; then
+    ok "批次9 runner 加强：逐文件 + -test（有 test 块）显式 rc=2 且不写任何产物"
+else
+    bad "批次9 runner 加强：逐文件 + -test 应 rc=2 且不落产物" \
+        "rc=$rc $(head -1 "$W/rt19pf.err") 产物=$rt19pf"
+fi
+
+# ---- 20. 危险类回归防护：complex 与 is_constexpr（值级，不只比「编得过」）----
+# 口径 = C6_EMIT_BACKEND=ast 那条路（c6c99 --emit-c99 --single-c），语料就是 c99-diff
+# 用的那两份（不新建语料）。历史账（docs/design/c99-stage-f-plan.md §危险类）：
+#   complex      ：native rc=0，坏发射 rc=3 —— CHECK(3) 里 long double _Complex 被
+#                  磨平成 double _Complex，而右边仍是 2 * sizeof(long double)；
+#   is_constexpr ：native rc=42，坏发射 rc=9 —— ICE 三目折叠丢了 (int *)8 那半，空指针
+#                  常量的类型合成没了，arr1/arr4 一起退化成 9 个元素。
+# 两条都同时钉「与 native 逐字一致」「等于写死的期望值」「不是历史错值」，
+# 再加一条产物文本特征，指到各自那次的根因修复上。
+if value_case dplx "$CORPUSD/complex.c" 0 3 1; then
+    text_pin dplx "$W/dplx.99.c" \
+        '复数按拼写发 long double _Complex（没被磨平成 double _Complex）' \
+        'sizeof(long double _Complex)' '2 * sizeof(long double)' \
+        '!:sizeof(double _Complex) == 2 * sizeof(long double)'
+fi
+if value_case dice "$CORPUSD/is_constexpr.c" 42 9 0; then
+    if grep -q 'arr4.*int32_t \*)8' "$W/dice.99.c"; then
+        ok '回归防护 dice 文本特征：ICE 三目保住空指针常量的类型合成（arr4 那行仍有 (int32_t *)8 备选）'
+    else
+        bad '回归防护 dice 文本特征：ICE 三目保住空指针常量的类型合成' \
+            'arr4 那行没有 (int32_t *)8 备选（折叠把类型合掉了）'
+    fi
+fi
+# 同一根因的最小自足样本（口径同 §15：语料被改动也不会让这两条漂移）。这两条比的是
+# **stdout**：complex.c 本身不打字（只按退出码判），纯 rc 断言在它身上偏空。
+cat >"$W/dplx_sz.c" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int db = (int)(sizeof(double _Complex) == 2 * sizeof(double));
+    int fl = (int)(sizeof(float _Complex) == 2 * sizeof(float));
+    int ld = (int)(sizeof(long double _Complex) == 2 * sizeof(long double));
+
+    printf("cx %d %d %d\n", db, fl, ld);
+    return (db == 1 && fl == 1 && ld == 1) ? 0 : 7;
+}
+EOF
+value_case dplx_sz "$W/dplx_sz.c" 0 7 1 'cx 1 1 1'
+cat >"$W/dice_ice.c" <<'EOF'
+#include <stdio.h>
+#define ICE(x) (sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))
+static int rn = 3;
+int main(void)
+{
+    int a1[ICE(16 + 2) ? 4 : 9];
+    int a2[ICE(rn) ? 4 : 9];
+    int a3[ICE(rn * 0) ? 4 : 9];
+    int a4[(sizeof(int) == sizeof(*(8 ? (void *)0 : (int *)8))) ? 4 : 9];
+    int ok4 = (int)(sizeof a1 / sizeof *a1) == 4
+            && (int)(sizeof a2 / sizeof *a2) == 9
+            && (int)(sizeof a3 / sizeof *a3) == 9
+            && (int)(sizeof a4 / sizeof *a4) == 4;
+
+    printf("ice %d %d %d %d\n", (int)(sizeof a1 / sizeof *a1),
+           (int)(sizeof a2 / sizeof *a2), (int)(sizeof a3 / sizeof *a3),
+           (int)(sizeof a4 / sizeof *a4));
+    return ok4 ? 0 : 9;
+}
+EOF
+value_case dice_ice "$W/dice_ice.c" 0 9 0 'ice 4 9 9 4'
+
+# ---- 21. typeof 三条回归防护（sub-34 修掉的三条显式发射失败）----
+# 三条根因与对应的文本特征（提交「emitc: 清掉 3 条显式发射失败（typeof 函数类型、
+# typeof 限定符、全局取址加括号）」）：
+#   typeof_func      ：extern typeof(f) v; 必须是**函数声明** int32_t v(int32_t a);，
+#                      退化成函数指针变量（(*v)(...)）后 (&v)(args) 就成了指向指针的
+#                      指针；typeof(f) *fp 必须是 int32_t (*fp)(int32_t a)，括号位置
+#                      错（int32_t (int32_t a) *fp）宿主 cc 直接编不过。
+#   typeof_qualifier ：typeof 后面的限定符要保留（const / const 指针 / volatile 指针）。
+#   glob_addr_paren  ：全局取址里那层多余括号不许带进产物（= (&x) / { (&x) } / &()）。
+# 三条各自还兜「发射 rc=0 + 按尺子编得过 + 运行 rc 与 stdout 与 native 逐字一致」；
+# 这三个语料文件的契约值都是 42（文件头 /* expect: 42 */），所以期望值写死 42。
+if value_case tfunc "$CORPUSD/typeof_func.c" 42 3 1; then
+    text_pin tfunc "$W/tfunc.99.c" \
+        'typeof 拿到函数类型不退化 + 函数指针声明形态正确' \
+        'extern int32_t v(int32_t a);' 'static int32_t (*fp)(int32_t a) = f;' \
+        '!:(*v)(int32_t a)' '!:int32_t (int32_t a)'
+fi
+if value_case tqual "$CORPUSD/typeof_qualifier.c" 42 1 0; then
+    text_pin tqual "$W/tqual.99.c" \
+        'typeof 保留限定符（const 指针 / const 标量 / const 指针的 const / volatile 指针）' \
+        'const int32_t *p = &backing;' 'const int32_t scalar = 7;' \
+        'const int32_t * const frozen = &backing;' 'int32_t * volatile vp = &backing;'
+fi
+if value_case tparen "$CORPUSD/glob_addr_paren.c" 42 3 1; then
+    text_pin tparen "$W/tparen.99.c" \
+        '全局变量取址不多包一层括号' \
+        'static struct lh myhead = { &myhead, &myhead };' \
+        '.entry = { &mywork.entry, &mywork.entry }' '= &mywork;' \
+        '!: = (&' '!:{ (&' '!:&('
+fi
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0
