@@ -105,6 +105,47 @@ ctest --test-dir build -R '^c6c-lint$'               # 源码格式/静态检查
 `cmake --build build --target check-install` 可选（CI 的 `test` job 会做 staged install +
 pkgconf 校验），改过安装布局时才需要本地跑。
 
+**跑之前先认清这几个假绿点**（2026-12-16 在发版树上逐条实测，全部踩过或证伪过）：
+
+1. **`-L c6c -LE perf` 的条数不是固定的**。`cmake/C6Testing.cmake:232-257` 的
+   `elseif(BUILD_TESTING)` 分支会把 `c6c/tests/regression-c6c.list`（92 行）注册成
+   `c6c-regression/*` 并打上 `c6c` 标签 ⇒ 同一份源码，OFF 树是 **99 条**（7 门禁 + 92 回归），
+   另一棵configure 可能只有 **7 条**。别把「7/7」和「99/99」当成两个不同结论，
+   报告时必须同时写**条数与 `-j`**。
+2. **`-L daily` 只在 `-DC6_ENABLE_TCC=ON` 下注册**（`C6Testing.cmake:136`
+   的 `if(BUILD_TESTING AND C6_ENABLE_TCC)`）。默认 configure 是 OFF，此时 `-L daily`
+   是 **0 条命中**（`Total Tests: 0`），不是 5/5。写「daily 5/5」必须写明用的哪棵树。
+   同理 `ubcheck` 也只有 ON 树注册。
+3. **ON/OFF 两棵树共用同一个产物路径 `c6c/build/c6c`**（`cmake/C6CBuild.cmake:7-40`），
+   换 configure 不会自动重做。**辨版判据要修正**：`nm -u | grep -c libtcc` 与
+   `ldd | grep -c tcc` 在两棵树上**都是 0，毫无区分力**（链 libtcc 的是 `tcc/c6`，
+   c6c 本体根本不链）。可靠的只有两条：① stage0 日志文案
+   （`用 /usr/bin/cc 编出自举编译器` = OFF；`用 <repo>/tcc/c6 编出` = ON）；
+   ② 产物大小/sha（本机实测 OFF **1,617,552 B**、ON **4,952,079 B**）。
+   验 OFF 前必须 `rm -f c6c/build/c6c` 再构建，验完同样 `rm -f` 后盖回 ON。
+4. **CI 的 runner 用 Unix Makefiles**（它的 `cmake` 命令行没写 `-G`），
+   而 make 对自定义命令**只比时间戳、不比内容**。铁证：
+   `cp /bin/true c6c/build/c6c && touch -d '+1 hour' c6c/build/c6c` 之后
+   `make -C build c6c` 输出 `[100%] Built target c6c`、rc=0，冒充者原封不动留下。
+   Ninja 会 `Re-checking globbed directories` → 重跑 CMake → 重做，所以**本地用 Ninja
+   复演永远看不到这个坑**；要复演 CI 的假绿必须 `-G "Unix Makefiles"`。
+5. **改了 `std/**.c6` 之后 `c6c` 目标不会重编**：`cmake/C6C.cmake:54` 的
+   `C6C_SRCS` 只 `GLOB c6c/src/*.c6`，`cmake/C6CBuild.cmake:23/32` 的 DEPENDS 就来自它。
+   于是所有以 `C6C=$PWD/build/c6c` 为准的门禁与 `--parse-dump` 对拍会「全绿但根本没测到改动」。
+   绕法：`touch c6c/src/c6c.c6`（或 `c6c/src/stdparse.c6`）再构建；只改 mtime 不脏工作树。
+6. **`--emit-c` / `--emit-c99` 不带 `-o` 会把 C 源写进被跟踪的 `a.out`** 并删掉 `a.out.fn`
+   ——直接覆盖工作树。任何对拍一律显式 `-o $TMPDIR/xxx.c`，跑完 `git status --porcelain` 复核。
+7. **native 运行期崩溃只有 wasm32 作业会露**。`c6c/tests/std-tests.sh:1-2` 逐模块是
+   `-fsyntax-only`（**只编不跑**，从不执行 test 块），全 CI 只有
+   `c6c/tests/wasm/std-parity.sh` 真跑 `c6c -test`（`:292` 会报「native 自己挂了而 wasm 跑完了」，
+   且 CI 那一步明写不许 `|| true`）。**发版前本地务必补一条**：
+   `C6C=$PWD/c6c/build/c6c STD_PARITY_PRESET=smoke STD_PARITY_TIMEOUT=30 bash c6c/tests/wasm/std-parity.sh`
+   （绿态是 `PASS 220, FAIL 0, SKIP 4`；SKIP = map/pqueue/set/aead）。
+8. 取证提示：**c6c 自产的 native ELF 没有节表**（`readelf -S` 报「此文件中没有节」、
+   `nm`/`objdump -d` 出不来符号）。要看生成代码得
+   `objdump -D -b binary -m i386:x86-64 --adjust-vma=0x400000 <bin>` 整镜像反汇编。
+   另外 `grep '某个助记符'` 的命中数不能当指令证据（函数名会撞字面），必须看上下文/字节。
+
 ### 4. 提交（主题 `c6 <VERSION>`，正文=Release 说明）
 
 ```bash
