@@ -458,6 +458,32 @@ selfhost `c6c2 == c6c3` 逐字节 4,219,096 B。改动只落 3 文件 +134/−8�
 `complex` **0/0/0**、`is_constexpr` **42/42/42**，即「坏发射」产生的才是 `3` 与 `9`；
 派工单时我把方向写反，sub-041 实测纠回。两条危险类在 asm 批次合入后仍守住原值。）
 
+**批次 13 复验记录（2026-12-16，monitor 实测；本批**暂不合并**，退回原作者修 3 条缺陷）**
+
+已成立的部分（我树上打补丁 + 重编后实测）：尺子 `100/3/1 → **102/1/1**`，不一致项只剩
+`cleanup_attr(c99-emit)`；两份目标语料的新产物 grep **无 `_Generic`/`__builtin_choose_expr` 残留**；
+`sizeof(_Generic(a, int: (char[4]){0}, default: buf))` 新后端给 **4（与源码同）**，而**旧后端这里给 8 是错的**
+——本批第一次出现「新后端在某条上比旧后端准」的实测样本。
+附带一条**旁证**：打上补丁后不做任何 `touch`，`cmake --build build --target c6c` 仍自动重跑 stage
+（c6c 4,965,005 → 4,969,606、c6c99 3,564,856 → 3,614,672）——`ee240a4` 的依赖修复实战生效。
+
+三条缺陷都是**我自写的正控**抓出来的，工人报告里没有，且**尺子结构性看不见**（`tests/c/` 无此形态）：
+
+| # | 最小复现 | 源码真值 | 旧后端 | 新后端（本批） | 性质 |
+|---|---|---|---|---|---|
+| 1 | `_Generic(&a, int *: "pi", default: buf)`（`a` 是局部 `int`） | `[pi]` | 一致 | **`[pi]` 变 `[]`**；把 default 换成 `"dd"` 则得 `[dd]` | **红线级**：打补丁前这类是 AE_UNKNOWN → 发射 rc=1 **显式失败**，打完变成 **rc=0 选错支**。正是本文件反复禁止的「只上①不上② = 把显式失败换成静默值错」 |
+| 2 | `__builtin_choose_expr(sizeof(long)==8, 11, 22)`、`__builtin_choose_expr(__builtin_constant_p(x), 11, 22)` | `11` / `22` | **都能过**（11 / 22） | 发射失败 `__builtin_choose_expr with non-constant condition` | 真缺口（旧后端同尺能过 ⇒ 不许进 out-of-scope）；且 `1`/`0`/`3>2`/`2+3==5` 四种条件**都能折**，只缺 `sizeof` 与 `constant_p` 两条折叠 ⇒ 现有诊断文案对 `sizeof(long)==8` 是**错的**（它是常量表达式），属误导型诊断 |
+| 3 | `typedef int myint; _Generic(v, myint: "my", int: "int", default: "d")` | **gcc 直接拒绝** | 静默给 `my` | 静默给 `my` | 与旧后端持平（不算退步），但 C11 6.5.1.1p2 是 constraint violation ⇒ 应显式 `em_todo(ambiguous _Generic association)`，别静默挑一支 |
+
+缺陷 1 的**范围很窄**（对照组全对：控制表达式是数组 lvalue、指针变量、struct 值、字符串字面量时都选对支），
+指向 `em_lvalue_conv`/`em_generic_ctrl`/`em_gen_cmp` 对 **`AE_ADDR`（一元取地址）结果类型**的判同
+——`&a` 推出来的 `int *` 与关联表里写的 `int *` 没判成同一类型（大概率是两侧 `AstType` 的
+构造路径/flags 不同，或 `em_ptr_arr_*` 把 `&a` 误走了数组退化分支）。
+**排产**：sub-055 就地修（只许碰 `std/analysis/{ast,parse,emitc}.c6`），验收要求上述 6 段代码
+逐字落成最小语料并给「改前→改后」三方值对照；`_Generic` 的这三类形态要进**补语料工单**
+（进 `c6c/tests/c99/*.c6` 那条 c6 语料线还是 `tests/c/*.c` 纯 C 线，取决于形态是否含 c6 专有语法——
+本批三条全是纯 C，应进 `tests/c/` 让 `c99-diff.sh` 直接吃到）。
+
 ### 批次 14（C-C）—— `cleanup_attr`：声明属性 → 作用域退出调用（3 文件，大）⚠ ast.c6 + parse.c6 + emitc.c6
 
 三层缺口，不是「发射层不认 cleanup」一句话：**解析层故意拦截**（`ps_skip_attrs_ex` 认得
