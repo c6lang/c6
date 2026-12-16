@@ -103,7 +103,8 @@
  *     结构体内联方法：发成 struct 后面的普通函数并注明 `method ...`。
  * - **未支持节点**：不静默丢弃：输出 `TODO emitc: <kind> @ line` 块注释（表达式
  *   位置再补一个 `0` 占位）并 `nerr++`；`emitc_finish` 返回 -2，调用方据此知道
- *   「这块没翻译」。当前未支持：AE_AWAIT/AE_STMT_EXPR/AE_ALIGNOF 等、
+ *   「这块没翻译」。当前未支持：AE_AWAIT/AE_STMT_EXPR 等（AE_ALIGNOF 已支持：
+ *   发 GNU 拼写 `__alignof__(...)`，见 em_expr 的 case AE_ALIGNOF）、
  *   变参/可失败闭包与嵌套/托管捕获闭包、非 sizeof 数组捕获、接口缺失 vtable
  *   的转换、`async`/`await`/GC、函数模板与复杂/嵌套泛型、AD_MACRO、
  *   AS_CO/AS_SPAWN/AS_TASK/AS_THREAD、非区间非数组/切片 AS_FOREACH、
@@ -4623,6 +4624,42 @@ static void em_share_scan(EmitC *self, AstUnit *u)
     }
 }
 
+/* 布局属性发射（packed / aligned）。
+ *
+ * 数据来源：parse.c6 在写属性 side table（语义层）的**每个调用点旁边**把同一份
+ * 值镜像进 AstType（AST_TF_PACKED + align）与 AstDecl（AST_DF_PACKED + align），
+ * 发射层只看这两个字段——emitc 拿不到 Program.attrs，早先因此把
+ * `struct __attribute__((packed)) P { char c; int i; };` 发成自然布局的
+ * `struct P { char c; int32_t i; };`，宿主 cc 按 8 算，是**静默值错**
+ * （tests/c/packed_size.c：native 5 14 7 5 / 改前产物 8 16 16 8）。
+ *
+ * 纪律：只在位真置起时发，绝不替「看着像 packed」的布局主动加属性 —— 猜出来的
+ * 属性会把没写属性的布局改坏，比丢掉属性更糟。拼写用 GNU 双下划线族
+ * （`__attribute__`），与门禁宿主口径 `cc -std=c99 -pedantic -Werror` 相容，
+ * 也和本项目已经在发的 `__attribute__` 同一条口径；packed 在前、aligned 在后。 */
+static void em_layout_attrs(EmitC *self, int packed, int align)
+{
+    if (packed)
+        em_str(self, " __attribute__((packed))");
+    if (align > 0) {
+        em_str(self, " __attribute__((aligned(");
+        em_i64(self, (i64)align);
+        em_str(self, ")))");
+    }
+}
+
+/* 标量类型槽上的布局属性（`int __attribute__((aligned(16))) x;` 这种**前导/成员级**
+ * 写法：parse.c6 ps_typespec 把它记在返回的 AstType 上，于是每个用该类型的声明
+ * 都该带上）。只在后面真的跟声明符时发（name 非空）：`(int)x` 这类**类型名**位置
+ * 由 em_type_name 以空 name 走到这里，属性对强制转换没有意义，发进去只是给宿主
+ * cc 添噪声。聚合类型不在这里发——它们的属性随定义体走（em_record_type）。 */
+static void em_scalar_attrs(EmitC *self, AstType *t, Str name)
+{
+    if (name.s.len <= 0)
+        return;
+    em_layout_attrs(self, (t->flags & AST_TF_PACKED) != 0, t->align);
+}
+
 static void em_record_type(EmitC *self, AstType *t)
 {
     const char *kw = "enum";
@@ -4680,6 +4717,13 @@ static void em_record_type(EmitC *self, AstType *t)
                em_struct_decl，那里 fields==0 是合法的 incomplete。 */
             em_str(self, " {\n    char __c6_empty;\n}");
     }
+    /* 内联定义重建点（em_inline_fields 的调用方；em_inline_fields 只拿得到字段
+     * 链、看不到定义节点）。属性挂在**定义体之后**——GNU 的两条合法位置是
+     * `struct __attribute__((packed)) P { ... }` 与 `struct P { ... }
+     * __attribute__((packed))`，而 `struct P __attribute__((packed)) { ... }`
+     * 是语法错误（tag 与 `{` 之间不放属性），实测宿主 cc 报
+     * `expected identifier or '(' before '{' token`。 */
+    em_layout_attrs(self, (t->flags & AST_TF_PACKED) != 0, t->align);
 }
 
 static void em_type_decl(EmitC *self, AstType *t, Str name)
@@ -4720,11 +4764,13 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
          * 变成不兼容指针类型，`memcmp(a,b,n)==0` 的语义也跟着变。 */
         em_quals(self, t->flags);
         em_str(self, "void");
+        em_scalar_attrs(self, t, name);
         em_name_tail(self, name);
         return;
     case AT_BOOL:
         em_quals(self, t->flags);
         em_str(self, "bool");
+        em_scalar_attrs(self, t, name);
         em_name_tail(self, name);
         return;
     case AT_CHAR:
@@ -4738,16 +4784,19 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
             em_str(self, "unsigned char");
         else
             em_str(self, "char");
+        em_scalar_attrs(self, t, name);
         em_name_tail(self, name);
         return;
     case AT_INT:
         em_quals(self, t->flags);
         em_int_type(self, t);
+        em_scalar_attrs(self, t, name);
         em_name_tail(self, name);
         return;
     case AT_FLOAT:
         em_quals(self, t->flags);
         em_float_type(self, t);
+        em_scalar_attrs(self, t, name);
         em_name_tail(self, name);
         return;
     case AT_NAMED:
@@ -6331,8 +6380,25 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_ch(self, ')');
         return;
     case AE_ALIGNOF:
-        em_todo(self, "AE_ALIGNOF", e->line);
-        em_str(self, " 0");
+        /* 只发 GNU 拼写 `__alignof__`，不发 C11 关键字 `_Alignof`：门禁宿主
+         * 口径是 `cc -std=c99 -pedantic -Werror`，实测 `_Alignof` 在 pedantic
+         * 下报 `ISO C99 does not support '_Alignof'`，`__alignof__` gcc/clang
+         * 都收——与本项目已经在发的 `__attribute__` 同一套 GNU 扩展口径。
+         * 也不用 sizeof/偏移技巧折算对齐：align==1 的 packed 类型用偏移
+         * 推不出对齐值，必须让宿主自己算。操作数两条路（parse.c6
+         * ps_alignof_expr）：类型放 e->type，表达式放 e->a。 */
+        em_str(self, "__alignof__(");
+        if (e->type) {
+            em_type_name(self, e->type);
+        } else if (e->a) {
+            em_ch(self, ' ');
+            em_sub(self, e->a, EP_UNARY);
+        } else {
+            em_todo(self, "AE_ALIGNOF without operand", e->line);
+            em_str(self, " 0");
+            return;
+        }
+        em_ch(self, ')');
         return;
     case AE_COMPOUND_LIT:
         em_ch(self, '(');
@@ -6919,6 +6985,10 @@ static void em_var_decl(EmitC *self, AstDecl *d)
         em_str(self, "inline ");
     if ((d->flags & AST_DF_CONST) && !type_const)
         em_str(self, "const ");
+    /* 声明级布局属性：只读 AstDecl 自己的位。类型节点上的 packed/aligned 由
+     * em_type_decl（标量）/ em_record_type（聚合定义）发，两处都读会把同一份
+     * 属性文本挂两遍。 */
+    em_layout_attrs(self, (d->flags & AST_DF_PACKED) != 0, d->align);
     em_type_decl(self, d->type, d->name);
     em_pfx_leave(self, pfx_keep);
     if (d->type && d->type->kind == AT_SLICE && d->init) {
@@ -6976,6 +7046,8 @@ static void em_struct_decl(EmitC *self, AstDecl *d)
     em_str(self, d->kind == AD_UNION ? "union " : "struct ");
     if (d->name.s.len > 0)
         em_def_tag(self, d->name);
+    /* 属性随定义走，见 em_record_type 尾部那条位置口径说明。位来自 parse.c6
+     * 在 attr_record(d, 0, ...) 旁边的镜像：没写属性的布局一个字节都不动。 */
     em_str(self, " {\n");
     self->indent++;
     for (f = d->fields; f; f = f->next) {
@@ -6996,7 +7068,9 @@ static void em_struct_decl(EmitC *self, AstDecl *d)
     }
     self->indent--;
     em_indent(self);
-    em_str(self, "};\n");
+    em_str(self, "}");
+    em_layout_attrs(self, (d->flags & AST_DF_PACKED) != 0, d->align);
+    em_str(self, ";\n");
     em_pfx_leave(self, pfx_keep);
     for (m = d->members; m; m = m->next) {
         if (m->kind == AD_FUNC) {

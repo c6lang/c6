@@ -1318,6 +1318,34 @@ static AttrInfo *attr_find(Program *p, void *key, int is_type)
     return 0;
 }
 
+/* 布局属性的**发射层镜像**（本文件唯一的 side table + AST 双写点）：
+ *   side table（AttrInfo）= 语义层的账 —— Type.is_packed / ty_packed_alignment
+ *     （--parse-dump 的类型布局回读、sizeof 折叠、UB 引擎）只读它；
+ *   AstType.flags 的 AST_TF_PACKED / AstType.align、AstDecl.flags 的
+ *     AST_DF_PACKED / AstDecl.align = 发射层的账 —— emitc 看不到 side table，
+ *     重建 struct/声明时只能从这两个字段拿。
+ * 两边同源：都在 attr_record 的每个调用点旁边同步写，值一致。镜像用
+ * 「位 OR / 对齐取 max」，与 ps_struct_decl 里 packed/aligned 的合并口径相同。 */
+static void attr_mirror_type(AstType *t, int packed, int aligned)
+{
+    if (!t)
+        return;
+    if (packed)
+        t->flags |= AST_TF_PACKED;
+    if (aligned > t->align)
+        t->align = aligned;
+}
+
+static void attr_mirror_decl(AstDecl *d, int packed, int aligned)
+{
+    if (!d)
+        return;
+    if (packed)
+        d->flags |= AST_DF_PACKED;
+    if (aligned > d->align)
+        d->align = aligned;
+}
+
 static int attr_packed(Program *p, void *key, int is_type)
 {
     AttrInfo *a = attr_find(p, key, is_type);
@@ -3549,8 +3577,10 @@ static void ps_struct_body(Parser *self, AstDecl *d, AstType *at, int is_union,
                 ap = 1;
             if (aa2 > aa)
                 aa = aa2;
-            if (mtype && (ap || aa > 0))
+            if (mtype && (ap || aa > 0)) {
                 attr_record(self->prog, mtype, 1, ap, aa);
+                attr_mirror_type(mtype, ap, aa);    /* 成员级：发射层镜像 */
+            }
             if (mtype->kind == AT_FUNC && (ps_at(self, "{") || ps_at(self, ";"))) {
                 int ffall = mfall || self->fallible_seen;
                 AstDecl *m = 0;
@@ -3688,6 +3718,8 @@ static AstDecl *ps_struct_decl(Parser *self, int is_union, AstType **out_type)
     if (packed || aligned > 0) {
         attr_record(self->prog, at, 1, packed, aligned);
         attr_record(self->prog, d, 0, packed, aligned);
+        attr_mirror_type(at, packed, aligned);      /* 定义节点：发射层镜像 */
+        attr_mirror_decl(d, packed, aligned);
     }
     if (sem && has_body) {
         sem->is_packed = packed ? 1 : 0;
@@ -3771,8 +3803,10 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
                 ref->col = c;
                 ref->has_keyword = 1;
             }
-            if (ref && (packed || aligned > 0))
+            if (ref && (packed || aligned > 0)) {
                 attr_record(self->prog, ref, 1, packed, aligned);
+                attr_mirror_type(ref, packed, aligned); /* 引用节点：只镜像不重发 */
+            }
             return ref;
         }
     }
@@ -3807,8 +3841,11 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
             aligned = aa;
         if (packed || aligned > 0) {
             attr_record(self->prog, at, 1, packed, aligned);
-            if (tmp)
+            attr_mirror_type(at, packed, aligned);  /* 内联定义：发射层镜像 */
+            if (tmp) {
                 attr_record(self->prog, tmp, 0, packed, aligned);
+                attr_mirror_decl(tmp, packed, aligned);
+            }
         }
         if (sem) {
             sem->is_packed = packed ? 1 : 0;
@@ -4351,8 +4388,10 @@ static AstType *ps_typespec(Parser *self)
     t = ps_typespec_raw(self);
     ap = self->attr_packed;
     aa = self->attr_aligned;
-    if (t && (ap || aa > 0) && self->quiet == 0)
+    if (t && (ap || aa > 0) && self->quiet == 0) {
         attr_record(self->prog, t, 1, ap, aa);
+        attr_mirror_type(t, ap, aa);                /* 前导属性：发射层镜像 */
+    }
     return t;
 }
 
