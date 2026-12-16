@@ -155,6 +155,13 @@ pkgconf 校验），改过安装布局时才需要本地跑。
    且 CI 那一步明写不许 `|| true`）。**发版前本地务必补一条**：
    `C6C=$PWD/c6c/build/c6c STD_PARITY_PRESET=smoke STD_PARITY_TIMEOUT=30 bash c6c/tests/wasm/std-parity.sh`
    （绿态是 `PASS 220, FAIL 0, SKIP 4`；SKIP = map/pqueue/set/aead）。
+   **但别把「std-parity 绿」读成「std 的 native 测试全过」**：它的口径是
+   *native 与 wasm 两侧对拍*，native 自己崩/挂时只要两侧一致就算过。脚本自己会打这行：
+   `std-parity: native 自己就有失败块（对拍仍算过） std/container/span.c6(5)
+   std/data/geohash.c6(1) std/data/maidenhead.c6(1) std/data/mtl.c6(1) std/text/diff.c6(1)`
+   （2026-12-16 我树实测）。⇒ 收工前必须**逐字读最后几行**，
+   看到 `native 自己就有失败块` / `SKIPPED` 就在 CHANGELOG 里写明是既有账，
+   别当成「本轮改动带来的红」，也别反过来拿它当「没问题」的证据。
 8. 取证提示：**c6c 自产的 native ELF 没有节表**（`readelf -S` 报「此文件中没有节」、
    `nm`/`objdump -d` 出不来符号）。要看生成代码得
    `objdump -D -b binary -m i386:x86-64 --adjust-vma=0x400000 <bin>` 整镜像反汇编。
