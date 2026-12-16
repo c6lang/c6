@@ -207,8 +207,15 @@
   旧 IR 后端 `c6c/src/c99.c6:695` 的 `case IR_COMMENT:` 分支**把用户 `__asm__` 整段丢弃**、
   且不报错——`invlpg` 旧产物里 `__asm__` 恒 13 处全是运行库跳板、用户 asm 0 处，因此它在
   「只比 stdout + rc」的尺子上照样全绿。同时更正一处早先写错的账：旧后端**能**发射并跑对
-  `async` 任务体（`examples/stdasync.c6` 旧产物 2,012,665 B、与 native stdout 逐字节相同
-  「25 check(s), 0 failure(s)」）。结论是「一致 103 / 不一致 0」只能读作可观测输出不分裂，
+  `async` 任务体。⚠ **这笔账的引用文件我原先写错了**：`examples/stdasync.c6` 里
+  **根本没有 `async` 关键字**（grep 只命中注释，它 import 的是 `std.core.task`、走 task API），
+  它的「旧产物 2,012,665 B、与 native stdout 逐字节相同『25 check(s), 0 failure(s)』」只能算
+  **task API 示例能编能跑**的凭据。真凭据是 `tests/async.c6`（`async int add(int a,int b)` 语法）：
+  旧后端 `-I . --emit-c` **rc=0、1,458,836 B、产物 `__c6_co_` 命中 421 处**（native 侧 rc=0 跑通）；
+  新后端 `c6c99 --emit-c99 --single-c` **rc=1 显式失败**，
+  报 `未支持构造: AE_AWAIT` ×9 与 `未支持构造: async function` ×11
+  ⇒ 属「旧后端已做对、新后端还没做」的响亮缺口（归批次 6），不是静默。
+  结论仍是：「一致 103 / 不一致 0」只能读作可观测输出不分裂，
   **不能**读作语义正确。
 
 尺子账（新后端 `C6_EMIT_BACKEND=ast`，可比集 103）：`94 / 9 / 1` → **`102 / 1 / 1`**，

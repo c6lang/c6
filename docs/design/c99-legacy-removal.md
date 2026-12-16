@@ -362,11 +362,20 @@
    且对 99 条绿条产物**零风险**——TODO 只写在失败路径的缓冲里。
 3. **c6 扩展的未支持清单要显式化**：把 `docs/reference/c99-backend.md:219-224` 的「仍未支持」搬进 `c6c/tests/c99-out-of-scope.txt` 同格式的清单，让「不支持」是**登记过的**，不是测试红的。
 4. **`__thread`/内联汇编/`async` 这笔账要重算——原文有两条记错了（2026-12-15 我在合入树上复验）**：
-   - **`async` 更正**：原写「`--emit-c` 遇到 async body 直接 rc=1」是**错的**。实测
-     `./c6c/build/c6c -I . --emit-c -o $TMP/async.c examples/stdasync.c6` → **rc=0、2,012,665 B**，
-     `cc -w -O1 -lm` 通过，跑出来 **「25 check(s), 0 failure(s)」与 native 二进制 stdout 逐字节相同**。
+   - **`async` 更正（两层）**：原写「`--emit-c` 遇到 async body 直接 rc=1」是**错的**——
      旧后端有完整的协程/任务发射路径（`c99.c6:184-188` 那张 `s___c6_co_*` 入口表就是它的痕迹）。
-     所以 async **不属于**「旧后端也做不到」，它是旧后端**已经做对**、新后端**还没做**的账（归批次 6）。
+     ⚠ **但我第一次拿错了凭据文件**：上面那条 `examples/stdasync.c6`（rc=0、2,012,665 B、
+     「25 check(s), 0 failure(s)」）**不能证明 async 关键字**——那份示例里
+     **一个 `async` 都没有**（只有注释命中），它 import `std.core.task` 走的是 task API。
+     真凭据换成 `tests/async.c6`（`async int add(int a, int b)`）：
+     `./c6c/build/c6c -I . --emit-c -o $TMP/async.c tests/async.c6` → **rc=0、1,458,836 B、
+     产物 `__c6_co_` 命中 421 处**（native 侧 rc=0 跑通）；新后端
+     `c6c99 -I . --emit-c99 --single-c` → **rc=1 显式失败**，
+     `未支持构造: AE_AWAIT` ×9 + `未支持构造: async function` ×11。
+     ⇒ 结论不变但换了证据：async 属旧后端**已做对**、新后端**还没做**（归批次 6），
+     且新后端是**响亮失败**不是静默，不进 out-of-scope。
+     教训写给下一个引用这条的人：**拿语料当某构造的凭据前先 grep 那个关键字**，
+     同族文件名（`stdasync*`）极易张冠李戴。
      `docs/design/c6c-async-state-machine-design.md:357-358` 那句「只在 native x64 实现」需按此复核。
    - **内联汇编更正**：丢弃点精确在 **`c99.c6:695` 的 `case IR_COMMENT:`**（该分支无差别把 IR 节点
      发成 `/* %u */` 注释）。上游 `parse_asm.c6` 已把整条 asm 正确落成带 `AX_MARK` 的节点，native 路
