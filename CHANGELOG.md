@@ -247,7 +247,11 @@ native/旧后端 `range 100 100 100 0 0 100` vs 新后端 `range 100 0 0 0 0 0`�
 `closure assigned to plain function pointer (ABI not wired)` 覆盖 decl-init / 赋值 / 有原型实参 /
 **无原型实参**（`qsort` 这类）/ return / cast / 初始化表逐成员六个位点；
 parse 侧恢复 `an iterator yields only a value…` 与 `variable 'cs' must be initialized` 两条原文）。
-止血**刻意不接 ABI**——真修（把 `c6_fnwrap_*` 跳板接进调用点）另开 F-1。
+⚠ 但「初始化表逐成员」那条**当时漏了一个形状**：标量成员上带冗余花括号组
+（`struct Ops ops = { { <字面量> } };`）仍走 `emit rc=0 落盘`，产物严格口径报两条错
+（`braces around scalar initializer`、`ISO C forbids initialization between function pointer and 'void *'`）、
+按行为尺编过后 **run `rc=139` 段错误**——这是批次 F-1 复证时抓到的，也是我当时工单里写错的前提。
+止血**刻意不接 ABI**；我原先以为真修是「把 `c6_fnwrap_*` 跳板接进调用点」，**F-1 证明那个方向是错的**——
 **同族那两处也已止血**（批次 F-0b/F-0c，`891a4e2`）：`static __thread int *p = &g;`
 （取另一个 TLS 量的地址作初值）新后端从「emit rc=0 发非法 C」改成
 **rc=1 + `thread-local static initializer is not a link-time constant` + 不落盘**
@@ -255,7 +259,20 @@ parse 侧恢复 `an iterator yields only a value…` 与 `variable 'cs' must be 
 `static __thread int v = 5` 全部未误伤，仍 rc=0 且跑出 `abc 7 5`）；直接调用字面量 `int(int x){…}(41)` 产物发成 `c6_clos_new(…)(41)`、宿主报
 `called object is not a function`（native 与旧后端都能跑出 42），现改成
 **rc=1 + `direct call of a function literal (closure ABI not wired)`**（止血层次是 `AE_CALL`
-的 callee 闸；真跳板 `c6_fnwrap_*` 归 F-1）。
+的 callee 闸）。
+**批次 F-1（`36c766f`）把这条路真接通了**，而且**不是**接跳板：不捕获的 `fn` 字面量直接发成
+签名完全一致的普通 C 函数 `c6_fnp_N`（**没有 `void *c6_env` 隐藏首参、没有 env 结构体、没有 thunk、
+没有静态槽存 env**），站点取它的名字。放行的判据是**五条同时成立**：
+① `ncap == 0`（沿字面量体对每个 `AE_IDENT` 与局部作用域表比对出的**自由变量清单**，不是近似）
+② `sn_drop == 0`（作用域丢过名字就不据此判「不捕获」）
+③ 站点是普通 C 函数指针且 `em_fnsig_same()` **逐项**相同——底层逐层比
+`const/volatile/restrict/atomic`（**不能用 `em_type_same`，它整条不看限定符**）
+④ **看不到原型就不猜**（`qsort`、就地调用）：按字面量自己声明的签名发，让宿主拿 `<stdlib.h>`
+真原型去查，签名写错宿主当场报错
+⑤ 无变元/可失败/嵌套/托管捕获/超容量，落在闭包位点则 `taint=1` 作废整条判定。
+实测 `lit=42`、`arg=12`、`op=5`、`qsort` 的 `1 2 3 4 5 6`、就地调用 `42` 五条**都跑到与 native
+逐字节相同的输出，且宿主严格口径 0 告警**；带捕获的两条反例**仍然 rc=1 不落盘**。
+`em_todo` 位点一个没拆（106→106），只是前面加了「能不能真发」的判定。
 **还带上一处 C-C 遗留**：控制流已被 `continue`/`break`/`return`/`goto` 终结时，
 块尾 cleanup 会**重发一遍**留下不可达死代码（并让宿主严格口径报
 `this statement may fall through`）——改法是 `EmitC.flow_dead` 标志，

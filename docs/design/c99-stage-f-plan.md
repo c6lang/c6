@@ -173,6 +173,7 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
 | `refactor(c6c): 五条 --emit-c 消费门禁后端可参数化` | `C6_EMIT_BACKEND=legacy\|ast`，唯一取值处 `c6c/tests/emit-backend.inc` | 默认 legacy 的构建图与命令行逐字节不变：`c99test` 103/0、`outflag` 11/0、`emitheader` 22/0、`unitcheck` 21/0 |
 | `docs(c99): 四把尺子的同刻基线复测` | `c99-parity-baseline.md`；查明 A/B/C 三组合数字本就相同、旧文档差值是相对路径假差 | 行为不符两语料均为 **0**；产物 `R(`/`FR[`/`D[`/`__asm__` 命中 0/0/0/0 |
 | `fix(analysis): 解析层补齐 C 语料缺口` | 区间/嵌套指定初始化、`va_arg`、`_Complex`/`__int128`、函数 typedef 声明符、`int (*p)[4]`、`[const 4]`、三字符组、`__builtin_offsetof` 带下标等 | C 语料发射 **73→94/110**、严格零告警 **55→70**、可比集行为一致 **73→91/103** |
+| `std/analysis: 批次 F-1 —— 不捕获的 fn 字面量真发成普通 C 函数`（`36c766f`） | 闭包 ABI **真接通**（非跳板）：五条判据同时成立才发 `c6_fnp_N`（无 env 首参/无 cenv/无 thunk/无静态槽）；捕获族保留 `em_todo` | 五正控三方同值且严格 0 告警、两反证仍 rc=1 不落盘；两把尺子仍 **104/0/1**、普查 **110/110 / 严格 85**、selfhost **4,243,680 未变**、`em_todo(self` 106→106 |
 
 ### 当前门禁状态（合入批次 11 用户 asm + 101 条 CLI 断言之后，monitor 在自己树实测，2026-12-15）
 
