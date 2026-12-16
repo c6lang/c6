@@ -294,7 +294,7 @@ static int mk_pe(char *buf, int pe32plus)
 }
 
 test "PE：PE32+ 头、节表与 RVA 映射" {
-    static char img[1024] = { 0 };
+    static char img[0x600] = { 0 };
     int n = mk_pe(img, 1);
     PeInfo info = pe_info(img, n);
     PeSection s = { 0 };
@@ -342,7 +342,7 @@ test "PE：PE32+ 头、节表与 RVA 映射" {
 }
 
 test "PE：PE32 与坏头" {
-    static char img[1024] = { 0 };
+    static char img[0x600] = { 0 };
     int n = mk_pe(img, 0);
     PeInfo info = pe_info(img, n);
 
@@ -365,7 +365,7 @@ test "PE：PE32 与坏头" {
         return err(25, "e_lfanew 越界不该有效");
     /* 签名不对 */
     {
-        static char bad[1024] = { 0 };
+        static char bad[0x600] = { 0 };
         int m = mk_pe(bad, 1);
 
         bad[0x80] = 'X';
