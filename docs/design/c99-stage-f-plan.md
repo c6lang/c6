@@ -345,6 +345,33 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
    ⇒ 登记为阶段 F 之后的独立批次（先修 net/* 那批再加门禁，别用 skip 把它们合法化）；
    ② 本轮 pe 修完后的横扫对照表要存档，作为「没有把既有问题弄得更糟」的凭据。
 
+6. **`worker-finish` 会把工人工作树里**未提交**的改动再提交一遍，叠在 monitor 已经合入的同内容提交之上**
+   （2026-12-16，批次 15）。我把 sub-056 的补丁 `git apply` 到自己树并复验、提交为 `08c8bd9` 之后，
+   按惯例调 `worker-finish` 收尾 —— 它先 commit 了工人树里那份一字未变的脏改动（`41d526c`），
+   再 merge 出一个空内容的合并提交（`bf89d9a`），历史里同一改动出现三遍。
+   凭 `git diff 08c8bd9 HEAD` = **0 行**（内容逐字节相同，不是丢了东西）才 `reset --hard` 擦回。
+   ⇒ **纪律**：monitor 自己 apply + commit 过的工人补丁，收尾一律用 **`worker-discard`**；
+   `worker-finish` 只用于「改动还没进我树、需要它代劳提交合并」的情形。用完先 `git log --oneline -3`
+   与 `git diff <我那一笔> HEAD` 确认没有叠层。
+
+7. **我引用的「旧后端能过 async」凭据是张冠李戴的**（2026-12-16，sub-059 盘覆盖面时撞上，我复核确认）：
+   `examples/stdasync.c6` **一个 `async`/`await` 关键字都没有**（grep 只命中注释与 `std.core.task` import），
+   而我把它当作「`async` 语言构造旧后端能发射」的证据写进了 CHANGELOG 与 `c99-legacy-removal.md`。
+   真凭据换成 `tests/async.c6`（`async int add(int a, int b)`）：旧后端 `-I . --emit-c` **rc=0、
+   1,458,836 B、产物 `__c6_co_` 命中 421 处**；新后端 rc=1 **显式失败**
+   （`AE_AWAIT` ×9 + `async function` ×11）。
+   ⇒ 教训：**拿某份语料当某个构造的凭据之前，先 grep 那个关键字**；同族文件名（`stdasync*`）极易认错。
+   已在 `c7b742c` 改掉两处文档并把教训写进去。
+
+8. **第三条尺子此前不在我台账里**：`tests/unit/run.sh` 收 `.c6` 语料、认 `C6_EMIT_BACKEND`，
+   实测 **legacy 通过 21 / 失败 0** vs **ast 通过 16 / 失败 5**（起点是批次 15 合入后的树）。
+   `c99-diff.sh` 只看纯 C 语料，而 `c6c/tests/c99/` 这个目录**根本不存在**
+   （`c99test` 的 `CORPUS` 在 `cmake/C6CCheck.cmake:291` 写死 `${C6C_DIR}/tests/c`）——
+   我好几张工单里写「c6 专有构造进 `c6c/tests/c99/*.c6` 走 `c99test`」是**错的落点**。
+   ⚠ 这条尺子**只比退出码、不比 stdout**，所以往里放语料**必须自断言**（值错就 `return` 非 0），
+   否则又是一条「两边都空 = 一致」的哑条：仓库现成的 `tests/async.c6`、`tests/fn_lit.c6`、
+   `tests/foreach_iter.c6` **`grep -c printf` 全是 0**，就是这个形状。
+
 ### 剩余门槛（按危险度）
 
 > 本段 2026-12-16 重写：早先版本还写着「危险类 2 条 + 10 条显式发射失败 + invlpg/ltr 旧后端也做不到」，
