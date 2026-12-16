@@ -98,14 +98,70 @@
  */
 #include <string.h>
 
+/* ================= 两套口径（同一份语法/语义行为） =================
+ *
+ * 本文件同时被两个世界吃：
+ *
+ *  1. **模块口径**（默认分支）：examples/c6c99.c6 与 std/analysis/ub.c6 靠
+ *     `import std.analysis.parse;` 用它（c99cli / c99ext / c99test / std-ub /
+ *     ubcheck 几条门禁跑的就是这份）。
+ *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c 的 stage0 是宿主 C 编译器把
+ *     `src/c6c.c6` 一个 TU 直接编出来（cmake/C6CBuild.cmake:26-35），宿主 cc
+ *     不认 module / import / `char[:]` / test 块。`c6c/src/stdparse.c6` 在文本
+ *     include 本文件之前定义 C6C_STD_C，走下面的替身写法。
+ *
+ * C6C_STD_C 分支只换**写法**、不换行为，五处：
+ *   - 切片：`(char[:]){ p, n }` 一律写成 `LXS(p, n)`（实测 27 处），模块口径展开回
+ *     原样，C 口径用字段名一致（data/len）的 `LxSlice`；
+ *   - Arena 方法糖：`a->alloc(size, align)` 一律写成 `ARENA_ALLOC(a, size, align)`
+ *     （实测 3 处），模块口径展开回方法调用，C 口径直呼 stdast.c6 的 bump 池替身；
+ *   - **构造器方法糖**：`self->b.t_int(32)` 一律改成直呼 `t_int(&self->b, 32)`
+ *     （实测 185 处 / 90 个不同方法；前手记的「188 处」是把 test 段的 3 处算进来
+ *     了，C 口径要编的区段里是 185）。这一处**两口径共用同一份写法**：c6 的
+ *     `x.m(a)` 本来就是「取 x 的地址作首参传给自由函数」的糖
+ *     （docs/reference/grammar.md §3.9），把糖写开不改变模块口径的行为；而宿主 C 里
+ *     `self->b.t_int(32)` 是「结构体字段当函数调」，直接编不过。本批实测口径：
+ *     `git show HEAD:std/analysis/parse.c6 | grep -o 'self->b\.[a-zA-Z0-9_]*('`
+ *     = 185 处、`sort -u` = 90 个不同方法；前手记的「188 处」是把 test 段的 3 处
+ *     算进去了（C 口径要编的区段里就是 185）。前手记的「10 处 alias」实测为
+ *     **0 处声明**（`git show HEAD:std/analysis/parse.c6 | grep -cE '^\s*alias\b|alias\s*='`
+ *     = 0；`grep -c alias` 计到的 25 条全是注释散文），撞名一律在桥上 alias，
+ *     不在本文件里；
+ *   - 裸 tag：c6 的「结构体名即类型名」在宿主 C 里要补 typedef，统一由
+ *     c6c/src/stdparse.c6 在 include 之前给；
+ *   - test 块与自测辅助（`pp` / `findf` / `finds` / `find_decl` /
+ *     `count_params`）：宿主 C 不认 test 语法，C 口径整段不编（这五个辅助函数只被
+ *     test 块用，一起排掉还顺手避开 `pp` / `finds` 这类短名撞 c6c 符号）。
+ *
+ * 撞 c6c 符号的名字一律**不在本文件里** alias，统一由 c6c/src/stdparse.c6 在
+ * include 整组 std 模块之前定义、include 完再 #undef（理由见 c6c/src/stdlex.c6）。
+ */
+#ifdef C6C_STD_C
+/* C 口径：module/import、Str/LXS/Arena/i64/u64 替身、ARENA_ALLOC、
+ * Type/Sym/Func/Program/Parser… 的 typedef 与撞名 alias 都由 c6c/src/stdparse.c6 给 */
+#define S(lit) ((Str){ LXS((char *)(lit), (int)(sizeof(lit) - 1)) })
+/* lx_peek 返回 **值** Token，本文件 25 处拿它的地址当实参（24 行，全是
+ * `tok_is(&lx_peek(&self->lx, N), "...")` 这种「取地址只活到本次调用结束」的
+ * 用法，没有任何一处把指针存下来）。c6 允许对临时量取地址，宿主 C 不允许
+ * （lvalue required as unary '&' operand），所以 C 口径走桥上的环形缓冲
+ * std_ps_peek：每次调用写进下一个槽、返回槽地址，同一条表达式里两次 peek 也
+ * 不会互相覆盖。行为等价——lx_peek 本身不改 lexer 状态（lex.c6 自测第 4 条）。 */
+#define PS_TOKP(lx, n) std_ps_peek((lx), (n))
+#else
 module std.analysis.parse;
 import std.core.types;
 import std.analysis.ast;
 import std.analysis.lex;
 import std.core.mem;
 import std.text.str;
-
-#define S(lit) ((Str){ (char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) } })
+/* char[:] 复合字面量的别名；C 口径下由 stdparse.c6 定义成 LxSlice 版 */
+#define LXS(d, n) ((char[:]){ (d), (n) })
+/* Arena 的方法糖（std.core.mem 的 alloc）；C 口径直呼桥上的替身 */
+#define ARENA_ALLOC(a, size, align) (a)->alloc(size, align)
+/* 模块口径：PS_TOKP 展开回原来的写法（对临时量取地址在 c6 里合法） */
+#define PS_TOKP(lx, n) (&lx_peek((lx), (n)))
+#define S(lit) ((Str){ LXS((char *)(lit), (int)(sizeof(lit) - 1)) })
+#endif
 
 /* ---- 语义类型 ---- */
 
@@ -372,12 +428,12 @@ static int ps_genapp_decl_ahead(Parser *self);
 
 static Str ps_empty(void)
 {
-    return (Str){ (char[:]){ 0, 0 } };
+    return (Str){ LXS(0, 0) };
 }
 
 static Str ps_lit(const char *z)
 {
-    return (Str){ (char[:]){ (char *)z, (int)strlen(z) } };
+    return (Str){ LXS((char *)z, (int)strlen(z)) };
 }
 
 /* 当前名字是不是本文件 `#define` 定义过的宏？（词法层整行跳过预处理指令，
@@ -445,14 +501,14 @@ static int ps_is_macro_name(Parser *self, Str name)
 
 static void *ps_alloc(Parser *self, int size)
 {
-    return self->arena->alloc(size, 8);
+    return ARENA_ALLOC(self->arena, size, 8);
 }
 
 /* 把两段字面量正文接成一段（Arena 分配，随 AST 一起活）。
  * C99 6.4.5p4 的相邻字符串字面量拼接要用它。 */
 static Str ps_str_join(Parser *self, Str a, Str b)
 {
-    Str out = { (char[:]){ 0, 0 } };
+    Str out = { LXS(0, 0) };
     char *p = 0;
     int n = a.s.len + b.s.len;
 
@@ -466,7 +522,7 @@ static Str ps_str_join(Parser *self, Str a, Str b)
     if (b.s.len > 0 && b.s.data)
         memcpy(p + a.s.len, b.s.data, b.s.len);
     p[n] = 0;
-    out.s = (char[:]){ p, n };
+    out.s = LXS(p, n);
     return out;
 }
 
@@ -474,7 +530,7 @@ static void *ps_palloc(Program *p, int size)
 {
     if (!p || !p->arena)
         return 0;
-    return p->arena->alloc(size, 8);
+    return ARENA_ALLOC(p->arena, size, 8);
 }
 
 static Type *ty_new(Program *p, int kind, int size)
@@ -1139,7 +1195,7 @@ static Str ps_span(Parser *self, int start)
 
     if (start < 0 || self->last_end <= start)
         return out;
-    out.s = (char[:]){ self->lx.src.s.data + start, self->last_end - start };
+    out.s = LXS(self->lx.src.s.data + start, self->last_end - start);
     return out;
 }
 
@@ -1306,7 +1362,7 @@ static void ps_attr_aligned_val(Parser *self, int *aligned)
          * 这种带运算的，必须整体按常量表达式求——早先只吃第一个数字，
          * 剩下的 `* sizeof(...)` 就漏到语法层变成「expected a punctuator」
          * （tests/c/elvis_op.c:22 的 struct page 对齐）。 */
-        if (self->tok.kind == TK_NUM && tok_is(&lx_peek(&self->lx, 0), ")")) {
+        if (self->tok.kind == TK_NUM && tok_is(PS_TOKP(&self->lx, 0), ")")) {
             n = (int)self->tok.ival;
             ps_adv(self);
         } else {
@@ -1408,7 +1464,7 @@ static int ps_skip_pragma(Parser *self)
 {
     if (!ps_is_ident(self, "_Pragma") && !ps_is_ident(self, "__pragma"))
         return 0;
-    if (!tok_is(&lx_peek(&self->lx, 0), "("))
+    if (!tok_is(PS_TOKP(&self->lx, 0), "("))
         return 0;
     ps_adv(self);
     ps_skip_parens(self);
@@ -2626,7 +2682,7 @@ static Str ps_generic_key(Program *p, GenEnv *env, AstType *at)
     for (i = 0; i < len; i++)
         out[i] = buf[i];
     out[len] = 0;
-    return (Str){ (char[:]){ out, len } };
+    return (Str){ LXS(out, len) };
 }
 
 /* 泛型类型实例化：找模板 -> 查/建缓存（先放占位防递归）-> 带实参环境布局 */
@@ -2897,17 +2953,17 @@ static AstType *ps_kw_type_at(Parser *self, int kw, int l, int c)
 
     set_pos(&self->b, l, c);
     switch (kw) {
-    case KW_VOID: t = self->b.t_void(); break;
-    case KW_BOOL: t = self->b.t_bool(); break;
-    case KW_CHAR: t = self->b.t_char(); break;
-    case KW_FLOAT: t = self->b.t_float(32); break;
-    case KW_DOUBLE: t = self->b.t_float(64); break;
-    case KW_SHORT: t = self->b.t_int(16, 0); break;
-    case KW_LONG: t = self->b.t_int(64, 0); break;
-    case KW_UNSIGNED: t = self->b.t_int(32, 1); break;
+    case KW_VOID: t = t_void(&self->b); break;
+    case KW_BOOL: t = t_bool(&self->b); break;
+    case KW_CHAR: t = t_char(&self->b); break;
+    case KW_FLOAT: t = t_float(&self->b, 32); break;
+    case KW_DOUBLE: t = t_float(&self->b, 64); break;
+    case KW_SHORT: t = t_int(&self->b, 16, 0); break;
+    case KW_LONG: t = t_int(&self->b, 64, 0); break;
+    case KW_UNSIGNED: t = t_int(&self->b, 32, 1); break;
     case KW_SIGNED:
-    case KW_INT: t = self->b.t_int(32, 0); break;
-    default: t = self->b.t_unknown(); break;
+    case KW_INT: t = t_int(&self->b, 32, 0); break;
+    default: t = t_unknown(&self->b); break;
     }
     if (t) {
         t->line = l;
@@ -2923,7 +2979,7 @@ static AstType *ps_post_type(Parser *self, AstType *t)
 
     if (!t) {
         set_pos(&self->b, self->tok.line, self->tok.col);
-        t = self->b.t_unknown();
+        t = t_unknown(&self->b);
     }
     if (ps_at(self, "!") && lx_peek(&self->lx, 0).kind == TK_IDENT
         && str_is(lx_peek(&self->lx, 0).text, "error")) {
@@ -2946,7 +3002,7 @@ static AstType *ps_post_type(Parser *self, AstType *t)
         ps_adv(self);
         ps_accept(self, "]");
         set_pos(&self->b, t->line, t->col);
-        t = self->b.t_slice(t);
+        t = t_slice(&self->b, t);
         if (t) {
             t->line = save.tok.line;
             t->col = save.tok.col;
@@ -2995,7 +3051,7 @@ static AstGenParam *ps_gparam_one(Parser *self)
             g->name = self->tok.text;
             g->is_value = 1;
             set_pos(&self->b, l, c);
-            g->type = self->b.t_named(tyname, AST_TAG_NONE);
+            g->type = t_named(&self->b, tyname, AST_TAG_NONE);
             ps_adv(self);
             return g;
         }
@@ -3147,7 +3203,7 @@ static AstGenArg *ps_gen_arg(Parser *self)
 
             ps_adv(self);
             set_pos(&self->b, pl, pc);
-            gt = self->b.t_ptr(gt);
+            gt = t_ptr(&self->b, gt);
         }
         ga->type = gt;
     }
@@ -3159,7 +3215,7 @@ static AstType *ps_generic_app(Parser *self, Str name, int l, int c)
     AstType *g = 0;
 
     set_pos(&self->b, l, c);
-    g = self->b.t_generic(name, 0);
+    g = t_generic(&self->b, name, 0);
     if (g) {
         g->line = l;
         g->col = c;
@@ -3198,7 +3254,7 @@ static AstType *ps_type_atom(Parser *self)
         ps_adv(self);
         inner = ps_type_atom(self);
         set_pos(&self->b, l, c);
-        return self->b.t_managed(inner);
+        return t_managed(&self->b, inner);
     }
     if (self->tok.kind == TK_KEYWORD) {
         int kw = self->tok.kw;
@@ -3239,7 +3295,7 @@ static AstType *ps_type_atom(Parser *self)
             } else {
                 set_pos(&self->b, l, c);
                 {
-                    AstType *t = self->b.t_named(qn, AST_TAG_NONE);
+                    AstType *t = t_named(&self->b, qn, AST_TAG_NONE);
 
                     if (t) {
                         t->line = l;
@@ -3251,7 +3307,7 @@ static AstType *ps_type_atom(Parser *self)
         }
         set_pos(&self->b, l, c);
         {
-            AstType *t = self->b.t_named(nm, AST_TAG_NONE);
+            AstType *t = t_named(&self->b, nm, AST_TAG_NONE);
 
             if (t) {
                 t->line = l;
@@ -3262,7 +3318,7 @@ static AstType *ps_type_atom(Parser *self)
     }
     ps_err(self, "expected a type");
     set_pos(&self->b, l, c);
-    return self->b.t_unknown();
+    return t_unknown(&self->b);
 }
 
 /* ---- 元组类型 `(T1, T2, ...)` ---- */
@@ -3312,7 +3368,7 @@ static int ps_tuple_elem_ahead(Parser *self, int depth)
             ps_adv(self);
             continue;
         }
-        if (ps_at(self, "[") && tok_is(&lx_peek(&self->lx, 0), ":")) {
+        if (ps_at(self, "[") && tok_is(PS_TOKP(&self->lx, 0), ":")) {
             ps_adv(self);
             ps_adv(self);
             ps_accept(self, "]");
@@ -3357,7 +3413,7 @@ static AstType *ps_tuple_type_at(Parser *self, int depth)
     int guard = 0;
 
     if (!ps_expect(self, "("))
-        return self->b.t_unknown();
+        return t_unknown(&self->b);
     for (guard = 0; guard < 64; guard++) {
         AstType *e = 0;
         int post = 0;
@@ -3375,21 +3431,21 @@ static AstType *ps_tuple_type_at(Parser *self, int depth)
             if (ps_at(self, "*")) {
                 ps_adv(self);
                 set_pos(&self->b, pl, pc);
-                e = self->b.t_ptr(e);
+                e = t_ptr(&self->b, e);
                 continue;
             }
             if (ps_at(self, "@")) {
                 ps_adv(self);
                 set_pos(&self->b, pl, pc);
-                e = self->b.t_managed(e);
+                e = t_managed(&self->b, e);
                 continue;
             }
-            if (ps_at(self, "[") && tok_is(&lx_peek(&self->lx, 0), ":")) {
+            if (ps_at(self, "[") && tok_is(PS_TOKP(&self->lx, 0), ":")) {
                 ps_adv(self);
                 ps_adv(self);
                 ps_accept(self, "]");
                 set_pos(&self->b, pl, pc);
-                e = self->b.t_slice(e);
+                e = t_slice(&self->b, e);
                 continue;
             }
             break;
@@ -3405,7 +3461,7 @@ static AstType *ps_tuple_type_at(Parser *self, int depth)
     ps_expect(self, ")");
     set_pos(&self->b, l, c);
     {
-        AstType *t = self->b.t_tuple(head);
+        AstType *t = t_tuple(&self->b, head);
 
         if (t) {
             t->line = l;
@@ -3500,7 +3556,7 @@ static void ps_struct_body(Parser *self, AstDecl *d, AstType *at, int is_union,
                 AstDecl *m = 0;
 
                 set_pos(&self->b, dl, dc);
-                m = self->b.d_func(mname, mtype->ret, mtype->params, 0);
+                m = d_func(&self->b, mname, mtype->ret, mtype->params, 0);
                 if (m) {
                     m->line = dl;
                     m->col = dc;
@@ -3591,9 +3647,9 @@ static AstDecl *ps_struct_decl(Parser *self, int is_union, AstType **out_type)
         gps = ps_gen_params_at(self);
     set_pos(&self->b, l, c);
     if (is_union)
-        d = self->b.d_union(tag, 0);
+        d = d_union(&self->b, tag, 0);
     else
-        d = self->b.d_struct(tag, 0);
+        d = d_struct(&self->b, tag, 0);
     if (d) {
         d->line = l;
         d->col = c;
@@ -3642,7 +3698,7 @@ static AstDecl *ps_struct_decl(Parser *self, int is_union, AstType **out_type)
         if (tag.s.len) {
             set_pos(&self->b, l, c);
             {
-                AstType *ref = self->b.t_named(tag,
+                AstType *ref = t_named(&self->b, tag,
                                                is_union ? AST_TAG_UNION
                                                         : AST_TAG_STRUCT);
 
@@ -3696,7 +3752,7 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
         if (!tag.s.len) {
             ps_err(self, "expected a struct tag or '{'");
             set_pos(&self->b, l, c);
-            return self->b.t_unknown();
+            return t_unknown(&self->b);
         }
         if (!prog_find(self->prog, tag, SYM_TAG)) {
             sem = ty_new(self->prog, is_union ? TY_UNION : TY_STRUCT, -1);
@@ -3706,7 +3762,7 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
         }
         set_pos(&self->b, l, c);
         {
-            AstType *ref = self->b.t_named(tag,
+            AstType *ref = t_named(&self->b, tag,
                                            is_union ? AST_TAG_UNION
                                                     : AST_TAG_STRUCT);
 
@@ -3738,9 +3794,9 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
 
         set_pos(&self->b, l, c);
         if (is_union)
-            tmp = self->b.d_union(tag, 0);
+            tmp = d_union(&self->b, tag, 0);
         else
-            tmp = self->b.d_struct(tag, 0);
+            tmp = d_struct(&self->b, tag, 0);
         ps_struct_body(self, tmp, at, is_union, gps);
         ap = 0;
         aa = 0;
@@ -3785,7 +3841,7 @@ static void ps_enum_body(Parser *self, Str tag, AstDecl *d, AstType *at,
         AstExpr *val = 0;
         AstEnumItem *it = 0;
 
-        if (self->tok.kind == TK_IDENT && tok_is(&lx_peek(&self->lx, 0), ".")) {
+        if (self->tok.kind == TK_IDENT && tok_is(PS_TOKP(&self->lx, 0), ".")) {
             prefix = self->tok.text;
             ps_adv(self);
             ps_adv(self);
@@ -3857,7 +3913,7 @@ static AstDecl *ps_enum_decl(Parser *self, AstType **out_type)
     }
     ps_skip_attrs(self);
     set_pos(&self->b, l, c);
-    d = self->b.d_enum(tag, 0);
+    d = d_enum(&self->b, tag, 0);
     if (d) {
         d->line = l;
         d->col = c;
@@ -3885,7 +3941,7 @@ static AstDecl *ps_enum_decl(Parser *self, AstType **out_type)
     if (out_type) {
         if (tag.s.len) {
             set_pos(&self->b, l, c);
-            *out_type = self->b.t_named(tag, AST_TAG_ENUM);
+            *out_type = t_named(&self->b, tag, AST_TAG_ENUM);
         } else {
             *out_type = at;
         }
@@ -3912,11 +3968,11 @@ static AstType *ps_enum_spec(Parser *self)
         if (!tag.s.len) {
             ps_err(self, "expected an enum tag or '{'");
             set_pos(&self->b, l, c);
-            return self->b.t_unknown();
+            return t_unknown(&self->b);
         }
         set_pos(&self->b, l, c);
         {
-            AstType *ref = self->b.t_named(tag, AST_TAG_ENUM);
+            AstType *ref = t_named(&self->b, tag, AST_TAG_ENUM);
 
             if (ref) {
                 ref->line = l;
@@ -4032,7 +4088,7 @@ static AstType *ps_typespec_raw(Parser *self)
             if (ps_at(self, "("))
                 params = ps_params(self, &variadic);
             set_pos(&self->b, l, c);
-            t = self->b.t_closure(ret, params);
+            t = t_closure(&self->b, ret, params);
             if (t) {
                 t->line = l;
                 t->col = c;
@@ -4048,7 +4104,7 @@ static AstType *ps_typespec_raw(Parser *self)
             ps_adv(self);
             inner = ps_typespec(self);
             set_pos(&self->b, l, c);
-            t = self->b.t_managed(inner);
+            t = t_managed(&self->b, inner);
             if (t) {
                 t->line = l;
                 t->col = c;
@@ -4060,7 +4116,7 @@ static AstType *ps_typespec_raw(Parser *self)
             && (ps_is_ident(self, "shared") || ps_is_ident(self, "weak")
                 || ps_is_ident(self, "own"))
             && !prog_is_typename(self->prog, self->tok.text)
-            && ps_tok_starts_type(&lx_peek(&self->lx, 0), self->prog)) {
+            && ps_tok_starts_type(PS_TOKP(&self->lx, 0), self->prog)) {
             int which = 0;
             AstType *inner = 0;
 
@@ -4074,11 +4130,11 @@ static AstType *ps_typespec_raw(Parser *self)
             inner = ps_typespec(self);
             set_pos(&self->b, l, c);
             if (which == 1)
-                t = self->b.t_weak(inner);
+                t = t_weak(&self->b, inner);
             else if (which == 2)
-                t = self->b.t_own(inner);
+                t = t_own(&self->b, inner);
             else
-                t = self->b.t_shared(inner);
+                t = t_shared(&self->b, inner);
             if (t) {
                 t->line = l;
                 t->col = c;
@@ -4097,7 +4153,7 @@ static AstType *ps_typespec_raw(Parser *self)
 
             ps_adv(self);
             set_pos(&self->b, l, c);
-            t = self->b.t_named(u ? ps_lit("unsigned __int128")
+            t = t_named(&self->b, u ? ps_lit("unsigned __int128")
                                   : ps_lit("__int128"), 0);
             if (t) {
                 t->line = l;
@@ -4132,7 +4188,7 @@ static AstType *ps_typespec_raw(Parser *self)
 
         if (seen_imag) {
             ps_err(self, "_Imaginary 类型：GCC 不支持虚数类型，要真对得先定发射形状");
-            t = self->b.t_unknown();
+            t = t_unknown(&self->b);
         } else if (seen_float)
             nm = "float _Complex";
         else if (seen_double)
@@ -4147,11 +4203,11 @@ static AstType *ps_typespec_raw(Parser *self)
         else if (seen_bool || seen_char || seen_int || seen_signed || nshort
                  || uns || nlong) {
             ps_err(self, "_Complex 只能配 float / double / long double");
-            t = self->b.t_unknown();
+            t = t_unknown(&self->b);
         } else
             nm = "double _Complex";       /* 裸 `_Complex` 即 `double _Complex` */
         if (nm)
-            t = self->b.t_named(ps_lit(nm), 0);
+            t = t_named(&self->b, ps_lit(nm), 0);
         if (t) {
             t->line = l;
             t->col = c;
@@ -4160,23 +4216,23 @@ static AstType *ps_typespec_raw(Parser *self)
         }
     }
     if (seen_void)
-        t = self->b.t_void();
+        t = t_void(&self->b);
     else if (seen_bool)
-        t = self->b.t_bool();
+        t = t_bool(&self->b);
     else if (seen_char) {
-        t = self->b.t_char();
+        t = t_char(&self->b);
         if (t && uns)
             t->flags |= AST_TF_UNSIGNED;
     } else if (seen_float)
-        t = self->b.t_float(32);
+        t = t_float(&self->b, 32);
     else if (seen_double)
-        t = self->b.t_float(nlong ? 80 : 64);
+        t = t_float(&self->b, nlong ? 80 : 64);
     else if (nshort)
-        t = self->b.t_int(16, uns);
+        t = t_int(&self->b, 16, uns);
     else if (nlong)
-        t = self->b.t_int(64, uns);
+        t = t_int(&self->b, 64, uns);
     else if (seen_int || uns || seen_signed)
-        t = self->b.t_int(32, uns);
+        t = t_int(&self->b, 32, uns);
     if (t) {
         t->line = l;
         t->col = c;
@@ -4197,7 +4253,7 @@ static AstType *ps_typespec_raw(Parser *self)
         int qe = ps_tok_end(self);
 
         if ((str_is(name, "typeof") || str_is(name, "__typeof__")
-             || str_is(name, "__typeof")) && tok_is(&lx_peek(&self->lx, 0), "(")) {
+             || str_is(name, "__typeof")) && tok_is(PS_TOKP(&self->lx, 0), "(")) {
             AstType *tt = 0;
             int is_ty = 0;
 
@@ -4259,7 +4315,7 @@ static AstType *ps_typespec_raw(Parser *self)
                 *self = qsave;
             } else {
                 set_pos(&self->b, l, c);
-                t = self->b.t_named(qn, AST_TAG_NONE);
+                t = t_named(&self->b, qn, AST_TAG_NONE);
                 if (t) {
                     t->line = l;
                     t->col = c;
@@ -4269,7 +4325,7 @@ static AstType *ps_typespec_raw(Parser *self)
             }
         }
         set_pos(&self->b, l, c);
-        t = self->b.t_named(name, AST_TAG_NONE);
+        t = t_named(&self->b, name, AST_TAG_NONE);
         if (t) {
             t->line = l;
             t->col = c;
@@ -4279,7 +4335,7 @@ static AstType *ps_typespec_raw(Parser *self)
     }
     ps_err(self, "expected a type");
     set_pos(&self->b, l, c);
-    return self->b.t_unknown();
+    return t_unknown(&self->b);
 }
 
 /* 类型说明符入口：捕获前导 `__attribute__` 并记到返回的 AstType 上（试解析
@@ -4317,7 +4373,7 @@ static AstParam *ps_params(Parser *self, int *variadic)
         ps_adv(self);
         return 0;
     }
-    if (ps_at_kw(self, KW_VOID) && tok_is(&lx_peek(&self->lx, 0), ")")) {
+    if (ps_at_kw(self, KW_VOID) && tok_is(PS_TOKP(&self->lx, 0), ")")) {
         ps_adv(self);
         ps_adv(self);
         return 0;
@@ -4420,7 +4476,7 @@ static AstType *ps_decl_suffix(Parser *self, AstType *t, AstParam **params,
             ps_adv(self);
             ps_expect(self, "]");
             set_pos(&self->b, l, c);
-            sl = self->b.t_slice(t);
+            sl = t_slice(&self->b, t);
             if (sl) {
                 sl->line = l;
                 sl->col = c;
@@ -4434,7 +4490,7 @@ static AstType *ps_decl_suffix(Parser *self, AstType *t, AstParam **params,
             ps_adv(self);
             elem = ps_decl_suffix(self, t, params, is_func);
             set_pos(&self->b, l, c);
-            arr = self->b.t_array(elem, -1);
+            arr = t_array(&self->b, elem, -1);
             if (arr) {
                 arr->line = l;
                 arr->col = c;
@@ -4450,7 +4506,7 @@ static AstType *ps_decl_suffix(Parser *self, AstType *t, AstParam **params,
             ps_expect(self, "]");
             elem = ps_decl_suffix(self, t, params, is_func);
             set_pos(&self->b, l, c);
-            arr = self->b.t_array_expr(elem, e);
+            arr = t_array_expr(&self->b, elem, e);
             if (arr) {
                 arr->line = l;
                 arr->col = c;
@@ -4479,7 +4535,7 @@ static AstType *ps_decl_suffix(Parser *self, AstType *t, AstParam **params,
         ps = ps_params(self, &variadic);
         fall = self->fallible_seen;
         set_pos(&self->b, l, c);
-        fn = self->b.t_func(t, ps, variadic, fall);
+        fn = t_func(&self->b, t, ps, variadic, fall);
         if (fn) {
             fn->line = l;
             fn->col = c;
@@ -4507,9 +4563,9 @@ static int ps_decl_group_ahead(Parser *self)
         return 1;
     if (nxt.kind != TK_IDENT)
         return 0;
-    if (tok_is(&lx_peek(&self->lx, 1), ")"))
+    if (tok_is(PS_TOKP(&self->lx, 1), ")"))
         k = 2;
-    else if (tok_is(&lx_peek(&self->lx, 1), "[")) {
+    else if (tok_is(PS_TOKP(&self->lx, 1), "[")) {
         k = -1;
         for (i = 2; i < 10; i++) {
             Token t = lx_peek(&self->lx, i);
@@ -4521,7 +4577,7 @@ static int ps_decl_group_ahead(Parser *self)
                 break;
             }
         }
-        if (k < 0 || !tok_is(&lx_peek(&self->lx, k), ")"))
+        if (k < 0 || !tok_is(PS_TOKP(&self->lx, k), ")"))
             return 0;
         k++;
     } else
@@ -4570,9 +4626,9 @@ static void ps_decl(Parser *self, AstType *base, Str *name, AstType **type,
             ps_adv(self);
             set_pos(&self->b, pl, pc);
             if (is_at)
-                t = self->b.t_managed(t);
+                t = t_managed(&self->b, t);
             else
-                t = self->b.t_ptr(t);
+                t = t_ptr(&self->b, t);
             if (t) {
                 t->line = pl;
                 t->col = pc;
@@ -4694,9 +4750,9 @@ static void ps_abstract_decl(Parser *self, AstType *base, AstType **type)
             ps_adv(self);
             set_pos(&self->b, pl, pc);
             if (is_at)
-                t = self->b.t_managed(t);
+                t = t_managed(&self->b, t);
             else
-                t = self->b.t_ptr(t);
+                t = t_ptr(&self->b, t);
             if (t) {
                 t->line = pl;
                 t->col = pc;
@@ -4958,9 +5014,9 @@ static void ps_desig_emit(Parser *self, PsInitList *cur, PsDesig *sg, int i, int
             AstExpr *idx = 0;
 
             set_pos(&self->b, l, c);
-            idx = self->b.e_int(t, 10, 1);
+            idx = e_int(&self->b, t, 10, 1);
             set_pos(&self->b, l, c);
-            node = self->b.e_designated_index(idx, ps_expr_clone(self, val));
+            node = e_designated_index(&self->b, idx, ps_expr_clone(self, val));
             if (!node)
                 return;
             node->line = l;
@@ -4979,15 +5035,15 @@ static void ps_desig_emit(Parser *self, PsInitList *cur, PsDesig *sg, int i, int
             if (!sub.head)
                 return;
             set_pos(&self->b, l, c);
-            inner = self->b.e_init(sub.head);
+            inner = e_init(&self->b, sub.head);
             if (!inner)
                 return;
         }
         set_pos(&self->b, l, c);
         if (sg[i].is_field)
-            node = self->b.e_designated_field(sg[i].name, inner);
+            node = e_designated_field(&self->b, sg[i].name, inner);
         else
-            node = self->b.e_designated_index(sg[i].lo, inner);
+            node = e_designated_index(&self->b, sg[i].lo, inner);
         if (!node)
             return;
         node->line = l;
@@ -5099,7 +5155,7 @@ static void ps_init_entry(Parser *self, PsInitList *L)
                 break;
             if (inner->kind != AE_INIT_LIST) {
                 set_pos(&self->b, cur->tail->line, cur->tail->col);
-                inner = self->b.e_init(inner);
+                inner = e_init(&self->b, inner);
                 if (!inner)
                     break;
                 cur->tail->a = inner;
@@ -5144,7 +5200,7 @@ static AstExpr *ps_init(Parser *self)
         return ps_assign(self);
     args = ps_init_args(self);
     set_pos(&self->b, l, c);
-    e = self->b.e_init(args);
+    e = e_init(&self->b, args);
     return ps_expr_fin(self, e, l, c, start);
 }
 
@@ -5177,7 +5233,7 @@ static int ps_ast_type_known(Parser *self, AstType *t)
 static int ps_is_typename(Parser *self)
 {
     Parser save = *self;
-    Token after = { TK_EOF, 0, 1, 1, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token after = { TK_EOF, 0, 1, 1, { LXS(0, 0) }, 0, 10, 0, 0 };
     int ok = 0;
     int before = 0;
     int consumed = 0;
@@ -5273,8 +5329,8 @@ static AstExpr *ps_fstring(Parser *self, Str tok, int l, int c, int start)
     int seg = 0;
 
     if (tok.s.len < 3)
-        return self->b.e_unknown();
-    body.s = (char[:]){ tok.s.data + 2, tok.s.len - 3 };
+        return e_unknown(&self->b);
+    body.s = LXS(tok.s.data + 2, tok.s.len - 3);
     while (i < body.s.len) {
         if (body.s.data[i] == '{') {
             int j = 0;
@@ -5292,7 +5348,7 @@ static AstExpr *ps_fstring(Parser *self, Str tok, int l, int c, int start)
                 p = fstr_part_new(&self->b);
                 if (p) {
                     p->kind = AST_FS_TEXT;
-                    p->text = (Str){ (char[:]){ body.s.data + seg, i - seg } };
+                    p->text = (Str){ LXS(body.s.data + seg, i - seg) };
                     p->line = l;
                     p->col = c + seg;
                     if (tail)
@@ -5336,13 +5392,13 @@ static AstExpr *ps_fstring(Parser *self, Str tok, int l, int c, int start)
             }
             if (depth == 0) {
                 int expr_end = semi >= 0 ? semi : j;
-                Str et = { (char[:]){ body.s.data + i + 1, expr_end - (i + 1) } };
+                Str et = { LXS(body.s.data + i + 1, expr_end - (i + 1)) };
                 Str sp = ps_empty();
                 AstExpr *se = 0;
                 AstFStrPart *p = 0;
 
                 if (semi >= 0)
-                    sp = (Str){ (char[:]){ body.s.data + semi + 1, j - (semi + 1) } };
+                    sp = (Str){ LXS(body.s.data + semi + 1, j - (semi + 1)) };
                 se = ps_fstring_subexpr(self, et, l, c + i + 1);
                 set_pos(&self->b, l, c + i);
                 p = fstr_part_new(&self->b);
@@ -5356,7 +5412,7 @@ static AstExpr *ps_fstring(Parser *self, Str tok, int l, int c, int start)
                         p->expr = se;
                     } else {
                         p->kind = AST_FS_TEXT;
-                        p->text = (Str){ (char[:]){ body.s.data + i, j - i + 1 } };
+                        p->text = (Str){ LXS(body.s.data + i, j - i + 1) };
                     }
                     if (tail)
                         tail->next = p;
@@ -5384,7 +5440,7 @@ static AstExpr *ps_fstring(Parser *self, Str tok, int l, int c, int start)
         p = fstr_part_new(&self->b);
         if (p) {
             p->kind = AST_FS_TEXT;
-            p->text = (Str){ (char[:]){ body.s.data + seg, body.s.len - seg } };
+            p->text = (Str){ LXS(body.s.data + seg, body.s.len - seg) };
             p->line = l;
             p->col = c + seg;
             if (tail)
@@ -5395,7 +5451,7 @@ static AstExpr *ps_fstring(Parser *self, Str tok, int l, int c, int start)
         }
     }
     set_pos(&self->b, l, c);
-    return ps_expr_fin(self, self->b.e_fstring(head), l, c, start);
+    return ps_expr_fin(self, e_fstring(&self->b, head), l, c, start);
 }
 
 /* ---- 函数字面量 `RET (params) { body }` / `closure RET(params) { body }` ---- */
@@ -5435,7 +5491,7 @@ static AstExpr *ps_try_fn_lit(Parser *self)
         body = ps_block(self);
         set_pos(&self->b, l, c);
         {
-            AstExpr *e = self->b.e_fn_lit(ret, params, body);
+            AstExpr *e = e_fn_lit(&self->b, ret, params, body);
 
             if (e && (fall || cfall))
                 e->flags |= AST_TF_FALLIBLE;
@@ -5448,7 +5504,7 @@ static AstExpr *ps_try_fn_lit(Parser *self)
 
         ps_adv(self);
         set_pos(&self->b, pl, pc);
-        ret = self->b.t_ptr(ret);
+        ret = t_ptr(&self->b, ret);
     }
     if (!ps_at(self, "(")) {
         *self = save;
@@ -5464,7 +5520,7 @@ static AstExpr *ps_try_fn_lit(Parser *self)
     body = ps_block(self);
     set_pos(&self->b, l, c);
     {
-        AstExpr *e = self->b.e_fn_lit(ret, params, body);
+        AstExpr *e = e_fn_lit(&self->b, ret, params, body);
 
         if (e && fall)
             e->flags |= AST_TF_FALLIBLE;
@@ -5485,7 +5541,7 @@ static AstExpr *ps_multichar(Parser *self, i64 v, int nch, int l, int c)
         AstExpr *item = 0;
 
         set_pos(&self->b, l, c);
-        item = self->b.e_int(byte, 10, 0);
+        item = e_int(&self->b, byte, 10, 0);
         if (!item)
             break;
         if (!acc) {
@@ -5499,9 +5555,9 @@ static AstExpr *ps_multichar(Parser *self, i64 v, int nch, int l, int c)
             AstExpr *eight = 0;
 
             set_pos(&self->b, l, c);
-            eight = self->b.e_int(8, 10, 0);
-            sh = self->b.e_binary(AST_OP_SHL, acc, eight);
-            or = sh ? self->b.e_binary(AST_OP_BOR, sh, item) : 0;
+            eight = e_int(&self->b, 8, 10, 0);
+            sh = e_binary(&self->b, AST_OP_SHL, acc, eight);
+            or = sh ? e_binary(&self->b, AST_OP_BOR, sh, item) : 0;
             if (or)
                 acc = or;
         }
@@ -5636,7 +5692,7 @@ static AstExpr *ps_wide_lit(Parser *self, int wb, int l, int c, int start)
         Str lit = self->tok.text;
         int skip = lit.s.data[0] == 'u' && lit.s.len >= 3 && lit.s.data[1] == '8'
                    ? 3 : 2;
-        Str body = { (char[:]){ lit.s.data + skip, lit.s.len - skip - 1 } };
+        Str body = { LXS(lit.s.data + skip, lit.s.len - skip - 1) };
         int i = 0;
 
         while (i < body.s.len) {
@@ -5644,7 +5700,7 @@ static AstExpr *ps_wide_lit(Parser *self, int wb, int l, int c, int start)
             AstExpr *item = 0;
 
             set_pos(&self->b, l, c);
-            item = self->b.e_int(v, 10, wb == 1 ? 1 : 0);
+            item = e_int(&self->b, v, 10, wb == 1 ? 1 : 0);
             if (!item)
                 break;
             ps_il_append(&L, item);
@@ -5654,17 +5710,17 @@ static AstExpr *ps_wide_lit(Parser *self, int wb, int l, int c, int start)
     }
     set_pos(&self->b, l, c);
     {
-        AstExpr *nul = self->b.e_int(0, 10, 0);
+        AstExpr *nul = e_int(&self->b, 0, 10, 0);
 
         if (nul) {
             ps_il_append(&L, nul);
             cnt++;
         }
     }
-    el = self->b.t_int(wb * 8, wb == 1 ? 1 : 0);
-    arr = self->b.t_array(el, cnt);
+    el = t_int(&self->b, wb * 8, wb == 1 ? 1 : 0);
+    arr = t_array(&self->b, el, cnt);
     set_pos(&self->b, l, c);
-    e = self->b.e_compound_lit(arr, L.head);
+    e = e_compound_lit(&self->b, arr, L.head);
     return ps_expr_fin(self, e, l, c, start);
 }
 
@@ -5684,7 +5740,7 @@ static AstExpr *ps_primary(Parser *self)
 
             ps_expect(self, ")");
             set_pos(&self->b, l, c);
-            e = self->b.e_stmt_expr(body);
+            e = e_stmt_expr(&self->b, body);
             return ps_expr_fin(self, e, l, c, start);
         }
         {
@@ -5701,7 +5757,7 @@ static AstExpr *ps_primary(Parser *self)
         }
     }
     if (self->tok.kind == TK_NUM) {
-        e = self->b.e_int(self->tok.ival, self->tok.base, self->tok.uns);
+        e = e_int(&self->b, self->tok.ival, self->tok.base, self->tok.uns);
         if (e)
             e->bits = self->tok.nlong > 0 ? 64 : 32;
         ps_adv(self);
@@ -5718,7 +5774,7 @@ static AstExpr *ps_primary(Parser *self)
                 ps_adv(self);
             return ps_expr_fin(self, e, l, c, start);
         }
-        e = self->b.e_char(self->tok.ival);
+        e = e_char(&self->b, self->tok.ival);
         if (e)
             e->bits = 32;
         ps_adv(self);
@@ -5736,7 +5792,7 @@ static AstExpr *ps_primary(Parser *self)
             if (last == 'f' || last == 'F')
                 bits = 32;
         }
-        e = self->b.e_float(0.0, bits);
+        e = e_float(&self->b, 0.0, bits);
         ps_adv(self);
         while (self->tok.kind == TK_STR)
             ps_adv(self);
@@ -5762,7 +5818,7 @@ static AstExpr *ps_primary(Parser *self)
                 ps_adv(self);
             return e;
         }
-        e = self->b.e_str(tok_str_body(&self->tok));
+        e = e_str(&self->b, tok_str_body(&self->tok));
         ps_adv(self);
         /* 相邻字符串字面量拼成一个（C99 6.4.5p4）。这里是**丢弃**后续字面量
            的话，内核/用例里 `XSTR(A) "." XSTR(B)` 就只剩 `"2"`
@@ -5779,7 +5835,7 @@ static AstExpr *ps_primary(Parser *self)
         return ps_expr_fin(self, e, l, c, start);
     }
     if (ps_is_ident(self, "new")
-        && ps_tok_starts_type(&lx_peek(&self->lx, 0), self->prog)) {
+        && ps_tok_starts_type(PS_TOKP(&self->lx, 0), self->prog)) {
         AstType *base = 0;
         AstType *ty = 0;
 
@@ -5794,18 +5850,18 @@ static AstExpr *ps_primary(Parser *self)
             if (ps_at(self, "]")) {
                 ps_adv(self);
                 set_pos(&self->b, bl, bc);
-                ty = self->b.t_array(ty, -1);
+                ty = t_array(&self->b, ty, -1);
             } else if (ps_at(self, ":")) {
                 ps_adv(self);
                 ps_expect(self, "]");
                 set_pos(&self->b, bl, bc);
-                ty = self->b.t_slice(ty);
+                ty = t_slice(&self->b, ty);
             } else {
                 AstExpr *len = ps_cond(self);
 
                 ps_expect(self, "]");
                 set_pos(&self->b, bl, bc);
-                ty = self->b.t_array_expr(ty, len);
+                ty = t_array_expr(&self->b, ty, len);
             }
         }
         if (ps_at(self, "("))
@@ -5813,7 +5869,7 @@ static AstExpr *ps_primary(Parser *self)
         if (ps_at(self, "{"))
             ps_skip_braces(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_unary(AST_OP_NONE, 0);
+        e = e_unary(&self->b, AST_OP_NONE, 0);
         if (e) {
             e->name = S("new");
             e->type = ty;
@@ -5826,11 +5882,11 @@ static AstExpr *ps_primary(Parser *self)
 
         ps_adv(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_bool(v);
+        e = e_bool(&self->b, v);
         return ps_expr_fin(self, e, l, c, start);
     }
     if (self->tok.kind == TK_IDENT && ps_is_ident(self, "iserr")
-        && tok_is(&lx_peek(&self->lx, 0), "(")) {
+        && tok_is(PS_TOKP(&self->lx, 0), "(")) {
         AstExpr *arg = 0;
 
         ps_adv(self);
@@ -5839,11 +5895,11 @@ static AstExpr *ps_primary(Parser *self)
             arg = ps_expr(self);
         ps_expect(self, ")");
         set_pos(&self->b, l, c);
-        e = self->b.e_iserr(arg);
+        e = e_iserr(&self->b, arg);
         return ps_expr_fin(self, e, l, c, start);
     }
     if (self->tok.kind == TK_IDENT && ps_is_ident(self, "err")
-        && tok_is(&lx_peek(&self->lx, 0), "(")) {
+        && tok_is(PS_TOKP(&self->lx, 0), "(")) {
         AstExpr *head = 0;
         AstExpr *tail = 0;
 
@@ -5865,7 +5921,7 @@ static AstExpr *ps_primary(Parser *self)
         }
         ps_expect(self, ")");
         set_pos(&self->b, l, c);
-        e = self->b.e_err(0);
+        e = e_err(&self->b, 0);
         if (e) {
             e->args = head;
             e->args_tail = tail;
@@ -5874,12 +5930,12 @@ static AstExpr *ps_primary(Parser *self)
     }
     if (self->tok.kind == TK_IDENT
         && (ps_is_ident(self, "_Generic") || ps_is_ident(self, "__builtin_choose_expr"))
-        && tok_is(&lx_peek(&self->lx, 0), "(")) {
+        && tok_is(PS_TOKP(&self->lx, 0), "(")) {
         /* AstExprKind 里没有 _Generic：整段跳过，保留未知节点（不记账） */
         ps_adv(self);
         ps_skip_parens(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_unknown();
+        e = e_unknown(&self->b);
         return ps_expr_fin(self, e, l, c, start);
     }
     if (self->tok.kind == TK_KEYWORD && !ps_type_start(self)) {
@@ -5887,7 +5943,7 @@ static AstExpr *ps_primary(Parser *self)
 
         ps_adv(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_ident(nm);
+        e = e_ident(&self->b, nm);
         return ps_expr_fin(self, e, l, c, start);
     }
     if (self->tok.kind == TK_IDENT) {
@@ -5907,7 +5963,7 @@ static AstExpr *ps_primary(Parser *self)
 
             ps_adv(self);
             set_pos(&self->b, l, c);
-            e = self->b.e_ident(nm);
+            e = e_ident(&self->b, nm);
             return ps_expr_fin(self, e, l, c, start);
         }
     }
@@ -5921,7 +5977,7 @@ static AstExpr *ps_primary(Parser *self)
     }
     ps_err(self, "expected an expression");
     set_pos(&self->b, l, c);
-    e = self->b.e_unknown();
+    e = e_unknown(&self->b);
     if (!(self->tok.kind == TK_EOF))
         ps_adv(self);
     return ps_expr_fin(self, e, l, c, start);
@@ -5946,7 +6002,7 @@ static Str ps_tyarg_name(Str s)
         int m = (int)strlen(kws[i]);
 
         if (s.s.len == m - 1 && s.s.data && !memcmp(s.s.data, kws[i], m - 1))
-            return (Str){ (char[:]){ (char *)kws[i], m } };
+            return (Str){ LXS((char *)kws[i], m) };
     }
     return s;
 }
@@ -5965,7 +6021,7 @@ static AstExpr *ps_type_arg_expr(Parser *self)
     ps_abstract_decl(self, t, &t);
     self->quiet--;
     set_pos(&self->b, l, c);
-    e = self->b.e_ident(ps_tyarg_name(ps_span(self, start)));
+    e = e_ident(&self->b, ps_tyarg_name(ps_span(self, start)));
     if (e) {
         e->line = l;
         e->col = c;
@@ -6032,7 +6088,7 @@ static AstExpr *ps_postfix_rest(Parser *self, AstExpr *n, int l, int start)
             }
             ps_expect(self, ")");
             set_pos(&self->b, cl, cc);
-            e = self->b.e_call(n, head);
+            e = e_call(&self->b, n, head);
             n = ps_expr_fin(self, e, cl, cc, start);
             continue;
         }
@@ -6050,7 +6106,7 @@ static AstExpr *ps_postfix_rest(Parser *self, AstExpr *n, int l, int start)
                     hi = ps_cond(self);
                 ps_expect(self, "]");
                 set_pos(&self->b, bl, bc);
-                e = self->b.e_slice(n, 0, hi);
+                e = e_slice(&self->b, n, 0, hi);
                 n = ps_expr_fin(self, e, bl, bc, start);
             } else {
                 AstExpr *lo = ps_expr(self);
@@ -6062,12 +6118,12 @@ static AstExpr *ps_postfix_rest(Parser *self, AstExpr *n, int l, int start)
                         hi = ps_cond(self);
                     ps_expect(self, "]");
                     set_pos(&self->b, bl, bc);
-                    e = self->b.e_slice(n, lo, hi);
+                    e = e_slice(&self->b, n, lo, hi);
                     n = ps_expr_fin(self, e, bl, bc, start);
                 } else {
                     ps_expect(self, "]");
                     set_pos(&self->b, bl, bc);
-                    e = self->b.e_index(n, lo);
+                    e = e_index(&self->b, n, lo);
                     n = ps_expr_fin(self, e, bl, bc, start);
                 }
             }
@@ -6088,7 +6144,7 @@ static AstExpr *ps_postfix_rest(Parser *self, AstExpr *n, int l, int start)
                 ps_err(self, "expected a member name");
             }
             set_pos(&self->b, ml, mc);
-            e = self->b.e_member(n, mname, arrow);
+            e = e_member(&self->b, n, mname, arrow);
             n = ps_expr_fin(self, e, ml, mc, start);
             continue;
         }
@@ -6100,7 +6156,7 @@ static AstExpr *ps_postfix_rest(Parser *self, AstExpr *n, int l, int start)
 
             ps_adv(self);
             set_pos(&self->b, pl, pc);
-            e = self->b.e_postfix(n, op);
+            e = e_postfix(&self->b, n, op);
             n = ps_expr_fin(self, e, pl, pc, start);
             continue;
         }
@@ -6126,7 +6182,7 @@ static AstExpr *ps_postfix_rest(Parser *self, AstExpr *n, int l, int start)
                 break;
             }
             set_pos(&self->b, gl, gc);
-            e = self->b.e_unary(AST_OP_NONE, n);
+            e = e_unary(&self->b, AST_OP_NONE, n);
             if (e) {
                 e->line = gl;
                 e->col = gc;
@@ -6169,7 +6225,7 @@ static AstExpr *ps_postfix_rest(Parser *self, AstExpr *n, int l, int start)
             else
                 ps_err(self, "expected '{' after catch");
             set_pos(&self->b, cl, cc);
-            e = self->b.e_catch(n, cname, body);
+            e = e_catch(&self->b, n, cname, body);
             n = ps_expr_fin(self, e, cl, cc, start);
             continue;
         }
@@ -6195,11 +6251,11 @@ static AstExpr *ps_compound_lit(Parser *self, AstType *t, int l, int c, int star
 
     set_pos(&self->b, l, c);
     if (t && t->kind == AT_TUPLE) {
-        e = self->b.e_tuple_lit(args);
+        e = e_tuple_lit(&self->b, args);
         if (e)
             e->type = t;
     } else {
-        e = self->b.e_compound_lit(t, args);
+        e = e_compound_lit(&self->b, t, args);
     }
     return ps_expr_fin(self, e, l, c, start);
 }
@@ -6226,7 +6282,7 @@ static AstExpr *ps_cast_or_compound(Parser *self)
             AstExpr *e = 0;
 
             set_pos(&self->b, l, c);
-            e = self->b.e_cast(t, a);
+            e = e_cast(&self->b, t, a);
             return ps_expr_fin(self, e, l, c, start);
         }
     }
@@ -6248,7 +6304,7 @@ static AstExpr *ps_cast_or_compound(Parser *self)
                 AstExpr *e = 0;
 
                 set_pos(&self->b, l, c);
-                e = self->b.e_cast(t, a);
+                e = e_cast(&self->b, t, a);
                 return ps_expr_fin(self, e, l, c, start);
             }
         }
@@ -6269,7 +6325,7 @@ static AstExpr *ps_unary_inner(Parser *self)
 
         ps_adv(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_unary(op, ps_unary(self));
+        e = e_unary(&self->b, op, ps_unary(self));
         return ps_expr_fin(self, e, l, c, start);
     }
     if (ps_at(self, "&") || ps_at(self, "*") || ps_at(self, "-")
@@ -6290,7 +6346,7 @@ static AstExpr *ps_unary_inner(Parser *self)
             op = AST_OP_BNOT;
         ps_adv(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_unary(op, ps_unary(self));
+        e = e_unary(&self->b, op, ps_unary(self));
         return ps_expr_fin(self, e, l, c, start);
     }
     if (ps_is_ident(self, "__real__") || ps_is_ident(self, "__imag__")) {
@@ -6304,14 +6360,14 @@ static AstExpr *ps_unary_inner(Parser *self)
 
         ps_adv(self);
         set_pos(&self->b, l, c);
-        fn = self->b.e_ident(ps_lit(kwn));
+        fn = e_ident(&self->b, ps_lit(kwn));
         arg = ps_unary(self);
         if (fn && arg) {
             set_pos(&self->b, l, c);
-            e = self->b.e_call(fn, arg);
+            e = e_call(&self->b, fn, arg);
         }
         if (!e)
-            e = self->b.e_unknown();
+            e = e_unknown(&self->b);
         return ps_expr_fin(self, e, l, c, start);
     }
     if (ps_at_kw(self, KW_SIZEOF) || ps_is_ident(self, "sizeof")) {
@@ -6330,12 +6386,12 @@ static AstExpr *ps_unary_inner(Parser *self)
                 ps_expect(self, ")");
             }
             set_pos(&self->b, l, c);
-            e = self->b.e_sizeof_type(ty);
+            e = e_sizeof_type(&self->b, ty);
         } else {
             AstExpr *a = ps_unary(self);
 
             set_pos(&self->b, l, c);
-            e = self->b.e_sizeof_expr(a);
+            e = e_sizeof_expr(&self->b, a);
         }
         return ps_expr_fin(self, e, l, c, start);
     }
@@ -6374,20 +6430,20 @@ static AstExpr *ps_unary_inner(Parser *self)
     if (ps_at_kw(self, KW_TRY) || ps_is_ident(self, "try")) {
         ps_adv(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_try(ps_unary(self));
+        e = e_try(&self->b, ps_unary(self));
         return ps_expr_fin(self, e, l, c, start);
     }
     if (ps_at_kw(self, KW_AWAIT) || ps_is_ident(self, "await")) {
         ps_adv(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_await(ps_unary(self));
+        e = e_await(&self->b, ps_unary(self));
         return ps_expr_fin(self, e, l, c, start);
     }
     if ((ps_at_kw(self, KW_SPAWN) || ps_is_ident(self, "spawn"))
         && lx_peek(&self->lx, 0).kind == TK_IDENT) {
         ps_adv(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_unary(AST_OP_NONE, ps_unary(self));
+        e = e_unary(&self->b, AST_OP_NONE, ps_unary(self));
         if (e)
             e->name = S("spawn");
         return ps_expr_fin(self, e, l, c, start);
@@ -6395,7 +6451,7 @@ static AstExpr *ps_unary_inner(Parser *self)
     if (ps_at(self, "@")) {
         ps_adv(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_unary(AST_OP_NONE, ps_unary(self));
+        e = e_unary(&self->b, AST_OP_NONE, ps_unary(self));
         if (e)
             e->name = S("@");
         return ps_expr_fin(self, e, l, c, start);
@@ -6413,7 +6469,7 @@ static AstExpr *ps_unary(Parser *self)
         self->depth--;
         ps_err(self, "expression too deep");
         set_pos(&self->b, self->tok.line, self->tok.col);
-        e = self->b.e_unknown();
+        e = e_unknown(&self->b);
         if (!(self->tok.kind == TK_EOF))
             ps_adv(self);
         return e;
@@ -6444,7 +6500,7 @@ static AstExpr *ps_binary(Parser *self, int minprec)
             ps_adv(self);
             rhs = ps_binary(self, prec + 1);
             set_pos(&self->b, ol, oc);
-            e = self->b.e_binary(op, n, rhs);
+            e = e_binary(&self->b, op, n, rhs);
             n = ps_expr_fin(self, e, ol, oc, start);
         }
     }
@@ -6534,12 +6590,12 @@ static AstExpr *ps_cond(Parser *self)
                 /* 条件可重复求值：摊成 ISO 的 `a ? a : b`（克隆一份，避免
                  * 同一个节点挂在两个位置），严格编译也干净。 */
                 th = ps_expr_clone(self, n);
-                e = self->b.e_cond(n, th ? th : n, el);
+                e = e_cond(&self->b, n, th ? th : n, el);
             } else {
                 /* 条件带副作用（`n++ ?: 100`）：只能原样发 GNU 形状
                  * `a ?: b`（发射层见 b 为空就不打中段）。条件因此只
                  * 求值一次，语义对；代价是这个文件过不了 -pedantic。 */
-                e = self->b.e_cond(n, 0, el);
+                e = e_cond(&self->b, n, 0, el);
             }
             return ps_expr_fin(self, e, l, c, start);
         }
@@ -6547,7 +6603,7 @@ static AstExpr *ps_cond(Parser *self)
         ps_expect(self, ":");
         el = ps_cond(self);
         set_pos(&self->b, l, c);
-        e = self->b.e_cond(n, th, el);
+        e = e_cond(&self->b, n, th, el);
         return ps_expr_fin(self, e, l, c, start);
     }
     return n;
@@ -6570,7 +6626,7 @@ static AstExpr *ps_assign(Parser *self)
         ps_adv(self);
         rhs = ps_assign(self);
         set_pos(&self->b, ol, oc);
-        e = self->b.e_assign(op, n, rhs);
+        e = e_assign(&self->b, op, n, rhs);
         return ps_expr_fin(self, e, ol, oc, start);
     }
     return n;
@@ -6593,7 +6649,7 @@ static AstExpr *ps_expr(Parser *self)
         ps_adv(self);
         rhs = ps_assign(self);
         set_pos(&self->b, cl, cc);
-        e = self->b.e_comma(n, rhs);
+        e = e_comma(&self->b, n, rhs);
         n = ps_expr_fin(self, e, cl, cc, start);
     }
     return n;
@@ -6644,7 +6700,7 @@ static int ps_is_placeholder(Parser *self)
 {
     if (self->tok.kind != TK_IDENT || !str_is(self->tok.text, "_"))
         return 0;
-    return tok_is(&lx_peek(&self->lx, 0), ",") || tok_is(&lx_peek(&self->lx, 0), ")");
+    return tok_is(PS_TOKP(&self->lx, 0), ",") || tok_is(PS_TOKP(&self->lx, 0), ")");
 }
 
 /* 多段限定类型名 `a.b.C`（批次 4 第 3 项）：`start`/`end` 是第一段的源码
@@ -6701,7 +6757,7 @@ static int ps_qual_module_prefix(Parser *self, Str nm)
 {
     int lastdot = -1;
     int i = 0;
-    Str pre = { (char[:]){ 0, 0 } };
+    Str pre = { LXS(0, 0) };
     Program *p = self->prog;
 
     for (i = 0; i < nm.s.len; i++)
@@ -6709,7 +6765,7 @@ static int ps_qual_module_prefix(Parser *self, Str nm)
             lastdot = i;
     if (lastdot <= 0)
         return 0;
-    pre.s = (char[:]){ nm.s.data, lastdot };
+    pre.s = LXS(nm.s.data, lastdot);
     for (i = 0; i < p->nimports; i++)
         if (p->imports[i].s.len == pre.s.len && str_eq(p->imports[i], pre))
             return 1;
@@ -6734,7 +6790,7 @@ static int ps_qual_is_typename(Parser *self, Str nm)
         return 1;
     for (i = 0; i < nm.s.len; i++)
         if (nm.s.data[i] == '.')
-            last.s = (char[:]){ nm.s.data + i + 1, nm.s.len - i - 1 };
+            last.s = LXS(nm.s.data + i + 1, nm.s.len - i - 1);
     if (last.s.data == nm.s.data)
         return 0;                    /* 没有 `.`：整名已经查过，别再查一遍 */
     return prog_is_typename(self->prog, last) || ps_gparam_is_type(self, last);
@@ -6850,8 +6906,8 @@ static int ps_genapp_decl_ahead(Parser *self)
 /* 当前 token 是不是一条声明的开头？ */
 static int ps_is_decl(Parser *self)
 {
-    Token n1 = { TK_EOF, 0, 1, 1, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
-    Token n2 = { TK_EOF, 0, 1, 1, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token n1 = { TK_EOF, 0, 1, 1, { LXS(0, 0) }, 0, 10, 0, 0 };
+    Token n2 = { TK_EOF, 0, 1, 1, { LXS(0, 0) }, 0, 10, 0, 0 };
 
     if (self->tok.kind == TK_KEYWORD) {
         switch (self->tok.kw) {
@@ -6927,7 +6983,7 @@ static int ps_tuple_start(Parser *self)
         break;
     }
     if (ok)
-        ok = tok_is(&lx_peek(&self->lx, 0), "=");
+        ok = tok_is(PS_TOKP(&self->lx, 0), "=");
     *self = save;
     return ok;
 }
@@ -7043,7 +7099,7 @@ static AstStmt *ps_decl_stmt(Parser *self)
         }
         if (name.s.len) {
             set_pos(&self->b, dl, dc);
-            d = self->b.d_var(name, type, init);
+            d = d_var(&self->b, name, type, init);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -7065,7 +7121,7 @@ static AstStmt *ps_decl_stmt(Parser *self)
             break;
     }
     set_pos(&self->b, sl, sc);
-    s = self->b.s_decl(head);
+    s = s_decl(&self->b, head);
     if (s) {
         s->line = sl;
         s->col = sc;
@@ -7100,7 +7156,7 @@ static AstStmt *ps_tuple_decl(Parser *self)
 
             ps_adv(self);
             set_pos(&self->b, dl, dc);
-            d = self->b.d_var(nm, 0, 0);
+            d = d_var(&self->b, nm, 0, 0);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -7116,7 +7172,7 @@ static AstStmt *ps_tuple_decl(Parser *self)
             if (!type)
                 type = base;
             set_pos(&self->b, dl, dc);
-            d = self->b.d_var(name, type, 0);
+            d = d_var(&self->b, name, type, 0);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -7143,7 +7199,7 @@ static AstStmt *ps_tuple_decl(Parser *self)
             hs->init = rhs;
     }
     set_pos(&self->b, sl, sc);
-    s = self->b.s_destruct(head, rhs);
+    s = s_destruct(&self->b, head, rhs);
     if (s) {
         s->line = sl;
         s->col = sc;
@@ -7182,7 +7238,7 @@ static AstStmt *ps_tuple_assign(Parser *self)
 
             ps_adv(self);
             set_pos(&self->b, dl, dc);
-            d = self->b.d_var(nm, 0, 0);
+            d = d_var(&self->b, nm, 0, 0);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -7195,7 +7251,7 @@ static AstStmt *ps_tuple_assign(Parser *self)
 
             ps_adv(self);
             set_pos(&self->b, dl, dc);
-            d = self->b.d_var(nm, 0, 0);
+            d = d_var(&self->b, nm, 0, 0);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -7220,7 +7276,7 @@ static AstStmt *ps_tuple_assign(Parser *self)
     if (ps_accept(self, "="))
         rhs = ps_assign(self);
     set_pos(&self->b, sl, sc);
-    s = self->b.s_destruct(dhead, rhs);
+    s = s_destruct(&self->b, dhead, rhs);
     if (s) {
         s->line = sl;
         s->col = sc;
@@ -7256,7 +7312,7 @@ static AstStmt *ps_stmt(Parser *self)
     self->prog->nstmt++;
     if (self->tok.kind == TK_EOF) {
         set_pos(&self->b, l, c);
-        s = self->b.s_empty();
+        s = s_empty(&self->b);
         return ps_stmt_fin(self, s, l, c, start);
     }
     if (ps_at(self, "{"))
@@ -7271,7 +7327,7 @@ static AstStmt *ps_stmt(Parser *self)
     }
     if (ps_accept(self, ";")) {
         set_pos(&self->b, l, c);
-        s = self->b.s_empty();
+        s = s_empty(&self->b);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7291,7 +7347,7 @@ static AstStmt *ps_stmt(Parser *self)
         if (ps_accept_kw(self, KW_ELSE))
             els = ps_stmt(self);
         set_pos(&self->b, l, c);
-        s = self->b.s_if(cond, th, els);
+        s = s_if(&self->b, cond, th, els);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7308,7 +7364,7 @@ static AstStmt *ps_stmt(Parser *self)
         ps_expect(self, ")");
         body = ps_stmt(self);
         set_pos(&self->b, l, c);
-        s = self->b.s_while(cond, body);
+        s = s_while(&self->b, cond, body);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7328,7 +7384,7 @@ static AstStmt *ps_stmt(Parser *self)
         }
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_do(body, cond);
+        s = s_do(&self->b, body, cond);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7368,7 +7424,7 @@ static AstStmt *ps_stmt(Parser *self)
                 e = ps_expr(self);
                 ps_expect(self, ";");
                 set_pos(&self->b, l, c);
-                st = self->b.s_expr(e);
+                st = s_expr(&self->b, e);
                 if (st) {
                     st->line = l;
                     st->col = c;
@@ -7384,7 +7440,7 @@ static AstStmt *ps_stmt(Parser *self)
             AstStmt *st = 0;
 
             set_pos(&self->b, l, c);
-            st = self->b.s_expr(e);
+            st = s_expr(&self->b, e);
             if (st) {
                 st->line = l;
                 st->col = c;
@@ -7394,7 +7450,7 @@ static AstStmt *ps_stmt(Parser *self)
         ps_expect(self, ")");
         body = ps_stmt(self);
         set_pos(&self->b, l, c);
-        s = self->b.s_for(init, cond, step, body);
+        s = s_for(&self->b, init, cond, step, body);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7411,7 +7467,7 @@ static AstStmt *ps_stmt(Parser *self)
         ps_expect(self, ")");
         body = ps_stmt(self);
         set_pos(&self->b, l, c);
-        s = self->b.s_switch(expr, body);
+        s = s_switch(&self->b, expr, body);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7428,7 +7484,7 @@ static AstStmt *ps_stmt(Parser *self)
             expr2 = ps_cond(self);
         ps_expect(self, ":");
         set_pos(&self->b, l, c);
-        s = self->b.s_case(expr);
+        s = s_case(&self->b, expr);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7440,7 +7496,7 @@ static AstStmt *ps_stmt(Parser *self)
         ps_adv(self);
         ps_expect(self, ":");
         set_pos(&self->b, l, c);
-        s = self->b.s_default();
+        s = s_default(&self->b);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7459,7 +7515,7 @@ static AstStmt *ps_stmt(Parser *self)
         }
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_return(expr);
+        s = s_return(&self->b, expr);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7470,7 +7526,7 @@ static AstStmt *ps_stmt(Parser *self)
         ps_adv(self);
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_break();
+        s = s_break(&self->b);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7481,7 +7537,7 @@ static AstStmt *ps_stmt(Parser *self)
         ps_adv(self);
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_continue();
+        s = s_continue(&self->b);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7498,7 +7554,7 @@ static AstStmt *ps_stmt(Parser *self)
         }
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_goto(name);
+        s = s_goto(&self->b, name);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7515,7 +7571,7 @@ static AstStmt *ps_stmt(Parser *self)
         else
             body = ps_stmt(self);
         set_pos(&self->b, l, c);
-        s = self->b.s_defer(body, is_err);
+        s = s_defer(&self->b, body, is_err);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7548,7 +7604,7 @@ static AstStmt *ps_stmt(Parser *self)
         }
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_try(expr);
+        s = s_try(&self->b, expr);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7574,14 +7630,14 @@ static AstStmt *ps_stmt(Parser *self)
         txt = ps_span(self, as);
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_asm(txt);
+        s = s_asm(&self->b, txt);
         if (s) {
             s->line = l;
             s->col = c;
         }
         return ps_stmt_fin(self, s, l, c, start);
     }
-    if (ps_at_kw(self, KW_FOREACH) && tok_is(&lx_peek(&self->lx, 0), "(")
+    if (ps_at_kw(self, KW_FOREACH) && tok_is(PS_TOKP(&self->lx, 0), "(")
         && !ps_known_ident(self, S("foreach"))) {
         AstDecl *dhead = 0;
         AstDecl *dtail = 0;
@@ -7614,7 +7670,7 @@ static AstStmt *ps_stmt(Parser *self)
             if (!ty)
                 ty = base;
             set_pos(&self->b, dl, dc);
-            d = self->b.d_var(nm, ty, 0);
+            d = d_var(&self->b, nm, ty, 0);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -7633,7 +7689,7 @@ static AstStmt *ps_stmt(Parser *self)
             ps_expect(self, ")");
         ps_accept(self, "=");
         iter = ps_cond(self);
-        if (ps_at(self, ":") || (ps_at(self, ".") && tok_is(&lx_peek(&self->lx, 0), "."))) {
+        if (ps_at(self, ":") || (ps_at(self, ".") && tok_is(PS_TOKP(&self->lx, 0), "."))) {
             is_range = 1;
             if (ps_at(self, ":")) {
                 ps_adv(self);
@@ -7647,9 +7703,9 @@ static AstStmt *ps_stmt(Parser *self)
         body = ps_block(self);
         set_pos(&self->b, l, c);
         if (is_range)
-            s = self->b.s_foreach_range(dhead, iter, hi, body);
+            s = s_foreach_range(&self->b, dhead, iter, hi, body);
         else
-            s = self->b.s_foreach(dhead, iter, body);
+            s = s_foreach(&self->b, dhead, iter, body);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7665,7 +7721,7 @@ static AstStmt *ps_stmt(Parser *self)
         expr = ps_expr(self);
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_co(expr);
+        s = s_co(&self->b, expr);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7681,7 +7737,7 @@ static AstStmt *ps_stmt(Parser *self)
         expr = ps_expr(self);
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_spawn(expr);
+        s = s_spawn(&self->b, expr);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7710,7 +7766,7 @@ static AstStmt *ps_stmt(Parser *self)
             ps_expect(self, "=");
             init = ps_assign(self);
             set_pos(&self->b, dl, dc);
-            d = self->b.d_var(nm, 0, init);
+            d = d_var(&self->b, nm, 0, init);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -7728,7 +7784,7 @@ static AstStmt *ps_stmt(Parser *self)
         }
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_task(dhead);
+        s = s_task(&self->b, dhead);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7755,7 +7811,7 @@ static AstStmt *ps_stmt(Parser *self)
         expr = ps_assign(self);
         ps_accept(self, ";");
         set_pos(&self->b, dl, dc);
-        d = self->b.d_var(nm, 0, expr);
+        d = d_var(&self->b, nm, 0, expr);
         if (d) {
             d->line = dl;
             d->col = dc;
@@ -7768,7 +7824,7 @@ static AstStmt *ps_stmt(Parser *self)
             declsym_set(self->prog, d, sym);
         }
         set_pos(&self->b, l, c);
-        s = self->b.s_thread(expr);
+        s = s_thread(&self->b, expr);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7777,12 +7833,12 @@ static AstStmt *ps_stmt(Parser *self)
         return ps_stmt_fin(self, s, l, c, start);
     }
     if (self->tok.kind == TK_IDENT && ps_is_ident(self, "err")
-        && tok_is(&lx_peek(&self->lx, 0), "(")) {
+        && tok_is(PS_TOKP(&self->lx, 0), "(")) {
         AstExpr *e = ps_primary(self);
 
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_err(e);
+        s = s_err(&self->b, e);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7792,7 +7848,7 @@ static AstStmt *ps_stmt(Parser *self)
     if (ps_skip_pragma(self)) {
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_empty();
+        s = s_empty(&self->b);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7802,19 +7858,19 @@ static AstStmt *ps_stmt(Parser *self)
     if (self->tok.kind == TK_IDENT
         && (ps_is_ident(self, "_Static_assert")
             || ps_is_ident(self, "static_assert"))
-        && tok_is(&lx_peek(&self->lx, 0), "(")) {
+        && tok_is(PS_TOKP(&self->lx, 0), "(")) {
         ps_adv(self);
         ps_skip_parens(self);
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
-        s = self->b.s_empty();
+        s = s_empty(&self->b);
         if (s) {
             s->line = l;
             s->col = c;
         }
         return ps_stmt_fin(self, s, l, c, start);
     }
-    if (self->tok.kind == TK_IDENT && tok_is(&lx_peek(&self->lx, 0), ":")) {
+    if (self->tok.kind == TK_IDENT && tok_is(PS_TOKP(&self->lx, 0), ":")) {
         Str nm = self->tok.text;
         AstStmt *body = 0;
 
@@ -7822,7 +7878,7 @@ static AstStmt *ps_stmt(Parser *self)
         ps_adv(self);
         body = ps_stmt(self);
         set_pos(&self->b, l, c);
-        s = self->b.s_label(nm, body);
+        s = s_label(&self->b, nm, body);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7834,7 +7890,7 @@ static AstStmt *ps_stmt(Parser *self)
         AstStmt *st = 0;
 
         set_pos(&self->b, l, c);
-        st = self->b.s_decl(ds);
+        st = s_decl(&self->b, ds);
         if (st) {
             st->line = l;
             st->col = c;
@@ -7857,7 +7913,7 @@ static AstStmt *ps_stmt(Parser *self)
             }
         }
         set_pos(&self->b, l, c);
-        s = self->b.s_expr(e);
+        s = s_expr(&self->b, e);
         if (s) {
             s->line = l;
             s->col = c;
@@ -7875,7 +7931,7 @@ static AstStmt *ps_block(Parser *self)
     int guard = 0;
 
     set_pos(&self->b, l, c);
-    blk = self->b.s_block();
+    blk = s_block(&self->b);
     if (blk) {
         blk->line = l;
         blk->col = c;
@@ -7934,7 +7990,7 @@ static AstDecl *ps_typedef(Parser *self)
             type = base;
         if (name.s.len) {
             set_pos(&self->b, dl, dc);
-            d = self->b.d_typedef(name, type);
+            d = d_typedef(&self->b, name, type);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -7982,7 +8038,7 @@ static AstDecl *ps_interface(Parser *self)
     if (ps_at(self, "@"))
         gps = ps_gen_params_at(self);
     set_pos(&self->b, sl, sc);
-    d = self->b.d_interface(name, 0);
+    d = d_interface(&self->b, name, 0);
     if (d) {
         d->line = sl;
         d->col = sc;
@@ -8026,7 +8082,7 @@ static AstDecl *ps_interface(Parser *self)
                 AstDecl *m = 0;
 
                 set_pos(&self->b, dl, dc);
-                m = self->b.d_func(nm, ty->ret, ty->params, 0);
+                m = d_func(&self->b, nm, ty->ret, ty->params, 0);
                 if (m) {
                     m->line = dl;
                     m->col = dc;
@@ -8150,7 +8206,7 @@ static AstDecl *ps_macro_def(Parser *self)
         ps_err(self, "expected '{' after macro parameters");
         ps_resync(self);
         set_pos(&self->b, sl, sc);
-        d = self->b.d_macro(name, role, head, txt);
+        d = d_macro(&self->b, name, role, head, txt);
         if (d) {
             d->line = sl;
             d->col = sc;
@@ -8183,10 +8239,10 @@ static AstDecl *ps_macro_def(Parser *self)
             ps_adv(self);
         }
         if (bend > bstart)
-            txt = (Str){ (char[:]){ self->lx.src.s.data + bstart, bend - bstart } };
+            txt = (Str){ LXS(self->lx.src.s.data + bstart, bend - bstart) };
     }
     set_pos(&self->b, sl, sc);
-    d = self->b.d_macro(name, role, head, txt);
+    d = d_macro(&self->b, name, role, head, txt);
     if (d) {
         d->line = sl;
         d->col = sc;
@@ -8273,7 +8329,7 @@ static void ps_toplevel_after_base(Parser *self, AstType *base, int is_static,
             AstStmt *body = 0;
 
             set_pos(&self->b, dl, dc);
-            d = self->b.d_func(name, type->ret, type->params, 0);
+            d = d_func(&self->b, name, type->ret, type->params, 0);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -8314,7 +8370,7 @@ static void ps_toplevel_after_base(Parser *self, AstType *base, int is_static,
             AstDecl *d = 0;
 
             set_pos(&self->b, dl, dc);
-            d = self->b.d_func(name, type->ret, type->params, 0);
+            d = d_func(&self->b, name, type->ret, type->params, 0);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -8342,7 +8398,7 @@ static void ps_toplevel_after_base(Parser *self, AstType *base, int is_static,
             if (ps_accept(self, "="))
                 init = ps_init(self);
             set_pos(&self->b, dl, dc);
-            d = self->b.d_var(name, type, init);
+            d = d_var(&self->b, name, type, init);
             if (d) {
                 d->line = dl;
                 d->col = dc;
@@ -8391,7 +8447,7 @@ static void ps_toplevel(Parser *self)
     if (self->tok.kind == TK_IDENT
         && (ps_is_ident(self, "_Static_assert")
             || ps_is_ident(self, "static_assert"))
-        && tok_is(&lx_peek(&self->lx, 0), "(")) {
+        && tok_is(PS_TOKP(&self->lx, 0), "(")) {
         ps_adv(self);
         ps_skip_parens(self);
         ps_accept(self, ";");
@@ -8455,7 +8511,7 @@ static Str ps_span_trim(Parser *self, int start, int end)
         e--;
     }
     if (e > s)
-        out.s = (char[:]){ self->lx.src.s.data + s, e - s };
+        out.s = LXS(self->lx.src.s.data + s, e - s);
     return out;
 }
 
@@ -8480,7 +8536,7 @@ static void ps_module_decl(Parser *self)
     if (self->unit)
         self->unit->module = nm;
     set_pos(&self->b, sl, sc);
-    d = self->b.d_module(nm);
+    d = d_module(&self->b, nm);
     if (d) {
         d->line = sl;
         d->col = sc;
@@ -8518,7 +8574,7 @@ static void ps_import_decl(Parser *self)
                 if (self->prog->nimports < 64)
                     self->prog->imports[self->prog->nimports++] = nm;
                 set_pos(&self->b, sl, sc);
-                d = self->b.d_import(nm);
+                d = d_import(&self->b, nm);
                 if (d) {
                     d->line = sl;
                     d->col = sc;
@@ -8566,7 +8622,7 @@ static void ps_test_block(Parser *self)
         ps_push_func(self, f);
     }
     set_pos(&self->b, sl, sc);
-    d = self->b.d_test(desc, body);
+    d = d_test(&self->b, desc, body);
     if (d) {
         d->line = sl;
         d->col = sc;
@@ -8579,7 +8635,7 @@ static void ps_test_block(Parser *self)
 /* 建一个空的解析器（c6 要求每个变量都有初始化器，所以用工厂函数） */
 static Parser ps_open(Arena *a, Str src)
 {
-    Token eof = { TK_EOF, 0, 1, 1, { (char[:]){ 0, 0 } }, 0, 10, 0, 0 };
+    Token eof = { TK_EOF, 0, 1, 1, { LXS(0, 0) }, 0, 10, 0, 0 };
     Parser p = { lx_open(src), eof, a, ast_builder(a, ps_empty()), 0, 0, 0,
                  0, 0, 0, 0, 0, 0, 0, 0 };
 
@@ -8595,7 +8651,7 @@ static Program *ps_parse(Arena *a, Str path, Str src)
 
     if (!a)
         return 0;
-    prog = (Program *)a->alloc(sizeof(Program), 8);
+    prog = (Program *)ARENA_ALLOC(a, sizeof(Program), 8);
     if (!prog)
         return 0;
     memset(prog, 0, sizeof(Program));
@@ -8677,7 +8733,7 @@ static Program *ps_parse(Arena *a, Str path, Str src)
         if (self->tok.kind == TK_IDENT
             && (ps_is_ident(self, "_Static_assert")
                 || ps_is_ident(self, "static_assert"))
-            && tok_is(&lx_peek(&self->lx, 0), "(")) {
+            && tok_is(PS_TOKP(&self->lx, 0), "(")) {
             ps_adv(self);
             ps_skip_parens(self);
             ps_accept(self, ";");
@@ -8728,11 +8784,13 @@ int parse_errors(Program *p)
     return p ? p->nerr : 1;
 }
 
+#ifndef C6C_STD_C
+/* C 口径不编自测段：宿主 C 不认 test 语法，下面五个辅助函数只被 test 块用。 */
 /* ---- 自测 ---- */
 
 static Program *pp(Arena *a, const char *src)
 {
-    Str s = { (char[:]){ (char *)src, (int)strlen(src) } };
+    Str s = { LXS((char *)src, (int)strlen(src)) };
 
     return parse_program(a, s);
 }
@@ -8749,7 +8807,7 @@ static Func *findf(Program *p, const char *name)
 
 static Sym *finds(Program *p, const char *name)
 {
-    Str s = { (char[:]){ (char *)name, (int)strlen(name) } };
+    Str s = { LXS((char *)name, (int)strlen(name)) };
 
     return prog_find(p, s, 0);
 }
@@ -8757,7 +8815,7 @@ static Sym *finds(Program *p, const char *name)
 static AstDecl *find_decl(AstUnit *u, int kind, const char *name)
 {
     AstDecl *d = u ? u->decls : 0;
-    Str nm = { (char[:]){ (char *)name, (int)strlen(name) } };
+    Str nm = { LXS((char *)name, (int)strlen(name)) };
 
     for (; d; d = d->next)
         if (d->kind == kind && str_eq(d->name, nm))
@@ -9582,3 +9640,5 @@ test "常量折叠 sizeof/_Alignof 与严格别名判定" {
             return err(24, "type_size_of/type_align_of 结果不对");
     }
 }
+
+#endif   /* !C6C_STD_C：自测段与 test 块只在模块口径编 */
