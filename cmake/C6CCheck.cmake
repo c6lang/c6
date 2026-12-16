@@ -150,7 +150,13 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
   COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env}
           "${C6C_BIN}" -I "${C6C_ROOT}" -o "${C6C_STDUB}" ${_C6C_STDUB_SRCS}
-  DEPENDS ${_C6C_STDUB_SRCS}
+  # 依赖比命令行**多一项**：std/core/err.c6 不在上面的编译列表里，却是真输入
+  # ——std/core/mem.c6:36 与 std/os/{fs,walk}.c6 传递 import std.core.err，
+  # c6c 编 stdub 时经 -I 的模块解析真读它（import 闭包实测：stdub 闭包 14 个
+  # 文件、上面只声明 13 个）。c6c 只看得到命令行那批源文件，不声明就不会在
+  # err.c6 变更时重编 stdub。只挂 DEPENDS、不改命令行：产物体逐字节不变
+  # （实测修前后 sha 相同）。c6c99 的清单已核对无此问题（闭包 12 = 声明 12）。
+  DEPENDS ${_C6C_STDUB_SRCS} "${C6C_ROOT}/std/core/err.c6"
   COMMENT "c6c: 用 c6c 编出完整 stdub（c6c/build/stdub，27 类 UB 检查）"
   VERBATIM)
 add_custom_target(stdub ALL DEPENDS "${C6C_STDUB}")
