@@ -320,6 +320,90 @@
 
 要做的：AST 侧已有 `AS_ASM` 节点（`parse.c6` 解析 gcc 扩展 asm 模板 + 约束串 + 输出/输入/clobber 列表），发射侧在 `emitc.c6` 原样透传 `__asm__ __volatile__(...)` 到产物即可（宿主 `cc` 原生支持，不需要我们编码指令）。验收样本就是 `invlpg`、`ltr_clflush` 两条 + `native-only.txt` 里那 5 条内核线汇编（`btc_bitops`、`cmpxchg16b`、`mmio_readasm`、`xadd_btsimm`、`xchg_matching`）——**本批做完，这 7 条应与 native 同值，且 `native-only.txt` 的 asm 行可整段删除**（`tls_atomic` 那条属 `%fs`/TLS，另计）。
 
+### 批次 11 —— 落地记录（2026-12-15，合入 `ce582c6`）
+
+实现口径：**原文逐字节透传 + 拼写归一**，而不是我们自己去编码指令——
+`parse.c6` 已把 `asm`/`__asm__`/`__asm` 语句存成 `AS_ASM.text`（从关键字起的原文），
+`emitc.c6` 把模板串/约束串/操作数表达式/相邻字符串拼接**原样搬进产物**，只把
+`asm`/`volatile` 归一成 `__asm__`/`__volatile__`（产物要过 `cc -std=c99 -pedantic`）；
+**保不住原文的场景退回 `em_todo` 显式失败**（分支保留，没有把失败改成静默）。
+
+我在工人树独立复验（合入前）：
+
+| 判据 | 结果 |
+|---|---|
+| 旧后端同尺（红线） | `103 / 0 / 1` 一字节未动 |
+| 新后端尺子 | `97 / 6 / 1` → **`99 / 4 / 1`**（清掉 `invlpg`、`ltr_clflush`） |
+| C 语料普查 | 发射 `98 → **105**/110`、严格零告警 `74 → **81**` |
+| 套件 | `c99cli 75/0`、`c99ext 25/0`、`-L daily 5/5` |
+| **机器码凭据**（本批唯一可信凭据） | ast 产物 objdump：`0f 01 3f  invlpg (%rdi)`、`0f 01 38  invlpg (%rax)`；字节扫描 `0F 01`+reg=/7 命中 native **1** 处、新产物 **2** 处（语料两个 asm 站点），与 native 同形 |
+
+**为什么必须看机器码**：这两条语料的 asm 结果**不参与 stdout**（`ok=7`/`ok=9` 由别的断言产生），
+只比 stdout+rc 的尺子对「发没发指令」是盲的——这正是旧后端能靠丢弃 asm 蒙过 103 条的同一机理
+（见 `c99-parity-baseline.md` §尺子可信度限定）。所以本批的验收凭据是**指令编码本身**，
+`rc`/stdout 只能算副证。文件级 `asm` 与声明级 `register-asm` 仍在 parse 显式报错（未做）。
+
+### 批次 12（C-A）—— `packed_size`：属性上行 + `AE_ALIGNOF` 发射（3 文件，中）⚠ ast.c6 + parse.c6 + emitc.c6
+
+诊断（sub-039，探针在 `$TMPDIR/root4/`）：**两层，必须同修**——
+
+1. 表层：`__alignof__(struct X)` → `AE_ALIGNOF` 节点（`parse.c6` 的 `ps_alignof_expr`，
+   `_Alignof`/`__alignof__`/`alignof` 三拼写收敛于此），`emitc.c6` 只有 `em_todo` → 显式失败。
+   补发射支且**必须发 `__alignof__` 拼写**（实测 `cc -std=c99 -pedantic` 对 `_Alignof` 报
+   `ISO C99 does not support '_Alignof'`），不许拿 `sizeof` 替代（`align==1` 时算错）。
+2. 里层（被 ①遮住的**静默值错**）：`packed`/`aligned` 只活在 `parse.c6` 的私有 side table
+   （`AttrInfo`/`attr_record`）与语义层 `Type.is_packed` 里，`AstType`/`AstDecl` **没有字段**，
+   于是 `em_struct_decl`/`em_inline_fields`/`em_type_decl`/`em_var_decl` 重建定义时**一条属性都不发**。
+   实测坐实：最小语料 native 打 `5 14 7 5`，新后端产物打 **`8 16 16 8`**，产物里
+   `struct P { char c; int32_t i; };` 无任何 `__attribute__`。
+
+**红线：只上 ① 不上 ② = 把显式失败换成静默值错（危险类），验收必须拿 native 值对拍。**
+落法：`AST_TF_PACKED=256`/`AST_DF_PACKED=512` + 两侧各加 `int align;`（对齐值不进位域）；
+`parse.c6` 在现有 `attr_record` 写入点旁**双写**（side table 保留——语义层 `--parse-dump`/sizeof 折叠/UB 引擎还在用）；
+`emitc.c6` 仅在位真置起时发属性。回归重点：`aligned_string_global`、`elvis_op` 今天绿是靠
+「自然布局恰好一致」，最容易被顺手改坏。验收：尺子 `99/4/1 → 100/3/1`。
+
+### 批次 13（C-B）—— `generic_array_decay` + `ternary_npc`：`_Generic` 落地（3 文件，中-大）⚠ ast.c6 + parse.c6 + emitc.c6
+
+**两条同根因，不许拆批**：`_Generic(...)`（含 `__builtin_choose_expr`）在 `parse.c6` 里被
+**整段 `ps_skip_parens` 跳过**、返回 `AE_UNKNOWN`（注释自陈「AstExprKind 没有此节点」）——
+控制表达式与关联表**根本不进 AST**，所以「数组退化」只是修好 `_Generic` 后暴露的第二层。
+证据：`_Generic(1,int:5)`（无数组）一样 AE_UNKNOWN；而普通三目含数组退化**已经是对的**。
+
+要求：新 `AE_GENERIC` 节点（关联表**复用现成 `AstGenArg`**，别造平行结构）；
+`parse.c6` 替换跳过分支为正经解析；`emitc.c6` 新增 `em_generic_pick` +
+**`em_lvalue_conv`（数组→指针、函数→函数指针、剥顶层限定符）** +
+`em_type_same_generic`（忽略顶层限定符，`int (*)[4]` 与 `int (*)[]` 视为兼容——gcc 自己在
+`_Generic` 里也把它们当兼容），**只发选中支、外壳必须消失**（产物留外壳会被
+`-std=c99 -pedantic` 判 `_Generic` 不支持，这条是给懒实现的红线）。
+`ternary_npc` 另需 C11 6.5.15p6 的三目类型合成：**空指针常量规则必须先判**
+（`(void*)0` 是 npc、`(long*)0` 不是），再是指向不完整数组的补全、`void*` 合成、限定符并集，
+兜底保留「取 b 支」以锁旧行为。顺带更正一条我此前的记录：**`is_constexpr` 那次修复
+只补了发射文本分支（`in_ice` 特判），没补类型推导分支**（`em_expr_type`/`ps_expr_type` 的
+`AE_COND` 都只取 b 支），所以本批要抽 `em_cond_type` 同时供两处。
+验收：尺子 `100/3/1 → 102/1/1`；正控 `is_constexpr` 仍 42、`complex` 仍 3、三目+数组退化 min 用例仍对。
+
+### 批次 14（C-C）—— `cleanup_attr`：声明属性 → 作用域退出调用（3 文件，大）⚠ ast.c6 + parse.c6 + emitc.c6
+
+三层缺口，不是「发射层不认 cleanup」一句话：**解析层故意拦截**（`ps_skip_attrs_ex` 认得
+`cleanup` 但直接 `ps_err`，注释原文「作用域退出调用要发射层补」——**这条线发射层一直没接**）
++ **表示层无槽位**（`AstDecl` 没有 cleanup 字段，`Parser` 只有 `attr_packed/attr_aligned`）
++ **发射层无 lowering**（`EmClean` 只承载 defer 的 `AstStmt*`，`em_var_decl` 没有按变量注册的入口，
+for-init 不建块）。6 处报错覆盖 3 个不同语法位置（块内声明、声明符后、for-init）。
+落法：`AstDecl` 加 `Str cleanup`；`ps_skip_attrs_ex` 加第 4 个出口参数并在 `quiet>0`（试解析探测）
+时**不填**，否则 for-init 那段属性前置探测会被污染；`EmClean` 加 `fn/var/kind`，
+`em_run_cleanups_range` 在 `body==0` 时发 `fn(&var);`（变量名必须用声明时同一写法，
+别用 `em_name_lookup` 反查——同名 shadow 会错）；**for-init 只在真有 cleanup 时合成块**
+（零变化红线：现有 97 条 for 的产物文本不许变）。`return`/`goto` 路径已走 `em_run_cleanups_*`，
+是回归重点（cleanup 与 defer 共用同一个数组与 scope 栈）。
+验收：尺子 `102/1/1 → 103/0/1`；`cleanup_attr` 的 32 行 stdout 与 gcc **逐字节一致**
+（md5 `a7b090a7bb23048e753d819fcd7514ab`）；`c99ext` 的 defer/errdefer 25 条不许动。
+语料未覆盖需补测的两条：cleanup 作用域内 `return`、`goto` 跨 cleanup 作用域。
+
+> **三批合完的账面预期**：`99/4/1 → 103/0/1`，即新后端在可比集上与旧后端**完全齐平**；
+> 叠上 `native-only.txt` 那 5 条 asm 行的回收（批次 11 已具备发射能力，正在实测），
+> 可比集还可能从 103 扩到 108。**这是「可以删旧后端」的核心凭据**。
+
 ### 冲突面小结
 
 | 批次 | 触碰文件 | 与并行任务的冲突 |
