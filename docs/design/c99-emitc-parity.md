@@ -472,7 +472,7 @@ selfhost `c6c2 == c6c3` 逐字节 4,219,096 B。改动只落 3 文件 +134/−8�
 | # | 最小复现 | 源码真值 | 旧后端 | 新后端（本批） | 性质 |
 |---|---|---|---|---|---|
 | 1 | `_Generic(&a, int *: "pi", default: buf)`（`a` 是局部 `int`） | `[pi]` | 一致 | **`[pi]` 变 `[]`**；把 default 换成 `"dd"` 则得 `[dd]` | **红线级**：打补丁前这类是 AE_UNKNOWN → 发射 rc=1 **显式失败**，打完变成 **rc=0 选错支**。正是本文件反复禁止的「只上①不上② = 把显式失败换成静默值错」 |
-| 2 | `__builtin_choose_expr(sizeof(long)==8, 11, 22)`、`__builtin_choose_expr(__builtin_constant_p(x), 11, 22)` | `11` / `22` | **都能过**（11 / 22） | 发射失败 `__builtin_choose_expr with non-constant condition` | 真缺口（旧后端同尺能过 ⇒ 不许进 out-of-scope）；且 `1`/`0`/`3>2`/`2+3==5` 四种条件**都能折**，只缺 `sizeof` 与 `constant_p` 两条折叠 ⇒ 现有诊断文案对 `sizeof(long)==8` 是**错的**（它是常量表达式），属误导型诊断 |
+| 2 | `__builtin_choose_expr(sizeof(long)==8, 11, 22)`、`__builtin_choose_expr(__builtin_constant_p(x), 11, 22)` | `11` / `22` | **都能过**（11 / 22） | 发射失败 `__builtin_choose_expr with non-constant condition` | 真缺口（旧后端同尺能过 ⇒ 不许进 out-of-scope）；且 `1`/`0`/`3>2`/`2+3==5` 四种条件**都能折**，只缺 `sizeof` 与 `constant_p` 两条折叠 ⇒ 现有诊断文案对 `sizeof(long)==8` 是**错的**（它是常量表达式），属误导型诊断。**改动面已核到很窄**：我读了 `em_cexpr_val` 的骨架，它对未知节点一律 `return 0`（=不是常量）而**不会静默折成 0**，`AE_INT/AE_CHAR/AE_BOOL/AE_CAST/AE_UNARY(NEG/POS/NOT/BNOT)/AE_BINARY(算术+移位+位运算+关系)` 都齐 ⇒ 缺陷 2 只差 `AE_SIZEOF`（以及 `__builtin_constant_p` 的显式口径）一条折叠，不是结构性重写 |
 | 3 | `typedef int myint; _Generic(v, myint: "my", int: "int", default: "d")` | **gcc 直接拒绝** | 静默给 `my` | 静默给 `my` | 与旧后端持平（不算退步），但 C11 6.5.1.1p2 是 constraint violation ⇒ 应显式 `em_todo(ambiguous _Generic association)`，别静默挑一支 |
 
 缺陷 1 的**范围很窄**（对照组全对：控制表达式是数组 lvalue、指针变量、struct 值、字符串字面量时都选对支），
