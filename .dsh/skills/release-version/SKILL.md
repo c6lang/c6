@@ -86,6 +86,10 @@ printf '0.6.8\n' > VERSION
 - 文档与测试新增了什么。
 ```
 
+> **段落标题里的破折号必须是 em dash `—`（U+2014）**，不是 `-` 也不是 en dash `–`：
+> CI 的断言是 `grep -q "^## ${_ver} — "`（按字节比），写成别的横线当场红。
+> 日期部分 workflow **不校验格式**，但按约定写发版当天。
+
 ### 3. 本地门禁先绿（推之前，必须）
 
 ```bash
@@ -112,6 +116,23 @@ git commit --allow-empty -m "c6 0.6.8" -m "<发布说明正文>"
 正文会被直接排版成 GitHub Release 的说明，按外面看的读者写，不是给评审看的。
 功能提交仍可用自己的 `feat(...)`/`fix(...)` 主题；**发版说明只看这条 `c6 <版本>`**。
 
+**推之前把 `Check version identity`（ci.yml:405-434）在本地逐字复演一遍**——它是整条链
+最早的红灯，而它红的时候三种包已经打完了（`release` 因 `needs` 被 skip，GitHub 上看不见这版）：
+
+```bash
+_ver=$(tr -d '\n' < VERSION)
+_macro=$(sed -n 's/^#define C6C_VERSION "\(.*\)"$/\1/p' c6c/src/c6c.c6)
+[ "$_ver" = "$_macro" ] && echo "MATCH yes" || echo "MISMATCH: $_ver != $_macro"
+grep -n "^## ${_ver} — " CHANGELOG.md || echo "缺 CHANGELOG 段落"
+_c=$(git log --format='%H%x09%s' HEAD | awk -F'\t' -v want="c6 ${_ver}" '$2==want{print $1;exit}')
+[ -n "$_c" ] && echo "版本提交 $(git rev-parse --short $_c)" || echo "缺主题为 c6 ${_ver} 的提交"
+git log -1 --format='%b' "$_c" | grep -q '[^[:space:]]' && echo "正文非空" || echo "正文为空"
+```
+
+最容易漏的是第三条：**全仓库若没有一条主题正好等于 `c6 <VERSION>` 的提交，`package` 必红**。
+`git log --all --format='%h|%s' | grep -c '|c6 <VERSION>$'` 数一下再走。
+注意它扫的是 `HEAD`，所以这条提交必须**在 tag 上可达**（一般是 tag 顶点）。
+
 ### 5. 打附注 tag 并推送
 
 ```bash
@@ -128,11 +149,19 @@ gh run list --limit 3                                   # 一条 main push、一
 gh run watch <tag-run-id> --interval 20 --exit-status    # 退出码非 0 就是红了
 gh release list --limit 3
 gh release view v0.6.8                                  # 标题应是 "c6 0.6.8"，正文是版本提交正文
-gh release view v0.6.8 --json assets --jq '.assets[].name'   # deb / rpm / tar.gz / SHA256SUMS
+gh release view v0.6.8 --json assets --jq '.assets[].name'
+# 实际应有 **7 个资产**：deb / rpm / tgz 各一份 + 它们各自的 `.sha256` 边车
+# （CPACK_PACKAGE_CHECKSUM=SHA256 会产出并随 packages/* 上传）+ SHA256SUMS。
+# SHA256SUMS 只覆盖 3 个包本体，`sha256sum -c` 时 .sha256 不在内，这是预期不是缺漏。
 ```
 
-三个包（deb / rpm / tgz）+ `SHA256SUMS` 由 `package` job 产出，`release` job 只负责取用、
-排版、追加产物清单。
+产物来源分工：三个包由 `package` job 的 **cpack** 产出（`cmake -S . -B build-pkg` ——
+注意 `build-pkg` 是**构建目录名**不是 target；本地预演包时照 ci.yml 原样配）；
+`SHA256SUMS` 与 Release 的取用、排版、追加产物清单都在 `release` job 里做
+（ci.yml:670 附近现生成）。
+
+`check-install` 目标的安装契约现在是 **15 项**（c6 侧，另有「121 文件 / 59 篇文档」两条计数）；
+`c6c/tests` 里还有一套 `c6c 安装契约` 是 **12 项**——两套口径别混着引用。
 
 ## 常见故障
 
