@@ -129,10 +129,15 @@ pkgconf 校验），改过安装布局时才需要本地跑。
    `make -C build c6c` 输出 `[100%] Built target c6c`、rc=0，冒充者原封不动留下。
    Ninja 会 `Re-checking globbed directories` → 重跑 CMake → 重做，所以**本地用 Ninja
    复演永远看不到这个坑**；要复演 CI 的假绿必须 `-G "Unix Makefiles"`。
-5. **改了 `std/**.c6` 之后 `c6c` 目标不会重编**：`cmake/C6C.cmake:54` 的
-   `C6C_SRCS` 只 `GLOB c6c/src/*.c6`，`cmake/C6CBuild.cmake:23/32` 的 DEPENDS 就来自它。
-   于是所有以 `C6C=$PWD/build/c6c` 为准的门禁与 `--parse-dump` 对拍会「全绿但根本没测到改动」。
-   绕法：`touch c6c/src/c6c.c6`（或 `c6c/src/stdparse.c6`）再构建；只改 mtime 不脏工作树。
+5. **改了 `std/**.c6` 之后 `c6c` 目标不会重编** —— **已在 `ee240a4` 修掉**：宿主 `cc`
+   走文本 include（`c6c/src/c6c.c6:86/95/102/110` 四个桥块再 `#include ../../std/analysis/<x>.c6`），
+   CMake 原先只看得到命令行上那一个源文件；`ee240a4` 把 `std/analysis/*.c6` 整目录 glob 进
+   `DEPENDS`（另补 `objcopy`/`ar` 的 `c6c/lib/rt.c6` 与 `stdub` 的 `std/core/err.c6`），
+   只加依赖不改命令行，产物体逐字节不变。复核闭包的命令：
+   `cc -x c -M c6c/src/c6c.c6 | tr ' \\' '\n\n' | grep '\.c6$' | sort -u`（实测 61 个 .c6）。
+   **换机器/换分支仍要自检一次**：`touch std/analysis/emitc.c6 && cmake --build build --target c6c`
+   应出现 stage 行（`c6c: 用 … 编出自举编译器`）；判据用 **stage 行 + 产物 mtime**，
+   不要找 ninja 的 `no work to do` 文案（这一层外层是 tcc 的 gmake，中文输出里没有那句）。
 6. **`--emit-c` / `--emit-c99` 不带 `-o` 会把 C 源写进被跟踪的 `a.out`** 并删掉 `a.out.fn`
    ——直接覆盖工作树。任何对拍一律显式 `-o $TMPDIR/xxx.c`，跑完 `git status --porcelain` 复核。
 7. **native 运行期崩溃只有 wasm32 作业会露**。`c6c/tests/std-tests.sh:1-2` 逐模块是
@@ -144,6 +149,15 @@ pkgconf 校验），改过安装布局时才需要本地跑。
 8. 取证提示：**c6c 自产的 native ELF 没有节表**（`readelf -S` 报「此文件中没有节」、
    `nm`/`objdump -d` 出不来符号）。要看生成代码得
    `objdump -D -b binary -m i386:x86-64 --adjust-vma=0x400000 <bin>` 整镜像反汇编。
+9. **`C6_EMIT_BACKEND=ast` 对手动调用完全不生效**——只有 `source` 了
+   `c6c/tests/emit-backend.inc` 的脚本才认它。两条路是**不同程序不同旗子**：
+   legacy = `c6c --emit-c`，ast = **`c6c99 --emit-c99 --single-c`**（外加
+   `-I tests/c --c99-runtime=inline`）。铁证（2026-12-16 我实测）：对
+   `c6c/tests/c/trigraph.c`，`C6_EMIT_BACKEND=ast ./build/c6c -I .. --emit-c` 两次调用
+   产物 **sha 相同、1,209,087 字节、严格口径 734 条告警**（这是 legacy 的寄存器转写产物）；
+   而 `./build/c6c99 -I tests/c --c99-runtime=inline --single-c` 出的是
+   **964 字节、严格零告警**。⇒ 验新后端一律用 c6c99 那条；
+   看到 1 MB 级的产物就知道拿错后端了，此时任何「严格绿/新后端绿」的结论都是假的。
    另外 `grep '某个助记符'` 的命中数不能当指令证据（函数名会撞字面），必须看上下文/字节。
 
 ### 4. 提交（主题 `c6 <VERSION>`，正文=Release 说明）

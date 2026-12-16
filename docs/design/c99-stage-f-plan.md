@@ -204,8 +204,15 @@ Ninja 会 re-check glob → 重跑 CMake → 重做，所以**本地 Ninja 永�
 套件：`c99cli` **101/0**（bash 与 dash 双口径同绿；批次 11 之前是 75/0，sub-041 补的 26 条
 防回归断言每条都有「改坏→变红→还原」的反向凭据）、`c99ext` **25/0**、
 `c99suite` **149 通过 / 语言层失败 0 / 超出口径 1（共 150）/ 闸门绿**。
-C 语料普查：**发射 105/110、严格零告警 81**（本轮起点 73/55 → 批次 9 后 95/72 →
-pp/parse 两刀后 98/74 → 批次 11 asm 后 105/81）。
+C 语料普查：**发射 106/110、严格零告警 81**（本轮起点 73/55 → 批次 9 后 95/72 →
+pp/parse 两刀后 98/74 → 批次 11 asm 后 105/81 → C-A 后 106/81）。
+普查口径的唯一权威命令：`gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`（sub-051 已核对
+`c99perf.py:443-447/535-541` 与 `c99-cli.sh:55/134`、`c99-ext.sh:41` 的旗子集与此一致，
+差别只在编译+链接 vs 只编，不影响告警集合）。
+**`-O2` 不能省**：去掉 `-O2` 严格绿是 **82/106**，差额恰好 `sym_sub_const`
+（`-Warray-bounds` 只在优化后出现）。而 `c99-backend.md:36/:82` 那两条命令本来就没有 `-O2`
+——那是 `c99test` 的宿主编译口径与手工三步示例，**不是普查口径，别互相冒充**，
+所以这里不改那两条命令，只把口径差异写死在这里。
 可比集 103（`C6_EMIT_BACKEND=ast`）：**一致 99 / 不一致 4 / 跳过 1**；同尺旧后端 **103/0/1**
 逐字节不变。
 自举两条线都在：`C6_ENABLE_TCC=OFF` 强制重编 stage0（`用 /usr/bin/cc 编出自举编译器`，
@@ -342,7 +349,32 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
    其中 `case 1 ... 5:` 区间是我唯一亲手复现的「旧后端算对、新后端算错值」
    （native/gcc/旧产物 `15` vs 新产物 `1`）→ **批次 15（危险类，排在 C-C 之前）**；
    ② 普查严格口径只有 **81/110**（25 份产物过不了 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror`），
-   根因分类与「哪些够格进登记表」由 sub-051 在盘。
+   根因分类**已盘完（sub-051，2026-12-16，monitor 用真 ast 口径复证）**：
+   A 摞 4 份 = 已知发射失败（`cleanup_attr` 走批次 14、`generic_array_decay`+`ternary_npc` 走批次 13、
+   `tls_atomic` 走批次 16）；B 摞 25 份里 **21 份是语料自己的账**
+   （B1 语料 GNU 拼写 6：`elvis_op`/`global_addr`/`glob_compound_lit`/`kernel_init`/`shift_overflow`/`u128_compound`；
+   B2 语料初始化写法 4；B3 语料语义本身 11：sign-compare/array-bounds/override-init/sizeof-array-argument 等），
+   **只有 4 份带新后端独有告警**：`realworld`（丢 `/* fallthrough */` 注释）、
+   `typeof_qualifier`（typeof 看穿后变量未被引用 → unused-variable）、
+   `u128_union_halves`（匿名聚合成员不穿透 → `%llx` 没补强转）、
+   `c99-semantics`（pp 展开用户宏让 tautological-compare 变可见；判为记账，不修）。
+   **登记表结论：0 条够格进 `c99-out-of-scope.txt`**——不是判据卡住了它们，而是
+   「旧后端同口径也过不了」这条判据在严格口径下**彻底失效**：旧后端产物是寄存器转写
+   （bits.c 实测 1,209,087 B、**728 条告警**、首条恒为 `label 'L9' defined but not used`），
+   **110 份严格绿 0 份**，任何缺口都自动被豁免 ⇒ 判据只能用在**行为尺子**口径上，
+   严格口径的账要记到「语料账」列。净账另有一条：**0 份「语料绿而新后端弄红」**，
+   反向 9 份「语料红 → 新后端绿」（`trigraph` 语料 21 条、新产物 964 B 零告警）。
+   可收的三条留成新批次（见下条）；`c99-out-of-scope.txt` 注释里 ast 红 11 条名单已过期
+   2 条（`packed_size`、`typeof_func` 现 rc=0 且严格绿），等 C-B/C-C 合完刷一次。
+   **由此新排一批「严格口径告警」**（sub-051 给的行号级落点，都不改行为、只改产物文本，
+   所以每条都要重跑 selfhost/fixpoint 逐字节基线）：
+   `em_init_list`(emitc.c6:5378) 给 C 聚合补内层括号（对照 `:5640 em_init_braces_typed` 只给
+   `AT_TUPLE` 补；60–120 行；`override-init` 类涉及真语义重叠，补了会改值，**先别碰**）、
+   `em_var_decl`(:6962) 给只被 typeof/sizeof 引用的静态量补 `(void)x;`（15–40 行，
+   可参照现成的 `:7219 em_param_suppress`）、
+   `em_expr_type`(:1949) 的 AE_MEMBER 分支穿透匿名 struct/union（15–30 行，**红线最低**：
+   具名成员已在补转，实证 `p_named.99.c:25` 有 `(unsigned long long)s->a` 而 `p_anon.99.c:29` 没有）。
+   `realworld` 那条要先定纪律：**注释进不进产物字节**（进就得永久重基线 selfhost）。
 4. **`__thread` 已从前置研究转为可排批次**：批次 **16（E-1）**，`parse.c6` + `emitc.c6` 共
    **16–26 行、运行时 0 行**（三个候选缺因基址注册/初始化落地/链接可见性全部实测排除）。
    旧后端在同一把尺子上**能过**（`tls_atomic` rc=33，摘出豁免后 legacy `104/0/1`）⇒
@@ -357,8 +389,15 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
    `__declspec`/`#pragma pack` 无捕获点、非常量 `aligned(N)` 回落 16 是猜测值、
    20 处丢弃型 `ps_skip_attrs` 吞属性——逐条见 `c99-emitc-parity.md` 批次 12 落地记录。
 6. **构建图与测量环境的三处地基问题**（都会让人「全绿但没测到东西」）：
-   `cmake/C6C.cmake:54` 的 `C6C_SRCS` 不含 `std/**.c6`（sub-050 在修）；
-   CI 用 Makefiles 时自定义命令只比时间戳；`std-tests.sh` 只 `-fsyntax-only` 不跑 test 块。
+   `C6C_SRCS` 不含 `std/analysis/*.c6` —— **已修（2026-12-16，`ee240a4`，sub-050 补丁我复验后合并）**：
+   桥块是宿主 cc 的文本 include（我复核闭包 `cc -x c -M c6c/src/c6c.c6` = **61 个 .c6** =
+   56 个 `c6c/src` + `std/analysis` 的 lex/ast/cfg/pp/parse 5 个），CMake 原先只声明前者；
+   补丁只往 `DEPENDS` 追加（外加 `objcopy`/`ar` 的 `c6c/lib/rt.c6`、`stdub` 的
+   `std/core/err.c6`），命令行一字未改 ⇒ 我实测 `touch std/analysis/emitc.c6` 后 stage 真重跑
+   而 `sha256(c6c/build/c6c)` 不变，再构建一次即收敛。顺带订正我早先的说法：
+   `cmake/C6C.cmake:54` 那条 src glob **本来就有 `CONFIGURE_DEPENDS`**，洞只在 std 侧整目录没进名单。
+   余下两处未修：CI 用 Makefiles 时自定义命令只比时间戳（`/bin/true` 能冒充 c6c）；
+   `std-tests.sh` 只 `-fsyntax-only` 不跑 test 块。
 
 ### 删除前的耦合归零（进行中）
 

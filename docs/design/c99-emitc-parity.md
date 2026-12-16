@@ -334,7 +334,7 @@
 |---|---|
 | 旧后端同尺（红线） | `103 / 0 / 1` 一字节未动 |
 | 新后端尺子 | `97 / 6 / 1` → **`99 / 4 / 1`**（清掉 `invlpg`、`ltr_clflush`） |
-| C 语料普查 | 发射 `98 → **105**/110`、严格零告警 `74 → **81**` |
+| C 语料普查 | 发射 `98 → **106**/110`、严格零告警 `74 → **81**` |
 | 套件 | `c99cli 75/0`、`c99ext 25/0`、`-L daily 5/5` |
 | **机器码凭据**（本批唯一可信凭据） | ast 产物 objdump：`0f 01 3f  invlpg (%rdi)`、`0f 01 38  invlpg (%rax)`；字节扫描 `0F 01`+reg=/7 命中 native **1** 处、新产物 **2** 处（语料两个 asm 站点），与 native 同形 |
 
@@ -428,7 +428,12 @@ selfhost `c6c2 == c6c3` 逐字节 4,219,096 B。改动只落 3 文件 +134/−8�
 7. 附带挖出一个**构建图漏洞**（不在本批可改文件内）：`cmake/C6C.cmake:54` 的 `C6C_SRCS`
    只 GLOB `c6c/src/*.c6`，不含 `std/analysis/*.c6` → 改 std/analysis 后 `c6c` 目标**不会重编**，
    取证会拿到旧二进制（本批工人第一次跑 dump 全 0 就是这个原因，不是镜像失效）。
-   现绕法是 `touch c6c/src/c6c.c6`，属人肉依赖；已另派 sub-050 修依赖图（要求产物体逐字节不变）。
+   现绕法是 `touch c6c/src/c6c.c6`，属人肉依赖；**已修（2026-12-16，`ee240a4`）**：
+   sub-050 的补丁把 `std/analysis/*.c6` 整目录 glob 进 `DEPENDS`（另补 `objcopy`/`ar`
+   的 `c6c/lib/rt.c6` 与 `stdub` 的 `std/core/err.c6`），命令行未动、产物体逐字节不变；
+   monitor 复验凭据：`cc -x c -M c6c/src/c6c.c6` 闭包 61 个 .c6（56+5）、touch emitc.c6
+   后 stage 真重跑且 sha 不变、二次构建收敛、touch err.c6 后 stdub 真重编。
+   从此「改 std/analysis 必须 touch 桥块」的人肉纪律退役。
 
 ### 批次 13（C-B）—— `generic_array_decay` + `ternary_npc`：`_Generic` 落地（3 文件，中-大）⚠ ast.c6 + parse.c6 + emitc.c6
 
