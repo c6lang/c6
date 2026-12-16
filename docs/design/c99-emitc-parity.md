@@ -605,6 +605,13 @@ static」，而是 parse 期就 2 条错、rc=1 无产物；真补时若只加 f
 
 ## 出口盘点：91 处 `em_todo` 与后续批次 N1–N9（2026-12-15，sub-046 只读普查，monitor 复核）
 
+> **⚠ 2026-12-16 本节的条数已过期：实测是 95 处调用点（`grep -c 'em_todo(' std/analysis/emitc.c6` = 96，
+> 含 `:709` 定义）。91→95 不是行号漂，是**条数**漂：C-B（`2ff5ccf`）给 emitc 净增 4 处
+> （`_Generic has no matching association`、`ambiguous _Generic association`、
+> `__builtin_choose_expr condition not foldable`、`_Generic controlling type unknown`）。
+> 下面 §行号 一律按「函数名 + 可 grep 锚点串」用，别抄裸行号。
+> 复核与三批切分见本节末尾「### N1 复核（2026-12-16，sub-056 之前的只读盘点 sub-058）」。
+
 全仓 `em_todo(self, …)` 调用点 **91 处**（`grep -c em_todo` = 96 行里 1 处是函数定义、4 处是注释）。
 用 161 个语料文件普查 + 26 个 C 探针 + 41 个 c6 探针逐条定位，分类：
 
@@ -703,6 +710,44 @@ C 语料普查 **发射 108/110、严格 83/110**（工人自报 82，我逐份�
 - **语料要进哪条线**：`c99-diff.sh` 只遍历 `c6c/tests/c/*.c`（纯 C 语料），而区间 case 这些构造是
   **`.c6`**，进不了那把尺子 ⇒ 必须落进 c6 语料线（`c6c/tests/c99/*.c6`，由 `c99test` 消费）
   才算真门禁。排产时与「补语料工单」并做，别默认加了 `.c` 就完事。
+
+### N1 复核（2026-12-16，sub-058 只读盘点；monitor 对我树 spot-check 全命中）
+
+sub-058 那一单没写仓库任何文件（交付就是报告本身），四条关键实测我逐条在自己树上复验过：
+
+| 结论 | 我的复验命令与结果 |
+|---|---||
+| 调用点 **95** 处（91 是 C-B 之前的数） | `grep -c 'em_todo(' std/analysis/emitc.c6` → **96**（95 调用 + `:709` 定义）；`git show 2ff5ccf -- std/analysis/emitc.c6 \| grep '^+.*em_todo('` 抓到那 4 条净增 |
+| **列号是白拿的，`lex.c6` 零改动** | `std/analysis/lex.c6:95 int col; /* 1 起 */`、`:246 self->col = 1`、`:248 self->col++`；`std/analysis/ast.c6` 有 30 处 `col`（`set_pos` 逐个抄）；`std/analysis/parse.c6:3356 set_pos(&self->b, self->tok.line, self->tok.col);` |
+| `self->line` 那 **4 处不是源行号**，是**输出缓冲游标** | `grep -n 'em_todo(self,.*self->line'` → 4；`struct EmitC` 的 `line/col` 由 `em_ch()` 每吐一个 `\n` 自增。sub-058 的反证很硬：往引用方文件顶部插 10 个空行（源行号全体 +10、代码一字未改），诊断仍是 `module symbol name pool @ 1274/1275/1276` **纹丝不动** |
+| 另有 1 处硬编码 0 | `:6347 em_todo(self, "AE_TUPLE_LIT without tuple type", 0);` |
+| `pp_locate` 这条翻译通路**现成且已在用** | `examples/c6c99.c6:871 if (pp && pp_locate(pp, line, col, &loc) && loc.line > 0)` |
+
+**比「缺 file」更硬的一条新发现（务必别让它在排期里丢掉）**：
+`->line` 本身是**预处理后的缓冲坐标**，不是源文件行号——语料里只要出现 `#include`/块注释等
+指令，行号就整体错位。sub-058 的受控实验（同一 `await` 构造，真行号 → 打印值）：
+块注释+引号 include **−6**、块注释+系统头 **−6**、20 行块注释+引号头 **+20**、
+只有指令无注释 **0**、无指令（含注释）**0**；真实语料量化（`std/**` + `examples/*` 共
+**219 条 TODO / 30 个文件**）：`AE_AWAIT` 行号命中 **3/40（7%）**、`async function` **2/28**。
+⇒ **N1 的正确形状是三段，不是「给 em_todo 加个参数」就完事**：
+
+1. **N1-a**（只 `std/analysis/emitc.c6`，≈110 行）：签名加 col、输出 `@ <path>:<line>:<col>`
+   （`em_path()` 现成），并把 §2 那 5 处「手上没节点」的站点穿线（`em_qual_ref` 已有 `e` 零成本；
+   最贵的是 `em_ref_sym`→`em_ref_type_name`→`em_iface_name` 这条 3 签名 / ~12 调用点的链）。
+2. **N1-b**（只 `examples/c6c99.c6`，≈40–60 行）：`report_todos()` 走该 unit 的 `PpResult` +
+   `pp_locate` → 打 `<file>:<line>:<col>: error: 未支持构造: …`，与 `report_parse_errors` 同格式。
+   **N1-b 不是可选项**：只做 N1-a 的话，带 file 了但**行号仍有 93% 是错的**。
+3. **N1-c**（只 `c6c/tests/c99-ext.sh` ≈30 行 + 刷文档里 `grep -o 'TODO emitc: [^@]*@ [0-9]*'`
+   那三处探针口径）：钉住「含块注释 + 引号 include 的语料触发 `AE_AWAIT`，stderr 的
+   `file:line` 必须等于真行号」这条回归。
+   依赖顺序 **a → b → c**；与在跑的 sub-056 同文件（emitc.c6），**必须排在它之后重取行号**。
+
+三条待补测（sub-058 自己标了「未证实」，别当已知）：
+① `self->file` 在全部 95 处是否都非空（`em_path()` 空则打 `?`；判据：全量跑 `std/**`+`examples/*`
+的 `--emit-c99`，`grep '未支持构造.*@ ?'` 期望 0 命中）；
+② `em_iface_name` 10 个调用点里余下 4 个是否都有节点可传；
+③ 改 marker 文本对 110 条 C 语料的严格编译口径（`gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror`）
+有无影响——它只在失败路径发 TODO，理论零风险，但没人跑全量证过。
 
 ### 后续批次（按「删旧后端的最小必要集」排序）
 
