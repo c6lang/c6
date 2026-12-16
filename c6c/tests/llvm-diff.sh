@@ -93,7 +93,7 @@ if [ "$skip" -ne 0 ]; then
     # `llvm-only.txt` 里登记的是"LLVM 后端暂时不跑"的用例。以前这里直接写
     # `skip=$((skip+1))` 但 skip 从没初始化——`set -u` 下只要那份清单非空，
     # 脚本就在第一条上以 "skip: unbound variable" 死掉。
-    echo "c6c: LLVM 后端跳过 $skip 条（tests/c/llvm-only.txt）"
+    echo "c6c: LLVM 后端跳过 $skip 条（语料内 /* compile-only */ 标记；tests/c/llvm-only.txt 当前无生效行）"
 fi
 if [ "$bad" -ne 0 ]; then
     echo "c6c: 不一致项：$badlist"
