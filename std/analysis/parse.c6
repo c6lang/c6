@@ -1520,6 +1520,43 @@ static void ps_err(Parser *self, const char *msg)
     }
 }
 
+/* 批次 F-0（止血）：`foreach` 的可迭代对象走的是不是迭代器协议。口径照
+ * native（c6c/src/parse_gen.c6：切片/数组是一条路，聚合类型或指向聚合的
+ * 指针才是 has()/next() 迭代器）。类型算不出来（TY_UNKNOWN）时一律答「不是」
+ * ——宁可不报，也不给合法写法凭空添错。 */
+static int ps_iter_is_iterator(Parser *self, AstExpr *iter)
+{
+    Type *t = 0;
+    Type *el = 0;
+
+    if (!self || !iter)
+        return 0;
+    t = ps_expr_type(self->prog, iter);
+    if (!t || t->kind == TY_UNKNOWN || t->kind == TY_SLICE
+        || t->kind == TY_ARRAY)
+        return 0;
+    if (t->kind == TY_STRUCT || t->kind == TY_UNION)
+        return 1;
+    if (t->kind != TY_PTR || !t->elem)
+        return 0;
+    el = t->elem;
+    return el->kind == TY_STRUCT || el->kind == TY_UNION;
+}
+
+/* 批次 F-0（止血）：c6 语料判定。native 按源文件后缀分语言口径
+ * （c6c/src/parse_gc.c6:976 `c6_src_ext`：`.c6`/`.c6i` 算 c6，`.c`/`.h` 算 C），
+ * 新前端只有「本 unit 的文件名」这一个来源，故同样按后缀判。
+ * 必须分口径的原因：纯 C 语料（c6c/tests/c/*.c）里满是不带初值的声明，
+ * 一视同仁就是把 103 条已过尺子的用例全打红。 */
+static int ps_is_c6_src(Parser *self)
+{
+    Str p = self->unit ? self->unit->path : self->b.file;
+    const char *d = p.s.data;
+    int n = p.s.len;
+
+    return n >= 3 && d && d[n - 3] == '.' && d[n - 2] == 'c' && d[n - 1] == '6';
+}
+
 /* token 在源码里的起止偏移（token 的 text 就是源码切片） */
 static int ps_tok_start(Parser *self)
 {
@@ -1591,6 +1628,44 @@ static int ps_expect_kw(Parser *self, int kw)
 static int ps_is_ident(Parser *self, const char *z)
 {
     return self->tok.kind == TK_IDENT && str_is(self->tok.text, z);
+}
+
+/* 批次 F-0（止血）：c6 里「声明就得初始化」（native 的
+ * c6c/src/parse_init.c6:1652 块作用域 / c6c/src/parse_data.c6:614 文件作用域，
+ * 两处文案相同）。读一个没写过初值的变量一定是 bug，旧前端却在 parse 期
+ * 放行、把未初始化变量原样发进产物（rc=0 照写），这里恢复那条诊断。
+ * 豁免口径照 native：static/extern（数据段本来就是 0）、函数类型（原型与
+ * 定义）、无声明符的裸类型定义、泛型模板体、长度未折出的数组（VLA）。 */
+static void ps_err_noinit(Parser *self, Str name)
+{
+    Str head = ps_str_join(self, S("variable '"), name);
+    Str msg = ps_str_join(self, head, S("' must be initialized"));
+
+    ps_err(self, msg.s.data);
+}
+
+static int ps_decl_needs_init(Parser *self, Str name, AstType *type, int flags,
+                              int static_seen, AstExpr *init)
+{
+    if (!self || !ps_is_c6_src(self))
+        return 0;
+    if (name.s.len <= 0 || !name.s.data)
+        return 0;                 /* `struct S { ... };` 这种只有类型定义 */
+    if (init)
+        return 0;
+    if (flags & (AST_DF_STATIC | AST_DF_EXTERN))
+        return 0;
+    if (static_seen)
+        return 0;
+    if (self->gparams)
+        return 0;                 /* 泛型模板体：native 的 PA_TMPL_BODY */
+    if (!type || type->kind == AT_FUNC)
+        return 0;
+    if (type->kind == AT_ARRAY && !type->has_len)
+        return 0;                 /* VLA / 不完整数组：native 的 !d->vla */
+    if (ps_at(self, "{"))
+        return 0;                 /* `T x{ ... }` 也算有初值 */
+    return 1;
 }
 
 /* 当前是 '{'：跳过配对的 '}'（含嵌套） */
@@ -7563,6 +7638,8 @@ static AstStmt *ps_decl_stmt(Parser *self)
             type = base;
         if (ps_accept(self, "="))
             init = ps_init(self);
+        if (ps_decl_needs_init(self, name, type, sflags, is_static, init))
+            ps_err_noinit(self, name);
         if (ps_at_kw(self, KW_CATCH)) {
             ps_adv(self);
             if (self->tok.kind == TK_IDENT)
@@ -8035,6 +8112,12 @@ static AstStmt *ps_stmt(Parser *self)
         if (self->tok.kind == TK_IDENT || self->tok.kind == TK_KEYWORD) {
             name = self->tok.text;
             ps_adv(self);
+        } else {
+            /* 批次 F-0（止血）：`goto *ptr` 这类非标识符形态以前悄悄留一个
+             * 空 name —— 发射层把空名渲染成 `_`，产物里就是未定义标号
+             * `goto _;`，rc=0 零诊断出门。照本文件既有写法记 parse error
+             * （`ps_err` 自己带 token 的行列，见 emitc 的 AS_GOTO 兜底）。 */
+            ps_err(self, "expected a label name after 'goto'");
         }
         ps_accept(self, ";");
         set_pos(&self->b, l, c);
@@ -8182,6 +8265,14 @@ static AstStmt *ps_stmt(Parser *self)
                 ps_adv(self);
             }
             hi = ps_cond(self);
+        }
+        if (two && !is_range && ps_iter_is_iterator(self, iter)) {
+            /* 批次 F-0（止血）：两个绑定是「下标 + 值」的写法，只有区间和
+             * 数组/切片支持；迭代器协议每步只产出一个值。以前这里静默放行，
+             * 用户级诊断被降级成发射层的 `AS_FOREACH (iterator unsupported)`。
+             * 文案照 native 路径（c6c/src/parse_gen.c6 的 two-binder 分支）。 */
+            ps_err(self, "an iterator yields only a value: write "
+                         "'foreach (T v = it) { ... }'");
         }
         ps_expect(self, ")");
         body = ps_block(self);
@@ -8881,6 +8972,9 @@ static void ps_toplevel_after_base(Parser *self, AstType *base, int is_static,
 
             if (ps_accept(self, "="))
                 init = ps_init(self);
+            if (ps_decl_needs_init(self, name, type, spec_flags, is_static,
+                                   init))
+                ps_err_noinit(self, name);
             set_pos(&self->b, dl, dc);
             d = d_var(&self->b, name, type, init);
             if (d) {

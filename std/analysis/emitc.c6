@@ -5038,6 +5038,141 @@ static void em_iface_conv_expr(EmitC *self, AstDecl *iface, AstExpr *src,
     em_str(self, " }");
 }
 
+/* ---- 批次 F-0（止血）：函数字面量 → 普通 C 函数指针 ---- */
+
+/* 目标类型是不是「普通 C 函数指针」（AT_PTR -> AT_FUNC，或退化后的 AT_FUNC）。
+ * closure 类型（含 typedef 到的 closure）不算：那条路有自己的包装/直存语义，
+ * 产物是对的。 */
+static int em_plain_fnptr(EmitC *self, AstType *t)
+{
+    AstType *r = 0;
+    AstType *el = 0;
+
+    if (!self || !t)
+        return 0;
+    if (em_closure_resolve(self, t))
+        return 0;
+    r = em_resolve_td(self, t);
+    if (!r)
+        return 0;
+    if (r->kind == AT_CLOSURE)
+        return 0;
+    if (r->kind == AT_FUNC)
+        return 1;
+    if (r->kind != AT_PTR || !r->elem)
+        return 0;
+    if (em_closure_resolve(self, r->elem))
+        return 0;
+    el = em_resolve_td(self, r->elem);
+    return el && el->kind == AT_FUNC;
+}
+
+/* 右值是不是函数字面量（最多剥掉一层强转）。 */
+static int em_rval_is_fnlit(AstExpr *e)
+{
+    if (!e)
+        return 0;
+    if (e->kind == AE_FN_LIT)
+        return 1;
+    if (e->kind == AE_CAST)
+        return em_rval_is_fnlit(e->a);
+    return 0;
+}
+
+/* 命中判定 + 记一笔未支持构造（不发占位）。 */
+static int em_fnlit_plain_hit(EmitC *self, AstType *dst, AstExpr *src, int line)
+{
+    if (!self || !dst || !src)
+        return 0;
+    if (!em_rval_is_fnlit(src))
+        return 0;
+    if (!em_plain_fnptr(self, dst))
+        return 0;
+    em_todo(self, "closure assigned to plain function pointer (ABI not wired)",
+            line > 0 ? line : src->line);
+    return 1;
+}
+
+/* 函数字面量发出来的是 `c6_clos_new` 返回的**环境对象地址**（首字才是 code
+ * 指针），不是可调用地址；跳板 `c6_fnwrap_N` 在产物里只有定义、0 次调用 ——
+ * 这条 ABI 根本没接通。以前这样发出去的产物宿主 cc 编得过、一调就段错误
+ * （实测 rc=139，native 与旧后端都对）。接通跳板是批次 F-1 的活；批次 F-0
+ * 先让每条这样的路显式 em_todo（nerr++ ⇒ emitc_finish 返回 -2 ⇒ CLI 报
+ * 「有 N 处未支持构造」且不落盘）。返回 1 = 已接管，调用方直接 return。 */
+static int em_fnlit_to_plain_fnptr(EmitC *self, AstType *dst, AstExpr *src,
+                                   int line)
+{
+    if (!em_fnlit_plain_hit(self, dst, src, line))
+        return 0;
+    em_str(self, " 0");
+    return 1;
+}
+
+/* 花括号初始化表（`struct C b = { lit };`、`(struct C){ lit }`、数组元素）
+ * 里逐成员查同一条没接通的 ABI：成员（元素）类型是普通 C 函数指针、对位
+ * 实参是函数字面量 ⇒ 记未支持构造。发射形状不动（产物反正不落盘）。 */
+static int em_scan_fnlit_init(EmitC *self, AstType *t, AstExpr *list, int line)
+{
+    AstType *r = 0;
+    AstField *flds = 0;
+    AstField *f = 0;
+    AstExpr *a = 0;
+    int hit = 0;
+
+    if (!self || !t || !list || !list->args)
+        return 0;
+    r = em_resolve_td(self, t);
+    if (!r)
+        return 0;
+    if (r->kind == AT_ARRAY) {
+        for (a = list->args; a; a = a->next) {
+            if (a->kind == AE_INIT_LIST || a->kind == AE_COMPOUND_LIT) {
+                if (em_scan_fnlit_init(self, r->elem, a, line))
+                    hit = 1;
+            } else if (em_fnlit_plain_hit(self, r->elem, a, line)) {
+                hit = 1;
+            }
+        }
+        return hit;
+    }
+    if (r->kind != AT_STRUCT && r->kind != AT_UNION) {
+        /* c6 惯用写法（grammar §3.7）里 tag 名本身就是类型名：`struct Box b`
+         * 的类型节点是 AT_NAMED、自己没有成员表，回到登记的聚合定义取 fields。 */
+        AstDecl *td = 0;
+
+        if (r->kind != AT_NAMED)
+            return 0;
+        td = em_struct_find(self, r->name);
+        if (!td || (td->kind != AD_STRUCT && td->kind != AD_UNION))
+            return 0;
+        flds = td->fields;
+    } else {
+        flds = r->fields;
+    }
+    f = flds;
+    for (a = list->args; a; a = a->next) {
+        if (a->kind == AE_DESIGNATED) {
+            AstField *g = 0;
+
+            for (g = flds; g; g = g->next)
+                if (em_str_eq(g->name, a->name))
+                    break;
+            if (g && em_fnlit_plain_hit(self, g->type, a->a, line))
+                hit = 1;
+            continue;
+        }
+        if (a->kind == AE_INIT_LIST || a->kind == AE_COMPOUND_LIT) {
+            if (f && em_scan_fnlit_init(self, f->type, a, line))
+                hit = 1;
+        } else if (f && em_fnlit_plain_hit(self, f->type, a, line)) {
+            hit = 1;
+        }
+        if (f)
+            f = f->next;
+    }
+    return hit;
+}
+
 static void em_closure_wrap_expr(EmitC *self, AstType *dst, AstExpr *src,
                                  int line)
 {
@@ -5088,6 +5223,9 @@ static void em_return_value(EmitC *self, AstType *ret, AstExpr *e)
             em_closure_wrap_expr(self, ret, e, e->line);
             return;
         }
+        /* 批次 F-0（止血）：返回类型是普通 C 函数指针、返回的是函数字面量 */
+        if (em_fnlit_to_plain_fnptr(self, ret, e, e->line))
+            return;
         if (ret->kind == AT_TUPLE && e->kind == AE_INIT_LIST) {
             em_tuple_compound(self, ret, e->args);
             return;
@@ -6077,6 +6215,32 @@ static void em_init_list(EmitC *self, AstExpr *args)
 }
 
 /* 传参：若形参是切片、实参是数组名，退化为切片字面量 { arr, N } */
+/* 批次 F-0（止血）：本 TU 拿不到形参信息的被调 —— 声明在没被解析的头里的
+ * C 函数（`qsort(a, n, s, int (const void *x, const void *y){...})`）或经普通
+ * C 函数指针变量的调用。实参位置上的函数字面量发出去是 closure env 对象
+ * 地址，被调方按 C99 函数指针一调就段错误，而这条路没有任何类型可以对。
+ * 闭包类型的被调（`closure ... g; g(lit)`）不在此列：env 对象正是它要的。 */
+static void em_fnlit_unprototyped_args(EmitC *self, AstExpr *cf, AstExpr *args)
+{
+    AstType *t = 0;
+    AstType *r = 0;
+    AstExpr *a = 0;
+
+    if (!self || !cf || !args)
+        return;
+    t = em_expr_type(self, cf);
+    if (t) {
+        r = em_resolve_td(self, t);
+        if (!r || !em_plain_fnptr(self, t))
+            return;
+    }
+    for (a = args; a; a = a->next)
+        if (a->kind == AE_FN_LIT)
+            em_todo(self,
+                    "closure assigned to plain function pointer (ABI not wired)",
+                    a->line > 0 ? a->line : cf->line);
+}
+
 static void em_call_arg(EmitC *self, AstExpr *arg, AstParam *param)
 {
     if (param && param->type) {
@@ -6091,6 +6255,11 @@ static void em_call_arg(EmitC *self, AstExpr *arg, AstParam *param)
             em_closure_wrap_expr(self, param->type, arg, arg->line);
             return;
         }
+        /* 批次 F-0（止血）：形参是普通 C 函数指针、实参是函数字面量
+         * （`qsort(a, n, sizeof(int), int cmp(...){...})`、`apply(lit, 10)`）——
+         * 传过去的是 closure env 对象地址，被调方按函数指针调 ⇒ 段错误。 */
+        if (em_fnlit_to_plain_fnptr(self, param->type, arg, arg->line))
+            return;
     }
     if (param && param->type && param->type->kind == AT_SLICE) {
         i64 an = -1;
@@ -6892,6 +7061,9 @@ static void em_expr(EmitC *self, AstExpr *e)
         }
         if (e->a && e->a->kind == AE_IDENT) {
             AstParam *pp = em_func_params(self, e->a->name);
+
+            if (!pp)
+                em_fnlit_unprototyped_args(self, e->a, e->args);
             em_args_typed(self, e->args, pp);
         } else {
             em_args(self, e->args);
@@ -6959,6 +7131,11 @@ static void em_expr(EmitC *self, AstExpr *e)
                 em_closure_wrap_expr(self, lt, e->b, e->line);
                 return;
             }
+            /* 批次 F-0（止血）：左边是普通 C 函数指针（含结构体成员
+             * `b.op = int (int x){...};`），右边是函数字面量 —— 同一条没接通
+             * 的 ABI，赋值后调用必段错误。 */
+            if (em_fnlit_to_plain_fnptr(self, lt, e->b, e->line))
+                return;
         }
         if (lt && lt->kind == AT_TUPLE && e->b && e->b->kind == AE_INIT_LIST) {
             em_tuple_compound(self, lt, e->b->args);
@@ -7030,6 +7207,10 @@ static void em_expr(EmitC *self, AstExpr *e)
                 em_closure_wrap_expr(self, e->type, e->a, e->line);
                 return;
             }
+            /* 批次 F-0（止血）：`(int (*)(int))int (int x){...}` —— 强转成普通
+             * 函数指针同样拿到的是 closure env 对象地址。只记账，形状照发
+             * （nerr>0 已经保证不落盘）。 */
+            (void)em_fnlit_plain_hit(self, e->type, e->a, e->line);
         }
         em_ch(self, '(');
         em_type_name(self, e->type);
@@ -7112,6 +7293,9 @@ static void em_expr(EmitC *self, AstExpr *e)
         return;
     }
     case AE_COMPOUND_LIT:
+        /* 批次 F-0（止血）：`(struct Box){ int (int x){...} }` 里成员是普通
+         * 函数指针、初值是函数字面量 —— 同一条没接通的 ABI，只记账。 */
+        (void)em_scan_fnlit_init(self, e->type, e, e->line);
         em_ch(self, '(');
         em_type_name(self, e->type);
         em_ch(self, ')');
@@ -7740,11 +7924,17 @@ static void em_var_decl(EmitC *self, AstDecl *d)
             em_iface_conv_expr(self, ifc, d->init, d->line);
         else if (cct && em_expr_is_fnval(self, d->init))
             em_closure_wrap_expr(self, d->type, d->init, d->line);
-        else if (d->type && d->type->kind == AT_TUPLE
+        else if (em_fnlit_to_plain_fnptr(self, d->type, d->init, d->line)) {
+            /* 批次 F-0（止血）：`int (*cb)(int) = int (int x) { ... };` —— 目标
+             * 是普通 C 函数指针，发出去的是 closure env 对象地址，调它必段错误。 */
+        } else if (d->type && d->type->kind == AT_TUPLE
             && d->init->kind == AE_INIT_LIST)
             em_init_braces_typed(self, d->init->args, d->type);
-        else
+        else {
+            /* 花括号里的成员/元素同样查一遍（`struct Box b = { lit };`） */
+            (void)em_scan_fnlit_init(self, d->type, d->init, d->line);
             em_expr(self, d->init);
+        }
     }
     if (self->in_function)
         em_name_add(self, d->name, d->type);
@@ -9664,6 +9854,16 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
     case AS_GOTO: {
         int depth = 0;
 
+        if (s->name.s.len <= 0 || !s->name.s.data) {
+            /* 批次 F-0（止血）：空标号名一律不许发成 `_`（那是未定义标号，
+             * 产物编不过、却能以 rc=0 出门）。parse 侧对 `goto *ptr` 已经
+             * 报错，这里是发射层的兜底：走 em_todo，nerr++ ⇒ emitc_finish
+             * 返回 -2 ⇒ CLI 报「有 N 处未支持构造」且不落盘。 */
+            em_indent(self);
+            em_todo(self, "AS_GOTO (no label name)", s->line);
+            em_str(self, ";\n");
+            return;
+        }
         if (em_goto_target_depth(self, s->name, &depth))
             em_run_cleanups_goto(self, depth);
         em_indent(self);
