@@ -174,25 +174,47 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
 | `docs(c99): 四把尺子的同刻基线复测` | `c99-parity-baseline.md`；查明 A/B/C 三组合数字本就相同、旧文档差值是相对路径假差 | 行为不符两语料均为 **0**；产物 `R(`/`FR[`/`D[`/`__asm__` 命中 0/0/0/0 |
 | `fix(analysis): 解析层补齐 C 语料缺口` | 区间/嵌套指定初始化、`va_arg`、`_Complex`/`__int128`、函数 typedef 声明符、`int (*p)[4]`、`[const 4]`、三字符组、`__builtin_offsetof` 带下标等 | C 语料发射 **73→94/110**、严格零告警 **55→70**、可比集行为一致 **73→91/103** |
 
-### 当前门禁状态（合入 pp 第三刀 + parse 第四刀 + 显式发射三项清理之后，monitor 在自己树实测）
+### 当前门禁状态（合入批次 11 用户 asm + 101 条 CLI 断言之后，monitor 在自己树实测，2026-12-15）
 
-**下面每个数都是在同一棵已合并树上、按 CI 的调用方式（`dash`，即 `./tests/c99-diff.sh`）跑的。**
+**下面每个数都是在同一棵已合并树上、按 CI 的调用方式（`dash`，即 `sh ./tests/c99-diff.sh`）跑的。**
 
 `build rc=0`（先 `rm -f c6c/build/c6c` 强制重编，避开 ON/OFF 共用产物的假绿，见 §事故记录 3）、
-`-L daily` **5/5**、`std-ub`/`ubcheck`/`c6c-lint` **3/3**、**`-L c6c -LE perf` 7/7 全绿**、
+`-L daily` **5/5**、`std-ub`/`ubcheck`/`c6c-lint` **3/3**、**`-L c6c -LE perf` 7/7**（合入 101 条
+断言后由 job-6 复跑一次仍 7/7）、
 `aux` **4/4**（`-L regression -LE aux` 在批次 9 之前为 114/114，之后未完整复跑，重验排在
 sub-037 的双树复核里）；`c99perf` PASS（`size_ratio ≤4.03`、`run_ratio ≤0.33`，阈值文件未动）。
-套件：`c99cli` **75/0**、`c99ext` **25/0**、`c99suite` **149 通过 / 语言层失败 0 / 超出口径 1（共 150）/ 闸门绿**。
-C 语料普查：**发射 98/110、严格零告警 74**（本轮起点 73/55 → 批次 9 后 95/72 → 现在 98/74）。
-可比集 103（`C6_EMIT_BACKEND=ast`）：**一致 97 / 不一致 6 / 跳过 1**；同尺旧后端 **103/0/1** 逐字节不变。
+套件：`c99cli` **101/0**（bash 与 dash 双口径同绿；批次 11 之前是 75/0，sub-041 补的 26 条
+防回归断言每条都有「改坏→变红→还原」的反向凭据）、`c99ext` **25/0**、
+`c99suite` **149 通过 / 语言层失败 0 / 超出口径 1（共 150）/ 闸门绿**。
+C 语料普查：**发射 105/110、严格零告警 81**（本轮起点 73/55 → 批次 9 后 95/72 →
+pp/parse 两刀后 98/74 → 批次 11 asm 后 105/81）。
+可比集 103（`C6_EMIT_BACKEND=ast`）：**一致 99 / 不一致 4 / 跳过 1**；同尺旧后端 **103/0/1**
+逐字节不变。
 自举两条线都在：`C6_ENABLE_TCC=OFF` 强制重编 stage0（`用 /usr/bin/cc 编出自举编译器`，
-产物 1,617,552 B，`nm -u` 无 libtcc、`ldd` 无 tcc），该二进制 `--pp-dump`/`--parse-dump`
-真进程内（`execve=1`、`clone/fork/vfork=0`；`--parse-dump std/analysis/parse.c6` 输出 5,988 行）；
+产物 1,617,552 B，`nm -u` 无 libtcc、`ldd` 无 tcc）；
 `--target selfhost` → **`c6c2 == c6c3` 逐字节相同**（4,218,152 B）。
 
-**余 6 条不一致全部是显式发射失败**（会报错，不会给错答案）：`cleanup_attr`、
-`generic_array_decay`、`invlpg`、`ltr_clflush`、`packed_size`、`ternary_npc`
-（本轮清掉了 `typeof_func`、`typeof_qualifier`、`glob_addr_paren` 三条）。
+**双树账（sub-037，2026-12-15）**：无 tcc 那棵树（B 树）`-L c6c -LE perf` **99/99** 全绿、
+selfhost 逐字节相同；ON 树（A 树）`-L regression -LE aux` **114/114**、`aux` 4/4、
+`wasmcheck` **15/0**、`check-install` 通过。**两条口径更正**：
+① `c6-selfhost-kernelvmlinux` 在无 tcc 树上是**绿-by-SKIP**（缺输入即 skip 且 rc=0），
+**不得计入「通过数」**；② `-L daily` **只在 ON 树注册**（`cmake/C6Testing.cmake:136` 的
+`if(BUILD_TESTING AND C6_ENABLE_TCC)`，默认 configure 是 OFF），B 树跑 `-L daily` 是
+**0 条命中**而不是 5/5——写「5/5」时必须同时说明用的是 `build-tcc`。
+
+**四把取证脚手架的位置已核准**：`--lex-dump`/`--ast-dump`/`--pp-dump`/`--parse-dump`
+**四个入口在 `c6c` 本体（`c6c/src/c6c.c6:96` 起的桥块），不在 `c6c99`**。之前记的「dump 输出
+0 行」是调用错二进制所致，**不是回归**。带 `-I .` 从仓库根实测 `std/analysis/parse.c6`：
+lex **62,452** / ast **10,736** / pp **9,533** / parse **5,988** 行——B1 四桥全部健在
+（摘除排在切默认之后）。
+
+**余 4 条不一致全部是显式发射失败**（会报错，不会给错答案）：`cleanup_attr`、
+`generic_array_decay`、`packed_size`、`ternary_npc`——分别对应批次 C-C / C-B×2 / C-A，
+规格见 `c99-emitc-parity.md`；批次 11 已把 `invlpg`/`ltr_clflush` 从这张表摘掉。
+**但「4 条显式失败」不等于新后端安全**：sub-046 的出口盘点实测出一条**静默值错**——
+`case 1 ... 5:` 在 native/gcc/旧后端产物上都是 `ok=15`，新后端产物给 `ok=1`，且 `rc=0` 无任何
+诊断（`... 5` 在 parse 阶段就没进 AST）。两把尺子在缺该语料时都看不见它。已列为
+**批次 15（危险类，排在 C-B/C-C 之前）**。
 
 - 危险类 2 条**已清零**（原记「静默错计数从 0 回到 2」的倒退已回收）：`complex` 的根因是
   复数目标类型被磨平（改按拼写发 `long double _Complex`）；`is_constexpr` 是 ICE 三目
