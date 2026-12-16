@@ -145,6 +145,7 @@ enum EmitCLimits {
     EMITC_MAX_GENARGS = 4,
     EMITC_MAX_IFACE = 32,
     EMITC_MAX_CSIG = 32,
+    EMITC_MAX_TYPEOF = 32,   /* typeof 解析缓存 / 合成类型槽（两趟同序分配） */
     EMITC_MAX_FNLIT = 32,
     EMITC_MAX_CAPS = 16,
     EMITC_MAX_IFVT = 32,
@@ -305,6 +306,16 @@ struct EmitC {
     EmClosSig csig[EMITC_MAX_CSIG];
     AstType syn_clos[EMITC_MAX_CSIG];
     int n_csig;
+    /* AT_TYPEOF 解析（C 语料的 `typeof(x)`/`typeof(T)`）：typeof 节点 ->
+     * 解析后的具体类型节点（含 typeof 自带限定符的合并副本）。合成节点（函数
+     * 类型、限定符副本）从 syn_tof 取，同一次发射里按 AST 顺序分配，
+     * 「先量长度再落笔」两趟拿到同样的槽，产物逐字节一致。 */
+    AstType *tof_from[EMITC_MAX_TYPEOF];
+    AstType *tof_to[EMITC_MAX_TYPEOF];
+    int n_tof;
+    AstType syn_tof[EMITC_MAX_TYPEOF];
+    int n_syn_tof;
+    int tof_depth;                /* 递归 typeof 的深度闸 */
     EmClosLit fl[EMITC_MAX_FNLIT];
     int n_fl;
     int need_closure;
@@ -2035,6 +2046,115 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
     if (e->kind == AE_TRY || e->kind == AE_CATCH)
         return em_expr_type(self, e->a);
     return 0;
+}
+
+/* ---- AT_TYPEOF 解析（`typeof(expr)` / `typeof(type)`） ---- */
+/* 为什么在发射层解：AST 只有 AT_TYPEOF 这一个壳（parse.c6 ps_typespec_raw 建
+ * 节点、把操作数记在 expr/of_type 上），限定符按 C 规则挂在**这个壳**上
+ * （`typeof(x) const *p` 的 const 属于基础类型，见 parse.c6 ps_decl 注释）。
+ * 解不出来时**不发 int 占位**（那会让 `typeof(p) *q` 变成 `int *q`，值一路
+ * 错到运行时），走 em_todo 显式记未支持构造。 */
+static AstType *em_type_real(EmitC *self, AstType *t);
+
+/* 合成类型槽：函数类型 / 限定符合并副本都必须是**新节点**——把 flags 写回
+ * 解析出来的目标节点会污染同名类型的其它声明处（`int` 的 AT_INT 节点是共享的）。 */
+static AstType *em_tof_slot(EmitC *self)
+{
+    if (!self || self->n_syn_tof >= EMITC_MAX_TYPEOF)
+        return 0;
+    return &self->syn_tof[self->n_syn_tof++];
+}
+
+/* 名字 -> 登记过的函数声明。`typeof(f)` 要的是**函数类型本身**，而名字表里
+ * 函数名登记的是返回类型（em_func_reg 供调用点推返回值用），所以必须另走这张表。 */
+static AstDecl *em_func_decl_of(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return 0;
+    for (i = 0; i < self->n_fr; i++)
+        if (em_str_eq(self->fr_name[i], name))
+            return self->fr_decl[i];
+    return 0;
+}
+
+/* typeof 的操作数表达式 -> 类型 */
+static AstType *em_typeof_expr(EmitC *self, AstExpr *e)
+{
+    AstDecl *fd = 0;
+    AstType *r = 0;
+    AstType *slot = 0;
+
+    if (!self || !e)
+        return 0;
+    if (e->kind == AE_IDENT) {
+        fd = em_func_decl_of(self, e->name);
+        if (fd) {
+            /* 函数指示符不退化：`extern typeof(f) v;` 声明的是**函数** v，
+             * 后面 `(&v)(args)` 才成立（内核 arch/x86/include/asm/bug.h 的
+             * extern typeof(__WARN_trap) __SCT__WARN_trap;）。native 后端同口径
+             * （c6c/src/parse_data.c6 的 ty_is_func 分支）。 */
+            slot = em_tof_slot(self);
+            if (!slot)
+                return 0;
+            slot->kind = AT_FUNC;
+            slot->flags = 0;
+            slot->size = -1;
+            slot->name = e->name;
+            slot->ret = fd->type;
+            slot->params = fd->params;
+            slot->params_tail = fd->params_tail;
+            return slot;
+        }
+    }
+    r = em_expr_type(self, e);
+    /* 变量自己也是 typeof 声明的（`typeof(f) v; typeof(v) *pv;`）：接着解一层 */
+    if (r && r->kind == AT_TYPEOF)
+        r = em_type_real(self, r);
+    return r;
+}
+
+/* AT_TYPEOF -> 具体类型；解不出来返回 0。非 typeof 节点原样返回。 */
+static AstType *em_type_real(EmitC *self, AstType *t)
+{
+    AstType *r = 0;
+    AstType *cp = 0;
+    int q = 0;
+    int i = 0;
+
+    if (!self || !t || t->kind != AT_TYPEOF)
+        return t;
+    for (i = 0; i < self->n_tof; i++)
+        if (self->tof_from[i] == t)
+            return self->tof_to[i];
+    if (self->tof_depth >= 8)
+        return 0;
+    self->tof_depth++;
+    if (t->of_type)
+        r = em_type_real(self, t->of_type);
+    else
+        r = em_typeof_expr(self, t->expr);
+    self->tof_depth--;
+    if (self->n_tof < EMITC_MAX_TYPEOF) {
+        self->tof_from[self->n_tof] = t;
+        self->tof_to[self->n_tof] = r;
+        self->n_tof++;
+    }
+    if (!r)
+        return 0;
+    /* typeof 壳上的限定符并到解析结果上：复制一份，别改共享节点 */
+    q = t->flags & (AST_TF_CONST | AST_TF_VOLATILE | AST_TF_RESTRICT);
+    q &= ~r->flags;
+    if (q) {
+        cp = em_tof_slot(self);
+        if (!cp)
+            return r;
+        *cp = *r;
+        cp->flags |= q;
+        r = cp;
+    }
+    return r;
 }
 
 static int em_const_index(AstExpr *e, i64 *out)
@@ -4572,6 +4692,16 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         em_name_tail(self, name);
         return;
     }
+    if (t->kind == AT_TYPEOF) {
+        AstType *rt = em_type_real(self, t);
+
+        /* 解出来的节点直接接管本次发射：下面所有分支（指针折叠、数组后缀、
+         * 函数类型）都按具体类型走，`typeof(f) *fp` 才会发成
+         * `int32_t (*fp)(int32_t a)` 而不是 `int32_t (int32_t a) *fp`。
+         * 解不出来（AE_UNKNOWN 之类的操作数）保留 AT_TYPEOF 落到 default 记 TODO。 */
+        if (rt)
+            t = rt;
+    }
     if (t->kind == AT_NAMED) {
         AstType *st = em_gparam_subst(self, t);
 
@@ -4653,6 +4783,17 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
             pq |= cur->flags & (AST_TF_CONST | AST_TF_VOLATILE | AST_TF_RESTRICT);
             nstars++;
             cur = cur->elem;
+        }
+        /* 指针底下是 typeof 时要先看穿：`typeof(f) *fp` 的 cur 是 AT_TYPEOF，
+         * 不换成函数类型就进不了下面的 AT_FUNC 分支，发出来是
+         * `int32_t (int32_t a) *fp`（括号位置错，宿主 cc 直接编不过）。
+         * 解不出来时**保留原节点**：`!cur` 那一路会发成 `void *`，把「没翻译」
+         * 伪装成一条合法声明，必须让它继续走 AT_TYPEOF 的 TODO 分支。 */
+        if (cur && cur->kind == AT_TYPEOF) {
+            AstType *rt = em_type_real(self, cur);
+
+            if (rt)
+                cur = rt;
         }
         if (!cur) {
             em_str(self, "void");
@@ -6758,10 +6899,17 @@ static void em_var_decl(EmitC *self, AstDecl *d)
         em_todo(self, "thread-local", d->line);
         em_ch(self, ' ');
     }
-    if (d->flags & AST_DF_STATIC)
-        em_str(self, "static ");
+    /* 存储类：parse.c6 的 `static_seen` 对 `static` 和 `extern` 都置位
+     * （std/analysis/parse.c6:4001-4002），所以一条 `extern int gi;` 的
+     * AD_VAR 上 STATIC|EXTERN 两位同时亮。原先两位都发，产物是
+     * `static extern int32_t gi;`——多个存储类说明符，宿主 cc 直接
+     * error: multiple storage classes in declaration specifiers
+     * （tests/c/typeof_func.c 的 `extern typeof(f) v;` 撞上这条）。
+     * EXTERN 在位就说明源码写的是 extern，只发它。 */
     if (d->flags & AST_DF_EXTERN)
         em_str(self, "extern ");
+    else if (d->flags & AST_DF_STATIC)
+        em_str(self, "static ");
     if (d->flags & AST_DF_REGISTER)
         em_str(self, "register ");
     if (d->flags & AST_DF_INLINE)
