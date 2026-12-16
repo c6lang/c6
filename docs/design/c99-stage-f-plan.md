@@ -169,22 +169,25 @@ c6c 的 stage0 是**宿主 C 编译器直接编单 TU**：`C6_ENABLE_TCC=OFF` �
 | `docs(c99): 四把尺子的同刻基线复测` | `c99-parity-baseline.md`；查明 A/B/C 三组合数字本就相同、旧文档差值是相对路径假差 | 行为不符两语料均为 **0**；产物 `R(`/`FR[`/`D[`/`__asm__` 命中 0/0/0/0 |
 | `fix(analysis): 解析层补齐 C 语料缺口` | 区间/嵌套指定初始化、`va_arg`、`_Complex`/`__int128`、函数 typedef 声明符、`int (*p)[4]`、`[const 4]`、三字符组、`__builtin_offsetof` 带下标等 | C 语料发射 **73→94/110**、严格零告警 **55→70**、可比集行为一致 **73→91/103** |
 
-### 当前门禁状态（合入横切批次 9 + 危险类清零 + pp 第三刀之后，monitor 在自己树实测）
+### 当前门禁状态（合入 pp 第三刀 + parse 第四刀 + 显式发射三项清理之后，monitor 在自己树实测）
 
-`build rc=0`、`-L daily` **5/5**、`c99cli` **75/0**（批次 9 加了 5 条用例）、`c99ext` **25/0**、
-`std-ub`/`ubcheck`/`c6c-lint` **3/3**、**`-L c6c -LE perf` 7/7 全绿**、`aux` **4/4**
-（`-L regression -LE aux` 在批次 9 之前为 114/114，批次 9 之后未完整复跑，重验统一放在
-门槛 3 合入后）；`c99perf` PASS（`size_ratio ≤4.03`、`run_ratio ≤0.33`，阈值文件未动）。
-C 语料普查：**发射 95/110、严格零告警 72**（本轮起点 73/55）。
-可比集 103（`C6_EMIT_BACKEND=ast` 跑 `c99-diff.sh`）：**一致 94 / 不一致 9 / 跳过 1**。
-自举两条线都在（pp 第三刀合入后实测）：`C6_ENABLE_TCC=OFF` 强制重编 stage0
-（`用 /usr/bin/cc 编出自举编译器`，产物 1,473,424 B，`nm -u` 无 libtcc、`ldd` 无 tcc），
-该二进制 `--pp-dump` 真进程内（`execve=1`、`clone/fork/vfork=0`）；
-`--target selfhost` → **`c6c2 == c6c3` 逐字节相同**。
+**下面每个数都是在同一棵已合并树上、按 CI 的调用方式（`dash`，即 `./tests/c99-diff.sh`）跑的。**
 
-**9 条不一致全部是显式发射失败**（会报错，不会给错答案）：`cleanup_attr`、
-`generic_array_decay`、`glob_addr_paren`、`invlpg`、`ltr_clflush`、`packed_size`、
-`ternary_npc`、`typeof_func`、`typeof_qualifier`。
+`build rc=0`（先 `rm -f c6c/build/c6c` 强制重编，避开 ON/OFF 共用产物的假绿，见 §事故记录 3）、
+`-L daily` **5/5**、`std-ub`/`ubcheck`/`c6c-lint` **3/3**、**`-L c6c -LE perf` 7/7 全绿**、
+`aux` **4/4**（`-L regression -LE aux` 在批次 9 之前为 114/114，之后未完整复跑，重验排在
+sub-037 的双树复核里）；`c99perf` PASS（`size_ratio ≤4.03`、`run_ratio ≤0.33`，阈值文件未动）。
+套件：`c99cli` **75/0**、`c99ext` **25/0**、`c99suite` **149 通过 / 语言层失败 0 / 超出口径 1（共 150）/ 闸门绿**。
+C 语料普查：**发射 98/110、严格零告警 74**（本轮起点 73/55 → 批次 9 后 95/72 → 现在 98/74）。
+可比集 103（`C6_EMIT_BACKEND=ast`）：**一致 97 / 不一致 6 / 跳过 1**；同尺旧后端 **103/0/1** 逐字节不变。
+自举两条线都在：`C6_ENABLE_TCC=OFF` 强制重编 stage0（`用 /usr/bin/cc 编出自举编译器`，
+产物 1,617,552 B，`nm -u` 无 libtcc、`ldd` 无 tcc），该二进制 `--pp-dump`/`--parse-dump`
+真进程内（`execve=1`、`clone/fork/vfork=0`；`--parse-dump std/analysis/parse.c6` 输出 5,988 行）；
+`--target selfhost` → **`c6c2 == c6c3` 逐字节相同**（4,218,152 B）。
+
+**余 6 条不一致全部是显式发射失败**（会报错，不会给错答案）：`cleanup_attr`、
+`generic_array_decay`、`invlpg`、`ltr_clflush`、`packed_size`、`ternary_npc`
+（本轮清掉了 `typeof_func`、`typeof_qualifier`、`glob_addr_paren` 三条）。
 
 - 危险类 2 条**已清零**（原记「静默错计数从 0 回到 2」的倒退已回收）：`complex` 的根因是
   复数目标类型被磨平（改按拼写发 `long double _Complex`）；`is_constexpr` 是 ICE 三目
@@ -193,6 +196,26 @@ C 语料普查：**发射 95/110、严格零告警 72**（本轮起点 73/55）�
   但三向对拍实测 native 与旧后端产物行为一致（`ok=7`/`ok=9`）——旧后端是靠**整段丢弃用户
   `__asm__`** 过尺子，新后端是显式报错。按登记口径它们属真缺口，归 `c99-emitc-parity.md`
   **批次 11（用户 `__asm__` 发射）**，不进 out-of-scope。
+
+### B1 移植进度（`std/analysis/*` → c6c 单 TU；配方＝std 侧双口径 + c6c 侧桥文件 + 移植期脚手架）
+
+| 刀 | 模块 | 桥文件 | 脚手架 | 状态（均含两路 stage0 + 进程内取证） |
+|---|---|---|---|---|
+| 1 | `lex.c6` | `c6c/src/stdlex.c6` | `--lex-dump` | **已合入** |
+| 2 | `ast.c6` + `cfg.c6` | `c6c/src/stdast.c6` | `--ast-dump` | **已合入** |
+| 3 | `pp.c6` | `c6c/src/stdpp.c6` | `--pp-dump` | **已合入**（无 tcc 二进制输出 4,090 行） |
+| 4 | `parse.c6` | `c6c/src/stdparse.c6` | `--parse-dump` | **已合入**（输出 5,988 行；27 语料两口径 diff=0；`c6c99` 产物 95 份字节相同） |
+| 5 | `emitc.c6` | 待定 | — | **未做**；与 asm 发射批次同文件，必须串行 |
+
+**第五刀的真实拦路项**——顺带更正我此前记的一条：~~「emitc 依赖 Str 方法，是个设计死结」~~，
+sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四件体力活 + 两件 runtime 对齐：
+① **243 处构造糖**（c6 语法糖在单 TU 口径下没有现成声明可用）、② **7 处切片字面量**、
+③ `S(lit)` 老写法（各模块自定义宏、不随 import 传播，见 `std/AGENTS.md`）、
+④ `emitc.c6` 自带的**自测段**并入时要排掉；runtime 侧剩 inline 片段的**文本对齐**
+（`emitc_runtime_source` 那类 blob 与真 `lib/rt.c6` 的一致性）与 `__c6c_test_run` 约定。
+
+四个 `--*-dump` 都是移植期脚手架：**第五刀之后随 `c6c99`、`--emit-c99`、`C6_C99` 一起摘掉**，
+这正是「c6c 一个程序」那条硬目标的收尾动作。
 
 ### 事故记录（工程纪律，写给下一个接手的人）
 
