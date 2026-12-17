@@ -5,10 +5,9 @@
 #
 # 阶段 F 批 2 已切默认：ast = c6c --emit-c --single-c，走进程内 AST 发射器。
 # legacy 不再是一个可选实现：旧 IR 路由已短路，保留同名分支只会让它走新后端却
-# 自称 legacy，故显式退 2。c6c99 暂时保留为独立 oracle，批 7 再清理这个变量。
+# 自称 legacy，故显式退 2。现役 ast 腿只使用 public c6c，不再默认引用独立 oracle。
 
 C6_EMIT_BACKEND=${C6_EMIT_BACKEND:-ast}
-C6C99=${C6C99:-$(dirname "$C6C")/c6c99}
 
 case "$C6_EMIT_BACKEND" in
 ast)

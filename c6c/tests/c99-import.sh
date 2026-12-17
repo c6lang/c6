@@ -1,7 +1,7 @@
 #!/bin/sh
 # c6c/tests/c99-import.sh —— 真语料 import 闭包门禁（批次 L0-import 的第 3 门）。
 #
-# 这把尺子量的是**一件事**：`c6c99 --emit-c99 --single-c -I <根> <只列根模块>` 沿
+# 这把尺子量的是**一件事**：`c6c --emit-c --single-c -I <根> <只列根模块>` 沿
 # import 递归补齐闭包之后，宿主 cc 编译产物时 `unknown type name` 必须为 **0**。
 # 为什么拿它当尺子（而不是「总 error 数」）：跨模块类型只要定义与引用**分了家**
 # （定义按引用方前缀发、或干脆没把被导入模块的定义带进产物），报的就是
@@ -21,8 +21,8 @@
 #
 # 用法（工作目录随意，脚本自己按 ROOT 定位；产物一律显式 -o 到临时目录）：
 #   sh c6c/tests/c99-import.sh
-#   C6C99=/abs/c6c99 CC=cc sh c6c/tests/c99-import.sh
-# 退出码：0 = 全绿；1 = 有红；2 = 环境不对（缺 c6c99 / 缺 cc / 缺语料）。
+#   C6C=/abs/c6c CC=cc sh c6c/tests/c99-import.sh
+# 退出码：0 = 全绿；1 = 有红；2 = 环境不对（缺 c6c / 缺 cc / 缺语料）。
 #
 # 默认**不进 CI**：注册 ctest target 要改 cmake/C6CCheck.cmake，本轮不动 cmake。
 # 手工跑这一条就够（几分钟以内）。
@@ -30,7 +30,7 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-C6C99=${C6C99:-$ROOT/c6c/build/c6c99}
+C6C=${C6C:-$ROOT/c6c/build/c6c}
 CC=${CC:-cc}
 # 宿主编译口径：`-w -c` —— 只编不链（依赖模块单独发射时没有 main），
 # 并把 unknown type name 之外的噪声压掉，但**不**压 error（-w 不动 error）。
@@ -38,8 +38,8 @@ CCFLAGS="-std=c99 -w -c"
 # 卡死上限：import 递归一旦被改成无脑递归就是死循环，卡住比报错更糟。
 TMO=${TMO:-60}
 
-if [ ! -x "$C6C99" ]; then
-    echo "c99-import: 找不到可执行的 c6c99：$C6C99（先 cmake --build build --target c6c99）" >&2
+if [ ! -x "$C6C" ]; then
+    echo "c99-import: 找不到可执行的 c6c：$C6C（先 cmake --build build --target c6c）" >&2
     exit 2
 fi
 if ! command -v "$CC" >/dev/null 2>&1; then
@@ -71,7 +71,7 @@ emit() {
     EMITRC=9
     EMITERRN=0
     rm -f "$e_out"
-    timeout "$TMO" "$C6C99" --emit-c99 --single-c -I "$e_inc" --c99-runtime=inline \
+    timeout "$TMO" "$C6C" --emit-c --single-c -I "$e_inc" --c99-runtime=inline \
         -o "$e_out" "$e_src" >"$e_out.emit.log" 2>&1
     EMITRC=$?
     EMITERRN=$(grep -c '找不到源文件' "$e_out.emit.log")
