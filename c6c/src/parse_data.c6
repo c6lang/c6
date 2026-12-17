@@ -348,61 +348,6 @@ static void data_fixup_add(u32 data_off, u32 sym)
     data_fixup_add_ex(data_off, sym, 0);
 }
 
-/* C99 后端的数据段：一块字节数组 + 初始化函数里补重定位 */
-static void c99_emit_data(void)
-{
-    FILE *f = C99_OUT;
-    u32 i = 0;
-    u32 last = 0;
-    u32 part = 0;
-    u32 cnt = 0;
-
-    for (i = 0; i < DATA_IMG.n; i++)
-        if (DATA_IMG.p[i])
-            last = i + 1;
-    /* 单个函数里塞几万条 D[i]=v 会让 wasm 编译器报
-     * `local count too large`（LLVM 把每条语句的临时值算成局部变量）。
-     * 按每 500 个非零字节拆一个函数；主函数依次调用。 */
-    for (i = 0; i < last; i++) {
-        if (!DATA_IMG.p[i])
-            continue;
-        if (cnt == 0) {
-            if (part)
-                fprintf(f, "}\n\n");
-            fprintf(f, "static void c6c_init_data_%u(void)\n{\n", part);
-            part++;
-        }
-        fprintf(f, "  D[%u] = %u;\n", i, (unsigned)DATA_IMG.p[i]);
-        cnt++;
-        if (cnt == 500)
-            cnt = 0;
-    }
-    if (part)
-        fprintf(f, "}\n\n");
-    fprintf(f, "static void c6c_init_data(void)\n{\n");
-    for (i = 0; i < part; i++)
-        fprintf(f, "  c6c_init_data_%u();\n", i);
-    for (i = 0; i < NDFIX; i++) {
-        char sn[256] = {0};
-
-        c99_sym(DFIX_SYM[i], sn, sizeof(sn));
-        /* 加数是解析期算好的字节偏移（`A + 2` / `&s.m`），直接折进地址里 */
-        if (X64.sym[DFIX_SYM[i]].is_data)
-            fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %d));\n",
-                    DFIX_OFF[i],
-                    (int)((i64)(X64.sym[DFIX_SYM[i]].off - (u32)ELF_HDR) + DFIX_ADD[i]));
-        else {
-            c99_ext_add_sym(DFIX_SYM[i]);
-            fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)((char *)&%s + %d));\n",
-                    DFIX_OFF[i], sn, (int)DFIX_ADD[i]);
-        }
-    }
-    for (i = 0; i < NDR; i++)
-        fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %u));\n", DR_OFF[i],
-                DR_TGT[i]);
-    fprintf(f, "}\n\n");
-}
-
 static void data_fixups_apply(void)
 {
     u32 i = 0;

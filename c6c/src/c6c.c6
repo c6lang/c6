@@ -46,17 +46,15 @@ typedef int64_t i64;
 #include "x64.c6"
 #include "asmx.c6"
 /* env.c6 / datareloc.c6：跨后端共享的环境开关与数据段**内部**重定位表。
- * 消费者是 c99.c6（wasm 开关 + 数据段收尾）、parse.c6 的 parse_stmt.c6 /
- * parse_data.c6（生产 + C99 收尾）、obj.c6 / llvm.c6（native .o / LLVM
- * 的重定位回填），所以两者都必须排在 c99.c6、parse.c6、llvm.c6、obj.c6
- * 之前。 */
+ * env.c6 服务 LLVM 的 wasm 友好输出；datareloc.c6 由 parse.c6 的
+ * parse_stmt.c6 / parse_data.c6 生产，obj.c6 / llvm.c6 分别负责 native .o /
+ * LLVM 的重定位回填，所以两者都排在 parse.c6、llvm.c6、obj.c6 之前。 */
 #include "env.c6"
-/* emitmode.c6：唯一的发射模式查询口（emit_mode() 的 EM_* 位）。排在 c99.c6
- * 之前——c99.c6 的 c99_set_mode()/c99_mode() 是它的写入方与视图；也排在
- * parse.c6 / llvm.c6 / main.c6 这些消费方之前。 */
+/* emitmode.c6：唯一的发射模式查询口（emit_mode() 的 EM_* 位）。EM_C99 现在
+ * 由 main.c6 在处理 --emit-c 时通过 emit_mode_set_c99() 置位，stdemitc.c6
+ * 服务进程内 AST 后端；本文件也排在 parse.c6 / llvm.c6 / main.c6 这些消费方之前。 */
 #include "emitmode.c6"
 #include "datareloc.c6"
-#include "c99.c6"
 #include "lex.c6"
 #include "macro.c6"
 #include "pp.c6"
@@ -113,5 +111,5 @@ typedef int64_t i64;
  * 必须排在 stdlex.c6（LxSlice/LxStr）、stdast.c6（StdArena、14 个 Ast* typedef、
  * ast_*_kind_name）与 stdparse.c6（Program / parse_program_file）之后：本桥只
  * 重新 #define 一轮别名（i64/u64/f64 用 StdEm*），替身本体不复制第二份。
- * 旧 c99.c6 的 include 仍按批次 5 单独拆除，绝不同行捎带删除本桥。 */
+ * 本桥是 --emit-c 的现役实现，必须保留。 */
 #include "stdemitc.c6"
