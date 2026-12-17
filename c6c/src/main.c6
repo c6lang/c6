@@ -150,6 +150,12 @@ typedef struct Opts {
      * （R_X86_64_GOTPCREL，见 x64.c6 的 x64_got_wanted），-shared 里的
      * 外部数据才需要它。默认 0：产物逐字节不变。 */
     int fpic;
+    /* --emit-c 的 AST 驱动选项。普通 --emit-c 仍是逐文件；--single-c 才把
+     * 命令行输入与 import 闭包合并成一份 C。其余选项原样交给进程内驱动。 */
+    int single_c;
+    int line_markers;
+    int no_bounds;
+    int runtime_mode;
 } Opts;
 
 #define C6C_MAXWHOLE 65536
@@ -236,8 +242,9 @@ static void usage(FILE *fp)
         "  --wasm-no-data-dce   只关掉数据段裁剪（函数照裁）：把「删死函数」与\n"
         "                       「删死数据」的体积贡献分开归因\n"
         "  -S                   只出汇编文本（x86-64 / GNU as 语法，交给 as 或 cc 汇编）\n"
-        "  --emit-c             C99 后端：-o 写 .c 源文件\n"
-        "  --emit-c99           新 C99 后端（c6 -> AST -> 可读 C99）：转交 c6c99\n"
+        "  --emit-c             进程内 AST -> 可读 C99：-o 写 .c 源文件\n"
+        "  --single-c           配 --emit-c：合并所有输入与 import 闭包成一个 .c\n"
+        "  --emit-c99           独立 C99 后端（c6 -> AST -> 可读 C99）：转交 c6c99\n"
         "                       （C6_C99 → <c6c 同目录>/c6c99 → build/c6c99 →\n"
         "                       c6c99；不编译、不产 .o；选项见 c6c99 -h）\n"
         "  --lex-dump FILE      【移植期脚手架】进程内跑 std.analysis.lex 打\n"
@@ -257,7 +264,7 @@ static void usage(FILE *fp)
         "                       c6c99 --emit-c99 --single-c 逐字节相同）。可配\n"
         "                       -o / -I / --c99-runtime=MODE / --line-markers /\n"
         "                       --no-bounds / -test[-filter]，见 src/stdemitc.c6。\n"
-        "                       默认路由不变：--emit-c 走旧后端、--emit-c99 转交\n"
+        "                       --emit-c 默认与它有相同的产物；--emit-c99 转交\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
         "  --llvm-no-prefix     LLVM 符号不加 c6_ 前缀（对接 C 侧 ABI）\n"
         "  -g                   调试信息：行号表 + DWARF 段（-c 出的 .o 里带上，\n"
@@ -343,10 +350,51 @@ static int std_pp_dump(int argc, char **argv, int at);
  * src/stdparse.c6 一起摘。 */
 static int std_parse_dump(int argc, char **argv, int at);
 
-/* stdemitc.c6（B-a 纯桥：std/analysis/emitc 的桥 + B-b 进程内脚手架）按
- * 「include 清单追加到块尾」排在 main.c6 之后，所以这里同样先给它的前置声明 ——
- * 旗子是 --emit-c-ast，旧后端删掉、发射器整体搬完后与 src/stdemitc.c6 一起摘。 */
+/* stdemitc.c6 是 C99 后端本体，按「include 清单追加到块尾」排在 main.c6 之后，
+ * 所以这里给它的进程内入口前置声明；--emit-c 与 --emit-c-ast 共用这一入口。 */
 static int std_emitc_dump(int argc, char **argv, int at);
+
+/* --emit-c 已过完 c6c 自己的参数与互斥检查；只把 AST 驱动认得的选项转给它。
+ * -o 在这里换成 main() 算好的最终路径，因而 -o 目录仍是 basename 拍平。 */
+static int c6c_emit_ast(const char *out)
+{
+    int cap = 3 + O.nfiles + O.nincs * 2 + 8;
+    char **av = (char **)calloc((size_t)cap, sizeof(*av));
+    int n = 0;
+    int i = 0;
+    int rc = 0;
+
+    if (!av) {
+        diag_error_plain("内存不够（C99 命令行）");
+        return 1;
+    }
+    av[n++] = (char *)"c6c";
+    av[n++] = (char *)"--emit-c-ast";
+    if (O.line_markers)
+        av[n++] = (char *)"--line-markers";
+    if (O.no_bounds)
+        av[n++] = (char *)"--no-bounds";
+    if (O.runtime_mode == 1)
+        av[n++] = (char *)"--c99-runtime=shared";
+    else if (O.runtime_mode == 2)
+        av[n++] = (char *)"--c99-runtime=inline";
+    else if (O.runtime_mode == 3)
+        av[n++] = (char *)"--c99-runtime=none";
+    for (i = 0; i < O.nincs; i++) {
+        av[n++] = (char *)"-I";
+        av[n++] = (char *)O.incs[i];
+    }
+    av[n++] = (char *)"--single-c";
+    if (out) {
+        av[n++] = (char *)"-o";
+        av[n++] = (char *)out;
+    }
+    for (i = 0; i < O.nfiles; i++)
+        av[n++] = (char *)O.files[i];
+    rc = std_emitc_dump(n, av, 1);
+    free(av);
+    return rc;
+}
 
 static double now_ms(void)
 {
@@ -1131,7 +1179,27 @@ for (i = 1; i < argc; i++) {
             if (O.nincs < MAX_INC)
                 O.incs[O.nincs++] = C6_IFACE_DIR;
         } else if (strcmp(a, "--emit-c") == 0) {
-            c99_set_mode();      /* C99 后端：-o 写的是 .c 源文件 */
+            emit_mode_set_c99(); /* 进程内 AST 后端：-o 写的是 .c 源文件 */
+        } else if (strcmp(a, "--single-c") == 0
+                   || strcmp(a, "--emit-c99-single") == 0) {
+            O.single_c = 1;
+        } else if (strcmp(a, "--line-markers") == 0) {
+            O.line_markers = 1;
+        } else if (strcmp(a, "--no-bounds") == 0) {
+            O.no_bounds = 1;
+        } else if (strncmp(a, "--c99-runtime=", 14) == 0) {
+            const char *rv = a + 14;
+
+            if (strcmp(rv, "shared") == 0)
+                O.runtime_mode = 1;
+            else if (strcmp(rv, "inline") == 0)
+                O.runtime_mode = 2;
+            else if (strcmp(rv, "none") == 0)
+                O.runtime_mode = 3;
+            else {
+                diag_error_plain("--c99-runtime 只接受 shared|inline|none（给了 '%s'）", rv);
+                return -1;
+            }
         } else if (strcmp(a, "--emit-llvm") == 0) {
             llvm_set_mode();     /* LLVM IR 后端：-o 写的是 .ll */
         } else if (strcmp(a, "--llvm-no-prefix") == 0) {
@@ -1554,6 +1622,11 @@ for (i = 1; i < argc; i++) {
          * 那条路，不会设置 C6_HEADER_FILE_ID，静默不写比报错更难查。 */
         diag_error_plain("-emit-header 一次只能配一个源文件"
                          "（多文件请分别 -c 各自出头）");
+        return -1;
+    }
+    if ((O.single_c || O.line_markers || O.no_bounds || O.runtime_mode)
+        && !(emit_mode() & EM_C99)) {
+        diag_error_plain("--single-c/--line-markers/--no-bounds/--c99-runtime 只适用于 --emit-c");
         return -1;
     }
     if (O.emit_header && (emit_mode() & (EM_C99 | EM_LLVM | EM_CTU))) {
@@ -2052,11 +2125,9 @@ int main(int argc, char **argv)
          * 没有 fork、没有 exec、不转交 c6c99 —— 移植期脚手架，emitc 搬完即摘。 */
         if (strcmp(argv[i], "--parse-dump") == 0)
             return std_parse_dump(argc, argv, i);
-        /* --emit-c-ast FILE...：同样在本进程内跑 std/analysis/emitc.c6 的新 C99
-         * 发射器（桥见 src/stdemitc.c6），把所有输入合并成**一个** C99 文件写到
-         * -o 就退出。没有 fork、没有 exec、不走上面那条 c6c_run_c99 转交 ——
-         * 这是「切默认」批要用的那条路，本批只接线不改默认：
-         * --emit-c 仍旧后端、--emit-c99 仍转交 c6c99。emitc 搬完即摘。 */
+        /* --emit-c-ast FILE...：进程内跑 std/analysis/emitc.c6，把所有输入
+         * 合并成一个 C99 文件。没有 fork/exec，也不走 c6c_run_c99；--emit-c
+         * 在参数校验后共用这条入口，--emit-c99 仍保留独立程序转交。 */
         if (strcmp(argv[i], "--emit-c-ast") == 0)
             return std_emitc_dump(argc, argv, i);
     }
@@ -2276,7 +2347,9 @@ int main(int argc, char **argv)
         char rtpath[1024] = {0};   /* --use-iface 时临时的运行时声明接口 */
         /* `--target=wasm32` 的默认产物名是 a.c6wasm（.c6wasm 就是 wasm32
          * 模块，c6os 的 wasm-linux loader 按这个后缀认）。 */
-        const char *out = O.out ? O.out : (wasm_mode() ? "a.c6wasm" : "a.out");
+        const char *out = O.out ? O.out
+                                : (wasm_mode() ? "a.c6wasm"
+                                               : ((emit_mode() & EM_C99) ? "a.c" : "a.out"));
         /* -o 给目录：按后端取扩展名，一个输入一个输出文件（tcc 同口径）。
          * rtos-c6 的 TLS 规则就是 `--emit-c -c -o build/wifi/tls/c99/ x.c6`。 */
         char outname[1024] = {0};
@@ -2320,6 +2393,20 @@ int main(int argc, char **argv)
         if (out_is_dir && O.nfiles > 1) {
             diag_error_plain("-o 给目录一次只编一个源文件（多个输入请分别调用）");
             return 2;
+        }
+        if ((emit_mode() & EM_C99) && O.single_c && out_is_dir) {
+            diag_error_plain("--single-c 不能配 -o 目录（请给 .c 文件路径）");
+            return 2;
+        }
+        if ((emit_mode() & EM_C99) && !O.single_c && O.out && !out_is_dir
+            && O.nfiles > 1) {
+            diag_error_plain("多输入 + -o 文件需要 --single-c（或用 -o <dir>/ 逐文件输出）");
+            return 2;
+        }
+        if ((emit_mode() & EM_C99) && O.mode != M_CHECK) {
+            /* 不进入旧前端：pa_setup / pa_emit_fn / pa_finish 的 C99 分支均不
+             * 再开 IR 流；AST 驱动自行读取、预处理、解析与两趟发射。 */
+            return c6c_emit_ast(out);
         }
         /* -run 和"没给 -o 的 -test"都走临时 ELF：编完就地 exec，退出码照抄。
          * wasm 不在这条路上：它没有进程内执行，`--target=wasm32 -test` 只写

@@ -95,6 +95,36 @@ for mode in -c "$EMIT_FLAG_NAME" --emit-llvm; do
     fi
 done
 
+# 3b) 切默认后的布局钉：输入在子目录、或声明 module a.b，都必须沿用 c6c
+#     的 basename 拍平，不能变成独立 c6c99 的保留层级/按 module 改名。
+rm -rf "$WORK/outdir"
+mkdir -p "$WORK/outdir" "$WORK/nested/src" "$WORK/nested/mod"
+cat > "$WORK/nested/src/types.c6" <<'EOF'
+int main(void) { return 0; }
+EOF
+"$C6C" "$EMIT_FLAG_NAME" -o "$WORK/outdir" "$WORK/nested/src/types.c6" \
+    >"$WORK/subdir.log" 2>"$WORK/subdir.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -f "$WORK/outdir/types.c" ] \
+   && [ ! -e "$WORK/outdir/src/types.c" ] && [ ! -e "$WORK/outdir/nested/src/types.c" ]; then
+    ok "$EMIT_FLAG_NAME -o 目录：子目录输入按 basename 拍平"
+else
+    bad "$EMIT_FLAG_NAME 子目录输入布局" "rc=$rc：$(cat "$WORK/subdir.err")"
+fi
+cat > "$WORK/nested/mod/a_b.c6" <<'EOF'
+module a.b;
+int main(void) { return 0; }
+EOF
+"$C6C" "$EMIT_FLAG_NAME" -o "$WORK/outdir" "$WORK/nested/mod/a_b.c6" \
+    >"$WORK/module.log" 2>"$WORK/module.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -f "$WORK/outdir/a_b.c" ] \
+   && [ ! -e "$WORK/outdir/a/b.c" ] && [ ! -e "$WORK/outdir/mod/a_b.c" ]; then
+    ok "$EMIT_FLAG_NAME -o 目录：module a.b 仍按输入 basename 拍平"
+else
+    bad "$EMIT_FLAG_NAME module 输入布局" "rc=$rc：$(cat "$WORK/module.err")"
+fi
+
 # 4) 不存在的目录对 -c 同样不创建（别只在链接模式修）
 "$C6C" -c -o "$WORK/newdir2/" "$WORK/hello.c6" >"$WORK/c.log" 2>"$WORK/c.err"
 rc=$?

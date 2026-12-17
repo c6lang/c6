@@ -37,10 +37,9 @@ static void pa_emit_fn(IrFn *f, u32 func_sym)
 {
     ir_optimize(f);
     if (emit_mode() & EM_C99) {
-        /* 让 C99 后端知道数据段 VA 区间：kpool 里指向数据段的常量要翻成
-         * `D + off`（native 后端镜像就映射在 0x400000，不需要翻）。 */
-        c99_set_data_range((u64)ELF_BASE_VA + (u64)ELF_HDR, (u64)DATA_IMG.n);
-        be_emit_fn(f, func_sym);
+        /* --emit-c 已在 main() 参数校验后直接走 AST 发射器，不再把用户程序
+         * 降成 IR；这里只拦住意外入口，避免与 AST 驱动双写同一个 out。 */
+        return;
     } else if (llvm_mode())
         be_emit_fn(f, func_sym);
     else if (wasm_mode())

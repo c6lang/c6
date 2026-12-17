@@ -32,28 +32,24 @@ endfunction()
 # 消费 `--emit-c` 产物的五条门禁（c99test / unitcheck / testflag / outflag /
 # emitheader）不再各自写死旗子名，而是 source 同一张表，由这个变量选后端：
 #
-#   留空（默认）/ legacy  → `c6c --emit-c`（旧 IR 后端）。**不注入环境变量、
-#                          不加 c6c99 依赖**，构建图与命令行与开关存在之前逐字节相同。
-#   ast                   → `c6c99 --emit-c99 --single-c`（新 AST 后端）。
+#   留空（默认）/ ast → `c6c --emit-c --single-c`（进程内 AST 后端）。
+#   legacy             → 已随旧 IR 路由停用；configure 与脚本都显式拒绝，
+#                        不让它走新后端却自称 legacy。
 #
-# 阶段 F「切默认」只剩改这一处（-DC6_EMIT_BACKEND=ast，或把 emit-backend.inc 里
-# 的默认值改掉）；五条脚本 + 上面的 c6c99 依赖一起跟上，不会漏改。
-# 非法取值在 configure 期就报错，而不是等五条门禁各红一次。
+# 新路由只依赖 c6c，不再给这五条门禁挂 c6c99；独立 c6c99 仍由自己的 CLI
+# target 与 c99-inproc 的逐字节 oracle 使用。
 set(C6_EMIT_BACKEND "$ENV{C6_EMIT_BACKEND}" CACHE STRING
-  "c6c 门禁的 C99 文本后端：空或 legacy=c6c --emit-c（默认，行为不变）；ast=c6c99 --emit-c99 --single-c")
+  "c6c 门禁的 C99 文本后端：空或 ast=c6c --emit-c --single-c（默认）；legacy 已停用")
 set(_c6c_emit_env)
 set(_c6c_emit_deps)
-if(NOT "${C6_EMIT_BACKEND}" STREQUAL "" AND NOT "${C6_EMIT_BACKEND}" STREQUAL "legacy")
-  if(NOT "${C6_EMIT_BACKEND}" STREQUAL "ast")
-    message(FATAL_ERROR
-      "C6_EMIT_BACKEND='${C6_EMIT_BACKEND}' 不认识（只支持 空 / legacy / ast）")
+if("${C6_EMIT_BACKEND}" STREQUAL "" OR "${C6_EMIT_BACKEND}" STREQUAL "ast")
+  if("${C6_EMIT_BACKEND}" STREQUAL "ast")
+    set(_c6c_emit_env C6_EMIT_BACKEND=ast)
   endif()
-  set(_c6c_emit_env C6_EMIT_BACKEND=${C6_EMIT_BACKEND})
-  # ast 分支要跑 c6c99，得保证它已构建（legacy 分支不需要，故默认不挂）
-  list(APPEND _c6c_emit_deps c6c99)
-  message(STATUS "c6c: 门禁的 C99 文本后端 = ast（c6c99 --emit-c99 --single-c）")
+  message(STATUS "c6c: 门禁的 C99 文本后端 = ast（c6c --emit-c --single-c）")
 else()
-  message(STATUS "c6c: 门禁的 C99 文本后端 = legacy（c6c --emit-c，默认，行为不变）")
+  message(FATAL_ERROR
+    "C6_EMIT_BACKEND='${C6_EMIT_BACKEND}' 不认识（只支持 空 / ast；legacy 已停用）")
 endif()
 
 # --- 2.1 单元测试（统一入口：tests/unit/run.sh）---

@@ -294,12 +294,8 @@ else
     bad "多文件的负例" "退出码 $rc：$(cat "$WORK/o.err")"
 fi
 
-# 15) 负例：文本后端混用（符号规则不同）
-#     旗子名取自 emit-backend.inc。LEGACY-ONLY：c6c 的 mode 机对 --emit-c99 的
-#     拒收发生在 fork/exec 转交**之前**的 parse_args 之外（main.c6:1996 在
-#     parse_args 前就把参数丢给 c6c99），ast 分支拿不到这句中文诊断，只能测到
-#     c6c99 的"不认识的选项"。留着这条是为了钉住旧后端的契约，见
-#     docs/design/c99-legacy-removal.md §2.2 / §8 坑 2。
+# 15) 负例：文本后端混用（符号规则不同）。切默认后 --emit-c 仍由 c6c 的
+#     mode 机拒绝；这里消费的是进程内 AST 模式，不再是独立程序的转交参数。
 for be in "$EMIT_FLAG_NAME" --emit-llvm --emit-ctu; do
     "$C6C" -c "$be" -emit-header="$WORK/be.h" -o "$WORK/be.out" \
         ./tests/header_mod.c6 >/dev/null 2>"$WORK/o.err"

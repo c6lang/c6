@@ -13,9 +13,8 @@
 #
 # 加一个单元测试：把自断言的 `.c6` 放进 cases/ 就行，不需要改 CMake 和 CI。
 #
-# c99 那条分支走哪个后端由环境变量 C6_EMIT_BACKEND 选（legacy 默认 = 旧的
-# `c6c --emit-c`；ast = `c6c99 --emit-c99 --single-c`），取值口径与 c6c 的四条
-# 门禁共用 c6c/tests/emit-backend.inc，不设这个变量时行为与之前完全一致。
+# c99 分支已切到进程内 AST：`c6c --emit-c --single-c`；取值口径与 c6c 的四条
+# 门禁共用 c6c/tests/emit-backend.inc。legacy 不再是可选实现。
 set -u
 
 C6C=${C6C:-./c6c/build/c6c}
@@ -64,10 +63,16 @@ fi
 
 # --- 3. cases/*.c6 -------------------------------------------------------
 run_case_backend() { # $1=case $2=backend $3=可执行文件
-    if out=$("$3" 2>&1); then
-        ok "$(basename "$1" .c6)（$2）"
+    name=$(basename "$1" .c6)
+    "$3" >"$WORK/$name.$2.stdout" 2>"$WORK/$name.$2.stderr"
+    rc=$?
+    printf '%s\n' "$rc" >"$WORK/$name.$2.rc"
+    # stdout 是跨后端契约；stderr 仍归各后端自己，避免宿主 cc/运行库的
+    # 平台性诊断文本混进比较。每条腿成功都单独留账，最后统一 diff stdout。
+    if [ "$rc" = 0 ]; then
+        ok "$name（$2）"
     else
-        bad "$(basename "$1" .c6)（$2 运行）" "$(printf '%s' "$out" | tail -3)"
+        bad "$name（$2 运行）" "rc=$rc：$(sed -n '1,3p' "$WORK/$name.$2.stderr")"
     fi
 }
 
@@ -120,6 +125,24 @@ for case in "$CASE_DIR"/*.c6; do
             ;;
         esac
     done
+
+    # native 是所有已声明后端的公共参照。三腿比较 stdout 与退出码，不能
+    # 再用「都是自断言、都退 0」代替 stdout 相等；任一条腿编译失败/缺失时
+    # 不拿不完整集合冒充成功（编译失败已单独记红，缺工具已有 SKIP）。
+    if [ -f "$WORK/$name.native.stdout" ]; then
+        for be in $backends; do
+            [ "$be" = native ] && continue
+            if [ ! -f "$WORK/$name.$be.stdout" ]; then
+                continue
+            fi
+            if cmp -s "$WORK/$name.native.stdout" "$WORK/$name.$be.stdout" \
+               && cmp -s "$WORK/$name.native.rc" "$WORK/$name.$be.rc"; then
+                ok "$name（native/$be stdout+rc 相同）"
+            else
+                bad "$name（native/$be stdout+rc）" "运行输出或退出码不同"
+            fi
+        done
+    fi
 done
 
 echo "c6c 单元测试：通过 $pass / 失败 $fail / 跳过 $skip"

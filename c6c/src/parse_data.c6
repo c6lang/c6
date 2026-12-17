@@ -2857,20 +2857,9 @@ static int pa_setup(const char *out)
     scope_enter();
     PP_SKIP_NL = 1;
     if (emit_mode() & EM_C99) {
-        C99_OUT = fopen(out, "w");
-
-        if (!C99_OUT) {
-            fprintf(stderr, "c6c: 写不了 %s\n", out);
-            return 1;
-        }
-        /* 函数体先写进临时文件：前向声明要排在所有函数体前面，而函数体是
-         * 流式发出去的，没法回头补。 */
-        snprintf(C99_TMP, sizeof(C99_TMP), "%s.fn", out);
-        C99_FNOUT = fopen(C99_TMP, "w");
-        if (!C99_FNOUT) {
-            fprintf(stderr, "c6c: 写不了 %s\n", C99_TMP);
-            return 1;
-        }
+        /* AST 驱动在 stdemitc.c6 里两趟发到内存、再一次写盘；这里不开 out，
+         * 也不创建旧 IR 后端用于暂存函数体的 "%s.fn" 文件。 */
+        return 0;
     }
     if (llvm_mode() && !llvm_open(out))
         return 1;

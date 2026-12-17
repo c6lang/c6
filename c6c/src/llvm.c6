@@ -1316,11 +1316,11 @@ static int llvm_finish(const char *out)
     return 0;
 }
 
-/* 后端派发：C99 走 c99_emit_fn，LLVM 走 llvm_emit_fn */
+/* 后端派发：C99 已在 main() 直接走 AST；这里只剩 LLVM IR。 */
 static void be_emit_fn(IrFn *f, u32 func_sym)
 {
     if (emit_mode() & EM_C99)
-        c99_emit_fn(f, func_sym);
+        return;
     if (llvm_mode())
         llvm_emit_fn(f, func_sym);
 }

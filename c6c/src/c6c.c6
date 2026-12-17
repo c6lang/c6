@@ -108,12 +108,10 @@ typedef int64_t i64;
  * #define 一轮别名，替身本体不复制第二份。emitc 搬完后连本行带 src/stdparse.c6
  * 一起摘。 */
 #include "stdparse.c6"
-/* B-a 纯桥：std/analysis/emitc —— 新 C99 后端发射器（AST -> 可读 C99）的桥（宿主 C
- * 口径）。同样只追加到块尾（这张清单是共享文件，块尾冲突面最小）：本批**不接线**，
- * main.c6 一字未动，`--emit-c` 仍走旧后端（main.c6:1122 c99_set_mode()），产物体逐
- * 字节不变。必须排在 stdlex.c6（LxSlice/LxStr）、stdast.c6（StdArena、14 个 Ast*
- * typedef、ast_*_kind_name）与 stdparse.c6（Program / parse_program_file，脚手架
- * 用它拿 AST）之后：本桥只重新 #define 一轮别名（i64/u64/f64 用本批自己的
- * StdEm*），替身本体不复制第二份。emitc 接线并切默认之后连本行带 src/stdemitc.c6
- * 一起摘。 */
+/* std/analysis/emitc 的桥 —— **C99 后端本体**：AST -> 可读 C99 的发射器与
+ * 进程内驱动。`--emit-c` 已切到这条路，src/stdemitc.c6 必须随本文件保留。
+ * 必须排在 stdlex.c6（LxSlice/LxStr）、stdast.c6（StdArena、14 个 Ast* typedef、
+ * ast_*_kind_name）与 stdparse.c6（Program / parse_program_file）之后：本桥只
+ * 重新 #define 一轮别名（i64/u64/f64 用 StdEm*），替身本体不复制第二份。
+ * 旧 c99.c6 的 include 仍按批次 5 单独拆除，绝不同行捎带删除本桥。 */
 #include "stdemitc.c6"

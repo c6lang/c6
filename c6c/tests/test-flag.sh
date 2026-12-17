@@ -217,13 +217,9 @@ for f in same diamond; do
     fi
 done
 
-# 7) 模式互斥：-test 是"编完就跑"，和只出文件/只查错的模式不能一起用
-#    旗子名取自 emit-backend.inc。LEGACY-ONLY 语义：legacy 下 `--emit-c` 是 c6c 的
-#    真模式，退 2 来自 `-test` 互斥判定（main.c6:1485-1487）；ast 下 `--emit-c99`
-#    只在 argv[1] 位置才转交，放在 `-test` 后面会被 parse_args 当**未知选项**退 2
-#    （实测文本：`未知选项 '--emit-c99'`）——退出码仍是 2 但**理由不对**，这条
-#    断言在 ast 分支是空心的。真要在 ast 下守住互斥，必须同提交给 main.c6 补
-#    `--emit-c99` + `-test` 的判定（docs/design/c99-legacy-removal.md §2.4 / §8 坑 2）。
+# 7) 模式互斥：-test 是"编完就跑"，和只出文件/只查错的模式不能一起用。
+#    切默认后 --emit-c 仍由 main.c6 的同一互斥分支退 2；不开放独立 c6c99
+#    已有的 C 文本 -test 能力，避免把换实现与新增功能混在一笔。
 for badflag in -fsyntax-only -c -E "$EMIT_FLAG_NAME" --emit-llvm -nostdlib; do
     "$C6C" -test "$badflag" -o "$WORK/x" "$WORK/blocks.c6" >"$WORK/m.out" 2>"$WORK/m.err"
     rc=$?

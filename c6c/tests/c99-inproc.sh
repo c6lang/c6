@@ -1,6 +1,6 @@
 #!/bin/sh
-# c99-inproc.sh —— 批次 B-b 的回归钉：c6c 的**进程内**新后端入口 `--emit-c-ast`
-# 必须与 `c6c99 --emit-c99 --single-c --c99-runtime=inline` **逐字节**相同。
+# c99-inproc.sh —— 批 2 的回归钉：默认 `c6c --emit-c --single-c` 必须与
+# `c6c99 --emit-c99 --single-c --c99-runtime=inline` **逐字节**相同。
 #
 # 为什么是「逐字节」而不是「都编得过 / 都跑出同样 stdout」：下一批要把默认路由
 # 从旧后端切到进程内新后端（`c6c/tests/emit-backend.inc` 的 ast 分支换成 `$C6C
@@ -16,12 +16,11 @@
 #      -I 仓库根）：同样逐字节；
 #   3) 「两边同败」的钉（async_demo / fn_lit_demo）：rc 相同，且**谁都不许写半截
 #      产物**——严格失败是 c6c99 的既有契约，进程内入口必须一起继承；
-#   4) 默认路由没被本批切走的钉（三条，全是本批的硬约束）：
+#   4) 批 2 的默认路由钉（三条）：
 #      a. 带 bogus `C6_C99` 时 `--emit-c-ast` 照样成功 ⇒ 它没走 fork/exec 转交；
 #      b. 带 bogus `C6_C99` 时 `--emit-c99` 照样失败 ⇒ 转交那条路仍在；
-#      c. 同一份输入 `--emit-c` 的产物 ≠ `--emit-c-ast` 的产物 ⇒ `--emit-c` 仍旧后端。
-#      （**下一批切默认时 4c 会转红，这是故意的**：那一批必须同时改这条钉，
-#      把「不等」翻成「相等」，改默认路由就不会悄悄漏过这枚钉。）
+#      c. 同一份输入 `--emit-c --single-c` 的产物 == `--emit-c-ast` 的产物，
+#         钉住默认路由已经真正切到进程内 AST。
 #   5) `-o 目录` 退 2 且不写产物（本入口只有合并模式）。
 #
 # 跑法（工作目录随意；target ctest-c6c = `c6c/tests/run.sh` 会在末尾兜底调用它，
@@ -81,14 +80,14 @@ bad() {
     printf 'FAIL %s\n' "$1"
 }
 
-# parity <标签> <进程内命令行> <参照命令行>
+# parity <标签> <输入> <include 根>：默认 --emit-c 与独立 c6c99 对拍。
 # 两边都跑、比 rc、比产物字节；任一边没产物就按「没有可比」计红（不许静默算过）。
 parity() {
     tag=$1
     f=$2
     a="$W/$tag.a.c"
     b="$W/$tag.b.c"
-    if ! timeout -k 5 "$TMO" "$C6C" --emit-c-ast -I "$3" --c99-runtime=inline \
+    if ! timeout -k 5 "$TMO" "$C6C" --emit-c --single-c -I "$3" --c99-runtime=inline \
             -o "$a" "$f" >"$W/$tag.a.log" 2>&1; then
         arc=1
     else
@@ -173,11 +172,11 @@ if C6_C99=/nonexistent/c6c99 "$C6C" --emit-c99 --single-c \
 else
     pin=$((pin + 1))
 fi
-"$C6C" --emit-c -o "$bogus.legacy" "$CORPUS/fib.c" >"$W/pin-c.log" 2>&1
-if [ -s "$bogus.legacy" ] && [ -s "$bogus.ast" ] && ! cmp -s "$bogus.legacy" "$bogus.ast"; then
+"$C6C" --emit-c --single-c -o "$bogus.default" "$CORPUS/fib.c" >"$W/pin-c.log" 2>&1
+if [ -s "$bogus.default" ] && [ -s "$bogus.ast" ] && cmp -s "$bogus.default" "$bogus.ast"; then
     pin=$((pin + 1))
 else
-    pink=$((pink + 1)); bad "钉 c：--emit-c 的产物与 --emit-c-ast 相同（默认路由被切了，或旧后端产物丢了）"
+    pink=$((pink + 1)); bad "钉 c：--emit-c --single-c 的产物与 --emit-c-ast 不同（默认路由没切到 AST）"
 fi
 # 5) -o 目录：本入口只写单个合并文件
 if "$C6C" --emit-c-ast -o "$W/" "$CORPUS/fib.c" >"$W/pin-d.log" 2>&1; then
@@ -187,7 +186,7 @@ elif [ -f "$W/fib.c" ]; then
 else
     pin=$((pin + 1))
 fi
-echo "c6c: 默认路由钉（进程内不转交 / --emit-c99 仍转交 / --emit-c 仍旧后端 / -o 目录拒）：$pin/4"
+echo "c6c: 默认路由钉（进程内不转交 / --emit-c99 仍转交 / --emit-c == --emit-c-ast / -o 目录拒）：$pin/4"
 
 # 6) N1 locator 接线：同一份带 import 闭包的失败语料，两边 未支持构造 的
 #    (path,line,col) 多重集合排序后必须逐条相等；不比本就不同的命令名前缀。
@@ -219,9 +218,9 @@ else
 fi
 
 if [ "$pink" -ne 0 ] || [ "$bytes" -ne 0 ] || [ "$rcd" -ne 0 ] || [ "$halffit" -ne 0 ]; then
-    echo "c6c: --emit-c-ast 对拍有红：字节差异 $bytes / rc 差异 $rcd / 半截产物 $halffit / 路由钉失败 $pink"
+    echo "c6c: --emit-c 对拍有红：字节差异 $bytes / rc 差异 $rcd / 半截产物 $halffit / 路由钉失败 $pink"
     echo "c6c: 差异清单：$difflist"
     exit 1
 fi
-echo "c6c: --emit-c-ast 进程内入口与 c6c99 --single-c 逐字节一致（相同 $((same + 0)) 份，差异 0 条）"
+echo "c6c: --emit-c --single-c 进程内入口与 c6c99 --single-c 逐字节一致（相同 $((same + 0)) 份，差异 0 条）"
 exit 0
