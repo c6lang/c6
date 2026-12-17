@@ -197,6 +197,35 @@
 `:158-162` FATAL），且 cmake 侧（`-P` 看暂存树）与 `pkgcheck.sh:77-81`（shell 看真安装树）**两道防线独立**
 ⇒ 只改清单不改 install、只改 install 不改清单、只改一处清单，三种作弊**都会红**。
 
+## 8b. 批 6 拍板与细分（2026-12-18，sub-097/098 取证后）
+
+**总原则：删的是独立程序与转交机制，不删语言/CLI 覆盖。** 6a/6b 完成时 c99-cli/ext/import 仍须 **139/61/38**；6c 只许删 3 条转交专属断言，目标是 **136/61/38**。任何其他计数下降都必须当作覆盖损失，不许写成「自然减少」。
+
+### 6a：c6c 能力承接（先施工，暂留 c6c99 作对照）
+
+1. **真实逐文件模式**：修正批 2 后 public main 无条件追加 `--single-c` 的过渡行为，恢复 U3 原意：`--emit-c` 默认逐文件，`--single-c` 才合并。逐文件必须保留 import peers、跨 TU 声明收集、同名输出冲突预检与失败原子性；**禁止用循环调用 single-file 冒充**。shared runtime 必须继续生成对应 sidecar；inline/none 语义不变。
+2. **输出语义**：`-o <已存在目录>` 沿用 U4 的 **basename 拍平**，并反钉 `src/foo.c`、`a/b.c` 等层级路径不存在；**不新增自动 mkdir**，迁移测试先建目录。无 `-o` 时，逐文件按输入 basename 写 `<name>.c`，`--single-c` 保持 `a.c`；同名冲突必须 rc2 且不写半截产物。
+3. **`-test` 开放给 public AST 单文件路**：这是删除独立程序后为保留 runner 覆盖所作的新决定，**取代批 2 的临时「保持拒」**。main 转发 `O.test/O.test_filter`；filter-only 同样开启 test mode；逐文件 + test 仍明确 rc2。`test-flag.sh` 同批改成新的分层判据，不能一边开放一边留旧互斥断言。
+4. **真实 `--dump-ast` / `--check`**：由 std parser/AST 驱动承接原语义：合法输入 rc0、非法输入 rc1、诊断含真源位置、check 不写 C 文件。**不得拿 native 前端的 `--ast-dump` 或 `-fsyntax-only` 冒充**（实测非法源仍 rc0/诊断格式不同）。现有四个移植期 `--lex/ast/pp/parse-dump` 脚手架不动，留批 7。
+5. 6a 验收除全链外，必须有：多输入逐文件跨 TU 运行、shared sidecar、同名冲突、test PASS/FAIL/filter、真实 dump/check 负例；113 份单文件产物与 c6c99 仍逐字节相同。
+
+### 6b：测试迁移（c6c99 仍暂留，方便对拍）
+
+- `c99-cli.sh` 139 条、`c99-ext.sh` 61 条、`c99-import.sh` 38 条逐组迁到 public `c6c --emit-c [--single-c]`；A 直接换命令，B 只按 basename 改路径，D 用 6a 的真实能力，E 的 3 条转交测试在 6c 才删。
+- `c99-inproc.sh` 删除独立 oracle 对拍前，先改成**单侧自证**：固定 **113 份 C + 17 份 examples = 130 份成功**、**2 份指定失败**，断言产物非空/预期诊断/无半截文件；坐标固定为 sub-097 实测的 **20 条 golden 多重集合**，继续反钉 `(buf)` 与缓冲坐标。`--emit-c` 对 `--emit-c-ast` 自 cmp 不算新增覆盖。
+- `c99-perf.sh`/`c99perf.py` 迁移 single 与真正 per-file 两种模式，**12/12 bench 与阈值不放宽**；perf 虽不在默认 8 条 CTest 中，仍必须实测。
+- `emit-backend.inc` 的 ast 腿继续是 `$C6C --emit-c --single-c`，不得借迁移改尺子口径。
+
+### 6c：转交、构建、安装拆除
+
+- 删 `main.c6` 的 `--emit-c99` help、`c6c_run_c99()` 与 argv 派发；保留 `C6C_SELF_DIR`、`C6C_ARGV0`、stdub/native 共用 fork/exec 设施。
+- 删 `C6CCheck.cmake` 的 c6c99 target 与 4 个 DEPENDS，保留 c99cli/ext/import/perf target 名及聚合关系；删 cli §8 的 **3 条**转交断言与 inproc 的转交钉。
+- 安装面同批改：no-tcc bin 从 **4 名字/3 产物**变为 **3 名字 `{c6,c6c,stdub}` / 2 产物**；`c6` 与 `c6c` 仍是同一二进制的两个名字。`C6CInstall.cmake`、`C6Install.cmake`、`C6CheckInstall.cmake`、`C6Packaging.cmake` 注释、`pkgcheck.sh` want/ok 文案缺一不可。
+- `examples/c6c99.c6` 源码在 6c 可暂留但不得再由构建/安装引用，批 7 才处置；`c6c.lock` 本阶段仍不动。
+- 验收必须含 stage/check-install/pkgcheck 与 TGZ（工具允许时 DEB/RPM）内容精确集合，以及「多装 c6c99 仍红」的反例。GitHub Release 仍是 **7 资产**：删除的是包内 bin，不是包/矩阵/校验和。
+
+**文件所有权串行**：6a（`main.c6`/`stdemitc.c6`/必要 CLI 测试）→ 6b（五个测试脚本 + perf Python）→ 6c（`main.c6` + CMake/安装 + 转交专属测试）。这些文件不得无协调并行。
+
 ## 9. monitor 复核记录（不采信工人自报的部分，逐条）
 
 - `tests/unit/run.sh:60-120` 内 `diff|cmp|md5` **0 命中**（只有 `ok` 行）⇒ U5 定案。
