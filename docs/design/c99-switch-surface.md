@@ -230,6 +230,15 @@
 
 **文件所有权串行**：6a（`main.c6`/`stdemitc.c6`/必要 CLI 测试）→ 6b（五个测试脚本 + perf Python）→ 6c（`main.c6` + CMake/安装 + 转交专属测试）。这些文件不得无协调并行。
 
+## 8c. 批 7 收尾定案（sub-107 取证后，待 6c 独立验收合并）
+
+- **7a 脚手架与现役注释**：删除 `--lex-dump`、`--ast-dump`、`--pp-dump`、`--parse-dump` 的 help/dispatch 及四个桥中的 dumper 实现（明确块约 **1,522 行**）；四个宿主 C 桥保留，因为现役 std AST 后端仍使用其中的类型、arena、parser、pp/locator 与 parse ring。public 真 `--dump-ast`/`--check` 与内部 `--emit-c-ast` 不动。
+- **旧 CLI 别名同批删**：`--emit-c99-single` 不再作为 public `--single-c` 的兼容别名；public 与 stdemitc 内层都按未知选项 rc2 拒绝。合并入口统一为 `--single-c`。7a 为 public 外层和内层各加定向拒绝断言，防止只删外层后由 stdemitc 静默收下。
+- **7b 示例与垃圾**：删除无构建/安装/测试依赖的 `examples/c6c99.c6`（**1,925 行**）；删除 `git ls-files` 确认的 13 个根目录日志/C 残渣/空文件与 tracked pyc，补精准 ignore。`out/` 的 1,573 个 tracked 文件另立治理批，不混入。
+- **7c lock 与门禁**：所有 `.c6` 改完后用 `c6c lock` 重生成真实闭包（6c+7a 快照为 **62 条**），不得手工凑数；三个独立入口与 `std/analysis/ub.c6` 不属于此闭包。升级 `pm-tests.sh` 现有单项钉，在 TMP 镜像同时验 `build --locked` 正例 rc0、缺 `src/pm.c6` 一条后 rc2 且报「不符」。
+- **7d 现行文档与 CHANGELOG**：README/CLI/C99 后端/安装布局与发版 skill 改为 public `--emit-c`、默认 per-file、`--single-c`、真 dump/check；安装 bin 为 `{c6,c6c,stdub}` 三名字/两产物。`stdub` 是独立 UB 检查器；不得写成「交付只有一个可执行文件」。历史设计文档与旧 CHANGELOG 段不做全仓替换。
+- **依赖顺序**：必须先等 6c 合并，再按 **7a → 7b → 7c → 7d**。lock 含 main/stdemitc hash，不能提前生成；7d 不改 `.c6`，不会使 7c 失效。每批独立验收。
+
 ## 9. monitor 复核记录（不采信工人自报的部分，逐条）
 
 - `tests/unit/run.sh:60-120` 内 `diff|cmp|md5` **0 命中**（只有 `ok` 行）⇒ U5 定案。
@@ -245,4 +254,4 @@
 1. **`--emit-c` 换宿主后要不要顺带获得 `-test` 能力**（`c6c99` 有、旧 `c6c --emit-c` 拒）——
    这决定批 2 是「保持拒」还是「开新路 + 同批改 `test-flag.sh:227`」。**默认口径：保持拒**（不新增能力，
    避免把「换实现」与「加功能」混在一笔里）。
-2. `examples/c6c99.c6` 最终**删除还是降级为参考实现**（批 7）——留着的价值是 §7 的异构 oracle 与 R2 的宿主-cc 参照。
+2. `examples/c6c99.c6`：已于 §8c 按用户「不留独立发射器」定案删除；其异构 oracle 职责已由 6b 的单侧固定语料、诊断与 golden 坐标断言承接，不再保留第二份 CLI。
