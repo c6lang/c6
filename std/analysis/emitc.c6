@@ -127,13 +127,45 @@
  */
 #include <string.h>
 
+/* ================= 两套口径（同一份发射行为） =================
+ *
+ * 本文件同时被两个世界吃：
+ *
+ *  1. **模块口径**（默认分支）：examples/{c6c99,stdub}.c6 靠 `import
+ *     std.analysis.emitc;` 用它（c99cli / c99ext / `c6c/tests/c` 那 113 份语料的
+ *     普查跑的就是这份）。
+ *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c 的 stage0 是宿主 C 编译器（或
+ *     tcc/c6）把 `src/c6c.c6` 一个 TU 直接编出来（cmake/C6CBuild.cmake:26-35），
+ *     那一把不认 module / import / `char[:]` / test 块。`c6c/src/stdemitc.c6` 在
+ *     文本 include 本文件之前定义 C6C_STD_C，走下面的替身写法。
+ *
+ * C6C_STD_C 分支只换**写法**、不换行为，三处：
+ *   - module/import 五行 + `S` 宏：C 口径不给模块声明，`S` 改用桥上的 `LXS`；
+ *   - 切片：`(char[:]){ p, n }` 一律写成 `LXS(p, n)`（实测 8 处，含 `S` 宏那一行），
+ *     模块口径展开回原样，C 口径用字段名一致（data/len）的 `LxSlice`；
+ *   - 自测段（`em_test_count` + 7 个 test 块，连续尾段）：宿主 C 不认 test 语法，
+ *     C 口径整段不编。
+ *
+ * 撞 c6c 符号的名字一律**不在本文件里 alias**，由 c6c/src/stdemitc.c6 在 include
+ * 之前定义、整组 include 完再 #undef（配方与坑都写在 c6c/src/stdlex.c6 顶部）。
+ * 本模块的顶层名（函数全带 em_ / emitc_ / cl_ 前缀，tag 全带 Em / Emit）与
+ * c6c/src/** 的定义名实测**零撞名**，一个 alias 都不需要；需要的只有裸 tag 的
+ * typedef（14 个）与 i64 / u64 / f64 的同型替身，全在那座桥上。
+ */
+#ifdef C6C_STD_C
+/* C 口径：module/import、Str / LXS 替身、i64 / u64 / f64 对齐、Em* / Emit* 那 14
+ * 个裸 tag 的 typedef 都由 c6c/src/stdemitc.c6 给出 */
+#define S(lit) ((Str){ LXS((char *)(lit), (int)(sizeof(lit) - 1)) })
+#else
 module std.analysis.emitc;
 import std.core.types;
 import std.core.mem;
 import std.text.str;
 import std.analysis.ast;
-
-#define S(lit) ((Str){ (char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) } })
+/* char[:] 复合字面量的别名；C 口径下由 stdemitc.c6 定义成 LxSlice 版 */
+#define LXS(d, n) ((char[:]){ (d), (n) })
+#define S(lit) ((Str){ LXS((char *)(lit), (int)(sizeof(lit) - 1)) })
+#endif
 
 enum EmitCLimits {
     EMITC_MAX_SLICES = 32,
@@ -583,7 +615,7 @@ static int em_str_has_prefix(Str a, const char *z)
 
 static Str em_empty(void)
 {
-    Str s = { (char[:]){ 0, 0 } };
+    Str s = { LXS(0, 0) };
 
     return s;
 }
@@ -4426,7 +4458,7 @@ static Str em_pool_name(EmitC *self, Str mod, Str nm)
     for (i = 0; i < nm.s.len; i++)
         self->pool[self->pool_n++] = nm.s.data[i];
     self->pool[self->pool_n] = 0;
-    out.s = (char[:]){ self->pool + start, need };
+    out.s = LXS(self->pool + start, need);
     return out;
 }
 
@@ -4465,7 +4497,7 @@ static Str em_pool_join(EmitC *self, Str a, Str sep, Str b)
                 if (self->pool[off + a.s.len + sep.s.len + k] != b.s.data[k])
                     same = 0;
             if (same) {
-                out.s = (char[:]){ self->pool + off, need };
+                out.s = LXS(self->pool + off, need);
                 return out;
             }
         }
@@ -4483,7 +4515,7 @@ static Str em_pool_join(EmitC *self, Str a, Str sep, Str b)
     for (i = 0; i < b.s.len; i++)
         self->pool[self->pool_n++] = b.s.data[i];
     self->pool[self->pool_n] = 0;
-    out.s = (char[:]){ self->pool + start, need };
+    out.s = LXS(self->pool + start, need);
     return out;
 }
 
@@ -4953,8 +4985,8 @@ static void em_ref_type_any(EmitC *self, Str name)
             break;
         }
     if (dot > 0 && dot < name.s.len - 1) {
-        mod.s = (char[:]){ name.s.data, dot };
-        leaf.s = (char[:]){ name.s.data + dot + 1, name.s.len - dot - 1 };
+        mod.s = LXS(name.s.data, dot);
+        leaf.s = LXS(name.s.data + dot + 1, name.s.len - dot - 1);
         best = em_sym_find_mod(self, mod, leaf,
                                (1 << EM_SYM_TAG) | (1 << EM_SYM_TDEF)
                                | (1 << EM_SYM_IFACE));
@@ -10394,7 +10426,7 @@ static int em_asm_has_rename(Str t, int from, int to)
 
             while (i < to && em_asm_ident_ch(t.s.data[i]))
                 i++;
-            id.s = (char[:]){ t.s.data + s0, i - s0 };
+            id.s = LXS(t.s.data + s0, i - s0);
             if (em_str_has_prefix(id, "c6_") || em_str_has_prefix(id, "__c6_")
                 || em_str_has_prefix(id, "__tcc_"))
                 return 1;
@@ -13201,6 +13233,9 @@ int emitc_runtime_source(EmitC *self)
     return em_rt_run(self, 0);
 }
 
+#ifndef C6C_STD_C                        /* 宿主 C 不认 test 块语法：下面的自测段
+                                         ** （em_test_count + 7 个 test 块，连续尾段）
+                                         ** 只在模块口径编；配方见 c6c/src/stdlex.c6 */
 /* ---- 自测 ---- */
 
 static int em_test_count(const char *s, const char *sub)
@@ -14059,3 +14094,5 @@ test "批次11：AS_ASM 原文透传/拼写归一/两处退回 TODO" {
     if (strstr(out2, "c6_v") != 0 || strstr(out2, "nop;") != 0)
         return err(12, "不可透传的原文漏进了产物");
 }
+
+#endif /* !C6C_STD_C：自测段与 test 块只在模块口径编 */

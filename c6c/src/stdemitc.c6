@@ -1,0 +1,290 @@
+/* stdemitc.c6 —— 把 std/analysis/emitc.c6（新 C99 后端发射器，AST -> 可读 C99，
+ *               14,096 行）按「宿主 C 口径」并进 c6c 单 TU（B-a 纯桥批）
+ *
+ * 配方与 stdlex.c6 / stdast.c6 / stdpp.c6 / stdparse.c6 完全一致（那四个是原本）：
+ * std 侧保留 module 口径，同一份源码加 `#ifdef C6C_STD_C` 分支；本文件给出宿主 C
+ * 侧的替身、裸 tag 的 typedef 与撞名 alias，然后文本 include，用完 #undef 还回去。
+ *
+ * 排位：必须在 stdlex.c6（要 LxSlice/LxStr 替身）、stdast.c6（要 StdArena /
+ * stdx_arena_make / stdx_arena_alloc、14 个 Ast* 的 typedef、`ast_*_kind_name`
+ * 那批查询口）与 stdparse.c6（要 `Program` / `parse_program_file`，脚手架用它拿
+ * AST）之后；本文件按「include 清单只追加到块尾」排在 src/c6c.c6 的最后。
+ * emitc 整体搬完、旧后端 c99.c6 删掉之后，这一行连同本文件摘除。
+ *
+ * ⚠ **本批不接线**（硬约束：默认行为一字不变）：main.c6 不在本批改动面内，所以下面
+ * 那段 SCAFFOLD 脚手架**没有任何调用点**——它存在的唯一理由是「桥进来的符号必须真的
+ * 被引用一次」，否则宿主/链接器可以整段丢弃，「桥成功」就是假的。它是 extern 链接的
+ * 函数（不是 static：static + 零调用在 -O2 下会被当死代码删掉，取证就没了），
+ * `--emitc-dump` 这个入口留给后面的「切默认」批在 main.c6 里挂。
+ *
+ * 本批替身需求（替身**本体**已在前三个桥里定义好，typedef / static 函数是 TU 级
+ * 可见的，这里只重新 #define 一次别名）：
+ *   Str / LXS  —— std.text.str 的 `struct Str { char[:] s; }` 与 char[:] 复合字面量；
+ *                  emitc.c6 实测 8 处切片写法（含 `S` 宏那一行），两口径同一份写法
+ *   i64 / u64  —— std.core.types 是 signed/unsigned long long，而 c6c/src/c6c.c6
+ *                  顶部的 stdint 版是 long：**同宽不同型**。emitc.c6 的类型层与常量
+ *                  折叠全程走 i64（`em_i64` / `em_cexpr_val` / case 值域…），不对齐
+ *                  就是两套口径中间型不一样。
+ *   f64        —— std 是 double；c6c 根本没有这个名字（`em_f64` 收 float/double/
+ *                  long double 的位宽分支）。
+ *                  名字各批自起（stdpp 用 StdI64/StdU64、stdparse 用 StdPsI64/
+ *                  StdPsU64、本批 StdEmI64/StdEmU64/StdEmF64）：组尾已 #undef 还回，
+ *                  复用别组的宏名只会让后一批静默踩前一批的 typedef。
+ *   Arena      —— **emitc.c6 的 C 口径自身不需要**（`Arena` / `arena_make` 只出现在
+ *                  被 #ifndef C6C_STD_C 排掉的自测段里）。这里的别名只给本文件的
+ *                  脚手架拿去喂 parse_program_file，不改发射行为。
+ *   usize      —— 不给别名：emitc.c6 里 0 处把 `usize` 当类型用。
+ *   TK_*       —— 不给别名：emitc.c6 不碰词法（`TK_` 全文 0 命中）。
+ *
+ * 撞名（实测为准）：emitc.c6 的顶层名与 c6c/src/** 的定义名逐个比对为**零撞名**
+ * ——函数全带 em_ / emitc_ / cl_ 前缀，tag 全带 Em / Emit 前缀，枚举常量全带
+ * EMITC_ / EM_ 前缀；再叠上 stdast/stdpp/stdparse 三批的实测结论（那三批各自只撞
+ * 过 AstDump / 无 / 17 个，都是 parse 那族），本桥**一个 alias 都不需要**。落地铁证：
+ * 去掉下面全部 typedef 直接编宿主 cc，报出来的只有「裸 tag 不是类型名」一类，
+ * 没有一条 redefinition / conflicting types。#undef 仍留在整组最后。
+ */
+
+#define C6C_STD_C 1
+
+/* ---- 本组自己的同型替身（名字只在本批用，组尾连同宏一起还掉）---- */
+typedef signed long long StdEmI64;
+typedef unsigned long long StdEmU64;
+typedef double StdEmF64;
+
+#define Str   LxStr                    /* stdlex.c6 给的 char[:] 替身包装 */
+#define LXS(d, n) ((LxSlice){ (char *)(d), (int)(n) })
+#define Arena StdArena                 /* stdast.c6 给的 bump 池替身 */
+#define arena_make stdx_arena_make
+#define ARENA_ALLOC(a, size, align) stdx_arena_alloc((StdArena *)(a), (size), (align))
+#define i64   StdEmI64
+#define u64   StdEmU64
+#define f64   StdEmF64
+
+/* ---- 裸 tag 的 typedef（c6 的「结构体名即类型名」，grammar §3.7）----
+ * 放在 include 之前：宿主口径里 `struct EmitC { … };` 之后裸写 `EmitC e` 不成立，
+ * emitc.c6 从头到尾大量 `EmitC *self`、`EmitOpts opts`、`EmClean *c` 都靠这些名字。
+ * 先 typedef 再定义结构体是标准 C，两套口径的字段布局与顺序一模一样（本批不许动
+ * 任何字段顺序，产物体逐字节不变这条红线依赖它）。
+ * 七个 struct tag 按源码出现序（EmitOpts 必须排在 EmitC 之前定义，因为 EmitC 里是
+ * **按值**嵌的 EmitOpts）；七个 enum tag 只为「名字即类型名」这一条补齐，emitc.c6
+ * 内部没有把它们当类型用。 */
+typedef struct EmitOpts EmitOpts;
+typedef struct EmClean EmClean;
+typedef struct EmVis EmVis;
+typedef struct EmClosCap EmClosCap;
+typedef struct EmClosLit EmClosLit;
+typedef struct EmClosSig EmClosSig;
+typedef struct EmitC EmitC;
+typedef enum EmitCLimits EmitCLimits;
+typedef enum EmSymKind EmSymKind;
+typedef enum EmitRuntime EmitRuntime;
+typedef enum EmGenericPick EmGenericPick;
+typedef enum EmCleanKind EmCleanKind;
+typedef enum EmVisFeat EmVisFeat;
+typedef enum EmitPrec EmitPrec;
+
+#include "../../std/analysis/emitc.c6"
+
+/* ---- --emitc-dump：进程内调用上面这份发射器（移植期脚手架） ----
+ *
+ * 用法（本批**没有**这个开关；下一批在 main.c6 里按 std_ast_dump / std_pp_dump /
+ * std_parse_dump 同法挂一条 static 原型 + 一个分支）：
+ *     c6c --emitc-dump FILE ...
+ *
+ * 每份输入一段，全部在**本进程内**跑：std/analysis/parse.c6 建 AST ->
+ * emitc.c6 两趟发射（先 buf=0 量长度、再按量出来的尺寸重放）：
+ *   # file <path> size= need= bytes= finish= nerr= rt= rf= unit= ubytes=
+ *     need    = 第一趟量出来的字节数（emitc_program 的返回值）
+ *     finish  = 第二趟 emitc_finish 的原值（-1 放不下 / -2 有未支持节点 / >0 成功）
+ *     nerr    = emitc_errors（未支持节点数）
+ *     rf      = emitc_runtime_flags（1=slice 2=err 4=fstr），与 examples/c6c99.c6
+ *               写 c6rt 时读的是同一个值
+ *     unit=   = 逐 unit 口径（emitc_unit）的字节数：同一份 AST 两条路的对照
+ *   <第二趟发出来的 C99 原文（分块打印，1024 字节一块）>
+ * 尾部：# done files= bytes=
+ *
+ * 输出纪律与前几批同一条：模块口径那侧的 printf 会被 c6 自带运行时
+ * （c6c/lib/rt.c6:3862 `char obuf[4096]`）在 4095 字节处截断，所以可变长内容一律
+ * 分块；**指针值一个都不打**。接线之后这一段被逐字抽给模块口径的参考程序
+ * （`import std.analysis.emitc` 编出来的 dumper），diff=0 才是「桥没改行为」的证据。
+ */
+/* SCAFFOLD-BEGIN */
+
+#define STD_EM_CHUNK  1024
+#define STD_EM_BASE   (1 << 16)      /* 量不出来时的兜底缓冲 */
+
+static char *std_em_read(const char *path, int *len)
+{
+    FILE *f = fopen(path, "rb");
+    long n = 0;
+    char *b = 0;
+
+    *len = 0;
+    if (!f)
+        return 0;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    n = ftell(f);
+    if (n < 0)
+        n = 0;
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    b = (char *)malloc((size_t)n + 1);
+    if (!b) {
+        fclose(f);
+        return 0;
+    }
+    if (n > 0 && fread(b, 1, (size_t)n, f) != (size_t)n) {
+        free(b);
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    b[n] = 0;
+    *len = (int)n;
+    return b;
+}
+
+/* 路径 -> Str 视图。**不能**用 S(path)：S() 按 sizeof 量长度，只对字面量成立
+ * （stdast.c6 那批实测把 c6c/bench/... 切成 7 个字符）。 */
+static Str std_em_path(const char *z)
+{
+    return (Str){ LXS((char *)z, (int)strlen(z)) };
+}
+
+static void std_em_puts(Str s)
+{
+    int k = 0;
+
+    if (!s.s.data || s.s.len <= 0)
+        return;
+    while (k < s.s.len) {
+        int m = s.s.len - k < STD_EM_CHUNK ? s.s.len - k : STD_EM_CHUNK;
+
+        printf("%.*s", m, s.s.data + k);
+        k += m;
+    }
+}
+
+int std_emitc_dump(int argc, char **argv, int at)
+{
+    int i = 0;
+    int bad = 0;
+    int files = 0;
+    long total = 0;
+
+    for (i = at + 1; i < argc; i++) {
+        const char *path = argv[i];
+        int len = 0;
+        char *buf = 0;
+        size_t pool = 0;
+        char *mem = 0;
+        Arena a = { 0, 0, 0 };
+        Program *p = 0;
+        EmitOpts o = { 0 };
+        EmitC e1 = { 0 };
+        EmitC e2 = { 0 };
+        EmitC e3 = { 0 };
+        char *out = 0;
+        int cap = 0;
+        int need = -1;
+        int n = -1;
+        int un = -1;
+
+        if (strcmp(path, "--") == 0)
+            continue;
+        buf = std_em_read(path, &len);
+        if (!buf) {
+            fprintf(stderr, "c6c: --emitc-dump: 打不开 %s\n", path);
+            bad = 1;
+            continue;
+        }
+        /* 池与 --parse-dump 同一算法（8 MiB + 160×size）：两套口径必须算出同一个数，
+         * 否则分配失败的边界不同，need/nerr 会假红。 */
+        pool = (size_t)(8u << 20) + (size_t)len * 160u;
+        mem = (char *)malloc(pool);
+        if (!mem) {
+            fprintf(stderr, "c6c: --emitc-dump: 内存不够（%s）\n", path);
+            free(buf);
+            return 1;
+        }
+        memset(mem, 0, pool);
+        a = arena_make((void *)mem, (int)pool);
+        p = parse_program_file(&a, std_em_path(path), (Str){ LXS(buf, len) });
+        if (!p || !p->ast) {
+            printf("# file %s parse=0\n", path);
+            free(mem);
+            free(buf);
+            files++;
+            continue;
+        }
+        memset(&o, 0, sizeof o);   /* = { 0 } 的等价写法，留着只为读代码的人一眼看懂 */
+        o.single_file = 1;
+
+        /* 第一趟：buf=0 只量长度 + 统计 nerr（emitc 的「失败不写半截」纪律） */
+        emitc_open(&e1, 0, 0, o);
+        need = emitc_program(&e1, p->ast);
+        if (need > 0)
+            cap = need + 1;
+        else
+            cap = STD_EM_BASE;
+        out = (char *)malloc((size_t)cap);
+        if (!out) {
+            fprintf(stderr, "c6c: --emitc-dump: 缓冲不够（%s need=%d）\n", path, need);
+            free(mem);
+            free(buf);
+            return 1;
+        }
+        /* 第二趟：同一份 AST、同一个 opts，在真缓冲上重放 */
+        memset(out, 0, (size_t)cap);
+        emitc_open(&e2, out, cap, o);
+        if (emitc_program(&e2, p->ast) >= 0)
+            n = emitc_finish(&e2);
+        /* 逐 unit 口径（emitc_unit）：同一份 unit 只发一个文件，量长度 */
+        emitc_open(&e3, 0, 0, o);
+        un = emitc_unit(&e3, p->unit);
+
+        printf("# file %s size=%d need=%d bytes=%d finish=%d nerr=%d"
+               " rt=%d rf=%d unit=%d ubytes=%d\n",
+               path, len, need, n, n, emitc_errors(&e2),
+               emitc_runtime_needed(&e2), emitc_runtime_flags(&e2),
+               p->unit ? 1 : 0, un);
+        if (n > 0) {
+            std_em_puts((Str){ LXS(out, n) });
+            printf("\n");
+            total += n;
+        }
+        free(out);
+        free(mem);
+        free(buf);
+        files++;
+    }
+    printf("# done files=%d bytes=%ld\n", files, total);
+    return bad ? 1 : 0;
+}
+/* SCAFFOLD-END */
+
+/* 替身与对齐宏只服务于上面这组 std 模块（含脚手架），用完一律还掉：本文件按配方
+ * 追加在 src/c6c.c6 include 清单的块尾，后面没有别的文件，但 c6c 的符号名
+ * （Str / LXS / S / Arena / i64 / u64 / f64 …）绝不能被我们改指到别处去，留着就是
+ * 「后面的 std 模块（cfg/ub）静默落在 c6c 同名不同值符号上」那个坑
+ * （stdlex.c6:50-56、:147-151 两次警告）。
+ * 14 个裸 tag 的 typedef 还不掉（typedef 不是宏），但 c6c/src/** 实测没有同名 tag，
+ * 留着不会改指任何东西；后面的批次若新增同名符号，按 stdast.c6 撞 AstDump 那次
+ * 的做法在本文件里给它们换名，而不是去改 c6c 既有符号。 */
+#undef Str
+#undef LXS
+#undef S            /* emitc.c6 两口径各自 define 过同文本宏，还掉免得串到别处 */
+#undef Arena
+#undef arena_make
+#undef ARENA_ALLOC
+#undef i64
+#undef u64
+#undef f64
+#undef STD_EM_CHUNK
+#undef STD_EM_BASE
+#undef C6C_STD_C
