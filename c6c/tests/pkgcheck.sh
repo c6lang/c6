@@ -63,6 +63,22 @@ for f in bin/c6 bin/c6c c6/lib/libc6c.a c6/lib/libc6c.so \
          c6/lib/cmake/c6/c6Config.cmake c6/lib/cmake/c6c/c6cConfig.cmake; do
     [ -e "$PREFIX/$f" ] || miss="$miss $f"
 done
+# --- 1b. bin/ 精确集合：权威清单下放到这里 ---
+# want 必须与 cmake/C6Install.cmake 顶部的 C6_INSTALLED_BINS 同批改（那边是
+# 唯一权威，本脚本只是把它下放成一条更近的断言）。本脚本跑在
+# -DC6_ENABLE_TCC=OFF 上：bin/ 只有这 4 条，没有 tcc 软链（tcc 只属于 tcc flavour）。
+# 少装、多装、改名都在这一条红，不用等 check-install 的 DESTDIR 那条路。
+want="c6 c6c c6c99 stdub "
+got=""
+for f in "$PREFIX"/bin/*; do
+    { [ -e "$f" ] || [ -L "$f" ]; } || continue
+    got="$got$(basename "$f") "
+done
+if [ "$got" = "$want" ]; then
+    ok "bin/ 集合与权威清单一致（c6 c6c c6c99 stdub，无 tcc 软链）"
+else
+    bad "bin/ 集合与权威清单不一致" "want '$want' got '$got'"
+fi
 if [ -z "$miss" ]; then
     ok "安装树齐全（bin/c6 + bin/c6c / c6/lib/libc6c.* / c6/host/include/c6lib.h / c6/{include,lib} 自带头与 rt.c6 / c6/lib/pkgconfig / c6/lib/cmake）"
 else
