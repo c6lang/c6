@@ -186,7 +186,7 @@ elif [ -f "$W/fib.c" ]; then
 else
     pin=$((pin + 1))
 fi
-echo "c6c: 默认路由钉（进程内不转交 / --emit-c99 仍转交 / --emit-c == --emit-c-ast / -o 目录拒）：$pin/4"
+echo "c6c: 默认路由钉（进程内不转交 / --emit-c99 仍转交 / --emit-c --single-c == --emit-c-ast / -o 目录拒）：$pin/4"
 
 # 6) N1 locator 接线：同一份带 import 闭包的失败语料，两边 未支持构造 的
 #    (path,line,col) 多重集合排序后必须逐条相等；不比本就不同的命令名前缀。
