@@ -744,7 +744,46 @@ static void std_em_report_parse_errors(const char *path, Program *p,
                 p->nerr);
 }
 
-/* 发射失败时把产物缓冲里的 TODO 注释摘出来打 stderr（纯诊断路径）。 */
+/* 发射期定位：unit 先查命令行项，再查 import 闭包；两边都保存各自 pp_expand
+ * 的 PpResult。反查失败返回 0，由 em_todo 显式标 (buf)，绝不伪造真源坐标。 */
+static AstUnit *std_em_imp_unit[STD_EM_MAX_IMP];
+static PpResult *std_em_imp_pp[STD_EM_MAX_IMP];
+static int std_em_imp_n;
+
+static int std_em_locate(void *ctx, AstUnit *u, int line, int col, Str *path,
+                         int *oline, int *ocol)
+{
+    PpResult *pp = 0;
+    PpLoc loc = { { LXS(0, 0) }, 0, 0, 0, { LXS(0, 0) }, { LXS(0, 0) } };
+    int i = 0;
+
+    (void)ctx;
+    if (!u)
+        return 0;
+    for (i = 0; i < STD_EM_MAX_IN; i++) {
+        if (std_em_items[i].unit != u)
+            continue;
+        pp = std_em_items[i].pp;
+        break;
+    }
+    if (!pp) {
+        for (i = 0; i < std_em_imp_n; i++) {
+            if (std_em_imp_unit[i] != u)
+                continue;
+            pp = std_em_imp_pp[i];
+            break;
+        }
+    }
+    if (!pp || !pp_locate(pp, line, col, &loc) || loc.line < 1)
+        return 0;
+    *path = loc.file;
+    *oline = loc.line;
+    *ocol = loc.col;
+    return 1;
+}
+
+/* 发射失败时把产物缓冲里的 TODO 注释摘出来打 stderr（纯诊断路径）。
+ * 坐标段照 c6c99 report_todos 拆成 path:line:col；区别只在诊断前缀。 */
 static void std_em_report_todos(char *buf, int need)
 {
     int i = 0;
@@ -753,19 +792,65 @@ static void std_em_report_todos(char *buf, int need)
     if (!buf || need <= 0)
         return;
     for (i = 0; i < need && n < 20; i++) {
+        int j = 0;
+        int k = 0;
+        int q = 0;
+        int sep = 0;
+        int kend = 0;
+        int pstart = 0;
+        int pend = 0;
+        int c1 = -1;
+        int c2 = -1;
+        int t = 0;
+        int ok = 0;
+        const char *isbuf = "";
+
         if (strncmp(buf + i, "/* TODO emitc: ", 15) != 0)
             continue;
-        {
-            int j = i + 15;
-            int k = j;
-
-            while (k < need && buf[k] != '*')
-                k++;
-            fprintf(stderr, "c6c: --emit-c-ast:   未支持构造: %.*s\n",
-                    k - j, buf + j);
-            n++;
-            i = k;
+        j = i + 15;
+        k = j;
+        while (k < need && buf[k] != '*')
+            k++;
+        /* 「kind @ 位置」按最后一个 " @ " 切分（kind 串自己可能带空格） */
+        for (q = j; q + 2 < k; q++)
+            if (buf[q] == ' ' && buf[q + 1] == '@' && buf[q + 2] == ' ')
+                sep = q;
+        kend = sep > 0 ? sep : k;
+        pstart = sep > 0 ? sep + 3 : k;
+        pend = k;
+        while (pend > pstart && buf[pend - 1] == ' ')
+            pend--;
+        while (kend > j && buf[kend - 1] == ' ')
+            kend--;
+        if (pend - pstart >= 5 && memcmp(buf + pend - 5, "(buf)", 5) == 0) {
+            isbuf = "（缓冲坐标）";
+            pend -= 5;
         }
+        /* 位置段是不是 `path:line:col`（末尾两段都只有数字） */
+        for (t = pstart; t < pend; t++)
+            if (buf[t] == ':') {
+                c1 = c2;
+                c2 = t;
+            }
+        ok = c1 > 0 && c2 > c1;
+        for (t = c1 + 1; t < pend && ok; t++) {
+            if (t == c2)
+                continue;
+            if (buf[t] < '0' || buf[t] > '9')
+                ok = 0;
+        }
+        if (pend - pstart == 7 && memcmp(buf + pstart, "unknown", 7) == 0)
+            fprintf(stderr,
+                    "c6c: --emit-c-ast: error: 未支持构造（无源位置）: %.*s\n",
+                    kend - j, buf + j);
+        else if (ok)
+            fprintf(stderr, "c6c: --emit-c-ast: %.*s: error: 未支持构造%s: %.*s\n",
+                    pend - pstart, buf + pstart, isbuf, kend - j, buf + j);
+        else
+            fprintf(stderr, "c6c: --emit-c-ast: error: 未支持构造: %.*s\n",
+                    k - j, buf + j);
+        n++;
+        i = k;
     }
     if (n >= 20)
         fprintf(stderr, "c6c: --emit-c-ast:   （只列前 20 处）\n");
@@ -774,7 +859,6 @@ static void std_em_report_todos(char *buf, int need)
 /* ---- import 闭包（= c6c99 的 imp_*：驱动层沿 unit->imports 递归补闭包，
  *      DFS 后序 program_add_unit；std/analysis 那一层零文件 IO） ---- */
 
-static AstUnit *std_em_imp_unit[STD_EM_MAX_IMP];  /* 模块名 -> 已解析的 unit */
 static char *std_em_imp_name[STD_EM_MAX_IMP];     /* 模块名（malloc 拷贝） */
 static char *std_em_imp_path[STD_EM_MAX_IMP];     /* 实际源文件路径 */
 static char *std_em_imp_text[STD_EM_MAX_IMP];     /* 预处理后正文（收 #include） */
@@ -782,7 +866,6 @@ static int std_em_imp_tlen[STD_EM_MAX_IMP];
 static int std_em_imp_state[STD_EM_MAX_IMP];      /* 0=没进 ap 1=递归中 2=已进 */
 static int std_em_imp_cli[STD_EM_MAX_IMP];        /* 1 = 命令行文件本身 */
 static void *std_em_imp_abuf[STD_EM_MAX_IMP];     /* 每个 import 自己的池 */
-static int std_em_imp_n = 0;
 
 static char *std_em_dup_cstr(const char *s)
 {
@@ -928,6 +1011,7 @@ static AstUnit *std_em_imp_parse_one(Arena *ca, const StdEmOpts *o,
         *bad = 1;
         return 0;
     }
+    std_em_imp_pp[k] = ppr;
     std_em_imp_text[k] = text;
     std_em_imp_tlen[k] = tlen;
     return p->unit;
@@ -1335,6 +1419,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
 
         memset(&e, 0, sizeof e);
         emitc_open(&e, 0, 0, eo);
+        emitc_set_locator(&e, std_em_locate, 0);
         r = emitc_program(&e, ap);
         need = emitc_finish(&e);
         if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
@@ -1346,6 +1431,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
             if (dbuf) {
                 memset(&d, 0, sizeof d);
                 emitc_open(&d, dbuf, STD_EM_TODO_CAP, eo);
+                emitc_set_locator(&d, std_em_locate, 0);
                 emitc_program(&d, ap);
                 emitc_finish(&d);
                 std_em_report_todos(dbuf, STD_EM_TODO_CAP - 1);
@@ -1360,6 +1446,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
         }
         memset(&e, 0, sizeof e);
         emitc_open(&e, body, need + 1, eo);
+        emitc_set_locator(&e, std_em_locate, 0);
         r = emitc_program(&e, ap);
         got = emitc_finish(&e);
         if (got != need || r < 0 || emitc_errors(&e) > 0) {

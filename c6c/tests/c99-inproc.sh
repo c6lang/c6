@@ -189,6 +189,35 @@ else
 fi
 echo "c6c: 默认路由钉（进程内不转交 / --emit-c99 仍转交 / --emit-c 仍旧后端 / -o 目录拒）：$pin/4"
 
+# 6) N1 locator 接线：同一份带 import 闭包的失败语料，两边 未支持构造 的
+#    (path,line,col) 多重集合排序后必须逐条相等；不比本就不同的命令名前缀。
+coord_bad=0
+coord_src="$ROOT/examples/stdasync5.c6"
+"$C6C" --emit-c-ast -I "$ROOT" -o "$W/coord-inproc.c" "$coord_src" \
+    >"$W/coord-inproc.log" 2>&1 || :
+"$C6C99" --emit-c99 --single-c -I "$ROOT" -o "$W/coord-c99.c" "$coord_src" \
+    >"$W/coord-c99.log" 2>&1 || :
+for side in inproc c99; do
+    sed '/未支持构造/s/^c6c: --emit-c-ast: //' "$W/coord-$side.log" |
+    sed -n 's/^\(.*:[0-9][0-9]*:[0-9][0-9]*\): error:.*/\1/p' |
+        sort >"$W/coord-$side.sorted"
+    ncoord=$(wc -l <"$W/coord-$side.sorted")
+    if [ "$ncoord" -lt 2 ]; then
+        coord_bad=$((coord_bad + 1))
+        bad "坐标钉：$side 只抽到 $ncoord 条坐标（至少 2 条，不能拿空集充数）"
+    fi
+done
+if ! cmp -s "$W/coord-inproc.sorted" "$W/coord-c99.sorted"; then
+    coord_bad=$((coord_bad + 1))
+    bad "坐标钉：进程内与 c6c99 的排序坐标集合不同"
+    diff -u "$W/coord-c99.sorted" "$W/coord-inproc.sorted" || :
+fi
+if [ "$coord_bad" -eq 0 ]; then
+    echo "c6c: 未支持构造坐标集合相等：ok $(wc -l <"$W/coord-inproc.sorted") 条"
+else
+    pink=$((pink + coord_bad))
+fi
+
 if [ "$pink" -ne 0 ] || [ "$bytes" -ne 0 ] || [ "$rcd" -ne 0 ] || [ "$halffit" -ne 0 ]; then
     echo "c6c: --emit-c-ast 对拍有红：字节差异 $bytes / rc 差异 $rcd / 半截产物 $halffit / 路由钉失败 $pink"
     echo "c6c: 差异清单：$difflist"
