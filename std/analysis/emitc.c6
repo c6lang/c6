@@ -12742,15 +12742,32 @@ static void em_program_all(EmitC *self, AstProgram *p)
     /* 次序同 em_unit_all：helper 结构体夹在「用户 typedef」与「聚合定义」之间
      * ——前者给它提供裸用的别名，后者按值内嵌它。 */
     em_iface_typedefs(self);
-    for (u = p->units; u; u = u->next)
+    /* 批次 IMPORT-A：合并模式（多 unit 一个 .c）下这三趟是**共享定义趟**，
+     * 每趟都必须把 owner 复位成「正在发的那个 unit」——
+     * 定义点前缀走 em_def_sym → em_owner_unit（ctx_unit ? : cur_unit），而
+     * em_scan_program 结束后 cur_unit 停在最后扫到的 unit 上，不复位就会让
+     * 所有 unit 的定义都按那一个模块名前缀发，引用侧却按真 owner 发，
+     * 于是「定义与引用两套名」。ctx_unit 显式清零：这三趟不在任何跨 unit
+     * 请求栈里，owner 就是当前 unit 本身。
+     * 单 unit 语料下 cur_unit 本来就是那个 u、ctx_unit 本来就是 0 ⇒ 逐字节不变。 */
+    for (u = p->units; u; u = u->next) {
+        self->cur_unit = u;
+        self->ctx_unit = 0;
         em_tag_typedefs(self, u->decls);
-    for (u = p->units; u; u = u->next)
+    }
+    for (u = p->units; u; u = u->next) {
+        self->cur_unit = u;
+        self->ctx_unit = 0;
         em_type_defs_unit(self, u, p, 0);
+    }
     em_slice_defs(self);
     em_tuple_defs(self);
     em_gen_defs(self);
-    for (u = p->units; u; u = u->next)
+    for (u = p->units; u; u = u->next) {
+        self->cur_unit = u;
+        self->ctx_unit = 0;
         em_type_defs_unit(self, u, p, 1);
+    }
     em_iface_vt_types(self);
     em_clos_types(self);
     em_protos_program(self, p);

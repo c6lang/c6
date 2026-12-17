@@ -948,6 +948,307 @@ static int compute_out_path(const Opts *o, int outdir, Item *it, char *out,
     return join_path(o->out, base, out, cap);
 }
 
+/* ---- 批次 IMPORT-B：驱动层 import 闭包 ----
+ *
+ * std/analysis 那一层是**零文件 IO** 的设计边界（七个文件 grep -c fopen 全 0）：
+ * parse 的 ps_import_decl 只把模块名记进 unit->imports，emitc 的 AD_IMPORT
+ * 分支直接 return —— 所以 import 在 C 产物里一个字节都不产。把模块正文真正
+ * 吃进来的活只能放驱动层（本文件）：沿 unit->imports 递归解析
+ * 「模块名 -> 文件路径」（'.' 换 '/'、补 .c6；依次试 -I 目录、引入方所在
+ * 目录、当前目录），**DFS 后序** program_add_unit —— 递归完依赖再加自己，
+ * 依赖天然排在前面（C 是顺序敏感语言：依赖的 typedef/tag 必须先发）。
+ * 环靠「先记账再递归」终止：模块名在递归**之前**就进登记表，绕回来直接命中
+ * 跳过；循环上界再配 AST_MAX_IMPORTS（ast.c6 里 imports[] 的容量，64）兜底。
+ * 找不到模块源文件：响亮告警一次并记账为「无源」，之后不再重复找——C 产物
+ * 与本批之前一致（import 只带声明），不静默也不打死。 */
+
+#define MAX_IMP 256
+#define IMP_NAME_CAP 256
+
+static AstUnit *imp_unit[MAX_IMP];  /* 模块名 -> 已解析的 unit（0 = 无源/没解析） */
+static char *imp_name[MAX_IMP];     /* 模块名（NUL 结尾的 malloc 拷贝） */
+static char *imp_path[MAX_IMP];     /* 实际源文件路径 */
+static char *imp_text[MAX_IMP];     /* 预处理后的正文（单文件模式收 #include 用） */
+static int imp_tlen[MAX_IMP];
+static int imp_state[MAX_IMP];      /* 0=没进 ap / 1=递归中（已记账） / 2=已进 ap */
+static int imp_cli[MAX_IMP];        /* 1 = 命令行文件本身 */
+static void *imp_abuf[MAX_IMP];     /* 每个 import 文件自己的 Arena 缓冲（不还） */
+static int imp_n = 0;
+
+static char *dup_cstr(const char *s)
+{
+    int n = (int)strlen(s);
+    char *p = (char *)malloc((size_t)n + 1);
+
+    if (!p)
+        return 0;
+    memcpy(p, s, (size_t)n + 1);
+    return p;
+}
+
+/* Str -> NUL 结尾的 malloc 拷贝；空串返回 0 */
+static char *str_to_cbuf(Str v)
+{
+    int n = v.s.len;
+    char *p = 0;
+
+    if (n <= 0 || !v.s.data)
+        return 0;
+    p = (char *)malloc((size_t)n + 1);
+    if (!p)
+        return 0;
+    memcpy(p, v.s.data, (size_t)n);
+    p[n] = 0;
+    return p;
+}
+
+/* unit 自己声明的 module 名（写进静态缓冲；没 module 声明返回 0）。
+ * imp_note 会立刻 dup，所以复用同一块缓冲是安全的。 */
+static char g_modname[IMP_NAME_CAP];
+
+static char *mod_name_of(AstUnit *u)
+{
+    int n = 0;
+
+    if (!u || u->module.s.len <= 0 || !u->module.s.data)
+        return 0;
+    n = u->module.s.len;
+    if (n >= IMP_NAME_CAP)
+        n = IMP_NAME_CAP - 1;
+    memcpy(g_modname, u->module.s.data, (size_t)n);
+    g_modname[n] = 0;
+    return g_modname;
+}
+
+/* 按模块名找登记表条目 */
+static int imp_find_name(const char *name)
+{
+    int i = 0;
+
+    if (!name || name[0] == 0)
+        return -1;
+    for (i = 0; i < imp_n; i++)
+        if (imp_name[i] && strcmp(imp_name[i], name) == 0)
+            return i;
+    return -1;
+}
+
+/* 按 unit 找登记表条目（命令行文件登记时用它拿下标） */
+static int imp_find_unit(AstUnit *u)
+{
+    int i = 0;
+
+    if (!u)
+        return -1;
+    for (i = 0; i < imp_n; i++)
+        if (imp_unit[i] == u)
+            return i;
+    return -1;
+}
+
+/* 先记账：哪怕 unit 还没解析、甚至根本没找到源，都先占一个条目 */
+static int imp_note(AstUnit *u, const char *name, const char *path, int cli)
+{
+    if (imp_n >= MAX_IMP)
+        return -1;
+    imp_unit[imp_n] = u;
+    imp_name[imp_n] = name ? dup_cstr(name) : 0;
+    imp_path[imp_n] = path ? dup_cstr(path) : 0;
+    imp_text[imp_n] = 0;
+    imp_tlen[imp_n] = 0;
+    imp_state[imp_n] = 0;
+    imp_cli[imp_n] = cli;
+    imp_n++;
+    return imp_n - 1;
+}
+
+/* 合并产物顶部 #include 段的缓冲上限。
+ * 参数是命令行文本总长（已含），这里只补加「闭包带进来、且真进了 ap」
+ * 的那些依赖模块的余量 —— 无 import 时这个函数与改前的式子等价。 */
+static long imp_inc_cap(long cli_text_total)
+{
+    long n = cli_text_total + 64 * (long)imp_n + 1;
+    int i = 0;
+
+    for (i = 0; i < imp_n; i++)
+        if (!imp_cli[i] && imp_state[i] == 2)
+            n += (long)imp_tlen[i] + 64;
+    return n;
+}
+
+/* module a.b.c -> 相对源路径 a/b/c.c6 */
+static int imp_mod_rel(const char *name, char *out, int cap)
+{
+    int n = name ? (int)strlen(name) : 0;
+    int i = 0;
+    int o = 0;
+
+    if (n <= 0 || n + 4 >= cap)
+        return -1;
+    for (i = 0; i < n; i++)
+        out[o++] = name[i] == '.' ? '/' : name[i];
+    out[o++] = '.';
+    out[o++] = 'c';
+    out[o++] = '6';
+    out[o] = 0;
+    return 0;
+}
+
+/* 读 + 预处理 + 解析一个模块文件（槽位 k 已由 imp_note 占好），返回 unit。
+ * 缓冲所有权：src 与 ca 的内存都活到进程退出（imp_text 可能直接指向 src，
+ * 预处理没跑时），所以这里一律不 free。 */
+static AstUnit *imp_parse_one(Arena *ca, const Opts *o, const char *path,
+                              char *src, int len, int k, int *bad)
+{
+    PpResult *ppr = 0;
+    char *text = 0;
+    int tlen = 0;
+    Str pstr = { (char[:]){ 0, 0 } };
+    Str sstr = { (char[:]){ 0, 0 } };
+    Program *p = 0;
+
+    if (preprocess(ca, path, src, len, o->incdirs, o->nincdirs,
+                   &ppr, &text, &tlen) != 0) {
+        *bad = 1;
+        return 0;
+    }
+    pstr.s = (char[:]){ (char *)path, (int)strlen(path) };
+    sstr.s = (char[:]){ text ? text : (char *)"", tlen };
+    p = parse_program_file(ca, pstr, sstr);
+    if (!p) {
+        fprintf(stderr, "c6c99: %s: 解析失败（内存不够？）\n", path);
+        *bad = 1;
+        return 0;
+    }
+    if (parse_errors(p) > 0) {
+        report_parse_errors(path, p, ppr);
+        *bad = 1;
+        return 0;
+    }
+    imp_text[k] = text;
+    imp_tlen[k] = tlen;
+    return p->unit;
+}
+
+/* 解析一个还没登记的模块：模块名 -> 路径 -> 读盘 -> 解析 -> 记账。
+ * 返回登记表下标（-1 = 出错，*bad 已置）。找不到源文件时**记账为「无源」**
+ * 并响亮告警一次：同一模块名之后不会再重复找，也不会重复告警。 */
+static int imp_discover(const Opts *o, const char *nm,
+                        const char *from, int *bad)
+{
+    char rel[PATH_CAP] = { 0 };
+    char cand[PATH_CAP] = { 0 };
+    char dir[PATH_CAP] = { 0 };
+    char *src = 0;
+    int len = 0;
+    int i = 0;
+    int k = 0;
+    long cap_l = 0;
+    u8 *ab = 0;
+    Arena ca = { 0, 0, 0 };
+    AstUnit *u = 0;
+
+    if (imp_mod_rel(nm, rel, (int)sizeof rel) != 0) {
+        fprintf(stderr, "c6c99: import %s：模块名太长\n", nm);
+        *bad = 1;
+        return -1;
+    }
+    /* 1) -I 目录；2) 引入方所在目录；3) 当前目录 */
+    for (i = 0; i < o->nincdirs + 2 && !src; i++) {
+        if (i < o->nincdirs) {
+            if (join_path(o->incdirs[i], rel, cand, (int)sizeof cand) != 0)
+                continue;
+        } else if (i == o->nincdirs) {
+            if (dirname_of(from, dir, (int)sizeof dir) <= 0)
+                continue;
+            if (join_path(dir, rel, cand, (int)sizeof cand) != 0)
+                continue;
+        } else {
+            strcpy(cand, rel);
+        }
+        src = read_file(cand, &len);
+    }
+    if (!src) {
+        fprintf(stderr,
+                "c6c99: 警告：import %s 找不到源文件（试过 -I 目录、%s 所在目录"
+                "与当前目录）——按 import 只带声明处理\n",
+                nm, from);
+        k = imp_note(0, nm, 0, 0);
+        if (k < 0) {
+            fprintf(stderr, "c6c99: import 闭包太大（最多 %d 个模块）\n",
+                    MAX_IMP);
+            *bad = 1;
+        }
+        return k;
+    }
+    k = imp_note(0, nm, cand, 0);
+    if (k < 0) {
+        fprintf(stderr, "c6c99: import 闭包太大（最多 %d 个模块）\n", MAX_IMP);
+        free(src);
+        *bad = 1;
+        return -1;
+    }
+    /* 每个 import 文件一块自己的 Arena：不跟主 Arena 抢容量，进程退出才还 */
+    cap_l = (long)len * 512 + (1 << 23);
+    if (cap_l > (1 << 29))
+        cap_l = 1 << 29;
+    ab = (u8 *)malloc((size_t)cap_l);
+    if (!ab) {
+        fprintf(stderr, "c6c99: %s: 内存不够（import 闭包）\n", cand);
+        imp_unit[k] = 0;
+        *bad = 1;
+        return -1;
+    }
+    imp_abuf[k] = ab;
+    ca = arena_make(ab, (int)cap_l);
+    /* 传 imp_path[k]（dup 出来的稳定串），不能传 cand：cand 是本函数的栈缓冲，
+     * 返回就没了，而 unit->path 要活到发射阶段（注释/#line 里打它）。 */
+    u = imp_parse_one(&ca, o, imp_path[k], src, len, k, bad);
+    imp_unit[k] = u;
+    return k;
+}
+
+/* DFS 后序：先把 import 的模块全部递归完，再 program_add_unit 自己。
+ * 环靠「先记账再递归」终止：进函数第一件事就是 imp_state[idx] = 1，
+ * 绕回来的同一条 import 命中 state!=0 直接跳过。 */
+static int imp_walk(const Opts *o, AstProgram *ap, int idx,
+                    int depth, int *bad)
+{
+    AstUnit *u = 0;
+    int i = 0;
+    int ni = 0;
+
+    if (idx < 0 || idx >= imp_n || !ap)
+        return 0;
+    if (depth > MAX_IMP || imp_state[idx] != 0)
+        return 0;
+    u = imp_unit[idx];
+    imp_state[idx] = 1;
+    ni = u ? u->nimports : 0;
+    if (ni > AST_MAX_IMPORTS)
+        ni = AST_MAX_IMPORTS;
+    for (i = 0; i < ni; i++) {
+        char *nm = str_to_cbuf(u->imports[i]);
+        int k = 0;
+
+        if (!nm)
+            continue;
+        k = imp_find_name(nm);
+        if (k < 0)
+            k = imp_discover(o, nm, imp_path[idx] ? imp_path[idx] : ".",
+                             bad);
+        free(nm);
+        if (k < 0)
+            continue;
+        if (imp_walk(o, ap, k, depth + 1, bad) != 0)
+            return -1;
+    }
+    if (u)
+        program_add_unit(ap, u);
+    imp_state[idx] = 2;
+    return 0;
+}
+
 /* ---- 主流程 ---- */
 
 int main(int argc, char **argv)
@@ -1159,21 +1460,63 @@ int main(int argc, char **argv)
             report_parse_errors(it->input, p, ppr);
             had_err = 1;
         }
-        if (it->unit)
-            program_add_unit(ap, it->unit);
+        /* 批次 IMPORT-B：命令行文件先进模块表（按它自己声明的 module 名），
+         * **不**在这里 program_add_unit —— ap 交给下面的后序走一遍建起来，
+         * 这样「被依赖的模块」一定排在「依赖它的模块」前面（C 顺序敏感）。
+         * 没有 import 的语料下这条走完 ap 顺序与改前逐字节相同。 */
+        if (it->unit) {
+            int k = imp_note(it->unit, mod_name_of(it->unit), it->input, 1);
+
+            if (k < 0) {
+                fprintf(stderr, "c6c99: import 闭包太大（最多 %d 个模块）\n",
+                        MAX_IMP);
+                had_err = 1;
+                continue;
+            }
+            imp_text[k] = it->text;
+            imp_tlen[k] = it->text_len;
+        }
     }
     if (had_err) {
         fprintf(stderr, "c6c99: 有错误，未写任何输出\n");
         return 1;
     }
 
-    /* 单文件模式：所有输入中至多一个 main（多个是语义冲突，rc1） */
+    /* 批次 IMPORT-B：沿 import 递归补闭包（DFS 后序 program_add_unit）。
+     * 只在 --single-c（合并成一个 .c）这条路做：逐文件模式 ap 的语义是
+     * 「命令行给的那些 unit 互为 peers」，那条路保持改前逐字节不变。
+     * --dump-ast / --check 两条早退路径不碰磁盘，也不走这里。 */
+    if (!o.dump_ast && !o.check) {
+        int ibad = 0;
+
+        for (i = 0; i < o.nfiles; i++) {
+            int k = imp_find_unit(g_items[i].unit);
+
+            if (!o.single_c) {
+                if (g_items[i].unit)
+                    program_add_unit(ap, g_items[i].unit);
+                continue;
+            }
+            if (k < 0)
+                continue;
+            imp_walk(&o, ap, k, 0, &ibad);
+            if (ibad)
+                break;
+        }
+        if (ibad) {
+            fprintf(stderr, "c6c99: 有错误，未写任何输出\n");
+            return 1;
+        }
+    }
+
+    /* 单文件模式：所有**输入文件**中至多一个 main（多个是语义冲突，rc1）。
+     * 批次 IMPORT-B 之后 ap 里还挂着 import 闭包带进来的模块，这条判定按
+     * 命令行口径只数输入文件 —— 依赖模块自己的 main 属于那个模块的账。 */
     if (o.single_c) {
         int nmain = 0;
-        AstUnit *u = ap ? ap->units : 0;
 
-        for (; u; u = u->next) {
-            AstDecl *d = u->decls;
+        for (i = 0; i < o.nfiles; i++) {
+            AstDecl *d = g_items[i].unit ? g_items[i].unit->decls : 0;
 
             for (; d; d = d->next)
                 if (d->kind == AD_FUNC && d->body
@@ -1263,7 +1606,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "c6c99: error: 发射失败（两趟长度不一致）\n");
             return 1;
         }
-        inc = (char *)malloc((size_t)total_text + 64 * o.nfiles + 1);
+        inc = (char *)malloc((size_t)imp_inc_cap(total_text) + 1);
         if (!inc) {
             free(body);
             fprintf(stderr, "c6c99: 内存不够\n");
@@ -1274,6 +1617,28 @@ int main(int argc, char **argv)
             char *one = collect_includes(g_items[i].text,
                                          g_items[i].text_len, &ilen);
 
+            if (!one) {
+                free(inc);
+                free(body);
+                fprintf(stderr, "c6c99: 内存不够\n");
+                return 1;
+            }
+            if (ilen > 0) {
+                memcpy(inc + inclen, one, (size_t)ilen);
+                inclen += ilen;
+            }
+            free(one);
+        }
+        /* 批次 IMPORT-B：闭包带进来的依赖模块自己的 #include 也要进产物
+         * （std/text/str.c6 用 memcpy，少了 <string.h> 就是隐式声明）。
+         * 无 import 的语料这段一趟都不走 —— 产物逐字节不变。 */
+        for (i = 0; i < imp_n; i++) {
+            int ilen = 0;
+            char *one = 0;
+
+            if (imp_cli[i] || imp_state[i] != 2 || !imp_text[i])
+                continue;
+            one = collect_includes(imp_text[i], imp_tlen[i], &ilen);
             if (!one) {
                 free(inc);
                 free(body);
