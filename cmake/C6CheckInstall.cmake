@@ -22,6 +22,28 @@ endif()
 if(NOT DEFINED C6C_PACKAGE_DIR)
   set(C6C_PACKAGE_DIR "")
 endif()
+# 权威已安装可执行文件清单（唯一取值处：cmake/C6Install.cmake 顶部，configure 时
+# 由它烘焙成 build/c6-installed-bin-manifest.cmake）。这里只做「没定义/为空就硬
+# 失败」的接线检查：清单模块被挪走或改名时，宁可 configure 阶段就红，也不要让
+# check-install 拿着空表把「bin/ 必须为空」当成通过。
+foreach(_c6_manifest_var IN ITEMS C6_INSTALLED_BINS C6_INSTALLED_BIN_DUPES
+                                 C6_INSTALLED_BIN_LINKS
+                                 C6_INSTALLED_BIN_EXTRA_GLOBS)
+  if(NOT DEFINED ${_c6_manifest_var})
+    message(FATAL_ERROR
+      "c6: 权威安装清单变量 ${_c6_manifest_var} 未定义 —— 它必须先在 "
+      "cmake/C6Install.cmake 里定义（本文件要在 check-install 脚本里做精确清单断言）。")
+  endif()
+endforeach()
+if(NOT C6_INSTALLED_BINS)
+  message(FATAL_ERROR
+    "c6: 权威安装清单 C6_INSTALLED_BINS 是空表：bin/ 至少要装一个编译器，"
+    "空表会让 check-install 的集合相等断言退化成「bin/ 必须为空」。")
+endif()
+message(STATUS
+  "c6: 权威 bin/ 可执行文件清单（check-install 按它做精确集合相等断言）："
+  "${C6_INSTALLED_BINS}；软链：${C6_INSTALLED_BIN_LINKS}；"
+  "同一产物多次 RENAME：${C6_INSTALLED_BIN_DUPES}；模式放行：${C6_INSTALLED_BIN_EXTRA_GLOBS}")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/c6-check-install.cmake.in"
                "${CMAKE_CURRENT_BINARY_DIR}/c6-check-install.cmake" @ONLY)
 add_custom_target(check-install
@@ -35,7 +57,22 @@ add_custom_target(check-install
 #   * c6c-lib：libc6c.a/.so 是独立 target（不是 c6 的副产物），装了嵌入库
 #     （C6_INSTALL_C6LIB）就必须一并建出来，否则 install 报
 #     「file INSTALL cannot find .../c6c/build/libc6c.a」。
+#   * stdub / c6c99：权威清单里点名的两个独立程序（cmake/C6CInstall.cmake 的
+#     if(_c6c_installed) 块装进 bin/）。它们**必须**挂在依赖图上：清单断言按名字
+#     要这两个文件，少了依赖就只有「install 报 file-not-found」或「清单少两条」
+#     两种难看的红。
 add_dependencies(check-install c6)
 if(C6_INSTALL_C6LIB)
   add_dependencies(check-install c6c-lib)
+endif()
+if(C6_INSTALL_C6C OR NOT C6_ENABLE_TCC)
+  foreach(_c6_bin_target IN ITEMS stdub c6c99)
+    if(TARGET ${_c6_bin_target})
+      add_dependencies(check-install ${_c6_bin_target})
+    else()
+      message(FATAL_ERROR
+        "c6: 权威清单要装 bin/${_c6_bin_target}，但本次配置没有 target "
+        "'${_c6_bin_target}'（见 cmake/C6CCheck.cmake）。")
+    endif()
+  endforeach()
 endif()

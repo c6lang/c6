@@ -43,6 +43,11 @@ if(C6_INSTALL_C6C OR NOT C6_ENABLE_TCC)
 endif()
 
 if(_c6c_installed)
+  # ⚠ 下面两条 install(PROGRAMS) 装进 bin/ 的名字登记在 cmake/C6Install.cmake
+  # 顶部的权威清单 C6_INSTALLED_BINS 里：check-install 与 cpack 的 pre-build 钩子
+  # 都把 bin/ 的实际集合与那张表做**精确集合相等**比对。**删这里任何一条必须同批
+  # 改表**，否则安装校验与 DEB/RPM/TGZ 三个打包作业一起红——红是设计目标：删除
+  # 得是一次显式决定，不能靠「正向子串还在」的旧断言静默通过。
   # 完整 UB 检查器 stdub 与 c6c 同目录安装：c6c --ub 按 argv[0] 找
   # <bin>/stdub，装完不设 C6_STDUB 也能直接用。
   install(PROGRAMS "${C6C_BUILD}/stdub"

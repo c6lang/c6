@@ -16,7 +16,7 @@
 | 1 | 构建图 | 需要动的只有 `c99test`（跑 `c99-diff.sh`，旧后端唯一门禁）；`c99cli`/`c99ext`/`c99perf`/`c6c99` 已经是新后端的，`c99suite`/`ctutest`/`selfhost`/daily 那 5 条**一条都不碰旧后端** |
 | 2 | 消费脚本 | 5 个脚本共 11 处 `--emit-c`，其中只有 `c99-diff.sh:41` 与 `tests/unit/run.sh:86` 是**真消费产物**；其余 9 处是旗子名出现在互斥/路径断言的文本里，改名即可 |
 | 3 | golden | **没有**提交进版本库的 `--emit-c` 期望产物或校验和；164 个 `.expected` 全是 wasm（14）与上游 c-testsuite（150）的，跟 `--emit-c` 无关 |
-| 4 | 安装打包 | 只有 `cmake/C6CInstall.cmake:50-52` 装 `c6c99` 这一处是**装独立程序**；`c6c --emit-c` 从没进过任何 pc/CMake 包配置或 CI 清单 |
+| 4 | 安装打包 | 只有 `cmake/C6CInstall.cmake:55-57` 装 `c6c99` 这一处是**装独立程序**；`c6c --emit-c` 从没进过任何 pc/CMake 包配置或 CI 清单 |
 | 5 | tcc 那条路 | `tcc/c99-gen.c` 与 c6c 旧后端**零交集**：daily 的 `c6-c99-selftest`/`c6-c99tcc-selftest` 与回归的 `c99test`/`c99selfhost`/`c99selfhost-tcc` 用的都是 `tcc/c6 -c99`，删旧码不影响它们；但 `docs/reference/c99-backend.md:55-57` 那段 `__c99_r[8]` 描述确实容易被读成 c6c 的产物，要钉死 |
 | 6 | 移植路线 | **(i) 不可行**（`std/analysis` 的 `module`/`import` 与 `Str`/切片过不了 `gcc -x c`，且有 9 处硬撞名）；**(ii) 才可能落到 c6c 单 TU**。但有个更便宜的第 (iii) 步：**先把 `--emit-c` 改名语义切到 `--emit-ctu` 那条已在 c6c 内的真 C 路，再逐特性把 AST 发射器移植进来** |
 | 7 | 回滚 | 按「拆共享表 → 并存切默认 → 删旧码 → 清文档」4 段切，每段单独可 revert；切默认那一段必须**同提交**改 5 个脚本，否则门禁自相矛盾 |
@@ -155,10 +155,19 @@
 
 ### 4.1 装独立程序的地方只有一处
 
-- `cmake/C6CInstall.cmake:50-52`：`install(PROGRAMS "${C6C_BUILD}/c6c99" DESTINATION "${C6_BINDIR_REL}")`，注释说「与 c6c 同目录安装：`c6c --emit-c99` 按 argv[0] 同目录找 c6c99」。
-- 对照：`cmake/C6CInstall.cmake:46-49` 同样装 `stdub`（`c6c --ub` 的转交目标），`cmake/C6Install.cmake:24,29` 装 `c6c` 本体。
-- **删掉独立程序后该写什么**：把 `:50-52` 这 3 行删掉，并在 `:45-53` 的注释里写明「C99 文本后端已在 c6c 内，无伴随程序」；`--ub`/`stdub` 那条**留着**（不在这次范围）。
-- 校验安装清单的脚本：`cmake/C6CheckInstall.cmake` + `cmake/c6-check-install.cmake.in`（当前不核对 `c6c99`，所以删除不会让它变红；但如果 §6 决定新增 `c6rt.h`/`c6rt.c` 之类的安装物，就要在这里补一条）。`c6c/tests/pkgcheck.sh` 的 12 项按 `c6c/docs/acceptance.md` 的描述逐项核对安装树——**动手前先单独跑它**：`C6C=... ./c6c/tests/pkgcheck.sh`。
+- `cmake/C6CInstall.cmake:55-57`：`install(PROGRAMS "${C6C_BUILD}/c6c99" DESTINATION "${C6_BINDIR_REL}")`，注释说「与 c6c 同目录安装：`c6c --emit-c99` 按 argv[0] 同目录找 c6c99」。
+- 对照：`cmake/C6CInstall.cmake:51-54` 同样装 `stdub`（`c6c --ub` 的转交目标），`cmake/C6Install.cmake:229-237` 装 `c6c` 本体。
+- **删掉独立程序后该写什么**：把 `:55-57` 这 3 行删掉，并在 `:50-58` 的注释里写明「C99 文本后端已在 c6c 内，无伴随程序」；`--ub`/`stdub` 那条**留着**（不在这次范围）。
+- **同批必须改权威清单，否则门禁红（安装清单换锚那批起生效）**：`cmake/C6Install.cmake` 顶部的
+  `C6_INSTALLED_BINS` 已**显式登记 `c6c99`**（连同 `stdub` / `c6` / `c6c`），两处校验都按它对
+  `bin/` 做**精确集合相等**断言——
+  * `check-install`（`cmake/C6CheckInstall.cmake` 生成的脚本 `include` 了 configure 时烘焙的
+    `build/c6-installed-bin-manifest.cmake`）；
+  * CPack 打包前校验（`cmake/C6Packaging.cmake` 的 `CPACK_PRE_BUILD_SCRIPTS`，DEB/RPM/TGZ 三种生成器都跑）。
+  删掉 `:50-52` 而不把 `c6c99` 从清单里去掉 → 报错点名「缺 c6c99 —— install() 里删了这行？
+  那就必须同批改权威清单」，`cpack` 一样红且不出包。清单是 configure 时烘焙的字面值，
+  **改完必须重新 configure** 才算数。
+- 校验安装清单的脚本：`cmake/C6CheckInstall.cmake` + `cmake/c6-check-install.cmake.in` 除了上面的精确清单断言外，还逐项核对嵌入库 / 头 / 运行时 / pkgconf（若 §6 决定新增 `c6rt.h`/`c6rt.c` 之类的安装物，要在这里与权威清单**同批**补）。`c6c/tests/pkgcheck.sh` 的 12 项是**正向存在性**检查（不看 `c6c99`、也不核对多出来的东西），兜不住这次删除——**动手前先单独跑它**：`C6C=... ./c6c/tests/pkgcheck.sh`。
 
 ### 4.2 文档提及点与建议文本
 
@@ -269,8 +278,11 @@
 
 - `c6c/tests/c99-cli.sh:327`「`c6c --emit-c99` 与 `c6c99` 产物逐字节一致」、`:335`「`c6c --emit-c99` 自动找到同目录 c6c99」、`:339`「`C6_C99=/no/such/c6c99` 时退 2」——三条都是**转交机制本身**的断言，独立程序一消失就没有被测对象（并行会话正在改这个脚本，本文只登记依赖点：`c99-cli.sh:19,25,32` 读 `C6C99` 环境变量与默认 `../build/c6c99`）。
 - `c6c/tests/c99-ext.sh:16,22` 与 `c6c/tests/c99-perf.sh:16,21-22` 同样默认 `${C6C99:-$ROOT/c6c/build/c6c99}` 并在缺失时报错退 2（`C6CCheck.cmake:310,316,324` 注入 `ENV C6C99`、`C6CGate.cmake:97` 注明「c6c99 缺失时用例为红而不是静默跳过」）——删 target 后这三处默认路径要么指向 `c6c`，要么整段作废。
-- `cmake/C6CInstall.cmake:50-51`（安装）、`cmake/C6CGate.cmake:97`（注释）、`c6c/bench/c99perf.py`、`c6c/bench/c99-thresholds.json`（阈值里的 `emit_ms_max` 量的就是这个进程的耗时，见 §6.5 门槛 5）。
-- 好消息：`cmake/C6CheckInstall.cmake`、`cmake/c6-check-install.cmake.in`、`c6c/tests/pkgcheck.sh`、`cmake/C6Packaging.cmake` 里**都没有** `c6c99` 字样（`grep -n c6c99` 无命中），所以取消安装它不会让安装契约检查变红。
+- `cmake/C6CInstall.cmake:55-56`（安装）、`cmake/C6CGate.cmake:97`（注释）、`c6c/bench/c99perf.py`、`c6c/bench/c99-thresholds.json`（阈值里的 `emit_ms_max` 量的就是这个进程的耗时，见 §6.5 门槛 5）。
+- ~~好消息：这些文件里都没有 `c6c99` 字样，取消安装它不会让安装契约检查变红。~~ **已不成立**：
+  `cmake/C6Install.cmake` 顶部的权威清单 `C6_INSTALLED_BINS` 现在显式登记 `c6c99`（`grep -n c6c99 cmake/C6Install.cmake` 有命中），
+  `check-install` 与 CPack 打包前校验按它做 `bin/` 的**精确集合相等**断言——**取消安装 `c6c99` 而不改这张表就会红**，
+  这正是本批要的那个「显式改清单」的动作。`c6c/tests/pkgcheck.sh` 仍是正向存在性检查（未登记 `c6c99`），不是兜底。
 
 ### 6.4b 移除面复核（2026-12-16，基线 `f11e606`；上面 §6.4 的行号是早期基线，以本节为准）
 
@@ -285,8 +297,8 @@ sub-069 只读盘点 + **我逐条在自己树上复验**（每条给命令）�
 | 跨文件残余比 §6.4 记的少：**18 处真函数调用 + 15 处 `C99_*` 全局直读，集中在 4 个文件** | `grep -n '\bc99_[a-z_]*(' c6c/src/*.c6 \| grep -v 'src/c99.c6:'`；`grep -n '\bC99_[A-Z]' c6c/src/*.c6 \| grep -v 'src/c99.c6:'`（`main.c6:1122`、`parse_core.c6:42`、`llvm.c6:1322-1323`、`parse_data.c6:352-399 / 2859-2871 / 3100-3245`） |
 | 早先记的三笔「搬家」**已确认完成**：重定位表 → `datareloc.c6`、`c99_wasm_mode` → `env.c6`、`C99_MODE` → `emitmode.c6` | `grep -n 'EM_C99\|env_llvm_wasm' c6c/src/emitmode.c6 c6c/src/env.c6` |
 | **`EM_C99` 这个位不是删除对象**（26 处非 `c99.c6` 消费者是「我在发 C 文本」的前端 ABI 契约） | 消费点在 `parse_{gc,gen,expr,decl,toplevel,data}.c6` 与 `main.c6` 的 `-run/-test/-emit-header/--target=wasm32` 互斥守卫；切默认批只改**写入方是谁** |
-| `c6c99` 确实会被装进交付包 | `cmake/C6CInstall.cmake:51-52` 的 `install(PROGRAMS "${C6C_BUILD}/c6c99")`；CPack 复用同一份 install 清单（`cmake/C6Packaging.cmake:2-3`）⇒ **删 target 必须同批删 install**，否则 `cmake --install` 报 file-not-found |
-| 打包作业不会因删除而红（也不会有人发现） | `grep -n 'c6c99' .github/workflows/ci.yml` → **0**；两条清单断言只**正向** `grep -q 'usr/bin/c6c'`（子串匹配，`c6c99` 在不在都不影响） |
+| `c6c99` 确实会被装进交付包 | `cmake/C6CInstall.cmake:56-57` 的 `install(PROGRAMS "${C6C_BUILD}/c6c99")`；CPack 复用同一份 install 清单（`cmake/C6Packaging.cmake:2-3`）⇒ **删 target 必须同批删 install**，否则 `cmake --install` 报 file-not-found |
+| 打包作业**会**因删除而红（安装清单换锚那批起） | `grep -n 'c6c99' .github/workflows/ci.yml` → 仍 **0**，两条清单断言也只**正向** `grep -q 'usr/bin/c6c'`（子串匹配，抓不住删除）——但 `cmake/C6Packaging.cmake` 的 `CPACK_PRE_BUILD_SCRIPTS` 会把 `bin/` 实际集合与 `cmake/C6Install.cmake` 的权威清单做精确相等比对，**cpack 直接失败且不出包**，不需要动 `.github` |
 
 ### 6.4c 一条必须写死的口径：**CI 今天对新后端零覆盖**
 
@@ -322,7 +334,7 @@ sub-069 只读盘点 + **我逐条在自己树上复验**（每条给命令）�
 ① 语言面门槛结清（**已完成**：`3e6d6a2` 后两把尺子 `104/0/1` 齐平）→
 ② **切默认批**（桥 `emitc` 进 c6c + `--emit-c` 改路由 + `examples/c6c99.c6` 的 CLI 逻辑并入 `main.c6`）→
 ③ 登记表换锚 + （可选）legacy 记分存档 → ④ 才轮到删 `c99.c6` 本体与残余调用点 →
-⑤ 删 `c6c99` 程序（cmake target、`C6CInstall.cmake:51-52`、`main.c6:1940-1998/2046-2047/240-242`、
+⑤ 删 `c6c99` 程序（cmake target、`C6CInstall.cmake:56-57`、`main.c6:1940-1998/2046-2047/240-242`、
 三个测试脚本默认值与 §8 转交断言、`c99perf.py`、`emit-backend.inc` 退化）→ ⑥ 文档与 `c6c lock` 重生成。
 
 ### 6.5 语言面门槛（我自己复核的数，不用别人的 39/51）
@@ -468,7 +480,7 @@ sub-069 只读盘点 + **我逐条在自己树上复验**（每条给命令）�
 | C1 | `refactor(c6c): 把数据段内部重定位表从 c99.c6 抽成共享模块` | `c99.c6:38-68` → 新文件；改 `obj.c6`/`llvm.c6`/`parse_stmt.c6` 引用名。**产物一字节不变** | 纯改名/搬家，`selfhost` fixpoint 与 `c99test`/`llvmtest`/`objcheck` 全绿即证明等价；坏了一个 revert 干净 |
 | C2 | `feat(c6c): --emit-c 支持 C6C_EMITC_IMPL 选路（legacy\|ctu\|ast）` | 只加派发表达式，默认 `legacy`。附一条新回归：三种取值下 `--emit-c` 都能出 `.c` | 默认行为不变，revert 无感 |
 | C3 | `feat(c6c): --emit-c 默认切到新后端，旧路保留 --emit-c-legacy` | **同提交**改 5 个脚本（§2.6 全表）+ `main.c6:2236` 诊断文本 + `out-flag.sh:40`；`c99-diff.sh` 的宿主编译从 `-w -O1` 收紧；CHANGELOG「未发布」段落笔 | 这是唯一有行为变化的一段；回滚 = 单 revert C3，`--emit-c-legacy` 仍在，旧代码可继续验证 |
-| C4 | `chore(c6c): 移除 c6c99 独立程序与 C6_C99 转交` | 删 `cmake/C6CCheck.cmake:127-154`、`C6CInstall.cmake:50-52`、`main.c6:1914-1973`+`:1996`；`examples/c6c99.c6` 的 CLI 逻辑并进 `main.c6`；三个脚本（`c99-cli.sh:19`、`c99-ext.sh:17`、`c99-perf.sh:16`）不再注入 `C6C99` | 回滚 = revert C4，回到「c6c 里有两条入口 + 一个伴随二进制」的 C3 状态 |
+| C4 | `chore(c6c): 移除 c6c99 独立程序与 C6_C99 转交` | 删 `cmake/C6CCheck.cmake:127-154`、`C6CInstall.cmake:55-57`、`main.c6:1914-1973`+`:1996`；`examples/c6c99.c6` 的 CLI 逻辑并进 `main.c6`；三个脚本（`c99-cli.sh:19`、`c99-ext.sh:17`、`c99-perf.sh:16`）不再注入 `C6C99` | 回滚 = revert C4，回到「c6c 里有两条入口 + 一个伴随二进制」的 C3 状态 |
 | C5 | `refactor(c6c)!: 删除 c6c/src/c99.c6 与旧 IR→C 发射路径` | 删 `c99.c6` 全文、`c6c.c6:48` include、§6.4 表格里 5 个文件的全部调用点、`--emit-c-legacy` | 回滚 = revert C5；此后 C1 的共享表成为唯一残留（正确状态） |
 | C6 | `docs: C99 后端文档合一，钉死 tcc 形态与 c6c 形态的指纹归属` | §4.2 与 §5.3 全表；`c6c/docs/jit/plan.md:10` 与 `wasm32-locals.md` 的作废标注；`docs/README.md:64,71` 状态行 | 纯文档 |
 

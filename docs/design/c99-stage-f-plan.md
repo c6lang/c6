@@ -390,11 +390,15 @@ sub-35 在搬 parse 时实测**该拦路项不存在**。真正要做的是四�
 ⚠ **但这句话只能说到「发射器只剩一个」为止，不能说到「交付只剩一个可执行文件」**
 （2026-12-16 sub-075 取证 + 我逐条复验）：
 
-- **交付 `usr/bin/` 实际是 4 条**：
-  `cmake/C6Install.cmake:24-31` 把**同一个** `c6c/build/c6c` 用 `RENAME` 装成 `c6` 与 `c6c`
-  （一份二进制两个名字，**不算**多程序，但清单上是两条），
-  加 `cmake/C6CInstall.cmake:48` 的 **`stdub`**、`:51` 的 `c6c99`。
-  ⇒ 阶段 F 删完 `c6c99` 之后仍是 `c6` + `c6c` + `stdub`。
+- **交付 `usr/bin/` 实际是 4 条**（这 4 个名字已登记为权威清单
+  `cmake/C6Install.cmake:35` 的 `C6_INSTALLED_BINS`，`check-install` 与 CPack 打包前校验
+  按它做**精确集合相等**断言）：
+  `cmake/C6Install.cmake:229-237` 把**同一个** `c6c/build/c6c` 用 `RENAME` 装成 `c6` 与 `c6c`
+  （一份二进制两个名字，**不算**多程序，但清单上是两条；`C6_INSTALLED_BIN_DUPES`
+  登记了这对，check-install 会逐字节比对），
+  加 `cmake/C6CInstall.cmake:53` 的 **`stdub`**、`:56` 的 `c6c99`。
+  ⇒ 阶段 F 删完 `c6c99` 之后仍是 `c6` + `c6c` + `stdub`，**但要同批把 `c6c99` 从
+  `C6_INSTALLED_BINS` 里删掉**，否则 `check-install` 报「缺 c6c99」、`cpack` 出不了包。
 - **`stdub` 不是纯冗余**（我复核）：`strings -a c6c/build/c6c | grep -oc 'UB-[A-Z]'` = **0**，
   而 `strings -a c6c/build/stdub` = **85** ⇒ UB 引擎**根本没编进 c6c 单 TU**，
   `c6c --ub` 是**转交**（`C6_STDUB` / argv[0] 同目录，见 `c6c/tests/ub-check.sh:16-38`）。

@@ -26,6 +26,30 @@
 旧的 `<prefix>/lib/c6/`、`<prefix>/lib/`、`<prefix>/include/`、`<prefix>/share/`
 只作为**既有安装的读取兼容**（源码里的 fallback 不动），不再是安装落点。
 
+### `bin/` 装的是哪几条：权威清单 + 精确集合断言
+
+上表 `bin/` 那行的「可选」有硬判据。`cmake/C6Install.cmake` 顶部的
+`C6_INSTALLED_BINS` 逐名登记本次构建该装进 `bin/` 的可执行文件，两个校验点都拿它
+做**精确集合相等**比对——少一条、多一条、名字打错都当场报错并点名缺谁/多谁，
+不再是 `grep -q 'usr/bin/c6c'` 那种子串包含（子串匹配拦不住删除）：
+
+| 校验点 | 实现在哪 | 看的是哪棵树 |
+| --- | --- | --- |
+| `cmake --build build --target check-install` | `cmake/c6-check-install.cmake.in` include configure 时烘焙的 `build/c6-installed-bin-manifest.cmake` | DESTDIR 暂存树的 `bin/` |
+| `cpack`（DEB / RPM / TGZ） | `cmake/C6Packaging.cmake` 的 `CPACK_PRE_BUILD_SCRIPTS` → `build/c6-check-package-bins.cmake` | 包内暂存树的 `bin/`，红则**不出包** |
+
+默认构建（`C6_ENABLE_TCC=OFF`）实测就是 4 条 `c6 c6c c6c99 stdub`。其中 `c6` 与
+`c6c` 是**同一个** `c6c/build/c6c` 的两次 `RENAME`，登记在 `C6_INSTALLED_BIN_DUPES`
+并由校验逐字节比对——所以「4 个名字 = 3 件产物」，不许悄悄数成 4 件或改成两个
+二进制。tcc flavour 另有 `bin/tcc` 兼容软链（`C6_INSTALLED_BIN_LINKS`）；
+`--enable-cross` 产出的 `<triple>-tcc` 由 `C6_INSTALLED_BIN_EXTRA_GLOBS` 按模式放行，
+没开 cross 时 `bin/` 里出现 `*-tcc` 即违规。
+
+清单在 configure 时烘焙成脚本，所以**改了 install() 或改了这张表都必须重新
+configure** 才生效；`check-install` 目标同时依赖 `stdub` / `c6c99`，保证「全新构建
+目录 + 只建这一个 target」这条路径下产物齐备。删一条 install() 而不同批改清单，
+等价于把 `check-install` 与三个打包作业一起弄红。
+
 ## 根因
 
 1. `cmake/C6Options.cmake` 用 GNUInstallDirs 的 `FULL_LIBDIR` / `FULL_INCLUDEDIR`
@@ -58,6 +82,10 @@
   `c6/include/stddef.h`、`c6/lib/rt.c6`、`c6/lib/pkgconfig/{c6,c6c,c6lib}.pc`、
   `c6/lib/cmake/{c6,c6c}`、`c6/share/doc/c6c/...`；`<prefix>/lib` / `include` /
   `share` 下无本包文件。
+- `bin/` 的实际内容与权威清单 `C6_INSTALLED_BINS` **精确相等**（默认构建 =
+  `c6 c6c c6c99 stdub` 四个名字、三件产物；tcc flavour 另有 `tcc` 软链），
+  `check-install` 与 `cpack` 的 pre-build 钩子都按它断言——见上文
+  「`bin/` 装的是哪几条」：删一条 install() 而不同批改清单会当场红。
 - `pkgconf` 以 `PKG_CONFIG_PATH=<stage>/<prefix>/c6/lib/pkgconfig` 查询 c6/c6lib/c6c
   成功，`--variable=prefix` 指到 DESTDIR 暂存根，`Cflags` 不含 c6 自带头文件目录；
   宿主 C 程序 `-Wall -Werror` 编得过并运行成功。

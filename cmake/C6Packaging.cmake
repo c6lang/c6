@@ -195,4 +195,68 @@ string(APPEND CPACK_RPM_SPEC_MORE_DEFINE
   "%define debug_package %{nil}\n"
   "%define __debug_install_post %{nil}")
 
+# ---------------------------------------------------------------------------
+# 包内容断言：bin/ 里装的是不是权威清单那几条
+#
+# 权威清单与断言本体的唯一取值处是 cmake/C6Install.cmake（C6_INSTALLED_BINS，
+# configure 时烘焙成 build/c6-installed-bin-manifest.cmake）。这里挂的是 CPack
+# 的 CPACK_PRE_BUILD_SCRIPTS 钩子：文件已装进 CPACK_TEMPORARY_DIRECTORY、包还
+# 没生成时执行，DEB / RPM / TGZ 三种生成器都走这条路。于是「删掉一行
+# install(PROGRAMS .../c6c99) 而没改清单」不再只是 check-install 红，而是连
+# 打包作业一起红 —— CI 的 package 作业原本只对 tar -tzf 的输出做
+# grep -q 'usr/bin/c6c' 子串匹配，删东西是抓不住的。
+#
+# 钩子失败 = cpack 非零退出（FATAL_ERROR 的点名信息 + CPack Error），不会静默出包。
+# ---------------------------------------------------------------------------
+set(_c6_pkg_check_script "${CMAKE_CURRENT_BINARY_DIR}/c6-check-package-bins.cmake")
+# 断言本体放在一个独立的方括号参数里（bracket argument 不能与字符串拼接成
+# 一个 token，否则 CMake 会把它当成不闭合的字符串，configure 直接 Parse error）。
+string(CONCAT _c6_pkg_check_baked
+    "# 由 cmake/C6Packaging.cmake 在 configure 时生成：CPack 打包前的 bin/ 清单校验。\n"
+    "# 断言本体（烘焙自 cmake/C6Install.cmake 的权威清单）在这个绝对路径：\n"
+    "set(_c6_pkg_manifest_script \"${_c6_manifest_script}\")\n")
+set(_c6_pkg_check_logic [==[
+
+# 源码包（cpack --config CPackSourceConfig.cmake）里装的是源码树，没有
+# <prefix>/bin，这条断言不适用。CPACK_SOURCE_PACKAGE_FILE_NAME 只在源码配置里
+# 被设置，是「源码包 / 二进制包」的可靠判据 —— 这里是**显式跳过并说明理由**，
+# 不是「没看见目录就当通过」（那种假绿在下面的 CPACK_TEMPORARY_DIRECTORY /
+# bin 目录存在性检查里会被堵死）。
+if(DEFINED CPACK_SOURCE_PACKAGE_FILE_NAME)
+  message(STATUS
+    "cpack: 源码包 ${CPACK_SOURCE_PACKAGE_FILE_NAME} 不含安装树，"
+    "bin/ 清单断言不适用（安装树由 check-install 与二进制包作业把关）")
+  return()
+endif()
+
+if(NOT DEFINED CPACK_TEMPORARY_DIRECTORY OR CPACK_TEMPORARY_DIRECTORY STREQUAL "")
+  message(FATAL_ERROR
+    "cpack: CPACK_TEMPORARY_DIRECTORY 未定义 —— 定位不到包内 bin/，"
+    "宁可打包失败也不要把「没看成目录」当成通过")
+endif()
+if(NOT EXISTS "${_c6_pkg_manifest_script}")
+  message(FATAL_ERROR
+    "cpack: 找不到清单断言脚本 ${_c6_pkg_manifest_script}"
+    "（由 cmake/C6Install.cmake 在 configure 时生成）—— 重新 configure")
+endif()
+
+# 包内 <prefix> 那一层：CPack 把文件装到
+# ${CPACK_TEMPORARY_DIRECTORY}${CPACK_PACKAGING_INSTALL_PREFIX}/bin。
+file(TO_CMAKE_PATH "${CPACK_PACKAGING_INSTALL_PREFIX}" _c6_pfx)
+if(_c6_pfx STREQUAL "/")
+  set(_c6_pfx "")
+endif()
+set(C6_BINCHECK_ROOT "${CPACK_TEMPORARY_DIRECTORY}${_c6_pfx}")
+
+if(CPACK_GENERATOR)
+  string(REPLACE ";" "+" _c6_gen_d "${CPACK_GENERATOR}")
+else()
+  set(_c6_gen_d "未知")
+endif()
+set(C6_BINCHECK_WHO "cpack(${_c6_gen_d})")
+include("${_c6_pkg_manifest_script}")
+]==])
+file(WRITE "${_c6_pkg_check_script}" "${_c6_pkg_check_baked}${_c6_pkg_check_logic}")
+set(CPACK_PRE_BUILD_SCRIPTS "${_c6_pkg_check_script}")
+
 include(CPack)
