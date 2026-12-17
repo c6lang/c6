@@ -1,16 +1,16 @@
 #!/bin/sh
-# c6c99（c6 -> AST -> 可读 C99）新后端 CLI 回归。
+# public c6c --emit-c（c6 -> std AST -> 可读 C99）CLI 回归。
 #
-# 口径（docs/design/c6-ast-c99-design.md §6）：
-#   * 默认逐文件输出：有 module a.b -> <dir>/a/b.c；无 module 保留输入相对路径
-#     foo/bar.c6 -> <dir>/foo/bar.c；绝对路径/越出 cwd -> <dir>/<basename>.c；
-#     缺失子目录自动创建，-o 根目录不存在时按 mkdir -p 创建；
+# 口径（docs/design/c99-switch-surface.md §8b 6a/6b）：
+#   * 默认真实逐文件输出：-o <已存在目录> 一律按输入 basename 拍平成 <dir>/<name>.c；
+#     module 与输入子目录都不再改输出层级，并反钉 src/foo.c、a/b.c 等旧路径不存在；
+#     不自动 mkdir，所以正例先建输出目录；
 #   * 单文件模式 --single-c：-o out.c 写 out.c，不给 -o 写 a.c；与 -o <dir>/ 互斥；
 #   * 多输入 + -o out.c 且无 --single-c -> rc2；两个输入映射同一输出 -> rc2 并报出两者；
 #   * 纯 C 子集 bench 单文件/逐文件产物都能被
 #     `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror` 严格编译，运行退出码与 native 一致；
-#   * --dump-ast / --check / --line-markers / -I 预处理 / -h；未知选项与缺参数 rc2；
-#   * c6c --emit-c99 转交等价于直接跑 c6c99（C6_C99 覆盖、找不到 rc2）；
+#   * public --dump-ast / --check / --line-markers / -I 预处理 / -h；未知选项与缺参数 rc2；
+#   * 仅 §8 的 3 条仍测 c6c --emit-c99 转交独立 c6c99（C6_C99 覆盖、找不到 rc2），6c 删除；
 #   * 不产生 .o / 临时文件残留。
 set -u
 
@@ -22,14 +22,14 @@ CC=${CC:-cc}
 BENCH="$ROOT/c6c/bench/c99"
 
 if [ ! -x "$C6C99" ]; then
-    echo "c99-cli: 找不到可执行的 c6c99：$C6C99" >&2
+    echo "c99-cli: 找不到可执行的 c6c99：$C6C99（仅 §8 的 3 条转交测试需要）" >&2
     exit 1
 fi
 if [ ! -x "$C6C" ]; then
     echo "c99-cli: 找不到可执行的 c6c：$C6C" >&2
     exit 1
 fi
-# 相对路径要绝对化：测试会在临时 cwd 子 shell 里调 c6c99 / c6c。
+# 相对路径要绝对化：测试会在临时 cwd 子 shell 里调 c6c；c6c99 仅 §8 使用。
 case "$C6C99" in
 /*) ;;
 *) C6C99="$(cd "$(dirname "$C6C99")" && pwd)/$(basename "$C6C99")" ;;
@@ -41,7 +41,8 @@ esac
 
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
-mkdir -p "$W/bin" "$W/noobj" "$W/src" "$W/proj/foo" "$W/inc" "$W/other"
+mkdir -p "$W/bin" "$W/noobj" "$W/src" "$W/proj/foo" "$W/inc" "$W/other" \
+    "$W/pf" "$W/out" "$W/rel" "$W/abs" "$W/esc" "$W/conf"
 
 pass=0
 fail=0
@@ -57,28 +58,28 @@ strict_cc() {
 }
 
 # ---- 1. -h / 未知选项 / 无输入 ----
-"$C6C99" -h >"$W/help.out" 2>"$W/help.err"
+"$C6C" -h >"$W/help.out" 2>"$W/help.err"
 rc=$?
 if [ "$rc" = 0 ] && grep -q '用法' "$W/help.out"; then
     ok "-h 退出 0 且打印用法"
 else
     bad "-h" "rc=$rc $(head -1 "$W/help.err")"
 fi
-"$C6C99" --no-such-option >"$W/o.out" 2>"$W/o.err"
+"$C6C" --no-such-option >"$W/o.out" 2>"$W/o.err"
 rc=$?
 if [ "$rc" = 2 ]; then
     ok "未知选项退出 2"
 else
     bad "未知选项退出 2" "rc=$rc"
 fi
-"$C6C99" >"$W/o.out" 2>"$W/o.err"
+"$C6C" >"$W/o.out" 2>"$W/o.err"
 rc=$?
 if [ "$rc" = 2 ]; then
     ok "无输入退出 2"
 else
     bad "无输入退出 2" "rc=$rc"
 fi
-"$C6C99" -o >"$W/o.out" 2>"$W/o.err"
+"$C6C" -o >"$W/o.out" 2>"$W/o.err"
 rc=$?
 if [ "$rc" = 2 ]; then
     ok "-o 缺参数退出 2"
@@ -88,7 +89,7 @@ fi
 
 # ---- 2. 单文件模式：严格编译 + 运行对比（arith / array 两个 bench）----
 for b in arith array; do
-    "$C6C99" --emit-c99 --single-c -o "$W/$b.c" "$BENCH/$b.c6" \
+    "$C6C" --emit-c --single-c -o "$W/$b.c" "$BENCH/$b.c6" \
         >"$W/$b.emit.out" 2>"$W/$b.emit.err"
     rc=$?
     if [ "$rc" = 0 ] && [ -f "$W/$b.c" ]; then
@@ -121,7 +122,7 @@ for b in arith array; do
 done
 
 # ---- 3. 逐文件模式：多输入映射到目录（绝对路径 -> basename）+ 严格编译 ----
-"$C6C99" --emit-c99 -o "$W/pf/" "$BENCH/arith.c6" "$BENCH/array.c6" \
+"$C6C" --emit-c -o "$W/pf/" "$BENCH/arith.c6" "$BENCH/array.c6" \
     >"$W/pf.out" 2>"$W/pf.err"
 rc=$?
 if [ "$rc" = 0 ] && [ -f "$W/pf/arith.c" ] && [ -f "$W/pf/array.c" ]; then
@@ -154,53 +155,54 @@ else
     bad "逐文件 arith 严格 cc 链接" "$(head -2 "$W/cc.err")"
 fi
 
-# ---- 4. 输出布局：module a.b / 相对路径 / basename / 越出 cwd ----
+# ---- 4. 输出布局：module / 相对路径 / 绝对路径都按 basename 拍平 ----
 printf 'module a.b;\nint add(int x, int y) { return x + y; }\n' >"$W/src/mod.c6"
 printf 'int bar(void) { return 3; }\n' >"$W/proj/foo/bar.c6"
 
-"$C6C99" --emit-c99 -o "$W/out/" "$W/src/mod.c6" >"$W/m.out" 2>"$W/m.err"
+"$C6C" --emit-c -o "$W/out/" "$W/src/mod.c6" >"$W/m.out" 2>"$W/m.err"
 rc=$?
-if [ "$rc" = 0 ] && [ -f "$W/out/a/b.c" ]; then
-    ok "module a.b -> <dir>/a/b.c（自动建子目录）"
+if [ "$rc" = 0 ] && [ -f "$W/out/mod.c" ] \
+    && [ ! -e "$W/out/a/b.c" ] && [ ! -e "$W/out/src/mod.c" ]; then
+    ok "module a.b + src/mod.c6 -> <dir>/mod.c（反钉 a/b.c 与 src/mod.c）"
 else
-    bad "module a.b 映射" "rc=$rc $(head -1 "$W/m.err")"
+    bad "module basename 映射" "rc=$rc $(head -1 "$W/m.err")"
 fi
-if [ -f "$W/out/a/b.c" ] && "$CC" -std=c99 -O2 -pedantic -Wall -Wextra -Werror \
-        -c -o "$W/bin/mod.o" "$W/out/a/b.c" >"$W/cc.out" 2>"$W/cc.err"; then
+if [ -f "$W/out/mod.c" ] && "$CC" -std=c99 -O2 -pedantic -Wall -Wextra -Werror \
+        -c -o "$W/bin/mod.o" "$W/out/mod.c" >"$W/cc.out" 2>"$W/cc.err"; then
     ok "module 输出严格 cc -c"
 else
     bad "module 输出严格 cc -c" "$(head -2 "$W/cc.err")"
 fi
 
-(cd "$W/proj" && "$C6C99" --emit-c99 -o "$W/rel/" foo/bar.c6) \
+(cd "$W/proj" && "$C6C" --emit-c -o "$W/rel/" foo/bar.c6) \
     >"$W/r.out" 2>"$W/r.err"
 rc=$?
-if [ "$rc" = 0 ] && [ -f "$W/rel/foo/bar.c" ]; then
-    ok "相对路径 foo/bar.c6 -> <dir>/foo/bar.c"
+if [ "$rc" = 0 ] && [ -f "$W/rel/bar.c" ] && [ ! -e "$W/rel/foo/bar.c" ]; then
+    ok "相对路径 foo/bar.c6 -> <dir>/bar.c（反钉 foo/bar.c）"
 else
-    bad "相对路径映射" "rc=$rc $(head -1 "$W/r.err")"
+    bad "相对路径 basename 映射" "rc=$rc $(head -1 "$W/r.err")"
 fi
 
-"$C6C99" --emit-c99 -o "$W/abs/" "$W/proj/foo/bar.c6" \
+"$C6C" --emit-c -o "$W/abs/" "$W/proj/foo/bar.c6" \
     >"$W/a.out" 2>"$W/a.err"
 rc=$?
-if [ "$rc" = 0 ] && [ -f "$W/abs/bar.c" ]; then
+if [ "$rc" = 0 ] && [ -f "$W/abs/bar.c" ] && [ ! -e "$W/abs/foo/bar.c" ]; then
     ok "绝对路径 -> <dir>/<basename>.c"
 else
     bad "绝对路径映射" "rc=$rc $(head -1 "$W/a.err")"
 fi
 
-(cd "$W/proj" && "$C6C99" --emit-c99 -o "$W/esc/" ../proj/foo/bar.c6) \
+(cd "$W/proj" && "$C6C" --emit-c -o "$W/esc/" ../proj/foo/bar.c6) \
     >"$W/e.out" 2>"$W/e.err"
 rc=$?
-if [ "$rc" = 0 ] && [ -f "$W/esc/bar.c" ]; then
+if [ "$rc" = 0 ] && [ -f "$W/esc/bar.c" ] && [ ! -e "$W/esc/foo/bar.c" ]; then
     ok "越出 cwd 的路径 -> <dir>/<basename>.c"
 else
     bad "越出 cwd 映射" "rc=$rc $(head -1 "$W/e.err")"
 fi
 
 # 单输入 -o out.c（逐文件模式）写指定文件
-"$C6C99" --emit-c99 -o "$W/one.c" "$W/src/mod.c6" >"$W/one.out" 2>"$W/one.err"
+"$C6C" --emit-c -o "$W/one.c" "$W/src/mod.c6" >"$W/one.out" 2>"$W/one.err"
 rc=$?
 if [ "$rc" = 0 ] && [ -f "$W/one.c" ]; then
     ok "单输入 -o out.c 逐文件模式写该文件"
@@ -210,14 +212,14 @@ fi
 
 # 不给 -o：逐文件写当前目录 <basename>.c；单文件写 a.c
 mkdir -p "$W/cwd1" "$W/cwd2"
-(cd "$W/cwd1" && "$C6C99" "$W/proj/foo/bar.c6") >"$W/c1.out" 2>"$W/c1.err"
+(cd "$W/cwd1" && "$C6C" --emit-c "$W/proj/foo/bar.c6") >"$W/c1.out" 2>"$W/c1.err"
 rc=$?
 if [ "$rc" = 0 ] && [ -f "$W/cwd1/bar.c" ]; then
     ok "不给 -o 逐文件写当前目录 <basename>.c"
 else
     bad "不给 -o 逐文件默认" "rc=$rc $(head -1 "$W/c1.err")"
 fi
-(cd "$W/cwd2" && "$C6C99" --single-c "$BENCH/arith.c6") >"$W/c2.out" 2>"$W/c2.err"
+(cd "$W/cwd2" && "$C6C" --emit-c --single-c "$BENCH/arith.c6") >"$W/c2.out" 2>"$W/c2.err"
 rc=$?
 if [ "$rc" = 0 ] && [ -f "$W/cwd2/a.c" ]; then
     ok "不给 -o 单文件写 a.c"
@@ -226,7 +228,7 @@ else
 fi
 
 # ---- 5. -o 规则与错误 ----
-"$C6C99" --emit-c99 -o "$W/two.c" "$W/src/mod.c6" "$W/proj/foo/bar.c6" \
+"$C6C" --emit-c -o "$W/two.c" "$W/src/mod.c6" "$W/proj/foo/bar.c6" \
     >"$W/x.out" 2>"$W/x.err"
 rc=$?
 if [ "$rc" = 2 ] && grep -q -- '--single-c' "$W/x.err" && [ ! -e "$W/two.c" ]; then
@@ -236,7 +238,7 @@ else
 fi
 
 mkdir -p "$W/dirout"
-"$C6C99" --emit-c99 --single-c -o "$W/dirout/" "$W/src/mod.c6" \
+"$C6C" --emit-c --single-c -o "$W/dirout/" "$W/src/mod.c6" \
     >"$W/y.out" 2>"$W/y.err"
 rc=$?
 if [ "$rc" = 2 ] && [ -z "$(ls -A "$W/dirout")" ]; then
@@ -248,7 +250,7 @@ fi
 printf 'int f1(void){return 1;}\n' >"$W/other/same.c6"
 # 两个输入映射到同一个输出（不同目录的同名文件）-> rc2 并报出两者
 cp "$W/proj/foo/bar.c6" "$W/other/bar.c6"
-"$C6C99" --emit-c99 -o "$W/conf/" "$W/proj/foo/bar.c6" "$W/other/bar.c6" \
+"$C6C" --emit-c -o "$W/conf/" "$W/proj/foo/bar.c6" "$W/other/bar.c6" \
     >"$W/cf.out" 2>"$W/cf.err"
 rc=$?
 if [ "$rc" = 2 ] && grep -q 'bar.c6' "$W/cf.err" \
@@ -259,7 +261,7 @@ else
 fi
 
 # ---- 6. --dump-ast / --check / 解析错误不写半截输出 ----
-"$C6C99" --dump-ast "$W/src/mod.c6" >"$W/dump.out" 2>"$W/dump.err"
+"$C6C" --emit-c --dump-ast "$W/src/mod.c6" >"$W/dump.out" 2>"$W/dump.err"
 rc=$?
 if [ "$rc" = 0 ] && grep -q '^(unit' "$W/dump.out"; then
     ok "--dump-ast 打印 ast_dump 并退出 0"
@@ -267,7 +269,7 @@ else
     bad "--dump-ast" "rc=$rc $(head -1 "$W/dump.err")"
 fi
 
-"$C6C99" --check -o "$W/check.c" "$W/src/mod.c6" >"$W/ch.out" 2>"$W/ch.err"
+"$C6C" --emit-c --check -o "$W/check.c" "$W/src/mod.c6" >"$W/ch.out" 2>"$W/ch.err"
 rc=$?
 if [ "$rc" = 0 ] && [ ! -e "$W/check.c" ]; then
     ok "--check 干净文件退出 0 且不写 .c"
@@ -276,14 +278,14 @@ else
 fi
 
 printf 'int main(void) { int x = ; return x; }\n' >"$W/bad.c6"
-"$C6C99" --check "$W/bad.c6" >"$W/bc.out" 2>"$W/bc.err"
+"$C6C" --emit-c --check "$W/bad.c6" >"$W/bc.out" 2>"$W/bc.err"
 rc=$?
 if [ "$rc" = 1 ] && grep -q 'bad.c6:1:' "$W/bc.err" && grep -q 'error:' "$W/bc.err"; then
     ok "解析错误：file:line:col: error: 且退出 1"
 else
     bad "解析错误诊断" "rc=$rc $(cat "$W/bc.err")"
 fi
-"$C6C99" -o "$W/badout.c" "$W/bad.c6" >"$W/bo.out" 2>"$W/bo.err"
+"$C6C" --emit-c -o "$W/badout.c" "$W/bad.c6" >"$W/bo.out" 2>"$W/bo.err"
 rc=$?
 if [ "$rc" = 1 ] && [ ! -e "$W/badout.c" ]; then
     ok "解析错误不写半截输出"
@@ -292,7 +294,7 @@ else
 fi
 
 # ---- 7. --line-markers / -I 预处理 / 系统头保留 ----
-"$C6C99" --line-markers --single-c -o "$W/lm.c" "$W/src/mod.c6" \
+"$C6C" --emit-c --line-markers --single-c -o "$W/lm.c" "$W/src/mod.c6" \
     >"$W/lm.out" 2>"$W/lm.err"
 if [ $? = 0 ] && grep -q '#line ' "$W/lm.c"; then
     ok "--line-markers 发 #line"
@@ -303,7 +305,7 @@ fi
 printf '#define K 7\n' >"$W/inc/defs.h"
 printf '#include "defs.h"\n#include <stdio.h>\nint k(void) { return K; }\n' \
     >"$W/inc/pp.c6"
-"$C6C99" --single-c -I "$W/inc" -o "$W/pp.c" "$W/inc/pp.c6" \
+"$C6C" --emit-c --single-c -I "$W/inc" -o "$W/pp.c" "$W/inc/pp.c6" \
     >"$W/pp.out" 2>"$W/pp.err"
 rc=$?
 if [ "$rc" = 0 ] && grep -q 'return 7;' "$W/pp.c" \
@@ -319,7 +321,7 @@ else
     bad "预处理产物严格 cc -c" "$(head -2 "$W/cc.err")"
 fi
 
-# ---- 8. c6c --emit-c99 转交等价 + C6_C99 ----
+# ---- 8. c6c --emit-c99 转交等价 + C6_C99（仅这 3 条留到 6c 删除）----
 C6_C99="$C6C99" "$C6C" --emit-c99 --single-c -o "$W/viaenv.c" \
     "$BENCH/arith.c6" >"$W/v1.out" 2>"$W/v1.err"
 rc=$?
@@ -348,7 +350,7 @@ fi
 # ---- 9. 单文件多个 main -> rc1 ----
 printf 'int main(void) { return 0; }\n' >"$W/m1.c6"
 printf 'int main(void) { return 1; }\n' >"$W/m2.c6"
-"$C6C99" --single-c -o "$W/mm.c" "$W/m1.c6" "$W/m2.c6" \
+"$C6C" --emit-c --single-c -o "$W/mm.c" "$W/m1.c6" "$W/m2.c6" \
     >"$W/mm.out" 2>"$W/mm.err"
 rc=$?
 if [ "$rc" = 1 ] && [ ! -e "$W/mm.c" ]; then
@@ -425,7 +427,7 @@ int main(void)
     return 0;
 }
 EOF
-"$C6C99" --emit-c99 --single-c -o "$W/baretag.c" "$W/baretag.c6" \
+"$C6C" --emit-c --single-c -o "$W/baretag.c" "$W/baretag.c6" \
     >"$W/bt.emit.out" 2>"$W/bt.emit.err"
 rc=$?
 if [ "$rc" = 0 ] && [ -f "$W/baretag.c" ]; then
@@ -534,7 +536,7 @@ int main(void)
     return 0;
 }
 EOF
-"$C6C99" --emit-c99 --single-c -o "$W/sliceord.c" "$W/sliceord.c6" \
+"$C6C" --emit-c --single-c -o "$W/sliceord.c" "$W/sliceord.c6" \
     >"$W/so.emit.out" 2>"$W/so.emit.err"
 rc=$?
 if [ "$rc" = 0 ] && [ -f "$W/sliceord.c" ]; then
@@ -609,7 +611,7 @@ int main(void)
 }
 EOF
 mkdir -p "$W/td"
-"$C6C99" --emit-c99 -o "$W/td/" "$W/typdup.c6" \
+"$C6C" --emit-c -o "$W/td/" "$W/typdup.c6" \
     >"$W/td.emit.out" 2>"$W/td.emit.err"
 rc=$?
 if [ "$rc" = 0 ] && [ -f "$W/td/typdup.c" ]; then
@@ -617,7 +619,7 @@ if [ "$rc" = 0 ] && [ -f "$W/td/typdup.c" ]; then
 else
     bad "接口聚合签名逐文件发射" "rc=$rc $(head -1 "$W/td.emit.err")"
 fi
-"$C6C99" --emit-c99 --single-c -o "$W/typdup_1c.c" "$W/typdup.c6" \
+"$C6C" --emit-c --single-c -o "$W/typdup_1c.c" "$W/typdup.c6" \
     >>"$W/td.emit.out" 2>>"$W/td.emit.err"
 n_sp=$(grep -c '^struct P {' "$W/td/typdup.c")
 n_sp1=$(grep -c '^struct P {' "$W/typdup_1c.c")
@@ -747,7 +749,7 @@ int main(void)
     return 0;
 }
 EOF
-"$C6C99" --emit-c99 --single-c -o "$W/iterform.c" "$W/iterform.c6" \
+"$C6C" --emit-c --single-c -o "$W/iterform.c" "$W/iterform.c6" \
     >"$W/it.emit.out" 2>"$W/it.emit.err"
 rc=$?
 if [ "$rc" = 0 ] && [ -f "$W/iterform.c" ]; then
@@ -788,9 +790,10 @@ fi
 # ---- 14. 不产生 .o / 临时文件残留 ----
 (
     cd "$W/noobj" || exit 1
-    "$C6C99" --single-c -o one.c "$BENCH/arith.c6" >/dev/null 2>&1
-    "$C6C99" -o outdir/ "$BENCH/arith.c6" >/dev/null 2>&1
-    "$C6C" --emit-c99 --single-c -o two.c "$BENCH/arith.c6" >/dev/null 2>&1
+    "$C6C" --emit-c --single-c -o one.c "$BENCH/arith.c6" >/dev/null 2>&1
+    mkdir -p outdir
+    "$C6C" --emit-c -o outdir/ "$BENCH/arith.c6" >/dev/null 2>&1
+    "$C6C" --emit-c --single-c -o two.c "$BENCH/arith.c6" >/dev/null 2>&1
 )
 left=$(find "$W/noobj" -name '*.o' -print 2>/dev/null)
 if [ -z "$left" ]; then
@@ -801,7 +804,7 @@ fi
 
 # ---- 15. 门槛 0：旧后端自己的「静默错值/产物编不过」逐条钉住 ----
 # 语料口径（c6c/tests/c/*.c 是 C 源文件，直接喂两个后端）：同一段 C，
-# native = `c6c f.c -o bin`，新后端 = `c6c99 --emit-c99 --single-c
+# native = `c6c f.c -o bin`，新后端 = `c6c --emit-c --single-c
 # --c99-runtime=inline -o out.c f.c` 再 strict cc；判据 = 严格编译通过
 # 且运行 stdout + 退出码与 native 一致。这里带的是最小自足样本（不依赖
 # 语料文件，语料增删不会让本用例漂移），每条对应一次修复。
@@ -816,7 +819,7 @@ gate_case() {
     fi
     "$W/bin/${name}_nat" >"$W/g_$name.nat.out" 2>&1
     nrc=$?
-    "$C6C99" --emit-c99 --single-c --c99-runtime=inline -o "$W/g_$name.99.c" "$f" \
+    "$C6C" --emit-c --single-c --c99-runtime=inline -o "$W/g_$name.99.c" "$f" \
         >"$W/g_$name.em.out" 2>"$W/g_$name.em.err"
     rc=$?
     if [ "$rc" != 0 ] || [ ! -s "$W/g_$name.99.c" ]; then
@@ -1221,7 +1224,7 @@ if [ $? != 0 ]; then
     bad "类型保真 $name 宿主 cc 编不过原文件" "$(head -1 "$W/g_$name.host.err")"
 else
     "$W/bin/${name}_host" >"$W/g_$name.host.out" 2>&1
-    "$C6C99" --emit-c99 --single-c --c99-runtime=inline -o "$W/g_$name.99.c" "$f" \
+    "$C6C" --emit-c --single-c --c99-runtime=inline -o "$W/g_$name.99.c" "$f" \
         >"$W/g_$name.em.out" 2>"$W/g_$name.em.err"
     rc=$?
     if [ "$rc" != 0 ] || [ ! -s "$W/g_$name.99.c" ]; then
@@ -1291,15 +1294,17 @@ int main(void)
 }
 EOF
 rm -rf "$W/ns9/out"
-"$C6C99" --emit-c99 -o "$W/ns9/out/" "$W/ns9/src/aa/util.c6" \
+mkdir -p "$W/ns9/out"
+"$C6C" --emit-c -o "$W/ns9/out/" "$W/ns9/src/aa/util.c6" \
     "$W/ns9/src/bb/other.c6" "$W/ns9/src/main.c6" \
     >"$W/ns9.emit.out" 2>"$W/ns9.emit.err"
 rc=$?
 if [ "$rc" != 0 ]; then
     bad "批次9 多 TU 发射" "rc=$rc $(head -1 "$W/ns9.emit.err")"
-elif ! grep -q 'int32_t aa__util__shared_name(int32_t x)' "$W/ns9/out/aa/util.c" \
-        || ! grep -q 'int32_t bb__other__shared_name(int32_t x)' "$W/ns9/out/bb/other.c"; then
-    bad "批次9 模块前缀没生效" "产物里没有 aa__util__/bb__other__ 名字"
+elif [ -e "$W/ns9/out/aa/util.c" ] || [ -e "$W/ns9/out/bb/other.c" ] \
+        || ! grep -q 'int32_t aa__util__shared_name(int32_t x)' "$W/ns9/out/util.c" \
+        || ! grep -q 'int32_t bb__other__shared_name(int32_t x)' "$W/ns9/out/other.c"; then
+    bad "批次9 模块前缀或 basename 布局没生效" "缺前缀产物，或旧 aa/util.c、bb/other.c 层级路径仍存在"
 elif ! grep -q 'int32_t bb__other__other_only(int32_t x);' "$W/ns9/out/main.c" \
         || ! grep -q 'int32_t aa__util__util_only(int32_t x);' "$W/ns9/out/main.c"; then
     bad "批次9 跨 TU 原型表缺失" "main.c 里没有外来模块函数的声明"
@@ -1333,7 +1338,7 @@ fi
 
 # 逐文件模式 + -test：显式报错（不静默发没有 runner 的产物）
 rm -rf "$W/ns9/pftest"
-"$C6C99" --emit-c99 -test -o "$W/ns9/pftest/" "$W/ns9/src/main.c6" \
+"$C6C" --emit-c -test -o "$W/ns9/pftest/" "$W/ns9/src/main.c6" \
     >"$W/ns9/pf.out" 2>"$W/ns9/pf.err"
 rc=$?
 if [ "$rc" = 2 ] && grep -q '需要 --single-c' "$W/ns9/pf.err" \
@@ -1374,7 +1379,7 @@ if [ $? -ne 0 ]; then
 else
     "$W/t9.n" >"$W/t9.n.out" 2>"$W/t9.n.err"
     nrc=$?
-    "$C6C99" --emit-c99 --single-c -test -o "$W/t9.c" "$W/t9.c6" \
+    "$C6C" --emit-c --single-c -test -o "$W/t9.c" "$W/t9.c6" \
         >"$W/t9.em.out" 2>"$W/t9.em.err"
     rc=$?
     if [ "$rc" != 0 ] || [ ! -s "$W/t9.c" ]; then
@@ -1402,7 +1407,7 @@ else
         "$C6C" -test "-test-filter=t9pass" -o "$W/t9f.n" "$W/t9.c6" >/dev/null 2>&1
         "$W/t9f.n" >"$W/t9f.n.out" 2>&1
         frc=$?
-        "$C6C99" --emit-c99 --single-c -test "-test-filter=t9pass" \
+        "$C6C" --emit-c --single-c -test "-test-filter=t9pass" \
             -o "$W/t9f.c" "$W/t9.c6" >/dev/null 2>&1
         strict_cc "$W/t9f.b" "$W/t9f.c" 2>/dev/null
         "$W/t9f.b" >"$W/t9f.s.out" 2>&1
@@ -1461,7 +1466,7 @@ value_case() {
     fi
     "$W/bin/${vc_label}_nat" >"$W/$vc_label.nat.out" 2>&1
     vc_nrc=$?
-    "$C6C99" --emit-c99 --single-c -o "$W/$vc_label.99.c" "$vc_src" \
+    "$C6C" --emit-c --single-c -o "$W/$vc_label.99.c" "$vc_src" \
         >"$W/$vc_label.em.out" 2>"$W/$vc_label.em.err"
     vc_erc=$?
     if [ "$vc_erc" != 0 ] || [ ! -s "$W/$vc_label.99.c" ]; then
@@ -1608,21 +1613,24 @@ int main(void)
 }
 EOF
 rm -rf "$W/ns18/out"
-"$C6C99" --emit-c99 -o "$W/ns18/out/" "$W/ns18/src/aa/util.c6" \
+mkdir -p "$W/ns18/out"
+"$C6C" --emit-c -o "$W/ns18/out/" "$W/ns18/src/aa/util.c6" \
     "$W/ns18/src/bb/other.c6" "$W/ns18/src/main.c6" \
     >"$W/ns18.emit.out" 2>"$W/ns18.emit.err"
 rc=$?
 if [ "$rc" != 0 ]; then
     bad "批次9 前缀加强：多 TU 发射" "rc=$rc $(head -1 "$W/ns18.emit.err")"
 else
-    ns18u="$W/ns18/out/aa/util.c"
-    ns18o="$W/ns18/out/bb/other.c"
+    ns18u="$W/ns18/out/util.c"
+    ns18o="$W/ns18/out/other.c"
     ns18m="$W/ns18/out/main.c"
     ns18c=$(find "$W/ns18/out" -name '*.c' ! -name 'c6rt.c' | sort)
     ns18rt="$W/ns18/out/c6rt.c"
     [ -f "$ns18rt" ] || ns18rt=""
-    if [ ! -s "$ns18u" ] || [ ! -s "$ns18o" ] || [ ! -s "$ns18m" ]; then
-        bad "批次9 前缀加强：逐文件产物布局不对" "缺 aa/util.c / bb/other.c / main.c"
+    if [ ! -s "$ns18u" ] || [ ! -s "$ns18o" ] || [ ! -s "$ns18m" ] \
+        || [ -e "$W/ns18/out/aa/util.c" ] || [ -e "$W/ns18/out/bb/other.c" ]; then
+        bad "批次9 前缀加强：逐文件 basename 布局不对" \
+            "缺 util.c / other.c / main.c，或旧 aa/util.c、bb/other.c 层级路径仍存在"
     elif ! grep -Fq 'int32_t aa__util__dup_sym(int32_t x)' "$ns18u" \
             || ! grep -Fq 'int32_t bb__other__dup_sym(int32_t x)' "$ns18o"; then
         bad "批次9 前缀加强：同名函数没各自加前缀" \
@@ -1724,7 +1732,7 @@ else
     "$W/rt19.nat" >"$W/rt19.nat.out" 2>"$W/rt19.nat.err"
     rt_nrc=$?
     rm -f "$W/rt19.c"
-    "$C6C99" --emit-c99 --single-c -test -o "$W/rt19.c" "$W/rt19.c6" \
+    "$C6C" --emit-c --single-c -test -o "$W/rt19.c" "$W/rt19.c6" \
         >"$W/rt19.em.out" 2>"$W/rt19.em.err"
     rt_erc=$?
     if [ "$rt_erc" != 0 ] || [ ! -s "$W/rt19.c" ]; then
@@ -1779,7 +1787,7 @@ else
 fi
 # 不开 -test：一条 c6test_ 都不发（「静默发一份没有 runner 的产物」的反面）
 rm -f "$W/rt19x.c"
-"$C6C99" --emit-c99 --single-c -o "$W/rt19x.c" "$W/rt19.c6" \
+"$C6C" --emit-c --single-c -o "$W/rt19x.c" "$W/rt19.c6" \
     >"$W/rt19x.em.out" 2>"$W/rt19x.em.err"
 rc=$?
 if [ "$rc" != 0 ] || [ ! -s "$W/rt19x.c" ]; then
@@ -1805,7 +1813,7 @@ int main(void)
 }
 EOF
 rm -f "$W/rt19n.c"
-"$C6C99" --emit-c99 --single-c -test -o "$W/rt19n.c" "$W/rt19n.c6" \
+"$C6C" --emit-c --single-c -test -o "$W/rt19n.c" "$W/rt19n.c6" \
     >"$W/rt19n.em.out" 2>"$W/rt19n.em.err"
 rc=$?
 if [ "$rc" != 0 ] || [ ! -s "$W/rt19n.c" ]; then
@@ -1852,7 +1860,7 @@ else
 fi
 # 逐文件 + -test（**源里有 test 块**）：必须显式 rc=2，不许静默发一份没有 runner 的产物
 rm -rf "$W/rt19pf"
-"$C6C99" --emit-c99 -test -o "$W/rt19pf/" "$W/rt19.c6" \
+"$C6C" --emit-c -test -o "$W/rt19pf/" "$W/rt19.c6" \
     >"$W/rt19pf.out" 2>"$W/rt19pf.err"
 rc=$?
 rt19pf=$(find "$W/rt19pf" -type f 2>/dev/null | head -1)
@@ -1864,7 +1872,7 @@ else
 fi
 
 # ---- 20. 危险类回归防护：complex 与 is_constexpr（值级，不只比「编得过」）----
-# 口径 = C6_EMIT_BACKEND=ast 那条路（c6c99 --emit-c99 --single-c），语料就是 c99-diff
+# 口径 = C6_EMIT_BACKEND=ast 那条路（c6c --emit-c --single-c），语料就是 c99-diff
 # 用的那两份（不新建语料）。历史账（docs/design/c99-stage-f-plan.md §危险类）：
 #   complex      ：native rc=0，坏发射 rc=3 —— CHECK(3) 里 long double _Complex 被
 #                  磨平成 double _Complex，而右边仍是 2 * sizeof(long double)；
@@ -2047,7 +2055,7 @@ fi
 neg_case() { # $1=标签 $2=源 $3=期望 c6c99 stderr 片段 $4=期望 native rc(0/1)
     nc_label=$1; nc_src=$2; nc_pat=$3; nc_natrc=$4
     rm -f "$W/$nc_label.neg.c"
-    "$C6C99" --emit-c99 --single-c -o "$W/$nc_label.neg.c" "$nc_src" \
+    "$C6C" --emit-c --single-c -o "$W/$nc_label.neg.c" "$nc_src" \
         >"$W/$nc_label.neg.o" 2>"$W/$nc_label.neg.e"
     rc=$?
     if [ "$rc" != 1 ]; then

@@ -117,7 +117,7 @@ if [ "$DIR" = "tests/c" ] && [ -f tests/capcomma.sh ]; then
         fail=$((fail + 1))
     fi
 fi
-# 默认 --emit-c（进程内 AST）与独立 c6c99 --single-c 的逐字节对拍 +
+# public --emit-c 单侧自证：130 份成功、2 份指定失败、20 条 golden 坐标 +
 # 默认路由钉（--emit-c == --emit-c-ast / --emit-c99 仍转交）。
 if [ "$DIR" = "tests/c" ] && [ -f tests/c99-inproc.sh ]; then
     if C6C="$CC" sh tests/c99-inproc.sh; then

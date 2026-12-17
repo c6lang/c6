@@ -1,5 +1,5 @@
 #!/bin/sh
-# c6c99 一期「c6 扩展」回归：切片 T[:]、foreach（数组/切片迭代）、方法 mangle，
+# public c6c --emit-c「c6 扩展」回归：切片 T[:]、foreach（数组/切片迭代）、方法 mangle，
 # 以及 c6 共享 runtime（c6rt.h/c6rt.c，shared）与单文件内联（inline）、--no-bounds。
 #
 # 口径（docs/reference/c99-backend.md）：
@@ -13,15 +13,10 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-C6C99=${C6C99:-$ROOT/c6c/build/c6c99}
 C6C=${C6C:-$ROOT/c6c/build/c6c}
 CC=${CC:-cc}
 BENCH="$ROOT/c6c/bench/c99"
 
-if [ ! -x "$C6C99" ]; then
-    echo "c99-ext: 找不到可执行的 c6c99：$C6C99" >&2
-    exit 1
-fi
 if [ ! -x "$C6C" ]; then
     echo "c99-ext: 找不到可执行的 c6c：$C6C" >&2
     exit 1
@@ -47,7 +42,7 @@ run_perfile() {
     # $1=label $2=src ；成功则置 PFRC/PFOUT，失败返回非 0
     d="$W/pf_$1"
     mkdir -p "$d" || return 1
-    "$C6C99" --emit-c99 -o "$d/" "$2" >"$W/pf.emit" 2>&1 || return 1
+    "$C6C" --emit-c -o "$d/" "$2" >"$W/pf.emit" 2>&1 || return 1
     main=$(find "$d" -name '*.c' ! -name 'c6rt.c' | head -1)
     [ -n "$main" ] || return 1
     srcs="$d/c6rt.c"
@@ -63,7 +58,7 @@ run_perfile() {
 run_single() {
     d="$W/sf_$1"
     mkdir -p "$d" || return 1
-    "$C6C99" --emit-c99 --single-c -o "$d/x.c" "$2" >"$W/sf.emit" 2>&1 || return 1
+    "$C6C" --emit-c --single-c -o "$d/x.c" "$2" >"$W/sf.emit" 2>&1 || return 1
     strict_cc "$d/bin" "$d/x.c" || return 1
     ( cd "$d" && "./bin" ) >"$W/sf.out" 2>/dev/null
     SFRC=$?
@@ -523,7 +518,7 @@ EOF
     && (cd "$W" && "./tu.n") >/dev/null 2>&1
 tun=$?
 mkdir -p "$W/tuout"
-"$C6C99" --emit-c99 -o "$W/tuout/" "$W/tu_a.c6" "$W/tu_b.c6" \
+"$C6C" --emit-c -o "$W/tuout/" "$W/tu_a.c6" "$W/tu_b.c6" \
     >"$W/tu.emit" 2>&1
 turc=$?
 if [ "$turc" = 0 ] && [ -f "$W/tuout/tu_a.c" ] && [ -f "$W/tuout/tu_b.c" ] \
@@ -605,7 +600,7 @@ EOF
         ;;
     esac
     rm -f "$W/u.c" "$W/u.emit"
-    "$C6C99" --emit-c99 --single-c -o "$W/u.c" "$W/u.c6" \
+    "$C6C" --emit-c --single-c -o "$W/u.c" "$W/u.c6" \
         >"$W/u.out" 2>"$W/u.err"
     urc=$?
     if [ "$urc" != 0 ] && [ ! -e "$W/u.c" ] \
@@ -669,7 +664,7 @@ parity nest "$W/nest.c6"
 
 # ---- 4. --no-bounds：产物不应发 c6_slice_at/c6_slice_span ----
 mkdir -p "$W/nb"
-"$C6C99" --emit-c99 --single-c --no-bounds -o "$W/nb/x.c" "$W/rng.c6" \
+"$C6C" --emit-c --single-c --no-bounds -o "$W/nb/x.c" "$W/rng.c6" \
     >"$W/nb.emit" 2>&1
 if [ $? = 0 ] && grep -q 's\[2\]\|\.data\[' "$W/nb/x.c" \
     && ! grep -q 'c6_slice_at\|c6_slice_span' "$W/nb/x.c"; then
@@ -689,7 +684,7 @@ fi
 
 # ---- 5. 共享 runtime 落盘：逐文件应写 c6rt.h + c6rt.c ----
 mkdir -p "$W/rt"
-"$C6C99" --emit-c99 -o "$W/rt/" "$W/rng.c6" >"$W/rt.emit" 2>&1
+"$C6C" --emit-c -o "$W/rt/" "$W/rng.c6" >"$W/rt.emit" 2>&1
 if [ -f "$W/rt/c6rt.h" ] && [ -f "$W/rt/c6rt.c" ]; then
     grep -q 'c6_slice_at' "$W/rt/c6rt.h" && grep -q 'c6_slice_at' "$W/rt/c6rt.c" \
         && ok "逐文件写出 c6rt.h + c6rt.c（含 c6_slice_at）" \
@@ -721,7 +716,7 @@ int main(void)
 }
 EOF
 mkdir -p "$W/rt2"
-"$C6C99" --emit-c99 -o "$W/rt2/" "$W/only_ef.c6" >"$W/rt2.emit" 2>&1
+"$C6C" --emit-c -o "$W/rt2/" "$W/only_ef.c6" >"$W/rt2.emit" 2>&1
 if [ -f "$W/rt2/c6rt.h" ] && [ -f "$W/rt2/c6rt.c" ] \
     && grep -q 'c6_err_set' "$W/rt2/c6rt.h" \
     && grep -q 'c6_fmt_begin' "$W/rt2/c6rt.h" \
@@ -742,7 +737,7 @@ fi
 
 # ---- 6. --c99-runtime=none：不发 include、不内联、不写 c6rt ----
 mkdir -p "$W/none"
-"$C6C99" --emit-c99 -o "$W/none/" --c99-runtime=none "$W/rng.c6" \
+"$C6C" --emit-c -o "$W/none/" --c99-runtime=none "$W/rng.c6" \
     >"$W/none.emit" 2>&1
 if [ $? = 0 ] && [ ! -e "$W/none/c6rt.h" ] && [ ! -e "$W/none/c6rt.c" ]; then
     if ! grep -q 'c6rt.h\|c6_slice_at' "$W/none/rng.c"; then
@@ -755,7 +750,7 @@ else
 fi
 
 # ---- 7. --c99-runtime 非法取值退出 2 ----
-"$C6C99" --c99-runtime=bogus "$W/rng.c6" >"$W/bad.out" 2>"$W/bad.err"
+"$C6C" --emit-c --c99-runtime=bogus "$W/rng.c6" >"$W/bad.out" 2>"$W/bad.err"
 rc=$?
 if [ "$rc" = 2 ]; then
     ok "--c99-runtime 非法取值退出 2"
@@ -823,7 +818,7 @@ emit8() {
     e8_rc=9
     shift 2
     rm -f "$W/$e8_label.c" "$W/$e8_label.emiterr"
-    timeout 60 "$C6C99" --emit-c99 --single-c -I "$e8_inc" -o "$W/$e8_label.c" "$@" \
+    timeout 60 "$C6C" --emit-c --single-c -I "$e8_inc" -o "$W/$e8_label.c" "$@" \
         >"$W/$e8_label.emit" 2>"$W/$e8_label.emiterr"
     e8_rc=$?
     EMITRC8=$e8_rc

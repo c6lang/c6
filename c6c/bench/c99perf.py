@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""c6c99（c6 -> AST -> 可读 C99）性能门禁。
+"""public c6c --emit-c（c6 -> std AST -> 可读 C99）性能门禁。
 
 用法（仓库根目录）：
     python3 c6c/bench/c99perf.py --assert
-    python3 c6c/bench/c99perf.py --c6c99 c6c/build/c6c99 --assert
+    python3 c6c/bench/c99perf.py --c6c c6c/build/c6c --assert
     python3 c6c/bench/c99perf.py --json c6c/bench/c99-last.json --assert
     python3 c6c/bench/c99perf.py --mode per-file --filter arith
 
-口径（与 c6c/bench/bench.py 对齐，并针对新 C99 后端补充）：
+口径（与 c6c/bench/bench.py 对齐，并针对 public AST C99 后端补充）：
 - 每个 bench 先跑一次 warmup（不计时），再跑 --runs 次取最快（best-of-N）；
 - 峰值 RSS 用 os.wait4 的 ru_maxrss，每个子进程独立；
-- 原生基线：c6c 编同一份 .c6 成可执行文件，测 native_build_ms / native_run_ms；
-- 新后端（单文件）：c6c99 --emit-c99 --single-c -o out.c，测 emit_ms/emit_rss_mb；
+- 原生基线：同一个 c6c 编同一份 .c6 成可执行文件，测 native_build_ms / native_run_ms；
+- public 单文件：c6c --emit-c --single-c -o out.c，测 emit_ms/emit_rss_mb；
   扫描生成 C 的可读性禁忌、字节数/行数、size_ratio；宿主 cc 以
   `-std=c99 -O2 -pedantic -Wall -Wextra -Werror` 编译+链接并测 cc_ms；
   运行生成的可执行文件 N 次取 best 得 c99_run_ms，与原生比较退出码/stdout；
-- 新后端（逐文件）：c6c99 --emit-c99 -o outdir/，检查 .c 存在、总字节数、
-  可读性禁忌，并逐个严格编译（-c）一次（不计时；单文件模式已测 cc_ms）；
+- public 真实逐文件：c6c --emit-c -o outdir/（绝不追加 --single-c），检查 .c 存在、
+  总字节数、可读性禁忌，并逐个严格编译（-c）一次（不计时；单文件模式已测 cc_ms）；
 - run_ratio = c99_run_ms / max(native_run_ms, 1)；native_run_ms < min_abs_ms
   时改用绝对差保护，避免毫秒级噪声放大比值。
 
 阈值在 c6c/bench/c99-thresholds.json；--assert 任一门槛超限退出 1；
-工具（c6c99/c6c/cc）缺失退出 2。
+工具（c6c/cc）缺失退出 2。
 """
 
 import argparse
@@ -268,12 +268,10 @@ def check_thresholds(b, th, do_single, do_perfile):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="c6c99（c6 -> AST -> C99）性能门禁")
+    ap = argparse.ArgumentParser(description="public c6c --emit-c（std AST -> C99）性能门禁")
     ap.add_argument("--root", default=DEF_ROOT, help="仓库根（默认按脚本位置推断）")
-    ap.add_argument("--c6c99", default=None,
-                    help="新 C99 后端 CLI（默认 $C6C99 或 c6c/build/c6c99）")
     ap.add_argument("--c6c", default=None,
-                    help="原生 c6c（默认 $C6C 或 c6c/build/c6c）")
+                    help="public c6c，兼作 native 基线（默认 $C6C 或 c6c/build/c6c）")
     ap.add_argument("--cc", default="cc", help="宿主 C 编译器（默认 cc）")
     ap.add_argument("--runs", type=int, default=5, help="每个测量点跑几次取最快（默认 5）")
     ap.add_argument("--thresholds", default=DEF_THRESHOLDS,
@@ -299,16 +297,10 @@ def main():
         print("c99perf: 仓库根不存在：%s" % root, file=sys.stderr)
         return 2
 
-    c6c99_arg = args.c6c99 or os.environ.get("C6C99") or os.path.join("c6c", "build", "c6c99")
     c6c_arg = args.c6c or os.environ.get("C6C") or os.path.join("c6c", "build", "c6c")
-    c6c99_path = resolve_tool(c6c99_arg, root, "c6c99")
-    if c6c99_path is None:
-        print("c99perf: 新 C99 后端 CLI 尚未构建？可用 --c6c99 PATH 或环境变量 C6C99 指定",
-              file=sys.stderr)
-        return 2
     c6c_path = resolve_tool(c6c_arg, root, "c6c")
     if c6c_path is None:
-        print("c99perf: 原生 c6c 缺失；可用 --c6c PATH 或环境变量 C6C 指定",
+        print("c99perf: public c6c 缺失；可用 --c6c PATH 或环境变量 C6C 指定",
               file=sys.stderr)
         return 2
     if "/" in args.cc or os.sep in args.cc:
@@ -356,8 +348,8 @@ def main():
     do_single = args.mode in ("single", "both")
     do_perfile = args.mode in ("per-file", "both")
 
-    print("c99perf: root=%s c6c99=%s c6c=%s cc=%s runs=%d mode=%s" %
-          (root, c6c99_path, c6c_path, cc_path, args.runs, args.mode))
+    print("c99perf: root=%s c6c=%s（native + public --emit-c）cc=%s runs=%d mode=%s" %
+          (root, c6c_path, cc_path, args.runs, args.mode))
     if args.do_assert:
         print("c99perf: thresholds=%s" % th_path)
 
@@ -412,12 +404,12 @@ def main():
                 if not nr["rc_stable"]:
                     b["notes"].append("native 运行退出码不稳定")
 
-            # b. 新后端：单文件模式
+            # b. public AST 后端：单文件模式
             if do_single:
                 s = {}
                 b["single"] = s
                 out_c = os.path.join(btmp, "single.c")
-                em = measure_tool([c6c99_path, "--emit-c99", "--single-c",
+                em = measure_tool([c6c_path, "--emit-c", "--single-c",
                                    "-o", out_c, src], btmp, args.runs, btmp,
                                   "emit-single", warmup=1,
                                   verbose=args.verbose)
@@ -490,13 +482,13 @@ def main():
                             s["run_ratio"] = None
                             s["total_ms"] = None
 
-            # c. 新后端：逐文件模式
+            # c. public AST 后端：逐文件模式
             if do_perfile:
                 pf = {}
                 b["perfile"] = pf
                 pf_dir = os.path.join(btmp, "perfile")
                 os.makedirs(pf_dir, exist_ok=True)
-                em = measure_tool([c6c99_path, "--emit-c99",
+                em = measure_tool([c6c_path, "--emit-c",
                                    "-o", pf_dir + os.sep, src], btmp,
                                   args.runs, btmp, "emit-perfile", warmup=1,
                                   verbose=args.verbose)
@@ -614,7 +606,10 @@ def main():
         "tool": "c99perf",
         "root": root,
         "c6c": c6c_path,
-        "c6c99": c6c99_path,
+        "emit_commands": {
+            "single": [c6c_path, "--emit-c", "--single-c"],
+            "per-file": [c6c_path, "--emit-c"],
+        },
         "cc": cc_path,
         "runs": args.runs,
         "mode": args.mode,
@@ -642,6 +637,14 @@ def main():
         print("c99perf: 失败项：", file=sys.stderr)
         for v in violations:
             print("  - " + v, file=sys.stderr)
+    passed_count = sum(1 for b in benches if b["result"] == "PASS")
+    ran_modes = []
+    if do_single:
+        ran_modes.append("public --emit-c --single-c")
+    if do_perfile:
+        ran_modes.append("public --emit-c 真实 per-file")
+    print("c99perf: %d/%d PASS（%s均真跑）" %
+          (passed_count, len(benches), " + ".join(ran_modes)))
     if args.do_assert:
         if violations:
             print("c99perf: 断言失败", file=sys.stderr)
