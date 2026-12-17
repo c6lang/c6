@@ -201,7 +201,9 @@
 
 **总原则：删的是独立程序与转交机制，不删语言/CLI 覆盖。** 6a/6b 完成时 c99-cli/ext/import 仍须 **139/61/38**；6c 只许删 3 条转交专属断言，目标是 **136/61/38**。任何其他计数下降都必须当作覆盖损失，不许写成「自然减少」。
 
-### 6a：c6c 能力承接（先施工，暂留 c6c99 作对照）
+### 6a：c6c 能力承接（**已完成 `9dad320`**，独立 c6c99 暂留作对照）
+
+落地结果：public `--emit-c` 默认真实 per-file，`--single-c` 合并；shared sidecar、跨 TU peers、冲突预检、临时文件+rename 原子写均已接入；public single+test/filter 与真实 std AST `--dump-ast`/`--check` 已承接。独立新鲜验收：out-flag **25/0**（相对/绝对 C6C 均过，失败注入 exit 1）、test-flag **26/0**、cli/ext/import **139/61/38**、113/130 对拍零差异、CTest 8/8、daily 5/5、perf 12/12，fixpoint **4,806,096**。
 
 1. **真实逐文件模式**：修正批 2 后 public main 无条件追加 `--single-c` 的过渡行为，恢复 U3 原意：`--emit-c` 默认逐文件，`--single-c` 才合并。逐文件必须保留 import peers、跨 TU 声明收集、同名输出冲突预检与失败原子性；**禁止用循环调用 single-file 冒充**。shared runtime 必须继续生成对应 sidecar；inline/none 语义不变。
 2. **输出语义**：`-o <已存在目录>` 沿用 U4 的 **basename 拍平**，并反钉 `src/foo.c`、`a/b.c` 等层级路径不存在；**不新增自动 mkdir**，迁移测试先建目录。无 `-o` 时，逐文件按输入 basename 写 `<name>.c`，`--single-c` 保持 `a.c`；同名冲突必须 rc2 且不写半截产物。
