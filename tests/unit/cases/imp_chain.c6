@@ -1,0 +1,24 @@
+/* c6 单元回归（批次 L0-import ④）：**三层链** a→b→c。
+ *
+ * 本 unit（a）只 `import impchain.mid;`，**没有** import 最里面的 leaf；
+ * midv(4) 要算出 112 必须让 leafv 的定义也进了闭包产物 —— 这一条钉的是
+ * 递归补齐（DFS 后序）而不是「只补一层」。少了 transitive 那一跳，
+ * 产物里 `leaf__leafv` 只有声明没有定义，宿主 cc 编得过、链接就断。
+ *
+ * 目录/模块名口径（三个后端同一个规则，写死在这里免得后人改错）：
+ * 模块名里的点 = 路径分隔符，**相对引入方所在目录**解析。所以
+ * a→b 用 `impchain.mid`（cases/impchain/mid.c6），而 mid→leaf 在同一目录里，
+ * 只能写 `leaf`（cases/impchain/leaf.c6）——写成 `impchain.leaf` 会去找
+ * cases/impchain/impchain/leaf.c6。
+ *
+ * 退出码 0 = 断言通过。 */
+#include <stdio.h>
+import impchain.mid;
+
+int main(void)
+{
+    int v = midv(4);
+
+    printf("imp_chain=%d\n", v);
+    return v == 112 ? 0 : 1;
+}

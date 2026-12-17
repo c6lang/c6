@@ -1,0 +1,23 @@
+/* c6 单元回归（批次 L0-import ②）：**跨模块结构体按值**传参 + 按值返回。
+ *
+ * `struct Point` 定义在被导入模块里，本 unit 只做三件事：拿它声明变量并初始化、
+ * 按值传给别模块的函数、接住别模块按值返回的结构体。这是批次 IMPORT 之前新后端
+ * 最容易塌的一类形状（结构体标签的前缀属于**定义方**，本模块只能引用）：
+ * 一旦定义按本模块前缀发、引用按别模块前缀发，宿主 cc 报的就是
+ * `unknown type name`，而不是链接错。
+ *
+ * 语料放在 `cases/impdeps/` 子目录（口径见 imp_call.c6 的说明）。
+ * 退出码 0 = 四个值全部判中。 */
+#include <stdio.h>
+import impdeps.point;
+
+int main(void)
+{
+    struct Point a = { 2, 5 };
+    struct Point b = shifted(a, 3);
+    int s = sumxy(a);
+    int q = sqxy(a);
+
+    printf("imp_struct=%d,%d,%d,%d\n", s, q, b.x, b.y);
+    return s == 7 && q == 29 && b.x == 5 && b.y == 5 ? 0 : 1;
+}

@@ -1,0 +1,9 @@
+/* imp_chain.c6 依赖链的第三层（不是独立用例）。
+ * 这一份只能由 impchain.mid 带进闭包 —— 根 unit 没有 import 它，
+ * 所以它的定义出现在产物里就是「递归补齐」的直接证据。 */
+module leaf;
+
+int leafv(int x)
+{
+    return x * 3;
+}

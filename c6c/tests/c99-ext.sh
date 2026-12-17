@@ -763,6 +763,367 @@ else
     bad "--c99-runtime 非法取值退出 2" "rc=$rc"
 fi
 
+# ---- 8. 批次 L0-import：import 闭包（命令行只列根模块，依赖由发射器补齐）----
+# 守批次 IMPORT（8360b33）接通的那条路，两件事各自钉：
+#   A) 驱动层沿 import **递归**补齐闭包（DFS 后序 add_unit；环靠「先记账再递归」
+#      + MAX_IMP/AST_MAX_IMPORTS 兜底；找不到源响亮告警**一次**并按「import 只带声明」出片）；
+#   B) em_program_all 三条共享定义趟复位 cur_unit/ctx_unit —— 多 unit 下
+#      「定义」与「引用」必须用同一套模块前缀（塌了就变成两套名：链接撞车 / 找不到定义）。
+#
+# 为什么这一节在 ext、不在 tests/unit/cases：run.sh 的 c99 分支只喂**一个**源文件、
+# 不带 -I，而 ⑤ 环形 import 与 ⑥ import 缺源对 native/legacy 都是**硬错误**
+# （环：`error: #include 嵌套太深（200 层）`；缺源：`error: 找不到头文件 'x.c6'`），
+# 套不进 `backends=native c99` 的壳子（一张豁免表都不许加）。①②③④ 能过三后端，
+# 已经进 tests/unit/cases/imp_{call,struct,typedef,chain}.c6；⑤⑥ 只能在这里钉。
+#
+# 尺子：产物一律走 strict_cc（-std=c99 -O2 -pedantic -Wall -Wextra -Werror），
+# 判的是 stdout 首行 + 退出码逐字等于写死的预期，不是「编过了就算过」。
+IMPD="$W/imp8"
+mkdir -p "$IMPD" || exit 1
+EMITRC8=9
+
+# tpin8 <标签> <产物> <说明> [正例...] [!:负例...] —— 与 c6c/tests/c99-cli.sh 的
+# text_pin 同口径（负例整体加引号写成一项，走 grep -F）。
+tpin8() {
+    t8_label=$1
+    t8_file=$2
+    t8_desc=$3
+    t8_hit=""
+    shift 3
+    for t8_pat in "$@"; do
+        case "$t8_pat" in
+        '!:'*)
+            if grep -Fq "${t8_pat#!:}" "$t8_file"; then
+                t8_hit="产物里出现了不该有的 ${t8_pat#!:}"
+                break
+            fi
+            ;;
+        *)
+            if ! grep -Fq "$t8_pat" "$t8_file"; then
+                t8_hit="产物里找不到 $t8_pat"
+                break
+            fi
+            ;;
+        esac
+    done
+    if [ -n "$t8_hit" ]; then
+        bad "批次L0 $t8_label：$t8_desc" "$t8_hit"
+        return 1
+    fi
+    ok "批次L0 $t8_label：$t8_desc"
+    return 0
+}
+
+# emit8 <标签> <-I 目录> <源文件...>：单文件模式发射到 $W/<标签>.c，rc 存 EMITRC8。
+# timeout 是硬要求：环 import 一旦被改成「无脑递归」就是死循环/破栈，
+# 没有上限的话这条门禁会挂住而不是变红（卡死比报错更糟）。
+emit8() {
+    e8_label=$1
+    e8_inc=$2
+    e8_rc=9
+    shift 2
+    rm -f "$W/$e8_label.c" "$W/$e8_label.emiterr"
+    timeout 60 "$C6C99" --emit-c99 --single-c -I "$e8_inc" -o "$W/$e8_label.c" "$@" \
+        >"$W/$e8_label.emit" 2>"$W/$e8_label.emiterr"
+    e8_rc=$?
+    EMITRC8=$e8_rc
+    return 0
+}
+
+# run99 <标签> <期望 rc> <期望 stdout 首行>：严格 cc 编 $W/<标签>.c + 运行 + 逐字比值。
+run99() {
+    r9_label=$1
+    r9_rc=$2
+    r9_out=$3
+    r9_crc=9
+    r9_cout=""
+    if ! strict_cc "$W/$r9_label.bin" "$W/$r9_label.c"; then
+        bad "批次L0 $r9_label 产物严格 cc 编不过" "$(head -2 "$W/cc.err")"
+        return 1
+    fi
+    ( cd "$W" && "./$r9_label.bin" ) >"$W/$r9_label.out" 2>&1
+    r9_crc=$?
+    r9_cout=$(head -1 "$W/$r9_label.out")
+    if [ "$r9_crc" != "$r9_rc" ] || [ "$r9_cout" != "$r9_out" ]; then
+        bad "批次L0 $r9_label 运行值与写死预期不符" \
+            "rc=$r9_crc stdout=$r9_cout（期望 rc=$r9_rc stdout=$r9_out）"
+        return 1
+    fi
+    ok "批次L0 $r9_label 严格 cc + 运行逐字等于预期（rc=$r9_crc stdout=$r9_cout）"
+    return 0
+}
+
+# 语料（全在 mktemp 的 $W 里，不落仓库）：
+#   imp8/m2.c6   module m2 —— 被导入方：typedef 别名 + struct + 两个函数
+#   imp8/m1.c6   module m1 + import m2 —— 根模块，带 main（命令行只列它一条）
+#   imp8/c3/{leaf,mid,root}.c6   三层链 c3.root→c3.mid→c3.leaf（模块名 = 相对 -I 根的路径）
+#   imp8/pkg/{a,b,root}.c6       环形 pkg.a↔pkg.b（互相 import，根模块两个都 import）
+#   imp8/lost/{l0,l1,l2}.c6      l1、l2 各 import 同一个不存在的 nosuch.mod（告警只许一次）
+mkdir -p "$IMPD/c3" "$IMPD/pkg" "$IMPD/lost" || exit 1
+cat >"$IMPD/m2.c6" <<'EOF'
+module m2;
+
+typedef long word;
+
+struct Point {
+    int x;
+    int y;
+};
+
+word word_of(word a, word b)
+{
+    return a * 100 + b;
+}
+
+int dist2(struct Point p)
+{
+    return p.x * p.x + p.y * p.y;
+}
+EOF
+cat >"$IMPD/m1.c6" <<'EOF'
+#include <stdio.h>
+module m1;
+import m2;
+
+int total(struct Point a, struct Point b)
+{
+    return a.x + b.x + a.y + b.y;
+}
+
+int main(void)
+{
+    struct Point p = { 1, 2 };
+    struct Point q = { 3, 4 };
+    int t = total(p, q);
+    long w = (long)word_of(2, 3);
+    int d = dist2(q);
+
+    printf("imp2 %d %ld %d\n", t, w, d);
+    return t == 10 && w == 203 && d == 25 ? 0 : 1;
+}
+EOF
+cat >"$IMPD/c3/leaf.c6" <<'EOF'
+module c3.leaf;
+
+int leafv(int x)
+{
+    return x * 3;
+}
+EOF
+cat >"$IMPD/c3/mid.c6" <<'EOF'
+module c3.mid;
+import c3.leaf;
+
+int midv(int x)
+{
+    return leafv(x) + 100;
+}
+EOF
+cat >"$IMPD/c3/root.c6" <<'EOF'
+#include <stdio.h>
+module c3.root;
+import c3.mid;
+
+int main(void)
+{
+    int v = midv(4);
+
+    printf("chain3 %d\n", v);
+    return v == 112 ? 0 : 1;
+}
+EOF
+cat >"$IMPD/pkg/a.c6" <<'EOF'
+module pkg.a;
+import pkg.b;
+
+int a_step(int x)
+{
+    if (x <= 0)
+        return 0;
+    return 1 + b_step(x - 1);
+}
+EOF
+cat >"$IMPD/pkg/b.c6" <<'EOF'
+module pkg.b;
+import pkg.a;
+
+int b_step(int x)
+{
+    if (x <= 0)
+        return 0;
+    return 1 + a_step(x - 1);
+}
+EOF
+cat >"$IMPD/pkg/root.c6" <<'EOF'
+#include <stdio.h>
+import pkg.a;
+import pkg.b;
+
+int main(void)
+{
+    int n = a_step(6);
+    int m = b_step(4);
+
+    printf("ring %d %d\n", n, m);
+    return n == 6 && m == 4 ? 0 : 1;
+}
+EOF
+cat >"$IMPD/lost/l1.c6" <<'EOF'
+module l1;
+import nosuch.mod;
+
+int l1_v(void)
+{
+    return 1;
+}
+EOF
+cat >"$IMPD/lost/l2.c6" <<'EOF'
+module l2;
+import nosuch.mod;
+
+int l2_v(void)
+{
+    return 2;
+}
+EOF
+cat >"$IMPD/lost/l0.c6" <<'EOF'
+#include <stdio.h>
+module l0;
+import l1;
+import l2;
+
+int main(void)
+{
+    printf("dupwarn %d\n", l1_v() + l2_v());
+    return l1_v() + l2_v() == 3 ? 0 : 1;
+}
+EOF
+
+# 8.1 人造两模块，命令行**只列根模块 m1**：被导入模块的定义必须按 m2 前缀进产物。
+emit8 two "$IMPD" "$IMPD/m1.c6"
+if [ "$EMITRC8" != 0 ] || [ ! -s "$W/two.c" ]; then
+    bad "批次L0 两模块只列根发射" "rc=$EMITRC8 $(head -1 "$W/two.emiterr")"
+else
+    ok "批次L0 两模块只列根模块 m1 发射 rc=0 且产物非空（闭包补齐靠 import，不靠命令行）"
+    # 正钉：定义按**被导入模块**前缀（这三行就是批次 IMPORT 之前一个字节都不产的东西）
+    tpin8 two "$W/two.c" "被导入模块的 typedef 定义发成 m2 前缀" 'typedef int64_t m2__word;'
+    tpin8 two "$W/two.c" "被导入模块的结构体定义发成 m2 前缀" 'struct m2__Point {'
+    tpin8 two "$W/two.c" "跨模块 typedef 用在别模块函数签名里" \
+        'm2__word m2__word_of(m2__word a, m2__word b)'
+    # 关键行（8360b33 的验收凭据）：根模块自己的定义 m1__total，形参类型是**别模块**的 struct
+    tpin8 two "$W/two.c" "定义按 m1、引用按 m2 同一套前缀" \
+        'int32_t m1__total(struct m2__Point a, struct m2__Point b);'
+    # 反钉塌陷形状：定义改成按本模块（m1）前缀发 —— 注意 `struct m1__Point;` 这条
+    # **前向声明是合法产物**（真产物里就有），所以只能反钉「带花括号的定义」，
+    # 反钉裸名会把正常产物钉红。
+    tpin8 two "$W/two.c" "结构体定义不许按引用方 m1 前缀发" '!:struct m1__Point {'
+    tpin8 two "$W/two.c" "typedef 定义不许按引用方 m1 前缀发" \
+        '!:typedef int64_t m1__word;' '!:m1__word_of'
+    # 函数名口径：产物里每一处 leaf 侧的名字都必须是本模块前缀名（数量相等 = 无前缀漏发）
+    two_all=$(grep -c 'word_of' "$W/two.c")
+    two_own=$(grep -c 'm2__word_of' "$W/two.c")
+    if [ "$two_all" != "$two_own" ]; then
+        bad "批次L0 两模块前缀没漏半边" "word_of 共 $two_all 处、m2__word_of 只有 $two_own 处"
+    else
+        ok "批次L0 两模块 $two_all 处 word_of 全是 m2__word_of（定义与引用同一套前缀）"
+    fi
+    run99 two 0 'imp2 10 203 25'
+fi
+
+# 8.2 三种命令行顺序（只列根 / 根在前 / 依赖在前）都必须出**同一份可用**产物：
+# 发射 rc=0 + 严格 cc + 运行值逐字相同（DFS 后序 add_unit 不该看命令行脸色）。
+ord_rc=""
+for ord_src in m1 m1m2 m2m1; do
+    case "$ord_src" in
+    m1)   emit8 "ord_$ord_src" "$IMPD" "$IMPD/m1.c6" ;;
+    m1m2) emit8 "ord_$ord_src" "$IMPD" "$IMPD/m1.c6" "$IMPD/m2.c6" ;;
+    m2m1) emit8 "ord_$ord_src" "$IMPD" "$IMPD/m2.c6" "$IMPD/m1.c6" ;;
+    esac
+    ord_rc="$ord_rc $ord_src:$EMITRC8"
+    if [ "$EMITRC8" != 0 ] || [ ! -s "$W/ord_$ord_src.c" ]; then
+        bad "批次L0 命令行顺序 $ord_src 发射" "rc=$EMITRC8 $(head -1 "$W/ord_$ord_src.emiterr")"
+        continue
+    fi
+    ok "批次L0 命令行顺序 $ord_src 发射 rc=0 且产物非空"
+    run99 "ord_$ord_src" 0 'imp2 10 203 25'
+done
+ord_badn=$(printf '%s\n' $ord_rc | grep -cv ':0$')
+if [ "$ord_badn" = 0 ]; then
+    ok "批次L0 三种命令行顺序的发射 rc 全 0（顺序无关：${ord_rc}）"
+else
+    bad "批次L0 三种命令行顺序里有非 0" "rc 序列=${ord_rc}"
+fi
+
+# 8.3 三层链 c3.root→c3.mid→c3.leaf：只列根模块，**第二跳**也要补齐。
+emit8 chain8 "$IMPD" "$IMPD/c3/root.c6"
+if [ "$EMITRC8" != 0 ] || [ ! -s "$W/chain8.c" ]; then
+    bad "批次L0 三层链发射" "rc=$EMITRC8 $(head -1 "$W/chain8.emiterr")"
+else
+    ok "批次L0 三层链只列根模块 c3.root 发射 rc=0（递归补齐到第二跳）"
+    tpin8 chain8 "$W/chain8.c" "第三跳的模块有独立分节" 'c3/leaf.c6 ===== */'
+    tpin8 chain8 "$W/chain8.c" "最深层函数按自己模块前缀出原型" 'int32_t c3__leaf__leafv(int32_t x);'
+    tpin8 chain8 "$W/chain8.c" "中间层的调用点用深层前缀名" 'return c3__leaf__leafv(x) + 100;'
+    # 反钉「定义按引用方前缀发」的两种塌法（不复位 cur_unit 就会长成这两个样子）
+    tpin8 chain8 "$W/chain8.c" "深层定义不许蹭中间层/根模块前缀" \
+        '!:c3__mid__leafv' '!:c3__root__leafv'
+    # 数量口径：每一处 leafv 都带 c3__leaf__ 前缀
+    ch_all=$(grep -c 'leafv' "$W/chain8.c")
+    ch_own=$(grep -c 'c3__leaf__leafv' "$W/chain8.c")
+    if [ "$ch_all" != "$ch_own" ]; then
+        bad "批次L0 三层链 leafv 前缀没漏半边" "leafv 共 $ch_all 处、带前缀 $ch_own 处"
+    else
+        ok "批次L0 三层链 $ch_all 处 leafv 全带 c3__leaf__ 前缀"
+    fi
+    run99 chain8 0 'chain3 112'
+fi
+
+# 8.4 环形 import pkg.a↔pkg.b：不破栈不死循环（emit8 带 timeout 60），
+# 且**不能**退化成「按只带声明处理」——两边的定义都要在产物里。
+emit8 ring8 "$IMPD" "$IMPD/pkg/root.c6"
+if [ "$EMITRC8" != 0 ] || [ ! -s "$W/ring8.c" ]; then
+    bad "批次L0 环形 import 发射" "rc=$EMITRC8（124=超时，就是死循环/破栈）$(head -1 "$W/ring8.emiterr")"
+else
+    ok "批次L0 环形 import pkg.a↔pkg.b 发射 rc=0 且不超时（先记账再递归真的破得了环）"
+    if grep -q '找不到源文件' "$W/ring8.emiterr"; then
+        bad "批次L0 环形 import 退化成「只带声明」" "$(head -1 "$W/ring8.emiterr")"
+    else
+        ok "批次L0 环形 import 没有「找不到源文件」告警（环上的模块都真被解析了）"
+    fi
+    tpin8 ring8 "$W/ring8.c" "环两侧的原型都按各模块前缀" \
+        'int32_t pkg__a__a_step(int32_t x);' 'int32_t pkg__b__b_step(int32_t x);'
+    tpin8 ring8 "$W/ring8.c" "环两侧的**定义**都在产物里（不是只带声明）" \
+        '/* module pkg.a */' '/* module pkg.b */' \
+        'return 1 + pkg__b__b_step(x - 1);' 'return 1 + pkg__a__a_step(x - 1);'
+    # 裸名一处不许有（发了裸名 = 两套名，链接期 multiple definition / 找不到符号）
+    ring_bare=$(grep -Ec '(^|[^_[:alnum:]])a_step[[:space:]]*\(|(^|[^_[:alnum:]])b_step[[:space:]]*\(' "$W/ring8.c")
+    if [ "$ring_bare" != 0 ]; then
+        bad "批次L0 环形 import 产物里还有裸 a_step/b_step" \
+            "$(grep -En '(^|[^_[:alnum:]])a_step[[:space:]]*\(|(^|[^_[:alnum:]])b_step[[:space:]]*\(' "$W/ring8.c" | head -1)"
+    else
+        ok "批次L0 环形 import 产物里没有任何裸 a_step/b_step（前后缀两条路同一套名）"
+    fi
+    run99 ring8 0 'ring 6 4'
+fi
+
+# 8.5 import 找不到源：响亮告警**恰好一次**（两个模块都 import 同一个缺失模块）、
+# 仍照常出片、产物仍能严格编译并跑出写死的值。这条同时钉 rc 语义：**0**（不是 1）。
+emit8 lost "$IMPD/lost" "$IMPD/lost/l0.c6"
+if [ "$EMITRC8" != 0 ] || [ ! -s "$W/lost.c" ]; then
+    bad "批次L0 import 缺源的 rc 语义" "rc=$EMITRC8 期望 0，且必须照常出片"
+else
+    ok "批次L0 import 缺源仍出片且 rc=0（按「import 只带声明」处理）"
+    lost_n=$(grep -c '找不到源文件' "$W/lost.emiterr")
+    if [ "$lost_n" != 1 ]; then
+        bad "批次L0 import 缺源的告警次数" "l1、l2 各 import 一次，告警 $lost_n 条（应为 1）"
+    else
+        ok "批次L0 import 缺源：两个模块都 import 同一个缺失模块，告警恰好 1 条"
+    fi
+    tpin8 lost "$W/lost.c" "本体定义仍在产物里" \
+        'int32_t l1__l1_v(void)' 'int32_t l2__l2_v(void)'
+    tpin8 lost "$W/lost.c" "分节注释保留了那条 import" '/* import nosuch.mod */'
+    run99 lost 0 'dupwarn 3'
+fi
+
 echo "c99-ext: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0

@@ -1,0 +1,10 @@
+/* imp_chain.c6 依赖链的中间层（不是独立用例）。
+ * 这里再 import 一个**同目录**模块 leaf（模块名不带点，见 imp_chain.c6 的口径说明），
+ * 守的是「只列根模块时递归要能走到第二跳」。 */
+module impchain.mid;
+import leaf;
+
+int midv(int x)
+{
+    return leafv(x) + 100;
+}

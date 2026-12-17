@@ -1,0 +1,22 @@
+/* c6 单元回归（批次 L0-import ①）：**跨模块函数调用**——本 unit 只写
+ * `import impdeps.calc;`，命令行也只列这一份文件，被导入模块的源由发射器沿
+ * import 闭包自己补齐（旧后端/native 靠的是「所有文件都列在命令行」或 `-I`，
+ * 照不到这条路）。
+ *
+ * 语料放在 `cases/impdeps/` 子目录：模块名 `impdeps.calc` 按「模块名 = 相对路径」
+ * 落到 `impdeps/calc.c6`（相对**引入方所在目录**，三个后端同一口径），而
+ * `tests/unit/run.sh` 的取例是 `cases/*.c6` 单层通配 —— 子目录里的依赖模块
+ * 因此不会被当成一条独立用例（它们没有 main，被当成用例就会假红）。
+ *
+ * 退出码 0 = 断言通过（两个返回值都判值，不是「能编过就算过」）。 */
+#include <stdio.h>
+import impdeps.calc;
+
+int main(void)
+{
+    int s = add3(1, 2, 3);
+    int q = mul2(6);
+
+    printf("imp_call=%d,%d\n", s, q);
+    return s == 6 && q == 12 ? 0 : 1;
+}

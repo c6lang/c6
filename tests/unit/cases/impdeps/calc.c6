@@ -1,0 +1,13 @@
+/* imp_call.c6 的依赖模块（不是独立用例：没有 main，也不该有）。
+ * 守的是「只列根模块时，被导入模块的**定义**要出现在产物里、且按本模块前缀发」。 */
+module impdeps.calc;
+
+int add3(int a, int b, int c)
+{
+    return a + b + c;
+}
+
+int mul2(int x)
+{
+    return x * 2;
+}
