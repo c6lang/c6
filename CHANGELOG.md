@@ -218,10 +218,10 @@
   结论仍是：「一致 103 / 不一致 0」只能读作可观测输出不分裂，
   **不能**读作语义正确。
 
-尺子账（新后端 `C6_EMIT_BACKEND=ast`，**可比集 104** = 110 条语料 − `native-only.txt` 5 条
+尺子账（新后端 `C6_EMIT_BACKEND=ast`，**可比集 107** = 113 条语料 − `native-only.txt` 5 条
 内联汇编豁免 − 1 条 compile-only；`tls_atomic` 的豁免行随批次 16 已摘，见下）：
-`94 / 9 / 1` → **`104 / 0 / 1`**，**与旧后端在同一把尺子上完全齐平**
-（旧后端同尺 **104 / 0 / 1** 一字节未动）。
+`94 / 9 / 1` → **`104 / 0 / 1`** →（补语料批 `8015466` 加 3 份区间 case 语料）**`107 / 0 / 1`**，
+**与旧后端在同一把尺子上完全齐平**（旧后端同尺 **107 / 0 / 1**，`不一致` 全程为 0）。
 批次 **C-C（`__attribute__((cleanup(fn)))`）**是最后一条：`AstDecl` 加 `cleanup` 槽、
 `ps_skip_attrs_ex` 由「认得却直接 `ps_err`」改成回填（`quiet>0` 时不填，免得污染 for-init 的
 属性前置探测）、`EmClean` 加 `fn/var/kind` 让 `em_run_cleanups_range` 能发 `fn(&var);`，
@@ -278,17 +278,37 @@ parse 侧恢复 `an iterator yields only a value…` 与 `variable 'cs' must be 
 `this statement may fall through`）——改法是 `EmitC.flow_dead` 标志，
 `em_pop_scope` 见终结态跳过清理发射但仍回退计数；
 修好 `cleanup_attr` 的严格口径由红转绿（行为 md5 不变）。
+**批次 IMPORT（`8360b33`）接通了多模块**——此前新后端对 `import` **一个字节都不产**
+（`AD_IMPORT` 直接 `return`、`parse.c6` 不解析文件），驱动层也不补闭包。改法分两半：
+驱动层沿 `import` 做 **DFS 后序补齐单元闭包**（环靠「先记账再递归」+ 上界兜底，
+文件 IO 留在驱动层，没有往 `std/analysis` 塞——那层六文件 `fopen` 全 0 是设计边界），
+发射层把 `em_program_all` 三条共享定义趟**复位 owner**（`cur_unit` 赋值点 3→6）。
+第二处是**静默给错值**那类：`cur_unit` 停在最后扫到的 unit 上，会让所有 unit 的**定义**
+按那个 unit 的模块名前缀发、**引用**按真 owner 前缀发 ⇒ 定义与引用两套名；
+**单 unit 语料下这条恒等**，所以 104 条尺子一条都照不到它。
+实测：人造两模块**三种命令行顺序都 0 error 0 warning**（只过一种不算证），
+`std/container/bag.c6` 的 `unknown type name` **18→0**、产物里 `Str` **0→114**，
+`core/mem`、`container/heap`、`encoding/base64`、`core/err` 的 unknown 全归 0。
+**批次 补语料（`8015466`）把上面两条通路写进了门禁**：尺子分母 104→**107**
+（新增 3 份区间 case 语料，两把尺子仍 `不一致 0`）、`tests/unit/cases` 新增 **14 份闭包形状 `.c6`**
+（含「结构体标量成员冗余花括号」——F-0 曾漏掉的形状；每份都自断言，因为 `run.sh` 只比退出码）、
+`c99-ext` 侧新增八条 `text_pin`，正向钉产物必须是普通 C 函数降形
+（`static int32_t c6_fnp_0(int32_t v)`、`= c6_fnp_0;`）、反向钉**不许出现闭包环境**
+（`!:c6_clos_new(sizeof`、`!:struct c6_cenv_`）——**这是 F-1 那条通路此前唯一的缺口：门禁零覆盖**。
 CLI 侧 `report_parse_errors` 不再把解析诊断折叠成「解析器没认出这个构造」，
 改成透传 `ps_err` 原文（`file:line:col: error: <原文>`）——
 原先像 `'__thread'/'_Thread_local' 不能修饰结构体/联合体成员` 这种只能在
 `--parse-dump` 里看见的用户级诊断，现在终端就能读。
-C 语料普查：**发射 110 / 110（C-C 后首次全绿）**、严格零告警 **85**（本轮起点 73 / 55 → C-B 后 108/83 →
-批次 16 后 109/84 → C-C 后 110/84 → **F-0b/F-0c 后 110/85**；严格红名单由 26 份缩到 25 份——
+C 语料普查：**发射 113 / 113**、严格零告警 **87**（本轮起点 73 / 55 → C-B 后 108/83 →
+批次 16 后 109/84 → C-C 后 110/84 → F-0b/F-0c 后 110/85 → **补语料后 113/87**；严格红名单由 26 份缩到 25 份——
 `cleanup_attr` 那份卡在发射层把 `continue` 之后的块尾清理重发一遍（不可达死代码），
 宿主因此报 `this statement may fall through`；F-0c 用 `EmitC.flow_dead` 修掉后转绿，
 而它的行为 md5 一字未变（**改的是产物形状，不是语义**）。
-余下 25 份：21 份是语料自身的账（GNU 拼写 / 初始化写法 / 语料语义），
-4 份带新后端独有告警，归「严格口径告警」批。
+余下 26 份红：21 份是语料自身的账（GNU 拼写 / 初始化写法 / 语料语义），
+4 份带新后端独有告警，**第 26 份是补语料批新收的 `case_range_fallthrough`**——
+它的产物**行为完全正确**（我实测跑出 `fall 3 2 -1`、rc=0，与 native/旧后端同值），
+严格侧只报 2 条 `-Werror=implicit-fallthrough`（区间展成 `case 1/2/3:` 之后没打跌落标记注释），
+⇒ 与另外 4 份同归「严格口径告警 / fallthrough 注释发射」批。
 严格口径的唯一权威命令是 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`，
 去掉 `-O2` 会变 82/106，差额恰好 `sym_sub_const` 的 `-Warray-bounds`）。
 批次 **C-A（packed / `_Alignas` 镜像 + `__alignof__`）**已合入：属性原先只活在 `parse.c6`
@@ -456,11 +476,12 @@ pp 展开宏使告警可见）；**因此本版 `c99-out-of-scope.txt` 生效行
   `ctest -L c6c -LE perf` **7/7**（`C6_ENABLE_TCC=OFF` 那棵树是 **99/99**，条数随 configure 变）、
   `ctest -L daily` **5/5**、`c6c-lint`/`std-ub`/`ubcli` **3/3**、`-L regression -LE aux` **114/114**、
   `-L aux -E bench-async` **4/4**、`check-install` 15 项 + `pkgcheck` 12 项、
-  `c99cli` **101/0**、`c99ext` **25/0**、`c99suite` **149/0**（语言层全过、超出口径 1）、
+  `c99cli` **139/0**、`c99ext` **25/0**、`c99suite` **149/0**（语言层全过、超出口径 1）、
   `selfhost` **`c6c2 == c6c3` 逐字节相同（4,243,680 字节）**、
-  两把尺子 **旧后端 104/0/1 / 新后端 104/0/1（可比集 104 = 110 − 5 条 asm 豁免
+  两把尺子 **旧后端 107/0/1 / 新后端 107/0/1（可比集 107 = 113 − 5 条 asm 豁免
   − 1 条 compile-only；两边完全齐平）**、
-  C 语料普查 **发射 110/110、严格零告警 85**、
+  C 语料普查 **发射 113/113、严格零告警 87**、
+  `tests/unit/run.sh` **legacy 49/0/0 / ast 44/5/0**（固定 5 条红未变），
   `std-parity` smoke **PASS 220 / FAIL 0 / SKIP 4**。
   发版当天按最终 HEAD 重跑覆写这些数字。
 - 两条**本地门禁的口径盲区**（本版靠人工补齐，尚未进 CI，见

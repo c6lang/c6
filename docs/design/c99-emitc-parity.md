@@ -920,3 +920,48 @@ sub-058 那一单没写仓库任何文件（交付就是报告本身），四条
 - `/tmp/parity/probe2.c6` —— 打印 `parse.c6` 的 `prog->first_err` 真实文本 + 每个错误位置的源码行。
 - `/tmp/parity/w/<b>_{A,B,C}/` —— 新后端三组合产物与 cc.log；`/tmp/parity/old/<b>/` —— 旧后端产物与 cc.log。
 - `/tmp/parity/repro/` —— 最小复现片段（元组类型/泛型应用/`struct X!error`/`catch (e)`/`new`/fn-literal 各一组）。
+
+---
+
+## 批次 IMPORT（`8360b33`）与批次 补语料（`8015466`）落地记录
+
+### IMPORT：新后端第一次能吃多模块
+补之前的事实（我实测）：`emitc.c6` 对 `AD_IMPORT` 是直接 `return`（C 产物里一个字节都不产），
+`parse.c6:9292 ps_import_decl` 只记名不解析文件，驱动层 `examples/c6c99.c6` 的单元列表
+**只含命令行显式传入的文件** ⇒ 后果是「发射 rc=0、产物里 `unknown type name` 一片」的
+**静默假成功**（`examples/stdasync5.c6` 改前 rc=0 但产物含 8 处 unknown；
+`std/container/bag.c6` 改前 rc=0 但含 18 处 unknown）。
+
+两半改法：
+- **B（驱动层）**：`imp_note/imp_find_name/imp_find_unit/imp_mod_rel/imp_parse_one/imp_discover/`
+  `imp_walk/imp_inc_cap/mod_name_of` —— DFS **后序** `program_add_unit`
+  （环靠「先记账再递归」+ `MAX_IMP=256` / `AST_MAX_IMPORTS=64` 兜底），
+  找不到源**响亮告警一次**并按「import 只带声明」出片；
+  **闭包只在 `--single-c` 生效**，逐文件 / `--dump-ast` / `--check` 一条指令都不走；
+  文件 IO 全部留在驱动层（`std/analysis` 六文件 `fopen` 全 0 是设计边界，没破）。
+- **A（发射层）**：`em_program_all` 三条共享定义趟各补 `self->cur_unit = u; self->ctx_unit = 0;`
+  （全文 `cur_unit` 赋值点 **3→6**）。根因是定义点前缀走 `em_def_sym → em_owner_unit`
+  （`ctx_unit ? : cur_unit`），而 `em_scan_program` 跑完 `cur_unit` 停在**最后扫到的 unit** 上
+  ⇒ 所有 unit 的**定义**按那个 unit 的前缀发、**引用**按真 owner 发（两套名）。
+  **这是「静默给错值」类**：`em_type_defs_unit(u)` 形参带着 `u`，里面却不用它。
+
+取证纪律（两条都值得记进 skill）：
+- 「**三种命令行顺序都过**」才是 A 的专属证据——只过一种不算（工人撤掉 A 重建同源对照树报
+  `cc_err=15 / unknown=8`、定义塌成 `m1__word`/`m1__Point`）。
+- 单 unit 语料下 `cur_unit` 本来就等于那个 `u` ⇒ **104 条尺子一条都照不到这个 bug**；
+  这是「尺子齐平 ≠ 多模块可用」的实证。
+
+### 补语料：把两条刚接通的通路写进门禁
+- `tests/unit/cases/clos_*.c6` **14 份**（全部自断言：`run.sh` 只比退出码不比 stdout）
+  + `c6c/tests/c/case_range_*.c` **3 份** + `c99-cli.sh` §22 八条 `value_case`×`text_pin`。
+- **`text_pin` 是 F-1 通路唯一的形状回归保护**：正向钉 `static int32_t c6_fnp_0(int32_t v)`
+  与 `= c6_fnp_0;`，反向钉 `!:c6_clos_new(sizeof`、`!:struct c6_cenv_`
+  （不捕获就不许出现闭包环境）。改前门禁对 F-1 的覆盖是 **0 处**。
+- 新分母：尺子 **107/0/1**（两把都齐平）、普查 **113/113 / 严格 87**、
+  unit **49/0/0** 与 **44/5/0**（失败仍原来那 5 条）、`c99-cli` **139/0**。
+- 一条**已知形状**记在这（不是本批引入，也不挡合并）：区间 case 展开后没打跌落标记，
+  `case_range_fallthrough` 严格口径报 2 条 `-Werror=implicit-fallthrough`——
+  **行为是对的**（三方同值 `fall 3 2 -1`、rc=0），属「fallthrough 注释发射」pending。
+- 另一条**既有缺陷**记在 stage-f §切默认批：`--single-c` 下**互相不 import** 的两个命令行模块，
+  原型趟发裸名（`int32_t n1__f1(struct P1 p);` vs 定义 `struct n1__P1`）→ 4 error；
+  属 `em_protos_program` 的跨 unit owner 归属，不在 IMPORT 批那三条定义趟内。
