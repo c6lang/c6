@@ -1124,6 +1124,46 @@ else
     run99 lost 0 'dupwarn 3'
 fi
 
+# ---- 9. N1 批次：发射期 TODO 必须经 pp_locate 反查回**真源文件**坐标 ----
+# 这条夹具是「真会漂」的回归：spawn 构造写在源文件第 5 行，但 `#include` +
+# 宏 `ND_FIRE(...)` 展开后，它在 pp 缓冲里落在更靠后的行——改前的诊断只会
+# 打缓冲坐标（c6c/tests 里同款样本实测打的是缓冲行）。行号恒等的单文件
+# 测不出反查，所以必须带 include + 宏。断言 stderr 诊断前缀是
+# `file:line:col: error: `（与 report_parse_errors 同款），且指回 5:5。
+mkdir -p "$W/n1loc"
+cat > "$W/n1loc/helpers.h" <<'EOFN1'
+#ifndef ND_H
+#define ND_H
+static int nd_add(int a, int b) { return a + b; }
+#endif
+EOFN1
+cat > "$W/n1loc/drift.c6" <<'EOFN1'
+#include "helpers.h"
+#define ND_FIRE(expr) spawn expr
+
+int main(void) {
+    ND_FIRE(nd_add(1, 2));
+    return 0;
+}
+EOFN1
+emit8 n1loc "$W/n1loc" "$W/n1loc/drift.c6"
+if [ "$EMITRC8" = 0 ]; then
+    bad "N1 漂移夹具应发射失败（spawn 未接通）" "rc=0"
+elif grep -F "$W/n1loc/drift.c6:5:5: error: 未支持构造: AS_SPAWN" \
+        "$W/n1loc.emiterr" >/dev/null; then
+    ok "N1 发射 TODO 经 pp_locate 反查指回真源文件 5:5（宏展开后缓冲行更靠后）"
+else
+    bad "N1 发射 TODO 应报真源文件第 5 行（形如 <path>:5:5: error: 未支持构造）" \
+        "$(grep '未支持构造' "$W/n1loc.emiterr" | head -1)"
+fi
+if grep -E 'drift\.c6:[6-9][0-9]*:[0-9]+: error: 未支持构造|\(buf\)' \
+        "$W/n1loc.emiterr" >/dev/null; then
+    bad "N1 发射 TODO 漏出缓冲坐标（(buf) 标注或 >=6 的行号 = 反查没生效）" \
+        "$(grep -E '未支持构造' "$W/n1loc.emiterr" | head -1)"
+else
+    ok "N1 发射 TODO 没有 (buf) 标注、没有缓冲行号（反查链真在跑）"
+fi
+
 echo "c99-ext: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0

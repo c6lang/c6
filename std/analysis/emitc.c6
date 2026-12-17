@@ -28,6 +28,10 @@
  * - emitc_finish(self)：结束并补 NUL；返回总长度（不含 NUL）。缓冲放不下返回 -1
  *   且一个字节都不写；本次发射期间出现过未支持节点（nerr>0）返回 -2。
  * - emitc_errors(self)：返回累计未支持节点个数（NULL 返回 0）。
+ * - emitc_set_locator(self, fn, ctx)：批次 N1 —— 挂「真原文件位置」反查回调
+ *   （CLI 侧包 std.analysis.pp 的 pp_locate，见 examples/c6c99.c6）。挂上后
+ *   em_todo 的出口坐标写成 `<path>:<line>:<col>`；拿不到映射退 `<path>:<line>:
+ *   <col>(buf)`（pp 缓冲坐标，显式标注）；行号都没有写 `@ unknown`。
  *
  * 设计：
  * - **两趟、失败不写半截**：`emitc_unit`/`emitc_program` 先在一份 `buf=0` 的副本上
@@ -294,6 +298,18 @@ struct EmClean {
     int kind;                /* EmCleanKind */
 };
 
+/* 批次 N1-a：发射期「反查真原文件位置」的挂子。
+ * emitc.c6 必须能作为独立模块单独编译链接（tests/regression.sh 的 stdtest 矩阵
+ * 里 emitc 那行依赖只有 ast/mem/str，不含 pp），所以本模块**不**直接
+ * import std.analysis.pp / 调 pp_locate；由调用方（examples/c6c99.c6）把
+ * pp_locate 包成回调，经 emitc_set_locator 注入。
+ * 约定：u = 当前所属 unit（em_owner_unit 口径，与符号改名同源）；line/col 是
+ * 出错节点在 pp 展开缓冲里的坐标；反查成功返回 1 并填 *path/*oline/*ocol
+ * （path 可为空串，em_todo 退化用当前 unit 路径），失败返回 0 ⇒ em_todo 打
+ * 缓冲坐标并显式标 (buf)，绝不静默打假坐标。 */
+typedef int (*EmLocFn)(void *ctx, AstUnit *u, int line, int col, Str *path,
+                       int *oline, int *ocol);
+
 struct EmitC {
     char *buf;
     int cap;
@@ -304,6 +320,8 @@ struct EmitC {
     int line;
     int col;
     Str file;
+    EmLocFn locator;                    /* N1-a：pp 反查挂子（0=未接，退 (buf)） */
+    void *locator_ctx;
     EmitOpts opts;
     AstType *slices[EMITC_MAX_SLICES];
     int n_slices;
@@ -792,14 +810,54 @@ static void em_path_q(EmitC *self)
     }
 }
 
-static void em_todo(EmitC *self, const char *kind, int line)
+/* 批次 N1-a：TODO 出口带真原文件坐标。前缀「TODO emitc: <kind>」一字不动
+ * （emitc 自测的两条 strstr 断言吃这个前缀），`@ ` 之后写成
+ * `<path>:<line>:<col>`——位置经调用方注入的 locator（pp_locate）从 pp 缓冲
+ * 坐标反查回原文件。响亮退化，绝不静默打假坐标：
+ *   - 没挂 locator 或反查失败 ⇒ `<path>:<line>:<col>(buf)`，标明是 pp 缓冲坐标；
+ *   - 连行号都没有 ⇒ `unknown`。 */
+static AstUnit *em_owner_unit(EmitC *self);
+
+static void em_todo(EmitC *self, const char *kind, int line, int col)
 {
     if (!self)
         return;
     em_str(self, "/* TODO emitc: ");
     em_str(self, kind ? kind : "?");
     em_str(self, " @ ");
-    em_i64(self, line);
+    if (line < 1) {
+        em_str(self, "unknown");
+    } else {
+        int bcol = col > 0 ? col : 1;
+        int ll = 0;
+        int lc = 0;
+        Str lp = em_empty();
+        int mapped = 0;
+
+        if (self->locator) {
+            mapped = self->locator(self->locator_ctx, em_owner_unit(self),
+                                   line, bcol, &lp, &ll, &lc);
+            if (mapped && ll < 1)
+                mapped = 0;
+        }
+        if (mapped) {
+            if (lp.s.len > 0 && lp.s.data)
+                em_sv(self, lp);
+            else
+                em_path(self);
+            em_ch(self, ':');
+            em_i64(self, ll);
+            em_ch(self, ':');
+            em_i64(self, lc);
+        } else {
+            em_path(self);
+            em_ch(self, ':');
+            em_i64(self, line);
+            em_ch(self, ':');
+            em_i64(self, bcol);
+            em_str(self, "(buf)");
+        }
+    }
     em_str(self, " */");
     self->nerr++;
 }
@@ -4366,7 +4424,8 @@ static void em_stmt(EmitC *self, AstStmt *s);
 static void em_top_decl(EmitC *self, AstDecl *d);
 static int em_has_try(AstExpr *e);
 static void em_hoist_expr(EmitC *self, AstExpr *e);
-static void em_tuple_compound(EmitC *self, AstType *t, AstExpr *args);
+static void em_tuple_compound(EmitC *self, AstType *t, AstExpr *args,
+                              int line, int col);
 
 /* ================= 批次 9：模块前缀、跨 TU 原型表、test 块 =================
  *
@@ -4886,7 +4945,7 @@ static void em_ref_sym(EmitC *self, Str name, int kinds)
             Str cn = em_sym_cname(self, i);
 
             if (self->pool_of) {
-                em_todo(self, "module symbol name pool", self->line);
+                em_todo(self, "module symbol name pool", 0, 0);
                 return;
             }
             em_sym_require(self, i);
@@ -4994,7 +5053,7 @@ static void em_ref_type_any(EmitC *self, Str name)
             Str cn = em_sym_cname(self, best);
 
             if (self->pool_of) {
-                em_todo(self, "module symbol name pool", self->line);
+                em_todo(self, "module symbol name pool", 0, 0);
                 return;
             }
             em_sym_require(self, best);
@@ -5129,7 +5188,8 @@ static int em_qual_ref(EmitC *self, AstExpr *e)
         Str cn = em_sym_cname(self, best);
 
         if (self->pool_of) {
-            em_todo(self, "module symbol name pool", self->line);
+            /* N1④：em_qual_ref 手上有真出错节点（限定名链 e） */
+            em_todo(self, "module symbol name pool", e->line, e->col);
             return 1;
         }
         em_sym_require(self, best);
@@ -5582,7 +5642,7 @@ static int em_iface_pair_ok(EmitC *self, AstDecl *iface, Str st)
 }
 
 static void em_iface_conv_expr(EmitC *self, AstDecl *iface, AstExpr *src,
-                               int line)
+                               int line, int col)
 {
     Str st = em_empty();
     int fi = -1;
@@ -5595,7 +5655,7 @@ static void em_iface_conv_expr(EmitC *self, AstDecl *iface, AstExpr *src,
     st = em_iface_src_struct(self, src);
     fi = st.s.len > 0 ? em_ifvt_find(self, iface->name, st) : -1;
     if (fi < 0 || !em_iface_pair_ok(self, iface, st)) {
-        em_todo(self, "interface conversion (missing vtable)", line);
+        em_todo(self, "interface conversion (missing vtable)", line, col);
         em_ch(self, ' ');
         em_ch(self, '(');
         em_iface_name(self, iface->name);
@@ -5653,7 +5713,8 @@ static int em_rval_is_fnlit(AstExpr *e)
  * 批次 F-1 之后：字面量已经证明「不捕获 + 签名逐项相同」⇒ 返回 0（不算
  * 未支持构造），调用方照常走通用发射，`case AE_FN_LIT` 那侧发的是
  * `c6_fnp_N`（普通 C 函数的名字，退化就是函数指针），不是 env 对象地址。 */
-static int em_fnlit_plain_hit(EmitC *self, AstType *dst, AstExpr *src, int line)
+static int em_fnlit_plain_hit(EmitC *self, AstType *dst, AstExpr *src,
+                              int line, int col)
 {
     AstExpr *lit = 0;
 
@@ -5667,7 +5728,7 @@ static int em_fnlit_plain_hit(EmitC *self, AstType *dst, AstExpr *src, int line)
     if (em_fl_plain(self, em_fl_find(self, lit)))
         return 0;
     em_todo(self, "closure assigned to plain function pointer (ABI not wired)",
-            line > 0 ? line : src->line);
+            line > 0 ? line : src->line, line > 0 ? col : src->col);
     return 1;
 }
 
@@ -5678,9 +5739,9 @@ static int em_fnlit_plain_hit(EmitC *self, AstType *dst, AstExpr *src, int line)
  * 先让每条这样的路显式 em_todo（nerr++ ⇒ emitc_finish 返回 -2 ⇒ CLI 报
  * 「有 N 处未支持构造」且不落盘）。返回 1 = 已接管，调用方直接 return。 */
 static int em_fnlit_to_plain_fnptr(EmitC *self, AstType *dst, AstExpr *src,
-                                   int line)
+                                   int line, int col)
 {
-    if (!em_fnlit_plain_hit(self, dst, src, line))
+    if (!em_fnlit_plain_hit(self, dst, src, line, col))
         return 0;
     em_str(self, " 0");
     return 1;
@@ -5689,7 +5750,8 @@ static int em_fnlit_to_plain_fnptr(EmitC *self, AstType *dst, AstExpr *src,
 /* 花括号初始化表（`struct C b = { lit };`、`(struct C){ lit }`、数组元素）
  * 里逐成员查同一条没接通的 ABI：成员（元素）类型是普通 C 函数指针、对位
  * 实参是函数字面量 ⇒ 记未支持构造。发射形状不动（产物反正不落盘）。 */
-static int em_scan_fnlit_init(EmitC *self, AstType *t, AstExpr *list, int line)
+static int em_scan_fnlit_init(EmitC *self, AstType *t, AstExpr *list,
+                              int line, int col)
 {
     AstType *r = 0;
     AstField *flds = 0;
@@ -5705,9 +5767,9 @@ static int em_scan_fnlit_init(EmitC *self, AstType *t, AstExpr *list, int line)
     if (r->kind == AT_ARRAY) {
         for (a = list->args; a; a = a->next) {
             if (a->kind == AE_INIT_LIST || a->kind == AE_COMPOUND_LIT) {
-                if (em_scan_fnlit_init(self, r->elem, a, line))
+                if (em_scan_fnlit_init(self, r->elem, a, line, col))
                     hit = 1;
-            } else if (em_fnlit_plain_hit(self, r->elem, a, line)) {
+            } else if (em_fnlit_plain_hit(self, r->elem, a, line, col)) {
                 hit = 1;
             }
         }
@@ -5723,9 +5785,9 @@ static int em_scan_fnlit_init(EmitC *self, AstType *t, AstExpr *list, int line)
     if (em_plain_fnproto(self, r)) {
         for (a = list->args; a; a = a->next) {
             if (a->kind == AE_INIT_LIST || a->kind == AE_COMPOUND_LIT) {
-                if (em_scan_fnlit_init(self, r, a, line))
+                if (em_scan_fnlit_init(self, r, a, line, col))
                     hit = 1;
-            } else if (em_fnlit_plain_hit(self, r, a, line)) {
+            } else if (em_fnlit_plain_hit(self, r, a, line, col)) {
                 hit = 1;
             }
         }
@@ -5753,14 +5815,14 @@ static int em_scan_fnlit_init(EmitC *self, AstType *t, AstExpr *list, int line)
             for (g = flds; g; g = g->next)
                 if (em_str_eq(g->name, a->name))
                     break;
-            if (g && em_fnlit_plain_hit(self, g->type, a->a, line))
+            if (g && em_fnlit_plain_hit(self, g->type, a->a, line, col))
                 hit = 1;
             continue;
         }
         if (a->kind == AE_INIT_LIST || a->kind == AE_COMPOUND_LIT) {
-            if (f && em_scan_fnlit_init(self, f->type, a, line))
+            if (f && em_scan_fnlit_init(self, f->type, a, line, col))
                 hit = 1;
-        } else if (f && em_fnlit_plain_hit(self, f->type, a, line)) {
+        } else if (f && em_fnlit_plain_hit(self, f->type, a, line, col)) {
             hit = 1;
         }
         if (f)
@@ -5770,7 +5832,7 @@ static int em_scan_fnlit_init(EmitC *self, AstType *t, AstExpr *list, int line)
 }
 
 static void em_closure_wrap_expr(EmitC *self, AstType *dst, AstExpr *src,
-                                 int line)
+                                 int line, int col)
 {
     AstType *ct = em_closure_resolve(self, dst);
     int si = -1;
@@ -5779,12 +5841,12 @@ static void em_closure_wrap_expr(EmitC *self, AstType *dst, AstExpr *src,
         return;
     si = em_csig_of_type(self, ct);
     if (si >= 0 && self->csig[si].fallible) {
-        em_todo(self, "fallible closure from function pointer", line);
+        em_todo(self, "fallible closure from function pointer", line, col);
         em_str(self, " 0");
         return;
     }
     if (si < 0 || self->csig[si].variadic) {
-        em_todo(self, "closure from function pointer (variadic/unknown)", line);
+        em_todo(self, "closure from function pointer (variadic/unknown)", line, col);
         em_str(self, " 0");
         return;
     }
@@ -5811,19 +5873,19 @@ static void em_return_value(EmitC *self, AstType *ret, AstExpr *e)
     if (ret) {
         ifc = em_iface_of_type(self, ret);
         if (ifc && em_iface_needed(self, ifc, e)) {
-            em_iface_conv_expr(self, ifc, e, e->line);
+            em_iface_conv_expr(self, ifc, e, e->line, e->col);
             return;
         }
         ct = em_closure_resolve(self, ret);
         if (ct && em_expr_is_fnval(self, e)) {
-            em_closure_wrap_expr(self, ret, e, e->line);
+            em_closure_wrap_expr(self, ret, e, e->line, e->col);
             return;
         }
         /* 批次 F-0（止血）：返回类型是普通 C 函数指针、返回的是函数字面量 */
-        if (em_fnlit_to_plain_fnptr(self, ret, e, e->line))
+        if (em_fnlit_to_plain_fnptr(self, ret, e, e->line, e->col))
             return;
         if (ret->kind == AT_TUPLE && e->kind == AE_INIT_LIST) {
-            em_tuple_compound(self, ret, e->args);
+            em_tuple_compound(self, ret, e->args, e->line, e->col);
             return;
         }
     }
@@ -6366,7 +6428,7 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
             em_name_tail(self, name);
             return;
         }
-        em_todo(self, "AT_GENERIC", t->line);
+        em_todo(self, "AT_GENERIC", t->line, t->col);
         em_str(self, " int");
         em_name_tail(self, name);
         return;
@@ -6380,20 +6442,20 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         return;
     case AT_CLOSURE:
         if (t->flags & AST_TF_FALLIBLE)
-            em_todo(self, "fallible closure type", t->line);
+            em_todo(self, "fallible closure type", t->line, t->col);
         else if ((t->flags & AST_TF_VARIADIC) != 0
                  || em_params_is_variadic(t->params))
-            em_todo(self, "variadic closure type", t->line);
+            em_todo(self, "variadic closure type", t->line, t->col);
         em_str(self, "void *");
         em_name_tail(self, name);
         return;
     case AT_TYPEOF:
-        em_todo(self, "AT_TYPEOF", t->line);
+        em_todo(self, "AT_TYPEOF", t->line, t->col);
         em_str(self, " int");
         em_name_tail(self, name);
         return;
     default:
-        em_todo(self, ast_type_kind_name(t->kind), t->line);
+        em_todo(self, ast_type_kind_name(t->kind), t->line, t->col);
         em_str(self, " int");
         em_name_tail(self, name);
         return;
@@ -6841,7 +6903,8 @@ static void em_fnlit_unprototyped_args(EmitC *self, AstExpr *cf, AstExpr *args)
             continue;
         em_todo(self,
                 "closure assigned to plain function pointer (ABI not wired)",
-                a->line > 0 ? a->line : cf->line);
+                a->line > 0 ? a->line : cf->line,
+                a->line > 0 ? a->col : cf->col);
     }
 }
 
@@ -6851,18 +6914,18 @@ static void em_call_arg(EmitC *self, AstExpr *arg, AstParam *param)
         AstDecl *ifc = em_iface_of_type(self, param->type);
 
         if (ifc && arg && em_iface_needed(self, ifc, arg)) {
-            em_iface_conv_expr(self, ifc, arg, arg->line);
+            em_iface_conv_expr(self, ifc, arg, arg->line, arg->col);
             return;
         }
         if (em_closure_resolve(self, param->type)
             && arg && em_expr_is_fnval(self, arg)) {
-            em_closure_wrap_expr(self, param->type, arg, arg->line);
+            em_closure_wrap_expr(self, param->type, arg, arg->line, arg->col);
             return;
         }
         /* 批次 F-0（止血）：形参是普通 C 函数指针、实参是函数字面量
          * （`qsort(a, n, sizeof(int), int cmp(...){...})`、`apply(lit, 10)`）——
          * 传过去的是 closure env 对象地址，被调方按函数指针调 ⇒ 段错误。 */
-        if (em_fnlit_to_plain_fnptr(self, param->type, arg, arg->line))
+        if (em_fnlit_to_plain_fnptr(self, param->type, arg, arg->line, arg->col))
             return;
     }
     if (param && param->type && param->type->kind == AT_SLICE) {
@@ -7117,10 +7180,11 @@ static void em_init_braces_typed(EmitC *self, AstExpr *args, AstType *t)
     em_str(self, " }");
 }
 
-static void em_tuple_compound(EmitC *self, AstType *t, AstExpr *args)
+static void em_tuple_compound(EmitC *self, AstType *t, AstExpr *args,
+                              int line, int col)
 {
     if (!t || t->kind != AT_TUPLE) {
-        em_todo(self, "AE_TUPLE_LIT without tuple type", 0);
+        em_todo(self, "AE_TUPLE_LIT without tuple type", line, col);
         em_str(self, " 0");
         return;
     }
@@ -7296,7 +7360,7 @@ static void em_fmt_expr(EmitC *self, AstExpr *e, Str spec)
             t = x;
     }
     if (!t) {
-        em_todo(self, "fstring expr type unknown", e->line);
+        em_todo(self, "fstring expr type unknown", e->line, e->col);
         em_str(self, "c6_fmt_int((long long)");
         em_fmt_arg(self, e);
         em_str(self, ", ");
@@ -7371,7 +7435,7 @@ static void em_fmt_expr(EmitC *self, AstExpr *e, Str spec)
     }
     if (t->kind == AT_SLICE && t->elem && t->elem->kind == AT_CHAR) {
         if (!em_simple(e))
-            em_todo(self, "fstring slice expr (needs simple base)", e->line);
+            em_todo(self, "fstring slice expr (needs simple base)", e->line, e->col);
         em_str(self, "c6_fmt_slice((const char *)");
         em_fmt_arg(self, e);
         em_str(self, ".data, (size_t)");
@@ -7389,7 +7453,7 @@ static void em_fmt_expr(EmitC *self, AstExpr *e, Str spec)
         em_ch(self, ')');
         return;
     }
-    em_todo(self, "fstring expr type unsupported", e->line);
+    em_todo(self, "fstring expr type unsupported", e->line, e->col);
     em_str(self, "c6_fmt_int((long long)");
     em_fmt_arg(self, e);
     em_str(self, ", ");
@@ -7442,7 +7506,7 @@ static void em_expr(EmitC *self, AstExpr *e)
     }
     switch (e->kind) {
     case AE_UNKNOWN:
-        em_todo(self, "AE_UNKNOWN", e->line);
+        em_todo(self, "AE_UNKNOWN", e->line, e->col);
         em_str(self, " 0");
         return;
     case AE_INT:
@@ -7478,7 +7542,7 @@ static void em_expr(EmitC *self, AstExpr *e)
                 if (!em_str_eq(l->cap[i].name, e->name))
                     continue;
                 if (l->cap[i].is_array) {
-                    em_todo(self, "closure array capture (only sizeof)", e->line);
+                    em_todo(self, "closure array capture (only sizeof)", e->line, e->col);
                     em_str(self, " 0");
                     return;
                 }
@@ -7508,7 +7572,7 @@ static void em_expr(EmitC *self, AstExpr *e)
                 i64 idx = 0;
 
                 if (!em_const_index(e->b, &idx) || !em_tuple_elem(bt, idx)) {
-                    em_todo(self, "tuple index (needs constant in range)", e->line);
+                    em_todo(self, "tuple index (needs constant in range)", e->line, e->col);
                     em_str(self, " 0");
                     return;
                 }
@@ -7579,7 +7643,7 @@ static void em_expr(EmitC *self, AstExpr *e)
         if (cf && em_rval_is_fnlit(cf)
             && !em_fl_plain(self, em_fl_find(self, em_rval_fnlit(cf)))) {
             em_todo(self, "direct call of a function literal (closure ABI not wired)",
-                    e->line);
+                    e->line, e->col);
             em_str(self, " 0");
             return;
         }
@@ -7592,12 +7656,12 @@ static void em_expr(EmitC *self, AstExpr *e)
                 AstDecl *mb = em_iface_member_find(iface, cf->name);
 
                 if (!mb) {
-                    em_todo(self, "interface method (member not found)", e->line);
+                    em_todo(self, "interface method (member not found)", e->line, e->col);
                     em_str(self, " 0");
                     return;
                 }
                 if (!em_simple(cf->a)) {
-                    em_todo(self, "interface call (needs simple receiver)", e->line);
+                    em_todo(self, "interface call (needs simple receiver)", e->line, e->col);
                     em_str(self, " 0");
                     return;
                 }
@@ -7625,12 +7689,12 @@ static void em_expr(EmitC *self, AstExpr *e)
             int si = em_csig_of_type(self, ct);
 
             if (si >= 0 && self->csig[si].fallible) {
-                em_todo(self, "fallible closure call", e->line);
+                em_todo(self, "fallible closure call", e->line, e->col);
                 em_str(self, " 0");
                 return;
             }
             if (si < 0 || !em_simple(cf)) {
-                em_todo(self, "closure call (needs simple callee)", e->line);
+                em_todo(self, "closure call (needs simple callee)", e->line, e->col);
                 em_str(self, " 0");
                 return;
             }
@@ -7704,7 +7768,7 @@ static void em_expr(EmitC *self, AstExpr *e)
             && e->op != AST_OP_NOT && e->op != AST_OP_BNOT
             && e->op != AST_OP_ADDR && e->op != AST_OP_DEREF
             && e->op != AST_OP_INC && e->op != AST_OP_DEC) {
-            em_todo(self, "AE_UNARY op", e->line);
+            em_todo(self, "AE_UNARY op", e->line, e->col);
             em_str(self, " 0");
             return;
         }
@@ -7722,7 +7786,7 @@ static void em_expr(EmitC *self, AstExpr *e)
     case AE_BINARY:
         prec = em_op_prec(e->op);
         if (prec == EP_PRIMARY) {
-            em_todo(self, "AE_BINARY op", e->line);
+            em_todo(self, "AE_BINARY op", e->line, e->col);
             em_str(self, " 0");
             return;
         }
@@ -7744,21 +7808,21 @@ static void em_expr(EmitC *self, AstExpr *e)
             AstDecl *ifc = em_iface_of_type(self, lt);
 
             if (ifc && em_iface_needed(self, ifc, e->b)) {
-                em_iface_conv_expr(self, ifc, e->b, e->line);
+                em_iface_conv_expr(self, ifc, e->b, e->line, e->col);
                 return;
             }
             if (em_closure_resolve(self, lt) && em_expr_is_fnval(self, e->b)) {
-                em_closure_wrap_expr(self, lt, e->b, e->line);
+                em_closure_wrap_expr(self, lt, e->b, e->line, e->col);
                 return;
             }
             /* 批次 F-0（止血）：左边是普通 C 函数指针（含结构体成员
              * `b.op = int (int x){...};`），右边是函数字面量 —— 同一条没接通
              * 的 ABI，赋值后调用必段错误。 */
-            if (em_fnlit_to_plain_fnptr(self, lt, e->b, e->line))
+            if (em_fnlit_to_plain_fnptr(self, lt, e->b, e->line, e->col))
                 return;
         }
         if (lt && lt->kind == AT_TUPLE && e->b && e->b->kind == AE_INIT_LIST) {
-            em_tuple_compound(self, lt, e->b->args);
+            em_tuple_compound(self, lt, e->b->args, e->b->line, e->b->col);
             return;
         }
         em_sub(self, e->b, EP_ASSIGN);
@@ -7814,23 +7878,23 @@ static void em_expr(EmitC *self, AstExpr *e)
         return;
     case AE_CAST:
         if (!e->type)
-            em_todo(self, "AE_CAST without type", e->line);
+            em_todo(self, "AE_CAST without type", e->line, e->col);
         if (e->type && e->a) {
             AstDecl *ifc = em_iface_of_type(self, e->type);
 
             if (ifc && em_iface_needed(self, ifc, e->a)) {
-                em_iface_conv_expr(self, ifc, e->a, e->line);
+                em_iface_conv_expr(self, ifc, e->a, e->line, e->col);
                 return;
             }
             if (em_closure_resolve(self, e->type)
                 && em_expr_is_fnval(self, e->a)) {
-                em_closure_wrap_expr(self, e->type, e->a, e->line);
+                em_closure_wrap_expr(self, e->type, e->a, e->line, e->col);
                 return;
             }
             /* 批次 F-0（止血）：`(int (*)(int))int (int x){...}` —— 强转成普通
              * 函数指针同样拿到的是 closure env 对象地址。只记账，形状照发
              * （nerr>0 已经保证不落盘）。 */
-            (void)em_fnlit_plain_hit(self, e->type, e->a, e->line);
+            (void)em_fnlit_plain_hit(self, e->type, e->a, e->line, e->col);
         }
         em_ch(self, '(');
         em_type_name(self, e->type);
@@ -7878,7 +7942,7 @@ static void em_expr(EmitC *self, AstExpr *e)
             em_ch(self, ' ');
             em_sub(self, e->a, EP_UNARY);
         } else {
-            em_todo(self, "AE_ALIGNOF without operand", e->line);
+            em_todo(self, "AE_ALIGNOF without operand", e->line, e->col);
             em_str(self, " 0");
             return;
         }
@@ -7898,16 +7962,16 @@ static void em_expr(EmitC *self, AstExpr *e)
             return;
         }
         if (gok == EM_GOK_NOMATCH) {
-            em_todo(self, "_Generic has no matching association", e->line);
+            em_todo(self, "_Generic has no matching association", e->line, e->col);
         } else if (gok == EM_GOK_AMBIG) {
-            em_todo(self, "ambiguous _Generic association", e->line);
+            em_todo(self, "ambiguous _Generic association", e->line, e->col);
         } else if (e->flags & AST_GEF_CHOOSE) {
             /* 措辞要准：**折不动 != 源码写得非常量**。`sizeof(long)==8` 这类
              * 之前也被报成 "non-constant condition"，那是误导型诊断。 */
             em_todo(self, "__builtin_choose_expr condition not foldable by emitc",
-                    e->line);
+                    e->line, e->col);
         } else {
-            em_todo(self, "_Generic controlling type unknown", e->line);
+            em_todo(self, "_Generic controlling type unknown", e->line, e->col);
         }
         em_str(self, " 0");
         return;
@@ -7915,7 +7979,7 @@ static void em_expr(EmitC *self, AstExpr *e)
     case AE_COMPOUND_LIT:
         /* 批次 F-0（止血）：`(struct Box){ int (int x){...} }` 里成员是普通
          * 函数指针、初值是函数字面量 —— 同一条没接通的 ABI，只记账。 */
-        (void)em_scan_fnlit_init(self, e->type, e, e->line);
+        (void)em_scan_fnlit_init(self, e->type, e, e->line, e->col);
         em_ch(self, '(');
         em_type_name(self, e->type);
         em_ch(self, ')');
@@ -7975,7 +8039,7 @@ static void em_expr(EmitC *self, AstExpr *e)
             arr = (el != 0);
         }
         if (!el || !em_simple(e->a)) {
-            em_todo(self, "AE_SLICE (needs slice/array base)", e->line);
+            em_todo(self, "AE_SLICE (needs slice/array base)", e->line, e->col);
             em_str(self, " 0");
             return;
         }
@@ -8051,12 +8115,12 @@ static void em_expr(EmitC *self, AstExpr *e)
             return;
         }
         em_todo(self, e->kind == AE_TRY ? "AE_TRY (unsupported position)"
-                                        : "AE_CATCH (unsupported position)", e->line);
+                                        : "AE_CATCH (unsupported position)", e->line, e->col);
         em_str(self, " 0");
         return;
     }
     case AE_AWAIT:
-        em_todo(self, "AE_AWAIT", e->line);
+        em_todo(self, "AE_AWAIT", e->line, e->col);
         em_str(self, " 0");
         return;
     case AE_ISERR:
@@ -8067,7 +8131,7 @@ static void em_expr(EmitC *self, AstExpr *e)
             em_str(self, "c6_err_peek()");
             return;
         }
-        em_todo(self, "AE_ERR (use return err)", e->line);
+        em_todo(self, "AE_ERR (use return err)", e->line, e->col);
         em_str(self, " 0");
         return;
     case AE_FN_LIT: {
@@ -8077,26 +8141,26 @@ static void em_expr(EmitC *self, AstExpr *e)
         int first_cap = 1;
 
         if (li < 0) {
-            em_todo(self, "AE_FN_LIT (not collected)", e->line);
+            em_todo(self, "AE_FN_LIT (not collected)", e->line, e->col);
             em_str(self, " 0");
             return;
         }
         l = &self->fl[li];
         if (l->unsupported) {
             if (l->unsupported == 1)
-                em_todo(self, "closure capture (managed/own/weak/shared)", e->line);
+                em_todo(self, "closure capture (managed/own/weak/shared)", e->line, e->col);
             else if (l->unsupported == 2)
-                em_todo(self, "closure capture (closure value)", e->line);
+                em_todo(self, "closure capture (closure value)", e->line, e->col);
             else if (l->unsupported == 3)
-                em_todo(self, "variadic closure literal", e->line);
+                em_todo(self, "variadic closure literal", e->line, e->col);
             else if (l->unsupported == 4)
-                em_todo(self, "nested closure literal", e->line);
+                em_todo(self, "nested closure literal", e->line, e->col);
             else if (l->unsupported == 5)
-                em_todo(self, "closure capture (too many)", e->line);
+                em_todo(self, "closure capture (too many)", e->line, e->col);
             else if (l->unsupported == 6)
-                em_todo(self, "fallible closure literal", e->line);
+                em_todo(self, "fallible closure literal", e->line, e->col);
             else
-                em_todo(self, "AE_FN_LIT (unsupported)", e->line);
+                em_todo(self, "AE_FN_LIT (unsupported)", e->line, e->col);
             em_str(self, " 0");
             return;
         }
@@ -8128,18 +8192,18 @@ static void em_expr(EmitC *self, AstExpr *e)
     }
     case AE_TUPLE_LIT:
         if (!e->type || e->type->kind != AT_TUPLE) {
-            em_todo(self, "AE_TUPLE_LIT without tuple type", e->line);
+            em_todo(self, "AE_TUPLE_LIT without tuple type", e->line, e->col);
             em_str(self, " 0");
             return;
         }
-        em_tuple_compound(self, e->type, e->args);
+        em_tuple_compound(self, e->type, e->args, e->line, e->col);
         return;
     case AE_STMT_EXPR:
-        em_todo(self, "AE_STMT_EXPR", e->line);
+        em_todo(self, "AE_STMT_EXPR", e->line, e->col);
         em_str(self, " 0");
         return;
     default:
-        em_todo(self, ast_expr_kind_name(e->kind), e->line);
+        em_todo(self, ast_expr_kind_name(e->kind), e->line, e->col);
         em_str(self, " 0");
         return;
     }
@@ -8383,7 +8447,7 @@ static void em_cleanup_var(EmitC *self, AstDecl *d, int for_init, int is_direct)
                            : (self->n_cl >= EMITC_MAX_CLEANUPS
                                   ? "__attribute__((cleanup(fn))) (cleanup stack full)"
                                   : "__attribute__((cleanup(fn))) (needs block scope)")),
-                d->line);
+                d->line, d->col);
         return;
     }
     self->cl[self->n_cl].body = 0;
@@ -8604,7 +8668,7 @@ static void em_if_core(EmitC *self, AstStmt *s)
         em_str(self, " else");
         if (s->els->kind == AS_IF) {
             if (em_has_try(s->els->expr)) {
-                em_todo(self, "try/catch in else-if condition", s->els->line);
+                em_todo(self, "try/catch in else-if condition", s->els->line, s->els->col);
                 em_ch(self, '\n');
                 em_indent(self);
             }
@@ -8723,10 +8787,10 @@ static void em_var_init_rhs(EmitC *self, AstDecl *d)
 
     em_str(self, " = ");
     if (ifc && em_iface_needed(self, ifc, d->init))
-        em_iface_conv_expr(self, ifc, d->init, d->line);
+        em_iface_conv_expr(self, ifc, d->init, d->line, d->col);
     else if (cct && em_expr_is_fnval(self, d->init))
-        em_closure_wrap_expr(self, d->type, d->init, d->line);
-    else if (em_fnlit_to_plain_fnptr(self, d->type, d->init, d->line)) {
+        em_closure_wrap_expr(self, d->type, d->init, d->line, d->col);
+    else if (em_fnlit_to_plain_fnptr(self, d->type, d->init, d->line, d->col)) {
         /* 批次 F-0（止血）：`int (*cb)(int) = int (int x) { ... };` —— 目标
          * 是普通 C 函数指针，发出去的是 closure env 对象地址，调它必段错误。 */
     } else if (d->type && d->type->kind == AT_TUPLE
@@ -8734,7 +8798,7 @@ static void em_var_init_rhs(EmitC *self, AstDecl *d)
         em_init_braces_typed(self, d->init->args, d->type);
     else {
         /* 花括号里的成员/元素同样查一遍（`struct Box b = { lit };`） */
-        (void)em_scan_fnlit_init(self, d->type, d->init, d->line);
+        (void)em_scan_fnlit_init(self, d->type, d->init, d->line, d->col);
         em_expr(self, d->init);
     }
 }
@@ -8772,7 +8836,7 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
             && (!d->init || d->init->kind != AE_INIT_LIST);
         if (!tls_split)
             em_todo(self, "thread-local declarator (no legal C99 spelling)",
-                    d->line);
+                    d->line, d->col);
     }
 
     /* 批次 F-0b（止血①）：静态存储期（文件作用域，或函数内显式
@@ -8871,7 +8935,7 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
          * 反正产物不写盘，形状只为让后续发射继续可走。 */
         if (tls_nc)
             em_todo(self, "thread-local static initializer is not a link-time constant",
-                    d->line);
+                    d->line, d->col);
         else
             em_var_init_rhs(self, d);
     }
@@ -8940,7 +9004,7 @@ static void em_struct_decl(EmitC *self, AstDecl *d)
             em_str(self, " (MVP: emitted as plain function) */\n");
             em_top_decl(self, m);
         } else {
-            em_todo(self, ast_decl_kind_name(m->kind), m->line);
+            em_todo(self, ast_decl_kind_name(m->kind), m->line, m->col);
             em_ch(self, '\n');
         }
     }
@@ -8949,7 +9013,7 @@ static void em_struct_decl(EmitC *self, AstDecl *d)
 static void em_func_notes(EmitC *self, AstDecl *d)
 {
     if (d->flags & AST_DF_ASYNC) {
-        em_todo(self, "async function", d->line);
+        em_todo(self, "async function", d->line, d->col);
         em_ch(self, '\n');
     }
     if ((d->flags & AST_DF_FALLIBLE)
@@ -8983,7 +9047,7 @@ static void em_func_name(EmitC *self, AstDecl *d)
     if (i >= 0) {
         cn = em_sym_cname(self, i);
         if (self->pool_of) {
-            em_todo(self, "module symbol name pool", d ? d->line : 0);
+            em_todo(self, "module symbol name pool", d ? d->line : 0, d ? d->col : 0);
             return;
         }
         em_ident(self, cn);
@@ -9017,7 +9081,7 @@ static void em_ref_method_name(EmitC *self, Str sname, Str mname)
     if (i >= 0) {
         cn = em_sym_cname(self, i);
         if (self->pool_of) {
-            em_todo(self, "module symbol name pool", self->line);
+            em_todo(self, "module symbol name pool", 0, 0);
             return;
         }
         em_sym_require(self, i);
@@ -9415,7 +9479,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
         return;
     }
         em_decl_marker(self, d);
-        em_todo(self, "AD_INTERFACE", d->line);
+        em_todo(self, "AD_INTERFACE", d->line, d->col);
         em_ch(self, '\n');
         return;
     case AD_TEST:
@@ -9436,12 +9500,12 @@ static void em_top_decl(EmitC *self, AstDecl *d)
         return;
     case AD_MACRO:
         em_decl_marker(self, d);
-        em_todo(self, "AD_MACRO", d->line);
+        em_todo(self, "AD_MACRO", d->line, d->col);
         em_ch(self, '\n');
         return;
     default:
         em_decl_marker(self, d);
-        em_todo(self, ast_decl_kind_name(d->kind), d->line);
+        em_todo(self, ast_decl_kind_name(d->kind), d->line, d->col);
         em_ch(self, '\n');
         return;
     }
@@ -9459,7 +9523,7 @@ static void em_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
          * 不会落到这里。 */
         em_indent(self);
         em_todo(self, "block-scope aggregate definition (dropped by parser)",
-                s->line);
+                s->line, s->col);
         em_str(self, ";\n");
         return;
     }
@@ -9504,7 +9568,7 @@ static void em_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
         } else if (d->kind == AD_EMPTY) {
             em_str(self, ";\n");
         } else {
-            em_todo(self, ast_decl_kind_name(d->kind), d->line);
+            em_todo(self, ast_decl_kind_name(d->kind), d->line, d->col);
             em_str(self, ";\n");
         }
     }
@@ -9550,7 +9614,8 @@ static int em_hoist_safe(AstExpr *e)
 static void em_try_store(EmitC *self, AstExpr *node, int temp)
 {
     if (self->n_try >= EMITC_MAX_TRY) {
-        em_todo(self, "too many try/catch in one statement", node ? node->line : 0);
+        em_todo(self, "too many try/catch in one statement", node ? node->line : 0,
+             node ? node->col : 0);
         em_ch(self, '\n');
         return;
     }
@@ -9565,12 +9630,12 @@ static void em_hoist_try_node(EmitC *self, AstExpr *e)
     int temp = -1;
 
     if (em_has_try(e->a)) {
-        em_todo(self, "nested try/catch in try operand", e->line);
+        em_todo(self, "nested try/catch in try operand", e->line, e->col);
         em_ch(self, '\n');
         return;
     }
     if (!self->cur_fallible) {
-        em_todo(self, "try in non-fallible function", e->line);
+        em_todo(self, "try in non-fallible function", e->line, e->col);
         em_ch(self, '\n');
     }
     em_indent(self);
@@ -9583,7 +9648,7 @@ static void em_hoist_try_node(EmitC *self, AstExpr *e)
         temp = -1;
     } else {
         if (!t) {
-            em_todo(self, "try operand type unknown", e->line);
+            em_todo(self, "try operand type unknown", e->line, e->col);
             em_ch(self, '\n');
         }
         temp = self->seq++;
@@ -9612,7 +9677,7 @@ static void em_hoist_catch_node(EmitC *self, AstExpr *e)
     int temp = -1;
 
     if (em_has_try(e->a)) {
-        em_todo(self, "nested try/catch in catch operand", e->line);
+        em_todo(self, "nested try/catch in catch operand", e->line, e->col);
         em_ch(self, '\n');
         return;
     }
@@ -9626,7 +9691,7 @@ static void em_hoist_catch_node(EmitC *self, AstExpr *e)
         temp = -1;
     } else {
         if (!t) {
-            em_todo(self, "catch operand type unknown", e->line);
+            em_todo(self, "catch operand type unknown", e->line, e->col);
             em_ch(self, '\n');
         }
         temp = self->seq++;
@@ -9683,7 +9748,7 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
     if (e->kind == AE_FSTRING) {
         for (p = e->parts; p; p = p->next) {
             if (p->expr && em_has_try(p->expr)) {
-                em_todo(self, "try/catch inside f-string", p->expr->line);
+                em_todo(self, "try/catch inside f-string", p->expr->line, p->expr->col);
                 em_ch(self, '\n');
             }
         }
@@ -9691,14 +9756,14 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
     }
     if (e->kind == AE_CALL) {
         if (em_has_try(e->a)) {
-            em_todo(self, "try/catch in callee expression", e->line);
+            em_todo(self, "try/catch in callee expression", e->line, e->col);
             em_ch(self, '\n');
         }
         prev_safe = 1;
         for (a = e->args; a; a = a->next) {
             if (em_has_try(a)) {
                 if (!prev_safe) {
-                    em_todo(self, "try/catch after side-effect argument", a->line);
+                    em_todo(self, "try/catch after side-effect argument", a->line, a->col);
                     em_ch(self, '\n');
                 }
                 em_hoist_walk(self, a);
@@ -9713,10 +9778,10 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
             em_hoist_walk(self, e->a);
         if (em_has_try(e->b)) {
             if (e->op == AST_OP_ANDAND || e->op == AST_OP_OROR) {
-                em_todo(self, "try/catch in short-circuit rhs", e->line);
+                em_todo(self, "try/catch in short-circuit rhs", e->line, e->col);
                 em_ch(self, '\n');
             } else if (!em_hoist_safe(e->a)) {
-                em_todo(self, "try/catch after side-effect lhs", e->line);
+                em_todo(self, "try/catch after side-effect lhs", e->line, e->col);
                 em_ch(self, '\n');
             } else {
                 em_hoist_walk(self, e->b);
@@ -9726,12 +9791,12 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
     }
     if (e->kind == AE_ASSIGN) {
         if (em_has_try(e->a)) {
-            em_todo(self, "try/catch in assignment lhs", e->line);
+            em_todo(self, "try/catch in assignment lhs", e->line, e->col);
             em_ch(self, '\n');
         }
         if (em_has_try(e->b)) {
             if (!em_hoist_safe(e->a)) {
-                em_todo(self, "try/catch after side-effect assignment lhs", e->line);
+                em_todo(self, "try/catch after side-effect assignment lhs", e->line, e->col);
                 em_ch(self, '\n');
             } else {
                 em_hoist_walk(self, e->b);
@@ -9741,7 +9806,7 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
     }
     if (e->kind == AE_COND) {
         if (em_has_try(e->b) || em_has_try(e->c)) {
-            em_todo(self, "try/catch in conditional branch", e->line);
+            em_todo(self, "try/catch in conditional branch", e->line, e->col);
             em_ch(self, '\n');
         }
         if (em_has_try(e->a))
@@ -9765,7 +9830,7 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
             em_hoist_walk(self, e->a);
         if (em_has_try(e->b)) {
             if (!em_hoist_safe(e->a)) {
-                em_todo(self, "try/catch after comma lhs", e->line);
+                em_todo(self, "try/catch after comma lhs", e->line, e->col);
                 em_ch(self, '\n');
             } else {
                 em_hoist_walk(self, e->b);
@@ -9778,7 +9843,7 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
             em_hoist_walk(self, e->a);
         if (em_has_try(e->b)) {
             if (!em_hoist_safe(e->a)) {
-                em_todo(self, "try/catch after index base", e->line);
+                em_todo(self, "try/catch after index base", e->line, e->col);
                 em_ch(self, '\n');
             } else {
                 em_hoist_walk(self, e->b);
@@ -9791,7 +9856,7 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
             em_hoist_walk(self, e->a);
         if (em_has_try(e->b)) {
             if (!em_hoist_safe(e->a)) {
-                em_todo(self, "try/catch after slice base", e->line);
+                em_todo(self, "try/catch after slice base", e->line, e->col);
                 em_ch(self, '\n');
             } else {
                 em_hoist_walk(self, e->b);
@@ -9799,7 +9864,7 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
         }
         if (em_has_try(e->c)) {
             if (!em_hoist_safe(e->a) || !em_hoist_safe(e->b)) {
-                em_todo(self, "try/catch after slice lo", e->line);
+                em_todo(self, "try/catch after slice lo", e->line, e->col);
                 em_ch(self, '\n');
             } else {
                 em_hoist_walk(self, e->c);
@@ -9819,7 +9884,7 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
         for (a = e->args; a; a = a->next) {
             if (em_has_try(a)) {
                 if (!prev_safe) {
-                    em_todo(self, "try/catch after side-effect element", a->line);
+                    em_todo(self, "try/catch after side-effect element", a->line, a->col);
                     em_ch(self, '\n');
                 }
                 em_hoist_walk(self, a);
@@ -9830,7 +9895,7 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
         return;
     }
     if (em_has_try(e->a)) {
-        em_todo(self, "try/catch in unsupported expression position", e->line);
+        em_todo(self, "try/catch in unsupported expression position", e->line, e->col);
         em_ch(self, '\n');
     }
 }
@@ -9925,7 +9990,7 @@ static void em_destruct_stmt(EmitC *self, AstStmt *s)
         tt = em_expr_type(self, rhs);
     if (!tt || tt->kind != AT_TUPLE) {
         em_indent(self);
-        em_todo(self, "AS_DESTRUCT (rhs is not tuple)", s ? s->line : 0);
+        em_todo(self, "AS_DESTRUCT (rhs is not tuple)", s ? s->line : 0, s ? s->col : 0);
         em_str(self, ";\n");
         return;
     }
@@ -9937,7 +10002,7 @@ static void em_destruct_stmt(EmitC *self, AstStmt *s)
     em_i64(self, tid);
     em_str(self, " = ");
     if (rhs->kind == AE_INIT_LIST)
-        em_tuple_compound(self, tt, rhs->args);
+        em_tuple_compound(self, tt, rhs->args, rhs->line, rhs->col);
     else
         em_expr(self, rhs);
     em_str(self, ";\n");
@@ -9947,7 +10012,7 @@ static void em_destruct_stmt(EmitC *self, AstStmt *s)
 
             if (!bt) {
                 em_indent(self);
-                em_todo(self, "AS_DESTRUCT (tuple arity mismatch)", d->line);
+                em_todo(self, "AS_DESTRUCT (tuple arity mismatch)", d->line, d->col);
                 em_str(self, ";\n");
                 continue;
             }
@@ -9972,7 +10037,7 @@ static void em_destruct_stmt(EmitC *self, AstStmt *s)
         for (lv = s->exprs; lv; lv = lv->next, idx++) {
             if (!em_tuple_elem(tt, idx)) {
                 em_indent(self);
-                em_todo(self, "AS_DESTRUCT (tuple arity mismatch)", lv->line);
+                em_todo(self, "AS_DESTRUCT (tuple arity mismatch)", lv->line, lv->col);
                 em_str(self, ";\n");
                 continue;
             }
@@ -9999,13 +10064,13 @@ static void em_try_stmt(EmitC *self, AstStmt *s)
     }
     if (em_has_try(e)) {
         em_indent(self);
-        em_todo(self, "nested try/catch in try statement", s->line);
+        em_todo(self, "nested try/catch in try statement", s->line, s->col);
         em_str(self, ";\n");
         return;
     }
     if (!self->cur_fallible) {
         em_indent(self);
-        em_todo(self, "try statement in non-fallible function", s->line);
+        em_todo(self, "try statement in non-fallible function", s->line, s->col);
         em_ch(self, '\n');
     }
     em_indent(self);
@@ -10055,7 +10120,7 @@ static void em_for_init_decls(EmitC *self, AstStmt *init)
     for (d = init ? init->decls : 0; d; d = d->next) {
         if (d->kind != AD_VAR) {
             em_indent(self);
-            em_todo(self, ast_decl_kind_name(d->kind), d->line);
+            em_todo(self, ast_decl_kind_name(d->kind), d->line, d->col);
             em_str(self, ";\n");
             continue;
         }
@@ -10092,17 +10157,17 @@ static void em_for_part(EmitC *self, AstStmt *s)
                     /* 带 cleanup 的 for-init 由 AS_FOR 合块提升走了，落这里是
                      * 拼不出合法 C 的形状。宁可想也不静默丢清理。 */
                     em_todo(self, "__attribute__((cleanup(fn))) in a for-init "
-                                  "declarator that cannot be hoisted", d->line);
+                                  "declarator that cannot be hoisted", d->line, d->col);
                     continue;
                 }
                 em_var_decl(self, d, 0);
             } else {
-                em_todo(self, ast_decl_kind_name(d->kind), d->line);
+                em_todo(self, ast_decl_kind_name(d->kind), d->line, d->col);
             }
         }
         return;
     }
-    em_todo(self, ast_stmt_kind_name(s->kind), s->line);
+    em_todo(self, ast_stmt_kind_name(s->kind), s->line, s->col);
 }
 
 /* ---- foreach 的迭代器协议形式 ---- */
@@ -10620,7 +10685,8 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
     if (truncated) {
         /* 分支太多登记不下：重叠检测保证不了，宁可响亮失败（极端规模才走到）。 */
         em_indent(self);
-        em_todo(self, "case range switch too large to check overlap", it ? it->line : 0);
+        em_todo(self, "case range switch too large to check overlap",
+             it ? it->line : 0, it ? it->col : 0);
         em_str(self, ";\n");
         return;
     }
@@ -10647,7 +10713,7 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
                                       ? "overlapping case range"
                                       : "case range empty (hi < lo)";
                 em_indent(self);
-                em_todo(self, why, t->line);
+                em_todo(self, why, t->line, t->col);
                 em_str(self, ";\n");
             } else if (idx >= 0 && seg_range[idx]) {
                 for (v = seg_lo[idx]; v <= seg_hi[idx]; v++) {
@@ -10883,7 +10949,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
                      : bad == 2 ? "case range too wide to expand"
                                 : "case range empty (hi < lo)";
                 em_indent(self);
-                em_todo(self, why, s->line);
+                em_todo(self, why, s->line, s->col);
                 em_str(self, ";\n");
             } else {
                 for (v = lo; v <= hi; v++) {
@@ -10939,7 +11005,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
              * 报错，这里是发射层的兜底：走 em_todo，nerr++ ⇒ emitc_finish
              * 返回 -2 ⇒ CLI 报「有 N 处未支持构造」且不落盘。 */
             em_indent(self);
-            em_todo(self, "AS_GOTO (no label name)", s->line);
+            em_todo(self, "AS_GOTO (no label name)", s->line, s->col);
             em_str(self, ";\n");
             return;
         }
@@ -10969,7 +11035,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         if (!self->in_function || !is_direct || self->n_cl >= EMITC_MAX_CLEANUPS) {
             em_indent(self);
             em_todo(self, s->kind == AS_DEFER ? "AS_DEFER (needs block scope)"
-                                              : "AS_ERRDEFER (needs block scope)", s->line);
+                                              : "AS_ERRDEFER (needs block scope)", s->line, s->col);
             em_str(self, ";\n");
             return;
         }
@@ -11003,13 +11069,13 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
                     return;
                 }
                 em_indent(self);
-                em_todo(self, "AS_FOREACH (iterator unsupported)", s->line);
+                em_todo(self, "AS_FOREACH (iterator unsupported)", s->line, s->col);
                 em_str(self, ";\n");
                 return;
             }
             if (!em_simple(s->expr)) {
                 em_indent(self);
-                em_todo(self, "AS_FOREACH (needs simple iterable)", s->line);
+                em_todo(self, "AS_FOREACH (needs simple iterable)", s->line, s->col);
                 em_str(self, ";\n");
                 return;
             }
@@ -11086,7 +11152,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         bd = s->decls;
         if (!bd || bd->name.s.len <= 0) {
             em_indent(self);
-            em_todo(self, "AS_FOREACH range without binding", s->line);
+            em_todo(self, "AS_FOREACH range without binding", s->line, s->col);
             em_str(self, ";\n");
             return;
         }
@@ -11111,27 +11177,27 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         return;
     case AS_ERR:
         em_indent(self);
-        em_todo(self, "AS_ERR", s->line);
+        em_todo(self, "AS_ERR", s->line, s->col);
         em_str(self, ";\n");
         return;
     case AS_CO:
         em_indent(self);
-        em_todo(self, "AS_CO", s->line);
+        em_todo(self, "AS_CO", s->line, s->col);
         em_str(self, ";\n");
         return;
     case AS_SPAWN:
         em_indent(self);
-        em_todo(self, "AS_SPAWN", s->line);
+        em_todo(self, "AS_SPAWN", s->line, s->col);
         em_str(self, ";\n");
         return;
     case AS_TASK:
         em_indent(self);
-        em_todo(self, "AS_TASK", s->line);
+        em_todo(self, "AS_TASK", s->line, s->col);
         em_str(self, ";\n");
         return;
     case AS_THREAD:
         em_indent(self);
-        em_todo(self, "AS_THREAD", s->line);
+        em_todo(self, "AS_THREAD", s->line, s->col);
         em_str(self, ";\n");
         return;
     case AS_DESTRUCT:
@@ -11140,12 +11206,12 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
     case AS_ASM:
         em_indent(self);
         if (em_asm_stmt(self, s->text) != 0)
-            em_todo(self, "AS_ASM", s->line);
+            em_todo(self, "AS_ASM", s->line, s->col);
         em_str(self, ";\n");
         return;
     default:
         em_indent(self);
-        em_todo(self, ast_stmt_kind_name(s->kind), s->line);
+        em_todo(self, ast_stmt_kind_name(s->kind), s->line, s->col);
         em_str(self, ";\n");
         return;
     }
@@ -12538,7 +12604,7 @@ static void em_proto_decl(EmitC *self, AstDecl *d)
     em_decl_marker(self, d);
     if (!d->body) {
         if (d->flags & AST_DF_ASYNC) {
-            em_todo(self, "async function", d->line);
+            em_todo(self, "async function", d->line, d->col);
             em_ch(self, '\n');
         }
     }
@@ -12925,6 +12991,16 @@ void emitc_open(EmitC *self, char *buf, int cap, EmitOpts opts)
         self->opts.indent_width = 4;
     if (self->opts.indent_width > EMITC_INDENT_MAX)
         self->opts.indent_width = EMITC_INDENT_MAX;
+}
+
+/* 批次 N1-a：把 pp 反查回调挂到发射器。**必须在 emitc_open 之后**调
+ * （open 会 memset 整个结构，先挂后开会把挂子洗掉）。fn=0 等效不接。 */
+void emitc_set_locator(EmitC *self, EmLocFn fn, void *ctx)
+{
+    if (!self)
+        return;
+    self->locator = fn;
+    self->locator_ctx = ctx;
 }
 
 int emitc_unit(EmitC *self, AstUnit *u)
