@@ -211,7 +211,9 @@
 4. **真实 `--dump-ast` / `--check`**：由 std parser/AST 驱动承接原语义：合法输入 rc0、非法输入 rc1、诊断含真源位置、check 不写 C 文件。**不得拿 native 前端的 `--ast-dump` 或 `-fsyntax-only` 冒充**（实测非法源仍 rc0/诊断格式不同）。现有四个移植期 `--lex/ast/pp/parse-dump` 脚手架不动，留批 7。
 5. 6a 验收除全链外，必须有：多输入逐文件跨 TU 运行、shared sidecar、同名冲突、test PASS/FAIL/filter、真实 dump/check 负例；113 份单文件产物与 c6c99 仍逐字节相同。
 
-### 6b：测试迁移（c6c99 仍暂留，方便对拍）
+### 6b：测试迁移（**已完成 `703d88b`**，c6c99 仅剩 3 条转交测试使用）
+
+独立验收结果：cli/ext/import **139/61/38**；inproc 单侧自证 **130 成功 + 2 指定失败 + 4 路由 + 20 golden 坐标**；`run.sh` **121/0/0**；perf 两模式 **12/12** 且阈值文件零 diff；unit **87/0/0**、CTest c6c **8/8**、daily **5/5**，fixpoint **4,806,096**。除 cli §8 的 3 条转交测试外，ext/import/perf/inproc 已不再执行独立 c6c99。
 
 - `c99-cli.sh` 139 条、`c99-ext.sh` 61 条、`c99-import.sh` 38 条逐组迁到 public `c6c --emit-c [--single-c]`；A 直接换命令，B 只按 basename 改路径，D 用 6a 的真实能力，E 的 3 条转交测试在 6c 才删。
 - `c99-inproc.sh` 删除独立 oracle 对拍前，先改成**单侧自证**：固定 **113 份 C + 17 份 examples = 130 份成功**、**2 份指定失败**，断言产物非空/预期诊断/无半截文件；坐标固定为 sub-097 实测的 **20 条 golden 多重集合**，继续反钉 `(buf)` 与缓冲坐标。`--emit-c` 对 `--emit-c-ast` 自 cmp 不算新增覆盖。
