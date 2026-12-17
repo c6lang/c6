@@ -117,5 +117,16 @@ if [ "$DIR" = "tests/c" ] && [ -f tests/capcomma.sh ]; then
         fail=$((fail + 1))
     fi
 fi
+# 进程内新 C99 后端入口（--emit-c-ast）与 c6c99 --single-c 的逐字节对拍 +
+# 默认路由未切的钉（--emit-c 仍旧后端 / --emit-c99 仍转交）。批次 B-b 脚手架，
+# 见 tests/c99-inproc.sh 顶部；下一批切默认时 4c 那条钉会故意转红，提醒一起改。
+if [ "$DIR" = "tests/c" ] && [ -f tests/c99-inproc.sh ]; then
+    if C6C="$CC" sh tests/c99-inproc.sh; then
+        pass=$((pass + 1))
+    else
+        echo "FAIL c99-inproc（进程内 --emit-c-ast 对拍有红，见上面它的输出）"
+        fail=$((fail + 1))
+    fi
+fi
 echo "前端回归：通过 $pass / 失败 $fail / 跳过 $skip（gcc 作为 oracle）"
 [ "$fail" -eq 0 ]

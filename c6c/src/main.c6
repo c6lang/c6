@@ -251,6 +251,13 @@ static void usage(FILE *fp)
         "  --parse-dump FILE    【移植期脚手架】进程内跑 std.analysis.parse 打\n"
         "                       语法树 + 语义层（符号/类型/布局/常量折叠）摘要\n"
         "                       退出（不编译、不转交、不 fork；见 src/stdparse.c6）\n"
+        "  --emit-c-ast FILE... 【移植期脚手架】进程内跑 std.analysis.emitc，把输入\n"
+        "                       合并成**一个** C99 文件写到 -o 后退出（不编译、\n"
+        "                       不产 .o、不 fork/exec、不转交 c6c99；产物与\n"
+        "                       c6c99 --emit-c99 --single-c 逐字节相同）。可配\n"
+        "                       -o / -I / --c99-runtime=MODE / --line-markers /\n"
+        "                       --no-bounds / -test[-filter]，见 src/stdemitc.c6。\n"
+        "                       默认路由不变：--emit-c 走旧后端、--emit-c99 转交\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
         "  --llvm-no-prefix     LLVM 符号不加 c6_ 前缀（对接 C 侧 ABI）\n"
         "  -g                   调试信息：行号表 + DWARF 段（-c 出的 .o 里带上，\n"
@@ -335,6 +342,11 @@ static int std_pp_dump(int argc, char **argv, int at);
  * main.c6 之后，所以这里同样先给它的前置声明 —— 移植期脚手架，emitc 搬完后与
  * src/stdparse.c6 一起摘。 */
 static int std_parse_dump(int argc, char **argv, int at);
+
+/* stdemitc.c6（B-a 纯桥：std/analysis/emitc 的桥 + B-b 进程内脚手架）按
+ * 「include 清单追加到块尾」排在 main.c6 之后，所以这里同样先给它的前置声明 ——
+ * 旗子是 --emit-c-ast，旧后端删掉、发射器整体搬完后与 src/stdemitc.c6 一起摘。 */
+static int std_emitc_dump(int argc, char **argv, int at);
 
 static double now_ms(void)
 {
@@ -2040,6 +2052,13 @@ int main(int argc, char **argv)
          * 没有 fork、没有 exec、不转交 c6c99 —— 移植期脚手架，emitc 搬完即摘。 */
         if (strcmp(argv[i], "--parse-dump") == 0)
             return std_parse_dump(argc, argv, i);
+        /* --emit-c-ast FILE...：同样在本进程内跑 std/analysis/emitc.c6 的新 C99
+         * 发射器（桥见 src/stdemitc.c6），把所有输入合并成**一个** C99 文件写到
+         * -o 就退出。没有 fork、没有 exec、不走上面那条 c6c_run_c99 转交 ——
+         * 这是「切默认」批要用的那条路，本批只接线不改默认：
+         * --emit-c 仍旧后端、--emit-c99 仍转交 c6c99。emitc 搬完即摘。 */
+        if (strcmp(argv[i], "--emit-c-ast") == 0)
+            return std_emitc_dump(argc, argv, i);
     }
     if (argc > 1 && (!strcmp(argv[1], "--ub") || !strcmp(argv[1], "-fub")))
         return c6c_run_ub(argc - 2, argv + 2);
