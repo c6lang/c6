@@ -156,6 +156,9 @@ typedef struct Opts {
     int line_markers;
     int no_bounds;
     int runtime_mode;
+    /* public AST 诊断口：--dump-ast；--check 与 native 的 -fsyntax-only 分开记。 */
+    int dump_ast;
+    int std_check;
 } Opts;
 
 #define C6C_MAXWHOLE 65536
@@ -203,7 +206,7 @@ static void usage(FILE *fp)
         "  --type-selftest      类型表 hash-consing/布局自测（P3-1）\n"
         "  --ir-selftest        IR v1 编解码/指纹自测（P2-1）\n"
         "  --ir-demo            打印 hello 形态的 IR dump\n"
-        "  -fsyntax-only        只查错不出码（完整跑前端；--check 同义）\n"
+        "  -fsyntax-only        只查错不出码（native 前端）\n"
         "  -E                   预处理输出到 stdout\n"
         "  --emit-ctu           per-TU C：一个输入出一个 .c（真 C ABI、不要 main、\n"
         "                       不带运行时；交叉编译用，见 ctu.c6）\n"
@@ -242,8 +245,10 @@ static void usage(FILE *fp)
         "  --wasm-no-data-dce   只关掉数据段裁剪（函数照裁）：把「删死函数」与\n"
         "                       「删死数据」的体积贡献分开归因\n"
         "  -S                   只出汇编文本（x86-64 / GNU as 语法，交给 as 或 cc 汇编）\n"
-        "  --emit-c             进程内 AST -> 可读 C99：-o 写 .c 源文件\n"
+        "  --emit-c             进程内 AST -> 可读 C99：默认逐文件，目录按 basename 拍平\n"
         "  --single-c           配 --emit-c：合并所有输入与 import 闭包成一个 .c\n"
+        "  --dump-ast           std AST 的真实 S 表达式，不写 C\n"
+        "  --check              std parser 只查错，不写 C（-fsyntax-only 仍走 native）\n"
         "  --emit-c99           独立 C99 后端（c6 -> AST -> 可读 C99）：转交 c6c99\n"
         "                       （C6_C99 → <c6c 同目录>/c6c99 → build/c6c99 →\n"
         "                       c6c99；不编译、不产 .o；选项见 c6c99 -h）\n"
@@ -314,7 +319,7 @@ static void usage(FILE *fp)
         "  -ffreestanding-kernel 编 Linux 内核的身份宏形态（自动 -nostdlib）\n"
         "  -fhost-tools         kbuild host 工具形态（预定义 __must_be_array）\n"
         "  -                    从 stdin 读源码\n"
-        "  长别名：--help=-h --run=-run --test=-test --check=-fsyntax-only\n"
+        "  长别名：--help=-h --run=-run --test=-test\n"
         "  -v                   详细输出\n"
         "  --version            版本\n"
         "  -h                   这份帮助\n",
@@ -355,10 +360,10 @@ static int std_parse_dump(int argc, char **argv, int at);
 static int std_emitc_dump(int argc, char **argv, int at);
 
 /* --emit-c 已过完 c6c 自己的参数与互斥检查；只把 AST 驱动认得的选项转给它。
- * -o 在这里换成 main() 算好的最终路径，因而 -o 目录仍是 basename 拍平。 */
+ * 默认是真实逐文件模式（一次调用、跨 TU peers），只有 --single-c 才合并。 */
 static int c6c_emit_ast(const char *out)
 {
-    int cap = 3 + O.nfiles + O.nincs * 2 + 8;
+    int cap = 16 + O.nfiles + O.nincs * 2;
     char **av = (char **)calloc((size_t)cap, sizeof(*av));
     int n = 0;
     int i = 0;
@@ -369,11 +374,21 @@ static int c6c_emit_ast(const char *out)
         return 1;
     }
     av[n++] = (char *)"c6c";
-    av[n++] = (char *)"--emit-c-ast";
+    av[n++] = (char *)"--emit-c";
     if (O.line_markers)
         av[n++] = (char *)"--line-markers";
     if (O.no_bounds)
         av[n++] = (char *)"--no-bounds";
+    if (O.test)
+        av[n++] = (char *)"-test";
+    if (O.test_filter) {
+        av[n++] = (char *)"-test-filter";
+        av[n++] = (char *)O.test_filter;
+    }
+    if (O.dump_ast)
+        av[n++] = (char *)"--dump-ast";
+    if (O.std_check)
+        av[n++] = (char *)"--check";
     if (O.runtime_mode == 1)
         av[n++] = (char *)"--c99-runtime=shared";
     else if (O.runtime_mode == 2)
@@ -384,7 +399,8 @@ static int c6c_emit_ast(const char *out)
         av[n++] = (char *)"-I";
         av[n++] = (char *)O.incs[i];
     }
-    av[n++] = (char *)"--single-c";
+    if (O.single_c)
+        av[n++] = (char *)"--single-c";
     if (out) {
         av[n++] = (char *)"-o";
         av[n++] = (char *)out;
@@ -978,6 +994,8 @@ for (i = 1; i < argc; i++) {
             O.mode = M_SCAN;
         } else if (strcmp(a, "-fsyntax-only") == 0 || strcmp(a, "--check") == 0) {
             O.mode = M_CHECK;
+            if (strcmp(a, "--check") == 0)
+                O.std_check = 1;
         } else if (strncmp(a, "-print-file-name=", 17) == 0) {
             O.pfn = a + 17;
         } else if (strncmp(a, "-Wa,", 4) == 0) {
@@ -1178,6 +1196,8 @@ for (i = 1; i < argc; i++) {
             C6_IFACE_DIR = a + 12;
             if (O.nincs < MAX_INC)
                 O.incs[O.nincs++] = C6_IFACE_DIR;
+        } else if (strcmp(a, "--dump-ast") == 0) {
+            O.dump_ast = 1;
         } else if (strcmp(a, "--emit-c") == 0) {
             emit_mode_set_c99(); /* 进程内 AST 后端：-o 写的是 .c 源文件 */
         } else if (strcmp(a, "--single-c") == 0
@@ -1588,8 +1608,8 @@ for (i = 1; i < argc; i++) {
             diag_error_plain("-test 不能和 --scan/-fsyntax-only/-E/-c 一起用");
             return -1;
         }
-        if (emit_mode() & (EM_C99 | EM_LLVM)) {
-            diag_error_plain("-test 只支持 native 后端（--emit-c / --emit-llvm 要先落盘）");
+        if (emit_mode() & EM_LLVM) {
+            diag_error_plain("-test 只支持 native 后端与 --emit-c --single-c");
             return -1;
         }
         /* 报告的 PASS/FAIL 行走的是自带运行时的 __c6c_test_run()，没有它就没法
@@ -1622,6 +1642,10 @@ for (i = 1; i < argc; i++) {
          * 那条路，不会设置 C6_HEADER_FILE_ID，静默不写比报错更难查。 */
         diag_error_plain("-emit-header 一次只能配一个源文件"
                          "（多文件请分别 -c 各自出头）");
+        return -1;
+    }
+    if ((emit_mode() & EM_C99) && (O.test || O.test_filter) && !O.single_c) {
+        diag_error_plain("-test 需要 --single-c（逐文件模式无法合成 test runner）");
         return -1;
     }
     if ((O.single_c || O.line_markers || O.no_bounds || O.runtime_mode)
@@ -2186,6 +2210,10 @@ int main(int argc, char **argv)
         usage(stderr);
         return 2;
     }
+    /* 独立 c6c99 的两个诊断口不要求另带 --emit-c；public 入口保持同形。
+     * --check 因此与 native 的 -fsyntax-only 分开，后者仍走 M_CHECK。 */
+    if (O.dump_ast || O.std_check)
+        return c6c_emit_ast(O.out);
 
     switch (O.mode) {
     case M_LINK: {
@@ -2390,7 +2418,7 @@ int main(int argc, char **argv)
                 return 2;
             }
         }
-        if (out_is_dir && O.nfiles > 1) {
+        if (out_is_dir && O.nfiles > 1 && !(emit_mode() & EM_C99)) {
             diag_error_plain("-o 给目录一次只编一个源文件（多个输入请分别调用）");
             return 2;
         }
@@ -2403,10 +2431,11 @@ int main(int argc, char **argv)
             diag_error_plain("多输入 + -o 文件需要 --single-c（或用 -o <dir>/ 逐文件输出）");
             return 2;
         }
-        if ((emit_mode() & EM_C99) && O.mode != M_CHECK) {
+        if (emit_mode() & EM_C99) {
             /* 不进入旧前端：pa_setup / pa_emit_fn / pa_finish 的 C99 分支均不
-             * 再开 IR 流；AST 驱动自行读取、预处理、解析与两趟发射。 */
-            return c6c_emit_ast(out);
+             * 再开 IR 流；AST 驱动自行读取、预处理、解析与两趟发射。
+             * per-file 把目录原样交给驱动，由它一次预检全部 basename 输出。 */
+            return c6c_emit_ast(O.single_c ? out : O.out);
         }
         /* -run 和"没给 -o 的 -test"都走临时 ELF：编完就地 exec，退出码照抄。
          * wasm 不在这条路上：它没有进程内执行，`--target=wasm32 -test` 只写
@@ -2649,6 +2678,8 @@ int main(int argc, char **argv)
     case M_CHECK: {
         SrcFile *sf = NULL;
 
+        if (O.std_check && (emit_mode() & EM_C99))
+            return c6c_emit_ast(O.out);
         if (O.nfiles < 1) {
             diag_error_plain("没有输入文件");
             return 2;
