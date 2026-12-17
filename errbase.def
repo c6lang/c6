@@ -19,6 +19,11 @@
 # 格式：  <模块名>  <slot>       slot 取 0x6100..0x7FFF
 
 header_mod               0x610c
+impchain.mid             0x610e
+impdeps.alias            0x610f
+impdeps.calc             0x6110
+impdeps.point            0x6111
+leaf                     0x6112
 lib_mod                  0x610d
 math                     0x6100
 module_single            0x610b
