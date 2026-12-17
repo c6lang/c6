@@ -1,0 +1,19 @@
+/* c6 单元回归（F-1 形状⑥）：**返回位点**——函数返回「int(int)」字面量。
+ * 口径修正（本批实测）：任务里写的 `int (*)(int) m(void)` 三个前端都不认；
+ * C 规范形 `int (*m(void))(int)` 新后端 emit rc=0 但产物非法 C（声明发成
+ * `int32_t (*)(int32_t) m(void);`，属 AST_ONLY_RED，另单跟）——所以这条钉
+ * **typedef 形**（语义同为返回位点）。typedef 直调形态 `m()(41)` 也不发（同族
+ * 声明 bug），先经变量。退出码 0 = 断言通过。 */
+#include <stdio.h>
+typedef int (*FPI)(int);
+FPI m(void)
+{
+    return int(int x) { return x + 1; };
+}
+int main(void)
+{
+    FPI f = m();
+    int r = f(41);
+    printf("ret=%d\n", r);
+    return r == 42 ? 0 : 1;
+}

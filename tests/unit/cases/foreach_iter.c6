@@ -1,0 +1,36 @@
+/* c6 单元回归（收编自 $TMPDIR/covaudit/w/mini_iter.c6，批次 7 迭代器协议）：
+ * `foreach (T v = it)` 的**值形态**（has()/next() 降级、隐藏槽带 &）与
+ * **指针形态**（直接持有指针、推进原对象）。c6 专有语法，三方 stdout 必须逐字节
+ * 一致：sum=6 cnt=3 / psum=3。退出码 0 = 断言通过。 */
+#include <stdio.h>
+
+struct Countdown { int n; };
+
+int has(struct Countdown *s)
+{
+    return s->n > 0;
+}
+
+int next(struct Countdown *s)
+{
+    return s->n--;
+}
+
+int main(void)
+{
+    struct Countdown c = { 3 };
+    struct Countdown d = { 2 };
+    int sum = 0;
+    int cnt = 0;
+    int psum = 0;
+
+    foreach (int v = c) {
+        sum = sum + v;
+        cnt = cnt + 1;
+    }
+    foreach (int v = &d) {
+        psum = psum + v;
+    }
+    printf("iter=%d %d %d\n", sum, cnt, psum);
+    return (sum == 6 && cnt == 3 && psum == 3) ? 0 : 1;
+}

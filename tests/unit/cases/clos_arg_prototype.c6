@@ -1,0 +1,14 @@
+/* c6 单元回归（F-1 形状②）：字面量作**有原型实参**——传给声明了函数指针形参的
+ * 函数。守的是「发射器在调用点看不到初始化位点的降形」：形参 ABI 是裸函数指针，
+ * 字面量必须降成普通 C 函数再传。退出码 0 = 断言通过。 */
+#include <stdio.h>
+static int apply(int (*f)(int), int v)
+{
+    return f(v);
+}
+int main(void)
+{
+    int r = apply(int(int x) { return x * 3; }, 3);
+    printf("arg=%d\n", r);
+    return r == 9 ? 0 : 1;
+}

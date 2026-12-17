@@ -1,0 +1,10 @@
+/* c6 单元回归（F-1 形状⑤）：**就地直接调用**字面量（无中间变量、无取用位点）——
+ * `int(int x){...}(41)` 是表达式，发射器必须给匿名函数体起内部名再当值调。
+ * 退出码 0 = 断言通过。 */
+#include <stdio.h>
+int main(void)
+{
+    int r = int(int x) { return x + 1; }(41);
+    printf("inline=%d\n", r);
+    return r == 42 ? 0 : 1;
+}

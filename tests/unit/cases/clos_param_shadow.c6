@@ -1,0 +1,13 @@
+/* c6 单元回归（F-1 形状⑦，收编自 $TMPDIR/f1/shape/s19.c6）：**形参遮蔽同名外层
+ * 变量**——`int v=10;` 外侧、字面量形参也叫 `v`。必须判为**不捕获**（体里的 v 是
+ * 形参），降成普通函数；判错就会去建闭包环境、甚至把外层 v 拷进去。
+ * 退出码 0 = 断言通过。 */
+#include <stdio.h>
+int main(void)
+{
+    int v = 10;
+    int (*f)(int) = int(int v) { return v * 2; };
+    int r = f(20);
+    printf("shadow=%d %d\n", r, v);
+    return (r == 40 && v == 10) ? 0 : 1;
+}

@@ -1955,6 +1955,250 @@ if value_case tparen "$CORPUSD/glob_addr_paren.c" 42 3 1; then
         '!: = (&' '!:{ (&' '!:&('
 fi
 
+# ---- 22. 批次 F-1：fn 字面量（闭包）形状正控 —— 直接吃 tests/unit/cases 语料 ----
+# 这批为什么必须存在（本会话血泪，两条都真栽过）：
+#   * dumper 只打 `expr`，「位点全覆盖」的说法骗过人——位点要**逐条**钉；
+#   * 「F-0 止血覆盖 N 个位点」漏了**标量成员冗余花括号**这一形状（F-1 才补上）。
+# 所以每条 = value_case（发射 rc=0 + 严格 cc + stdout/rc 与 native 逐字相同 +
+# 写死的期望值）+（有判别力的）text_pin（产物里必须是**普通 C 函数降形**，
+# `static int32_t c6_fnp_N(...)` + 直接取用；不捕获就不许出现闭包环境/闭包分配）。
+# 语料本体在 tests/unit/cases/clos_*.c6（run.sh 只比退出码；stdout 逐字比由这里守）。
+UNIT="$ROOT/tests/unit/cases"
+if value_case u_fnp_lit "$UNIT/clos_lit_fnp.c6" 0 -1 1 'fnp=42'; then
+    text_pin u_fnp_lit "$W/u_fnp_lit.99.c" \
+        '不捕获字面量降成普通函数、零闭包环境（F-1 新通路本体）' \
+        'static int32_t c6_fnp_0(int32_t v)' '= c6_fnp_0;' \
+        '!:c6_clos_new(sizeof' '!:struct c6_cenv_'
+fi
+if value_case u_arg_proto "$UNIT/clos_arg_prototype.c6" 0 -1 1 'arg=9'; then
+    text_pin u_arg_proto "$W/u_arg_proto.99.c" \
+        '字面量作有原型实参：调用点直接传降形后的函数名' \
+        'apply(c6_fnp_0, 3);' '!:c6_clos_new(sizeof'
+fi
+if value_case u_braced_member "$UNIT/clos_braced_member.c6" 0 -1 1 'braced=42'; then
+    text_pin u_braced_member "$W/u_braced_member.99.c" \
+        '结构体标量成员**冗余花括号**里的字面量（F-0 止血漏掉、F-1 才补的形状）' \
+        'struct Ops ops = { c6_fnp_0 };' '!:c6_clos_new(sizeof'
+fi
+if value_case u_qsort_lit "$UNIT/clos_qsort_arg.c6" 0 -1 1 'sorted=1 1 3 4 5'; then
+    text_pin u_qsort_lit "$W/u_qsort_lit.99.c" \
+        'qsort 这类看不到原型的实参：const void * 形参照样降形' \
+        'static int32_t c6_fnp_0(const void *a, const void *b)' 'c6_fnp_0);' \
+        '!:c6_clos_new(sizeof'
+fi
+if value_case u_inline_call "$UNIT/clos_inline_call.c6" 0 -1 1 'inline=42'; then
+    text_pin u_inline_call "$W/u_inline_call.99.c" \
+        '就地直接调用字面量：匿名体起内部名后当值调' \
+        'int32_t r = c6_fnp_0(41);'
+fi
+if value_case u_return_typedef "$UNIT/clos_return_typedef.c6" 0 -1 1 'ret=42'; then
+    text_pin u_return_typedef "$W/u_return_typedef.99.c" \
+        '返回位点（typedef 形）：return 直接给降形函数名' \
+        'return c6_fnp_0;'
+fi
+if value_case u_param_shadow "$UNIT/clos_param_shadow.c6" 0 -1 1 'shadow=40 10'; then
+    text_pin u_param_shadow "$W/u_param_shadow.99.c" \
+        '形参遮蔽同名外层变量必须判为**不捕获**（零环境结构体）' \
+        '= c6_fnp_0;' '!:struct c6_cenv_'
+fi
+if value_case u_capture_env "$UNIT/clos_capture_env.c6" 0 -1 1 'env=6'; then
+    text_pin u_capture_env "$W/u_capture_env.99.c" \
+        'closure 类型 + 捕获：真发 c6_clos_new 闭包对象 + env 结构体带捕获值' \
+        'struct c6_cenv_0 {' 'c6_clos_new(sizeof(struct c6_cenv_0)' 'code(f, 1);'
+fi
+if value_case u_late_assign "$UNIT/clos_assign_late.c6" 0 -1 1 'late=15'; then
+    text_pin u_late_assign "$W/u_late_assign.99.c" \
+        '赋值语句右端（非初始化位点）的字面量' 'f = c6_fnp_0;'
+fi
+if value_case u_cast_form "$UNIT/clos_cast_form.c6" 0 -1 1 'cast=6 42'; then
+    text_pin u_cast_form "$W/u_cast_form.99.c" \
+        '显式强转包住的字面量：强转不挡降形' \
+        'c = (int32_t (*)(int32_t))c6_fnp_0;'
+fi
+if value_case u_global_init "$UNIT/clos_global_init.c6" 0 -1 1 'glob=10'; then
+    text_pin u_global_init "$W/u_global_init.99.c" \
+        '文件作用域初始化器里的字面量（地址常量位点）' \
+        'int32_t (*gp)(int32_t) = c6_fnp_0;'
+fi
+if value_case u_designated "$UNIT/clos_designated.c6" 0 -1 1 'design=5 6'; then
+    text_pin u_designated "$W/u_designated.99.c" \
+        '设计符位点的字面量（.op= 与 .np= 两个位点各自降形）' \
+        '{ .op = c6_fnp_0, .np = c6_fnp_1 };'
+fi
+if value_case u_forms_mix "$UNIT/clos_forms_mix.c6" 0 -1 1 'mix=2 42 9 1 1 4 5'; then
+    text_pin u_forms_mix "$W/u_forms_mix.99.c" \
+        '四种位点同现一份程序（声明/就地调用/有原型实参/qsort）全走降形' \
+        'static int32_t c6_fnp_0(int32_t x)' 'static int32_t c6_fnp_3(const void *a, const void *b)' \
+        '!:c6_clos_new(sizeof'
+fi
+if value_case u_foreach_iter "$UNIT/foreach_iter.c6" 0 -1 1 'iter=6 3 3'; then
+    text_pin u_foreach_iter "$W/u_foreach_iter.99.c" \
+        '迭代器协议 foreach：值形态带 & 推进隐藏槽、指针形态直接推进原对象' \
+        'while (has(&c6it0))' 'while (has(c6it1))'
+fi
+
+# ---- 23. 批次 F-1：捕获族/签名不符族的**响亮失败**反证 ----
+# 口径：新后端对「字面量当普通函数指针用、但降不成普通函数」的形状必须
+# **rc=1 且不落盘**（宁可拒发，不许静默发错 ABI 的产物——那是阶段 F 最危险的一类）。
+# 与工单前提的实测偏差（必须记着，别当笔误抄回去）：工单说反证形状「native 能跑出
+# 值」——**只有签名不符族**（s12/s15/s20/s22/s5b 五族，native 静默跑出值、旧后端也
+# 照样发）成立；「捕获赋普通函数指针」本身**三个前端都拒**（c6c native 报
+# `use 'closure RET (parameters)'`），所以那几条断言 native rc=1 + 新后端 rc=1。
+neg_case() { # $1=标签 $2=源 $3=期望 c6c99 stderr 片段 $4=期望 native rc(0/1)
+    nc_label=$1; nc_src=$2; nc_pat=$3; nc_natrc=$4
+    rm -f "$W/$nc_label.neg.c"
+    "$C6C99" --emit-c99 --single-c -o "$W/$nc_label.neg.c" "$nc_src" \
+        >"$W/$nc_label.neg.o" 2>"$W/$nc_label.neg.e"
+    rc=$?
+    if [ "$rc" != 1 ]; then
+        bad "反证 $nc_label 应 rc=1" "rc=$rc $(head -1 "$W/$nc_label.neg.e")"
+        return
+    fi
+    if [ -e "$W/$nc_label.neg.c" ]; then
+        bad "反证 $nc_label rc=1 却落了产物" "$W/$nc_label.neg.c"
+        return
+    fi
+    if ! grep -qF "$nc_pat" "$W/$nc_label.neg.e"; then
+        bad "反证 $nc_label 诊断不含口径文案" "缺「$nc_pat」"
+        return
+    fi
+    "$C6C" -o "$W/bin/${nc_label}_negnat" "$nc_src" >"$W/$nc_label.nn.o" 2>"$W/$nc_label.nn.e"
+    nrc=$?
+    if [ "$nrc" != "$nc_natrc" ]; then
+        bad "反证 $nc_label native rc=$nrc 期望 $nc_natrc" "$(head -1 "$W/$nc_label.nn.e")"
+        return
+    fi
+    if [ "$nc_natrc" = 0 ]; then
+        "$W/bin/${nc_label}_negnat" >"$W/$nc_label.nn.out" 2>&1
+        ok "反证 $nc_label rc=1 不落盘（native 静默出值：$(head -1 "$W/$nc_label.nn.out")）"
+    else
+        ok "反证 $nc_label rc=1 不落盘（native 亦拒：$(head -1 "$W/$nc_label.nn.e")）"
+    fi
+}
+NC="closure assigned to plain function pointer (ABI not wired)"
+
+cat >"$W/neg_cap_local.c6" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int base = 5;
+    int (*f)(int) = int(int x) { return x + base; };
+    printf("a=%d\n", f(1));
+    return 0;
+}
+EOF
+neg_case neg_cap_local "$W/neg_cap_local.c6" "$NC" 1
+
+cat >"$W/neg_cap_two.c6" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int a = 1;
+    int b = 2;
+    int (*f1)(int) = int(int x) { return x + a; };
+    int (*f2)(int, int) = int(int x, int y) { return x * y + b; };
+    printf("t=%d %d %d\n", f1(10), f2(3, 4), f1(20) + f2(1, 1));
+    return 0;
+}
+EOF
+neg_case neg_cap_two "$W/neg_cap_two.c6" "$NC" 1
+
+cat >"$W/neg_cap_loop.c6" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int i = 0;
+    int sum = 0;
+    for (i = 0; i < 3; i++) {
+        int (*f)(int) = int(int x) { return x + i; };
+        sum = sum + f(1);
+    }
+    printf("l=%d\n", sum);
+    return 0;
+}
+EOF
+neg_case neg_cap_loop "$W/neg_cap_loop.c6" "$NC" 1
+
+cat >"$W/neg_cap_param.c6" <<'EOF'
+#include <stdio.h>
+static int mk(int seed)
+{
+    int (*f)(int) = int(int x) { return x * seed; };
+    return f(3);
+}
+int main(void) { printf("p=%d\n", mk(7)); return 0; }
+EOF
+neg_case neg_cap_param "$W/neg_cap_param.c6" "$NC" 1
+
+cat >"$W/neg_cap_accum.c6" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int acc = 0;
+    int (*f)(int) = int(int x) { acc = acc + x; return acc; };
+    printf("ac=%d\n", f(2));
+    return 0;
+}
+EOF
+neg_case neg_cap_accum "$W/neg_cap_accum.c6" "$NC" 1
+
+cat >"$W/neg_sig_wide.c6" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int (*f)(int, int) = int(int x) { return x; };
+    printf("w=%d\n", f(1, 2));
+    return 0;
+}
+EOF
+neg_case neg_sig_wide "$W/neg_sig_wide.c6" "$NC" 0
+
+cat >"$W/neg_nested_lit.c6" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int (*outer)(int) = int(int a) { int (*inner)(int) = int(int b) { return b + 1; }; return inner(a); };
+    printf("n=%d\n", outer(41));
+    return 0;
+}
+EOF
+neg_case neg_nested_lit "$W/neg_nested_lit.c6" "$NC" 0
+
+cat >"$W/neg_param_const.c6" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int (*f)(const int *) = int(int *p) { return *p; };
+    int v = 5;
+    printf("pc=%d\n", f(&v));
+    return 0;
+}
+EOF
+neg_case neg_param_const "$W/neg_param_const.c6" "$NC" 0
+
+cat >"$W/neg_target_const.c6" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int (*f)(int) = int(const int *p) { return *p; };
+    int v = 9;
+    printf("tc=%d\n", f(&v));
+    return 0;
+}
+EOF
+neg_case neg_target_const "$W/neg_target_const.c6" "$NC" 0
+
+cat >"$W/neg_braced_array.c6" <<'EOF'
+#include <stdio.h>
+int main(void)
+{
+    int (*table[2])(int) = { { int(int x) { return x - 1; } }, { int(int x) { return x - 2; } } };
+    printf("ba=%d %d\n", table[0](10), table[1](10));
+    return 0;
+}
+EOF
+neg_case neg_braced_array "$W/neg_braced_array.c6" "$NC" 0
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0

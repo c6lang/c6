@@ -1,0 +1,26 @@
+/* c6 单元回归（收编自 $TMPDIR/f1/shape/s16.c6，批次 F-1 形状合集）：一份程序里
+ * 同现四种取用位点——声明初始化 / **就地调用** / 有原型实参 / qsort 无原型实参。
+ * 守「一条通路修好、其它位点没跟着坏」（本会话血泪：dumper 只打 expr 骗过一次，
+ * 「止血覆盖 N 位点」漏了冗余花括号又是一次）。退出码 0 = 断言通过。 */
+#include <stdio.h>
+#include <stdlib.h>
+static int apply(int (*f)(int), int v)
+{
+    return f(v);
+}
+int main(void)
+{
+    int (*inc)(int) = int(int x) { return x + 1; };
+    int r1 = inc(1);
+    int r2 = int(int x) { return x * 2; }(21);
+    int r3 = apply(int(int x) { return x * 3; }, 3);
+    int v[5] = { 3, 1, 4, 1, 5 };
+    qsort(v, 5, sizeof v[0], int(const void *a, const void *b) {
+        int x = *(const int *)a;
+        int y = *(const int *)b;
+        return x < y ? -1 : x > y;
+    });
+    printf("mix=%d %d %d %d %d %d %d\n", r1, r2, r3, v[0], v[1], v[3], v[4]);
+    return (r1 == 2 && r2 == 42 && r3 == 9 && v[0] == 1 && v[1] == 1 &&
+            v[2] == 3 && v[3] == 4 && v[4] == 5) ? 0 : 1;
+}

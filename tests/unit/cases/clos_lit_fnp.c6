@@ -1,0 +1,12 @@
+/* c6 单元回归（F-1 形状①，收编自 $TMPDIR/covaudit/w/n_c_flat.c6）：
+ * 不捕获任何外层变量的 fn 字面量赋给普通函数指针——新后端必须降成普通 C 函数
+ * （产物里 `= c6_fnp_N;`，不许调 c6_clos_new 造闭包对象），旧后端/native 同值。
+ * 退出码 0 = 断言通过。 */
+#include <stdio.h>
+int main(void)
+{
+    int (*twice)(int) = int(int v) { return v * 2; };
+    int r = twice(21);
+    printf("fnp=%d\n", r);
+    return r == 42 ? 0 : 1;
+}

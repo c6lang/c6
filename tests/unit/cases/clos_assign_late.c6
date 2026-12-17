@@ -1,0 +1,12 @@
+/* c6 单元回归（收编自 $TMPDIR/f1/shape/s8.c6）：先 `= 0` 再**赋字面量**——
+ * 字面量出现在**赋值表达式**右侧（不是初始化位点），发射器要在语句位点起内部名。
+ * 退出码 0 = 断言通过。 */
+#include <stdio.h>
+int main(void)
+{
+    int (*f)(int) = 0;
+    f = int(int x) { return x * 5; };
+    int r = f(3);
+    printf("late=%d\n", r);
+    return r == 15 ? 0 : 1;
+}
