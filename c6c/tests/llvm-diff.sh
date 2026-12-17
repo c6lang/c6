@@ -56,7 +56,7 @@ for f in "$CORPUS"/*.c; do
         skip=$((skip + 1))
         continue
     fi
-    if [ -f "$CORPUS/native-only.txt" ] && grep -qx "$name" "$CORPUS/native-only.txt"; then
+    if [ -f "$CORPUS/native-only-llvm.txt" ] && grep -qx "$name" "$CORPUS/native-only-llvm.txt"; then
         continue
     fi
     # 仅编译用例（`/* compile-only */`，通常还没有 main）跑不了"比标准输出+退出码"

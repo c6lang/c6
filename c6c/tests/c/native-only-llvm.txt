@@ -1,0 +1,8 @@
+# LLVM 后端不支持这些 GNU 内联汇编操作数形式（monitor 实测：5 条全部编译链失败）。
+# C99 侧（AST 后端）已真发 asm 并三向对拍通过 ⇒ C99 侧豁免已删（见 `native-only.txt`），
+# 这张表只给 `llvm-diff.sh` 用。
+btc_bitops
+cmpxchg16b
+mmio_readasm
+xadd_btsimm
+xchg_matching

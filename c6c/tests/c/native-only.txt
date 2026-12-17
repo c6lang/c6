@@ -1,13 +1,8 @@
-# 只有 native 后端能跑的用例（一行一个用例名，不含 .c 后缀）。
-# tests/c99-diff.sh 与 tests/llvm-diff.sh 用 `grep -qx` 精确匹配，注释行不会命中。
-#
-# 内核线新增的 native 内联汇编用例（main 上没有）：文本后端（asmout）还没实现
-# 这些操作数形式——"m" 内存输入、"0" 数字匹配约束、固定寄存器（a/d/b/c）、
-# @cc 条件码输出、立即数 bts/btr/btc——整段用户 asm 被丢弃，C99/LLVM 版跑出来
-# 与 native 输出不一致。native 覆盖仍由 tests/run.sh（ctest-c6c）保证。
-# 文本后端补齐这些操作数形式后，删掉下面这 5 行。
-btc_bitops
-cmpxchg16b
-mmio_readasm
-xadd_btsimm
-xchg_matching
+# 当前无 native-only 豁免（批 0 换锚取证，基线 `96ff4fa`）。
+# 原 5 条内核内联汇编用例已做三向对拍：native / `c6c --emit-c-ast --c99-runtime=inline` /
+# `c6c99 --emit-c99 --single-c --c99-runtime=inline`，三条路径均构建成功、运行 rc=0，
+# stdout 三向逐字节一致；进程内与独立 c6c99 的 C 产物逐字节一致。
+# 新 AST 后端保留用户 asm 原文，`"m"` 内存操作数、`"0"` 数字匹配、固定寄存器、
+# `@cc` 条件码输出及立即数 bts/btr/btc 由宿主 cc 处理。
+# **LLVM 后端仍不支持这些形式**（monitor 实测 5 条全编译链失败）⇒ LLVM 侧豁免见 `native-only-llvm.txt`。
+# 后续新增豁免必须附三向实测，不得用旧账豁免 native 能过而新后端不能过的真实缺口。
