@@ -220,7 +220,9 @@
 - `c99-perf.sh`/`c99perf.py` 迁移 single 与真正 per-file 两种模式，**12/12 bench 与阈值不放宽**；perf 虽不在默认 8 条 CTest 中，仍必须实测。
 - `emit-backend.inc` 的 ast 腿继续是 `$C6C --emit-c --single-c`，不得借迁移改尺子口径。
 
-### 6c：转交、构建、安装拆除
+### 6c：转交、构建、安装拆除（**已完成 `0686515`**）
+
+独立验收通过并已合并：默认构建不再生成或注册 `c6c99`，`--emit-c99` 按未知选项 rc2；cli/ext/import **136/61/38**，inproc **130 成功 + 2 指定失败 + 4 路由 + 20 golden 坐标**，unit **87/0/0**、AST **112/0/1**、LLVM **107/0**、out-flag **25/0**、test-flag **26/0**、perf **12/12**、ON 主门禁 **8/8**、daily **5/5**。OFF 回归另为 **100/100**（主门禁 8 + 92 回归），两种注册口径不得混报。安装与 TGZ/DEB/RPM 均精确为 `c6/c6c/stdub` 三名字、两产物，c6==c6c；临时多装 c6c99 的 manifest 反例仍 rc1 并点名。fixpoint **4,802,960**。
 
 - 删 `main.c6` 的 `--emit-c99` help、`c6c_run_c99()` 与 argv 派发；保留 `C6C_SELF_DIR`、`C6C_ARGV0`、stdub/native 共用 fork/exec 设施。
 - 删 `C6CCheck.cmake` 的 c6c99 target 与 4 个 DEPENDS，保留 c99cli/ext/import/perf target 名及聚合关系；删 cli §8 的 **3 条**转交断言与 inproc 的转交钉。
