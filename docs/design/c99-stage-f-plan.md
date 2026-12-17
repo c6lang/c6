@@ -190,7 +190,9 @@ sub-037 的双树复核里）；`c99perf` PASS（`size_ratio ≤4.03`、`run_rat
 **`-L c6c -LE perf` 的条数随 configure 变，别把两种报数当矛盾**（2026-12-16 sub-047 预演实测）：
 monitor 自己那棵（`-DC6_ENABLE_TCC=ON` + Ninja，cache 2026-12-15 23:14）注册 **7 条**，
 `-N` 复核 `Total Tests: 7`（全量 134 条）；而 CI 形态那棵（`-DC6_ENABLE_TCC=OFF` +
-**Unix Makefiles** + gcc）是 **99 条** = 7 门禁 + 92 条 `c6c-regression/*`
+**Unix Makefiles** + gcc）是 **100 条** = 8 门禁 + 92 条 `c6c-regression/*`
+（⚠ 这条数字在 `e730ed4` 把 `c6c-c99import` 注册进 `-L c6c` 之后从 99 变 **100**；
+本文件早先写的 99 与「7 门禁」都是那时的口径。`regression-c6c.list` 生效行我实测 **92**）
 （`cmake/C6Testing.cmake:232-257` 的 `elseif(BUILD_TESTING)` 分支把
 `c6c/tests/regression-c6c.list` 也打上了 `c6c` 标签）。两边都是全绿，
 但**账面必须同时写条数与 configure**，否则「7/7」和「99/99」看起来像互相打脸。
@@ -275,8 +277,9 @@ lex **62,452** / ast **10,736** / pp **9,533** / parse **5,988** 行——B1 四
 - **stage0 文案是唯一的辨版凭据**：我这棵打出
   `c6c: 用 /usr/bin/cc 编出自举编译器 (c6c/build/c6c，stage0 = 宿主 CC)` ⇒ 确为 OFF 形态。
   （`nm -u | grep libtcc`、`ldd | grep tcc` 在两棵树上都是 0，**没有区分力**。）
-- **`-L c6c -LE perf` 的条数在两种形态下不同，且都对**：开发树（ON + Ninja）注册 **7 条**，
-  CI 形态（OFF + Makefiles + gcc）注册 **99 条** = 7 条门禁 + 92 条 `c6c-regression/*`
+- **`-L c6c -LE perf` 的条数在两种形态下不同，且都对**：开发树（ON + Ninja）注册 **8 条**
+  （`e730ed4` 注册 `c6c-c99import` 后从 7 变 8），
+  CI 形态（OFF + Makefiles + gcc）注册 **100 条** = 8 条门禁 + 92 条 `c6c-regression/*`
   （分叉在 `cmake/C6Testing.cmake:232-257` 的 `elseif(BUILD_TESTING)` 分支）。
   sub-070 实测 **99/99 通过（944.93s）**；我自己那棵跑完 952.10s 后
   `Testing/Temporary/` 里**没有 `LastTestsFailed.log`**（ctest 只在存在失败时才写这个文件），
@@ -310,8 +313,14 @@ lex **62,452** / ast **10,736** / pp **9,533** / parse **5,988** 行——B1 四
 | `c6c.lock` 不是连带负担 | CI 里 `c6c lock` / `--locked` **0 命中**；锁本身在 `be68a8b` 上就已陈旧（31 条 vs 实际闭包 61 条），**别把它混进这批**（重生成会把工程外的 `../std/analysis/*.c6` 写进锁，那是独立卫生决策） |
 
 子批切分（每批都能单独验证、都不改默认行为）：
-**B-a 纯桥** ~150–200 行 → **B-b 进程内脚手架** `--emit-c-dump` ~450 行 →
-**import 批**（见 §3）~193 行 → **B-c CLI 语义补齐** ~300–500 行 → **B-d 切默认** ~100 行 + 记分板复核。
+**B-a 纯桥** ~150–200 行（**已完成 `b6bab11`**）→ **B-b 进程内脚手架** `--emit-c-dump` ~450 行 →
+**import 批**（见 §3，**已完成 `8360b33`**）→ **⚠ 切默认的工量估计此前写作「~100 行」，已被 sub-083 取证推翻**：
+`--emit-c` 换宿主在 CLI 层确实只有一行（`main.c6:1122` 是 `c99_set_mode()` 全仓唯一调用点），
+但**发射器进了进程 ≠ 驱动进了进程**——`c6c/src/stdemitc.c6` 现在只有 290 行，
+`grep fopen|c6rt|mkdir|MAX_IMP` 除一处读文件外**零命中**，而 import 闭包、`write_file`、`c6rt` 落盘、
+`mkdir_p`、输出布局、六个旗子**全留在 `examples/c6c99.c6`（1824 行）里**。
+⇒ 真实批次切分、13 处 `EM_C99` 消费者的去留、两张豁免表怎么换锚、七条自证循环风险，
+**全部以 `docs/design/c99-switch-surface.md` 为准**（含 U1–U8 拍板与批 0–7 的 ⛓ 同批约束）。
 
 #### 2) ⚠ 真盲区：**我们的尺子一条都照不到 import**
 

@@ -68,7 +68,7 @@
 ### 1.4 门禁规模复核（与并行会话给的数字对齐）
 
 我这棵树按默认 `C6_ENABLE_TCC=OFF` 配置（`cmake -S . -B build -DC6_ENABLE_TCC=OFF`），标签规模是：
-`-L c6c` 99 条（`c6c-build`/`lint`/`check-all`/`tests2`/`tests1`/`wasmcheck`/`pm` 7 条 + `c6c-regression/*` 92 条）、`-L perf` 2 条（`c6c-bench`、`c6c-c99perf`）、`-L regression` 93 条、`-L aux` 1 条、`-L daily` **0 条**。
+`-L c6c` **100 条**（`c6c-build`/`lint`/`check-all`/`tests2`/`tests1`/`wasmcheck`/`c99import`/`pm` 8 条 + `c6c-regression/*` 92 条）、`-L perf` 2 条（`c6c-bench`、`c6c-c99perf`）、`-L regression` 93 条、`-L aux` 1 条、`-L daily` **0 条**。
 并行会话给的「daily 5 条 / regression 114 条 / aux 4 条」是 **`C6_ENABLE_TCC=ON`** 才有的数（daily 五条见 `C6Testing.cmake:142-163`，只在 `if(BUILD_TESTING AND C6_ENABLE_TCC)` 分支里注册，`C6Testing.cmake:136`）。两套数都对，别互相否掉；写文档时统一注明「tcc 开/关」。
 
 ## 2. 五条消费脚本：现在断言什么、怎么改
@@ -286,6 +286,15 @@
 
 ### 6.4b 移除面复核（2026-12-16，基线 `f11e606`；上面 §6.4 的行号是早期基线，以本节为准）
 
+> ⚠ **计数已再次刷新，排工请用新数**（sub-083 取证 + 我 `git grep -c` 复核，基线 `b6bab11`）：
+> `c6c99` **371 hits / 47 files**（本节早先记 316/40）、`--emit-c99` **162/25**（旧 155/23）、
+> `C6C99` **93/11**、`C6_C99` **29/9** 未变。增量主要来自 `b6bab11` 新建的 `c6c/src/stdemitc.c6`
+> 与 `docs/design/c99-*.md`，另有 **14 hits / 3 files 是被跟踪的垃圾**
+> （`build.log`、`build3.log`、`c6c/bench/__pycache__/c99perf.cpython-312.pyc`，`git ls-files` 已确认）
+> ⇒ **拆除批不许拿「全仓 0 命中」当判据**，那三个文件归收尾批出仓。
+> 完整施工图（含 U1–U8 拍板、批 0–7 的 ⛓ 同批约束、七条自证循环风险）见
+> **`docs/design/c99-switch-surface.md`**。
+
 sub-069 只读盘点 + **我逐条在自己树上复验**（每条给命令）：
 
 | 结论 | 我的复验命令与结果 |
@@ -433,7 +442,7 @@ sub-069 只读盘点 + **我逐条在自己树上复验**（每条给命令）�
    否则线上一旦有用户程序落到未支持分支，没人知道是哪一行。**完成标准三条**：
    `em_todo` 带 `file:line:col`、CLI 逐条打印、**零处 `self->line`/硬 0**。
    这条是硬门槛（排期见 `c99-emitc-parity.md` 的批次 N1），成本最低、收益最大，
-   且对 99 条绿条产物**零风险**——TODO 只写在失败路径的缓冲里。
+   且对 100 条绿条产物**零风险**——TODO 只写在失败路径的缓冲里。
 3. **c6 扩展的未支持清单要显式化**：把 `docs/reference/c99-backend.md:219-224` 的「仍未支持」搬进 `c6c/tests/c99-out-of-scope.txt` 同格式的清单，让「不支持」是**登记过的**，不是测试红的。
 4. **`__thread`/内联汇编/`async` 这笔账要重算——原文有两条记错了（2026-12-15 我在合入树上复验）**：
    - **`async` 更正（两层）**：原写「`--emit-c` 遇到 async body 直接 rc=1」是**错的**——
