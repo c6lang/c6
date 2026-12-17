@@ -16,7 +16,7 @@ add_custom_target(fast
   DEPENDS lint unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
           objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext c99import ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
           embedcheck pkgcheck tests2-check tests1-check ctutest c99suite ${C6C_LLVM_TARGETS}
-  COMMENT "c6c: fast（快速门禁 ≈40 s，含外部语料 c99suite / 上游 tests1·tests2 / native 内联汇编机器码 / wasm32 直出 / c6c99 import 闭包 / tests/unit 单元测试（含 bf16 三后端））")
+  COMMENT "c6c: fast（快速门禁 ≈40 s，含外部语料 c99suite / 上游 tests1·tests2 / native 内联汇编机器码 / wasm32 直出 / public C99 import 闭包 / tests/unit 单元测试（含 bf16 三后端））")
 
 add_custom_target(check-all-c6c
   DEPENDS unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
@@ -74,7 +74,7 @@ if(BUILD_TESTING)
   set_tests_properties(c6c-wasmcheck PROPERTIES LABELS "c6c" TIMEOUT 600
                        RESOURCE_LOCK "c6c-builddir")
 
-  # c6c99 import 闭包真语料门：unknown type name 必须归零，且残余 error 集与
+  # public C99 import 闭包真语料门：unknown type name 必须归零，且残余 error 集与
   # 各依赖模块单独发射时逐条相同。与 c99ext / c99cli 共用 c6c/build/ 的产物
   # 路径，必须挂同一把 RESOURCE_LOCK，否则并发跑就是假绿/假红。
   add_test(NAME c6c-c99import
@@ -103,7 +103,7 @@ if(BUILD_TESTING)
                    --target bench-c6c)
   set_tests_properties(c6c-bench PROPERTIES LABELS "perf" TIMEOUT 1800)
 
-  # 新 C99 后端性能门禁（c6c99 缺失时脚本报错退出 2，用例为红而不是静默跳过）。
+  # public 进程内 C99 后端性能门禁（c6c 缺失时脚本报错退出 2，不静默跳过）。
   add_test(NAME c6c-c99perf
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target c99perf)

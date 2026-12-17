@@ -66,16 +66,16 @@ done
 # --- 1b. bin/ 精确集合：权威清单下放到这里 ---
 # want 必须与 cmake/C6Install.cmake 顶部的 C6_INSTALLED_BINS 同批改（那边是
 # 唯一权威，本脚本只是把它下放成一条更近的断言）。本脚本跑在
-# -DC6_ENABLE_TCC=OFF 上：bin/ 只有这 4 条，没有 tcc 软链（tcc 只属于 tcc flavour）。
+# -DC6_ENABLE_TCC=OFF 上：bin/ 只有这 3 条，没有 tcc 软链（tcc 只属于 tcc flavour）。
 # 少装、多装、改名都在这一条红，不用等 check-install 的 DESTDIR 那条路。
-want="c6 c6c c6c99 stdub "
+want="c6 c6c stdub "
 got=""
 for f in "$PREFIX"/bin/*; do
     { [ -e "$f" ] || [ -L "$f" ]; } || continue
     got="$got$(basename "$f") "
 done
 if [ "$got" = "$want" ]; then
-    ok "bin/ 集合与权威清单一致（c6 c6c c6c99 stdub，无 tcc 软链）"
+    ok "bin/ 集合与权威清单一致（c6 c6c stdub，无 tcc 软链）"
 else
     bad "bin/ 集合与权威清单不一致" "want '$want' got '$got'"
 fi

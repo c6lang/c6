@@ -202,7 +202,7 @@ string(APPEND CPACK_RPM_SPEC_MORE_DEFINE
 # configure 时烘焙成 build/c6-installed-bin-manifest.cmake）。这里挂的是 CPack
 # 的 CPACK_PRE_BUILD_SCRIPTS 钩子：文件已装进 CPACK_TEMPORARY_DIRECTORY、包还
 # 没生成时执行，DEB / RPM / TGZ 三种生成器都走这条路。于是「删掉一行
-# install(PROGRAMS .../c6c99) 而没改清单」不再只是 check-install 红，而是连
+# install(PROGRAMS .../stdub) 而没改清单」不再只是 check-install 红，而是连
 # 打包作业一起红 —— CI 的 package 作业原本只对 tar -tzf 的输出做
 # grep -q 'usr/bin/c6c' 子串匹配，删东西是抓不住的。
 #

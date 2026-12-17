@@ -8,24 +8,22 @@
 # 暂存树里 bin/ 的**实际文件集合**与它做精确集合相等比对，多一条、少一条、
 # 名字打错都报错（报错点名缺谁/多谁）。所以：
 #   * 增删任何 install(PROGRAMS ... DESTINATION "${C6_BINDIR_REL}") 都必须
-#     同批改这张表 —— 反过来，删掉 install() 里的一行而不改表（例如将来删
-#     独立程序 c6c99），check-install 会以「缺 c6c99 / 清单不符」变红，
+#     同批改这张表 —— 反过来，删掉 install() 里的一行而不改表（例如删独立
+#     程序 stdub），check-install 会以「缺 stdub / 清单不符」变红，
 #     不再是「正向 grep 子串还在」的静默通过。
 #   * 表按 config 分支写死，条件与 install() 一一对应但**独立**于它们。
 #
-# 当前默认构建（C6_ENABLE_TCC=OFF，仓库缺省）实测 bin/ 是 4 条：
-#   c6  c6c  c6c99  stdub
+# 当前默认构建（C6_ENABLE_TCC=OFF，仓库缺省）实测 bin/ 是 3 条：
+#   c6  c6c  stdub
 # 其中 c6 与 c6c 是**同一个二进制** c6c/build/c6c 的两次 RENAME（下面两个
-# install(PROGRAMS ... RENAME)），清单按名字数 4 条、按产物数 3 件 —— 别把
+# install(PROGRAMS ... RENAME)），清单按名字数 3 条、按产物数 2 件 —— 别把
 # 它数成两个产物；这层「同一件产物」关系由 C6_INSTALLED_BIN_DUPES 钉死，
 # check-install 会逐字节比对这一对。
 #
 # 条目去处在哪装：
 #   bin/c6 / bin/c6c      本文件 §1 的两个 install(PROGRAMS ... RENAME)；
-#   bin/stdub / bin/c6c99 cmake/C6CInstall.cmake 的 if(_c6c_installed) 块
-#                         （stdub 是 c6c --ub 的
-#                         转交目标，c6c99 是 --emit-c99 的转交目标，都按
-#                         argv[0] 同目录找）；
+#   bin/stdub            cmake/C6CInstall.cmake 的 if(_c6c_installed) 块
+#                         （c6c --ub 的转交目标，按 argv[0] 同目录找）；
 #   bin/tcc               本文件尾部的 install(SCRIPT c6-post-install.cmake)
 #                         兼容软链，只属于 tcc flavour；
 #   bin/<triple>-tcc      --enable-cross 的交叉编译器（构建期产物，安装期
@@ -36,11 +34,11 @@ set(C6_INSTALLED_BINS "")
 # bin/c6：两种 flavour 都装（c6c-only flavour 是 c6c 的 RENAME，tcc flavour
 # 是 tcc 编的 c6），所以无条件一条。
 list(APPEND C6_INSTALLED_BINS "c6${C6_TCC_EXESUF}")
-# bin/c6c + 两个独立程序：跟「装 c6c」同一把开关（与 C6CInstall.cmake 的
+# bin/c6c + 独立程序 stdub：跟「装 c6c」同一把开关（与 C6CInstall.cmake 的
 # _c6c_installed 同一个条件）。C6_INSTALL_C6C=OFF 且有 tcc 时这条不进清单，
 # 反向断言（装了才算错）在 check-install 脚本里已有。
 if(C6_INSTALL_C6C OR NOT C6_ENABLE_TCC)
-  list(APPEND C6_INSTALLED_BINS "c6c${C6_TCC_EXESUF}" "stdub" "c6c99")
+  list(APPEND C6_INSTALLED_BINS "c6c${C6_TCC_EXESUF}" "stdub")
 endif()
 # 同一个二进制装出的多个名字（RENAME 对）：check-install 逐字节比对，防止
 # 有人把「c6 是 c6c 的别名」改掉而不动注释。
