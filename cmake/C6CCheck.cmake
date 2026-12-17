@@ -356,6 +356,15 @@ c6c_target(c99ext ENV C6C=${C6C_BIN} C6C99=${C6C_C99} CC=${CMAKE_C_COMPILER}
   COMMAND ./tests/c99-ext.sh
   COMMENT "c6c: c99ext（c6c99 切片/foreach/方法 + c6rt 共享/内联三向差分回归）")
 
+# 真语料 import 闭包门禁（批次 L0-import 的第 3 门）：c6c99 --emit-c99 --single-c
+# 只列根模块时，必须沿 import 递归补齐闭包——判据是「unknown type name 为 0」
+# 加上「残余 error 集 == 各依赖模块单独发射的残余集」（import 的账单独算，
+# 不把被依赖模块自身的缺陷混进来）。c99import 进 fast / check-all-c6c。
+c6c_target(c99import ENV C6C=${C6C_BIN} C6C99=${C6C_C99} CC=${CMAKE_C_COMPILER}
+  DEPENDS c6c99
+  COMMAND ./tests/c99-import.sh
+  COMMENT "c6c: c99import（c6c99 import 闭包：unknown type name 归零 + 残余 error 集不增不减）")
+
 # 新 C99 后端（c6 -> AST -> 可读 C99）性能门禁：语料在 c6c/bench/c99/，
 # 阈值在 c6c/bench/c99-thresholds.json。c6c99 已由上面的 target 编出，
 # 这里显式挂 DEPENDS c6c99；c99perf 只进 check-all-perf / CTest perf。
