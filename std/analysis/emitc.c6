@@ -413,6 +413,9 @@ struct EmitC {
     AstType syn_tof[EMITC_MAX_TYPEOF];
     int n_syn_tof;
     int tof_depth;                /* 递归 typeof 的深度闸 */
+    AstType syn_enum_int;         /* 限定枚举成员 E.X 的整数值类型 */
+    AstType syn_bf16_float;       /* bf16 读值的 f32 类型 */
+    int need_bf16;                /* 本 TU 用到 bf16 存储/转换 */
     EmClosLit fl[EMITC_MAX_FNLIT];
     int n_fl;
     int need_closure;
@@ -2088,6 +2091,40 @@ static AstType *em_struct_field_type(EmitC *self, AstType *t, Str name, int *is_
     return 0;
 }
 
+/* `Enum.ITEM` / `typedef_enum.ITEM`：这不是结构体成员访问，而是枚举常量。
+ * AST 把两种写法都保留成 AE_MEMBER；类型推断与 C 发射必须一起认出它，
+ * 否则 f-string 得不到类型，产物还会留下非法的 `E.ITEM`。 */
+static int em_is_bf16_type(EmitC *self, AstType *t)
+{
+    t = em_resolve_td(self, t);
+    return t && ((t->kind == AT_FLOAT && t->bits == 16)
+                 || (t->kind == AT_NAMED && em_str_is(t->name, "bf16")));
+}
+
+static int em_enum_qual_member(EmitC *self, AstExpr *e)
+{
+    AstDecl *d = 0;
+    AstType *t = 0;
+    AstEnumItem *it = 0;
+
+    if (!self || !e || e->kind != AE_MEMBER || e->op == AST_OP_ARROW
+        || !e->a || e->a->kind != AE_IDENT)
+        return 0;
+    d = em_struct_find(self, e->a->name);
+    if (d && d->kind == AD_ENUM) {
+        for (it = d->items; it; it = it->next)
+            if (em_str_eq(it->name, e->name))
+                return 1;
+    }
+    t = em_typedef_find(self, e->a->name);
+    if (t && t->kind == AT_ENUM) {
+        for (it = t->items; it; it = it->next)
+            if (em_str_eq(it->name, e->name))
+                return 1;
+    }
+    return 0;
+}
+
 static int em_is_top_func_name(EmitC *self, Str name)
 {
     int i = 0;
@@ -2103,12 +2140,37 @@ static int em_is_top_func_name(EmitC *self, Str name)
 static AstType *em_expr_type(EmitC *self, AstExpr *e)
 {
     AstType *t = 0;
-    AstType *x = 0;
 
     if (!self || !e)
         return 0;
     if (e->kind == AE_CAST || e->kind == AE_COMPOUND_LIT)
         return e->type;
+    if (e->kind == AE_BINARY) {
+        t = em_expr_type(self, e->a);
+        if (em_is_bf16_type(self, t))
+            return &self->syn_bf16_float;
+        if (t)
+            return t;
+        t = em_expr_type(self, e->b);
+        if (em_is_bf16_type(self, t))
+            return &self->syn_bf16_float;
+        return t;
+    }
+    if (e->kind == AE_UNARY) {
+        if (em_str_is(e->name, "@"))
+            return em_expr_type(self, e->a);
+        t = em_expr_type(self, e->a);
+        if (t && t->kind == AT_PTR
+            && (e->op == AST_OP_DEREF || e->op == 0))
+            return t->elem;
+        if (e->op == AST_OP_NOT)
+            return 0;
+        if (e->op != AST_OP_ADDR && e->op != AST_OP_DEREF
+            && e->op != AST_OP_INC && e->op != AST_OP_DEC
+            && em_is_bf16_type(self, t))
+            return &self->syn_bf16_float;
+        return t;
+    }
     if (e->kind == AE_TUPLE_LIT)
         return e->type;
     if (e->kind == AE_IDENT)
@@ -2116,6 +2178,8 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
     if (e->kind == AE_MEMBER) {
         int is_ptr = 0;
 
+        if (em_enum_qual_member(self, e))
+            return &self->syn_enum_int;
         t = em_expr_type(self, e->a);
         if (t && t->kind == AT_TUPLE) {
             Str nm = e->name;
@@ -2167,6 +2231,13 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
                 AstDecl *mb = em_iface_member_find(ifc, e->a->name);
                 return mb ? mb->type : 0;
             }
+            /* `obj.fp(...)`：先推字段本身，再解函数指针的返回类型。
+             * 这里不能查全局短名 fp；同名字段在不同结构体里可有不同类型。 */
+            rt = em_resolve_td(self, em_expr_type(self, e->a));
+            if (rt && rt->kind == AT_PTR)
+                rt = em_resolve_td(self, rt->elem);
+            if (rt && (rt->kind == AT_FUNC || rt->kind == AT_CLOSURE))
+                return rt->ret;
             return em_name_lookup(self, e->a->name);
         }
         if (e->a && e->a->kind == AE_IDENT) {
@@ -2205,22 +2276,6 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
         if (em_generic_pick(self, e, &sel) != EM_GOK || !sel)
             return 0;
         return em_expr_type(self, sel);
-    }
-    if (e->kind == AE_BINARY) {
-        t = em_expr_type(self, e->a);
-        if (t)
-            return t;
-        return em_expr_type(self, e->b);
-    }
-    if (e->kind == AE_UNARY) {
-        if (em_str_is(e->name, "@")) {
-            x = em_expr_type(self, e->a);
-            return x;
-        }
-        t = em_expr_type(self, e->a);
-        if (t && t->kind == AT_PTR && (e->op == AST_OP_DEREF || e->op == 0))
-            return t->elem;
-        return t;
     }
     if (e->kind == AE_TRY || e->kind == AE_CATCH)
         return em_expr_type(self, e->a);
@@ -3083,6 +3138,9 @@ static void em_scan_type(EmitC *self, AstType *t)
 {
     if (!self || !t)
         return;
+    if ((t->kind == AT_FLOAT && t->bits == 16)
+        || (t->kind == AT_NAMED && em_str_is(t->name, "bf16")))
+        self->need_bf16 = 1;
     if (t->kind == AT_NAMED) {
         AstType *st = em_gparam_subst(self, t);
 
@@ -4420,6 +4478,8 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
 static void em_type_decl(EmitC *self, AstType *t, Str name);
 static void em_type_name(EmitC *self, AstType *t);
 static void em_expr(EmitC *self, AstExpr *e);
+static void em_expr_inner(EmitC *self, AstExpr *e);
+static void em_bf16_init(EmitC *self, AstExpr *e, AstType *t, int runtime);
 static void em_stmt(EmitC *self, AstStmt *s);
 static void em_top_decl(EmitC *self, AstDecl *d);
 static int em_has_try(AstExpr *e);
@@ -5870,6 +5930,12 @@ static void em_return_value(EmitC *self, AstType *ret, AstExpr *e)
         em_expr(self, e);
         return;
     }
+    if (em_is_bf16_type(self, ret)) {
+        em_str(self, "c6_bf16_store(&(uint16_t){ 0 }, ");
+        em_expr(self, e);
+        em_ch(self, ')');
+        return;
+    }
     if (ret) {
         ifc = em_iface_of_type(self, ret);
         if (ifc && em_iface_needed(self, ifc, e)) {
@@ -5914,7 +5980,7 @@ static void em_float_type(EmitC *self, AstType *t)
         return;
     }
     if (t->bits == 16) {
-        /* bf16：MVP 只占 2 字节存储位，不做 RNE 运算 helper */
+        /* bf16：2 字节存储；表达式读写由 c6_bf16_load/store 降级。 */
         em_str(self, "uint16_t");
         return;
     }
@@ -6232,6 +6298,12 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
 
         if (st && st != t) {
             em_type_decl(self, st, name);
+            return;
+        }
+        if (em_is_bf16_type(self, t)) {
+            em_quals(self, t->flags);
+            em_str(self, "uint16_t");
+            em_name_tail(self, name);
             return;
         }
     }
@@ -6910,6 +6982,12 @@ static void em_fnlit_unprototyped_args(EmitC *self, AstExpr *cf, AstExpr *args)
 
 static void em_call_arg(EmitC *self, AstExpr *arg, AstParam *param)
 {
+    if (em_is_bf16_type(self, param ? param->type : 0)) {
+        em_str(self, "c6_bf16_store(&(uint16_t){ 0 }, ");
+        em_expr(self, arg);
+        em_ch(self, ')');
+        return;
+    }
     if (param && param->type) {
         AstDecl *ifc = em_iface_of_type(self, param->type);
 
@@ -7494,7 +7572,217 @@ static void em_fstring_emit(EmitC *self, AstExpr *e, const char *endfn)
     em_ch(self, ')');
 }
 
+static int em_bf16_rvalue(EmitC *self, AstExpr *e)
+{
+    if (!e || !em_is_bf16_type(self, em_expr_type(self, e)))
+        return 0;
+    return (e->kind == AE_IDENT && !em_is_top_func_name(self, e->name))
+        || e->kind == AE_MEMBER || e->kind == AE_INDEX
+        || e->kind == AE_CALL || e->kind == AE_CAST || e->kind == AE_ASSIGN
+        || e->kind == AE_TRY || e->kind == AE_CATCH
+        || (e->kind == AE_UNARY && e->op == AST_OP_DEREF);
+}
+
+static int em_bf16_const(EmitC *self, AstExpr *e, f64 *out)
+{
+    f64 a = 0.0;
+    f64 b = 0.0;
+
+    if (!self || !e || !out)
+        return 0;
+    switch (e->kind) {
+    case AE_FLOAT:
+        *out = e->fval;
+        if (e->text.s.len > 0 && e->text.s.data) {
+            char lit[96] = { 0 };
+            int n = e->text.s.len < 95 ? e->text.s.len : 95;
+            int i = 0;
+            int j = 0;
+            int end = 0;
+            f64 ip = 0.0;
+            f64 frac = 0.1;
+            int neg = 0;
+
+            for (i = 0; i < n; i++) {
+                char c = e->text.s.data[i];
+                if (c == 'f' || c == 'F' || c == 'l' || c == 'L')
+                    break;
+                lit[i] = c;
+            }
+            lit[i] = 0;
+            n = i;
+            if (n > 0 && lit[0] == '-') {
+                neg = 1;
+                i = 1;
+            } else {
+                i = lit[0] == '+' ? 1 : 0;
+            }
+            for (; i < n && lit[i] >= '0' && lit[i] <= '9'; i++)
+                ip = ip * 10.0 + (f64)(lit[i] - '0');
+            if (i < n && lit[i] == '.') {
+                i++;
+                for (; i < n && lit[i] >= '0' && lit[i] <= '9'; i++) {
+                    ip += (f64)(lit[i] - '0') * frac;
+                    frac *= 0.1;
+                }
+            }
+            end = i;
+            if (end < n && (lit[end] == 'e' || lit[end] == 'E')) {
+                int exp = 0;
+                int eneg = 0;
+                i++;
+                if (i < n && (lit[i] == '-' || lit[i] == '+')) {
+                    eneg = lit[i] == '-';
+                    i++;
+                }
+                for (; i < n && lit[i] >= '0' && lit[i] <= '9'; i++)
+                    exp = exp * 10 + (lit[i] - '0');
+                while (exp-- > 0)
+                    ip = eneg ? ip / 10.0 : ip * 10.0;
+            }
+            *out = neg ? -ip : ip;
+        }
+        return 1;
+    case AE_INT:
+    case AE_CHAR:
+    case AE_BOOL:
+        *out = (e->flags & AST_TF_UNSIGNED) ? (f64)(u64)e->ival : (f64)e->ival;
+        return 1;
+    case AE_CAST:
+        return em_bf16_const(self, e->a, out);
+    case AE_UNARY:
+        if (!em_bf16_const(self, e->a, &a))
+            return 0;
+        if (e->op == AST_OP_NEG) a = -a;
+        else if (e->op == AST_OP_NOT) a = !a;
+        else if (e->op != AST_OP_POS) return 0;
+        *out = a;
+        return 1;
+    case AE_BINARY:
+        if (!em_bf16_const(self, e->a, &a) || !em_bf16_const(self, e->b, &b))
+            return 0;
+        if (e->op == AST_OP_ADD) *out = a + b;
+        else if (e->op == AST_OP_SUB) *out = a - b;
+        else if (e->op == AST_OP_MUL) *out = a * b;
+        else if (e->op == AST_OP_DIV && b != 0.0) *out = a / b;
+        else return 0;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void em_bf16_const_init(EmitC *self, AstExpr *e)
+{
+    union { float f; u32 u; } v = { 0 };
+    f64 d = 0.0;
+    u32 u = 0;
+
+    if (!em_bf16_const(self, e, &d)) {
+        em_todo(self, "bf16 non-constant static initializer", e ? e->line : 0,
+                e ? e->col : 0);
+        em_str(self, "0");
+        return;
+    }
+    v.f = (float)d;
+    u = v.u;
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu))
+        u = ((u >> 16) | 0x40u) & 0xFFFFu;
+    else
+        u = ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16) & 0xFFFFu;
+    em_u64(self, u);
+}
+
+static int em_type_has_bf16(EmitC *self, AstType *t, int depth)
+{
+    AstField *f = 0;
+    AstDecl *d = 0;
+
+    if (depth > 16)
+        return 0;
+    t = em_resolve_td(self, t);
+    if (!t)
+        return 0;
+    if (em_is_bf16_type(self, t))
+        return 1;
+    if (t->kind == AT_ARRAY || t->kind == AT_PTR)
+        return em_type_has_bf16(self, t->elem, depth + 1);
+    if (t->kind == AT_NAMED)
+        d = em_struct_find(self, t->name);
+    if (d)
+        f = d->fields;
+    else if (t->kind == AT_STRUCT || t->kind == AT_UNION)
+        f = t->fields;
+    for (; f; f = f->next)
+        if (em_type_has_bf16(self, f->type, depth + 1))
+            return 1;
+    return 0;
+}
+
+static void em_bf16_init(EmitC *self, AstExpr *e, AstType *t, int runtime)
+{
+    AstDecl *sd = 0;
+    AstField *f = 0;
+    AstExpr *a = 0;
+    int first = 1;
+
+    if (em_is_bf16_type(self, t)) {
+        if (runtime) {
+            em_str(self, "c6_bf16_store(&(uint16_t){ 0 }, ");
+            em_expr(self, e);
+            em_ch(self, ')');
+        } else {
+            em_bf16_const_init(self, e);
+        }
+        return;
+    }
+    if (!e || e->kind != AE_INIT_LIST) {
+        em_expr(self, e);
+        return;
+    }
+    t = em_resolve_td(self, t);
+    if (t && t->kind == AT_NAMED)
+        sd = em_struct_find(self, t->name);
+    em_str(self, "{ ");
+    for (a = e->args; a; a = a->next) {
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        if (t && t->kind == AT_ARRAY)
+            em_bf16_init(self, a, t->elem, runtime);
+        else if (sd) {
+            if (!f)
+                f = sd->fields;
+            em_bf16_init(self, a, f ? f->type : 0, runtime);
+            if (f)
+                f = f->next;
+        } else if (t && (t->kind == AT_STRUCT || t->kind == AT_UNION)) {
+            if (!f)
+                f = t->fields;
+            em_bf16_init(self, a, f ? f->type : 0, runtime);
+            if (f)
+                f = f->next;
+        } else {
+            em_expr(self, a);
+        }
+    }
+    if (first)
+        em_ch(self, '0');
+    em_str(self, " }");
+}
+
 static void em_expr(EmitC *self, AstExpr *e)
+{
+    if (em_bf16_rvalue(self, e)) {
+        em_str(self, "c6_bf16_load(");
+        em_expr_inner(self, e);
+        em_ch(self, ')');
+        return;
+    }
+    em_expr_inner(self, e);
+}
+
+static void em_expr_inner(EmitC *self, AstExpr *e)
 {
     int prec = 0;
 
@@ -7556,6 +7844,11 @@ static void em_expr(EmitC *self, AstExpr *e)
                      | (1 << EM_SYM_ITEM));
         return;
     case AE_MEMBER:
+        /* C 枚举常量没有 `E.ITEM` 语法；保留限定语义只用于类型推断。 */
+        if (em_enum_qual_member(self, e)) {
+            em_ref_sym(self, e->name, 1 << EM_SYM_ITEM);
+            return;
+        }
         /* `tu.module.origin.x` 这类模块限定链先整体解析（尾巴是字段，原样发） */
         if (em_qual_ref(self, e))
             return;
@@ -7756,6 +8049,24 @@ static void em_expr(EmitC *self, AstExpr *e)
         return;
     }
     case AE_UNARY:
+        if (e->op == AST_OP_ADDR) {
+            em_ch(self, '&');
+            em_expr_inner(self, e->a);
+            return;
+        }
+        if (e->op == AST_OP_DEREF) {
+            em_ch(self, '*');
+            if (e->a && em_expr_prec(e->a) < EP_UNARY) {
+                em_ch(self, '(');
+                em_expr(self, e->a);
+                em_ch(self, ')');
+            } else {
+                if (e->a && e->a->kind == AE_UNARY)
+                    em_ch(self, ' ');
+                em_expr_inner(self, e->a);
+            }
+            return;
+        }
         if (e->op == AST_OP_NONE && em_str_is(e->name, "@")) {
             /* @f"..."：托管字符串，拷贝到独立缓冲，避免后续格式化覆盖。 */
             if (e->a && e->a->kind == AE_FSTRING)
@@ -7800,6 +8111,33 @@ static void em_expr(EmitC *self, AstExpr *e)
         AstType *lt = em_expr_type(self, e->a);
         int plain_assign = (e->op == 0 || e->op == AST_OP_ASSIGN);
 
+        if (em_is_bf16_type(self, lt)) {
+            em_str(self, "c6_bf16_store(&");
+            em_expr_inner(self, e->a);
+            em_str(self, ", ");
+            if (plain_assign) {
+                em_expr(self, e->b);
+            } else {
+                int bop = AST_OP_ADD;
+
+                switch (e->op) {
+                case AST_OP_SUB_ASSIGN: bop = AST_OP_SUB; break;
+                case AST_OP_MUL_ASSIGN: bop = AST_OP_MUL; break;
+                case AST_OP_DIV_ASSIGN: bop = AST_OP_DIV; break;
+                case AST_OP_MOD_ASSIGN: bop = AST_OP_MOD; break;
+                default: bop = AST_OP_ADD; break;
+                }
+                em_str(self, "c6_bf16_load(");
+                em_expr_inner(self, e->a);
+                em_ch(self, ')');
+                em_ch(self, ' ');
+                em_op_str(self, bop);
+                em_ch(self, ' ');
+                em_expr(self, e->b);
+            }
+            em_ch(self, ')');
+            return;
+        }
         em_sub(self, e->a, EP_UNARY);
         em_ch(self, ' ');
         em_op_str(self, e->op ? e->op : AST_OP_ASSIGN);
@@ -7877,6 +8215,12 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_sub(self, e->b, EP_COMMA + 1);
         return;
     case AE_CAST:
+        if (em_is_bf16_type(self, e->type)) {
+            em_str(self, "c6_bf16_store(&(uint16_t){ 0 }, ");
+            em_expr(self, e->a);
+            em_ch(self, ')');
+            return;
+        }
         if (!e->type)
             em_todo(self, "AE_CAST without type", e->line, e->col);
         if (e->type && e->a) {
@@ -7921,6 +8265,9 @@ static void em_expr(EmitC *self, AstExpr *e)
         em_str(self, "sizeof(");
         if (e->type) {
             em_type_name(self, e->type);
+        } else if (em_is_bf16_type(self, em_expr_type(self, e->a))) {
+            em_ch(self, ' ');
+            em_expr_inner(self, e->a);
         } else {
             em_ch(self, ' ');
             em_sub(self, e->a, EP_UNARY);
@@ -7940,7 +8287,10 @@ static void em_expr(EmitC *self, AstExpr *e)
             em_type_name(self, e->type);
         } else if (e->a) {
             em_ch(self, ' ');
-            em_sub(self, e->a, EP_UNARY);
+            if (em_is_bf16_type(self, em_expr_type(self, e->a)))
+                em_expr_inner(self, e->a);
+            else
+                em_sub(self, e->a, EP_UNARY);
         } else {
             em_todo(self, "AE_ALIGNOF without operand", e->line, e->col);
             em_str(self, " 0");
@@ -8464,6 +8814,7 @@ static void em_cleanup_var(EmitC *self, AstDecl *d, int for_init, int is_direct)
 static void em_return_sentinel(EmitC *self)
 {
     AstType *t = self->cur_ret;
+    AstDecl *d = 0;
 
     em_indent(self);
     em_str(self, "return");
@@ -8481,7 +8832,10 @@ static void em_return_sentinel(EmitC *self)
             em_tuple_tag(self, t);
             em_str(self, "){ 0 }");
         } else if (t->kind == AT_NAMED
-                   && (t->tag_kind == AST_TAG_STRUCT || t->tag_kind == AST_TAG_UNION)) {
+                   && (t->tag_kind == AST_TAG_STRUCT || t->tag_kind == AST_TAG_UNION
+                       || (t->tag_kind == AST_TAG_NONE
+                           && (d = em_struct_find(self, t->name))
+                           && (d->kind == AD_STRUCT || d->kind == AD_UNION)))) {
             em_str(self, t->tag_kind == AST_TAG_UNION ? "(union " : "(struct ");
             em_ident(self, t->name);
             em_str(self, "){ 0 }");
@@ -8786,7 +9140,10 @@ static void em_var_init_rhs(EmitC *self, AstDecl *d)
     AstType *cct = d->type ? em_closure_resolve(self, d->type) : 0;
 
     em_str(self, " = ");
-    if (ifc && em_iface_needed(self, ifc, d->init))
+    if (em_type_has_bf16(self, d->type, 0)) {
+        em_bf16_init(self, d->init, d->type,
+                     self->in_function && !(d->flags & (AST_DF_STATIC | AST_DF_EXTERN)));
+    } else if (ifc && em_iface_needed(self, ifc, d->init))
         em_iface_conv_expr(self, ifc, d->init, d->line, d->col);
     else if (cct && em_expr_is_fnval(self, d->init))
         em_closure_wrap_expr(self, d->type, d->init, d->line, d->col);
@@ -9722,8 +10079,9 @@ static void em_hoist_catch_node(EmitC *self, AstExpr *e)
     }
     if (e->body)
         em_stmt(self, e->body);
-    em_indent(self);
-    em_str(self, "c6_catch_fallthrough();\n");
+    /* catch 消费错误后，处理体正常结束就继续后续语句，不再发运行时 abort。
+     * 前端（c6c/src/parse_arith.c6）仍强制非 void 的 catch 必须以
+     * return/err/goto 收尾；return/break/continue 等控制流由 em_stmt 发射。 */
     self->indent--;
     em_indent(self);
     em_str(self, "}\n");
@@ -12432,6 +12790,18 @@ static void em_preamble(EmitC *self)
     }
     if (self->need_runtime && self->rt_mode == EMIT_RT_INLINE)
         em_runtime_inline(self);
+    if (self->need_bf16) {
+        em_str(self, "static inline float c6_bf16_load(uint16_t h)\n{\n");
+        em_str(self, "    union { uint32_t u; float f; } v;\n");
+        em_str(self, "    v.u = (uint32_t)h << 16;\n    return v.f;\n}\n");
+        em_str(self, "static inline uint16_t c6_bf16_store(uint16_t *p, float f)\n{\n");
+        em_str(self, "    union { uint32_t u; float f; } v;\n");
+        em_str(self, "    uint32_t u;\n    v.f = f;\n    u = v.u;\n");
+        em_str(self, "    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu))\n");
+        em_str(self, "        *p = (uint16_t)((u >> 16) | 0x40u);\n");
+        em_str(self, "    else\n        *p = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);\n");
+        em_str(self, "    return *p;\n}\n\n");
+    }
 }
 
 static void em_slice_defs(EmitC *self)
@@ -12896,6 +13266,7 @@ static void em_pass_reset_extra(EmitC *x)
     x->need_slice_rt = 0;
     x->need_err = 0;
     x->need_fstr = 0;
+    x->need_bf16 = 0;
     x->n_vis = 0;
     x->in_ice = 0;
     x->n_cl = 0;
@@ -12986,6 +13357,14 @@ void emitc_open(EmitC *self, char *buf, int cap, EmitOpts opts)
     }
     self->line = 1;
     self->col = 1;
+    self->syn_enum_int.kind = AT_INT;
+    self->syn_enum_int.flags = 0;
+    self->syn_enum_int.size = 4;
+    self->syn_enum_int.bits = 32;
+    self->syn_bf16_float.kind = AT_FLOAT;
+    self->syn_bf16_float.flags = 0;
+    self->syn_bf16_float.size = 4;
+    self->syn_bf16_float.bits = 32;
     self->opts = opts;
     if (self->opts.indent_width <= 0)
         self->opts.indent_width = 4;
