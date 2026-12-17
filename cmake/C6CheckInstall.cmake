@@ -57,16 +57,16 @@ add_custom_target(check-install
 #   * c6c-lib：libc6c.a/.so 是独立 target（不是 c6 的副产物），装了嵌入库
 #     （C6_INSTALL_C6LIB）就必须一并建出来，否则 install 报
 #     「file INSTALL cannot find .../c6c/build/libc6c.a」。
-#   * stdub / c6c99：权威清单里点名的两个独立程序（cmake/C6CInstall.cmake 的
-#     if(_c6c_installed) 块装进 bin/）。它们**必须**挂在依赖图上：清单断言按名字
-#     要这两个文件，少了依赖就只有「install 报 file-not-found」或「清单少两条」
+#   * stdub：权威清单里点名的独立程序（cmake/C6CInstall.cmake 的
+#     if(_c6c_installed) 块装进 bin/）。它**必须**挂在依赖图上：清单断言按名字
+#     要这个文件，少了依赖就只有「install 报 file-not-found」或「清单少一条」
 #     两种难看的红。
 add_dependencies(check-install c6)
 if(C6_INSTALL_C6LIB)
   add_dependencies(check-install c6c-lib)
 endif()
 if(C6_INSTALL_C6C OR NOT C6_ENABLE_TCC)
-  foreach(_c6_bin_target IN ITEMS stdub c6c99)
+  foreach(_c6_bin_target IN ITEMS stdub)
     if(TARGET ${_c6_bin_target})
       add_dependencies(check-install ${_c6_bin_target})
     else()

@@ -5,8 +5,8 @@
 #   1) tests/c/*.c 恰好 113 份 + 写死名单 examples/*.c6 恰好 17 份：逐份 rc=0
 #      且产物非空，普通语料不接受「同败」或静默跳过；
 #   2) async_demo / fn_lit_demo 恰好 2 份指定失败：rc 非零、诊断匹配、无半截产物；
-#   3) 现役路由钉 4/4：进程内 public == --emit-c-ast、bogus C6_C99 不影响
-#      --emit-c-ast、--emit-c99 仍走转交并失败、-o 目录拒绝且不写产物；
+#   3) 现役路由钉 4/4：public 进程内成功、--emit-c99 已拒绝（rc2/未知选项）、
+#      public single == --emit-c-ast、内部入口 -o 目录拒绝且不写产物；
 #   4) stdasync5 import 闭包的 20 条未支持构造坐标，ROOT 规范化并排序后与
 #      golden 多重集合逐条相等；显式反钉 (buf)、临时缓冲路径与失败产物。
 #
@@ -118,25 +118,28 @@ for n in async_demo fn_lit_demo; do
 done
 echo "c6c: 指定失败：$expected_ok/2（async_demo / fn_lit_demo；rc 非零 + 预期诊断 + 无半截产物）"
 
-# 路由钉 a：进程内 AST 不读 C6_C99。
+# 路由钉 a：public 单文件入口在进程内成功并写出非空产物。
 bogus="$W/probe.c"
-if C6_C99=/nonexistent/c6c99 timeout -k 5 "$TMO" "$C6C" --emit-c-ast \
+if timeout -k 5 "$TMO" "$C6C" --emit-c --single-c \
         -o "$bogus.ast" "$CORPUS/fib.c" >"$W/pin-a.log" 2>&1 && [ -s "$bogus.ast" ]; then
     pin=$((pin + 1))
 else
-    pin_bad=$((pin_bad + 1)); bad "钉 a：--emit-c-ast 依赖 C6_C99（说明它转交了，不是进程内）"
+    pin_bad=$((pin_bad + 1)); bad "钉 a：public --emit-c --single-c 进程内发射失败"
 fi
-# 路由钉 b：独立转交机制在 6c 前仍在，bogus 路径必须失败且不写产物。
+# 路由钉 b：独立转交旗子已删除，必须按未知选项退 2 且不写产物。
 rm -f "$bogus.t"
-if C6_C99=/nonexistent/c6c99 "$C6C" --emit-c99 --single-c \
-        -o "$bogus.t" "$CORPUS/fib.c" >"$W/pin-b.log" 2>&1 || [ -e "$bogus.t" ]; then
-    pin_bad=$((pin_bad + 1)); bad "钉 b：--emit-c99 在 bogus C6_C99 下成功或写了产物"
-else
+"$C6C" --emit-c99 --single-c -o "$bogus.t" "$CORPUS/fib.c" >"$W/pin-b.log" 2>&1
+rc=$?
+if [ "$rc" -eq 2 ] && grep -q '未知选项' "$W/pin-b.log" \
+        && grep -q -- '--emit-c99' "$W/pin-b.log" && [ ! -e "$bogus.t" ]; then
     pin=$((pin + 1))
+else
+    pin_bad=$((pin_bad + 1)); bad "钉 b：--emit-c99 应按未知选项退 2 且不写产物（rc=$rc）"
 fi
-# 路由钉 c：public 默认与进程内 AST 同产物；这只是现役路由钉，不算语料新增覆盖。
+# 路由钉 c：public 默认与内部 AST 入口同产物；这只是现役路由钉，不算语料新增覆盖。
 "$C6C" --emit-c --single-c -o "$bogus.default" "$CORPUS/fib.c" >"$W/pin-c.log" 2>&1
-if [ -s "$bogus.default" ] && [ -s "$bogus.ast" ] && cmp -s "$bogus.default" "$bogus.ast"; then
+"$C6C" --emit-c-ast -o "$bogus.internal" "$CORPUS/fib.c" >>"$W/pin-c.log" 2>&1
+if [ -s "$bogus.default" ] && [ -s "$bogus.internal" ] && cmp -s "$bogus.default" "$bogus.internal"; then
     pin=$((pin + 1))
 else
     pin_bad=$((pin_bad + 1)); bad "钉 c：--emit-c --single-c 的产物与 --emit-c-ast 不同"
@@ -149,7 +152,7 @@ elif [ -f "$W/fib.c" ]; then
 else
     pin=$((pin + 1))
 fi
-echo "c6c: 默认路由钉（进程内不转交 / --emit-c99 仍转交 / public == --emit-c-ast / -o 目录拒）：$pin/4"
+echo "c6c: 默认路由钉（public 进程内成功 / --emit-c99 拒绝 / public == --emit-c-ast / 内部目录拒）：$pin/4"
 
 # 20 条真实 golden 坐标（sub-097 的 std/async 四文件多重集合，已按 LC_ALL=C 排序）。
 cat >"$W/coord.golden" <<'EOF'

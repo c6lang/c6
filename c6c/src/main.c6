@@ -249,9 +249,6 @@ static void usage(FILE *fp)
         "  --single-c           配 --emit-c：合并所有输入与 import 闭包成一个 .c\n"
         "  --dump-ast           std AST 的真实 S 表达式，不写 C\n"
         "  --check              std parser 只查错，不写 C（-fsyntax-only 仍走 native）\n"
-        "  --emit-c99           独立 C99 后端（c6 -> AST -> 可读 C99）：转交 c6c99\n"
-        "                       （C6_C99 → <c6c 同目录>/c6c99 → build/c6c99 →\n"
-        "                       c6c99；不编译、不产 .o；选项见 c6c99 -h）\n"
         "  --lex-dump FILE      【移植期脚手架】进程内跑 std.analysis.lex 打\n"
         "                       token 流后退出（不编译；后续批次随旧后端一起摘）\n"
         "  --ast-dump FILE      【移植期脚手架】进程内跑 std.analysis.{lex,ast,cfg}\n"
@@ -265,11 +262,9 @@ static void usage(FILE *fp)
         "                       退出（不编译、不转交、不 fork；见 src/stdparse.c6）\n"
         "  --emit-c-ast FILE... 【移植期脚手架】进程内跑 std.analysis.emitc，把输入\n"
         "                       合并成**一个** C99 文件写到 -o 后退出（不编译、\n"
-        "                       不产 .o、不 fork/exec、不转交 c6c99；产物与\n"
-        "                       c6c99 --emit-c99 --single-c 逐字节相同）。可配\n"
-        "                       -o / -I / --c99-runtime=MODE / --line-markers /\n"
-        "                       --no-bounds / -test[-filter]，见 src/stdemitc.c6。\n"
-        "                       --emit-c 默认与它有相同的产物；--emit-c99 转交\n"
+        "                       不产 .o、不 fork/exec）。可配 -o / -I /\n"
+        "                       --c99-runtime=MODE / --line-markers / --no-bounds /\n"
+        "                       -test[-filter]，见 src/stdemitc.c6；--emit-c 与它同入口\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
         "  --llvm-no-prefix     LLVM 符号不加 c6_ 前缀（对接 C 侧 ABI）\n"
         "  -g                   调试信息：行号表 + DWARF 段（-c 出的 .o 里带上，\n"
@@ -2046,66 +2041,6 @@ static int c6c_run_ub(int argc, char **argv)
     return 2;
 }
 
-/* --emit-c99：把参数原样交给新 C99 后端 c6c99（c6 -> AST -> 可读 C99），
- * 不编译、不产 .o。查找顺序：C6_C99（设了只用它）→ <c6c 同目录>/c6c99 →
- * build/c6c99 → c6c99；退出码照抄。 */
-static int c6c_run_c99(int argc, char **argv)
-{
-    const char *env = getenv("C6_C99");
-    char self[640] = {0};
-    const char *cand[4] = {0};
-    int ncand = 0;
-    int k = 0;
-
-    if (env && env[0]) {
-        cand[ncand++] = env;
-    } else {
-        if (C6C_SELF_DIR[0]) {
-            snprintf(self, sizeof(self), "%s/c6c99", C6C_SELF_DIR);
-            cand[ncand++] = self;
-        }
-        cand[ncand++] = "build/c6c99";
-        cand[ncand++] = "c6c99";
-    }
-    for (k = 0; k < ncand; k++) {
-        int pid = fork();
-        int st = 0;
-        char **cargv = NULL;
-        int j = 0;
-
-        if (pid < 0)
-            break;
-        if (pid == 0) {
-            cargv = (char **)malloc((size_t)(argc + 2) * sizeof(char *));
-            if (!cargv)
-                _exit(127);
-            cargv[0] = (char *)cand[k];
-            for (j = 0; j < argc; j++)
-                cargv[j + 1] = argv[j];
-            cargv[argc + 1] = NULL;
-            execvp(cand[k], cargv);
-            _exit(127);
-        }
-        if (waitpid(pid, &st, 0) < 0)
-            break;
-        if ((st & 0x7f) == 0) {
-            int rc = (st >> 8) & 0xff;
-
-            if (rc == 127)
-                continue;
-            return rc;
-        }
-        return 128 + (st & 0x7f);
-    }
-    if (env && env[0])
-        fprintf(stderr, "c6c: C6_C99 指向的 '%s' 跑不起来\n", env);
-    else
-        fprintf(stderr, "c6c: 找不到新 C99 后端 c6c99"
-                        "（先跑 'cmake --build build --target c6c99'，"
-                        "或用 C6_C99=/path/to/c6c99 指定）\n");
-    return 2;
-}
-
 /* 库形态（libc6c）不要 main：宿主程序自己有。见 src/c6c-lib.c6。 */
 #ifndef C6C_NO_MAIN
 int main(int argc, char **argv)
@@ -2128,8 +2063,8 @@ int main(int argc, char **argv)
     setup_self_dir(argv[0]);
     /* ---- 移植期脚手架（旧 c99.c6 删掉时连 src/stdlex.c6 一起摘） ----
      * --lex-dump FILE：在**本进程内**跑 std/analysis/lex.c6 的词法器，把
-     * token 流打到 stdout 就退出。不走 --emit-c99 那条查找/转交别的程序的
-     * 路：没有 fork、没有 exec、没有第二个进程，用来证明「一个程序」口径
+     * token 流打到 stdout 就退出。不走任何外部程序的查找/转交：
+     * 没有 fork、没有 exec、没有第二个进程，用来证明「一个程序」口径
      * 下前端（lex）可以进程内被 c6c 调。 */
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--lex-dump") == 0)
@@ -2146,19 +2081,16 @@ int main(int argc, char **argv)
             return std_pp_dump(argc, argv, i);
         /* --parse-dump FILE：同样在本进程内跑 std/analysis/parse.c6 的解析器 +
          * 语义层（桥见 src/stdparse.c6），打 AST 概要、诊断与类型布局就退出。
-         * 没有 fork、没有 exec、不转交 c6c99 —— 移植期脚手架，emitc 搬完即摘。 */
+         * 没有 fork、没有 exec、不转交别的程序 —— 移植期脚手架，emitc 搬完即摘。 */
         if (strcmp(argv[i], "--parse-dump") == 0)
             return std_parse_dump(argc, argv, i);
         /* --emit-c-ast FILE...：进程内跑 std/analysis/emitc.c6，把所有输入
-         * 合并成一个 C99 文件。没有 fork/exec，也不走 c6c_run_c99；--emit-c
-         * 在参数校验后共用这条入口，--emit-c99 仍保留独立程序转交。 */
+         * 合并成一个 C99 文件，没有 fork/exec；--emit-c 参数校验后共用这条入口。 */
         if (strcmp(argv[i], "--emit-c-ast") == 0)
             return std_emitc_dump(argc, argv, i);
     }
     if (argc > 1 && (!strcmp(argv[1], "--ub") || !strcmp(argv[1], "-fub")))
         return c6c_run_ub(argc - 2, argv + 2);
-    if (argc > 1 && !strcmp(argv[1], "--emit-c99"))
-        return c6c_run_c99(argc - 2, argv + 2);
     {
         int pmrc = (argc >= 2) ? pm_dispatch(argc, argv) : PM_NOT_SUB;
         if (pmrc != PM_NOT_SUB)
@@ -2210,7 +2142,7 @@ int main(int argc, char **argv)
         usage(stderr);
         return 2;
     }
-    /* 独立 c6c99 的两个诊断口不要求另带 --emit-c；public 入口保持同形。
+    /* public 的 std AST 诊断口不要求另带 --emit-c。
      * --check 因此与 native 的 -fsyntax-only 分开，后者仍走 M_CHECK。 */
     if (O.dump_ast || O.std_check)
         return c6c_emit_ast(O.out);

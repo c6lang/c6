@@ -10,30 +10,20 @@
 #   * 纯 C 子集 bench 单文件/逐文件产物都能被
 #     `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror` 严格编译，运行退出码与 native 一致；
 #   * public --dump-ast / --check / --line-markers / -I 预处理 / -h；未知选项与缺参数 rc2；
-#   * 仅 §8 的 3 条仍测 c6c --emit-c99 转交独立 c6c99（C6_C99 覆盖、找不到 rc2），6c 删除；
 #   * 不产生 .o / 临时文件残留。
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-C6C99=${C6C99:-$HERE/../build/c6c99}
 C6C=${C6C:-$HERE/../build/c6c}
 CC=${CC:-cc}
 BENCH="$ROOT/c6c/bench/c99"
 
-if [ ! -x "$C6C99" ]; then
-    echo "c99-cli: 找不到可执行的 c6c99：$C6C99（仅 §8 的 3 条转交测试需要）" >&2
-    exit 1
-fi
 if [ ! -x "$C6C" ]; then
     echo "c99-cli: 找不到可执行的 c6c：$C6C" >&2
     exit 1
 fi
-# 相对路径要绝对化：测试会在临时 cwd 子 shell 里调 c6c；c6c99 仅 §8 使用。
-case "$C6C99" in
-/*) ;;
-*) C6C99="$(cd "$(dirname "$C6C99")" && pwd)/$(basename "$C6C99")" ;;
-esac
+# 相对路径要绝对化：测试会在临时 cwd 子 shell 里调 c6c。
 case "$C6C" in
 /*) ;;
 *) C6C="$(cd "$(dirname "$C6C")" && pwd)/$(basename "$C6C")" ;;
@@ -319,32 +309,6 @@ if "$CC" -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c \
     ok "预处理产物严格 cc -c"
 else
     bad "预处理产物严格 cc -c" "$(head -2 "$W/cc.err")"
-fi
-
-# ---- 8. c6c --emit-c99 转交等价 + C6_C99（仅这 3 条留到 6c 删除）----
-C6_C99="$C6C99" "$C6C" --emit-c99 --single-c -o "$W/viaenv.c" \
-    "$BENCH/arith.c6" >"$W/v1.out" 2>"$W/v1.err"
-rc=$?
-if [ "$rc" = 0 ] && cmp -s "$W/arith.c" "$W/viaenv.c"; then
-    ok "c6c --emit-c99 与 c6c99 产物逐字节一致"
-else
-    bad "c6c --emit-c99 转交" "rc=$rc $(head -1 "$W/v1.err")"
-fi
-"$C6C" --emit-c99 --single-c -o "$W/via.c" "$BENCH/arith.c6" \
-    >"$W/v2.out" 2>"$W/v2.err"
-rc=$?
-if [ "$rc" = 0 ] && cmp -s "$W/arith.c" "$W/via.c"; then
-    ok "c6c --emit-c99 自动找到同目录 c6c99"
-else
-    bad "c6c --emit-c99 同目录查找" "rc=$rc $(head -1 "$W/v2.err")"
-fi
-C6_C99=/no/such/c6c99 "$C6C" --emit-c99 --single-c -o "$W/no.c" \
-    "$BENCH/arith.c6" >"$W/v3.out" 2>"$W/v3.err"
-rc=$?
-if [ "$rc" = 2 ] && grep -q 'C6_C99' "$W/v3.err"; then
-    ok "C6_C99 指错退出 2 并点名"
-else
-    bad "C6_C99 指错" "rc=$rc $(cat "$W/v3.err")"
 fi
 
 # ---- 9. 单文件多个 main -> rc1 ----
@@ -2052,7 +2016,7 @@ fi
 # 值」——**只有签名不符族**（s12/s15/s20/s22/s5b 五族，native 静默跑出值、旧后端也
 # 照样发）成立；「捕获赋普通函数指针」本身**三个前端都拒**（c6c native 报
 # `use 'closure RET (parameters)'`），所以那几条断言 native rc=1 + 新后端 rc=1。
-neg_case() { # $1=标签 $2=源 $3=期望 c6c99 stderr 片段 $4=期望 native rc(0/1)
+neg_case() { # $1=标签 $2=源 $3=期望 public C99 stderr 片段 $4=期望 native rc(0/1)
     nc_label=$1; nc_src=$2; nc_pat=$3; nc_natrc=$4
     rm -f "$W/$nc_label.neg.c"
     "$C6C" --emit-c --single-c -o "$W/$nc_label.neg.c" "$nc_src" \
