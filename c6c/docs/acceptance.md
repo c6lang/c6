@@ -17,6 +17,8 @@ ctest --test-dir build -L c6c -LE perf --output-on-failure   # 验收 (1)(2)(3)
 ctest --test-dir build -L perf --output-on-failure           # 验收 (4)
 
 # GNU make 兼容入口（Unix Makefiles 生成器；等价于上面的 check-c6c）
+# 旧 build 目录也要先原地重配置一次，让 CMake 生成 GNUmakefile：
+cmake -S . -B build -DBUILD_TESTING=ON
 make -C build check-c6c/feat
 
 # 同一条链的细分 target（都是 CMake target，等价于以前 c6c/Makefile 里的同名目标）
@@ -25,6 +27,11 @@ cmake --build build --target check-all-c6c     # 验收 (1)(2)(3)
 cmake --build build --target check-all-perf    # 上面 + 验收 (4)
 cmake --build build --target tests2-check      # 只跑 tcc 上游 tests2 闸门
 ```
+
+> 兼容入口加入前生成的 `build/` / `out/` 不能跳过这次显式重配置：旧 Makefile
+> 不认识 `check-c6c/feat` 时，GNU make 会在执行任何 CMake 重配置规则之前直接报
+> “没有规则可制作目标”。原地重跑 `cmake -S . -B <构建目录> -DBUILD_TESTING=ON`
+> 后，后续构建仍由生成的 Makefile 正常驱动，CMake 模块变更会自动触发重配置。
 
 > 跑分相关目标（`bench` / `bench-c6c` / `check-all-c6c`）需要 `python3`：
 > CMake 配置时用 `find_package(Python3 COMPONENTS Interpreter REQUIRED)` 查找解释器，
