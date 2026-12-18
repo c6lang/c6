@@ -136,18 +136,24 @@ else
 fi
 
 # 8) dogfood：c6c/ 自己的 c6c.yaml（真正的工程配置，不是玩具用例）
-# 清单的 out 就是 build/c6c（当前编译器本体）。先用副本引导，避免覆盖正在
-# 执行的二进制（ETXTBSY）；后续步骤继续用重建出来的 $C6C。
+# 清单的 out 是 build/c6c。整个 dogfood 都在临时镜像里跑：fast -j 下其他
+# 回归仍在执行 $C6C，源码树里的重建或恢复会让它们撞上 ETXTBSY。
 SELF=$(cd "$(dirname "$C6C")/.." && pwd)
+DOGFOOD_ROOT="$WORK/c6c-dogfood"
+DOGFOOD_SELF="$DOGFOOD_ROOT/c6c"
 # 自编时要编自带的 rt.c6，而 c6c 按自身路径找 ../lib/rt.c6 和 ../include；
-# 副本必须和真正的 build/c6c 同目录，放到 $WORK 会让首次 build 连运行时都
-# 编不出来。两条 build 用 && 串联，首次失败会让增量那条根本不执行。
-DOGFOOD_C6C="$SELF/build/c6c-dogfood"
+# 引导副本因此也放在镜像的 build/ 下。src 的本地 #include 还需要同级 std/。
+DOGFOOD_C6C="$DOGFOOD_SELF/build/c6c-dogfood"
+mkdir -p "$DOGFOOD_SELF/build"
+cp -a "$SELF/src" "$SELF/include" "$SELF/lib" \
+  "$SELF/c6c.yaml" "$SELF/c6c.lock" "$DOGFOOD_SELF/"
+cp -a "$SELF/../std" "$DOGFOOD_ROOT/std"
 cp "$C6C" "$DOGFOOD_C6C" && chmod +x "$DOGFOOD_C6C"
 if [ -f "$SELF/c6c.yaml" ]; then ok "c6c/ 自带 c6c.yaml"; else bad "c6c.yaml 缺失"; fi
-(cd "$SELF" && "$DOGFOOD_C6C" build > /dev/null 2>&1 && "$DOGFOOD_C6C" build > "$WORK/inc.log" 2>&1)
+# 两条 build 用 && 串联，首次失败会让增量那条根本不执行。
+(cd "$DOGFOOD_SELF" && "$DOGFOOD_C6C" build > /dev/null 2>&1 && "$DOGFOOD_C6C" build > "$WORK/inc.log" 2>&1)
 if grep -q '已是最新' "$WORK/inc.log"; then ok "增量构建跳过重编"; else bad "增量构建"; fi
-if [ -x "$SELF/build/c6c" ] && "$SELF/build/c6c" --version > /dev/null 2>&1; then
+if [ -x "$DOGFOOD_SELF/build/c6c" ] && "$DOGFOOD_SELF/build/c6c" --version > /dev/null 2>&1; then
   ok "c6c 清单自编产物可用"
 else
   bad "c6c 清单自编"
@@ -167,23 +173,22 @@ sources:
 fw_formats:
   - elf
 EOF
-(cd "$WORK/envfw" && PATH="$WORK/fakebin:$PATH" "$SELF/build/c6c" build > envfw.log 2>&1)
+(cd "$WORK/envfw" && PATH="$WORK/fakebin:$PATH" "$DOGFOOD_SELF/build/c6c" build > envfw.log 2>&1)
 if grep -q 'ENVMARK=' "$WORK/envfw/envfw.log"; then
   ok "自编译 c6c 传递完整环境"
 else
   bad "自编译环境"
 fi
 # 后续用例继续用宿主 cc 引导的原编译器，避免把自举产物带进无关回归。
-cp "$DOGFOOD_C6C" "$C6C" && chmod +x "$C6C"
-(cd "$SELF" && "$C6C" package > "$WORK/pkg.log" 2>&1)
+(cd "$DOGFOOD_SELF" && "$C6C" package > "$WORK/pkg.log" 2>&1)
 if grep -q 'c6c-0.6.3.tar.gz' "$WORK/pkg.log"; then ok "package 出 TGZ"; else bad "package 出 TGZ"; fi
-(cd "$SELF" && "$C6C" install --destdir="$WORK/stage" > /dev/null 2>&1)
+(cd "$DOGFOOD_SELF" && "$C6C" install --destdir="$WORK/stage" > /dev/null 2>&1)
 if [ -x "$WORK/stage/usr/bin/c6c" ] && "$WORK/stage/usr/bin/c6c" --version > /dev/null 2>&1; then
   ok "install 安装可执行 c6c"
 else
   bad "install 安装"
 fi
-(cd "$SELF" && "$C6C" publish --dry-run > "$WORK/pub.log" 2>&1)
+(cd "$DOGFOOD_SELF" && "$C6C" publish --dry-run > "$WORK/pub.log" 2>&1)
 if grep -q '预览' "$WORK/pub.log"; then ok "publish 预览"; else bad "publish 预览"; fi
 
 # 9) cargo/go 习惯：清单内 destdir/prefix + DESTDIR 环境变量 + 向上发现
