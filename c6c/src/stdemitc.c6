@@ -1210,7 +1210,9 @@ static int std_emitc_dump(int argc, char **argv, int at)
             std_em_usage(stdout);
             return 0;
         }
-        if (strcmp(z, "--emit-c") == 0 || strcmp(z, "--emit-c99") == 0)
+        /* 旧名 --emit-c99 在内层也不再当同义模式收下：与 --emit-c99-single 同走
+         * 下面的「未知选项」rc2 路径，保证旧 C99 CLI 名字内外层一口径。 */
+        if (strcmp(z, "--emit-c") == 0)
             continue;
         if (strcmp(z, "--single-c") == 0) {
             o.single_c = 1;
