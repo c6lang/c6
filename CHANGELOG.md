@@ -9,14 +9,15 @@
 
 （暂无）
 
-## 0.8.0 — 2026-12-15
+## 0.8.0 — 2026-12-18
 
 ### 阶段 F 收尾：public C99 操作面、安装契约与 lock 门禁
 
 - **public `c6c --emit-c` 已是进程内 std AST → 可读 C99**：实现位于
   `std/analysis/emitc.c6` + `c6c/src/stdemitc.c6`；旧 IR `c6c/src/c99.c6`、独立
   `c6c99` 程序/target/安装项、`--emit-c99` 转交与 `C6_C99` 环境变量均已删除，
-  `--emit-c99` 现在按未知选项 rc2 拒绝，`examples/c6c99.c6` 也已删除。
+  `--emit-c99` 在 public 外层和 stdemitc 内层均按未知选项 rc2 拒绝，
+  `examples/c6c99.c6` 也已删除。
 - **输出与诊断口径**：默认真实 per-file，`-o <已存在目录>/` 按输入 basename 拍平，
   目录必须预先存在；`--single-c` 合并命令行输入与 import 闭包。旧别名
   `--emit-c99-single` 在 public 外层和 stdemitc 内层均按未知选项 rc2 拒绝。public
@@ -39,7 +40,7 @@
   inproc **130 成功 + 2 指定失败 + 4 路由 + 20 golden 坐标**；`run.sh`
   **121/0/0**，unit **87/0/0**，AST **112/0/1**，LLVM **107/0、跳过 1**，
   perf **12/12**；CTest c6c **8/8**、daily **5/5**；selfhost
-  **`c6c2 == c6c3`，逐字节相同，4,735,248 字节**。
+  **`c6c2 == c6c3`，逐字节相同，4,735,136 字节**。
 - **减量账分清编译器源码与仓库垃圾**：7a 编译器源码/现役注释合计 **+213 / −1,997**，
   其中四个 dumper 明确块 **1,557 行**；7b 示例与仓库清理合计 **+5 / −59,612**，
   其中 `examples/c6c99.c6` 占 **1,925 行**，其余主要是本地日志、C 残渣与 tracked
