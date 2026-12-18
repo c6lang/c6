@@ -255,6 +255,8 @@
 
 - **7f 发版 CI 兼容补丁（新增，主 CI `50211968806` 取证）**：版本提交 `214ae0f` 推 main 后，wasm32 job 的 GCC **15.2.0** 将既有 `em_tag_def_find` 中 `want == AD_ENUM ? d->items : d->fields` 的 `AstEnumItem *` / `AstField *` 条件表达式指针类型不匹配作为 error 拒绝；其余 job 全绿，未打 tag。小批只允许改 `std/analysis/emitc.c6` 这一条语句为无歧义且逐语义等价的判断，并用真实生成器重生成 `c6c.lock`。必须复现该诊断消失、全链与 selfhost 复核；若 fixpoint 字节数改变，立即报告，因为已推送的版本提交正文记录 **4,735,136**，不得悄悄留下过期 Release 正文。7f 独立验收合并、推 main 且新 SHA 的整个 CI run 全绿后，才允许在新 HEAD 打附注 tag。
 
+7f 独立验收已合并 `429a633`（生产者 `21d1f83`）：仅 `std/analysis/emitc.c6` 与 `c6c/c6c.lock` 两文件；源码只把两个条件臂分别 cast 为 `void *`，保留原三目结构，lock 由真实 `c6c lock` 重生成，emitc 条目 **512838/3b6b157d**，总数仍 **62 = 56 c6c/src + 6 std/analysis**，重生成前后 SHA-256 均为 `ef77328c167e8d88dd3b947c7029f14df9b1a0c93b850efcd8f1687a143a37ba`，`build --locked` rc0。构建日志中 emitc.c6:12316 原诊断消失；C99 **136/61/38**、inproc **130+2+4+20**、run **121/0/0**、unit **87/0/0**、pm/pmtest **88/0**、perf **12/12**、AST **112/0/1**、LLVM **107/0/1**、CTest **8/8**、daily **5/5**；public/内层四个旧旗子均 rc2 未知选项零产物，public per-file/single-c 正探针分别生成 **789/916** 字节。selfhost `c6c2 == c6c3`，仍为 **4,735,136** 字节，两者 SHA-256 均为 `cd6135c31e64690d4a36295f82fac1db07898cda4bddfb835448c99eff0a4fc1`，故版本提交正文无需改数。首次验收曾发现改动误落 monitor 树而拒绝；清理错位后在指定生产者树对同一最终 diff 重新全链验收，未追加代码变更。本机非 GCC 15，最终兼容性仍以新 main CI 为准。
+
 ## 9. monitor 复核记录（不采信工人自报的部分，逐条）
 
 - `tests/unit/run.sh:60-120` 内 `diff|cmp|md5` **0 命中**（只有 `ok` 行）⇒ U5 定案。
