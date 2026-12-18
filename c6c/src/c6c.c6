@@ -77,39 +77,18 @@ typedef int64_t i64;
 #include "ldscript.c6"
 #include "arlib.c6"
 #include "pm.c6"
-/* stdlex.c6：把 std/analysis/lex.c6（AST 后端的第一块，词法器）按「宿主 C
- * 口径」并进本 TU 的桥，外加移植期脚手架 --lex-dump。必须排在 main.c6 之前
- * （main.c6 调 std_lex_dump），也排在任何依赖它的 std 模块之前；旧后端
- * c99.c6 删掉、emitc 搬完之后，这一行连同 stdlex.c6 一起摘。 */
+/* 五条 std 桥都是 public AST 后端与真 --dump-ast/--check 的永久宿主 C 组成。
+ * stdlex 必须先于 main 和其余 std 桥，提供词法器与 LxSlice/LxStr。 */
 #include "stdlex.c6"
 #include "main.c6"
 #include "ctu.c6"
 #include "embed.c6"
-/* B1 移植：std/analysis/ast + std/analysis/cfg 的桥（宿主 C 口径，含移植期脚手架
- * --ast-dump）。按「追加到块尾」排在这里（这张清单是共享文件，块尾冲突面最小）；
- * 代价是 main.c6 在它前面，所以那边给 std_ast_dump 留了一条 static 原型。必须排在
- * stdlex.c6 之后（脚手架要用那份词法器与 LxStr 替身）。AST 后端整体搬完后连本行
- * 带 src/stdast.c6 一起摘。 */
+/* AST/CFG 类型、StdArena 与 AstDump 别名供 parser、pp 和发射驱动共享。 */
 #include "stdast.c6"
-/* B1 移植：std/analysis/pp —— 预处理层的桥（宿主 C 口径，含移植期脚手架 --pp-dump）。
- * 同样只追加到块尾（这张清单是共享文件，块尾冲突面最小），所以 main.c6 在它前面，
- * 那边给 std_pp_dump 留了一条 static 原型。必须排在 stdlex.c6 / stdast.c6 之后：
- * 本桥复用 LxSlice/LxStr（char[:] 替身）与 StdArena/stdx_arena_make/stdx_arena_alloc
- * （bump 池替身），只是重新 #define 一轮别名，替身本体不复制第二份。
- * parse/emitc 整体搬完后连本行带 src/stdpp.c6 一起摘。 */
+/* stdpp 提供 Pp 类型、预处理双口径实现与 pp_locate 真源坐标反查。 */
 #include "stdpp.c6"
-/* B1 移植：std/analysis/parse —— 语法解析 + 语义层的桥（宿主 C 口径，含移植期脚手架
- * --parse-dump）。同样只追加到块尾（这张清单是共享文件，块尾冲突面最小），所以
- * main.c6 在它前面，那边给 std_parse_dump 留了一条 static 原型。必须排在
- * stdlex.c6（词法器、LxSlice/LxStr、str_is/str_eq、TK_* 别名）与 stdast.c6
- * （StdArena/stdx_arena_alloc、14 个 Ast* typedef）与 stdpp.c6 之后：本桥只重新
- * #define 一轮别名，替身本体不复制第二份。emitc 搬完后连本行带 src/stdparse.c6
- * 一起摘。 */
+/* stdparse 提供 Program/Type/Func、parse_program_file 与 PS_TOKP 环形 peek。 */
 #include "stdparse.c6"
-/* std/analysis/emitc 的桥 —— **C99 后端本体**：AST -> 可读 C99 的发射器与
- * 进程内驱动。`--emit-c` 已切到这条路，src/stdemitc.c6 必须随本文件保留。
- * 必须排在 stdlex.c6（LxSlice/LxStr）、stdast.c6（StdArena、14 个 Ast* typedef、
- * ast_*_kind_name）与 stdparse.c6（Program / parse_program_file）之后：本桥只
- * 重新 #define 一轮别名（i64/u64/f64 用 StdEm*），替身本体不复制第二份。
- * 本桥是 --emit-c 的现役实现，必须保留。 */
+/* stdemitc 是 public --emit-c 与内部 --emit-c-ast 的现役 C99 发射驱动；
+ * 它复用前面四桥的类型、arena、parser、pp/locator，必须永久保留。 */
 #include "stdemitc.c6"

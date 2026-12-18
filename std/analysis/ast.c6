@@ -54,9 +54,9 @@
  *
  * 与 std/analysis/lex.c6 同一配方（那个文件的说明是原本）：
  *
- *  1. **模块口径**（默认分支）：`import std.analysis.ast;` 的那条路
- *     （std/analysis/{parse,ub,emitc,cfg}.c6 与 examples/c6c99.c6，也就是
- *     c99cli / c99ext / std-ub / ubcheck 四条门禁在跑的行为）。
+ *  1. **模块口径**（默认分支）：std/analysis/{parse,ub,emitc,cfg}.c6 与
+ *     examples/stdub.c6 通过 import 使用，std 模块自测、std-ub/ubcheck 覆盖；
+ *     public c6c 的 c99 系列门禁走下面的宿主 C 单 TU 口径。
  *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c/src/stdast.c6 文本 include 本文件，
  *     随 `src/c6c.c6` 一个 TU 由宿主 C 编译器编出来（cmake/C6CBuild.cmake:26-35）。
  *
@@ -126,9 +126,8 @@ enum AstTypeFlag {
     AST_TF_FALLIBLE = 64,
     AST_TF_INCOMPLETE = 128,
     /* 布局属性 `__attribute__((packed))`：与 `align` 字段配对，**只给发射层**
-     * （emitc 重建 struct/声明时读它）。语义层（--parse-dump 的类型布局、
-     * sizeof 折叠、UB 引擎）读的是 parse.c6 的属性 side table，两边同源、
-     * 由 parse.c6 的 attr_record 调用点在旁边同步写入。
+     * （emitc 重建 struct/声明时读它）。语义层的布局查询、sizeof 折叠与 UB
+     * 引擎读 parse.c6 的属性 side table，两边同源、由 attr_record 同步写入。
      * 避让：128 是现有最高位，256 未占用；不改任何现有位的数值。 */
     AST_TF_PACKED = 256,
 };

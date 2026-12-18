@@ -249,22 +249,10 @@ static void usage(FILE *fp)
         "  --single-c           配 --emit-c：合并所有输入与 import 闭包成一个 .c\n"
         "  --dump-ast           std AST 的真实 S 表达式，不写 C\n"
         "  --check              std parser 只查错，不写 C（-fsyntax-only 仍走 native）\n"
-        "  --lex-dump FILE      【移植期脚手架】进程内跑 std.analysis.lex 打\n"
-        "                       token 流后退出（不编译；后续批次随旧后端一起摘）\n"
-        "  --ast-dump FILE      【移植期脚手架】进程内跑 std.analysis.{lex,ast,cfg}\n"
-        "                       打 token->AST->CFG 摘要后退出（不编译、不转交；\n"
-        "                       本批无解析器，摘要按花括号/关键字机械映射）\n"
-        "  --pp-dump FILE       【移植期脚手架】进程内跑 std.analysis.pp 打展开后\n"
-        "                       源码、pp_locate 反查与映射链后退出（不编译、不转交；\n"
-        "                       可配 -I / --pp-keep / --pp-max-expansions 等，见 src/stdpp.c6）\n"
-        "  --parse-dump FILE    【移植期脚手架】进程内跑 std.analysis.parse 打\n"
-        "                       语法树 + 语义层（符号/类型/布局/常量折叠）摘要\n"
-        "                       退出（不编译、不转交、不 fork；见 src/stdparse.c6）\n"
-        "  --emit-c-ast FILE... 【移植期脚手架】进程内跑 std.analysis.emitc，把输入\n"
-        "                       合并成**一个** C99 文件写到 -o 后退出（不编译、\n"
-        "                       不产 .o、不 fork/exec）。可配 -o / -I /\n"
-        "                       --c99-runtime=MODE / --line-markers / --no-bounds /\n"
-        "                       -test[-filter]，见 src/stdemitc.c6；--emit-c 与它同入口\n"
+        "  --emit-c-ast FILE... 【内部测试入口】直接驱动 public AST C99 后端，\n"
+        "                       默认合并成一个 .c；与 --emit-c --single-c 共用实现。\n"
+        "                       可配 -o / -I / --c99-runtime=MODE / --line-markers /\n"
+        "                       --no-bounds / -test[-filter]，见 src/stdemitc.c6\n"
         "  --emit-llvm          LLVM IR 后端：-o 写 .ll\n"
         "  --llvm-no-prefix     LLVM 符号不加 c6_ 前缀（对接 C 侧 ABI）\n"
         "  -g                   调试信息：行号表 + DWARF 段（-c 出的 .o 里带上，\n"
@@ -334,21 +322,6 @@ static int iface_emit(SrcFile *f, const char *path);
 static void ctu_set_mode(void);
 static int ctu_mode(void);
 static int ctu_emit(const char *src, const char *out, int nfiles);
-
-/* stdast.c6（B1 移植：std/analysis/ast + cfg 的桥）按「include 清单追加到块尾」
- * 排在 main.c6 之后，所以这里同样先给它的前置声明 —— 移植期脚手架，旧后端删掉、
- * AST 后端整体搬完后与 src/stdast.c6 一起摘。 */
-static int std_ast_dump(int argc, char **argv, int at);
-
-/* stdpp.c6（B1 移植：std/analysis/pp 的桥）按「include 清单追加到块尾」排在
- * main.c6 之后，所以这里同样先给它的前置声明 —— 移植期脚手架，parse/emitc 搬完
- * 后与 src/stdpp.c6 一起摘。 */
-static int std_pp_dump(int argc, char **argv, int at);
-
-/* stdparse.c6（B1 移植：std/analysis/parse 的桥）按「include 清单追加到块尾」排在
- * main.c6 之后，所以这里同样先给它的前置声明 —— 移植期脚手架，emitc 搬完后与
- * src/stdparse.c6 一起摘。 */
-static int std_parse_dump(int argc, char **argv, int at);
 
 /* stdemitc.c6 是 C99 后端本体，按「include 清单追加到块尾」排在 main.c6 之后，
  * 所以这里给它的进程内入口前置声明；--emit-c 与 --emit-c-ast 共用这一入口。 */
@@ -1195,8 +1168,7 @@ for (i = 1; i < argc; i++) {
             O.dump_ast = 1;
         } else if (strcmp(a, "--emit-c") == 0) {
             emit_mode_set_c99(); /* 进程内 AST 后端：-o 写的是 .c 源文件 */
-        } else if (strcmp(a, "--single-c") == 0
-                   || strcmp(a, "--emit-c99-single") == 0) {
+        } else if (strcmp(a, "--single-c") == 0) {
             O.single_c = 1;
         } else if (strcmp(a, "--line-markers") == 0) {
             O.line_markers = 1;
@@ -2061,31 +2033,8 @@ int main(int argc, char **argv)
     C6C_ARGV0 = argv[0];
     }
     setup_self_dir(argv[0]);
-    /* ---- 移植期脚手架（旧 c99.c6 删掉时连 src/stdlex.c6 一起摘） ----
-     * --lex-dump FILE：在**本进程内**跑 std/analysis/lex.c6 的词法器，把
-     * token 流打到 stdout 就退出。不走任何外部程序的查找/转交：
-     * 没有 fork、没有 exec、没有第二个进程，用来证明「一个程序」口径
-     * 下前端（lex）可以进程内被 c6c 调。 */
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--lex-dump") == 0)
-            return std_lex_dump(argc, argv, i);
-        /* --ast-dump FILE：同样在本进程内跑 std/analysis/{ast,cfg}.c6（桥见
-         * src/stdast.c6），打 token->AST->CFG 摘要就退出。没有 fork、没有 exec、
-         * 不查找回别的程序 —— 移植期脚手架，AST 后端整体搬完即摘。 */
-        if (strcmp(argv[i], "--ast-dump") == 0)
-            return std_ast_dump(argc, argv, i);
-        /* --pp-dump FILE：同样在本进程内跑 std/analysis/pp.c6 的预处理器（桥见
-         * src/stdpp.c6），打展开文本 + pp_locate 反查就退出。没有 fork、没有 exec、
-         * 不查找回别的程序 —— 移植期脚手架，parse/emitc 搬完即摘。 */
-        if (strcmp(argv[i], "--pp-dump") == 0)
-            return std_pp_dump(argc, argv, i);
-        /* --parse-dump FILE：同样在本进程内跑 std/analysis/parse.c6 的解析器 +
-         * 语义层（桥见 src/stdparse.c6），打 AST 概要、诊断与类型布局就退出。
-         * 没有 fork、没有 exec、不转交别的程序 —— 移植期脚手架，emitc 搬完即摘。 */
-        if (strcmp(argv[i], "--parse-dump") == 0)
-            return std_parse_dump(argc, argv, i);
-        /* --emit-c-ast FILE...：进程内跑 std/analysis/emitc.c6，把所有输入
-         * 合并成一个 C99 文件，没有 fork/exec；--emit-c 参数校验后共用这条入口。 */
+        /* 内部测试入口直接驱动 std AST 后端；public --emit-c 参数校验后共用它。 */
         if (strcmp(argv[i], "--emit-c-ast") == 0)
             return std_emitc_dump(argc, argv, i);
     }

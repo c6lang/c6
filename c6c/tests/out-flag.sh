@@ -10,9 +10,8 @@
 #     产物名取输入文件的 basename（`hello.o` / `hello.s` / `hello.c` /
 #     `hello.ll`），这一条是正常路径，别在修 issue 7 时误伤。
 #
-# 上面口径里出现的 `--emit-c`（循环项、期望产物名，以及第 1 节 grep 的**硬编码
-# 中文诊断整句**）都从 c6c/tests/emit-backend.inc 取值：`C6_EMIT_BACKEND` 一切换
-# 就一起跟上，不会只改实现漏改断言（详见 docs/design/c99-legacy-removal.md §2.3）。
+# `--emit-c` 的循环项、期望产物名与硬编码中文诊断都从 emit-backend.inc
+# 统一取值；现役 ast 腿就是 public c6c，断言与实现不会分头漂移。
 #
 # 运行：
 #   C6C=./build/c6c ./tests/out-flag.sh
@@ -31,8 +30,7 @@ resolve_tool() {
 }
 C6C=$(resolve_tool "${C6C:-./build/c6c}") || exit 1
 CC=$(resolve_tool "${CC:-cc}") || exit 1
-# 旗子名与硬编码诊断文本的唯一取值处（切换 C6_EMIT_BACKEND 时不用逐处找）。
-# legacy（默认）展开后与本文件之前的 grep 串 / 循环项 / 期望产物名逐字节相同。
+# 旗子名与硬编码诊断文本的唯一取值处；现役 ast 腿展开为 public --emit-c。
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ -f "$HERE/emit-backend.inc" ] || { echo "c6c: 缺少后端取值表 $HERE/emit-backend.inc" >&2; exit 1; }
 . "$HERE/emit-backend.inc"
@@ -107,8 +105,8 @@ for mode in -c "$EMIT_FLAG_NAME" --emit-llvm; do
     fi
 done
 
-# 3b) 切默认后的布局钉：输入在子目录、或声明 module a.b，都必须沿用 c6c
-#     的 basename 拍平，不能变成独立 c6c99 的保留层级/按 module 改名。
+# 3b) public c6c 输出布局的正向契约：输入在子目录、或声明 module a.b，
+#     都按输入 basename 拍平，不保留目录层级，也不按 module 名改路径。
 rm -rf "$WORK/outdir"
 mkdir -p "$WORK/outdir" "$WORK/nested/src" "$WORK/nested/mod"
 cat > "$WORK/nested/src/types.c6" <<'EOF'
