@@ -17,8 +17,10 @@
 #   C6Testing          原生 CTest：日常用例 + 完整回归矩阵
 #   C6Packaging        TGZ / DEB / RPM 打包
 #
-# 根 Makefile 已移除：回归用例的实现在 tests/regression.sh（纯 shell），
-# 调度由 CTest 负责。scripts/bootstrap.sh 已移除，功能由 tcc/CMakeLists.txt 取代。
+# 仓库根的 Makefile 只是 GNU make 兼容转发入口（`make check-c6c/feat` → 下面的
+# check-c6c target），不含构建逻辑；回归用例的实现在 tests/regression.sh
+# （纯 shell），调度由 CTest 负责。scripts/bootstrap.sh 已移除，功能由
+# tcc/CMakeLists.txt 取代。
 #
 #   cmake -S . -B build
 #   cmake --build build --parallel

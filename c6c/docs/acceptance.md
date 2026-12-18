@@ -2,7 +2,8 @@
 
 四条验收各自的**命令**、**当前实测**、**还差什么**。命令全部在仓库根执行；
 c6c 没有自己的 Makefile 了——它的每个目标都是 CMake target（`c6c/README.md`
-里有 `make -C c6c` → CMake target 的对照表）。
+里有 `make -C c6c` → CMake target 的对照表）。仓库根那个 `Makefile` 不是构建
+系统，只是 GNU make 的转发入口（只认 `check-c6c/feat`，无参数时只打印用法）。
 
 ```sh
 # CMake 入口（仓库根，CI 走这条）
@@ -16,10 +17,12 @@ cmake --build build --target check-c6c-perf    # 再加验收 (4)
 ctest --test-dir build -L c6c -LE perf --output-on-failure   # 验收 (1)(2)(3)
 ctest --test-dir build -L perf --output-on-failure           # 验收 (4)
 
-# GNU make 兼容入口（Unix Makefiles 生成器；等价于上面的 check-c6c）
-# 旧 build 目录也要先原地重配置一次，让 CMake 生成 GNUmakefile：
-cmake -S . -B build -DBUILD_TESTING=ON
-make -C build check-c6c/feat
+# GNU make 兼容入口（仓库根 Makefile，等价于上面的 check-c6c）；
+# 它自己确保构建目录存在且 BUILD_TESTING=ON，再转发给 CMake target：
+make check-c6c/feat                       # 默认 BUILD=out，可用 BUILD=<dir> 覆盖
+
+# 旧口径 `make -C build check-c6c/feat`（构建目录里 CMake 生成的 GNUmakefile）
+# 仍然可用，但根目录这条才是固定入口：它不读构建目录里的 Makefile/GNUmakefile。
 
 # 同一条链的细分 target（都是 CMake target，等价于以前 c6c/Makefile 里的同名目标）
 cmake --build build --target fast              # 快速门禁 ≈40 s
@@ -28,10 +31,11 @@ cmake --build build --target check-all-perf    # 上面 + 验收 (4)
 cmake --build build --target tests2-check      # 只跑 tcc 上游 tests2 闸门
 ```
 
-> 兼容入口加入前生成的 `build/` / `out/` 不能跳过这次显式重配置：旧 Makefile
-> 不认识 `check-c6c/feat` 时，GNU make 会在执行任何 CMake 重配置规则之前直接报
-> “没有规则可制作目标”。原地重跑 `cmake -S . -B <构建目录> -DBUILD_TESTING=ON`
-> 后，后续构建仍由生成的 Makefile 正常驱动，CMake 模块变更会自动触发重配置。
+> 根 Makefile 的 `check-c6c/feat` 会自己处理构建目录：不存在就 `cmake -S . -B
+> <目录> -DBUILD_TESTING=ON` 配出来；已存在但 BUILD_TESTING=OFF 就原地重配置
+> 加上它。若缓存里的源码目录和当前源码树不一致（比如换了 checkout），它直接
+> 报错退出而不动那个目录，让你换 `BUILD=<dir>`。默认 `make`（无参数）只打印
+> 用法，不会触发验收。
 
 > 跑分相关目标（`bench` / `bench-c6c` / `check-all-c6c`）需要 `python3`：
 > CMake 配置时用 `find_package(Python3 COMPONENTS Interpreter REQUIRED)` 查找解释器，
