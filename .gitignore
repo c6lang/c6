@@ -3,6 +3,11 @@
 
 # 环境/工具产生的临时文件
 /.marker-test
+/a.out
+/a.out.fn
+/*.log
+__pycache__/
+*.py[cod]
 *.o
 *.a
 *.exe
