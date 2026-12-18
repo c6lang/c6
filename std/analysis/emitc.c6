@@ -12313,7 +12313,7 @@ static AstDecl *em_tag_def_find(AstUnit *u, AstType *ref)
     for (d = u->decls; d; d = d->next) {
         if (d->kind != want || !em_str_eq(d->name, ref->name))
             continue;
-        if (want == AD_ENUM ? d->items : d->fields)
+        if (want == AD_ENUM ? (void *)d->items : (void *)d->fields)
             return d;
     }
     return 0;
