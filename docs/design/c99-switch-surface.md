@@ -232,7 +232,7 @@
 
 **文件所有权串行**：6a（`main.c6`/`stdemitc.c6`/必要 CLI 测试）→ 6b（五个测试脚本 + perf Python）→ 6c（`main.c6` + CMake/安装 + 转交专属测试）。这些文件不得无协调并行。
 
-## 8c. 批 7 收尾定案（sub-107 取证后，待 6c 独立验收合并）
+## 8c. 批 7 收尾定案（全部完成，阶段 F 冻结）
 
 - **7a 脚手架与现役注释（已完成 `4d80c89`）**：删除 `--lex-dump`、`--ast-dump`、`--pp-dump`、`--parse-dump` 的 help/dispatch 及四个桥中的 dumper 实现（明确块约 **1,522 行**）；四个宿主 C 桥保留，因为现役 std AST 后端仍使用其中的类型、arena、parser、pp/locator 与 parse ring。public 真 `--dump-ast`/`--check` 与内部 `--emit-c-ast` 不动。
 - **旧 CLI 别名同批删**：`--emit-c99-single` 不再作为 public `--single-c` 的兼容别名；public 与 stdemitc 内层都按未知选项 rc2 拒绝。合并入口统一为 `--single-c`。7a 为 public 外层和内层各加定向拒绝断言，防止只删外层后由 stdemitc 静默收下。
@@ -249,7 +249,9 @@
 
 7d 独立验收已合并 `a6b8b13`：仅 9 个文档 **+212/−144**；CHANGELOG 唯一变更为 0.8.0 段头后插入 **34 行**，段头 U+2014 字节复核，0.7.0 及更早逐字节相同；`c99-stage-f-plan.md` 仅文首 +2 行历史提示。CLI 实测 public `--emit-c99`/`--emit-c99-single`、内层 `--emit-c99-single`、四旧 dump flag 均 rc2 零产物；真 dump/check、per-file/single/缺目录语义、build、CTest **8/8** 与 daily **5/5** 全过；现行文档完成账与 §8b/§8c 全 MATCH，未出现「交付只有一个可执行文件」。
 
-- **7e 内层旧别名封口（7d 验收追加）**：7d 实测发现内部 `--emit-c-ast --emit-c99` 仍被当同义模式收下并写 C（rc0），虽非独立程序转交、也不影响 7d 文档真实性，但与「旧 C99 CLI 清干净」口径不齐。小批让 stdemitc 内层也把 `--emit-c99` 按未知选项 rc2 拒绝并加回归钉；因改动 `stdemitc.c6`，`c6c.lock` 必须同批用 `c6c lock` 重生成，pm `--locked` 正/反门禁保持 88/0。7e 验收通过后才算阶段 F 冻结点，再执行发版串。
+- **7e 内层旧别名封口（已完成 `ee66b40`）**：7d 实测发现内部 `--emit-c-ast --emit-c99` 仍被当同义模式收下并写 C（rc0），虽非独立程序转交、也不影响 7d 文档真实性，但与「旧 C99 CLI 清干净」口径不齐。现 stdemitc 内层也把 `--emit-c99` 按未知选项 rc2 拒绝并加回归钉；`c6c.lock` 同批用 `c6c lock` 重生成，pm `--locked` 正/反门禁保持 88/0。阶段 F 到此冻结。
+
+7e 独立验收已合并 `ee66b40`（生产者 `f6fd50c`）：仅 `stdemitc.c6`、`c99-inproc.sh`、`c6c.lock` 三文件；public/内层 `--emit-c99`、`--emit-c99-single` 四路均 rc2 未知选项零产物，内层/public single 与 per-file 正向探针保持 rc0。lock 在干净镜像真实重生成并与交付逐字节相同，仍 **62 = 56 c6c/src + 6 std/analysis**，正例 rc0、删 `src/pm.c6` 一行反例 rc2。C99 **136/61/38**、inproc **130+2+4+20**、run **121/0/0**、unit **87/0/0**、pm/pmtest **88/0**、AST **112/0/1**、LLVM **107/0**、perf **12/12**、CTest **8/8**、daily **5/5**，fixpoint **4,735,136**。
 
 ## 9. monitor 复核记录（不采信工人自报的部分，逐条）
 
