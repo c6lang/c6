@@ -11,6 +11,40 @@
 
 ## 0.8.0 — 2026-12-15
 
+### 阶段 F 收尾：public C99 操作面、安装契约与 lock 门禁
+
+- **public `c6c --emit-c` 已是进程内 std AST → 可读 C99**：实现位于
+  `std/analysis/emitc.c6` + `c6c/src/stdemitc.c6`；旧 IR `c6c/src/c99.c6`、独立
+  `c6c99` 程序/target/安装项、`--emit-c99` 转交与 `C6_C99` 环境变量均已删除，
+  `--emit-c99` 现在按未知选项 rc2 拒绝，`examples/c6c99.c6` 也已删除。
+- **输出与诊断口径**：默认真实 per-file，`-o <已存在目录>/` 按输入 basename 拍平，
+  目录必须预先存在；`--single-c` 合并命令行输入与 import 闭包。旧别名
+  `--emit-c99-single` 在 public 外层和 stdemitc 内层均按未知选项 rc2 拒绝。public
+  `--dump-ast` 输出真实 std AST；`--check` 使用 std parser，非法输入 rc1 且带真实
+  `file:line:col`，不写 C；它与 native 前端的 `-fsyntax-only` 是不同路径。
+- **迁移脚手架拆除**：`--lex-dump` / `--ast-dump` / `--pp-dump` / `--parse-dump`
+  均已删除并按未知选项 rc2 拒绝；四个宿主 C 桥保留，继续承载现役 std AST 后端的
+  类型、arena、parser、pp/locator 与 parse ring。内部测试入口 `--emit-c-ast` 保留，
+  不是需要推广的用户操作面。
+- **默认 CMake 安装 bin 精确为 `c6` / `c6c` / `stdub` 三个名字、两件物理二进制**：
+  `c6` 与 `c6c` 是同一个编译器二进制的两个名字；`stdub` 是独立 UB 检查器，不是
+  c6c 的组成部分。`c6c install` 仍按 `c6c/c6c.yaml` 只装 `bin/c6c`，不安装 stdub。
+  GitHub Release 仍保持 **7 个资产**；删除的是包内 bin，不是 DEB/RPM/TGZ 包矩阵或
+  校验和资产。
+- **lock 与正反门禁**：`c6c/c6c.lock` 已由 `c6c lock` 重生成，实测 **62 条 =
+  56 个 `c6c/src` + 6 个 `std/analysis`**。`c6c/tests/pm-tests.sh` 与 `pmtest`
+  同时覆盖 `build --locked` 正例 rc0，以及只缺 `src/pm.c6` 一条时 rc2 且报告
+  「不符」的反例；pm-tests/pmtest 实测 **88/0**。
+- **本轮实测门禁**：c99-cli / c99-ext / c99-import 分别 **136 / 61 / 38**；
+  inproc **130 成功 + 2 指定失败 + 4 路由 + 20 golden 坐标**；`run.sh`
+  **121/0/0**，unit **87/0/0**，AST **112/0/1**，LLVM **107/0、跳过 1**，
+  perf **12/12**；CTest c6c **8/8**、daily **5/5**；selfhost
+  **`c6c2 == c6c3`，逐字节相同，4,735,248 字节**。
+- **减量账分清编译器源码与仓库垃圾**：7a 编译器源码/现役注释合计 **+213 / −1,997**，
+  其中四个 dumper 明确块 **1,557 行**；7b 示例与仓库清理合计 **+5 / −59,612**，
+  其中 `examples/c6c99.c6` 占 **1,925 行**，其余主要是本地日志、C 残渣与 tracked
+  pyc 出仓，不能把 59,612 行全部称为编译器源码减量。
+
 ### 体积：wasm 函数可达性裁剪 + 全零初始化器进 BSS
 
 - **wasm32 后端函数可达性裁剪**（`--wasm-no-dce` 可 A/B 回退）：默认产物以

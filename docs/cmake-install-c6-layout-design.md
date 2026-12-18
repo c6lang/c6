@@ -13,7 +13,7 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| `<prefix>/bin/` | `c6`、`c6c`，以及可选的 `tcc` 兼容软链 / 交叉编译器；**唯一允许在 `c6/` 之外的目录** |
+| `<prefix>/bin/` | 默认无 tcc 时为 `c6`、`c6c`、`stdub` 三个名字、两件物理二进制；`c6`/`c6c` 同体，`stdub` 是独立 UB 检查器。另有可选的 `tcc` 兼容软链 / 交叉编译器；**唯一允许在 `c6/` 之外的目录** |
 | `<prefix>/c6/include/` | c6c 自带的 c6 语言头文件（`stdio.h` / `stddef.h` / `sys/stat.h` …），c6c 按 `argv[0]` 找这里 |
 | `<prefix>/c6/host/include/` | 宿主 C 程序用的头（`c6lib.h`、`libtcc.h`）；**必须与上一行分开**，否则 pkgconf 的 `-I` 会让 c6 的 `stdio.h` 盖掉系统头 |
 | `<prefix>/c6/lib/` | `libc6c.a` / `.so`、`libtcc.*`、`rt.c6` |
@@ -38,17 +38,17 @@
 | `cmake --build build --target check-install` | `cmake/c6-check-install.cmake.in` include configure 时烘焙的 `build/c6-installed-bin-manifest.cmake` | DESTDIR 暂存树的 `bin/` |
 | `cpack`（DEB / RPM / TGZ） | `cmake/C6Packaging.cmake` 的 `CPACK_PRE_BUILD_SCRIPTS` → `build/c6-check-package-bins.cmake` | 包内暂存树的 `bin/`，红则**不出包** |
 
-默认构建（`C6_ENABLE_TCC=OFF`）实测就是 4 条 `c6 c6c c6c99 stdub`。其中 `c6` 与
-`c6c` 是**同一个** `c6c/build/c6c` 的两次 `RENAME`，登记在 `C6_INSTALLED_BIN_DUPES`
-并由校验逐字节比对——所以「4 个名字 = 3 件产物」，不许悄悄数成 4 件或改成两个
-二进制。tcc flavour 另有 `bin/tcc` 兼容软链（`C6_INSTALLED_BIN_LINKS`）；
+默认构建（`C6_ENABLE_TCC=OFF`）的 bin 精确为 **`c6 c6c stdub` 三个名字、两件物理
+二进制**。其中 `c6` 与 `c6c` 是**同一个** `c6c/build/c6c` 的两次 `RENAME`，登记在
+`C6_INSTALLED_BIN_DUPES` 并由校验逐字节比对；`stdub` 是另一件独立 UB 检查器二进制，
+不是 c6c 的组成部分。tcc flavour 另有 `bin/tcc` 兼容软链（`C6_INSTALLED_BIN_LINKS`）；
 `--enable-cross` 产出的 `<triple>-tcc` 由 `C6_INSTALLED_BIN_EXTRA_GLOBS` 按模式放行，
 没开 cross 时 `bin/` 里出现 `*-tcc` 即违规。
 
 清单在 configure 时烘焙成脚本，所以**改了 install() 或改了这张表都必须重新
-configure** 才生效；`check-install` 目标同时依赖 `stdub` / `c6c99`，保证「全新构建
-目录 + 只建这一个 target」这条路径下产物齐备。删一条 install() 而不同批改清单，
-等价于把 `check-install` 与三个打包作业一起弄红。
+configure** 才生效；`check-install` 目标额外依赖 `stdub`，保证「全新构建
+目录 + 只建这一个 target」这条路径下独立 UB 检查器也已齐备。删一条 install() 而不同
+批改清单，等价于把 `check-install` 与三个打包作业一起弄红。
 
 ## 根因
 
@@ -83,9 +83,10 @@ configure** 才生效；`check-install` 目标同时依赖 `stdub` / `c6c99`，�
   `c6/lib/cmake/{c6,c6c}`、`c6/share/doc/c6c/...`；`<prefix>/lib` / `include` /
   `share` 下无本包文件。
 - `bin/` 的实际内容与权威清单 `C6_INSTALLED_BINS` **精确相等**（默认构建 =
-  `c6 c6c c6c99 stdub` 四个名字、三件产物；tcc flavour 另有 `tcc` 软链），
-  `check-install` 与 `cpack` 的 pre-build 钩子都按它断言——见上文
-  「`bin/` 装的是哪几条」：删一条 install() 而不同批改清单会当场红。
+  `c6 c6c stdub` 三个名字、两件物理二进制；`c6`/`c6c` 同体，`stdub` 为独立 UB
+  检查器；tcc flavour 另有 `tcc` 软链），`check-install` 与 `cpack` 的 pre-build
+  钩子都按它断言——见上文「`bin/` 装的是哪几条」：删一条 install() 而不同批改清单
+  会当场红。
 - `pkgconf` 以 `PKG_CONFIG_PATH=<stage>/<prefix>/c6/lib/pkgconfig` 查询 c6/c6lib/c6c
   成功，`--variable=prefix` 指到 DESTDIR 暂存根，`Cflags` 不含 c6 自带头文件目录；
   宿主 C 程序 `-Wall -Werror` 编得过并运行成功。

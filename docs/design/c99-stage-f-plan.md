@@ -1,5 +1,7 @@
 # 阶段 F：`--emit-c` 换成可读 C99 后端，删除旧后端与 `c6c99`
 
+> **状态**：已被 [c99-switch-surface.md](c99-switch-surface.md) §8/§8b/§8c 取代，以下为历史计划；正文不回写。
+>
 > **索引**：[文档索引](../README.md) · **相关**：[c6-ast-c99-design.md](c6-ast-c99-design.md)（原始设计与 D4/D5）、
 > [c99-backend.md](../reference/c99-backend.md)、[c99-legacy-removal.md](c99-legacy-removal.md)（影响面清单）、
 > [c99-emitc-parity.md](c99-emitc-parity.md)（失败归因清单）
