@@ -253,6 +253,8 @@
 
 7e 独立验收已合并 `ee66b40`（生产者 `f6fd50c`）：仅 `stdemitc.c6`、`c99-inproc.sh`、`c6c.lock` 三文件；public/内层 `--emit-c99`、`--emit-c99-single` 四路均 rc2 未知选项零产物，内层/public single 与 per-file 正向探针保持 rc0。lock 在干净镜像真实重生成并与交付逐字节相同，仍 **62 = 56 c6c/src + 6 std/analysis**，正例 rc0、删 `src/pm.c6` 一行反例 rc2。C99 **136/61/38**、inproc **130+2+4+20**、run **121/0/0**、unit **87/0/0**、pm/pmtest **88/0**、AST **112/0/1**、LLVM **107/0**、perf **12/12**、CTest **8/8**、daily **5/5**，fixpoint **4,735,136**。
 
+- **7f 发版 CI 兼容补丁（新增，主 CI `50211968806` 取证）**：版本提交 `214ae0f` 推 main 后，wasm32 job 的 GCC **15.2.0** 将既有 `em_tag_def_find` 中 `want == AD_ENUM ? d->items : d->fields` 的 `AstEnumItem *` / `AstField *` 条件表达式指针类型不匹配作为 error 拒绝；其余 job 全绿，未打 tag。小批只允许改 `std/analysis/emitc.c6` 这一条语句为无歧义且逐语义等价的判断，并用真实生成器重生成 `c6c.lock`。必须复现该诊断消失、全链与 selfhost 复核；若 fixpoint 字节数改变，立即报告，因为已推送的版本提交正文记录 **4,735,136**，不得悄悄留下过期 Release 正文。7f 独立验收合并、推 main 且新 SHA 的整个 CI run 全绿后，才允许在新 HEAD 打附注 tag。
+
 ## 9. monitor 复核记录（不采信工人自报的部分，逐条）
 
 - `tests/unit/run.sh:60-120` 内 `diff|cmp|md5` **0 命中**（只有 `ok` 行）⇒ U5 定案。
