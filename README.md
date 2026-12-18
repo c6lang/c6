@@ -137,17 +137,20 @@ cmake --build build --target check-all-c6c
 `tcc/libtcc1.a` 必须由能用的 tcc 编，所以这一步会用宿主 cc 把 `tcc/tcc.c` 编一个
 参考 tcc 当夹具（不安装、不进交付物）。
 
-安装时 c6c 默认就是唯一编译器：装成 `bin/c6c`，另有同内容的 `bin/c6`（兼容别名，
-`-DC6_INSTALL_C6C=OFF` 可整体关掉）。**规范布局是除 `bin/` 外一切都在 `<prefix>/c6/`
-下**；CMake 安装与 `c6c install` 用同一条落点规则——`c6c install` 是纯文件
-拷贝，只装 `bin/c6c` 与 c6c 自带的 `c6/include/`、`c6/host/include/c6lib.h`、
-`c6/lib/rt.c6`；嵌入库、pkgconf / find_package 元数据、文档和 `bin/c6` 由
+默认 CMake 安装（无 tcc）在 `bin/` 下放 **`c6`、`c6c`、`stdub` 三个名字、两件物理
+二进制**：`c6` 与 `c6c` 是同一个 c6c 编译器二进制的两个名字；`stdub` 是独立的 UB
+检查器，不是 c6c 的组成部分（`-DC6_INSTALL_C6C=OFF` 可整体关掉这组安装）。**规范布局
+是除 `bin/` 外一切都在 `<prefix>/c6/` 下**；CMake 安装与 `c6c install` 用同一条落点
+规则——`c6c install` 是纯文件拷贝，按 `c6c/c6c.yaml` 只装 `bin/c6c` 与 c6c 自带的
+`c6/include/`、`c6/host/include/c6lib.h`、`c6/lib/rt.c6`，**不安装 `bin/c6` 或
+`bin/stdub`**；嵌入库、pkgconf / find_package 元数据、文档和另外两个 bin 名字由
 CMake 安装提供：
 
 | 路径 | 内容 | 安装方式 |
 | --- | --- | --- |
-| `<prefix>/bin/c6c` | 编译器（唯一例外） | `c6c install`、CMake |
-| `<prefix>/bin/c6` | 同内容的兼容别名 | 仅 CMake |
+| `<prefix>/bin/c6c` | c6c 编译器；与 `bin/c6` 同体 | `c6c install`、CMake |
+| `<prefix>/bin/c6` | 与 `bin/c6c` 同一二进制的另一个名字 | 仅 CMake |
+| `<prefix>/bin/stdub` | 独立 UB 检查器 | 仅 CMake |
 | `<prefix>/bin/tcc` | 可选的 `tcc` 兼容软链（仅 tcc flavour） | 仅 CMake |
 | `<prefix>/c6/include/` | c6c 自带的 c6 语言头（`stdio.h` / `stddef.h` / `sys/stat.h` …） | `c6c install`、CMake |
 | `<prefix>/c6/host/include/` | 宿主 C 程序用的头（`c6lib.h`；tcc 形态还有 `libtcc.h`） | `c6lib.h`：`c6c install`、CMake；`libtcc.h`：仅 CMake |
@@ -234,7 +237,7 @@ DESTDIR="$PWD/pkg" cmake --install build   # 打包；去掉 DESTDIR 就直接�
 | `C6_ENABLE_TCC` | **`OFF`** | 是否额外构建/安装 tcc 版 c6（`tcc/c6`、`libtcc`、交叉安装、wasm）。默认关：c6c 已能自举，tcc 只作语料与参考实现保留（`tcc/` 的配置头仍会生成，语料要用） |
 | `C6_INSTALL_DOCS` | `ON` | 安装 `docs/`、`README.md`、`CHANGELOG.md` 与 `copyright` |
 | `C6_INSTALL_C6_DOCDIR` | `<prefix>/c6/share/doc/<包名>` | c6 文档目录（默认 `/usr/c6/share/doc/c6c` 或 `/usr/c6/share/doc/c6`） |
-| `C6_INSTALL_C6C` | `ON` | 安装自举编译器 `bin/c6c`（默认形态下同时是 `bin/c6`；`C6_ENABLE_TCC=ON` 时与 tcc 版 `c6` 并存） |
+| `C6_INSTALL_C6C` | `ON` | 安装自举编译器与独立 UB 检查器（默认形态为 `bin/c6c`、同体的 `bin/c6`、`bin/stdub`；`C6_ENABLE_TCC=ON` 时 `bin/c6` 归 tcc 版） |
 | `C6_PACKAGE_NAME` | 按 flavour | 包名（`c6c` / `c6`），同时决定 `<prefix>/c6/share/doc/<名>` |
 | `C6_INSTALL_CMAKE_PACKAGE` / `C6_INSTALL_PKGCONF` | `ON` | 安装 `c6Config.cmake` / `c6.pc` |
 | `BUILD_TESTING` | `ON` | 是否注册 CTest 测试；打包构建可设 `OFF` |
@@ -289,7 +292,12 @@ target 仍保留为兼容薄壳。每个用例有独立的 `build/tests/<用例>
 `build/...` 路径）。clang / node / qemu 这类可选工具缺失时，对应用例会跳过或
 明确报错，不会自动安装。
 
-默认交付的是自举编译器 `c6c` 与它的嵌入库 `libc6c`（`bin/c6` 是 c6c 的兼容别名）：
+默认交付的是自举编译器 `c6c`、它的嵌入库 `libc6c`，以及独立 UB 检查器 `stdub`。
+CMake 安装给出 `bin/c6` / `bin/c6c` / `bin/stdub` 三个名字、两件物理二进制；其中
+`bin/c6` 与 `bin/c6c` 同体，`stdub` 不是 c6c 的一部分。
+
+C99 文本后端使用 public **`c6c --emit-c`**：在 c6c 进程内把 std AST 发成可读 C99，
+默认真实 per-file，`--single-c` 合并命令行输入与 import 闭包，不再转交独立发射器。
 
 ```cmake
 find_package(c6c 0.9 REQUIRED COMPONENTS compiler libc6c)
@@ -329,7 +337,8 @@ cc $(pkgconf --cflags --libs c6) app.c -o app
 ### 打包与发布
 
 CPack 复用同一套 `install()` 清单，产出 TGZ / DEB / RPM。默认包是 **c6c**：
-自举编译器 `bin/c6c`（另加兼容别名 `bin/c6`），运行时 `c6/lib/rt.c6`、c6 语言头
+`bin/` 含 `c6`、`c6c`、`stdub` 三个名字、两件物理二进制——`c6`/`c6c` 是同一个
+自举编译器的两个名字，`stdub` 是独立 UB 检查器；另有运行时 `c6/lib/rt.c6`、c6 语言头
 `c6/include/`、宿主头 `c6/host/include/c6lib.h`、嵌入库 `libc6c`（`c6/lib/`），
 CMake / pkgconf 元数据在 `c6/lib/cmake/c6{,c}` 与 `c6/lib/pkgconfig/`，文档
 （`docs/` 33 篇 + `README.md` / `CHANGELOG.md` / `copyright`）装在
@@ -339,7 +348,7 @@ CMake / pkgconf 元数据在 `c6/lib/cmake/c6{,c}` 与 `c6/lib/pkgconfig/`，文
 `-DC6_INSTALL_C6_DOCDIR=...` 可改位置。
 
 同一份清单出两种 flavour：默认（`C6_ENABLE_TCC=OFF`）出 **c6c** 包——里面没有
-一行 tcc，编译器是 `bin/c6c`（另加兼容别名 `bin/c6`），库是 `libc6c`；显式
+一行 tcc，`bin/` 是上述三名字/两产物，库是 `libc6c`；显式
 `-DC6_ENABLE_TCC=ON` 时出 **c6** 包（tcc 版编译器 + `libtcc`）。包名由
 `C6_PACKAGE_NAME` 决定（留空时按 flavour 取 `c6c` / `c6`）；两种包装的是同一批路径，
 所以 `Provides` / `Conflicts` 让它们互斥，同一个系统只能装一个。

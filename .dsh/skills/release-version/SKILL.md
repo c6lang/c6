@@ -116,11 +116,11 @@ pkgconf 校验），改过安装布局时才需要本地跑。
 
 **跑之前先认清这几个假绿点**（2026-12-16 在发版树上逐条实测，全部踩过或证伪过）：
 
-1. **`-L c6c -LE perf` 的条数不是固定的**。`cmake/C6Testing.cmake:232-257` 的
+1. **`-L c6c -LE perf` 的条数不是固定的**。`cmake/C6Testing.cmake` 的
    `elseif(BUILD_TESTING)` 分支会把 `c6c/tests/regression-c6c.list`（92 行）注册成
-   `c6c-regression/*` 并打上 `c6c` 标签 ⇒ 同一份源码，OFF 树是 **99 条**（7 门禁 + 92 回归），
-   另一棵configure 可能只有 **7 条**。别把「7/7」和「99/99」当成两个不同结论，
-   报告时必须同时写**条数与 `-j`**。
+   `c6c-regression/*` 并打上 `c6c` 标签 ⇒ 同一份源码，OFF 树是 **100 条**（8 门禁 + 92 回归），
+   ON 树是 **8 条**。别把「8/8」和「100/100」当成两个不同结论，
+   报告时必须同时写**条数、configure 形态与 `-j`**。
 2. **`-L daily` 只在 `-DC6_ENABLE_TCC=ON` 下注册**（`C6Testing.cmake:136`
    的 `if(BUILD_TESTING AND C6_ENABLE_TCC)`）。默认 configure 是 OFF，此时 `-L daily`
    是 **0 条命中**（`Total Tests: 0`），不是 5/5。写「daily 5/5」必须写明用的哪棵树。
@@ -147,8 +147,10 @@ pkgconf 校验），改过安装布局时才需要本地跑。
    **换机器/换分支仍要自检一次**：`touch std/analysis/emitc.c6 && cmake --build build --target c6c`
    应出现 stage 行（`c6c: 用 … 编出自举编译器`）；判据用 **stage 行 + 产物 mtime**，
    不要找 ninja 的 `no work to do` 文案（这一层外层是 tcc 的 gmake，中文输出里没有那句）。
-6. **`--emit-c` / `--emit-c99` 不带 `-o` 会把 C 源写进被跟踪的 `a.out`** 并删掉 `a.out.fn`
-   ——直接覆盖工作树。任何对拍一律显式 `-o $TMPDIR/xxx.c`，跑完 `git status --porcelain` 复核。
+6. **public `--emit-c` 默认 per-file，输出要显式放进 `$TMPDIR`**。`-o <目录>/` 按输入
+   basename 拍平且目录必须已存在；`--single-c -o $TMPDIR/xxx.c` 才合并输入与 import 闭包。
+   不给 `-o` 会在当前目录写 `<basename>.c`（单文件模式写 `a.c`），可能污染工作树。
+   任何对拍都先建临时输出目录、显式给 `-o`，跑完 `git status --porcelain` 复核。
 7. **native 运行期崩溃只有 wasm32 作业会露**。`c6c/tests/std-tests.sh:1-2` 逐模块是
    `-fsyntax-only`（**只编不跑**，从不执行 test 块），全 CI 只有
    `c6c/tests/wasm/std-parity.sh` 真跑 `c6c -test`（`:292` 会报「native 自己挂了而 wasm 跑完了」，
@@ -165,25 +167,22 @@ pkgconf 校验），改过安装布局时才需要本地跑。
 8. 取证提示：**c6c 自产的 native ELF 没有节表**（`readelf -S` 报「此文件中没有节」、
    `nm`/`objdump -d` 出不来符号）。要看生成代码得
    `objdump -D -b binary -m i386:x86-64 --adjust-vma=0x400000 <bin>` 整镜像反汇编。
-9. **`C6_EMIT_BACKEND=ast` 对手动调用完全不生效**——只有 `source` 了
-   `c6c/tests/emit-backend.inc` 的脚本才认它。两条路是**不同程序不同旗子**：
-   legacy = `c6c --emit-c`，ast = **`c6c99 --emit-c99 --single-c`**（外加
-   `-I tests/c --c99-runtime=inline`）。铁证（2026-12-16 我实测）：对
-   `c6c/tests/c/trigraph.c`，`C6_EMIT_BACKEND=ast ./build/c6c -I .. --emit-c` 两次调用
-   产物 **sha 相同、1,209,087 字节、严格口径 734 条告警**（这是 legacy 的寄存器转写产物）；
-   而 `./build/c6c99 -I tests/c --c99-runtime=inline --single-c` 出的是
-   **964 字节、严格零告警**。⇒ 验新后端一律用 c6c99 那条；
-   看到 1 MB 级的产物就知道拿错后端了，此时任何「严格绿/新后端绿」的结论都是假的。
+9. **`C6_EMIT_BACKEND=ast` 只影响 source 了 `c6c/tests/emit-backend.inc` 的脚本**；
+   手动验证统一调用 public **`c6c --emit-c`**：默认 per-file，合并时加 `--single-c`，
+   需要时再加 `-I tests/c --c99-runtime=inline`。尺子的 ast 腿同样只有
+   `$C6C --emit-c --single-c`，旧独立程序、转交旗子与环境变量均已删除，不能再作为
+   发版命令或“正确后端”的判据。产物可读性/严格编译由 `c99cli`、`c99ext`、
+   `c99import` 与 `c99perf` 验证，不能靠文件体量猜后端。
    另外 `grep '某个助记符'` 的命中数不能当指令证据（函数名会撞字面），必须看上下文/字节。
-10. **尺子的可比集全是单 unit**：`grep -rl '^import ' --include='*.c6'` 在 `c6c/tests`、`c6c/bench`、
-    `tests/unit/cases` 里命中 **0 条**，而 `std` + `examples` 有 **494 条**。
-    ⇒「新后端与旧后端齐平 104/0/1」只覆盖**单文件语义**，不覆盖多模块工程。
-    判据：对真带 import 的语料（`std/container/bag.c6`）跑 `--single-c`，宿主报
-    **18 个 `unknown type name 'i64'`** 而旧后端 0 error——这种形状现有门禁一条都照不到。
-    拿单 unit 尺子的绿去证明「import 通路没问题」是假绿（2026-12-16 sub-073 实测）。
-11. **旧后端那句「0 error」要带口径说**：`c6c --emit-c` 发的同一份产物在
-    `-Wall -Wextra` 下是 **0 error / 1608 warning**（全是 `unused-label`），加 `-Werror` 就变 1608 error。
-    ⇒ 报「旧后端能编过」必须同时说明用的是哪把告警尺子，否则与新后端「严格 85/110」不可比。
+10. **单 unit 尺子不能代替 import 门禁**。`c6c/tests`、`c6c/bench` 与
+    `tests/unit/cases` 的可比集主要覆盖单文件语义；多模块必须另跑 public
+    `c6c --emit-c --single-c` 的 import 闭包回归 `c99import`，并核对 `unknown type name`
+    为零、残余错误集没有增加。发版报数把 `c99cli` / `c99ext` / `c99import` 分开写，
+    不得拿单 unit 的绿推断 import 通路已覆盖。
+11. **严格编译与性能门禁只认 public c6c**。`c99perf.py` 通过 `--c6c` 或环境变量
+    `C6C` 找同一个 public 编译器，分别测 native、`--emit-c --single-c` 与默认 per-file；
+    宿主严格口径是 `-std=c99 -O2 -pedantic -Wall -Wextra -Werror`。报告写清两种模式的
+    PASS 分母、告警数与阈值文件，不得用已删除后端的旧告警账替代本轮结果，也不得放宽阈值凑绿。
 12. **AST 里有 `line` 字段 ≠ 拿到原文件行号**（我被这条骗过两次）：`std/analysis` 的
     `->line` 存的是 **pp 展开缓冲区的坐标**——文件一旦含 `#` 指令就整体偏移，宏展开还会往回漂。
     实测凭据：带 `#include` + 宏的语料里，源文件**第 5 行**的 `spawn` 被报成 `AS_SPAWN @ 7`。

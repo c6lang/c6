@@ -16,8 +16,8 @@
 `workspace` / `flash` / `monitor` / `debug` / `help`。
 
 第一个参数是这些名字时进入工程管理，其余情况仍是普通编译器。
-回归入口：`cmake --build build --target pmtest`；当前 83 项检查（81 常规 +
-2 DEB，缺 `dpkg-deb` 时跳过 2 项）。
+回归入口：`cmake --build build --target pmtest`；当前 88 项（含 `build --locked`
+正/反门禁，缺 `dpkg-deb` 时跳过 DEB 项）。
 
 ## 版本与发布号
 
@@ -85,20 +85,24 @@ c6c 的类型系统只把 `const` 记在**对象**上（`int *const p`），基�
 
 | 选项 | 作用 |
 |---|---|
-| `--emit-c` | c6c：选 C99 输出后端，写 `.c` 源文件（[c99-backend.md](c99-backend.md)） |
-| `--emit-c99` | c6c：转交新 C99 后端 `c6c99`（c6 -> AST -> 可读 C99；默认逐文件，`--single-c` 合并，`-o`/`-I`/`--line-markers`/`--c99-runtime`/`--no-bounds`/`--dump-ast`/`--check`）；不编译、不产 `.o`；查找 `C6_C99`（设了只用它）→ `<c6c 同目录>/c6c99` → `build/c6c99` → `c6c99`，退出码透传；找不到退出 2。选项与输出布局见 [c99-backend.md](c99-backend.md) |
+| `--emit-c` | c6c 的 **public 进程内 std AST → 可读 C99 后端**，实现位于 `std/analysis/emitc.c6` + `c6c/src/stdemitc.c6`；不启动独立发射器、不产 `.o`。默认真实 per-file，支持 `-o`/`-I`/`--line-markers`/`--c99-runtime=shared\|inline\|none`/`--no-bounds` 与单文件 `-test`（[c99-backend.md](c99-backend.md)） |
+| `--single-c` | 配 `--emit-c`：把命令行输入及其 import 闭包合并成一个 `.c`；缺省输出 `a.c`，不能配 `-o <目录>/` |
+| `--dump-ast` / `--check` | public std AST/parser 诊断口，不要求另带 `--emit-c`：前者打印真实 AST，后者只查错且不写 C；非法输入 rc1，诊断带真实 `file:line:col`。native 的 `-fsyntax-only` 是另一条前端路径 |
 | `-c99` / `-o *.c` / `-o <目录>` / `-o <路径>/` | tcc 形态：选 C 后端；`-o <目录>` 给每个输入 TU 一个 `<目录>/<输入>.c` |
 | `--emit-llvm` | 两边都有：输出 LLVM IR（c6c 见 [c6c/README.md](../../c6c/README.md)，tcc 见 [llvm-backend.md](llvm-backend.md)） |
 | `--target=TRIPLE`（或 `-target=`）/ `-cc <编译器>` / `--print-targets` | tcc 形态：交叉目标，IR 交给 `clang`（[llvm-backend.md](llvm-backend.md)）；c6c 只有 `--target=aarch64 -S`（aarch64 汇编文本） |
 
-`c6c99` 直接调用时的选项与 `c6c --emit-c99` 透传后一致：`--emit-c99`（可省略）、
-`--single-c`（别名 `--emit-c99-single`）、`-o FILE|DIR`、`-I DIR`（可重复）、
-`--line-markers`、`--c99-runtime=shared|inline|none`（切片 c6 运行时落法，缺省单文件
-内联/逐文件共享）、`--no-bounds`（切片下标/区间不发边界检查）、`--dump-ast`、
-`--check`、`-h/--help`；退出码 0 成功 / 1 源码或
-发射或写文件错误 / 2 用法错误（含 `--c99-runtime` 非法取值）。逐文件布局：`module a.b` -> `<dir>/a/b.c`，无
-module 保留输入相对路径，绝对路径或越出 cwd 用 `<dir>/<basename>.c`；不给 `-o`
-写当前目录 `<basename>.c`（单文件模式 `a.c`）。
+public C99 的逐文件输出规则如下：
+
+- `-o <已存在目录>/` 时，每个命令行输入都按**输入 basename 拍平**为 `<dir>/<name>.c`；
+  `module a.b;` 与输入所在的相对/绝对子目录均不改变输出层级。目录必须已经存在，
+  驱动不自动 `mkdir`；不给 `-o` 时写当前目录 `<basename>.c`。
+- 单输入也可给 `-o out.c`；多输入给 `-o out.c` 必须加 `--single-c`。两个输入拍平到
+  同一路径会在写盘前以 rc2 报冲突；`--single-c` 中至多一个 `main`，多个以 rc1 拒绝。
+- `--dump-ast` 打印每个 unit 的真实 `ast_dump` 后退出 0，不写 C；`--check` 合法输入
+  rc0、非法输入 rc1，成功或失败都不写 C。未知选项、缺参数与非法用法 rc2。
+- 旧的独立 C99 发射器、转交选项及其环境变量已经移除；旧合并别名在外层与内层均按
+  未知选项 rc2 拒绝。用户入口只有 `c6c --emit-c [--single-c]`。
 
 ### 常用选项（默认 c6c；部分仅 tcc 形态）
 
@@ -128,7 +132,8 @@ module 保留输入相对路径，绝对路径或越出 cwd 用 `<dir>/<basename
 | `-fhost-tools` / `-ffreestanding-kernel` | kbuild host 工具形态（预定义 `__must_be_array`）/ 编内核身份宏（隐含 `-nostdlib`，忽略 C89 隐式 int 诊断与一批 gcc `-f*`/`-m*` 开关）；依据 `main.c6:861-865,1050-1061,1112-1120` |
 | `-L 目录` / `-l 名字`（`-L目录`、`-l名字` 也认） | c6c 原生静态库链接：输入是 `.o` 的完整链接里，按 `-L` 命令行顺序（最后查当前目录）找 `lib名字.a`，把归档成员展开成临时 `.o` 交给 `ld_link()`；普通归档（`ar crs`）与 thin 归档（`ar crsT`，成员是外部路径）都支持，显式 `.a` 输入在完整链接里同样展开。成员**全部**进链接（等价 `--whole-archive`），所以同一库两个成员定义同一个强符号会报「重复定义」；只找到 `.so` 时明确报「只支持静态 .a」，找不到时报出搜索过的目录并退出 2。源文件直接出 ELF 的模式（`-c` / `-run` / 默认）里 `-l` 仍「收下不生效」（`-lm` 兼容；libc/libm 常用面由自带运行时提供）。依据 `src/main.c6` 的 `-L`/`-l` 解析、`src/arlib.c6`、`tests/lib-check.sh`（19 项） |
 | `-shared` / `-nostdlib` / `-Wl,--dynamic` / `-Wl,--allow-undefined` / `-fPIC` / `-z ...` / `--hash-style` / `--build-id` / `-W*` | 链接动作与兼容开关：`-Wl,...` 只认列明的几个、其余报错，`-z` / `--hash-style` / `--build-id` 等 kbuild 开关收下不生效；依据 `parse_args()` |
-| `--check` / `--run` / `--test` / `-test-filter <子串>` | `-fsyntax-only` / `-run` / `-test` 的长别名；`-test-filter` 也支持分开写。另有长别名 `--help=-h`；依据 `main.c6:747-750,780,881-900,214` |
+| `--run` / `--test` / `-test-filter <子串>` | `-run` / `-test` 的长别名；`-test-filter` 也支持分开写。另有长别名 `--help=-h`；依据 `main.c6` 的参数解析与 `usage()` |
+| `--dump-ast` / `--check` | public std AST/parser 诊断口，不要求另带 `--emit-c`；`--check` 只查错不写 C，非法输入 rc1 且带真实位置。native `-fsyntax-only` 仍是另一条前端路径，两者不得混称 |
 | `-O` / `-std=c89\|c99\|c11` | `-O` 等价 `-O1`（默认 `-O0`）；`-std` 的 c90/gnu89/gnu99/c17/gnu17/c18/gnu18/iso9899:* 别名也认；依据 `main.c6:876-997` |
 
 典型命令：
@@ -161,7 +166,7 @@ CMake 内置目标。
 | 目标 | 作用 |
 |---|---|
 | `cmake -S . -B build` | 在构建目录生成 `config.mak` / `config.h` / `config.texi`（配置期对源码树零写入；构建期 `tcc-config` 每次比对并按需同步、清理旧目标文件，不联网） |
-| `cmake --build build` | 默认构建（`C6_ENABLE_TCC=OFF`），产物 `c6c/build/c6c`；显式 `-DC6_ENABLE_TCC=ON` 才同时构建 `tcc/c6` |
+| `cmake --build build` | 默认构建（`C6_ENABLE_TCC=OFF`），产物 `c6c/build/c6c` 与独立 UB 检查器 `c6c/build/stdub`；显式 `-DC6_ENABLE_TCC=ON` 才同时构建 `tcc/c6` |
 | `cmake --build build --target build-plain` | 上游模式构建（不定义 `C6_EXT`），用来验证「扩展关闭零行为变化」 |
 | `cmake --build build --target check-tcc` | 检查 `tcc/` 源码是否完整 |
 | `cmake --build build --target c6-clean` | 清理构建产物与自举产物 |
@@ -178,11 +183,13 @@ c6 自己的文档由 `C6_INSTALL_DOCS`（默认 `ON`）装到 `C6_INSTALL_C6_DO
 `<prefix>/c6/share/doc/tcc`）。文档里指向 `examples/` / `tests/` 源码的链接只在
 仓库内有效，安装包里不携带源码。
 
-自举编译器 c6c 默认随安装走：`C6_INSTALL_C6C`（默认 `ON`）把它装成 `bin/c6c`，
-另留一个同内容的 `bin/c6` 兼容别名（`C6_ENABLE_TCC=ON` 时 `bin/c6` 让给 tcc 版，
-c6c 只剩 `bin/c6c`）。默认形态下不构建 tcc（`C6_ENABLE_TCC` 默认 `OFF`）：
-c6c 已能自举，tcc 只作语料与参考实现保留，需要 tcc 版 c6 时显式打开。
-**除 `bin/` 外都装在 `<prefix>/c6/` 下**，CMake 安装与 `c6c install` 给出同一套落点：
+自举编译器 c6c 默认随安装走：`C6_INSTALL_C6C`（默认 `ON`）让 CMake 在无 tcc 时安装
+`bin/c6c`、同体的另一个名字 `bin/c6`，以及独立 UB 检查器 `bin/stdub`，合计三个名字、
+两件物理二进制（`C6_ENABLE_TCC=ON` 时 `bin/c6` 让给 tcc 版，仍有 `bin/c6c` 与
+`bin/stdub`）。`c6c install` 则按 `c6c/c6c.yaml` 只装 `bin/c6c`，不装 `stdub`。
+默认形态下不构建 tcc（`C6_ENABLE_TCC` 默认 `OFF`）：c6c 已能自举，tcc 只作语料与
+参考实现保留，需要 tcc 版 c6 时显式打开。**除 `bin/` 外都装在 `<prefix>/c6/` 下**，
+CMake 安装与 `c6c install` 给出同一套落点：
 
 | 路径 | 内容 |
 | --- | --- |
@@ -203,7 +210,8 @@ c6c 已能自举，tcc 只作语料与参考实现保留，需要 tcc 版 c6 时
 [根 README](../../README.md) 的「升级提示」。
 
 安装包也分两种 flavour：默认（`C6_ENABLE_TCC=OFF`）出 `c6c` 包（自举编译器 +
-`libc6c`，没有一行 tcc，文档在 `c6/share/doc/c6c/`，许可证是 c6c 的 MIT）；
+独立 UB 检查器 `stdub` + `libc6c`，bin 为 `c6`/`c6c`/`stdub` 三名字、两件物理
+二进制，没有一行 tcc，文档在 `c6/share/doc/c6c/`，许可证是 c6c 的 MIT）；
 显式 `-DC6_ENABLE_TCC=ON` 时出 `c6` 包（tcc 版编译器 + `libtcc`）。包名与
 文档落点由 `C6_PACKAGE_NAME` 决定，留空时按 flavour 取 `c6c` / `c6`。两种包
 装的是同一批路径，`Provides` / `Conflicts` 让它们互斥，同一个系统只能装一个。
@@ -236,7 +244,7 @@ c6c 已能自举，tcc 只作语料与参考实现保留，需要 tcc 版 c6 时
 | `cmake --build build --target check-aux` | 单独跑 4 个 `aux` 用例（`check-tcc` / `ubcheck` / `safegate` / `bench-async`）；`bench-async` 需要 g++/rustc/go |
 | `cmake --build build --target fast` | **c6c 替换 c6 的快速门禁**（≈40 s）：`lint` + `unit`/`irtest`/`hello`/`ctest-c6c` + `runflag`/`testflag`/`pmtest` + `objcheck`/`ldcheck`/`dyncheck`/`sharedcheck`/`printfcheck`/`esccheck`/`tmplcheck`/`bcheck`/`dbgcheck`/`asmcheck`/`a64check`/`archcheck`/`embedcheck`/`pkgcheck` + 外部语料 `c99suite`（c-testsuite 150 条）+ 上游 `tests1-check`/`tests2-check` + `llvmtest`。就是 CMake target `fast` 本身，不走 ctest |
 | `cmake --build build --target check-all-c6c` | **c6c 替换 c6 的全量门禁**（≈4 min）：`check-all-c6c` 覆盖的全量验收（自举 fixpoint / 三后端 / std 381 / tests / 诊断 / c99suite / `build-tcc` 编出 tcc 跑上游 tests2 + 第三代 selfhost）再加 `tests1-check`、`tests2-check` 两条上游闸门 |
-| `cmake --build build --target check-c6c` | 同一套 c6c 验收的 ctest 入口（`-R '^c6c-' -LE perf`，6 条用例；`check-c6c-perf` 再加性能/内存门槛） |
+| `cmake --build build --target check-c6c` | 同一套 c6c 验收的 ctest 入口（`-L c6c -LE perf`，ON 树 8 条用例；OFF 树另加 92 条回归为 100 条；`check-c6c-perf` 再加性能/内存门槛） |
 
 ### 标准库
 
