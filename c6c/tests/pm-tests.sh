@@ -306,7 +306,39 @@ fi
 ROOT=$(cd "$SELF/.." && pwd)
 (cd "$ROOT" && "$C6C" workspace list > "$WORK/root-ws.log" 2>&1)
 if grep -q '^c6c$' "$WORK/root-ws.log"; then ok "仓库 workspace 配置"; else bad "仓库 workspace 配置"; fi
-if grep -q 'src/pm.c6' "$SELF/c6c.lock"; then ok "c6c.lock 覆盖 pm.c6"; else bad "c6c.lock 覆盖 pm.c6"; fi
+# c6c 自身锁文件必须覆盖真实闭包；在临时镜像内同时钉正/反例，
+# 不在源码树跑 build，避免与并发构建争用 c6c/build/。
+LOCK_MIRROR="$WORK/c6c-locked"
+lock_gate_detail=
+if ! grep -q '\["src/pm\.c6"' "$SELF/c6c.lock"; then
+  lock_gate_detail='原 lock 缺 src/pm.c6'
+elif ! mkdir -p "$LOCK_MIRROR/c6c" \
+   || ! cp -a "$SELF/src" "$SELF/include" "$SELF/lib" \
+      "$SELF/c6c.yaml" "$SELF/c6c.lock" "$LOCK_MIRROR/c6c/" \
+   || ! cp -a "$ROOT/std" "$LOCK_MIRROR/std"; then
+  lock_gate_detail='复制临时镜像失败'
+else
+  (cd "$LOCK_MIRROR/c6c" && "$C6C" build --locked > "$WORK/c6c-lock-ok.log" 2>&1)
+  lock_ok_rc=$?
+  if [ $lock_ok_rc -ne 0 ]; then
+    lock_gate_detail="正例 rc=$lock_ok_rc"
+  elif ! sed -i '/\["src\/pm\.c6"/d' "$LOCK_MIRROR/c6c/c6c.lock"; then
+    lock_gate_detail='删除镜像 lock 的 src/pm.c6 失败'
+  else
+    (cd "$LOCK_MIRROR/c6c" && "$C6C" build --locked > "$WORK/c6c-lock-bad.log" 2>&1)
+    lock_bad_rc=$?
+    if [ $lock_bad_rc -ne 2 ]; then
+      lock_gate_detail="反例 rc=$lock_bad_rc（预期 2）"
+    elif ! grep -q '不符' "$WORK/c6c-lock-bad.log"; then
+      lock_gate_detail='反例输出缺「不符」'
+    fi
+  fi
+fi
+if [ -z "$lock_gate_detail" ]; then
+  ok "c6c.lock 覆盖 pm.c6 + --locked 正/反门禁"
+else
+  bad "c6c.lock / --locked 正/反门禁" "$lock_gate_detail"
+fi
 
 # 15) help 与 YAML 边界：未知键不能把后续列表项塞进上一个 section
 "$C6C" help > "$WORK/help.log" 2>&1
