@@ -5,8 +5,9 @@
 #   1) tests/c/*.c 恰好 113 份 + 写死名单 examples/*.c6 恰好 17 份：逐份 rc=0
 #      且产物非空，普通语料不接受「同败」或静默跳过；
 #   2) async_demo / fn_lit_demo 恰好 2 份指定失败：rc 非零、诊断匹配、无半截产物；
-#   3) 现役路由钉 4/4：public 进程内成功、旧旗子与单层别名拒绝（rc2/未知选项，
-#      含 public/内层 --emit-c99-single）、public single == --emit-c-ast、内部目录拒绝；
+#   3) 现役路由钉 4/4：public 进程内成功、旧旗子与旧别名拒绝（rc2/未知选项，
+#      含 public/内层 --emit-c99-single 与内层 --emit-c99）、public single == --emit-c-ast、
+#      内部目录拒绝；
 #   4) stdasync5 import 闭包的 20 条未支持构造坐标，ROOT 规范化并排序后与
 #      golden 多重集合逐条相等；显式反钉 (buf)、临时缓冲路径与失败产物。
 #
@@ -126,9 +127,11 @@ if timeout -k 5 "$TMO" "$C6C" --emit-c --single-c \
 else
     pin_bad=$((pin_bad + 1)); bad "钉 a：public --emit-c --single-c 进程内发射失败"
 fi
-# 路由钉 b：旧转交旗子与 single 别名都必须按未知选项退 2 且不写产物。
-# 后两条分别钉 public 外层和直接调用 stdemitc 的内层，不共享同一条命令。
-rm -f "$bogus.t" "$bogus.public-single" "$bogus.internal-single"
+# 路由钉 b：旧转交旗子与旧别名都必须按未知选项退 2 且不写产物。
+# 各条分别钉 public 外层与直接调用 stdemitc 的内层，不共享同一条命令；
+# 最后一条钉内层不再把旧名 --emit-c99 当同义模式收下（7e）。
+rm -f "$bogus.t" "$bogus.public-single" "$bogus.internal-single" \
+    "$bogus.internal-c99"
 "$C6C" --emit-c99 --single-c -o "$bogus.t" "$CORPUS/fib.c" >"$W/pin-b.log" 2>&1
 rc=$?
 "$C6C" --emit-c --emit-c99-single -o "$bogus.public-single" "$CORPUS/fib.c" \
@@ -137,6 +140,9 @@ public_single_rc=$?
 "$C6C" --emit-c-ast --emit-c99-single -o "$bogus.internal-single" "$CORPUS/fib.c" \
     >"$W/pin-b-internal-single.log" 2>&1
 internal_single_rc=$?
+"$C6C" --emit-c-ast --emit-c99 -o "$bogus.internal-c99" "$CORPUS/fib.c" \
+    >"$W/pin-b-internal-c99.log" 2>&1
+internal_c99_rc=$?
 if [ "$rc" -eq 2 ] && grep -q '未知选项' "$W/pin-b.log" \
         && grep -q -- '--emit-c99' "$W/pin-b.log" && [ ! -e "$bogus.t" ] \
         && [ "$public_single_rc" -eq 2 ] \
@@ -146,10 +152,14 @@ if [ "$rc" -eq 2 ] && grep -q '未知选项' "$W/pin-b.log" \
         && [ "$internal_single_rc" -eq 2 ] \
         && grep -q '未知选项' "$W/pin-b-internal-single.log" \
         && grep -q -- '--emit-c99-single' "$W/pin-b-internal-single.log" \
-        && [ ! -e "$bogus.internal-single" ]; then
+        && [ ! -e "$bogus.internal-single" ] \
+        && [ "$internal_c99_rc" -eq 2 ] \
+        && grep -q '未知选项' "$W/pin-b-internal-c99.log" \
+        && grep -q -- '--emit-c99' "$W/pin-b-internal-c99.log" \
+        && [ ! -e "$bogus.internal-c99" ]; then
     pin=$((pin + 1))
 else
-    pin_bad=$((pin_bad + 1)); bad "钉 b：旧旗子/single 别名应双层按未知选项退 2 且不写产物（rc=$rc public=$public_single_rc internal=$internal_single_rc）"
+    pin_bad=$((pin_bad + 1)); bad "钉 b：旧旗子/旧别名应双层按未知选项退 2 且不写产物（rc=$rc public=$public_single_rc internal=$internal_single_rc internal-c99=$internal_c99_rc）"
 fi
 # 路由钉 c：public 默认与内部 AST 入口同产物；这只是现役路由钉，不算语料新增覆盖。
 "$C6C" --emit-c --single-c -o "$bogus.default" "$CORPUS/fib.c" >"$W/pin-c.log" 2>&1
@@ -167,7 +177,7 @@ elif [ -f "$W/fib.c" ]; then
 else
     pin=$((pin + 1))
 fi
-echo "c6c: 默认路由钉（public 成功 / 旧旗子与 single 别名双层拒绝 / public == 内部 / 内部目录拒）：$pin/4"
+echo "c6c: 默认路由钉（public 成功 / 旧旗子与旧别名双层拒绝 / public == 内部 / 内部目录拒）：$pin/4"
 
 # 20 条真实 golden 坐标（sub-097 的 std/async 四文件多重集合，已按 LC_ALL=C 排序）。
 cat >"$W/coord.golden" <<'EOF'
