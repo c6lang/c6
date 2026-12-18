@@ -234,12 +234,14 @@
 
 ## 8c. 批 7 收尾定案（sub-107 取证后，待 6c 独立验收合并）
 
-- **7a 脚手架与现役注释**：删除 `--lex-dump`、`--ast-dump`、`--pp-dump`、`--parse-dump` 的 help/dispatch 及四个桥中的 dumper 实现（明确块约 **1,522 行**）；四个宿主 C 桥保留，因为现役 std AST 后端仍使用其中的类型、arena、parser、pp/locator 与 parse ring。public 真 `--dump-ast`/`--check` 与内部 `--emit-c-ast` 不动。
+- **7a 脚手架与现役注释（已完成 `4d80c89`）**：删除 `--lex-dump`、`--ast-dump`、`--pp-dump`、`--parse-dump` 的 help/dispatch 及四个桥中的 dumper 实现（明确块约 **1,522 行**）；四个宿主 C 桥保留，因为现役 std AST 后端仍使用其中的类型、arena、parser、pp/locator 与 parse ring。public 真 `--dump-ast`/`--check` 与内部 `--emit-c-ast` 不动。
 - **旧 CLI 别名同批删**：`--emit-c99-single` 不再作为 public `--single-c` 的兼容别名；public 与 stdemitc 内层都按未知选项 rc2 拒绝。合并入口统一为 `--single-c`。7a 为 public 外层和内层各加定向拒绝断言，防止只删外层后由 stdemitc 静默收下。
 - **7b 示例与垃圾**：删除无构建/安装/测试依赖的 `examples/c6c99.c6`（**1,925 行**）；删除 `git ls-files` 确认的 13 个根目录日志/C 残渣/空文件与 tracked pyc，补精准 ignore。`out/` 的 1,573 个 tracked 文件另立治理批，不混入。
 - **7c lock 与门禁**：所有 `.c6` 改完后用 `c6c lock` 重生成真实闭包（6c+7a 快照为 **62 条**），不得手工凑数；三个独立入口与 `std/analysis/ub.c6` 不属于此闭包。升级 `pm-tests.sh` 现有单项钉，在 TMP 镜像同时验 `build --locked` 正例 rc0、缺 `src/pm.c6` 一条后 rc2 且报「不符」。
 - **7d 现行文档与 CHANGELOG**：README/CLI/C99 后端/安装布局与发版 skill 改为 public `--emit-c`、默认 per-file、`--single-c`、真 dump/check；安装 bin 为 `{c6,c6c,stdub}` 三名字/两产物。`stdub` 是独立 UB 检查器；不得写成「交付只有一个可执行文件」。历史设计文档与旧 CHANGELOG 段不做全仓替换。
 - **依赖顺序**：必须先等 6c 合并，再按 **7a → 7b → 7c → 7d**。lock 含 main/stdemitc hash，不能提前生成；7d 不改 `.c6`，不会使 7c 失效。每批独立验收。
+
+7a 独立验收已合并 `4d80c89`：19 文件 **+213 / −1,997**（四个 dumper 明确块 1,557 行，另含专属宏与过期注释）；四旧 flag 与 `--emit-c99-single` 外层/内层均 rc2 未知选项零产物，真 `--dump-ast`/`--check` 正反例、per-file 与 single 严格编译、cli/ext/import **136/61/38**、inproc **130+2+4+20**、unit **87/0/0**、AST **112/0/1**、LLVM **107/0**、perf **12/12**、CTest **8/8**、daily **5/5**，fixpoint **4,735,248**。
 
 ## 9. monitor 复核记录（不采信工人自报的部分，逐条）
 
