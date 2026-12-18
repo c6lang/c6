@@ -132,6 +132,18 @@ if(BUILD_TESTING)
     USES_TERMINAL
     COMMENT "c6c: 验收 (1)(2)(3)：fixpoint / 全部后端 / 语料 / 编出 tcc + 第三代 selfhost / 上游 tests1·tests2")
 
+  # CMake target 名不能含 `/`，但 GNU make 会优先读取 GNUmakefile。先包含
+  # CMake 生成的 Makefile，保留 default_target、全部内建规则与 `<target>/fast`
+  # 语义；兼容入口只依赖原 target，不另写 COMMAND，也不递归调用 make。
+  if(CMAKE_GENERATOR STREQUAL "Unix Makefiles")
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/GNUmakefile"
+         CONTENT [=[include Makefile
+
+check-c6c/feat: check-c6c
+.PHONY : check-c6c/feat
+]=])
+  endif()
+
   add_custom_target(check-c6c-perf
     COMMAND "${CMAKE_CTEST_COMMAND}" ${_c6c_ctest_jflag}
             --output-on-failure -R "^c6c-|^c6c$"

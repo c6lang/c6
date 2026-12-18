@@ -16,6 +16,9 @@ cmake --build build --target check-c6c-perf    # 再加验收 (4)
 ctest --test-dir build -L c6c -LE perf --output-on-failure   # 验收 (1)(2)(3)
 ctest --test-dir build -L perf --output-on-failure           # 验收 (4)
 
+# GNU make 兼容入口（Unix Makefiles 生成器；等价于上面的 check-c6c）
+make -C build check-c6c/feat
+
 # 同一条链的细分 target（都是 CMake target，等价于以前 c6c/Makefile 里的同名目标）
 cmake --build build --target fast              # 快速门禁 ≈40 s
 cmake --build build --target check-all-c6c     # 验收 (1)(2)(3)
