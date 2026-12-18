@@ -103,7 +103,7 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
   COMMAND "${CMAKE_COMMAND}" -E env C6C_LINK_WITH_RT=1
           "${C6C_BIN}" -o "${C6C_OBJCOPY}" "${C6C_DIR}/src/objcopy.c6"
-  DEPENDS c6c "${C6C_DIR}/src/objcopy.c6"
+  DEPENDS c6c "${C6C_DIR}/src/objcopy.c6" "${C6C_DIR}/lib/rt.c6"
   COMMENT "c6c: 用 c6c 自编译 objcopy（去 binutils 阶段 4）"
   VERBATIM)
 add_custom_target(c6c-objcopy ALL DEPENDS "${C6C_OBJCOPY}")
@@ -118,7 +118,15 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
   COMMAND "${CMAKE_COMMAND}" -E env C6C_LINK_WITH_RT=1
           "${C6C_BIN}" -o "${C6C_AR}" "${C6C_DIR}/src/artool.c6"
-  DEPENDS c6c "${C6C_DIR}/src/artool.c6"
+  # 与上面 objcopy 同一类漏洞：命令行走的是宿主 C 的文本 include，CMake 只看得到
+  # 命令行上那一个源文件。std/analysis 那份补在 cmake/C6C.cmake:56-81（桥块
+  # c6c/src/{stdlex,stdast,stdpp,stdparse}.c6 文本 include 了 std/analysis 的
+  # lex/ast/cfg/pp/parse，实测 `cc -x c -M` 闭包 61 个源文件 = 56 个 c6c/src +
+  # 5 个 std/analysis，原先只声明了前者）；这一条补的是自动挂进来的自带运行时
+  # c6c/lib/rt.c6（判定见 src/main.c6:2182，候选路径解析见 :2189；strace 实测
+  # 打开 "c6c/build/../lib/rt.c6"）。两处都只加 DEPENDS、命令行一字不改，
+  # 所以产物体逐字节不变（实测 c6c / stdub / objcopy / ar 修前后 sha256 相同）。
+  DEPENDS c6c "${C6C_DIR}/src/artool.c6" "${C6C_DIR}/lib/rt.c6"
   COMMENT "c6c: 用 c6c 自编译 ar（去 binutils 阶段 4）"
   VERBATIM)
 add_custom_target(c6c-ar ALL DEPENDS "${C6C_AR}")

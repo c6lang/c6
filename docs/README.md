@@ -61,14 +61,20 @@ tests2 / c-testsuite 的**编译语料**，以及 c6c 的**差分 oracle**（`bu
 | [../c6c/README.md](../c6c/README.md) | c6c 自举编译器总入口 | 现行 | c6c 编译与验收 |
 | [../c6c/docs/management.md](../c6c/docs/management.md) | c6c 工程管理规范（清单/锁/打包/固件） | 现行 | 用 c6c 管理工程 |
 | [../c6c/docs/acceptance.md](../c6c/docs/acceptance.md) | c6c 四条验收命令与数字 | 现行 | 查 c6c 验收基线 |
-| [reference/c99-backend.md](reference/c99-backend.md) | C99 输出后端（c6c 默认 + tcc 形态；含 c6c99 性能门禁） | 现行 | 跨平台、自举、性能门禁 |
+| [reference/c99-backend.md](reference/c99-backend.md) | C99 输出后端（c6c 默认 + tcc 形态；含 public `c6c --emit-c` 性能门禁） | 现行 | 跨平台、自举、性能门禁 |
 | [reference/llvm-backend.md](reference/llvm-backend.md) | LLVM IR 后端（tcc 形态；c6c 仅 `--emit-llvm`） | 现行（需 `C6_ENABLE_TCC=ON`） | 交叉编译 |
 | [design/plan.md](design/plan.md) | 语言设计总方案 | 现行 | 改语义前 |
 | [design/implementation-notes.md](design/implementation-notes.md) | 实现说明与实现位置 | 现行 | 改代码 |
 | [design/gc-design.md](design/gc-design.md) | 引用计数 GC 设计 | 已落地 | 动托管引用 |
 | [design/closure-design.md](design/closure-design.md) | 函数字面量与闭包设计 | V1/V2 已落地 | 动闭包 |
 | [design/generics-design.md](design/generics-design.md) | 泛型设计 | 已落地 | 动模板 |
-| [design/c6-ast-c99-design.md](design/c6-ast-c99-design.md) | c6 → AST → 人类可读 C99：AST 模块、发射器、体积目标 | 已落地（CLI/发射器/性能门禁） | 做可读 C99 输出 / 动 `std/analysis` |
+| [design/c6-ast-c99-design.md](design/c6-ast-c99-design.md) | c6 → AST → 人类可读 C99：AST 模块、发射器、体积目标 | 已落地（public `c6c --emit-c` 与性能门禁） | 做可读 C99 输出 / 动 `std/analysis` |
+| [design/c99-stage-f-plan.md](design/c99-stage-f-plan.md) | 阶段 F 的历史计划；正文保留作决策记录 | **历史计划**；现役状态见 [c99-switch-surface.md §8c](design/c99-switch-surface.md#8c-批-7-收尾定案sub-107-取证后待-6c-独立验收合并) 的已完成记录 | 考古；查现行切换结论与批 7 完成账 |
+| [design/c99-emitc-parity.md](design/c99-emitc-parity.md) | 新发射器与旧后端的逐 op / 逐文件差分归因与批次切分（批次 1–10） | 进行中 | 补 `std/analysis/emitc.c6` 的语言面缺口 |
+| [design/c99-parity-baseline.md](design/c99-parity-baseline.md) | 四把尺子的同刻基线（发射 / 严格编译 / `cc -w -O1` 行为 / 产物体量）+ `em_todo` 命中逐条归属 | 有效（数字随分支推进需复测） | 判断「能不能删旧后端」、引用 parity 数字 |
+| [design/c99-runtime-contract.md](design/c99-runtime-contract.md) | 新后端要复刻的运行时契约：协程任务帧 / GC 描述符 / 线程与原子跳板，含必发清单与不该复刻项 | 有效 | 动批次 5（new/GC）或批次 6（async/spawn） |
+| [design/c99-legacy-removal.md](design/c99-legacy-removal.md) | 删旧 C99 后端的工程面：构建图、消费方清单、三条落地路线的实测判定、回滚方案 | 判定已更新（A/C 不可行，只剩 B） | 执行删除与切默认 |
+| [design/c99-in-c6c-port-plan.md](design/c99-in-c6c-port-plan.md) | 发射器落进 c6c 的形状取舍：B1/B2/B3 量化对比、三条件钉成可跑判据、IR 够不够的逐项清单、分批计划 | **B1 已拍板**（B2/B3 淘汰），配方首刀已落地 | 搬 `std/analysis` 进 c6c / 判「一个程序」是否成立 |
 | [design/ub-complete-design.md](design/ub-complete-design.md) | 完整 UB 检查：诚实清单 8 项 + 全 UB 分类无静默跳过 | 实施中 | 动 UB 检查器 |
 | [design/tests2-boot-tests-migration-feasibility.md](design/tests2-boot-tests-migration-feasibility.md) | tests2 与裸机测试收拢到 `tests/` 的可行性 | 调研（结论已定，未执行） | 排期迁移前 |
 | [design/dynamic-library-completion.md](design/dynamic-library-completion.md) | c6c 动态库补齐：`.so` 产出端 GOT + 消费端链接 `.so` | 已落地（第 310 轮） | 动 `-fPIC` / `-shared` / `.so` 输入 |

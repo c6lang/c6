@@ -117,16 +117,17 @@ static void glob_store(u32 goff, u32 off, u32 ty, u64 v)
     /* 这个位置后面被直接写了值，前面排队的重定位就作废了。重定位是最后统一
      * 打的补丁，不取消的话会反过来盖掉这里写的值：
      * `{[0 ... 3] = &f, [1] = 0}` 里那个 0 就白写了。两张表都要清：DFIX 是
-     * 符号重定位，C99_RLOFF 是数据段内部地址（`[0 ... 3] = "wide"` 再被
-     * `[2] = "narrow"` 覆盖时，就会在槽 2 留下一条多余的 C99 重定位）。LLVM
+     * 符号重定位，DR_OFF 是数据段内部地址（`[0 ... 3] = "wide"` 再被
+     * `[2] = "narrow"` 覆盖时，就会在槽 2 留下一条多余的内部重定位）。LLVM
      * 后端把每条重定位排成一个 i64 字段，同偏移留两条会让后面的数据整体错位。 */
     data_fixup_drop_range(goff + off, goff + off + (sz ? sz : 1));
-    c99_reloc_drop_range(goff + off, goff + off + (sz ? sz : 1));
+    dr_reloc_drop_range(goff + off, goff + off + (sz ? sz : 1));
     for (i = 0; i < sz; i++)
         DATA_IMG.p[goff + off + i] = (u8)(v >> (8 * i));
-    /* 指向数据段内部的绝对地址：C99 后端要按自己的基址重打一遍 */
+    /* 指向数据段内部的绝对地址：记进共享表 DR_*（c6c/src/datareloc.c6），
+     * 收尾由 native / LLVM / C99 三个后端各自回填，与当前选哪个后端无关 */
     if (sz == 8 && v >= (u64)DATA_VA(0) && v < (u64)DATA_VA(DATA_IMG.n))
-        c99_reloc_add(goff + off, (u32)(v - (u64)DATA_VA(0)));
+        dr_reloc_add(goff + off, (u32)(v - (u64)DATA_VA(0)));
 }
 
 /* 全局初始化器里的标量常量：走完整的常量表达式链（`A | B`、`sizeof(T)`、

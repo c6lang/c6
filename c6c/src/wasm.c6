@@ -2477,7 +2477,7 @@ static void wasm_emit_fn(IrFn *f, u32 func_sym)
         return;
     }
     /* async 任务体：pa_func_def 的 wasm 分支走的是 `pa_emit_fn` 的早退
-     * （C99_MODE || llvm_mode() || wasm_mode() → pa_emit_fn → 这里），
+     * （emit_mode() 的 EM_C99 / EM_LLVM / EM_WASM 位 → pa_emit_fn → 这里），
      * 到不了下面 native 那条 `async_body_dispatch(); …` 的路，所以恢复分发
      * 得由后端自己补在体尾。补完必须重跑一遍 ir_optimize：pa_emit_fn 已经
      * 优化过一遍，而分发是刚加进去的（native 路径同样是"先补分发再优化"）。

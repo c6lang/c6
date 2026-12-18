@@ -7,10 +7,15 @@
 #   * 以 err 结束的块报 FAIL（带错误消息、走 stderr），进程退出码非 0；
 #   * 空块算 PASS；零个块（或被过滤空了）时静默退出 0，和 tcc 一样；
 #   * -test -o 只写文件不跑；多文件（多 TU）的块都登记进来；
-#   * 和 -fsyntax-only/-c/-E/--emit-c/--emit-llvm 互斥，-nostdlib 不行。
+#   * native 与 --emit-c --single-c 都合成 runner；public AST filter-only 同样开 test；
+#   * native 与 -fsyntax-only/-c/-E/--emit-llvm 互斥；AST per-file + test 明确 rc2。
 set -u
 
 C6C=${C6C:-./build/c6c}
+# 互斥断言里的旗子名从唯一取值处来（C6_EMIT_BACKEND 切换时与 main.c6 一起跟上）。
+HERE=$(cd "$(dirname "$0")" && pwd)
+[ -f "$HERE/emit-backend.inc" ] || { echo "c6c: 缺少后端取值表 $HERE/emit-backend.inc" >&2; exit 1; }
+. "$HERE/emit-backend.inc"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 TMPDIR="$WORK/tmp"
@@ -211,8 +216,8 @@ for f in same diamond; do
     fi
 done
 
-# 7) 模式互斥：-test 是"编完就跑"，和只出文件/只查错的模式不能一起用
-for badflag in -fsyntax-only -c -E --emit-c --emit-llvm -nostdlib; do
+# 7) native 模式互斥：-test 是"编完就跑"，和只出文件/只查错的模式不能一起用。
+for badflag in -fsyntax-only -c -E --emit-llvm -nostdlib; do
     "$C6C" -test "$badflag" -o "$WORK/x" "$WORK/blocks.c6" >"$WORK/m.out" 2>"$WORK/m.err"
     rc=$?
     if [ "$rc" = 2 ]; then
@@ -221,6 +226,80 @@ for badflag in -fsyntax-only -c -E --emit-c --emit-llvm -nostdlib; do
         bad "-test 与 $badflag 互斥" "退出码 $rc（应为 2）：$(cat "$WORK/m.err")"
     fi
 done
+
+# 8) public AST single-c 的 test runner：沿用同一夹具，PASS/FAIL 与 native 对照。
+"$C6C" --emit-c --single-c -test -o "$WORK/ast.c" "$WORK/blocks.c6" \
+    >"$WORK/ast.log" 2>"$WORK/ast.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -s "$WORK/ast.c" ] \
+   && [ "$(grep -c 'void c6test_[0-9]' "$WORK/ast.c")" = 2 ] \
+   && [ "$(grep -c '__c6c_test_run' "$WORK/ast.c")" = 1 ]; then
+    ok "public --single-c -test 产出唯一 runner"
+else
+    bad "public --single-c -test 发射" "rc=$rc：$(cat "$WORK/ast.err")"
+fi
+if cc -std=c99 -w -O0 "$WORK/ast.c" -o "$WORK/ast" >"$WORK/astcc.log" 2>&1; then
+    "$WORK/ast" >"$WORK/ast.out" 2>"$WORK/ast.runerr"
+    arc=$?
+    if [ "$arc" = 0 ] && cmp -s "$WORK/all.out" "$WORK/ast.out" \
+       && [ ! -s "$WORK/ast.runerr" ]; then
+        ok "public AST test PASS 与 native 相同"
+    else
+        bad "public AST test 运行" "rc=$arc：$(cat "$WORK/ast.out")$(cat "$WORK/ast.runerr")"
+    fi
+else
+    bad "public AST test 宿主 cc" "$(cat "$WORK/astcc.log")"
+fi
+"$C6C" --emit-c --single-c "-test-filter=算术" -o "$WORK/astf.c" "$WORK/blocks.c6" \
+    >"$WORK/astf.log" 2>"$WORK/astf.err"
+if [ $? = 0 ] && cc -std=c99 -w -O0 "$WORK/astf.c" -o "$WORK/astf" \
+       >"$WORK/astfcc.log" 2>&1; then
+    "$WORK/astf" >"$WORK/astf.out" 2>"$WORK/astf.err"
+    frc=$?
+    if [ "$frc" = 0 ] && [ "$(grep -c '^PASS:' "$WORK/astf.out")" = 1 ] \
+       && grep -qx 'PASS: 算术' "$WORK/astf.out"; then
+        ok "public AST filter-only 只跑命中项"
+    else
+        bad "public AST filter-only 运行" "rc=$frc：$(cat "$WORK/astf.out")"
+    fi
+else
+    bad "public AST filter-only 发射" "$(cat "$WORK/astf.err")$(cat "$WORK/astfcc.log")"
+fi
+sed '/^#if defined FAILING$/d; /^#endif$/d' "$WORK/blocks.c6" > "$WORK/blocks-fail.c6"
+"$C6C" --emit-c --single-c -test -o "$WORK/astbad.c" "$WORK/blocks-fail.c6" \
+    >"$WORK/astbad.log" 2>"$WORK/astbad.err"
+if [ $? = 0 ] && cc -std=c99 -w -O0 "$WORK/astbad.c" -o "$WORK/astbad" \
+       >"$WORK/astbadcc.log" 2>&1; then
+    "$WORK/astbad" >"$WORK/astbad.out" 2>"$WORK/astbad.runerr"
+    brc=$?
+    if [ "$brc" != 0 ] && cmp -s "$WORK/f.out" "$WORK/astbad.out" \
+       && cmp -s "$WORK/f.err" "$WORK/astbad.runerr"; then
+        ok "public AST test FAIL 与 native 相同"
+    else
+        bad "public AST test FAIL" "rc=$brc：$(cat "$WORK/astbad.out")$(cat "$WORK/astbad.runerr")"
+    fi
+else
+    bad "public AST test FAIL 发射" "$(cat "$WORK/astbad.err")$(cat "$WORK/astbadcc.log")"
+fi
+"$C6C" --emit-c -test -o "$WORK/outdir" "$WORK/blocks.c6" \
+    >"$WORK/pft.out" 2>"$WORK/pft.err"
+rc=$?
+if [ "$rc" = 2 ] && grep -q '需要 --single-c' "$WORK/pft.err" \
+   && [ ! -e "$WORK/outdir" ]; then
+    ok "public AST per-file + test 明确 rc2 且无产物"
+else
+    bad "public AST per-file + test" "rc=$rc：$(cat "$WORK/pft.err")"
+fi
+
+"$C6C" --emit-c "-test-filter=算术" -o "$WORK/outdir" "$WORK/blocks.c6" \
+    >"$WORK/pff.out" 2>"$WORK/pff.err"
+rc=$?
+if [ "$rc" = 2 ] && grep -q '需要 --single-c' "$WORK/pff.err" \
+   && [ ! -e "$WORK/outdir" ]; then
+    ok "public AST per-file + filter-only 同样 rc2 且无产物"
+else
+    bad "public AST per-file + filter-only" "rc=$rc：$(cat "$WORK/pff.err")"
+fi
 
 echo "-test 回归：通过 $pass / 失败 $fail"
 [ "$fail" -eq 0 ]

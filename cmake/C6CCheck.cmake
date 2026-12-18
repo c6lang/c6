@@ -27,11 +27,36 @@ function(c6c_target name)
     VERBATIM)
 endfunction()
 
+# --- 后端开关：C6_EMIT_BACKEND（唯一取值处 c6c/tests/emit-backend.inc）-----------
+#
+# 消费 `--emit-c` 产物的五条门禁（c99test / unitcheck / testflag / outflag /
+# emitheader）不再各自写死旗子名，而是 source 同一张表，由这个变量选后端：
+#
+#   留空（默认）/ ast → `c6c --emit-c --single-c`（进程内 AST 后端）。
+#   legacy             → 已随旧 IR 路由停用；configure 与脚本都显式拒绝，
+#                        不让它走新后端却自称 legacy。
+#
+# 新路由只依赖 c6c，所有 C99 文本后门禁都在 public 进程内入口上运行。
+set(C6_EMIT_BACKEND "$ENV{C6_EMIT_BACKEND}" CACHE STRING
+  "c6c 门禁的 C99 文本后端：空或 ast=c6c --emit-c --single-c（默认）；legacy 已停用")
+set(_c6c_emit_env)
+set(_c6c_emit_deps)
+if("${C6_EMIT_BACKEND}" STREQUAL "" OR "${C6_EMIT_BACKEND}" STREQUAL "ast")
+  if("${C6_EMIT_BACKEND}" STREQUAL "ast")
+    set(_c6c_emit_env C6_EMIT_BACKEND=ast)
+  endif()
+  message(STATUS "c6c: 门禁的 C99 文本后端 = ast（c6c --emit-c --single-c）")
+else()
+  message(FATAL_ERROR
+    "C6_EMIT_BACKEND='${C6_EMIT_BACKEND}' 不认识（只支持 空 / ast；legacy 已停用）")
+endif()
+
 # --- 2.1 单元测试（统一入口：tests/unit/run.sh）---
 # 内置自测（类型表 / IR 编码）、IR dump 稳定、以及 tests/unit/cases/*.c6
 # 里每份自断言程序（`.meta` 里声明三后端就跑三遍）。加用例只改 tests/unit，
 # 不用动 CMake / CI。
-c6c_target(unitcheck ENV C6C=${C6C_BIN} ROOT=${C6C_ROOT} DEPENDS c6c-tcc-corpus
+c6c_target(unitcheck ENV C6C=${C6C_BIN} ROOT=${C6C_ROOT} ${_c6c_emit_env}
+  DEPENDS c6c-tcc-corpus ${_c6c_emit_deps}
   COMMAND "${C6C_ROOT}/tests/unit/run.sh"
   COMMENT "c6c: unitcheck（tests/unit 单元测试：类型表/IR 自测 + IR 稳定 + 特性断言）")
 
@@ -42,10 +67,12 @@ c6c_target(hello
 
 # --- 2.2 前端 / 后端 / 命令行回归 ---
 c6c_target(runflag ENV C6C=${C6C_BIN} COMMAND ./tests/run-flag.sh)
-c6c_target(testflag ENV C6C=${C6C_BIN} COMMAND ./tests/test-flag.sh)
+c6c_target(testflag ENV C6C=${C6C_BIN} ${_c6c_emit_env} DEPENDS ${_c6c_emit_deps}
+  COMMAND ./tests/test-flag.sh)
 # `-o` 的路径语义：链接模式必须给文件（给目录 / 不存在的目录都要报错且不留
 # 产物），只出文件的模式才允许给已有目录。issue 7 的回归。
-c6c_target(outflag ENV C6C=${C6C_BIN} COMMAND ./tests/out-flag.sh)
+c6c_target(outflag ENV C6C=${C6C_BIN} ${_c6c_emit_env} DEPENDS ${_c6c_emit_deps}
+  COMMAND ./tests/out-flag.sh)
 c6c_target(ctest-c6c ENV C6C=${C6C_BIN} COMMAND ./tests/run.sh
   COMMENT "c6c: ctest-c6c（前端/后端回归，tests/run.sh）")
 
@@ -57,7 +84,8 @@ c6c_target(pmtest ENV C6C=${C6C_BIN} COMMAND ./tests/pm-tests.sh
 c6c_target(objcheck ENV C6C=${C6C_BIN} COMMAND ./tests/obj-check.sh)
 # -emit-header FILE：模块导出写成普通 C 头；头必须能被宿主 cc 以
 # `-std=c99 -Wall -Wextra -Werror` 编过，且 C 侧能按原型调用（见 tests/emit-header.sh）。
-c6c_target(emitheader ENV C6C=${C6C_BIN} COMMAND ./tests/emit-header.sh)
+c6c_target(emitheader ENV C6C=${C6C_BIN} ${_c6c_emit_env} DEPENDS ${_c6c_emit_deps}
+  COMMAND ./tests/emit-header.sh)
 # stage1 自编：c6c（不带运行时）直接编 c6c.c6。tcc 用 C89 口径收隐式声明，
 # 会遮住"头文件里少一个声明"这类问题（实测：memchr 只在 lib/rt.c6 里有定义，
 # string.h 里没声明，tcc 编得出、c6c 编不出）。放进 fast：它只编一遍全量源码，
@@ -117,48 +145,25 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
   COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env}
           "${C6C_BIN}" -I "${C6C_ROOT}" -o "${C6C_STDUB}" ${_C6C_STDUB_SRCS}
-  DEPENDS ${_C6C_STDUB_SRCS}
-  COMMENT "c6c: 用 c6c 编出完整 stdub（c6c/build/stdub，16 类 UB 检查）"
+  # 依赖比命令行**多一项**：std/core/err.c6 不在上面的编译列表里，却是真输入
+  # ——std/core/mem.c6:36 与 std/os/{fs,walk}.c6 传递 import std.core.err，
+  # c6c 编 stdub 时经 -I 的模块解析真读它（import 闭包实测：stdub 闭包 14 个
+  # 文件、上面只声明 13 个）。c6c 只看得到命令行那批源文件，不声明就不会在
+  # err.c6 变更时重编 stdub。只挂 DEPENDS、不改命令行：产物体逐字节不变
+  # （实测修前后 sha 相同）。
+  DEPENDS ${_C6C_STDUB_SRCS} "${C6C_ROOT}/std/core/err.c6"
+  COMMENT "c6c: 用 c6c 编出完整 stdub（c6c/build/stdub，27 类 UB 检查）"
   VERBATIM)
 add_custom_target(stdub ALL DEPENDS "${C6C_STDUB}")
 add_dependencies(stdub c6c)
 set_target_properties(stdub PROPERTIES ADDITIONAL_CLEAN_FILES "${C6C_STDUB}")
-
-# 新 C99 后端（c6 -> AST -> 可读 C99）CLI：examples/c6c99.c6 + 实际依赖的 std
-# 模块，二进制约定 c6c/build/c6c99（与 c6c 同目录，c6c --emit-c99 按 argv[0]
-# 同目录查找；c99cli / c99perf 都依赖它）。
-set(C6C_C99 "${C6C_BUILD}/c6c99")
-set(_C6C_C99_SRCS
-  "${C6C_ROOT}/examples/c6c99.c6"
-  "${C6C_ROOT}/std/analysis/parse.c6"
-  "${C6C_ROOT}/std/analysis/emitc.c6"
-  "${C6C_ROOT}/std/analysis/ast.c6"
-  "${C6C_ROOT}/std/analysis/lex.c6"
-  "${C6C_ROOT}/std/analysis/pp.c6"
-  "${C6C_ROOT}/std/core/mem.c6"
-  "${C6C_ROOT}/std/core/types.c6"
-  "${C6C_ROOT}/std/core/err.c6"
-  "${C6C_ROOT}/std/text/str.c6"
-  "${C6C_ROOT}/std/os/fs.c6"
-  "${C6C_ROOT}/std/os/path.c6")
-add_custom_command(
-  OUTPUT "${C6C_C99}"
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
-  COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env}
-          "${C6C_BIN}" -I "${C6C_ROOT}" -o "${C6C_C99}" ${_C6C_C99_SRCS}
-  DEPENDS ${_C6C_C99_SRCS}
-  COMMENT "c6c: 用 c6c 编出新 C99 后端 CLI（c6c/build/c6c99）"
-  VERBATIM)
-add_custom_target(c6c99 ALL DEPENDS "${C6C_C99}")
-add_dependencies(c6c99 c6c)
-set_target_properties(c6c99 PROPERTIES ADDITIONAL_CLEAN_FILES "${C6C_C99}")
 
 # --ub/-fub 命令行回归（tests/ub-check.sh）：用随 c6c 构建的 stdub（不依赖
 # 仓库里 out/tests 下那份开发机产物），脚本仍验 C6_STDUB 覆盖路径。
 c6c_target(ubcli ENV C6C=${C6C_BIN} STDUB=${C6C_STDUB} DEPENDS stdub
   COMMAND ./tests/ub-check.sh)
 # 完整 UB 引擎回归（tests/ub-complete.sh）：不设 C6_STDUB，验证 c6c --ub 通过
-# <c6c 同目录>/stdub 找到完整 stdub，覆盖 16 类检查、两档置信度、抑制注释、
+# <c6c 同目录>/stdub 找到完整 stdub，覆盖 27 类检查、两档置信度、抑制注释、
 # -q/-W/-S/-n、退出码、目录递归、不落 .o，以及与直接跑 stdub 的结果对照。
 c6c_target(ubcli-complete ENV C6C=${C6C_BIN} DEPENDS stdub
   COMMAND ./tests/ub-complete.sh)
@@ -249,7 +254,7 @@ c6c_target(diagtest ENV C6C=${C6C_BIN} ROOT=${C6C_ROOT}
   COMMENT "c6c: diagtest（tests/errors 里的编译期诊断）")
 
 c6c_target(c99test ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
-  CORPUS=${C6C_DIR}/tests/c
+  CORPUS=${C6C_DIR}/tests/c ${_c6c_emit_env} DEPENDS ${_c6c_emit_deps}
   COMMAND ./tests/c99-diff.sh
   COMMENT "c6c: c99test（native vs C99 后端差分）")
 
@@ -302,27 +307,33 @@ c6c_target(bench-c6c DEPENDS c6c-opt ENV ROOT=${C6C_ROOT}
           --runs 5 --assert --json "${CMAKE_BINARY_DIR}/c6c-bench-last.json"
   COMMENT "c6c: bench-c6c（c6c-opt 跑分并按 thresholds.json 断言）")
 
-# 新 C99 后端（c6 -> AST -> 可读 C99）CLI 回归：tests/c99-cli.sh 覆盖逐文件/
-# 单文件输出布局（module a.b、相对路径、basename）、-o 规则与错误、严格编译
-# 运行对比、--dump-ast/--check、-h、无 .o。c99cli 进 fast / check-all-c6c。
-c6c_target(c99cli ENV C6C=${C6C_BIN} C6C99=${C6C_C99} DEPENDS c6c99
+# public 进程内 C99 后端（c6 -> AST -> 可读 C99）CLI 回归：tests/c99-cli.sh
+# 覆盖逐文件/单文件输出布局（module a.b、相对路径、basename）、-o 规则与错误、
+# 严格编译运行对比、--dump-ast/--check、-h、无 .o。c99cli 进 fast / check-all-c6c。
+c6c_target(c99cli ENV C6C=${C6C_BIN}
   COMMAND ./tests/c99-cli.sh
-  COMMENT "c6c: c99cli（c6c99 新 C99 后端 CLI：路径映射/-o 规则/严格编译运行/--dump-ast/--check）")
+  COMMENT "c6c: c99cli（public C99 后端 CLI：路径映射/-o 规则/严格编译运行/--dump-ast/--check）")
 
 # c6 一期扩展回归：切片 T[:]、foreach（数组/切片）、方法 mangle，以及 c6 共享
 # runtime（逐文件写 c6rt.h/c6rt.c，单文件内联）与 --no-bounds/--c99-runtime 开关。
-# 三向差分（native vs 逐文件 vs 单文件）退出码 + stdout 一致。c6c99 已由上面编出。
-c6c_target(c99ext ENV C6C=${C6C_BIN} C6C99=${C6C_C99} CC=${CMAKE_C_COMPILER}
-  DEPENDS c6c99
+# 三向差分（native vs 逐文件 vs 单文件）退出码 + stdout 一致。
+c6c_target(c99ext ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
   COMMAND ./tests/c99-ext.sh
-  COMMENT "c6c: c99ext（c6c99 切片/foreach/方法 + c6rt 共享/内联三向差分回归）")
+  COMMENT "c6c: c99ext（public C99 后端切片/foreach/方法 + c6rt 共享/内联三向差分回归）")
 
-# 新 C99 后端（c6 -> AST -> 可读 C99）性能门禁：语料在 c6c/bench/c99/，
-# 阈值在 c6c/bench/c99-thresholds.json。c6c99 已由上面的 target 编出，
-# 这里显式挂 DEPENDS c6c99；c99perf 只进 check-all-perf / CTest perf。
-c6c_target(c99perf ENV C6C=${C6C_BIN} C6C99=${C6C_C99} DEPENDS c6c99
+# 真语料 import 闭包门禁（批次 L0-import 的第 3 门）：public --emit-c --single-c
+# 只列根模块时，必须沿 import 递归补齐闭包——判据是「unknown type name 为 0」
+# 加上「残余 error 集 == 各依赖模块单独发射的残余集」（import 的账单独算，
+# 不把被依赖模块自身的缺陷混进来）。c99import 进 fast / check-all-c6c。
+c6c_target(c99import ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
+  COMMAND ./tests/c99-import.sh
+  COMMENT "c6c: c99import（public import 闭包：unknown type name 归零 + 残余 error 集不增不减）")
+
+# public 进程内 C99 后端性能门禁：语料在 c6c/bench/c99/，阈值在
+# c6c/bench/c99-thresholds.json；c99perf 只进 check-all-perf / CTest perf。
+c6c_target(c99perf ENV C6C=${C6C_BIN}
   COMMAND ./tests/c99-perf.sh
-  COMMENT "c6c: c99perf（c6c99 新 C99 后端性能门禁：可读性/体积/运行比/发射+编译耗时）")
+  COMMENT "c6c: c99perf（public C99 后端性能门禁：可读性/体积/运行比/发射+编译耗时）")
 
 # --- 2.8 c6c 编出上游 tcc（G2c），再让那个 tcc 跑 tests2 ---
 # 这一步编的是 tcc 的**源码**（语料），它要用三个**生成**物：

@@ -53,6 +53,17 @@ c6_ld_env(_c6c_ld_env)
 
 file(GLOB C6C_SRCS CONFIGURE_DEPENDS "${C6C_DIR}/src/*.c6")
 
+# std/analysis/*.c6 也是 c6c 的真输入：c6c.c6 的五条永久宿主 C 桥再文本
+# include lex/ast/cfg/pp/parse/emitc，把它们并入 public AST 后端所在单 TU。
+# CMake 命令行只看得到 c6c.c6，因此这里必须显式补齐 std 侧依赖，避免修改
+# parser、pp/locator 或发射器后构建与 selfhost 仍使用旧二进制。
+#
+# 整目录 CONFIGURE_DEPENDS glob 同时覆盖新增文件；多列只会增加必要重编，
+# 漏列则会造成假绿。C6C_SRCS 仅进入 add_custom_command 的 DEPENDS，不拼进
+# 编译 COMMAND，所以 std 模块不会被单独编第二遍，产物命令也不变。
+file(GLOB C6C_STD_SRCS CONFIGURE_DEPENDS "${C6C_ROOT}/std/analysis/*.c6")
+list(APPEND C6C_SRCS ${C6C_STD_SRCS})
+
 # llc 常常装在 /usr/lib/llvm-NN/bin 而不是 PATH 里：先 PATH，再挑一个装好的版本
 find_program(C6C_LLC NAMES llc)
 if(NOT C6C_LLC)

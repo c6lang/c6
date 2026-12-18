@@ -348,61 +348,6 @@ static void data_fixup_add(u32 data_off, u32 sym)
     data_fixup_add_ex(data_off, sym, 0);
 }
 
-/* C99 后端的数据段：一块字节数组 + 初始化函数里补重定位 */
-static void c99_emit_data(void)
-{
-    FILE *f = C99_OUT;
-    u32 i = 0;
-    u32 last = 0;
-    u32 part = 0;
-    u32 cnt = 0;
-
-    for (i = 0; i < DATA_IMG.n; i++)
-        if (DATA_IMG.p[i])
-            last = i + 1;
-    /* 单个函数里塞几万条 D[i]=v 会让 wasm 编译器报
-     * `local count too large`（LLVM 把每条语句的临时值算成局部变量）。
-     * 按每 500 个非零字节拆一个函数；主函数依次调用。 */
-    for (i = 0; i < last; i++) {
-        if (!DATA_IMG.p[i])
-            continue;
-        if (cnt == 0) {
-            if (part)
-                fprintf(f, "}\n\n");
-            fprintf(f, "static void c6c_init_data_%u(void)\n{\n", part);
-            part++;
-        }
-        fprintf(f, "  D[%u] = %u;\n", i, (unsigned)DATA_IMG.p[i]);
-        cnt++;
-        if (cnt == 500)
-            cnt = 0;
-    }
-    if (part)
-        fprintf(f, "}\n\n");
-    fprintf(f, "static void c6c_init_data(void)\n{\n");
-    for (i = 0; i < part; i++)
-        fprintf(f, "  c6c_init_data_%u();\n", i);
-    for (i = 0; i < NDFIX; i++) {
-        char sn[256] = {0};
-
-        c99_sym(DFIX_SYM[i], sn, sizeof(sn));
-        /* 加数是解析期算好的字节偏移（`A + 2` / `&s.m`），直接折进地址里 */
-        if (X64.sym[DFIX_SYM[i]].is_data)
-            fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %d));\n",
-                    DFIX_OFF[i],
-                    (int)((i64)(X64.sym[DFIX_SYM[i]].off - (u32)ELF_HDR) + DFIX_ADD[i]));
-        else {
-            c99_ext_add_sym(DFIX_SYM[i]);
-            fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)((char *)&%s + %d));\n",
-                    DFIX_OFF[i], sn, (int)DFIX_ADD[i]);
-        }
-    }
-    for (i = 0; i < C99_NRL; i++)
-        fprintf(f, "  c6_st8(D + %u, (uint64_t)(uintptr_t)(D + %u));\n", C99_RLOFF[i],
-                C99_RLTGT[i]);
-    fprintf(f, "}\n\n");
-}
-
 static void data_fixups_apply(void)
 {
     u32 i = 0;
@@ -974,7 +919,7 @@ static void gen_one_global_inner(u32 ty, Declarator *d)
 
             for (i2 = 0; i2 < 8; i2++)
                 DATA_IMG.p[goff + i2] = (u8)(va >> (8 * i2));
-            c99_reloc_add(goff, off);
+            dr_reloc_add(goff, off);
         } else {
             pa_error("字符串初始化器只能给数组或指针");
         }
@@ -2516,7 +2461,7 @@ static int pa_rt_ondemand_on(void)
         return 0;
     if (PA_RT_OVERRIDE)                         /* embed 库形态：符号按名字探 */
         return 0;
-    if (C99_MODE || llvm_mode() || wasm_mode() || aso_on())
+    if (emit_mode() & (EM_C99 | EM_LLVM | EM_WASM | EM_ASM))
         return 0;
     return 1;
 }
@@ -2856,21 +2801,10 @@ static int pa_setup(const char *out)
     PA_MAIN = NULL;
     scope_enter();
     PP_SKIP_NL = 1;
-    if (c99_mode()) {
-        C99_OUT = fopen(out, "w");
-
-        if (!C99_OUT) {
-            fprintf(stderr, "c6c: 写不了 %s\n", out);
-            return 1;
-        }
-        /* 函数体先写进临时文件：前向声明要排在所有函数体前面，而函数体是
-         * 流式发出去的，没法回头补。 */
-        snprintf(C99_TMP, sizeof(C99_TMP), "%s.fn", out);
-        C99_FNOUT = fopen(C99_TMP, "w");
-        if (!C99_FNOUT) {
-            fprintf(stderr, "c6c: 写不了 %s\n", C99_TMP);
-            return 1;
-        }
+    if (emit_mode() & EM_C99) {
+        /* AST 驱动在 stdemitc.c6 里两趟发到内存、再一次写盘；这里不开 out，
+         * 也不创建旧 IR 后端用于暂存函数体的 "%s.fn" 文件。 */
+        return 0;
     }
     if (llvm_mode() && !llvm_open(out))
         return 1;
@@ -3097,149 +3031,6 @@ static int pa_finish(const char *out)
     }
     if (PA_SYNTAX_ONLY)
         return 0;               /* -fsyntax-only：前端跑完就算过 */
-    if (c99_mode()) {
-        FILE *cf = C99_OUT;
-        char mn[256] = {0};
-        u32 i = 0;
-
-        if (!cf) {
-            fprintf(stderr, "c6c: 写不了 %s\n", out);
-            return 1;
-        }
-        c99_prologue(DATA_IMG.n);
-        /* 先补所有函数的前向声明（函数体是流式发的，调用点可能在前） */
-        for (i = 0; i < C99_NFN; i++) {
-            u32 k2 = 0;
-
-            if (C99_FNSTAT[i])
-                fprintf(cf, "static ");
-            fprintf(cf, "uint64_t %s(", C99_FNNAME[i]);
-            if (c99_wasm_mode() && !c99_real_variadic(C99_FNNAME[i])) {
-                /* wasm call_indirect 要求签名严格一致：非真变参函数一律
-                 * 声明成 8 定参（和 c99.c6 里的调用点 cast 对齐）。 */
-                for (k2 = 0; k2 < C99_WASM_NARGS; k2++)
-                    fprintf(cf, "%suint64_t", k2 ? ", " : "");
-                fprintf(cf, ");\n");
-                continue;
-            }
-            for (k2 = 0; k2 < C99_FNNP[i]; k2++)
-                fprintf(cf, "%suint64_t", k2 ? ", " : "");
-            if (C99_FNNP[i] == 0)
-                fprintf(cf, "uint64_t");
-            fprintf(cf, ", ...);\n");
-        }
-        /* 数据段 fixup 里取址的函数符号也可能没在函数体里出现过（接口
-         * vtable/回调表），应在函数体之前一起发原型。 */
-        for (i = 0; i < NDFIX; i++)
-            if (DFIX_SYM[i] < X64.nsym && !X64.sym[DFIX_SYM[i]].is_data)
-                c99_ext_add_sym(DFIX_SYM[i]);
-        c99_emit_ext_protos(cf);
-        fprintf(cf, "\n");
-        {
-            char buf[65536] = {0};
-            FILE *in = NULL;
-            size_t got = 0;
-
-            fclose(C99_FNOUT);
-            C99_FNOUT = NULL;
-            in = fopen(C99_TMP, "r");
-            if (in) {
-                while ((got = fread(buf, 1, sizeof(buf), in)) > 0)
-                    fwrite(buf, 1, got, cf);
-                fclose(in);
-            }
-            remove(C99_TMP);
-        }
-        c99_emit_data();
-        /* 入口包装：只有本 TU 里有 main 才发。`-c`（PA_RELOC）不要求
-         * main，前面的"缺 main"检查也因此跳过；这里若无条件解引用
-         * PA_MAIN，没有 main 的源文件（例如 TLS 模块的 .c6）就会段错误。
-         * 没有 main 时写完数据段就正常收尾，产出的 .c 可以直接 `cc -c`。
-         * 注意：synth_test_main() 并不看 PA_RELOC——既没有 main 又有 test
-         * 块时它会合成一个 "main" 并回填 PA_MAIN，所以 `-c` 下带 test 块
-         * 的 TU 会走"有 main"分支，维持改动前的行为。 */
-        if (C6C_OBJ_OUT && !c99_wasm_mode()) {
-            /* 逐 TU C99：每个 TU（含入口 TU）都把本 TU 的 data init /
-             * CTORS / DTORS 放进带名 section，由入口 TU 的 main 包装显式按
-             * data→ctors→main→dtors(逆序) 调用。不能挂 ELF 的
-             * init_array/fini_array：glibc 的 exit() 先跑 __exit_funcs，
-             * 此时 %fs 还是运行时换上去的 C6 TLS 块，读 TCB 指针直接崩，
-             * 根本轮不到 fini_array 里的换回 %fs。空列表也照样发函数和
-             * 指针条目，保证链接产物里 section 一定存在。 */
-            fprintf(cf, "static void c6c_tu_data(void)\n{\n  c6c_init_data();\n}\n"
-                        "static void c6c_tu_ctors(void)\n{\n");
-            for (i = 0; i < NCTOR; i++) {
-                char cn[256] = {0};
-
-                c99_sym(CTORS[i], cn, sizeof(cn));
-                fprintf(cf, "  ((uint64_t(*)(void))%s)();\n", cn);
-            }
-            fprintf(cf, "}\nstatic void c6c_tu_dtors(void)\n{\n");
-            for (i = 0; i < NDTOR; i++) {
-                char dn[256] = {0};
-
-                c99_sym(DTORS[i], dn, sizeof(dn));
-                fprintf(cf, "  ((uint64_t(*)(void))%s)();\n", dn);
-            }
-            fprintf(cf, "}\n"
-                        "__attribute__((used, section(\"c6c_data\"))) "
-                        "static void (*const c6c_tu_data_p)(void) = c6c_tu_data;\n"
-                        "__attribute__((used, section(\"c6c_ctors\"))) "
-                        "static void (*const c6c_tu_ctors_p)(void) = c6c_tu_ctors;\n"
-                        "__attribute__((used, section(\"c6c_dtors\"))) "
-                        "static void (*const c6c_tu_dtors_p)(void) = c6c_tu_dtors;\n");
-        }
-        if (PA_MAIN) {
-            c99_sym((u32)PA_MAIN->val, mn, sizeof(mn));
-            if (C6C_OBJ_OUT && !c99_wasm_mode()) {
-                fprintf(cf,
-                        "extern void (*const __start_c6c_data[])(void);\n"
-                        "extern void (*const __stop_c6c_data[])(void);\n"
-                        "extern void (*const __start_c6c_ctors[])(void);\n"
-                        "extern void (*const __stop_c6c_ctors[])(void);\n"
-                        "extern void (*const __start_c6c_dtors[])(void);\n"
-                        "extern void (*const __stop_c6c_dtors[])(void);\n"
-                        "int main(int argc, char **argv)\n{\n"
-                        "  uint64_t r = 0;\n"
-                        "  void (*const *p)(void);\n"
-                        "  for (p = __start_c6c_data; p < __stop_c6c_data; p++)\n"
-                        "    if (*p) (*p)();\n"
-                        "  for (p = __start_c6c_ctors; p < __stop_c6c_ctors; p++)\n"
-                        "    if (*p) (*p)();\n"
-                        "  r = ((uint64_t(*)(uint64_t, uint64_t))%s)"
-                        "((uint64_t)argc, (uint64_t)(uintptr_t)argv);\n"
-                        "  for (p = __stop_c6c_dtors; p > __start_c6c_dtors; ) {\n"
-                        "    p--;\n"
-                        "    if (*p) (*p)();\n"
-                        "  }\n"
-                        "  return (int)r;\n}\n", mn);
-            } else {
-                fprintf(cf, "int main(int argc, char **argv)\n{\n"
-                            "  uint64_t r = 0;\n  c6c_init_data();\n");
-                for (i = 0; i < NCTOR; i++) {
-                    char cn[256] = {0};
-
-                    c99_sym(CTORS[i], cn, sizeof(cn));
-                    fprintf(cf, "  ((uint64_t(*)(void))%s)();\n", cn);
-                }
-                fprintf(cf, "  {\n    r = ((uint64_t(*)(uint64_t, uint64_t))%s)"
-                            "((uint64_t)argc, (uint64_t)(uintptr_t)argv);\n", mn);
-                for (i = 0; i < NDTOR; i++) {
-                    char dn[256] = {0};
-
-                    c99_sym(DTORS[i], dn, sizeof(dn));
-                    fprintf(cf,
-                            "    (void)r;\n  }\n  ((uint64_t(*)(void))%s)();\n", dn);
-                }
-                if (NDTOR == 0)
-                    fprintf(cf, "    (void)r;\n  }\n");
-                fprintf(cf, "  return (int)r;\n}\n");
-            }
-        }
-        fclose(cf);
-        printf("c6c: %s（C99 后端，%u 个符号）\n", out, X64.nsym);
-        return 0;
-    }
     if (llvm_mode())
         return llvm_finish(out);
     /* wasm32 直出：模块（type/import/func/table/memory/global/export/elem/

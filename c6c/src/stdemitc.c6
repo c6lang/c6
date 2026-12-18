@@ -1,0 +1,1760 @@
+/* stdemitc.c6 —— public AST C99 后端的永久宿主 C 桥与进程内驱动。
+ *
+ * public --emit-c 默认逐文件，--single-c 合并输入与 import 闭包；内部测试入口
+ * --emit-c-ast 与 public 单文件路共用 std_emitc_dump。真 --dump-ast/--check
+ * 也在此驱动 std parser/AST，不经过 native 前端，不 fork/exec。
+ *
+ * 本桥必须排在 stdlex/stdast/stdpp/stdparse 之后：它复用词法与切片替身、
+ * StdArena、Pp/pp_locate、Program/parse_program_file 和 AST 类型。这里只补
+ * StdEmI64/StdEmU64/StdEmF64、emitc 裸 tag typedef 与 C6C_STD_C 宏，再文本
+ * include 同一份 std/analysis/emitc.c6；模块与宿主两种口径只换写法，不换发射行为。
+ *
+ * emitc 顶层名使用 em_/emitc_/cl_、Em 与 Emit 类型前缀、EMITC_/EM_ 常量前缀，与 c6c 现有
+ * 符号无撞名。本文件的 std_em_/STD_EM_ 驱动符号均为宿主侧 static 或宏，组尾
+ * 统一 #undef；五条 std 桥均为现役实现，不附随任何待拆除条件。
+ */
+
+#define C6C_STD_C 1
+
+/* ---- 本组自己的同型替身（名字只在本批用，组尾连同宏一起还掉）---- */
+typedef signed long long StdEmI64;
+typedef unsigned long long StdEmU64;
+typedef double StdEmF64;
+
+#define Str   LxStr                    /* stdlex.c6 给的 char[:] 替身包装 */
+#define LXS(d, n) ((LxSlice){ (char *)(d), (int)(n) })
+#define Arena StdArena                 /* stdast.c6 给的 bump 池替身 */
+#define arena_make stdx_arena_make
+#define ARENA_ALLOC(a, size, align) stdx_arena_alloc((StdArena *)(a), (size), (align))
+#define i64   StdEmI64
+#define u64   StdEmU64
+#define f64   StdEmF64
+
+/* ---- 裸 tag 的 typedef（c6 的「结构体名即类型名」，grammar §3.7）----
+ * 放在 include 之前：宿主口径里 `struct EmitC { … };` 之后裸写 `EmitC e` 不成立，
+ * emitc.c6 从头到尾大量 `EmitC *self`、`EmitOpts opts`、`EmClean *c` 都靠这些名字。
+ * 先 typedef 再定义结构体是标准 C，两套口径的字段布局与顺序一模一样（本批不许动
+ * 任何字段顺序，产物体逐字节不变这条红线依赖它）。
+ * 七个 struct tag 按源码出现序（EmitOpts 必须排在 EmitC 之前定义，因为 EmitC 里是
+ * **按值**嵌的 EmitOpts）；七个 enum tag 只为「名字即类型名」这一条补齐，emitc.c6
+ * 内部没有把它们当类型用。 */
+typedef struct EmitOpts EmitOpts;
+typedef struct EmClean EmClean;
+typedef struct EmVis EmVis;
+typedef struct EmClosCap EmClosCap;
+typedef struct EmClosLit EmClosLit;
+typedef struct EmClosSig EmClosSig;
+typedef struct EmitC EmitC;
+typedef enum EmitCLimits EmitCLimits;
+typedef enum EmSymKind EmSymKind;
+typedef enum EmitRuntime EmitRuntime;
+typedef enum EmGenericPick EmGenericPick;
+typedef enum EmCleanKind EmCleanKind;
+typedef enum EmVisFeat EmVisFeat;
+typedef enum EmitPrec EmitPrec;
+
+#include "../../std/analysis/emitc.c6"
+
+/* ---- public --emit-c 与内部 --emit-c-ast 的共用驱动 ----
+ *
+ * public 默认逐文件，--single-c 合并；内部入口保持恒 single，供路由与坐标测试
+ * 直接调用。两者都只认 --single-c 作为合并旗子，未知选项一律 rc2。
+ *
+ * 主要选项：-o、-I/-IDIR、--c99-runtime=shared|inline|none、--line-markers、
+ * --no-bounds、-test/-test-filter，以及真 --dump-ast/--check。public 逐文件路
+ * 支持已有输出目录与 shared sidecar；内部 single 路拒绝 -o 目录。
+ *
+ * 发射流水线：读盘 -> 指令扫描/pp_expand -> parse_program_file -> import DFS
+ * 后序建 AstProgram -> 单 main 预检 -> EmitOpts -> 两趟 emitc_program/emitc_unit
+ * （先量长度再重放，长度必须一致）-> 前置 #include 与正文拼接 -> 临时文件原子写。
+ * per-file 在同一份 peers 上逐 TU 发射，全部产物成功生成后才统一提交。
+ */
+
+#define STD_EM_MAX_IN       256    /* = 原独立实现 MAX_IN */
+#define STD_EM_MAX_INCDIRS  32     /* = 原独立实现 MAX_INCDIRS */
+#define STD_EM_MAX_PP_FILES 48     /* = 原独立实现 MAX_PP_FILES */
+#define STD_EM_PATH_CAP     1024   /* = 原独立实现 PATH_CAP */
+#define STD_EM_MAX_IMP      256    /* = 原独立实现 MAX_IMP */
+#define STD_EM_IMP_NAME_CAP 256    /* = 原独立实现 IMP_NAME_CAP */
+#define STD_EM_TODO_CAP     (8 * 1024 * 1024)  /* = 原独立实现 失败诊断趟的 dcap */
+
+/* 一个命令行输入；逐文件产物先全部留在内存，成功后才统一提交到磁盘。 */
+typedef struct StdEmItem {
+    const char *input;
+    char *src;
+    int src_len;
+    char *text;         /* 预处理后的文本（没预处理时直接指 src） */
+    int text_len;
+    PpResult *pp;       /* 只为诊断反查行号留着 */
+    Program *prog;
+    AstUnit *unit;
+    char *out_path;
+    char *out_data;
+    int out_len;
+} StdEmItem;
+
+/* 引号 include 的虚拟文件表（= 原独立实现 的 IncludeSet）。 */
+typedef struct StdEmIncSet {
+    char *names[STD_EM_MAX_PP_FILES];
+    char *data[STD_EM_MAX_PP_FILES];
+    int lens[STD_EM_MAX_PP_FILES];
+    int n;
+} StdEmIncSet;
+
+/* 命令行（= 原独立实现 的 Opts 去掉 dump_ast/check/single_c/outdir 那些分支开关）。 */
+typedef struct StdEmOpts {
+    int single_c;
+    int dump_ast;
+    int check;
+    int line_markers;
+    int runtime_mode;   /* 0=AUTO, 1=shared, 2=inline, 3=none */
+    int no_bounds;
+    int test_mode;
+    const char *test_filter;
+    const char *out;
+    const char *incdirs[STD_EM_MAX_INCDIRS];
+    int nincdirs;
+    const char *files[STD_EM_MAX_IN];
+    int nfiles;
+} StdEmOpts;
+
+static StdEmItem std_em_items[STD_EM_MAX_IN];
+
+static void std_em_usage(FILE *out)
+{
+    fprintf(out,
+            "用法: c6c --emit-c-ast [选项] 文件.c6 ...\n"
+            "\n"
+            "内部测试入口：直接驱动 public AST C99 后端，恒合并成一个 C 文件。\n"
+            "与 public --emit-c --single-c 共用实现，不 fork、不 exec。\n"
+            "\n"
+            "  -o FILE             合并产物写这里（不给写 ./a.c）\n"
+            "  -I DIR              预处理/import 搜索目录（可多次，最多 32 个）\n"
+            "  --c99-runtime=MODE  shared | inline | none（不给=AUTO）\n"
+            "  --line-markers      额外发 #line N \"path\"\n"
+            "  --no-bounds         切片下标/区间不发边界检查\n"
+            "  -test               发 test 块并合成 runner main\n"
+            "  -test-filter[=子串] 只跑描述含该子串的 test 块\n"
+            "  --single-c          合并输入与 import 闭包（内部入口默认如此）\n"
+            "  --dump-ast          输出 std AST 的真实 S 表达式，不写 C\n"
+            "  --check             std parser 只查错，不写 C\n"
+            "  -h, --help          这份说明\n"
+            "\n"
+            "未知选项退 2；退出码：0 成功，1 读盘/解析/发射/写文件错误。\n");
+}
+
+/* ---- 文件读写（与 原独立实现 的 read_file/write_file 同一份算法） ---- */
+
+static char *std_em_read(const char *path, int *len)
+{
+    FILE *f = 0;
+    long n = 0;
+    char *buf = 0;
+
+    *len = 0;
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    n = ftell(f);
+    if (n < 0 || n > (long)(1 << 26)) {
+        fclose(f);
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    buf = (char *)malloc((size_t)n + 1);
+    if (!buf) {
+        fclose(f);
+        return 0;
+    }
+    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        fclose(f);
+        return 0;
+    }
+    buf[n] = 0;
+    *len = (int)n;
+    fclose(f);
+    return buf;
+}
+
+static int std_em_write(const char *path, const char *data, int len)
+{
+    FILE *f = fopen(path, "wb");
+
+    if (!f)
+        return -1;
+    if (len > 0 && fwrite(data, 1, (size_t)len, f) != (size_t)len) {
+        fclose(f);
+        return -1;
+    }
+    if (fclose(f) != 0)
+        return -1;
+    return 0;
+}
+
+/* 单文件也先写同目录临时文件再 rename：源错时原有输出保持原字节。 */
+static int std_em_write_atomic(const char *path, const char *data, int len)
+{
+    size_t n = strlen(path);
+    char *tmp = (char *)malloc(n + 32);
+    int fd = -1;
+    int rc = -1;
+
+    if (!tmp)
+        return -1;
+    snprintf(tmp, n + 32, "%s.c6c-%d-XXXXXX", path, (int)getpid());
+    fd = mkstemp(tmp);
+    if (fd >= 0) {
+        FILE *f = fdopen(fd, "wb");
+        if (f) {
+            int good = (len == 0
+                        || fwrite(data, 1, (size_t)len, f) == (size_t)len);
+            fd = -1; /* fclose 已接管描述符，失败清理不能二次 close */
+            if (fclose(f) != 0)
+                good = 0;
+            if (good && rename(tmp, path) == 0)
+                rc = 0;
+        }
+    }
+    if (rc != 0) {
+        if (fd >= 0)
+            close(fd);
+        unlink(tmp);
+    }
+    free(tmp);
+    return rc;
+}
+
+/* ---- 路径小工具（只认 '/'，不分配；= 原独立实现 同名函数） ---- */
+
+static int std_em_ends_slash(const char *s)
+{
+    int n = (int)strlen(s);
+
+    return n > 0 && s[n - 1] == '/';
+}
+
+/* 目录判定：原独立实现 走 std.os.fs 的 fs_is_dir，本 TU 没桥那个模块，用同语义的
+ * stat 版（长度上限与 原独立实现 的 PATH_CAP 早退一致：超长一律当「不是目录」）。 */
+static int std_em_is_dir(const char *path)
+{
+    struct stat st = { 0 };
+
+    if (strlen(path) >= STD_EM_PATH_CAP)
+        return 0;
+    if (stat(path, &st) != 0)
+        return 0;
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+
+static int std_em_str_is_c(Str s, const char *z)
+{
+    int n = (int)strlen(z);
+
+    if (s.s.len != n)
+        return 0;
+    if (n == 0)
+        return 1;
+    return memcmp(s.s.data, z, (size_t)n) == 0;
+}
+
+/* 输入 basename 去掉 .c6/.c，保留目录由调用方决定；绝不按 module 改层级。 */
+static int std_em_base_c(const char *input, char *out, int cap)
+{
+    const char *base = strrchr(input, '/');
+    int n = 0;
+
+    base = base ? base + 1 : input;
+    n = (int)strlen(base);
+    if (n > 3 && strcmp(base + n - 3, ".c6") == 0)
+        n -= 3;
+    else if (n > 2 && strcmp(base + n - 2, ".c") == 0)
+        n -= 2;
+    if (n + 3 > cap)
+        return -1;
+    memcpy(out, base, (size_t)n);
+    memcpy(out + n, ".c", 3);
+    return 0;
+}
+
+static int std_em_join_path(const char *a, const char *b, char *out, int cap)
+{
+    int al = (int)strlen(a);
+    int bl = (int)strlen(b);
+    int o = 0;
+
+    if (al == 0) {
+        if (bl + 1 > cap)
+            return -1;
+        memcpy(out, b, (size_t)bl + 1);
+        return 0;
+    }
+    if (al + 1 + bl + 1 > cap)
+        return -1;
+    memcpy(out, a, (size_t)al);
+    o = al;
+    if (out[o - 1] != '/')
+        out[o++] = '/';
+    memcpy(out + o, b, (size_t)bl + 1);
+    return 0;
+}
+
+/* 返回 1 有目录并写进 out、0 没有 '/'、-1 缓冲不够 */
+static int std_em_dirname_of(const char *path, char *out, int cap)
+{
+    const char *s = strrchr(path, '/');
+    int n = 0;
+
+    if (!s)
+        return 0;
+    n = (int)(s - path);
+    if (n == 0) {
+        if (cap < 2)
+            return -1;
+        out[0] = '/';
+        out[1] = 0;
+        return 1;
+    }
+    if (n + 1 > cap)
+        return -1;
+    memcpy(out, path, (size_t)n);
+    out[n] = 0;
+    return 1;
+}
+
+/* 路径 -> Str 视图。**不能**用 S(path)：S() 按 sizeof 量长度，只对字面量成立
+ * （stdast.c6 那批实测把 c6c/bench/... 切成 7 个字符）。 */
+static Str std_em_path(const char *z)
+{
+    return (Str){ LXS((char *)z, (int)strlen(z)) };
+}
+
+/* ---- 预处理接入（= 原独立实现 的 has_directive / logical_first_char / scan_includes
+ *      / preprocess；一行算法都不改，改的只有名字前缀与 char[:] 写法） ---- */
+
+/* C99 6.4.6 / 翻译阶段第 1 步的三字符组表（与 std/analysis/pp.c6 的 pp_tri_char
+ * 同一张尺子；那边是 static，CLI 拿不到，原独立实现 本地镜像了一份，这里镜像 原独立实现
+ * 那一份——两条路必须逐字符同判，否则 has_directive 的结论会分叉）。 */
+static char std_em_tri_char(char c)
+{
+    switch (c) {
+    case '=':  return '#';
+    case '/':  return '\\';
+    case '\'': return '^';
+    case '(':  return '[';
+    case ')':  return ']';
+    case '<':  return '{';
+    case '>':  return '}';
+    case '!':  return '|';
+    case '-':  return '~';
+    default:   return 0;
+    }
+}
+
+/* 认「行首（允许前导空白）的第一个**逻辑**字符」：先按阶段 1 把三字符组当成
+ * 单个字符看（从左到右贪心，一个三字符组跨 3 格），再跳空白。 */
+static char std_em_logical_first_char(const char *src, int le, int ls,
+                                      int *out_next)
+{
+    int q = ls;
+
+    while (q < le) {
+        char c = src[q];
+        int w = 1;
+
+        if (c == '?' && q + 2 < le && src[q + 1] == '?') {
+            char m = std_em_tri_char(src[q + 2]);
+
+            if (m) {
+                c = m;
+                w = 3;
+            }
+        }
+        if (c != ' ' && c != '\t') {
+            if (out_next)
+                *out_next = q + w;
+            return c;
+        }
+        q += w;
+    }
+    if (out_next)
+        *out_next = le;
+    return 0;
+}
+
+/* 行首（允许前导空白）有 '#' 就算有预处理行——'#' 也算三字符组写法 `??=`。 */
+static int std_em_has_directive(const char *src, int len)
+{
+    int i = 0;
+
+    while (i < len) {
+        int q = i;
+        int le = 0;
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        if (i < len)
+            i++;
+        if (std_em_logical_first_char(src, le, q, 0) == '#')
+            return 1;
+    }
+    return 0;
+}
+
+/* 从（展开后的）源码里收集要原样重发的 #include 行。 */
+static char *std_em_collect_includes(const char *src, int len, int *out_len)
+{
+    char *buf = 0;
+    int cap = 0;
+    int o = 0;
+    int i = 0;
+
+    *out_len = 0;
+    if (len < 0)
+        len = 0;
+    cap = len + 128;
+    buf = (char *)malloc((size_t)cap + 1);
+    if (!buf)
+        return 0;
+    while (i < len) {
+        int ls = i;
+        int le = 0;
+        int q = 0;
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        if (i < len)
+            i++;
+        q = ls;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q + 8 > le || memcmp(src + q, "#include", 8) != 0)
+            continue;
+        if (q + 8 < le) {
+            char c = src[q + 8];
+
+            if (c != ' ' && c != '\t' && c != '"' && c != '<')
+                continue;
+        }
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (o + (le - q) + 2 > cap) {
+            char *nb = 0;
+            int ncap = cap * 2 + (le - q) + 128;
+
+            nb = (char *)realloc(buf, (size_t)ncap + 1);
+            if (!nb) {
+                free(buf);
+                return 0;
+            }
+            buf = nb;
+            cap = ncap;
+        }
+        memcpy(buf + o, src + q, (size_t)(le - q));
+        o += le - q;
+        buf[o++] = '\n';
+    }
+    buf[o] = 0;
+    *out_len = o;
+    return buf;
+}
+
+static int std_em_inc_find(StdEmIncSet *set, const char *name)
+{
+    int i = 0;
+
+    for (i = 0; i < set->n; i++)
+        if (strcmp(set->names[i], name) == 0)
+            return i;
+    return -1;
+}
+
+static int std_em_inc_add(StdEmIncSet *set, const char *name, char *data,
+                          int len)
+{
+    int n = 0;
+
+    if (set->n >= STD_EM_MAX_PP_FILES)
+        return -1;
+    n = (int)strlen(name);
+    set->names[set->n] = (char *)malloc((size_t)n + 1);
+    if (!set->names[set->n])
+        return -1;
+    memcpy(set->names[set->n], name, (size_t)n + 1);
+    set->data[set->n] = data;
+    set->lens[set->n] = len;
+    set->n++;
+    return 0;
+}
+
+static void std_em_inc_free(StdEmIncSet *set)
+{
+    int i = 0;
+
+    for (i = 0; i < set->n; i++) {
+        free(set->names[i]);
+        free(set->data[i]);
+    }
+    set->n = 0;
+}
+
+/* 预读引号 include：pp 的 include 解析只查虚拟文件表，真实文件由这里读进来。
+ * 系统头（<...>）保持 opaque，不预读。顺序（当前文件目录 -> -I）与 原独立实现 同。 */
+static void std_em_scan_includes(StdEmIncSet *set, const char *file_name,
+                                 const char *src, int len,
+                                 const char *const *incdirs, int ninc, int depth)
+{
+    int i = 0;
+
+    if (depth > 16)
+        return;
+    while (i < len) {
+        int ls = i;
+        int le = 0;
+        int q = 0;
+        int s = 0;
+        int found = 0;
+        int k = 0;
+        char name[STD_EM_PATH_CAP] = { 0 };
+        char cand[STD_EM_PATH_CAP] = { 0 };
+        char dir[STD_EM_PATH_CAP] = { 0 };
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        if (i < len)
+            i++;
+        q = ls;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q >= le || src[q] != '#')
+            continue;
+        q++;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q + 7 > le || memcmp(src + q, "include", 7) != 0)
+            continue;
+        q += 7;
+        while (q < le && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q >= le || src[q] != '"')
+            continue;
+        q++;
+        s = q;
+        while (q < le && src[q] != '"')
+            q++;
+        if (q >= le || q - s <= 0 || q - s >= (int)sizeof name)
+            continue;
+        memcpy(name, src + s, (size_t)(q - s));
+        name[q - s] = 0;
+        /* 1) 当前文件目录 */
+        {
+            const char *sl = strrchr(file_name, '/');
+
+            if (sl) {
+                int dl = (int)(sl - file_name) + 1;
+                int rl = 0;
+                char *rd = 0;
+
+                if (dl + (int)strlen(name) + 1 < (int)sizeof dir) {
+                    memcpy(dir, file_name, (size_t)dl);
+                    dir[dl] = 0;
+                    if (std_em_join_path(dir, name, cand,
+                                         (int)sizeof cand) == 0) {
+                        if (std_em_inc_find(set, cand) >= 0) {
+                            found = 1;
+                        } else {
+                            rd = std_em_read(cand, &rl);
+                            if (rd && std_em_inc_add(set, cand, rd, rl) == 0) {
+                                found = 1;
+                                std_em_scan_includes(set, cand, rd, rl,
+                                                     incdirs, ninc, depth + 1);
+                            } else if (rd) {
+                                free(rd);
+                            }
+                        }
+                    }
+                }
+            } else if ((int)strlen(name) < (int)sizeof cand) {
+                int rl = 0;
+                char *rd = 0;
+
+                strcpy(cand, name);
+                if (std_em_inc_find(set, cand) >= 0) {
+                    found = 1;
+                } else {
+                    rd = std_em_read(cand, &rl);
+                    if (rd && std_em_inc_add(set, cand, rd, rl) == 0) {
+                        found = 1;
+                        std_em_scan_includes(set, cand, rd, rl, incdirs, ninc,
+                                             depth + 1);
+                    } else if (rd) {
+                        free(rd);
+                    }
+                }
+            }
+        }
+        /* 2) -I 目录 */
+        for (k = 0; !found && k < ninc; k++) {
+            int rl = 0;
+            char *rd = 0;
+
+            if (std_em_join_path(incdirs[k], name, cand,
+                                 (int)sizeof cand) != 0)
+                continue;
+            if (std_em_inc_find(set, cand) >= 0) {
+                found = 1;
+                break;
+            }
+            rd = std_em_read(cand, &rl);
+            if (rd && std_em_inc_add(set, cand, rd, rl) == 0) {
+                found = 1;
+                std_em_scan_includes(set, cand, rd, rl, incdirs, ninc,
+                                     depth + 1);
+            } else if (rd) {
+                free(rd);
+            }
+        }
+    }
+}
+
+static int std_em_preprocess(Arena *a, const char *path, const char *src,
+                             int len, const char *const *incdirs, int ninc,
+                             PpResult **out_pp, char **out_text, int *out_len)
+{
+    Str incs[STD_EM_MAX_INCDIRS] = { { LXS(0, 0) } };
+    PpOpts o = pp_opts_default();
+    StdEmIncSet set = { { 0 }, { 0 }, { 0 }, 0 };
+    PpFile pf[STD_EM_MAX_PP_FILES] = {
+        { { LXS(0, 0) }, { LXS(0, 0) } }
+    };
+    PpFiles files = { 0, 0, 0 };
+    Str pstr = { LXS(0, 0) };
+    Str sstr = { LXS(0, 0) };
+    PpResult *r = 0;
+    int i = 0;
+    int k = 0;
+
+    *out_pp = 0;
+    *out_text = (char *)src;
+    *out_len = len;
+    if (!std_em_has_directive(src, len))
+        return 0;
+    for (i = 0; i < ninc; i++)
+        incs[i] = std_em_path(incdirs[i]);
+    o.incdirs = incs;
+    o.n_incdirs = ninc;
+    o.keep_line = 1;
+    o.missing_include_opaque = 0;
+    o.expand_system = 0;
+    if (o.max_output < len * 8 + 4096)
+        o.max_output = len * 8 + 4096;
+    std_em_scan_includes(&set, path, src, len, incdirs, ninc, 0);
+    pp_files_init(&files, pf, STD_EM_MAX_PP_FILES);
+    for (i = 0; i < set.n; i++) {
+        Str nm = { LXS(set.names[i], (int)strlen(set.names[i])) };
+        Str ct = { LXS(set.data[i], set.lens[i]) };
+
+        pp_add_file(&files, nm, ct);
+    }
+    pstr = std_em_path(path);
+    sstr = (Str){ LXS((char *)src, len) };
+    r = pp_expand(a, pstr, sstr, &o, &files);
+    std_em_inc_free(&set);
+    if (!r) {
+        fprintf(stderr, "c6c: --emit-c-ast: %s: 预处理失败（内存不够？）\n",
+                path);
+        return -1;
+    }
+    if (r->nerr > 0) {
+        int show = r->nerrl;
+
+        if (show > 32)
+            show = 32;
+        for (k = 0; k < show; k++)
+            fprintf(stderr, "%s:%d:%d: error: 预处理失败\n", path,
+                    r->errl[k], r->errc[k]);
+        if (r->nerr > show)
+            fprintf(stderr, "c6c: --emit-c-ast: %s: 共 %d 处预处理错误\n",
+                    path, r->nerr);
+        return -1;
+    }
+    *out_pp = r;
+    *out_text = r->text.s.data;
+    *out_len = r->text.s.len;
+    return 0;
+}
+
+/* 解析错误统一按 `文件:行:列: error: ...` 报（诊断面；不改任何判定，
+ * 也不影响产物字节）。口径与 原独立实现 的 report_parse_errors 一致。 */
+static void std_em_report_parse_errors(const char *path, Program *p,
+                                       PpResult *pp)
+{
+    int k = 0;
+    int show = p->nerrl;
+
+    if (show > 32)
+        show = 32;
+    for (k = 0; k < show; k++) {
+        int line = p->errl[k];
+        int col = p->errc[k];
+        const char *msg = p->errm[k];
+        PpLoc loc = { { LXS(0, 0) }, 0, 0, 0, { LXS(0, 0) }, { LXS(0, 0) } };
+        int mapped = 0;
+
+        if (!msg || msg[0] == 0)
+            msg = "解析器没认出这个构造";
+        if (line < 1)
+            line = 1;
+        if (col < 1)
+            col = 1;
+        if (pp && pp_locate(pp, line, col, &loc) && loc.line > 0) {
+            mapped = 1;
+            line = loc.line;
+            col = loc.col;
+            if (loc.file.s.len > 0 && loc.file.s.data)
+                fprintf(stderr, "%.*s:%d:%d: error: %s\n",
+                        loc.file.s.len, loc.file.s.data, line, col, msg);
+            else
+                fprintf(stderr, "%s:%d:%d: error: %s\n", path, line, col, msg);
+        }
+        if (!mapped)
+            fprintf(stderr, "%s:%d:%d: error: %s\n", path, line, col, msg);
+    }
+    if (p->nerr > show)
+        fprintf(stderr, "c6c: --emit-c-ast: %s: 共 %d 处解析错误\n", path,
+                p->nerr);
+}
+
+/* 发射期定位：unit 先查命令行项，再查 import 闭包；两边都保存各自 pp_expand
+ * 的 PpResult。反查失败返回 0，由 em_todo 显式标 (buf)，绝不伪造真源坐标。 */
+static AstUnit *std_em_imp_unit[STD_EM_MAX_IMP];
+static PpResult *std_em_imp_pp[STD_EM_MAX_IMP];
+static int std_em_imp_n;
+
+static int std_em_locate(void *ctx, AstUnit *u, int line, int col, Str *path,
+                         int *oline, int *ocol)
+{
+    PpResult *pp = 0;
+    PpLoc loc = { { LXS(0, 0) }, 0, 0, 0, { LXS(0, 0) }, { LXS(0, 0) } };
+    int i = 0;
+
+    (void)ctx;
+    if (!u)
+        return 0;
+    for (i = 0; i < STD_EM_MAX_IN; i++) {
+        if (std_em_items[i].unit != u)
+            continue;
+        pp = std_em_items[i].pp;
+        break;
+    }
+    if (!pp) {
+        for (i = 0; i < std_em_imp_n; i++) {
+            if (std_em_imp_unit[i] != u)
+                continue;
+            pp = std_em_imp_pp[i];
+            break;
+        }
+    }
+    if (!pp || !pp_locate(pp, line, col, &loc) || loc.line < 1)
+        return 0;
+    *path = loc.file;
+    *oline = loc.line;
+    *ocol = loc.col;
+    return 1;
+}
+
+/* 发射失败时把产物缓冲里的 TODO 注释摘出来打 stderr（纯诊断路径）。
+ * 坐标段照 原独立实现 report_todos 拆成 path:line:col；区别只在诊断前缀。 */
+static void std_em_report_todos(char *buf, int need)
+{
+    int i = 0;
+    int n = 0;
+
+    if (!buf || need <= 0)
+        return;
+    for (i = 0; i < need && n < 20; i++) {
+        int j = 0;
+        int k = 0;
+        int q = 0;
+        int sep = 0;
+        int kend = 0;
+        int pstart = 0;
+        int pend = 0;
+        int c1 = -1;
+        int c2 = -1;
+        int t = 0;
+        int ok = 0;
+        const char *isbuf = "";
+
+        if (strncmp(buf + i, "/* TODO emitc: ", 15) != 0)
+            continue;
+        j = i + 15;
+        k = j;
+        while (k < need && buf[k] != '*')
+            k++;
+        /* 「kind @ 位置」按最后一个 " @ " 切分（kind 串自己可能带空格） */
+        for (q = j; q + 2 < k; q++)
+            if (buf[q] == ' ' && buf[q + 1] == '@' && buf[q + 2] == ' ')
+                sep = q;
+        kend = sep > 0 ? sep : k;
+        pstart = sep > 0 ? sep + 3 : k;
+        pend = k;
+        while (pend > pstart && buf[pend - 1] == ' ')
+            pend--;
+        while (kend > j && buf[kend - 1] == ' ')
+            kend--;
+        if (pend - pstart >= 5 && memcmp(buf + pend - 5, "(buf)", 5) == 0) {
+            isbuf = "（缓冲坐标）";
+            pend -= 5;
+        }
+        /* 位置段是不是 `path:line:col`（末尾两段都只有数字） */
+        for (t = pstart; t < pend; t++)
+            if (buf[t] == ':') {
+                c1 = c2;
+                c2 = t;
+            }
+        ok = c1 > 0 && c2 > c1;
+        for (t = c1 + 1; t < pend && ok; t++) {
+            if (t == c2)
+                continue;
+            if (buf[t] < '0' || buf[t] > '9')
+                ok = 0;
+        }
+        if (pend - pstart == 7 && memcmp(buf + pstart, "unknown", 7) == 0)
+            fprintf(stderr,
+                    "c6c: --emit-c-ast: error: 未支持构造（无源位置）: %.*s\n",
+                    kend - j, buf + j);
+        else if (ok)
+            fprintf(stderr, "c6c: --emit-c-ast: %.*s: error: 未支持构造%s: %.*s\n",
+                    pend - pstart, buf + pstart, isbuf, kend - j, buf + j);
+        else
+            fprintf(stderr, "c6c: --emit-c-ast: error: 未支持构造: %.*s\n",
+                    k - j, buf + j);
+        n++;
+        i = k;
+    }
+    if (n >= 20)
+        fprintf(stderr, "c6c: --emit-c-ast:   （只列前 20 处）\n");
+}
+
+/* ---- import 闭包（= 原独立实现 的 imp_*：驱动层沿 unit->imports 递归补闭包，
+ *      DFS 后序 program_add_unit；std/analysis 那一层零文件 IO） ---- */
+
+static char *std_em_imp_name[STD_EM_MAX_IMP];     /* 模块名（malloc 拷贝） */
+static char *std_em_imp_path[STD_EM_MAX_IMP];     /* 实际源文件路径 */
+static char *std_em_imp_text[STD_EM_MAX_IMP];     /* 预处理后正文（收 #include） */
+static int std_em_imp_tlen[STD_EM_MAX_IMP];
+static int std_em_imp_state[STD_EM_MAX_IMP];      /* 0=没进 ap 1=递归中 2=已进 */
+static int std_em_imp_cli[STD_EM_MAX_IMP];        /* 1 = 命令行文件本身 */
+static void *std_em_imp_abuf[STD_EM_MAX_IMP];     /* 每个 import 自己的池 */
+
+static char *std_em_dup_cstr(const char *s)
+{
+    int n = (int)strlen(s);
+    char *p = (char *)malloc((size_t)n + 1);
+
+    if (!p)
+        return 0;
+    memcpy(p, s, (size_t)n + 1);
+    return p;
+}
+
+/* Str -> NUL 结尾的 malloc 拷贝；空串返回 0 */
+static char *std_em_str_to_cbuf(Str v)
+{
+    int n = v.s.len;
+    char *p = 0;
+
+    if (n <= 0 || !v.s.data)
+        return 0;
+    p = (char *)malloc((size_t)n + 1);
+    if (!p)
+        return 0;
+    memcpy(p, v.s.data, (size_t)n);
+    p[n] = 0;
+    return p;
+}
+
+/* unit 自己声明的 module 名（静态缓冲；std_em_imp_note 立刻 dup，可复用）。 */
+static char std_em_modname[STD_EM_IMP_NAME_CAP];
+
+static char *std_em_mod_name_of(AstUnit *u)
+{
+    int n = 0;
+
+    if (!u || u->module.s.len <= 0 || !u->module.s.data)
+        return 0;
+    n = u->module.s.len;
+    if (n >= STD_EM_IMP_NAME_CAP)
+        n = STD_EM_IMP_NAME_CAP - 1;
+    memcpy(std_em_modname, u->module.s.data, (size_t)n);
+    std_em_modname[n] = 0;
+    return std_em_modname;
+}
+
+static int std_em_imp_find_name(const char *name)
+{
+    int i = 0;
+
+    if (!name || name[0] == 0)
+        return -1;
+    for (i = 0; i < std_em_imp_n; i++)
+        if (std_em_imp_name[i] && strcmp(std_em_imp_name[i], name) == 0)
+            return i;
+    return -1;
+}
+
+static int std_em_imp_find_unit(AstUnit *u)
+{
+    int i = 0;
+
+    if (!u)
+        return -1;
+    for (i = 0; i < std_em_imp_n; i++)
+        if (std_em_imp_unit[i] == u)
+            return i;
+    return -1;
+}
+
+static int std_em_imp_note(AstUnit *u, const char *name, const char *path,
+                           int cli)
+{
+    if (std_em_imp_n >= STD_EM_MAX_IMP)
+        return -1;
+    std_em_imp_unit[std_em_imp_n] = u;
+    std_em_imp_name[std_em_imp_n] = name ? std_em_dup_cstr(name) : 0;
+    std_em_imp_path[std_em_imp_n] = path ? std_em_dup_cstr(path) : 0;
+    std_em_imp_text[std_em_imp_n] = 0;
+    std_em_imp_tlen[std_em_imp_n] = 0;
+    std_em_imp_state[std_em_imp_n] = 0;
+    std_em_imp_cli[std_em_imp_n] = cli;
+    std_em_imp_n++;
+    return std_em_imp_n - 1;
+}
+
+/* 合并产物顶部 #include 段的缓冲上限。 */
+static long std_em_imp_inc_cap(long cli_text_total)
+{
+    long n = cli_text_total + 64L * (long)std_em_imp_n + 1;
+    int i = 0;
+
+    for (i = 0; i < std_em_imp_n; i++)
+        if (!std_em_imp_cli[i] && std_em_imp_state[i] == 2)
+            n += (long)std_em_imp_tlen[i] + 64;
+    return n;
+}
+
+/* module a.b.c -> 相对源路径 a/b/c.c6 */
+static int std_em_imp_mod_rel(const char *name, char *out, int cap)
+{
+    int n = name ? (int)strlen(name) : 0;
+    int i = 0;
+    int o = 0;
+
+    if (n <= 0 || n + 4 >= cap)
+        return -1;
+    for (i = 0; i < n; i++)
+        out[o++] = name[i] == '.' ? '/' : name[i];
+    out[o++] = '.';
+    out[o++] = 'c';
+    out[o++] = '6';
+    out[o] = 0;
+    return 0;
+}
+
+static AstUnit *std_em_imp_parse_one(Arena *ca, const StdEmOpts *o,
+                                     const char *path, char *src, int len,
+                                     int k, int *bad)
+{
+    PpResult *ppr = 0;
+    char *text = 0;
+    int tlen = 0;
+    Str pstr = { LXS(0, 0) };
+    Str sstr = { LXS(0, 0) };
+    Program *p = 0;
+
+    if (std_em_preprocess(ca, path, src, len, o->incdirs, o->nincdirs,
+                          &ppr, &text, &tlen) != 0) {
+        *bad = 1;
+        return 0;
+    }
+    pstr = std_em_path(path);
+    sstr = (Str){ LXS(text ? text : (char *)"", tlen) };
+    p = parse_program_file(ca, pstr, sstr);
+    if (!p) {
+        fprintf(stderr, "c6c: --emit-c-ast: %s: 解析失败（内存不够？）\n",
+                path);
+        *bad = 1;
+        return 0;
+    }
+    if (parse_errors(p) > 0) {
+        std_em_report_parse_errors(path, p, ppr);
+        *bad = 1;
+        return 0;
+    }
+    std_em_imp_pp[k] = ppr;
+    std_em_imp_text[k] = text;
+    std_em_imp_tlen[k] = tlen;
+    return p->unit;
+}
+
+/* 解析一个还没登记的模块：模块名 -> 路径 -> 读盘 -> 解析 -> 记账。 */
+static int std_em_imp_discover(const StdEmOpts *o, const char *nm,
+                               const char *from, int *bad)
+{
+    char rel[STD_EM_PATH_CAP] = { 0 };
+    char cand[STD_EM_PATH_CAP] = { 0 };
+    char dir[STD_EM_PATH_CAP] = { 0 };
+    char *src = 0;
+    int len = 0;
+    int i = 0;
+    int k = 0;
+    long cap_l = 0;
+    u8 *ab = 0;
+    Arena ca = { 0, 0, 0 };
+    AstUnit *u = 0;
+
+    if (std_em_imp_mod_rel(nm, rel, (int)sizeof rel) != 0) {
+        fprintf(stderr, "c6c: --emit-c-ast: import %s：模块名太长\n", nm);
+        *bad = 1;
+        return -1;
+    }
+    /* 1) -I 目录；2) 引入方所在目录；3) 当前目录 */
+    for (i = 0; i < o->nincdirs + 2 && !src; i++) {
+        if (i < o->nincdirs) {
+            if (std_em_join_path(o->incdirs[i], rel, cand,
+                                 (int)sizeof cand) != 0)
+                continue;
+        } else if (i == o->nincdirs) {
+            if (std_em_dirname_of(from, dir, (int)sizeof dir) <= 0)
+                continue;
+            if (std_em_join_path(dir, rel, cand, (int)sizeof cand) != 0)
+                continue;
+        } else {
+            strcpy(cand, rel);
+        }
+        src = std_em_read(cand, &len);
+    }
+    if (!src) {
+        fprintf(stderr,
+                "c6c: --emit-c-ast: 警告：import %s 找不到源文件（试过 -I 目录、"
+                "%s 所在目录与当前目录）——按 import 只带声明处理\n",
+                nm, from);
+        k = std_em_imp_note(0, nm, 0, 0);
+        if (k < 0) {
+            fprintf(stderr, "c6c: --emit-c-ast: import 闭包太大（最多 %d 个模块）\n",
+                    STD_EM_MAX_IMP);
+            *bad = 1;
+        }
+        return k;
+    }
+    k = std_em_imp_note(0, nm, cand, 0);
+    if (k < 0) {
+        fprintf(stderr, "c6c: --emit-c-ast: import 闭包太大（最多 %d 个模块）\n",
+                STD_EM_MAX_IMP);
+        free(src);
+        *bad = 1;
+        return -1;
+    }
+    /* 每个 import 文件一块自己的池：尺寸与 原独立实现 同式，不跟主池抢容量 */
+    cap_l = (long)len * 512 + (1 << 23);
+    if (cap_l > (1 << 29))
+        cap_l = 1 << 29;
+    ab = (u8 *)malloc((size_t)cap_l);
+    if (!ab) {
+        fprintf(stderr, "c6c: --emit-c-ast: %s: 内存不够（import 闭包）\n",
+                cand);
+        std_em_imp_unit[k] = 0;
+        *bad = 1;
+        return -1;
+    }
+    std_em_imp_abuf[k] = ab;
+    ca = arena_make((void *)ab, (int)cap_l);
+    /* 传 std_em_imp_path[k]（dup 出来的稳定串），不能传 cand：cand 是栈缓冲，
+     * 返回就没了，而 unit->path 要活到发射阶段（注释/#line 里打它）。 */
+    u = std_em_imp_parse_one(&ca, o, std_em_imp_path[k], src, len, k, bad);
+    std_em_imp_unit[k] = u;
+    return k;
+}
+
+/* DFS 后序：先把 import 的模块全部递归完，再 program_add_unit 自己。 */
+static int std_em_imp_walk(const StdEmOpts *o, AstProgram *ap, int idx,
+                           int depth, int *bad)
+{
+    AstUnit *u = 0;
+    int i = 0;
+    int ni = 0;
+
+    if (idx < 0 || idx >= std_em_imp_n || !ap)
+        return 0;
+    if (depth > STD_EM_MAX_IMP || std_em_imp_state[idx] != 0)
+        return 0;
+    u = std_em_imp_unit[idx];
+    std_em_imp_state[idx] = 1;
+    ni = u ? u->nimports : 0;
+    if (ni > AST_MAX_IMPORTS)
+        ni = AST_MAX_IMPORTS;
+    for (i = 0; i < ni; i++) {
+        char *nm = std_em_str_to_cbuf(u->imports[i]);
+        int k = 0;
+
+        if (!nm)
+            continue;
+        k = std_em_imp_find_name(nm);
+        if (k < 0)
+            k = std_em_imp_discover(o, nm,
+                                    std_em_imp_path[idx] ? std_em_imp_path[idx]
+                                                          : ".",
+                                    bad);
+        free(nm);
+        if (k < 0)
+            continue;
+        if (std_em_imp_walk(o, ap, k, depth + 1, bad) != 0)
+            return -1;
+    }
+    if (u)
+        program_add_unit(ap, u);
+    std_em_imp_state[idx] = 2;
+    return 0;
+}
+
+/* public --dump-ast：输出 std AST 的真实 S 表达式。 */
+static int std_em_dump_unit(AstUnit *u)
+{
+    int cap = 1 << 16;
+
+    while (cap <= (1 << 26)) {
+        char *buf = (char *)malloc((size_t)cap);
+        int n = 0;
+        if (!buf)
+            return -1;
+        n = ast_dump(u, buf, cap);
+        if (n >= 0) {
+            printf("%s\n", buf);
+            free(buf);
+            return 0;
+        }
+        free(buf);
+        cap *= 2;
+    }
+    return -1;
+}
+
+/* shared runtime 只由 emitc_runtime_needed/flags 决定；inline/none 不落 sidecar。 */
+static int std_em_write_runtime(const char *root, int flags)
+{
+    char hp[STD_EM_PATH_CAP] = { 0 };
+    char cp[STD_EM_PATH_CAP] = { 0 };
+    EmitC e = { 0 };
+    EmitOpts z = { 0 };
+    char buf[1 << 14] = { 0 };
+    int n = 0;
+
+    if (std_em_join_path(root, "c6rt.h", hp, (int)sizeof hp) != 0
+        || std_em_join_path(root, "c6rt.c", cp, (int)sizeof cp) != 0)
+        return -1;
+    emitc_open(&e, buf, (int)sizeof buf, z);
+    e.need_slice_rt = (flags & 1) ? 1 : 0;
+    e.need_err = (flags & 2) ? 1 : 0;
+    e.need_fstr = (flags & 4) ? 1 : 0;
+    n = emitc_runtime_header(&e);
+    if (n <= 0 || std_em_write(hp, buf, n) != 0)
+        return -1;
+    memset(&e, 0, sizeof e);
+    emitc_open(&e, buf, (int)sizeof buf, z);
+    e.need_slice_rt = (flags & 1) ? 1 : 0;
+    e.need_err = (flags & 2) ? 1 : 0;
+    e.need_fstr = (flags & 4) ? 1 : 0;
+    n = emitc_runtime_source(&e);
+    if (n <= 0 || std_em_write(cp, buf, n) != 0)
+        return -1;
+    return 0;
+}
+
+/* ---- 入口：public --emit-c 与内部 --emit-c-ast 共用 ---- */
+
+static int std_emitc_dump(int argc, char **argv, int at)
+{
+    StdEmOpts o = { 0 };
+    int i = 0;
+    long total = 0;
+    long total_text = 0;
+    long cap_l = 0;
+    u8 *arena_buf = 0;
+    Arena a = { 0, 0, 0 };
+    AstProgram *ap = 0;
+    EmitOpts eo = { 0 };
+    int had_err = 0;
+    const char *outpath = "a.c";
+
+    memset(&o, 0, sizeof o);
+    memset(&eo, 0, sizeof eo);
+    /* 内部测试入口恒 single；public --emit-c 默认 per-file。 */
+    o.single_c = strcmp(argv[at], "--emit-c-ast") == 0 ? 1 : 0;
+    /* 1) 命令行：--emit-c 是模式标记，--single-c 选择合并；其余未知旗子
+     *    必须响亮退 2，不能静默吞下。 */
+    for (i = at + 1; i < argc; i++) {
+        const char *z = argv[i];
+
+        if (strcmp(z, "-h") == 0 || strcmp(z, "--help") == 0) {
+            std_em_usage(stdout);
+            return 0;
+        }
+        /* 旧名 --emit-c99 在内层也不再当同义模式收下：与 --emit-c99-single 同走
+         * 下面的「未知选项」rc2 路径，保证旧 C99 CLI 名字内外层一口径。 */
+        if (strcmp(z, "--emit-c") == 0)
+            continue;
+        if (strcmp(z, "--single-c") == 0) {
+            o.single_c = 1;
+            continue;
+        }
+        if (strcmp(z, "--dump-ast") == 0) {
+            o.dump_ast = 1;
+            continue;
+        }
+        if (strcmp(z, "--check") == 0) {
+            o.check = 1;
+            continue;
+        }
+        if (strcmp(z, "--line-markers") == 0) {
+            o.line_markers = 1;
+            continue;
+        }
+        if (strcmp(z, "-test") == 0) {
+            o.test_mode = 1;
+            continue;
+        }
+        if (strcmp(z, "-test-filter") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "c6c: --emit-c-ast: 选项 -test-filter 缺参数\n");
+                return 2;
+            }
+            o.test_filter = argv[++i];
+            o.test_mode = 1;
+            continue;
+        }
+        if (strncmp(z, "-test-filter=", 13) == 0) {
+            o.test_filter = z + 13;
+            o.test_mode = 1;
+            continue;
+        }
+        if (strcmp(z, "--no-bounds") == 0) {
+            o.no_bounds = 1;
+            continue;
+        }
+        if (strncmp(z, "--c99-runtime=", 14) == 0) {
+            const char *v = z + 14;
+
+            if (strcmp(v, "shared") == 0)
+                o.runtime_mode = 1;
+            else if (strcmp(v, "inline") == 0)
+                o.runtime_mode = 2;
+            else if (strcmp(v, "none") == 0)
+                o.runtime_mode = 3;
+            else {
+                fprintf(stderr, "c6c: --emit-c-ast: --c99-runtime 只接受 "
+                                "shared|inline|none（给了 '%s'）\n", v);
+                return 2;
+            }
+            continue;
+        }
+        if (strcmp(z, "-o") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "c6c: --emit-c-ast: -o 需要一个文件路径\n");
+                return 2;
+            }
+            o.out = argv[++i];
+            continue;
+        }
+        if (strcmp(z, "-I") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "c6c: --emit-c-ast: -I 需要一个目录\n");
+                return 2;
+            }
+            if (o.nincdirs >= STD_EM_MAX_INCDIRS) {
+                fprintf(stderr, "c6c: --emit-c-ast: -I 太多（最多 %d 个）\n",
+                        STD_EM_MAX_INCDIRS);
+                return 2;
+            }
+            o.incdirs[o.nincdirs++] = argv[++i];
+            continue;
+        }
+        if (z[0] == '-' && z[1] == 'I' && z[2] != 0) {
+            if (o.nincdirs >= STD_EM_MAX_INCDIRS) {
+                fprintf(stderr, "c6c: --emit-c-ast: -I 太多（最多 %d 个）\n",
+                        STD_EM_MAX_INCDIRS);
+                return 2;
+            }
+            o.incdirs[o.nincdirs++] = z + 2;
+            continue;
+        }
+        if (strcmp(z, "--") == 0)
+            continue;
+        if (z[0] == '-' && z[1] != 0) {
+            fprintf(stderr, "c6c: --emit-c-ast: 未知选项 %s\n", z);
+            return 2;
+        }
+        if (o.nfiles >= STD_EM_MAX_IN) {
+            fprintf(stderr, "c6c: --emit-c-ast: 输入文件太多（最多 %d 个）\n",
+                    STD_EM_MAX_IN);
+            return 2;
+        }
+        o.files[o.nfiles++] = z;
+    }
+    if (o.nfiles == 0) {
+        fprintf(stderr, "c6c: --emit-c-ast: 需要至少一个源文件\n");
+        std_em_usage(stderr);
+        return 2;
+    }
+    {
+        int outdir = o.out ? (std_em_ends_slash(o.out) || std_em_is_dir(o.out)) : 0;
+        if (o.single_c && outdir) {
+            fprintf(stderr, "c6c: --emit-c-ast: --single-c 不能配 -o 目录"
+                            "（请给 .c 文件路径）\n");
+            return 2;
+        }
+        if (o.out && std_em_ends_slash(o.out) && !std_em_is_dir(o.out)) {
+            fprintf(stderr, "c6c: 输出目录 '%s' 不存在\n", o.out);
+            return 2;
+        }
+        if (!o.single_c && o.out && !outdir && o.nfiles > 1) {
+            fprintf(stderr, "c6c: --emit-c-ast: 多输入 + -o 文件需要 --single-c"
+                            "（或用 -o <dir>/ 逐文件输出）\n");
+            return 2;
+        }
+        if (o.test_mode && !o.single_c) {
+            fprintf(stderr, "c6c: --emit-c-ast: -test 需要 --single-c"
+                            "（逐文件模式无法合成 test runner）\n");
+            return 2;
+        }
+        /* 在任何读盘/发射之前预检全部路径，冲突连已有输出也不碰。 */
+        if (!o.single_c) {
+            for (i = 0; i < o.nfiles; i++) {
+                char buf[STD_EM_PATH_CAP] = { 0 };
+                char base[STD_EM_PATH_CAP] = { 0 };
+                int j = 0;
+                if (o.out && !outdir) {
+                    if ((int)strlen(o.out) >= (int)sizeof buf)
+                        return 2;
+                    strcpy(buf, o.out);
+                } else {
+                    if (std_em_base_c(o.files[i], base, (int)sizeof base) != 0
+                        || (outdir && std_em_join_path(o.out, base, buf,
+                                                      (int)sizeof buf) != 0)
+                        || (!outdir && (int)strlen(base) >= (int)sizeof buf)) {
+                        fprintf(stderr, "c6c: 输出路径太长：%s\n", o.files[i]);
+                        return 2;
+                    }
+                    if (!outdir)
+                        strcpy(buf, base);
+                }
+                std_em_items[i].out_path = std_em_dup_cstr(buf);
+                if (!std_em_items[i].out_path)
+                    return 1;
+                for (j = 0; j < i; j++)
+                    if (strcmp(std_em_items[j].out_path, buf) == 0) {
+                        fprintf(stderr, "c6c: 输出路径冲突：'%s' 与 '%s' 都映射到 '%s'\n",
+                                o.files[j], o.files[i], buf);
+                        return 2;
+                    }
+            }
+        }
+    }
+    if (o.out)
+        outpath = o.out;
+
+    /* 2) 读入全部源文件 */
+    for (i = 0; i < o.nfiles; i++) {
+        int len = 0;
+        char *src = std_em_read(o.files[i], &len);
+
+        if (!src) {
+            fprintf(stderr, "c6c: --emit-c-ast: 读不了 %s\n", o.files[i]);
+            return 1;
+        }
+        std_em_items[i].input = o.files[i];
+        std_em_items[i].src = src;
+        std_em_items[i].src_len = len;
+        total += len;
+    }
+
+    /* 3) 一次分配池：AST + 预处理中间结果都从它出（与 原独立实现 同式同上限） */
+    cap_l = total * 512 + (1 << 23);
+    if (cap_l > (1 << 29))
+        cap_l = 1 << 29;
+    if (cap_l < (1 << 23))
+        cap_l = 1 << 23;
+    arena_buf = (u8 *)malloc((size_t)cap_l);
+    if (!arena_buf) {
+        fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+        return 1;
+    }
+    a = arena_make((void *)arena_buf, (int)cap_l);
+    ap = ast_program(&a);
+    if (!ap) {
+        fprintf(stderr, "c6c: --emit-c-ast: 内存不够（AstProgram）\n");
+        return 1;
+    }
+
+    /* 4) 预处理 + 解析全部输入；任何一个失败都不写输出 */
+    for (i = 0; i < o.nfiles; i++) {
+        StdEmItem *it = &std_em_items[i];
+        PpResult *ppr = 0;
+        char *text = 0;
+        int tlen = 0;
+        Str pstr = { LXS(0, 0) };
+        Str sstr = { LXS(0, 0) };
+        Program *p = 0;
+
+        if (std_em_preprocess(&a, it->input, it->src, it->src_len, o.incdirs,
+                              o.nincdirs, &ppr, &text, &tlen) != 0) {
+            had_err = 1;
+            continue;
+        }
+        it->pp = ppr;
+        it->text = text;
+        it->text_len = tlen;
+        total_text += tlen;
+        pstr = std_em_path(it->input);
+        sstr = (Str){ LXS(text ? text : (char *)"", tlen) };
+        p = parse_program_file(&a, pstr, sstr);
+        if (!p) {
+            fprintf(stderr, "c6c: --emit-c-ast: %s: 解析失败（内存不够？）\n",
+                    it->input);
+            had_err = 1;
+            continue;
+        }
+        it->prog = p;
+        it->unit = p->unit;
+        if (parse_errors(p) > 0) {
+            std_em_report_parse_errors(it->input, p, ppr);
+            had_err = 1;
+        }
+        /* 命令行文件先进模块表（按它自己声明的 module 名），**不**在这里
+         * program_add_unit —— ap 交给下面的后序走一遍建起来。 */
+        if (it->unit) {
+            int k = std_em_imp_note(it->unit, std_em_mod_name_of(it->unit),
+                                    it->input, 1);
+
+            if (k < 0) {
+                fprintf(stderr, "c6c: --emit-c-ast: import 闭包太大"
+                                "（最多 %d 个模块）\n", STD_EM_MAX_IMP);
+                had_err = 1;
+                continue;
+            }
+            std_em_imp_text[k] = it->text;
+            std_em_imp_tlen[k] = it->text_len;
+        }
+    }
+    if (had_err) {
+        fprintf(stderr, "c6c: --emit-c-ast: 有错误，未写任何输出\n");
+        return 1;
+    }
+
+    /* 5) 合并模式递归 import 闭包；逐文件模式保留 CLI unit 互为 peers。
+     * dump/check 只使用真实 CLI unit，不隐式把依赖正文纳入输出。 */
+    if (!o.dump_ast && !o.check) {
+        int ibad = 0;
+
+        for (i = 0; i < o.nfiles; i++) {
+            int k = std_em_imp_find_unit(std_em_items[i].unit);
+
+            if (!o.single_c) {
+                if (std_em_items[i].unit)
+                    program_add_unit(ap, std_em_items[i].unit);
+                continue;
+            }
+            if (k < 0)
+                continue;
+            std_em_imp_walk(&o, ap, k, 0, &ibad);
+            if (ibad)
+                break;
+        }
+        if (ibad) {
+            fprintf(stderr, "c6c: --emit-c-ast: 有错误，未写任何输出\n");
+            return 1;
+        }
+    }
+
+    /* 6) 合并模式所有输入文件中至多一个 main；per-file 各 TU 自带 main 合法。 */
+    if (o.single_c) {
+        int nmain = 0;
+
+        for (i = 0; i < o.nfiles; i++) {
+            AstDecl *d = std_em_items[i].unit ? std_em_items[i].unit->decls : 0;
+
+            for (; d; d = d->next)
+                if (d->kind == AD_FUNC && d->body
+                    && std_em_str_is_c(d->name, "main"))
+                    nmain++;
+        }
+        if (nmain > 1) {
+            fprintf(stderr, "c6c: --emit-c-ast: error: 单文件模式最多只能有一个"
+                            " main（发现 %d 个）\n", nmain);
+            return 1;
+        }
+    }
+
+    if (o.dump_ast) {
+        for (i = 0; i < o.nfiles; i++)
+            if (!std_em_items[i].unit || std_em_dump_unit(std_em_items[i].unit) != 0) {
+                fprintf(stderr, "c6c: --emit-c-ast: %s: ast_dump 失败\n",
+                        std_em_items[i].input);
+                return 1;
+            }
+        return 0;
+    }
+    if (o.check)
+        return 0;
+
+    /* 7) 发射选项：与 原独立实现 单文件模式那一组赋值逐项对齐 */
+    eo.single_file = o.single_c ? 1 : 0;
+    eo.line_markers = o.line_markers ? 1 : 0;
+    eo.indent_width = 4;
+    eo.emit_runtime = 0;
+    eo.runtime_mode = o.runtime_mode;
+    eo.no_bounds = o.no_bounds ? 1 : 0;
+    eo.test_mode = o.test_mode ? 1 : 0;
+    if (o.test_filter && o.test_filter[0])
+        eo.test_filter.s = LXS(o.test_filter, (int)strlen(o.test_filter));
+
+    /* 8) 两趟发射（先量长度再重放，长度必须相等），再拼 #include 段写盘 */
+    if (o.single_c) {
+        EmitC e = { 0 };
+        int need = 0;
+        int r = 0;
+        int got = 0;
+        char *body = 0;
+        char *inc = 0;
+        int inclen = 0;
+        char *final = 0;
+        int finallen = 0;
+
+        memset(&e, 0, sizeof e);
+        emitc_open(&e, 0, 0, eo);
+        emitc_set_locator(&e, std_em_locate, 0);
+        r = emitc_program(&e, ap);
+        need = emitc_finish(&e);
+        if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
+            EmitC d = { 0 };
+            char *dbuf = (char *)calloc(1, (size_t)STD_EM_TODO_CAP);
+
+            fprintf(stderr, "c6c: --emit-c-ast: error: 发射失败："
+                            "有 %d 处未支持构造\n", emitc_errors(&e));
+            if (dbuf) {
+                memset(&d, 0, sizeof d);
+                emitc_open(&d, dbuf, STD_EM_TODO_CAP, eo);
+                emitc_set_locator(&d, std_em_locate, 0);
+                emitc_program(&d, ap);
+                emitc_finish(&d);
+                std_em_report_todos(dbuf, STD_EM_TODO_CAP - 1);
+                free(dbuf);
+            }
+            return 1;
+        }
+        body = (char *)malloc((size_t)need + 1);
+        if (!body) {
+            fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+            return 1;
+        }
+        memset(&e, 0, sizeof e);
+        emitc_open(&e, body, need + 1, eo);
+        emitc_set_locator(&e, std_em_locate, 0);
+        r = emitc_program(&e, ap);
+        got = emitc_finish(&e);
+        if (got != need || r < 0 || emitc_errors(&e) > 0) {
+            free(body);
+            fprintf(stderr, "c6c: --emit-c-ast: error: 发射失败"
+                            "（两趟长度不一致）\n");
+            return 1;
+        }
+        inc = (char *)malloc((size_t)std_em_imp_inc_cap(total_text) + 1);
+        if (!inc) {
+            free(body);
+            fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+            return 1;
+        }
+        for (i = 0; i < o.nfiles; i++) {
+            int ilen = 0;
+            char *one = std_em_collect_includes(std_em_items[i].text,
+                                                std_em_items[i].text_len,
+                                                &ilen);
+
+            if (!one) {
+                free(inc);
+                free(body);
+                fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+                return 1;
+            }
+            if (ilen > 0) {
+                memcpy(inc + inclen, one, (size_t)ilen);
+                inclen += ilen;
+            }
+            free(one);
+        }
+        /* 闭包带进来的依赖模块自己的 #include 也要进产物（与 原独立实现 同序：
+         * 先命令行文件、后登记表序遍历闭包，且只取「真进了 ap」的那些）。 */
+        for (i = 0; i < std_em_imp_n; i++) {
+            int ilen = 0;
+            char *one = 0;
+
+            if (std_em_imp_cli[i] || std_em_imp_state[i] != 2
+                || !std_em_imp_text[i])
+                continue;
+            one = std_em_collect_includes(std_em_imp_text[i],
+                                          std_em_imp_tlen[i], &ilen);
+            if (!one) {
+                free(inc);
+                free(body);
+                fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+                return 1;
+            }
+            if (ilen > 0) {
+                memcpy(inc + inclen, one, (size_t)ilen);
+                inclen += ilen;
+            }
+            free(one);
+        }
+        final = (char *)malloc((size_t)inclen + (size_t)need + 1);
+        if (!final) {
+            free(inc);
+            free(body);
+            fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+            return 1;
+        }
+        if (inclen > 0)
+            memcpy(final, inc, (size_t)inclen);
+        if (need > 0)
+            memcpy(final + inclen, body, (size_t)need);
+        finallen = inclen + need;
+        final[finallen] = 0;
+        free(inc);
+        free(body);
+        if (std_em_write_atomic(outpath, final, finallen) != 0) {
+            fprintf(stderr, "c6c: --emit-c-ast: 写不了 %s\n", outpath);
+            free(final);
+            return 1;
+        }
+        free(final);
+        return 0;
+    }
+
+    /* 真正逐文件：同一份 ap 作为 peers，emitc_unit 只发本 TU 的函数体。
+     * 所有输出先完整生成到内存；随后统一临时文件 + rename 提交。 */
+    {
+        int any_rt = 0;
+        int rt_flags = 0;
+        int outdir = o.out ? (std_em_ends_slash(o.out) || std_em_is_dir(o.out)) : 0;
+        eo.peers = ap;
+        for (i = 0; i < o.nfiles; i++) {
+            StdEmItem *it = &std_em_items[i];
+            EmitC e = { 0 };
+            int need = 0;
+            int r = 0;
+            int got = 0;
+            char *body = 0;
+            char *inc = 0;
+            int inclen = 0;
+
+            emitc_open(&e, 0, 0, eo);
+            emitc_set_locator(&e, std_em_locate, 0);
+            r = emitc_unit(&e, it->unit);
+            need = emitc_finish(&e);
+            if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
+                EmitC d = { 0 };
+                char *dbuf = (char *)calloc(1, (size_t)STD_EM_TODO_CAP);
+                fprintf(stderr, "%s: error: 发射失败：有 %d 处未支持构造\n",
+                        it->input, emitc_errors(&e));
+                if (dbuf) {
+                    emitc_open(&d, dbuf, STD_EM_TODO_CAP, eo);
+                    emitc_set_locator(&d, std_em_locate, 0);
+                    emitc_unit(&d, it->unit);
+                    emitc_finish(&d);
+                    std_em_report_todos(dbuf, STD_EM_TODO_CAP - 1);
+                    free(dbuf);
+                }
+                return 1;
+            }
+            body = (char *)malloc((size_t)need + 1);
+            if (!body)
+                return 1;
+            memset(&e, 0, sizeof e);
+            emitc_open(&e, body, need + 1, eo);
+            emitc_set_locator(&e, std_em_locate, 0);
+            r = emitc_unit(&e, it->unit);
+            got = emitc_finish(&e);
+            if (got != need || r < 0 || emitc_errors(&e) > 0) {
+                free(body);
+                return 1;
+            }
+            inc = std_em_collect_includes(it->text, it->text_len, &inclen);
+            if (!inc) {
+                free(body);
+                return 1;
+            }
+            it->out_data = (char *)malloc((size_t)inclen + (size_t)need + 1);
+            if (!it->out_data) {
+                free(inc);
+                free(body);
+                return 1;
+            }
+            if (inclen > 0)
+                memcpy(it->out_data, inc, (size_t)inclen);
+            if (need > 0)
+                memcpy(it->out_data + inclen, body, (size_t)need);
+            it->out_len = inclen + need;
+            it->out_data[it->out_len] = 0;
+            free(inc);
+            free(body);
+            if (emitc_runtime_needed(&e)) {
+                any_rt = 1;
+                rt_flags |= emitc_runtime_flags(&e);
+            }
+        }
+        if (any_rt) {
+            const char *root = outdir ? o.out : ".";
+            if (std_em_write_runtime(root, rt_flags) != 0) {
+                fprintf(stderr, "c6c: 写不了共享 runtime（%s/c6rt.h|.c）\n", root);
+                return 1;
+            }
+        }
+        for (i = 0; i < o.nfiles; i++) {
+            if (std_em_write_atomic(std_em_items[i].out_path,
+                                    std_em_items[i].out_data,
+                                    std_em_items[i].out_len) != 0) {
+                fprintf(stderr, "c6c: 写不了 %s\n", std_em_items[i].out_path);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+/* 替身与对齐宏只服务上面的 emitc include 与现役驱动，组尾全部还掉；
+ * 裸 tag typedef 不是宏，保留供同一 TU 的 public AST 后端使用。 */
+#undef Str
+#undef LXS
+#undef S            /* emitc.c6 两口径各自 define 过同文本宏，还掉免得串到别处 */
+#undef Arena
+#undef arena_make
+#undef ARENA_ALLOC
+#undef i64
+#undef u64
+#undef f64
+#undef STD_EM_MAX_IN
+#undef STD_EM_MAX_INCDIRS
+#undef STD_EM_MAX_PP_FILES
+#undef STD_EM_PATH_CAP
+#undef STD_EM_MAX_IMP
+#undef STD_EM_IMP_NAME_CAP
+#undef STD_EM_TODO_CAP
+#undef C6C_STD_C

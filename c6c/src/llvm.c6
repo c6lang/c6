@@ -8,7 +8,8 @@
  *   - 数据段是一整块 `@__c6l_D`；符号地址、字符串字面量、`&&label` 这些
  *     指针槽都写成**静态初始化器**（packed struct 里 i64 + ptrtoint），
  *     不依赖运行期初始化，裸机直接 load 就是对的值。
- *     这和 native 后端的 `.rela.data` 是同一张重定位表（DFIX / C99_RL / CLBL）。
+ *     这和 native 后端的 `.rela.data` 是同一张重定位表（DFIX / DR_OFF[]·DR_TGT[]
+ *     / CLBL，数据段内部那一张已归口到 c6c/src/datareloc.c6）。
  *
  * 为什么调用点走 `bitcast ptr @f to ptr` 再 call：
  *   前端的调用是"无原型"的（C 里没见到声明就 `f()` 就是这样），同一个
@@ -958,10 +959,11 @@ static void llvm_blobs(FILE *cf)
     if (NASMBLOB == 0)
         return;
     /* wasm 目标没有 x86 汇编：跳过 GAS 文本，改为每个跳板发一个返回 0 的
-     * IR 函数（和 C99 后端的 c99_wasm_mode 桩子一致），这样 bitcast 引用
+     * IR 函数（和 C99 后端在 env_llvm_wasm（c6c/src/env.c6）下的桩子一致），
+     * 这样 bitcast 引用
      * 有定义、clang 不再报 "use of undefined value" / "cannot compile
      * inline asm"。 */
-    if (getenv("C6C_LLVM_WASM")) {
+    if (env_llvm_wasm_set()) {
         fprintf(cf, "\n; wasm 汇编跳板桩子\n");
         for (i = 0; i < NASMBLOB; i++) {
             const AsmBlob *b = &ASMBLOBS[i];
@@ -1026,7 +1028,7 @@ static void llvm_blobs(FILE *cf)
     }
 }
 
-/* 数据段里的一个重定位：槽偏移 + 目标。三张表（DFIX / C99_NRL / CLBL）
+/* 数据段里的一个重定位：槽偏移 + 目标。三张表（DFIX / NDR / CLBL）
  * 合并成一张按偏移排好的表，静态初始化器才能按"字节块 / i64"交替发。 */
 enum { LL_RL_SYM = 0, LL_RL_DATA, LL_RL_LBL };
 
@@ -1114,7 +1116,7 @@ static void llvm_emit_reloc_value(FILE *cf, const LlReloc *r)
 static void llvm_emit_data(FILE *cf, u32 dn)
 {
     LlReloc *rl = NULL;
-    u32 cap = NDFIX + C99_NRL + NCLBL;
+    u32 cap = NDFIX + NDR + NCLBL;
     u32 nr = 0;
     u32 i = 0;
     u32 prev = 0;
@@ -1134,12 +1136,12 @@ static void llvm_emit_data(FILE *cf, u32 dn)
         rl[nr].add = DFIX_ADD[i];
         nr++;
     }
-    for (i = 0; i < C99_NRL && nr < cap; i++) {
-        if (C99_RLOFF[i] > dn || dn - C99_RLOFF[i] < 8)
+    for (i = 0; i < NDR && nr < cap; i++) {
+        if (DR_OFF[i] > dn || dn - DR_OFF[i] < 8)
             continue;
-        rl[nr].off = C99_RLOFF[i];
+        rl[nr].off = DR_OFF[i];
         rl[nr].kind = LL_RL_DATA;
-        rl[nr].a = C99_RLTGT[i];
+        rl[nr].a = DR_TGT[i];
         rl[nr].lbl = 0;
         rl[nr].add = 0;
         nr++;
@@ -1256,7 +1258,7 @@ static int llvm_finish(const char *out)
                 defined = 1;
             /* wasm 模式下汇编跳板被发成 prologue 里的 define i64 @...，
              * 不在暂存流里，直接按 blob 名字判断 */
-            if (getenv("C6C_LLVM_WASM")) {
+            if (env_llvm_wasm_set()) {
                 u32 bi = 0;
 
                 for (bi = 0; bi < NASMBLOB; bi++) {
@@ -1314,11 +1316,11 @@ static int llvm_finish(const char *out)
     return 0;
 }
 
-/* 后端派发：C99 走 c99_emit_fn，LLVM 走 llvm_emit_fn */
+/* 后端派发：C99 已在 main() 直接走 AST；这里只剩 LLVM IR。 */
 static void be_emit_fn(IrFn *f, u32 func_sym)
 {
-    if (c99_mode())
-        c99_emit_fn(f, func_sym);
+    if (emit_mode() & EM_C99)
+        return;
     if (llvm_mode())
         llvm_emit_fn(f, func_sym);
 }

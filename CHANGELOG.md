@@ -7,6 +7,45 @@
 
 ## 未发布
 
+（暂无）
+
+## 0.8.0 — 2026-12-18
+
+### 阶段 F 收尾：public C99 操作面、安装契约与 lock 门禁
+
+- **public `c6c --emit-c` 已是进程内 std AST → 可读 C99**：实现位于
+  `std/analysis/emitc.c6` + `c6c/src/stdemitc.c6`；旧 IR `c6c/src/c99.c6`、独立
+  `c6c99` 程序/target/安装项、`--emit-c99` 转交与 `C6_C99` 环境变量均已删除，
+  `--emit-c99` 在 public 外层和 stdemitc 内层均按未知选项 rc2 拒绝，
+  `examples/c6c99.c6` 也已删除。
+- **输出与诊断口径**：默认真实 per-file，`-o <已存在目录>/` 按输入 basename 拍平，
+  目录必须预先存在；`--single-c` 合并命令行输入与 import 闭包。旧别名
+  `--emit-c99-single` 在 public 外层和 stdemitc 内层均按未知选项 rc2 拒绝。public
+  `--dump-ast` 输出真实 std AST；`--check` 使用 std parser，非法输入 rc1 且带真实
+  `file:line:col`，不写 C；它与 native 前端的 `-fsyntax-only` 是不同路径。
+- **迁移脚手架拆除**：`--lex-dump` / `--ast-dump` / `--pp-dump` / `--parse-dump`
+  均已删除并按未知选项 rc2 拒绝；四个宿主 C 桥保留，继续承载现役 std AST 后端的
+  类型、arena、parser、pp/locator 与 parse ring。内部测试入口 `--emit-c-ast` 保留，
+  不是需要推广的用户操作面。
+- **默认 CMake 安装 bin 精确为 `c6` / `c6c` / `stdub` 三个名字、两件物理二进制**：
+  `c6` 与 `c6c` 是同一个编译器二进制的两个名字；`stdub` 是独立 UB 检查器，不是
+  c6c 的组成部分。`c6c install` 仍按 `c6c/c6c.yaml` 只装 `bin/c6c`，不安装 stdub。
+  GitHub Release 仍保持 **7 个资产**；删除的是包内 bin，不是 DEB/RPM/TGZ 包矩阵或
+  校验和资产。
+- **lock 与正反门禁**：`c6c/c6c.lock` 已由 `c6c lock` 重生成，实测 **62 条 =
+  56 个 `c6c/src` + 6 个 `std/analysis`**。`c6c/tests/pm-tests.sh` 与 `pmtest`
+  同时覆盖 `build --locked` 正例 rc0，以及只缺 `src/pm.c6` 一条时 rc2 且报告
+  「不符」的反例；pm-tests/pmtest 实测 **88/0**。
+- **本轮实测门禁**：c99-cli / c99-ext / c99-import 分别 **136 / 61 / 38**；
+  inproc **130 成功 + 2 指定失败 + 4 路由 + 20 golden 坐标**；`run.sh`
+  **121/0/0**，unit **87/0/0**，AST **112/0/1**，LLVM **107/0、跳过 1**，
+  perf **12/12**；CTest c6c **8/8**、daily **5/5**；selfhost
+  **`c6c2 == c6c3`，逐字节相同，4,735,136 字节**。
+- **减量账分清编译器源码与仓库垃圾**：7a 编译器源码/现役注释合计 **+213 / −1,997**，
+  其中四个 dumper 明确块 **1,557 行**；7b 示例与仓库清理合计 **+5 / −59,612**，
+  其中 `examples/c6c99.c6` 占 **1,925 行**，其余主要是本地日志、C 残渣与 tracked
+  pyc 出仓，不能把 59,612 行全部称为编译器源码减量。
+
 ### 体积：wasm 函数可达性裁剪 + 全零初始化器进 BSS
 
 - **wasm32 后端函数可达性裁剪**（`--wasm-no-dce` 可 A/B 回退）：默认产物以
@@ -35,6 +74,469 @@
 `-nostdlib` 后 656–3132 B（clang -O2 的 1.5–3.6 倍，gzip 2.3–3.6 倍）；运行时间慢
 4.1–8.2 倍；实例化 0.24 ms vs 0.05 ms。读法与 P4 优先级见
 `docs/design/c6-wasm-direct-backend.md` §8。
+
+### std/analysis：一份可复用的 c6 前端（AST / 预处理 / CFG / 可读 C 发射器）
+
+这一版把 UB 检查与 C99 后端各自手写的「简化语法」收敛成 `std/analysis/` 里一份共享前端：
+纯语法 AST、预处理视图、精确 CFG、可读 C99 发射器。语义（符号/类型/常量/泛型/降级）仍留在
+`parse.c6` 的语义层，不进 AST。两个消费者（`stdub`、`c6c99`）共用同一份语法，语法缺口只修
+一遍。
+
+- **`std/analysis/ast.c6`**：完整 c6 语法 AST。节点全部从调用方给的 `Arena` 上 bump 出来
+  （不调 malloc、不含托管引用，`Arena` 一 reset 整棵树一起作废）；`unit_add_decl`/
+  `block_add`/`call_add_arg` 靠 `*_tail` 尾指针做到 O(1) 追加；`AstBuilder` 是纯值（Arena
+  指针 + 当前位置 + oom 标志）；`ast_dump` 先量长度再写，放不下返回 -1 且一个字节都不落，
+  同一输入两次 dump 逐字节相同（golden 测试可比）。
+- **`std/analysis/pp.c6`**：c6 预处理器与宏展开器——对象/函数宏、参数替换、`#` 字符串化、
+  `##` 拼接、`__LINE__`/`__FILE__`、隐藏集防自展开、`#include` 与按文件 id 记账的
+  `#pragma once`、`#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif` 条件编译、c6 角色宏
+  （`expr`/`stmt`/`ident`/`type`，grammar §6）。输出「展开后的文本 + `PpMap` 位置映射」，
+  报告行列能二分查回原始文件；两阶段都不调 malloc，对象一律走调用方 Arena。
+- **`std/analysis/cfg.c6`**：语句级精确 CFG——基本块与真实边都建出来（`switch` 穿透、
+  `goto`/label、`break`/`continue`、`return`、无限循环之后的不可达块），`defer`/`errdefer`
+  的正常/错误/早退清理边与 `try`/`catch`/`err` 路径按边驱动，数据流不再靠按源码顺序猜
+  控制流。
+- **`std/analysis/emitc.c6`**：AST → 人类可读 C99 的发射器。保留源码标识符，发真 C 类型/
+  结构体/控制流/C 初始化器（不再是旧 `--emit-c` 的 `R(i)`/`FR[]`/`D[i]` 字节数组），表达式
+  按优先级最小加括号；运行时按 `emitc_runtime_flags` 位掩码（1=slice / 2=err / 4=fstr）只发
+  实际用到的 helper，`inline` 模式发 `static inline`，`shared` 模式发 `#include "c6rt.h"`
+  并由 CLI 另落 `c6rt.h`/`c6rt.c`；做不到的构造显式 `em_todo` 报错，不输出语义错误的 C。
+- **`std/analysis/parse.c6` 改走完整 AST**：先由 `ast.c6` 建语法树再叠语义视图，语法只有一份
+  事实来源；对外仍保留 `Program`/`Func`/`Sym`/`Node` 兼容视图，`ub` 与 `stdub` 的接口不变。
+  迁移记录见 `docs/design/ub-ast-migration.md`（迁移当时 `parse.c6` 自测 58 个测试块、
+  `ub.c6` 98 个全绿）。
+- 设计见 `docs/design/c6-ast-c99-design.md`。代表性提交 `5493a09`、`83137af`、`c470018`、
+  `fa2a5c0`、`812cb0f`。
+
+### c6 → AST → 可读 C99 后端（`c6c99`）
+
+- 新增独立工具 `examples/c6c99.c6`（CMake target `c6c99`，二进制约定 `c6c/build/c6c99`，由
+  c6c 自己编出来）：`--emit-c99`（默认逐文件，一个源文件一个 `.c`）、`--single-c`/
+  `--emit-c99-single`（合并单文件）、`-o FILE|DIR`、`-I DIR`、`--line-markers`、
+  `--c99-runtime=shared|inline|none`、`--no-bounds`（关切片下标/区间边界检查 helper）、
+  `--dump-ast`、`--check`（只解析不发射）。所有输入先解析、发射到内存，任一失败就一个输出
+  都不落盘；退出码 0 成功 / 1 解析或发射错误 / 2 用法错误，不产 `.o`。
+- 逐文件输出按 `module` 声明映射路径：带 `module a.b;` → `<out>/a/b.c`；无 `module` 保留
+  输入相对路径；绝对路径或越出 cwd 的输入退化成 `<out>/<basename>.c`；`-o` 指向不存在的
+  目录时 `mkdir -p` 建出来。
+- `c6c --emit-c99` 是**转交入口**（`c6c/src/main.c6`）：`fork`/`execvp` 原样转交，查找顺序
+  `C6_C99`（设了只用它）→ `<c6c 同目录>/c6c99` → `build/c6c99` → PATH 上的 `c6c99`，退出码
+  透传、找不到报错退出 2。旧 `--emit-c`/`--emit-ctu` 的行为与产物一字节没动，自举 fixpoint
+  不受影响；`cmake --install` 把 `c6c99` 与 c6c 装到同一目录，装完即可用。
+- 新门禁：`c99cli`（`c6c/tests/c99-cli.sh`，36 项：路径映射 / `-o` 规则 / 严格
+  `cc -std=c99 -pedantic -Wall -Wextra -Werror` 编译并跑 / `--dump-ast` / `--check`），进
+  `fast` 与 `check-all-c6c`；`c99perf`（`c6c/tests/c99-perf.sh` + `c6c/bench/c99perf.py`，
+  阈值 `c6c/bench/c99-thresholds.json`：`run_ratio_max=1.5`、`min_abs_ms=5`、`cc_ms_max=2000`、
+  `emit_ms_max=1000`、`emit_rss_mb_max=256`、`size_ratio_max=8`、`perfile_size_ratio_max=8`、
+  `forbidden_hits_max=0`、`strict_warnings_max=0`）只进 `check-all-perf` / CTest `perf`
+  标签——共享 runner 抖动大，不进交付门禁。实测基线：单文件 `run_ratio` 0.05–0.33、
+  `emit_ms` 1.6–4.8、`cc_ms` 40–86、`size_ratio` 1.59–4.03、告警 0、旧形态标记（`R(`、
+  `FR[`、`__c99_`、`__asm__`、`D[`）命中 0；逐文件 `size_ratio` 1.40–3.88，全部 PASS。
+- 口径与限制写进 `docs/reference/c99-backend.md`「新 C99 后端」一节，设计见
+  `docs/design/c6-ast-c99-design.md`。代表性提交 `366157c`、`5ef52e9`。
+
+### c6c 内置 UB 检查（`stdub`）补完：默认构建就带，27 类检查
+
+- **开箱可用**：`cmake/C6CCheck.cmake` 把 `examples/stdub.c6` + `std/analysis/{lex,parse,
+  pp,cfg,ub}.c6`（`ast.c6` 存在时一并）+ 依赖的 `std/core/{mem,types}.c6`、
+  `std/text/str.c6`、`std/os/{fs,walk,path}.c6` 用刚编好的 c6c 编成 `c6c/build/stdub`，
+  target 带 `ALL`——默认构建就出；`cmake --install` 再把 `stdub` 装到 c6c 同目录。于是
+  `c6c --ub` 的查找顺序 `C6_STDUB` → `./build/stdub` → `./stdub` → `<c6c 同目录>/stdub`
+  在装好的树上直接命中，不再依赖外部工具或手工设环境变量。
+- **只有一套规则**：`--ub`/`-fub` 只做 `fork`/`exec` 转交，`c6c/src` 里没有第二份 UB 检查
+  实现；早期调研稿 `docs/design/c6c-ub-check-design.md` 里「在 c6c 内嵌一套最小检查」那条路
+  **未采用**（两套规则必然漂移，文档头部已标注）。命令行契约不变：不编译、不落 `.o`、目录
+  递归、退出码 0/1/2、`-q`/`-W`/`-S`/`-n`、`/// c6ub-ignore [UB-XXX]` 与 `/// c6ub-proven`。
+- **检查面 27 类**：`std/analysis/ub.c6` 的 `enum UbCheck` 与 `docs/ubcheck.md` §3 一致，共
+  27 类——除零、`INT_MIN` 除法、有符号溢出、坏移位、数组越界、空指针解引用、释放后使用、
+  双重释放、局部逃逸、堆未初始化读、VLA 长度、重叠拷贝、空指针实参、free 非堆指针、数据
+  竞争，加上这一版补的 `UB-ALIGN`（未对齐访问）、`UB-STRICTALIAS`、`UB-PTRARITH`、
+  `UB-PTRCMP`、`UB-NULLCALL`、`UB-CALLTYPE`、`UB-DANGLE`、`UB-UNINIT-STACK`、`UB-RODATA`、
+  `UB-NORETURN`、`UB-UNSEQ` 与审计兜底的 `UB-UNAUDITED`。每条发现都给中文标题 + 可直接粘贴
+  的 `Fix.text`/`Fix.code`，两档置信度（一定 / 可能）；`-S` 下证不出安全的访问逐条进
+  `UB-UNAUDITED`，没有「静默跳过」。
+- **分析深度**：跨过程升级到完整 L1 摘要（调用图 + 上下文敏感摘要 + Tarjan SCC 迭代到
+  不动点，环上函数标 `partial`），去掉「深度 3 / 单次 200 展开 / ≤48 条语句 / 递归立刻停」
+  四条硬限制；数据流走 `cfg.c6` 的精确 CFG（switch 穿透、`goto`/label、无限循环后的不可达
+  块、defer 清理边，分支汇合按一定/可能定档）。新增点集别名（字段敏感 + 流敏感，认
+  `q = p+1`、`s.f`/`p->f`、`a[i]`、`**pp`、强转与参数/返回值链）、符号化堆大小 + 区间
+  （`malloc(n)` 后 `p[n]`、`malloc(4*n)`、`for (i<n)` 分一定/可能/未审计三档）、`realloc`
+  后旧指针及其全部别名进 `VS_REALLOC` 失效（失败分支保留旧块有效）。
+- **预处理接入**：宏、`#include`、条件编译与角色宏生成的代码也在视野内，报告位置经 `pp.c6`
+  的映射表回原始文件行列。消除误报时顺带修掉几处真 bug：短路右式的非空前提（`!p || p->f`
+  链）、`free(s.p)` 该作用在字段而非整个 `s`、`T *a[N] = {0}` 与结构体零初始化不再被当成空
+  指针、`chk_ro_arg` 打印函数名用错格式导致 `strcpy`/`memcpy` 目的地为指针变量时 SIGSEGV
+  （rc=139）。
+- **新门禁**：`ubcli`（`c6c/tests/ub-check.sh`，走随 c6c 构建的 stdub，实测通过 8 / 失败
+  0）、`ubcli-complete`（`c6c/tests/ub-complete.sh`，27 类正/负例 + 按编号抑制 + 退出码 +
+  目录递归 + 与直跑 stdub 对照，实测通过 56 / 失败 0，原 45 项）、`ubpp`（`tests/ub-pp.sh`，
+  宏/`#include`/条件编译/角色宏 + 位置映射，实测通过 19 / 失败 0），三条都进 `fast` 与
+  `check-all-c6c`。`std/analysis/ub.c6` 自带 `-test` 从 35 个测试块长到 **153 test(s),
+  0 failure(s)**；`./c6c/build/stdub -W std` 全量扫标准库 **0 条发现、0 预处理/解析错误**，
+  耗时约 1 分 56 秒（目标 <150 秒，每阶段实测记在 `docs/design/ub-complete-design.md`
+  §10）。演示样例保持 9 条（一定 8、可能 1）、退出码 1。
+- 代表性提交 `2b38f8f`、`4d0364f`、`929a211`、`3188c27`、`5ad9241`、`e48485b`、`f9eaa7d`、
+  `2ef3e0c`、`548bdad`、`339f4b6`、`8e2a4a4`。
+
+### C99 后端语言面扩展
+
+- **第一段（切片 / foreach / 方法，共享 `c6rt`）**：切片 `T[]` 落成
+  `struct c6_slice_<T> { T *data; size_t len; }`，数组与取址表达式按需隐式退化；`s[i]` 发
+  边界检查、`s[lo:hi]` 走区间 helper（`--no-bounds` 关掉）；`foreach` 支持数组/切片/区间，
+  可要隐藏下标或上下界；规范形态方法 `x.m()`/`p->m()` mangle 成 `T_m`。运行时按位掩码
+  （slice/err/fstr）只发用到的 helper，`shared` 模式所有 TU 共享一份 `c6rt.h`/`c6rt.c`，
+  不再每个 `.c` 内联一份。
+- **第二段**：元组（`struct c6_tuple_<tag>` + 字面量/解构/常量下标）、`defer`/`errdefer`
+  块尾 LIFO 清理（早退/`return`/`break`/`continue`/`goto` 都过清理链，`errdefer` 只在错误
+  路径跑，清理体里的 `iserr()`/`err()` 折成当前路径）、`T!error` + `try`/`catch`/`err()`/
+  `iserr()`（线程局部错误槽）、f-string 与 `@f".."`（`c6_fmt_*` helper 逐 part 求值，支持
+  宽度/对齐/精度/进制）、泛型单态化 `struct Vec@T` → `Vec_int`/`Vec_char`（按需实例化
+  去重，撞名加 `_gN`）。
+- **接口与闭包**：`interface I` 落成两指针胖指针 `{ void *obj; const struct I_vt *vt; }`，
+  按实际用到的（接口, 结构体）对生成 `static const struct I_vt c6_vt_<I>_<S>` 与
+  `static inline` 包装方法，转换点覆盖变量初始化/赋值/实参/`return`/`(I)c`/`&c`，方法调用
+  降成 `((s).vt->m)((s).obj, ...)`，接口方法可返回 `T!error`；`closure RET(params)` 映射成
+  单指针 `void *`：env 结构体 + 堆拷贝 + 隐藏 env 首参，支持标量/结构体/切片捕获与函数
+  指针→闭包跳板；变参/可失败/托管捕获/嵌套/超过 16 个捕获等未落地形态显式 `em_todo` 报错
+  并计入 `emitc_errors`（退出 1），不输出语义错误的 C。
+- **任务帧 `async`**：C99 侧把 async 函数体发成状态机任务块——帧区在任务块里、由运行时经
+  `p1` 传入（不能用宿主栈帧），入口按 x64 同一张槽表落 `task`/`frame`/`resume`，
+  `resume != 0` 直接 `goto` 体尾的恢复分发标签（标签号 `f->async_dispatch`），任务 ABI
+  符号（`__c6_co_new2`/`launch2`/`gate2`/`suspend`/`finish`/`await2`/`io_wait`/`rev`/
+  `wait`/`destroy`/`run`）在 C99 输出里声明成 weak、先发的运行库垫片由后定义覆盖。0.7.0 时
+  `tests/*.c6` 的 `async`/`await`/`spawn` 用例在 C99 构建口径下编不过，这条把口子放开。
+- 回归：`c99ext`（`c6c/tests/c99-ext.sh`，25 项三向差分：native vs 单文件 vs 逐文件，覆盖
+  `slice`/`foreach`/`methods`/`tuple`/`defer`/`err`·`try`·`catch`/`fstr`/`gen`/`iface`/
+  `closure`），进 `fast` 与 `check-all-c6c`；`c99perf` 另加 `tuple`/`defer`/`iface`/
+  `closure` bench 语料。代表性提交 `1dfb301`、`bd5f112`、`4cf0e29`、`7099dcb`。
+
+### 新后端（AST → 可读 C99）追平旧 IR 后端：移植四刀与三批修复
+
+**本节所有数字都是 monitor 在自己树上按 CI 口径实测的（`dash` 跑 `c6c/tests/*.sh`），
+且默认后端仍是旧 IR 后端**——新后端目前经 `c6c99` / `c6c --emit-c99` /
+`C6_EMIT_BACKEND=ast` 使用，切换与删除另排阶段 F，本节是它的前置账。
+
+- **B1 移植四刀：`std/analysis/*` 进 c6c 单 TU**。`lex.c6`、`ast.c6`+`cfg.c6`、`pp.c6`、
+  `parse.c6` 四个模块已搬进 c6c 自身的编译单元（桥文件 `c6c/src/{stdlex,stdast,stdpp,stdparse}.c6`，
+  配方是 std 侧「双口径」+ c6c 侧桥 + 移植期脚手架）。取证在**无 tcc 的 `C6_ENABLE_TCC=OFF` 树**上做：
+  stage0 由 `/usr/bin/cc` 编出（1,617,552 B，`nm -u` 无 libtcc、`ldd` 无 tcc），该二进制的
+  `--pp-dump` / `--parse-dump` 是**真进程内**（`execve=1`、`clone=fork=vfork=0`；
+  `--parse-dump std/analysis/parse.c6` 输出 5,988 行）。`--*-dump` 四个都是移植期脚手架，
+  第五刀（`emitc.c6`）搬完后随 `c6c99`、`--emit-c99`、`C6_C99` 一并摘除。
+- **横切批次 9：名字空间与 test 块**（此前 c6 语料在新后端上「行为一致」只有 1 条，根因就是这两件）。
+  模块前缀（`aa/util.c6` 的 `shared_name` → `aa__util__shared_name`）解决多 TU 链接期
+  `multiple definition`；跨 TU `extern` 原型/类型表；`AD_TEST` 现在真发 `c6test_N` 与 runner
+  （产物入口是 `int32_t main(`，`test-block.c6` 14 个、`interface.c6` 22 个 test 函数），
+  逐文件模式 + `-test` 在无 test 块时显式 rc=2、不静默发没有 runner 的产物。
+  实测覆盖面：带 `-test` 有 **8 份**语料能链能跑且 PASS/FAIL 判定与 native 一致（此前 **0**）。
+- **两条「静默错值」危险类清零**（这是比语法缺口更硬的账——产物编得过、跑得出，但值是错的）：
+  `complex` 复数目标类型被磨平（改按拼写发 `long double _Complex`）、`is_constexpr` 的 ICE 三目
+  折叠丢掉空指针常量的类型合成。三向实测 native / 新后端 / 旧后端 = `complex` **0/0/0**、
+  `is_constexpr` **42/42/42**。
+- **批次 11：用户 `__asm__` 发射**。新后端把 asm 语句**原文逐字节透传**进产物（模板串/约束串/
+  操作数表达式/相邻字符串拼接都不重写），只把 `asm`/`volatile` 归一成 `__asm__`/`__volatile__`
+  以过 `cc -std=c99 -pedantic`；保不住原文的场景**退回 `em_todo` 显式失败**。凭据是机器码而不是
+  stdout（那两条语料的 asm 不参与输出）：ast 产物 objdump 得 `0f 01 3f invlpg (%rdi)`，
+  字节扫描 `0F 01`+reg=/7 命中 native 1 处、新产物 2 处。
+- **顺带审出旧后端的一处静默丢弃**（`docs/design/c99-parity-baseline.md` §尺子可信度限定）：
+  旧 IR 后端 `c6c/src/c99.c6:695` 的 `case IR_COMMENT:` 分支**把用户 `__asm__` 整段丢弃**、
+  且不报错——`invlpg` 旧产物里 `__asm__` 恒 13 处全是运行库跳板、用户 asm 0 处，因此它在
+  「只比 stdout + rc」的尺子上照样全绿。同时更正一处早先写错的账：旧后端**能**发射并跑对
+  `async` 任务体。⚠ **这笔账的引用文件我原先写错了**：`examples/stdasync.c6` 里
+  **根本没有 `async` 关键字**（grep 只命中注释，它 import 的是 `std.core.task`、走 task API），
+  它的「旧产物 2,012,665 B、与 native stdout 逐字节相同『25 check(s), 0 failure(s)』」只能算
+  **task API 示例能编能跑**的凭据。真凭据是 `tests/async.c6`（`async int add(int a,int b)` 语法）：
+  旧后端 `-I . --emit-c` **rc=0、1,458,836 B、产物 `__c6_co_` 命中 421 处**（native 侧 rc=0 跑通）；
+  新后端 `c6c99 --emit-c99 --single-c` **rc=1 显式失败**，
+  报 `未支持构造: AE_AWAIT` ×9 与 `未支持构造: async function` ×11
+  ⇒ 属「旧后端已做对、新后端还没做」的响亮缺口（归批次 6），不是静默。
+  结论仍是：「一致 103 / 不一致 0」只能读作可观测输出不分裂，
+  **不能**读作语义正确。
+
+尺子账（新后端 `C6_EMIT_BACKEND=ast`，**可比集 107** = 113 条语料 − `native-only.txt` 5 条
+内联汇编豁免 − 1 条 compile-only；`tls_atomic` 的豁免行随批次 16 已摘，见下）：
+`94 / 9 / 1` → **`104 / 0 / 1`** →（补语料批 `8015466` 加 3 份区间 case 语料）**`107 / 0 / 1`**，
+**与旧后端在同一把尺子上完全齐平**（旧后端同尺 **107 / 0 / 1**，`不一致` 全程为 0）。
+批次 **C-C（`__attribute__((cleanup(fn)))`）**是最后一条：`AstDecl` 加 `cleanup` 槽、
+`ps_skip_attrs_ex` 由「认得却直接 `ps_err`」改成回填（`quiet>0` 时不填，免得污染 for-init 的
+属性前置探测）、`EmClean` 加 `fn/var/kind` 让 `em_run_cleanups_range` 能发 `fn(&var);`，
+**for-init 只在真有 cleanup 时合成块**。凭据不是尺子分而是行为 oracle：
+`cleanup_attr.c` 的 stdout md5 **`a7b090a7bb23048e753d819fcd7514ab`**，
+gcc 原生 / c6c native / 新后端产物**三方逐字节相同**（说明符属性作用到每个声明符、
+for-init 的 `continue` 不清 / `break` 清、`continue` 目标是外层循环而 switch 层与循环体层的
+cleanup 都要跑，三个坑全对）；我另外自补了两条语料未覆盖的形状——
+**cleanup 作用域内提前 `return`** 与 **`goto` 跨 cleanup 作用域跳出**——也是三方逐字节相同。
+**零变化红线**：109 份**不含 cleanup** 的既有语料产物改前/改后**逐字节全等 109/109**。
+**危险类（静默给错值）已清零**：批次 15 让 `case X ... Y:` 区间在发射期展开成
+共用 body 的一串 `case` 标号（跨度 >256、非常量界、`hi < lo`、以及**同一 switch 内区间重叠**
+一律显式 `em_todo` —— 重叠若各自展开会发出重复标号，宿主 `cc` 直接
+`error: duplicate case value`，那就是产出非法 C）。改前是三方里唯一错值的一条：
+native/旧后端 `range 100 100 100 0 0 100` vs 新后端 `range 100 0 0 0 0 0`（`rc=0` 无诊断）。
+根因**不在 parse**（`parse.c6` 早已把上界存进 `AS_CASE.expr2`），而在发射层只读 `expr`、
+且 `ast.c6` 的 dumper 也只打 `expr` —— 取证脚手架本身骗了我一次，dumper 已一并补上。
+另有三条「`rc=0` 零诊断的坏产物」已实测入账：`goto *ptr` 发成未定义标号 `goto _;`、
+单层 `fn` 字面量把 closure 环境地址当函数指针（产物编得过、跑 `rc=139` 段错误）、
+两处 parse 期精确诊断被降级成发射层 todo。
+**批次 F-0（`90525a7`）已把这三条止成响亮失败**（`goto *ptr` 从 `rc=0 有产物` 变
+`rc=1 + file:line:col + 不写产物`；`fn` 字面量新增
+`closure assigned to plain function pointer (ABI not wired)` 覆盖 decl-init / 赋值 / 有原型实参 /
+**无原型实参**（`qsort` 这类）/ return / cast / 初始化表逐成员六个位点；
+parse 侧恢复 `an iterator yields only a value…` 与 `variable 'cs' must be initialized` 两条原文）。
+⚠ 但「初始化表逐成员」那条**当时漏了一个形状**：标量成员上带冗余花括号组
+（`struct Ops ops = { { <字面量> } };`）仍走 `emit rc=0 落盘`，产物严格口径报两条错
+（`braces around scalar initializer`、`ISO C forbids initialization between function pointer and 'void *'`）、
+按行为尺编过后 **run `rc=139` 段错误**——这是批次 F-1 复证时抓到的，也是我当时工单里写错的前提。
+止血**刻意不接 ABI**；我原先以为真修是「把 `c6_fnwrap_*` 跳板接进调用点」，**F-1 证明那个方向是错的**——
+**同族那两处也已止血**（批次 F-0b/F-0c，`891a4e2`）：`static __thread int *p = &g;`
+（取另一个 TLS 量的地址作初值）新后端从「emit rc=0 发非法 C」改成
+**rc=1 + `thread-local static initializer is not a link-time constant` + 不落盘**
+（孪生形状 `__thread char buf[16]="abc"`、`__thread int *q = &gg`（gg 非 TLS）、
+`static __thread int v = 5` 全部未误伤，仍 rc=0 且跑出 `abc 7 5`）；直接调用字面量 `int(int x){…}(41)` 产物发成 `c6_clos_new(…)(41)`、宿主报
+`called object is not a function`（native 与旧后端都能跑出 42），现改成
+**rc=1 + `direct call of a function literal (closure ABI not wired)`**（止血层次是 `AE_CALL`
+的 callee 闸）。
+**批次 F-1（`36c766f`）把这条路真接通了**，而且**不是**接跳板：不捕获的 `fn` 字面量直接发成
+签名完全一致的普通 C 函数 `c6_fnp_N`（**没有 `void *c6_env` 隐藏首参、没有 env 结构体、没有 thunk、
+没有静态槽存 env**），站点取它的名字。放行的判据是**五条同时成立**：
+① `ncap == 0`（沿字面量体对每个 `AE_IDENT` 与局部作用域表比对出的**自由变量清单**，不是近似）
+② `sn_drop == 0`（作用域丢过名字就不据此判「不捕获」）
+③ 站点是普通 C 函数指针且 `em_fnsig_same()` **逐项**相同——底层逐层比
+`const/volatile/restrict/atomic`（**不能用 `em_type_same`，它整条不看限定符**）
+④ **看不到原型就不猜**（`qsort`、就地调用）：按字面量自己声明的签名发，让宿主拿 `<stdlib.h>`
+真原型去查，签名写错宿主当场报错
+⑤ 无变元/可失败/嵌套/托管捕获/超容量，落在闭包位点则 `taint=1` 作废整条判定。
+实测 `lit=42`、`arg=12`、`op=5`、`qsort` 的 `1 2 3 4 5 6`、就地调用 `42` 五条**都跑到与 native
+逐字节相同的输出，且宿主严格口径 0 告警**；带捕获的两条反例**仍然 rc=1 不落盘**。
+`em_todo` 位点一个没拆（106→106），只是前面加了「能不能真发」的判定。
+**还带上一处 C-C 遗留**：控制流已被 `continue`/`break`/`return`/`goto` 终结时，
+块尾 cleanup 会**重发一遍**留下不可达死代码（并让宿主严格口径报
+`this statement may fall through`）——改法是 `EmitC.flow_dead` 标志，
+`em_pop_scope` 见终结态跳过清理发射但仍回退计数；
+修好 `cleanup_attr` 的严格口径由红转绿（行为 md5 不变）。
+**批次 IMPORT（`8360b33`）接通了多模块**——此前新后端对 `import` **一个字节都不产**
+（`AD_IMPORT` 直接 `return`、`parse.c6` 不解析文件），驱动层也不补闭包。改法分两半：
+驱动层沿 `import` 做 **DFS 后序补齐单元闭包**（环靠「先记账再递归」+ 上界兜底，
+文件 IO 留在驱动层，没有往 `std/analysis` 塞——那层六文件 `fopen` 全 0 是设计边界），
+发射层把 `em_program_all` 三条共享定义趟**复位 owner**（`cur_unit` 赋值点 3→6）。
+第二处是**静默给错值**那类：`cur_unit` 停在最后扫到的 unit 上，会让所有 unit 的**定义**
+按那个 unit 的模块名前缀发、**引用**按真 owner 前缀发 ⇒ 定义与引用两套名；
+**单 unit 语料下这条恒等**，所以 104 条尺子一条都照不到它。
+实测：人造两模块**三种命令行顺序都 0 error 0 warning**（只过一种不算证），
+`std/container/bag.c6` 的 `unknown type name` **18→0**、产物里 `Str` **0→114**，
+`core/mem`、`container/heap`、`encoding/base64`、`core/err` 的 unknown 全归 0。
+**批次 补语料（`8015466`）把上面两条通路写进了门禁**：尺子分母 104→**107**
+（新增 3 份区间 case 语料，两把尺子仍 `不一致 0`）、`tests/unit/cases` 新增 **14 份闭包形状 `.c6`**
+（含「结构体标量成员冗余花括号」——F-0 曾漏掉的形状；每份都自断言，因为 `run.sh` 只比退出码）、
+`c99-ext` 侧新增八条 `text_pin`，正向钉产物必须是普通 C 函数降形
+（`static int32_t c6_fnp_0(int32_t v)`、`= c6_fnp_0;`）、反向钉**不许出现闭包环境**
+（`!:c6_clos_new(sizeof`、`!:struct c6_cenv_`）——**这是 F-1 那条通路此前唯一的缺口：门禁零覆盖**。
+CLI 侧 `report_parse_errors` 不再把解析诊断折叠成「解析器没认出这个构造」，
+改成透传 `ps_err` 原文（`file:line:col: error: <原文>`）——
+原先像 `'__thread'/'_Thread_local' 不能修饰结构体/联合体成员` 这种只能在
+`--parse-dump` 里看见的用户级诊断，现在终端就能读。
+C 语料普查：**发射 113 / 113**、严格零告警 **87**（本轮起点 73 / 55 → C-B 后 108/83 →
+批次 16 后 109/84 → C-C 后 110/84 → F-0b/F-0c 后 110/85 → **补语料后 113/87**；严格红名单由 26 份缩到 25 份——
+`cleanup_attr` 那份卡在发射层把 `continue` 之后的块尾清理重发一遍（不可达死代码），
+宿主因此报 `this statement may fall through`；F-0c 用 `EmitC.flow_dead` 修掉后转绿，
+而它的行为 md5 一字未变（**改的是产物形状，不是语义**）。
+余下 26 份红：21 份是语料自身的账（GNU 拼写 / 初始化写法 / 语料语义），
+4 份带新后端独有告警，**第 26 份是补语料批新收的 `case_range_fallthrough`**——
+它的产物**行为完全正确**（我实测跑出 `fall 3 2 -1`、rc=0，与 native/旧后端同值），
+严格侧只报 2 条 `-Werror=implicit-fallthrough`（区间展成 `case 1/2/3:` 之后没打跌落标记注释），
+⇒ 与另外 4 份同归「严格口径告警 / fallthrough 注释发射」批。
+严格口径的唯一权威命令是 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`，
+去掉 `-O2` 会变 82/106，差额恰好 `sym_sub_const` 的 `-Warray-bounds`）。
+批次 **C-A（packed / `_Alignas` 镜像 + `__alignof__`）**已合入：属性原先只活在 `parse.c6`
+的私有 side table，发射层看不见 ⇒ 结构体尺寸静默算错（`min1` 用例 `8/16/16/8`，
+修后 `5/14/7/5` 与 native 一致）。发射拼写统一走 `__alignof__`/`__thread`
+（宿主口径 `cc -std=c99 -pedantic` 拒 `_Alignof`/`_Thread_local`/`_Atomic`，实测过）。
+批次 **C-B（C11 `_Generic` / `__builtin_choose_expr`）**也已合入：这两类构造原先在 parse
+就被 `ps_skip_parens` 跳过 → 发射层报 `AE_UNKNOWN` 显式失败；现在发射层三段式
+（`em_lvalue_conv` 先做左值转换 → `em_generic_ctrl` 现推控制表达式形状 →
+`em_generic_pick` 只发选中那支，`em_ge_walk` 兜住被丢弃支引用到的符号），
+**产物里不留任何 `_Generic` 外壳**（`cc -std=c99 -pedantic` 会判
+「ISO C99 does not support '_Generic'」）。本批退回过一轮：v1 把「显式失败」换成了
+「静默选错支」（根因是 `em_expr_type` 对 `AE_UNARY` 透明，`&a` 被拿成 `int`），
+v2 把取址排在它之前修好。遗留：typedef 歧义改成显式 `ambiguous _Generic association`
+（与 gcc 拒编同向），但**限定符并集**、**匿名聚合判匹配**、**嵌套 `_Generic`** 未做，
+已记在 `docs/design/c99-emitc-parity.md` 批次 13 的落地记录。
+批次 **16（E-1 `__thread`）**已合入（`7abd858`）：`AST_DF_THREAD_LOCAL` 这个位原先**全仓 0 写点**
+——`emitc` 里那条 `em_todo("thread-local")` 是**死路**（parse 从不置位）。本批在 `parse.c6`
+的说明符循环认 `__thread`/`_Thread_local` 并置位、拒绝把它写到结构体成员上（C11 6.7.1p2），
+发射侧按宿主口径发 **`__thread`（不是 `_Thread_local`**，后者在
+`cc -std=c99 -pedantic -Werror` 下被 gcc 直接拒），位置在**存储类之后、类型之前**，
+函数内裸 TLS 补 `static`、需要时拆成「声明 + 紧跟一条赋值」，`em_extern_var` 一并带限定符。
+**一笔必须写清的反向账**：`c6c/tests/c/tls_atomic.c` 三向（native / 旧后端产物 / 新后端产物）
+`run rc` 都是 33、stdout 逐字节相同，**但旧后端产物里 `grep -c '__thread'` = 0**、
+TLS 变量声明一条不剩（只剩普通数据槽）——旧后端当年不是「做不到」，是**丢得干净**，
+靠单线程用例恰好同 rc 过尺。⇒ 「删除旧后端后只有 native 支持 TLS」这个旧结论**作废**，
+`native-only.txt` 里 `tls_atomic` 的豁免行随之摘掉（`fec5cb3`，6 条→5 条，可比集 103→104）。
+**已知损失（明写，别拿普查的绿盖过去）**：`_Atomic` 只在 parse 落 `AST_TF_ATOMIC` 位，
+发射侧 `em_quals` 按 C99 **丢弃该限定符**（不发 `volatile` 假装），`_Atomic(T)` 括号形式仍显式失败
+⇒ **多线程原子语义在产物里是丢掉的**，归另开的 C11 原子批。
+**严格口径那 25 份不过的账已盘完**：其中 **21 份是语料自身的账**（GNU 拼写 6、初始化写法 4、
+语料语义 11，拿宿主 gcc 直接编原语料同尺复证），只有 4 份带新后端独有告警
+（丢 `/* fallthrough */` 注释、typeof 看穿后 unused-variable、匿名聚合成员不穿透、
+pp 展开宏使告警可见）；**因此本版 `c99-out-of-scope.txt` 生效行仍是 0 条**——
+「旧后端同口径也过不了」这条判据在严格口径下不携带信息（旧后端产物是寄存器转写，
+110 份**无一**过严格编译，bits.c 一份就 728 条告警），只能用在行为尺子口径上。
+**性能账已修一处、留一处**：`parse` 的符号表/类型缓存/宏名查表由链表线扫改为分桶索引后，
+单 TU 每行成本 **6.36× → 0.95×**（B7041 从 9,107 ms 降到 1,123 ms；441→14,081 行
+每行耗时平坦在 0.163–0.168 ms，无超线性），凭据是 40 份 `--parse-dump` 逐字节 0 差异；
+`emitc` 侧的逐声明去重回扫与 `EMITC_MAX_SYMS=320` 定长表（超限静默丢符号）另开单，
+**不是**靠调阈值过去。
+**构建图洞已补**（`ee240a4`）：宿主 `cc` 走文本 include（`c6c/src/c6c.c6` 的四个桥块
+`#include ../../std/analysis/<x>.c6`，闭包实测 61 个 `.c6` = 56 个 `c6c/src` + 5 个 `std/analysis`），
+而 CMake 原先只声明命令行上那一个源文件 ⇒ 改 `std/analysis` 不触发 `c6c` 重编，
+自举 fixpoint 与 dump 对拍会「全绿但没测到改动」。补丁只往 `DEPENDS` 追加
+（另补 `objcopy`/`ar` 的 `c6c/lib/rt.c6`、`stdub` 的 `std/core/err.c6`），
+产物体逐字节不变。
+门禁：`c99cli` **101 / 0**（新增 26 条回归防护，每条都做过「改坏→变红→还原」的反向验证）、
+`c99ext` **25 / 0**、`c99suite` 150 条中**语言层 100%**（149 通过 / 超出口径 1）、`-L daily` **5/5**、
+`std-ub`/`ubcli`/`c6c-lint` **3/3**、`-L c6c -LE perf` **7/7**、`-L regression -LE aux` **114/114**、
+`selfhost` **`c6c2 == c6c3` 逐字节相同（4,230,024 字节）**、`C6_ENABLE_TCC=OFF` 那棵树
+`-L c6c -LE perf` **99/99**（99 = 7 条门禁 + 92 条 `c6c-regression/*`，
+条数随 configure 变，见 `docs/design/c99-stage-f-plan.md`）。
+
+### 运行时与多线程：每线程状态 + 任务块复用
+
+- **每线程运行时状态**：调度器、epoll fd、错误槽、`errno`、临时缓冲原先是进程级全局——一个
+  worker 刚看到 `EAGAIN`，另一个已经把它改掉；一个 worker 会把别的 worker 的挂起任务当成
+  自己的去恢复，帧和 epoll 事件全串。现在挂到 `%fs` 基址指向的每线程块上（块头 `C6Co2Tls`，
+  `__c6_fsbase()` 汇编跳板取基址；调度器、epfd、每线程错误槽、`errno`、按需分配的临时缓冲
+  `tmp[8]`），C99 libc-syscall 路径的 `errno` 由 `c6c_sys_calib()` 探出 glibc 偏移后按同一
+  块读写，原子自旋标 `volatile` 防 `-O2` 把纯空转的读提到循环外（C99 后端丢了 volatile 的
+  后果就是死循环）。多 worker 从此可用；wasm32 没有 `%fs`/`arch_prctl`，`c6c_co2_tls()`
+  退化成一块静态 `C6Co2Tls`（单线程，同一份 `lib/rt.c6` 三个后端都能编）。
+- **任务块复用**：`[C6Co][pad][task][pad][frame]` 一次分配，freelist 按 **best fit** 挑
+  「恰好够用的最小块」（first fit 会让小任务抢走大任务的块，下一轮大任务又得 malloc），
+  复用块的真实容量**单调不减**——memset 后恢复 `bsize`，否则这块被小任务用过之后大任务就
+  再也认不出它，只能反复 malloc。
+- **残余泄漏修复**：本运行时的 `free` 是 no-op，任务块不复用就是每任务泄漏；`__c6_co_destroy`
+  现在连 wrapper env 一起回收。`await` 一个直接 async 调用产生的临时子任务也在 await 结束点
+  自动 `__c6_co_destroy`（`parse_types.c6`、`parse_postfix.c6` 三处发射点），不必再手写。
+- 代表性提交 `09b26aa`、`9e98233`、`5d1c88a`。
+
+### c6c 稳健性修复
+
+- **C99 逐 TU 编译（`-c --emit-c` 多 TU 并行）**：单 TU 路径把运行库一起展开，多 TU 一拆就
+  三处塌：① 本 TU 引用但定义在别处的外部函数不发原型，gcc 报「函数未声明」——现在按出现
+  顺序去重登记、收尾统一发 `uint64_t s_NAME(uint64_t, ...);`（prologue 已显式声明过的不重复
+  发）；② 同一符号跨 TU/模块重复发射成重复定义——去重键从符号 id 改成**符号名**（实测加入
+  第二个游戏 TU 时 `s_sat_i64_21` 出现 17 份同名定义，按 id 去重根本失效），C6 文件作用域
+  `static` 落成 C 的 `static`（否则 43 个 TU 里的 `hex_is`/`unhex`/glibc 内联 helper 跨 TU
+  同名相撞），模块化方法符号与每 TU 一份的跳板降成 `__attribute__((weak))`，「先发 weak、
+  后定义覆盖先用」保证函数指针拿到的不是空壳；③ init/ctor/dtor 改按带名 section 收集
+  （`__attribute__((used, section("c6c_data"/"c6c_ctors"/"c6c_dtors")))`），链接期再汇总，
+  不依赖单 TU 顺序。顺带把 D 段按实际数据大小分配（原先写死 8 MiB，多 TU / 模块重复展开时
+  白占地址空间）。
+- **`.c6` 按路径只建一个 `SrcFile`**：文件 id 是 u16，`FILES.by_id`/`FILE_MOD`/`C6K_CLASS`
+  三张表各按 8192 项开，此前每个 TU 都把 `#include` 的 `.c6` 重新展开一遍，多 TU 或 `check`
+  时 token 量大、id 冲过 8192 就回绕，表现为「只写了一次的函数报假重定义」。现在同一个
+  `.c6` 按路径缓存成单例；`module` 声明重复看到时按（名字, 偏移）判重放过。
+- **test 块**：重复 import 带来的同名 test 块只登记一次；登记表 512 上限满了不再静默丢弃，
+  改发 `pa_error("test 块太多（上限 512），无法登记：%s", ...)`——以前是 `-test` 少跑却显示
+  全过。
+- **模块缓存键计入运行库内容**：`pm.c6` 的缓存键哈希加上 `RT:` 段（`lib/rt.c6` 的内容哈希，
+  读不到记 `<c6cache:missing>`），改运行库不再命中旧缓存产物；键里本就有 `C6C_VERSION`、
+  release 标志、`-I`/`-F`/`-D`、源文件内容与依赖 `.iface` 的哈希。
+- **别名登记表动态扩容**：短名→真名别名表（`ALIAS_CAP0` 256 起、翻倍 `alias_tab_grow`）与
+  方法式短名→真名表（`meth_alias_tab_grow`）以前写死上限、超出即静默丢弃——跨 TU 的别名
+  登记现在按需增长，桥不再丢。
+- **`*T` → interface 转换补全**：变量初始化路径（`parse_init.c6`）与 `return` 路径
+  （`parse_gen.c6` 按 `CUR_RET_TY` 判）都补上胖指针构造，不再只在实参处生效。
+- **wasm32 只声明被引用的 vreg**：发射前先扫函数体，只有真被操作数引用的 vreg 才落 local
+  并重映射编号（fail closed：引用未声明的 vreg 直接报错，不静默）；x64lang 语料里 `run()`
+  声明的 local 从 **471,596**（body 21,706 B；早期快照 470,292）降到 **6,096**，`run()`
+  471,596 → 1,147，超过 50,000 local 的函数 1 → 0，local 总数 854,152 → 340,210，而帧布局
+  与地址一字节不动（只省掉从不引用的声明，`new WebAssembly.Module` 的 `local count too
+  large` 从此消失）。同轮补上 wasm 静态 TLS 替身与 `c6c_sys_calib` 校准快照（`snap0`/`snap1`
+  改 `= {0}`，满足「局部变量必须初始化」），wasm 侧才真能跑起来。测量与背景见
+  `c6c/docs/wasm32-locals.md`。
+- 代表性提交 `cd72f03`、`d20c026`、`063d2ce`、`93be675`、`a38b9c1`、`e4b3dd9`、`2a94a6f`。
+
+### 文档
+
+- 新增 `std/AGENTS.md`：标准库实现规范——新写或改 `std/` 代码该怎么落（目录与命名、Arena
+  约定、测试块写法、性能与确定性要求），标准库改动先过这份再动手。
+- 新增设计稿：`docs/design/c6-ast-c99-design.md`（新 AST 与可读 C99 后端的问题定义、方案、
+  验收与实测）、`docs/design/ub-complete-design.md`（stdub 补完的 P3/P4/P5 逐段实测）、
+  `docs/design/ub-ast-migration.md`（分析器迁到完整 AST 的过程）、
+  `docs/design/c6c-ub-check-design.md`（`--ub` 内置检查的早期调研；最终改走 fork/exec 转交
+  完整 stdub，其内嵌 MVP 方案未采用，文档头部已标注）。
+- 手册更新：`docs/reference/c99-backend.md` 增「新 C99 后端（`c6c99`）」一节（CLI 与输出
+  布局、指标口径、阈值表、回归口径），并区分新后端与旧 `--emit-c`；`docs/ubcheck.md` 改写
+  到 27 类检查 + 预处理接入 + 回归一节；`c6c/README.md` 增 `--emit-c99` 行；
+  `c6c/docs/wasm32-locals.md` 完整记录 wasm 局部数量治理（对照表、V8 上限、fail-closed
+  取舍）。
+
+### 发版前修掉的四条门禁红（补齐「两边落点」）
+
+发版前在批次顶端跑完整门禁是红的，四处都属于同一类：**语言面只落在 c6c，tcc 形态没跟上**，
+或跨模块依赖了不该依赖的私有件。逐条改成两边一致：
+
+- **tcc 形态的接口转换接受 `*T`**。`tests/interface.c6` 的
+  `static Shape shape_of(Circle *c) { return c; }` 与 `Shape s = &c;` 在 tcc 报
+  `cannot convert 'struct Circle *' to 'struct Shape'`，一次红掉 `c6-selftest` /
+  `c6-c99-selftest` / `c6-c99tcc-selftest` 三条 daily。按 c6c `store_conv()` 与返回路径的
+  同一口径放宽到指针源（数组除外）：`*T` 时 `self` 直接用该指针值、不再取地址，
+  否则存成 `T **`，一分派就跳野指针。
+- **tcc 形态：`import` 不再覆盖导入方自己的宏**。tcc 把被导入模块的声明重放进导入方的宏
+  环境，且重放发生在导入文件读完自己的 `#define` 之后——`std/text/str.c6` 的 `S()`
+  （`char[:]` 版）静默顶掉 `std/analysis/ast.c6` 自己的 `S()`（`(Str)` 版），于是
+  `run-errbase` 在 `std/analysis/ast.c6:3060` 报
+  `cannot convert 'char[:]' to 'struct std__text__str__Str'`，`c6-errcheck` 红。改成
+  「重放期间不替换重放前已有的宏定义」，与 c6c 的 `macro_snapshot`/`macro_restore` 同口径
+  （取最小充分：不做完整的每 TU 清表，那会连带破坏 `std/core/err.c6` 的 `NO_DATA` 防御）。
+- **`std/analysis/emitc.c6` 删掉被粘贴重复的 `em_esc_byte`**。一份形参 `unsigned char`、
+  一份 `int`，两个编译器都拒绝该文件（`redefinition of 'em_esc_byte'`）。
+- **`examples/stdub.c6` 不再跨模块调用 `std/analysis/ub.c6` 的 `static str_has`**。
+  `import` 只重放声明、`static` 正文不重放，tcc 形态链接期报
+  `unresolved reference to 'str_has'`，把 `-L regression` 的 `std-ub` 与 `-L aux` 的
+  `ubcheck` 两条一起拖红。按 `std/AGENTS.md` 硬规则 12「只导出公开 API」改用
+  `std.text.str` 的公开方法 `contains`，顺带把 `check_name.s.data` 换成带长度的
+  `check_name.s`（不再依赖结尾 NUL）。
+
+另有一处口径统一：`c6c/README.md` 与 `cmake/C6CCheck.cmake` 里残留的「16 类 UB 检查」改成
+实际的 **27 类**（`std/analysis/ub.c6` 的 `enum UbCheck` 与 `docs/ubcheck.md` §3 早就是 27 类）。
+
+### 验证
+
+- 门禁口径：`ctest -L daily`；`ctest -L c6c -LE perf`（除既有自举 fixpoint、native / C99 /
+  LLVM 三后端差分、tcc 语料 `tests1`·`tests2`·`c99suite`、`wasmcheck`、`unitcheck` 之外，
+  本版新增 `ubcli` / `ubcli-complete` / `ubpp` / `c99cli` / `c99ext`）；`ctest -R '^c6c-lint$'`。
+  性能门槛（`c99perf`、`bench-c6c`）只进 `check-all-perf` / CTest `perf` 标签——共享 runner
+  抖动大，不进交付门禁。
+- 本节撰写时（2026-12-16）在最终提交态上跑过一轮全链，逐项为：`build` rc=0、
+  `ctest -L c6c -LE perf` **7/7**（`C6_ENABLE_TCC=OFF` 那棵树是 **99/99**，条数随 configure 变）、
+  `ctest -L daily` **5/5**、`c6c-lint`/`std-ub`/`ubcli` **3/3**、`-L regression -LE aux` **114/114**、
+  `-L aux -E bench-async` **4/4**、`check-install` 15 项 + `pkgcheck` 12 项、
+  `c99cli` **139/0**、`c99ext` **25/0**、`c99suite` **149/0**（语言层全过、超出口径 1）、
+  `selfhost` **`c6c2 == c6c3` 逐字节相同（4,243,680 字节）**、
+  两把尺子 **旧后端 107/0/1 / 新后端 107/0/1（可比集 107 = 113 − 5 条 asm 豁免
+  − 1 条 compile-only；两边完全齐平）**、
+  C 语料普查 **发射 113/113、严格零告警 87**、
+  `tests/unit/run.sh` **legacy 49/0/0 / ast 44/5/0**（固定 5 条红未变），
+  `std-parity` smoke **PASS 220 / FAIL 0 / SKIP 4**。
+  发版当天按最终 HEAD 重跑覆写这些数字。
+- 两条**本地门禁的口径盲区**（本版靠人工补齐，尚未进 CI，见
+  `docs/design/c99-stage-f-plan.md` §事故记录 5）：① `std-tests.sh` 逐模块是
+  `-fsyntax-only`（**只编不跑**，从不执行 `test` 块），所以 native 运行期崩溃在
+  `daily`/`regression`/两把尺子上**全绿也看不见**；② `std-parity.sh` 的口径是
+  native 与 wasm **对拍**，native 自己崩/挂只要两侧一致就算过——脚本会打
+  「native 自己就有失败块（对拍仍算过）」并列 `span(5)`/`geohash(1)`/`maidenhead(1)`/
+  `mtl(1)`/`diff(1)`（均为既有账，本版未触碰、未加 skip）。
+  本版发版阻断项 `std/data/pe.c6` 的 native SIGSEGV（`mk_pe` 越界写，见上）就是这么溜过来的。
+
+细节见各条与设计稿（`docs/design/c6-ast-c99-design.md`、`docs/design/ub-complete-design.md`、
+`docs/design/ub-ast-migration.md`、`docs/ubcheck.md`、`docs/reference/c99-backend.md`、
+`c6c/docs/wasm32-locals.md`，以及新后端替换通道那一组的 `docs/design/c99-in-c6c-port-plan.md`、
+`docs/design/c99-stage-f-plan.md`、`docs/design/c99-emitc-parity.md`、
+`docs/design/c99-parity-baseline.md`、`docs/design/c99-legacy-removal.md`）；
+逐条提交用 `git log v0.7.0..v0.8.0` 查（**规模数发版当天现算**：本节撰写时
+`git rev-list --count v0.7.0..HEAD` = **178**、`git diff --shortstat v0.7.0..HEAD` =
+119 文件 +63,335 −3,950；早先写死的「157 提交 / 117 文件 / +62,232 / −3,943」是
+撰写后再没回刷的死数，实际一直在涨——别抄旧数）。
 
 ## 0.7.0 — 2026-12-07
 

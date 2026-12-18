@@ -32,8 +32,8 @@ typedef uint64_t u64;
 typedef int32_t i32;
 typedef int64_t i64;
 
-/* 发布号跟着仓库根 VERSION 走（c6 0.7.0）。 */
-#define C6C_VERSION "0.7.0"
+/* 发布号跟着仓库根 VERSION 走（c6 0.8.0）。 */
+#define C6C_VERSION "0.8.0"
 
 #include "arena.c6"
 #include "mod.c6"
@@ -45,7 +45,16 @@ typedef int64_t i64;
 #include "asmblob.c6"
 #include "x64.c6"
 #include "asmx.c6"
-#include "c99.c6"
+/* env.c6 / datareloc.c6：跨后端共享的环境开关与数据段**内部**重定位表。
+ * env.c6 服务 LLVM 的 wasm 友好输出；datareloc.c6 由 parse.c6 的
+ * parse_stmt.c6 / parse_data.c6 生产，obj.c6 / llvm.c6 分别负责 native .o /
+ * LLVM 的重定位回填，所以两者都排在 parse.c6、llvm.c6、obj.c6 之前。 */
+#include "env.c6"
+/* emitmode.c6：唯一的发射模式查询口（emit_mode() 的 EM_* 位）。EM_C99 现在
+ * 由 main.c6 在处理 --emit-c 时通过 emit_mode_set_c99() 置位，stdemitc.c6
+ * 服务进程内 AST 后端；本文件也排在 parse.c6 / llvm.c6 / main.c6 这些消费方之前。 */
+#include "emitmode.c6"
+#include "datareloc.c6"
 #include "lex.c6"
 #include "macro.c6"
 #include "pp.c6"
@@ -68,6 +77,18 @@ typedef int64_t i64;
 #include "ldscript.c6"
 #include "arlib.c6"
 #include "pm.c6"
+/* 五条 std 桥都是 public AST 后端与真 --dump-ast/--check 的永久宿主 C 组成。
+ * stdlex 必须先于 main 和其余 std 桥，提供词法器与 LxSlice/LxStr。 */
+#include "stdlex.c6"
 #include "main.c6"
 #include "ctu.c6"
 #include "embed.c6"
+/* AST/CFG 类型、StdArena 与 AstDump 别名供 parser、pp 和发射驱动共享。 */
+#include "stdast.c6"
+/* stdpp 提供 Pp 类型、预处理双口径实现与 pp_locate 真源坐标反查。 */
+#include "stdpp.c6"
+/* stdparse 提供 Program/Type/Func、parse_program_file 与 PS_TOKP 环形 peek。 */
+#include "stdparse.c6"
+/* stdemitc 是 public --emit-c 与内部 --emit-c-ast 的现役 C99 发射驱动；
+ * 它复用前面四桥的类型、arena、parser、pp/locator，必须永久保留。 */
+#include "stdemitc.c6"

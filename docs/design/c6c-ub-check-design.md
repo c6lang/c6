@@ -15,7 +15,7 @@
    （`c6c/src/main.c6:1845-1907`），参数原样转交。默认构建（`C6_ENABLE_TCC=OFF`）里
    `stdub` **既不构建也不安装**（`cmake/C6Testing.cmake:136/231` 只在 TCC=ON 注册
    `std-ub`，`:295-317` 在 TCC=OFF 只打印「测试未注册」；`cmake/C6CCheck.cmake:91-93`
-   自己写明这点；`cmake/C6Install.cmake:24-31` 只装 `c6c`）。**所以默认安装里 `c6c --ub`
+   自己写明这点；`cmake/C6Install.cmake:229-237` 只装 `c6c`）。**所以默认安装里 `c6c --ub`
    必然失败**（rc=2，`main.c6:1904-1906`）。
 2. **推荐方案 C（混合，终点是 A）**：新增 C99 兼容的 `c6c/src/ub.c6`，**先用 c6c 前端现成的
    常量表/类型表做「常量可判定」那一层（9 类 = MVP）**，`--ub`/`-fub` 默认走内置、不编译、

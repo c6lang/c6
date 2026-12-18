@@ -50,14 +50,42 @@
  */
 #include <string.h>
 
+/* ================= 两套口径（同一份 AST 行为） =================
+ *
+ * 与 std/analysis/lex.c6 同一配方（那个文件的说明是原本）：
+ *
+ *  1. **模块口径**（默认分支）：std/analysis/{parse,ub,emitc,cfg}.c6 与
+ *     examples/stdub.c6 通过 import 使用，std 模块自测、std-ub/ubcheck 覆盖；
+ *     public c6c 的 c99 系列门禁走下面的宿主 C 单 TU 口径。
+ *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c/src/stdast.c6 文本 include 本文件，
+ *     随 `src/c6c.c6` 一个 TU 由宿主 C 编译器编出来（cmake/C6CBuild.cmake:26-35）。
+ *
+ * C6C_STD_C 分支只换**写法**、不换行为，四处：
+ *   - module/import 段：宿主 cc 不认，替身（Str/LXS/Arena/分配器）由桥给出；
+ *   - 切片：`(char[:]){ p, n }` 一律写成 `LXS(p, n)`，模块口径展开回原样；
+ *   - 方法糖：`a->alloc(size, align)`（std.core.mem 的 Arena 方法）经
+ *     `ARENA_ALLOC(a, size, align)`，模块口径展开回糖写法，C 口径直呼桥上替身；
+ *   - 裸 tag：c6 的「结构体名即类型名」在宿主 C 里要自己补 typedef（见前向声明段）。
+ *
+ * 撞 c6c 符号的名字一律**不在本文件里** alias，统一由 c6c/src/stdast.c6 在
+ * include 整组 std 模块之前定义、include 完再 #undef（理由见 c6c/src/stdlex.c6）。
+ */
+#ifdef C6C_STD_C
+/* C 口径：module/import、Str/LXS/Arena 替身、ARENA_ALLOC 都由 stdast.c6 给出 */
+#else
 module std.analysis.ast;
 import std.core.types;
 import std.core.mem;
 import std.text.str;
+/* char[:] 复合字面量的别名；C 口径下由 stdast.c6 定义成 LxSlice 版 */
+#define LXS(d, n) ((char[:]){ (d), (n) })
+/* Arena 的方法糖（std.core.mem 的 alloc）；C 口径直呼桥上的替身 */
+#define ARENA_ALLOC(a, size, align) (a)->alloc(size, align)
+#endif
 
 /* 字面量 -> Str 视图（宏不随 import 传递，用到就自己定义一次；这里的 S()
    直接给 Str，省掉每处 `(Str){ ... }`） */
-#define S(lit) ((Str){ (char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) } })
+#define S(lit) ((Str){ LXS((char *)(lit), (int)(sizeof(lit) - 1)) })
 
 /* ---- 类型 ---- */
 
@@ -97,6 +125,11 @@ enum AstTypeFlag {
     AST_TF_VARIADIC = 32,
     AST_TF_FALLIBLE = 64,
     AST_TF_INCOMPLETE = 128,
+    /* 布局属性 `__attribute__((packed))`：与 `align` 字段配对，**只给发射层**
+     * （emitc 重建 struct/声明时读它）。语义层的布局查询、sizeof 折叠与 UB
+     * 引擎读 parse.c6 的属性 side table，两边同源、由 attr_record 同步写入。
+     * 避让：128 是现有最高位，256 未占用；不改任何现有位的数值。 */
+    AST_TF_PACKED = 256,
 };
 
 /* AT_NAMED 的 tag_kind：0=typedef/无关键字，1=struct，2=union，3=enum */
@@ -138,6 +171,21 @@ enum AstExprKind {
     AE_FN_LIT,               /* type=返回类型、params、body */
     AE_TUPLE_LIT,            /* args */
     AE_STMT_EXPR,            /* ({ body }) */
+    /* C11 `_Generic(控制表达式, 关联表)` 与 GNU `__builtin_choose_expr`：
+     * 控制表达式在 a、关联表在 gens（复用 AT_GENERIC 的 AstGenArg，不造平行结构）。
+     * 发射层只发**选中的那一支**，外壳在产物里必须消失——留着 `_Generic(` 会被
+     * `cc -std=c99 -pedantic` 判成「ISO C99 does not support '_Generic'」。
+     * 见 emitc.c6 的 em_lvalue_conv / em_type_same_generic / em_generic_pick。
+     * 追加在枚举**末尾**：现有各 kind 的数值一个都不动。 */
+    AE_GENERIC,              /* a=控制表达式、gens=关联表；flags 含 AST_GEF_CHOOSE 时是 choose_expr */
+};
+
+/* AE_GENERIC 写在 AstExpr.flags 上的位（与 AST_TF_* 无关——那些是 AstType.flags） */
+enum AstGenericFlag {
+    /* 1=GNU `__builtin_choose_expr(c, x, y)`：条件按**整型常量**判真假，关联表是
+     * 两条候选支（gens 第 1 条=真支、第 2 条=假支），不是类型匹配。与 `_Generic`
+     * 共用节点：两者的发射动作完全一样（折成一支），差别只在「怎么选那一支」。 */
+    AST_GEF_CHOOSE = 1,
 };
 
 enum AstOp {
@@ -201,6 +249,11 @@ enum AstDeclFlag {
     AST_DF_THREAD_LOCAL = 64,
     AST_DF_REGISTER = 128,
     AST_DF_AUTO = 256,
+    /* 布局属性（`__attribute__((packed))` / `aligned(N)`）**写在声明上**：
+     * `struct P { ... };` 这条 AD_STRUCT/AD_UNION 的 packed 只能从这里进发射层
+     * （具名聚合的定义节点是 AstDecl，AST_TF_PACKED 挂在它旁边的 AstType 上，
+     * 两处同源写入）。避让：256 是现有最高位，512 未占用；不改现有位数值。 */
+    AST_DF_PACKED = 512,
 };
 
 enum AstMacroRole {
@@ -228,6 +281,26 @@ struct AstType;
 struct AstExpr;
 struct AstStmt;
 struct AstDecl;
+#ifdef C6C_STD_C
+/* c6 里「结构体名即类型名」（docs/reference/grammar.md §3.7），本文件从头到尾
+ * 裸写 `AstType *`、`AstParam *`；宿主 C 不认，C 口径下这 14 个 tag 各补一条
+ * typedef。放在前向声明段之后、第一个用到裸名的结构体之前。 */
+typedef struct AstType AstType;
+typedef struct AstExpr AstExpr;
+typedef struct AstStmt AstStmt;
+typedef struct AstDecl AstDecl;
+typedef struct AstParam AstParam;
+typedef struct AstField AstField;
+typedef struct AstEnumItem AstEnumItem;
+typedef struct AstGenParam AstGenParam;
+typedef struct AstGenArg AstGenArg;
+typedef struct AstMacroParam AstMacroParam;
+typedef struct AstFStrPart AstFStrPart;
+typedef struct AstUnit AstUnit;
+typedef struct AstProgram AstProgram;
+typedef struct AstBuilder AstBuilder;
+typedef struct AstDump AstDump;
+#endif
 
 /* ---- 辅助节点 ---- */
 
@@ -290,6 +363,7 @@ struct AstFStrPart {
 struct AstType {
     int kind;                /* AstTypeKind */
     int flags;               /* AST_TF_* 位掩码 */
+    int align;               /* `aligned(N)` 的 N；0=源码未指定（发射层读，见 AST_TF_PACKED） */
     int size;                /* 字节；未知 -1 */
     int bits;                /* AT_INT/AT_FLOAT 的位宽 */
     int tag_kind;            /* AT_NAMED：AST_TAG_* */
@@ -336,6 +410,11 @@ struct AstExpr {
     AstExpr *c;              /* hi / 假分支 */
     AstExpr *args;           /* 实参 / 初始化元素 / 元组元素链 */
     AstExpr *args_tail;
+    AstGenArg *gens;         /* AE_GENERIC 的关联表链（复用 AT_GENERIC 的 AstGenArg）：
+                              * is_type=1 -> `类型: 表达式` 分支；is_type=0 -> `default:` 分支
+                              * （type 留空、expr 是值）。AST_GEF_CHOOSE 时是候选支：
+                              * 第 1 条=真支、第 2 条=假支，都走 expr。 */
+    AstGenArg *gens_tail;
     AstExpr *next;           /* 兄弟链 */
     AstStmt *body;           /* 函数字面量体 / catch 处理块 / 语句表达式 */
     AstParam *params;        /* 函数字面量形参链 */
@@ -370,6 +449,7 @@ struct AstStmt {
 struct AstDecl {
     int kind;                /* AstDeclKind */
     int flags;               /* AST_DF_* 位掩码 */
+    int align;               /* `aligned(N)` 的 N；0=源码未指定（发射层读，见 AST_DF_PACKED） */
     int role;                /* AD_MACRO：AST_MROLE_* */
     int line, col;
     Str name;
@@ -390,6 +470,14 @@ struct AstDecl {
     AstGenParam *gparams_tail;
     AstMacroParam *mparams;
     AstMacroParam *mparams_tail;
+    /* 批次 C-C（parity 批次 14）：`__attribute__((cleanup(fn)))` 的清理函数名
+     * （源码拼写，空=没有）。**只新增字段**：`kind`/`flags` 的取值、既有字段的
+     * 顺序与偏移一个都没动，`ab_new` 把整个节点 memset 清零，所以所有旧构造点
+     * 天然拿到空串。记在声明符自己的 AstDecl 上，正是为了区分两种写法：属性挂在
+     * 说明符上（`__attribute__((cleanup(f))) int a = 1, b = 2;`）时 parse.c6 把
+     * 同一份名字复制给这条声明的**每个** AD_VAR；挂在声明符自己身上
+     * （`char *p __attribute__((cleanup(f))) = x;`）时只有那一个非空。 */
+    Str cleanup;
 };
 
 /* ---- 文件 / 程序级 ---- */
@@ -432,7 +520,7 @@ AstProgram *ast_program(Arena *a)
 
     if (!a)
         return 0;
-    p = (AstProgram *)a->alloc(sizeof(AstProgram), 8);
+    p = (AstProgram *)ARENA_ALLOC(a, sizeof(AstProgram), 8);
     if (!p)
         return 0;
     memset(p, 0, sizeof(AstProgram));
@@ -445,7 +533,7 @@ AstUnit *ast_unit(Arena *a, Str path)
 
     if (!a)
         return 0;
-    u = (AstUnit *)a->alloc(sizeof(AstUnit), 8);
+    u = (AstUnit *)ARENA_ALLOC(a, sizeof(AstUnit), 8);
     if (!u)
         return 0;
     memset(u, 0, sizeof(AstUnit));
@@ -469,7 +557,7 @@ static void *ab_new(AstBuilder *self, int size)
 
     if (!self || !self->arena || size <= 0)
         return 0;
-    p = self->arena->alloc(size, 8);
+    p = ARENA_ALLOC(self->arena, size, 8);
     if (!p) {
         self->oom = 1;
         return 0;
@@ -1096,6 +1184,25 @@ AstExpr *e_cond(AstBuilder *self, AstExpr *cond, AstExpr *th, AstExpr *el)
     e->a = cond;
     e->b = th;
     e->c = el;
+    return e;
+}
+
+/* `_Generic` / `__builtin_choose_expr` 节点。关联表**复用**泛型实参的 AstGenArg：
+ * `_Generic` 的一条 `T: v` 与 `Vect@T` 的一条类型实参形状相同（type + 一个值），
+ * 再造一个 AstGenericArm 只会多一套要同步维护的链表样板（generic_add_arg 那类）。
+ * 约定（emitc.c6 em_generic_pick 按此读）：
+ *   is_type=1 -> 类型分支（type 是关联类型、expr 是该分支的值）
+ *   is_type=0 -> `default:` 分支（type 为空、expr 是值）
+ *   flags 含 AST_GEF_CHOOSE -> 候选支按位置取（1=真支、2=假支），与类型无关 */
+AstExpr *e_generic(AstBuilder *self, AstExpr *controlling, AstGenArg *args)
+{
+    AstExpr *e = expr_new(self, AE_GENERIC);
+
+    if (!e)
+        return 0;
+    e->a = controlling;
+    e->gens = args;
+    e->gens_tail = gen_arg_last(args);
     return e;
 }
 
@@ -1936,6 +2043,7 @@ const char *ast_expr_kind_name(int kind)
     case AE_FN_LIT: return "AE_FN_LIT";
     case AE_TUPLE_LIT: return "AE_TUPLE_LIT";
     case AE_STMT_EXPR: return "AE_STMT_EXPR";
+    case AE_GENERIC: return "AE_GENERIC";
     default: return "?";
     }
 }
@@ -2393,6 +2501,8 @@ static void du_expr_list(AstDump *d, AstExpr *e, int depth)
 
 static void du_expr(AstDump *d, AstExpr *e, int depth)
 {
+    AstGenArg *g = 0;
+
     if (!e) {
         dw_s(d, "_");
         return;
@@ -2505,6 +2615,27 @@ static void du_expr(AstDump *d, AstExpr *e, int depth)
         du_expr(d, e->b, depth + 1);
         dw_sp(d);
         du_expr(d, e->c, depth + 1);
+        dw_end(d);
+        return;
+    case AE_GENERIC:
+        /* 头名区分两种入口：`generic` = C11 _Generic（按类型匹配），
+         * `choose` = GNU __builtin_choose_expr（按整型常量选支）。
+         * 关联表按 AstGenArg 原样打：type 分支打 (type <T> <v>)，
+         * default 分支与 choose 候选支打 (value <v>)。 */
+        dw_head(d, (e->flags & AST_GEF_CHOOSE) ? "choose" : "generic");
+        dw_sp(d);
+        du_expr(d, e->a, depth + 1);
+        for (g = e->gens; g; g = g->next) {
+            dw_sp(d);
+            dw_head(d, g->is_type ? "type" : "value");
+            if (g->is_type) {
+                dw_sp(d);
+                du_type(d, g->type, depth + 1);
+            }
+            dw_sp(d);
+            du_expr(d, g->expr, depth + 1);
+            dw_end(d);
+        }
         dw_end(d);
         return;
     case AE_COMMA:
@@ -2753,6 +2884,10 @@ static void du_stmt(AstDump *d, AstStmt *s, int depth)
         dw_head(d, "case");
         dw_sp(d);
         du_expr(d, s->expr, depth + 1);
+        if (s->expr2) {
+            dw_sp(d);
+            du_expr(d, s->expr2, depth + 1);
+        }
         if (s->body) {
             dw_sp(d);
             du_stmt(d, s->body, depth + 1);
@@ -3037,6 +3172,11 @@ int ast_dump(AstUnit *u, char *buf, int cap)
         buf[n] = 0;
     return n;
 }
+
+#ifndef C6C_STD_C
+/* 宿主 C 不认 c6 的 test 块语法：C 口径整段不编（模块口径照编，
+   std-ub / ubcheck / c99cli 跑的就是这份 test 所在的模块）。
+   段内的 ast_str_is / cfg_t_* 只被 test 用，一并留在模块口径。 */
 
 /* ---- 自测 ---- */
 
@@ -3521,3 +3661,4 @@ test "边界：未知名字、空 unit、极小 Arena 分配失败、空指针�
     if (b.oom)
         return err(16, "正常 Arena 不该 oom");
 }
+#endif /* !C6C_STD_C */

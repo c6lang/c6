@@ -1,0 +1,22 @@
+/* imp_typedef.c6 的依赖模块（不是独立用例）。
+ * 两种别名形状：标量（long long）与结构体；函数签名里两头都用别名
+ * （入参 + 返回值），把「typedef 的定义与引用各发一份前缀」这条路走满。 */
+module impdeps.alias;
+
+typedef long long Count;
+
+struct Box {
+    int w;
+};
+
+typedef struct Box BoxT;
+
+Count bump(Count c, Count k)
+{
+    return c + k;
+}
+
+int boxw(BoxT b)
+{
+    return b.w;
+}

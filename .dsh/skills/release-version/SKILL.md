@@ -86,6 +86,19 @@ printf '0.6.8\n' > VERSION
 - 文档与测试新增了什么。
 ```
 
+> **段落标题里的破折号必须是 em dash `—`（U+2014）**，不是 `-` 也不是 en dash `–`：
+> CI 的断言是 `grep -q "^## ${_ver} — "`（按字节比），写成别的横线当场红。
+> 日期部分 workflow **不校验格式**，但按约定写发版当天。
+>
+> **规模/提交数一律发版当天现算，别抄上一次记的数**。本仓库实测教训：
+> 0.8.0 那节的「157 提交」是写完后再没更新过的死数，隔天预演已是 159，
+> 到 2026-12-16 中午是 **173**（`git rev-list --count v0.7.0..HEAD`、
+> `git diff --shortstat v0.7.0..HEAD` 给 files/insertions/deletions）。
+> 同一条命令顺手复核版本身份四处：
+> `cat VERSION` / `grep -n 'C6C_VERSION "' c6c/src/c6c.c6` / `grep -n "^## ${_ver} — " CHANGELOG.md` /
+> `grep -n C6_VERSION tcc/config.h`，外加 `./c6c/build/c6c -v` 应回显
+> `GNU ld (c6c <VERSION>) 2.42`；`tcc/VERSION` 是上游号（本轮 0.9.28rc）**禁改**。
+
 ### 3. 本地门禁先绿（推之前，必须）
 
 ```bash
@@ -101,6 +114,109 @@ ctest --test-dir build -R '^c6c-lint$'               # 源码格式/静态检查
 `cmake --build build --target check-install` 可选（CI 的 `test` job 会做 staged install +
 pkgconf 校验），改过安装布局时才需要本地跑。
 
+**跑之前先认清这几个假绿点**（2026-12-16 在发版树上逐条实测，全部踩过或证伪过）：
+
+1. **`-L c6c -LE perf` 的条数不是固定的**。`cmake/C6Testing.cmake` 的
+   `elseif(BUILD_TESTING)` 分支会把 `c6c/tests/regression-c6c.list`（92 行）注册成
+   `c6c-regression/*` 并打上 `c6c` 标签 ⇒ 同一份源码，OFF 树是 **100 条**（8 门禁 + 92 回归），
+   ON 树是 **8 条**。别把「8/8」和「100/100」当成两个不同结论，
+   报告时必须同时写**条数、configure 形态与 `-j`**。
+2. **`-L daily` 只在 `-DC6_ENABLE_TCC=ON` 下注册**（`C6Testing.cmake:136`
+   的 `if(BUILD_TESTING AND C6_ENABLE_TCC)`）。默认 configure 是 OFF，此时 `-L daily`
+   是 **0 条命中**（`Total Tests: 0`），不是 5/5。写「daily 5/5」必须写明用的哪棵树。
+   同理 `ubcheck` 也只有 ON 树注册。
+3. **ON/OFF 两棵树共用同一个产物路径 `c6c/build/c6c`**（`cmake/C6CBuild.cmake:7-40`），
+   换 configure 不会自动重做。**辨版判据要修正**：`nm -u | grep -c libtcc` 与
+   `ldd | grep -c tcc` 在两棵树上**都是 0，毫无区分力**（链 libtcc 的是 `tcc/c6`，
+   c6c 本体根本不链）。可靠的只有两条：① stage0 日志文案
+   （`用 /usr/bin/cc 编出自举编译器` = OFF；`用 <repo>/tcc/c6 编出` = ON）；
+   ② 产物大小/sha（本机实测 OFF **1,617,552 B**、ON **4,952,079 B**）。
+   验 OFF 前必须 `rm -f c6c/build/c6c` 再构建，验完同样 `rm -f` 后盖回 ON。
+4. **CI 的 runner 用 Unix Makefiles**（它的 `cmake` 命令行没写 `-G`），
+   而 make 对自定义命令**只比时间戳、不比内容**。铁证：
+   `cp /bin/true c6c/build/c6c && touch -d '+1 hour' c6c/build/c6c` 之后
+   `make -C build c6c` 输出 `[100%] Built target c6c`、rc=0，冒充者原封不动留下。
+   Ninja 会 `Re-checking globbed directories` → 重跑 CMake → 重做，所以**本地用 Ninja
+   复演永远看不到这个坑**；要复演 CI 的假绿必须 `-G "Unix Makefiles"`。
+5. **改了 `std/**.c6` 之后 `c6c` 目标不会重编** —— **已在 `ee240a4` 修掉**：宿主 `cc`
+   走文本 include（`c6c/src/c6c.c6:86/95/102/110` 四个桥块再 `#include ../../std/analysis/<x>.c6`），
+   CMake 原先只看得到命令行上那一个源文件；`ee240a4` 把 `std/analysis/*.c6` 整目录 glob 进
+   `DEPENDS`（另补 `objcopy`/`ar` 的 `c6c/lib/rt.c6` 与 `stdub` 的 `std/core/err.c6`），
+   只加依赖不改命令行，产物体逐字节不变。复核闭包的命令：
+   `cc -x c -M c6c/src/c6c.c6 | tr ' \\' '\n\n' | grep '\.c6$' | sort -u`（实测 61 个 .c6）。
+   **换机器/换分支仍要自检一次**：`touch std/analysis/emitc.c6 && cmake --build build --target c6c`
+   应出现 stage 行（`c6c: 用 … 编出自举编译器`）；判据用 **stage 行 + 产物 mtime**，
+   不要找 ninja 的 `no work to do` 文案（这一层外层是 tcc 的 gmake，中文输出里没有那句）。
+6. **public `--emit-c` 默认 per-file，输出要显式放进 `$TMPDIR`**。`-o <目录>/` 按输入
+   basename 拍平且目录必须已存在；`--single-c -o $TMPDIR/xxx.c` 才合并输入与 import 闭包。
+   不给 `-o` 会在当前目录写 `<basename>.c`（单文件模式写 `a.c`），可能污染工作树。
+   任何对拍都先建临时输出目录、显式给 `-o`，跑完 `git status --porcelain` 复核。
+7. **native 运行期崩溃只有 wasm32 作业会露**。`c6c/tests/std-tests.sh:1-2` 逐模块是
+   `-fsyntax-only`（**只编不跑**，从不执行 test 块），全 CI 只有
+   `c6c/tests/wasm/std-parity.sh` 真跑 `c6c -test`（`:292` 会报「native 自己挂了而 wasm 跑完了」，
+   且 CI 那一步明写不许 `|| true`）。**发版前本地务必补一条**：
+   `C6C=$PWD/c6c/build/c6c STD_PARITY_PRESET=smoke STD_PARITY_TIMEOUT=30 bash c6c/tests/wasm/std-parity.sh`
+   （绿态是 `PASS 220, FAIL 0, SKIP 4`；SKIP = map/pqueue/set/aead）。
+   **但别把「std-parity 绿」读成「std 的 native 测试全过」**：它的口径是
+   *native 与 wasm 两侧对拍*，native 自己崩/挂时只要两侧一致就算过。脚本自己会打这行：
+   `std-parity: native 自己就有失败块（对拍仍算过） std/container/span.c6(5)
+   std/data/geohash.c6(1) std/data/maidenhead.c6(1) std/data/mtl.c6(1) std/text/diff.c6(1)`
+   （2026-12-16 我树实测）。⇒ 收工前必须**逐字读最后几行**，
+   看到 `native 自己就有失败块` / `SKIPPED` 就在 CHANGELOG 里写明是既有账，
+   别当成「本轮改动带来的红」，也别反过来拿它当「没问题」的证据。
+8. 取证提示：**c6c 自产的 native ELF 没有节表**（`readelf -S` 报「此文件中没有节」、
+   `nm`/`objdump -d` 出不来符号）。要看生成代码得
+   `objdump -D -b binary -m i386:x86-64 --adjust-vma=0x400000 <bin>` 整镜像反汇编。
+9. **`C6_EMIT_BACKEND=ast` 只影响 source 了 `c6c/tests/emit-backend.inc` 的脚本**；
+   手动验证统一调用 public **`c6c --emit-c`**：默认 per-file，合并时加 `--single-c`，
+   需要时再加 `-I tests/c --c99-runtime=inline`。尺子的 ast 腿同样只有
+   `$C6C --emit-c --single-c`，旧独立程序、转交旗子与环境变量均已删除，不能再作为
+   发版命令或“正确后端”的判据。产物可读性/严格编译由 `c99cli`、`c99ext`、
+   `c99import` 与 `c99perf` 验证，不能靠文件体量猜后端。
+   另外 `grep '某个助记符'` 的命中数不能当指令证据（函数名会撞字面），必须看上下文/字节。
+10. **单 unit 尺子不能代替 import 门禁**。`c6c/tests`、`c6c/bench` 与
+    `tests/unit/cases` 的可比集主要覆盖单文件语义；多模块必须另跑 public
+    `c6c --emit-c --single-c` 的 import 闭包回归 `c99import`，并核对 `unknown type name`
+    为零、残余错误集没有增加。发版报数把 `c99cli` / `c99ext` / `c99import` 分开写，
+    不得拿单 unit 的绿推断 import 通路已覆盖。
+11. **严格编译与性能门禁只认 public c6c**。`c99perf.py` 通过 `--c6c` 或环境变量
+    `C6C` 找同一个 public 编译器，分别测 native、`--emit-c --single-c` 与默认 per-file；
+    宿主严格口径是 `-std=c99 -O2 -pedantic -Wall -Wextra -Werror`。报告写清两种模式的
+    PASS 分母、告警数与阈值文件，不得用已删除后端的旧告警账替代本轮结果，也不得放宽阈值凑绿。
+12. **AST 里有 `line` 字段 ≠ 拿到原文件行号**（我被这条骗过两次）：`std/analysis` 的
+    `->line` 存的是 **pp 展开缓冲区的坐标**——文件一旦含 `#` 指令就整体偏移，宏展开还会往回漂。
+    实测凭据：带 `#include` + 宏的语料里，源文件**第 5 行**的 `spawn` 被报成 `AS_SPAWN @ 7`。
+    判据：任何「诊断带行号」的说法都要用**带 include/宏的夹具**去撞，别拿无 `#` 的单文件测
+    （那种情况行号恰好恒等，会把假结论钉死）。
+    反向的坑也在这：`c99-cli.sh`/`c99-ext.sh` 对 `TODO emitc` 文案是 **0 命中**，
+    真正的断言藏在 `emitc.c6` 自己的 test 块（`strstr` 前缀匹配）——
+    改文案前只 grep 测试脚本会得出「随便改都安全」的假结论。
+13. **修「循环里复位游标」这类改动，证据必须是多个输入顺序都过，只过一种不算证**。
+    实证（IMPORT 批，`8360b33`）：`em_program_all` 三条定义趟忘了把 `self->cur_unit` 复位到 `u`，
+    单 unit 语料下这条**恒等**（`cur_unit` 本来就是那个 `u`）⇒ 104 条尺子一条都照不到；
+    真语料上表现为「定义按最后扫到的 unit 前缀、引用按真 owner 前缀」⇒ 定义与引用两套名。
+    修复后我要求**同源对照树**（撤掉修复重编）必须变红（`cc_err=15 / unknown=8`）、
+    且人造两模块**三种命令行顺序**（单发 / `[m1 m2]` / `[m2 m1]`）**全都 0 error 0 warning**
+    才算证——「同源树变红」证明修复是**因**，「多顺序全绿」证明它不是靠某个恰好顺序碰对的。
+14. **报数必须同时报分母；`不一致 0` 比 `一致 N` 才有意义**。
+    补语料批把尺子从 104 条涨到 107 条、普查从 110 涨到 113、unit 从 21/16 涨到 49/44——
+    「一致 104/0/1」和「一致 107/0/1」是两个不同结论，只报前一个的句子在分母变大后全是废话。
+    每次新增语料/断言，报告里要出现三组数：**改前基线、改后新分母、`不一致`/`失败` 计数不变**。
+15. **`ctest` 自己不会重跑 configure**——新注册 `add_test` 之后直接 `ctest -L …` 读到的是
+    **旧的 `CTestTestfile.cmake`**，于是「条数没变」是假的。
+    实测（2026-12-17）：把 `c6c-c99import` 注册进 `-L c6c` 后，`ctest -L c6c -LE perf` 仍报 **7/7**，
+    而同一天 `ctest -L c6c -N` 已列出 **8 条**；中间那次 `cmake --build --target pkgcheck` 才触发重配，
+    重配后再测才是 **8/8**。⇒ **改过 `cmake/**` 必须先 `cmake --build <dir>` 再 `ctest`**，
+    并且报数时同时写 `ctest -N` 的**注册条数**与 `ctest` 的**通过条数**；两者不一致 = 配置没刷新，
+    不是工人报假数（我第一反应就判错了，差点因此退回一批干净的改动）。
+    与第 4 条同源（make 只比时间戳）但方向相反：第 4 条让「该重跑的没重跑」，这条让「该出现的没出现」。
+16. **凡清单走 `git grep`（只认已跟踪文件）的门禁，会在你 `git add` 那一刻才变红**。
+    `tests/run-errbase.sh:52` 用 `git grep -l '^module ' -- '*.c6'` 扫模块 ⇒
+    新建语料在 `??`（未跟踪）状态下跑 `-L daily` 是 5/5，一提交就红（`errbase.def 过期`）。
+    这不是测试有 bug，它正是设计来逼人给新模块钉号的。
+    ⇒ **新建 `.c6`/`.cmake`/清单类文件的批次，必须在「已 `git add`」的状态下再跑一遍
+    `-L daily`/`-L c6c`**，别拿未跟踪状态的绿交差（我就欠了一次，见 `94e0d4a`）。
+
 ### 4. 提交（主题 `c6 <VERSION>`，正文=Release 说明）
 
 ```bash
@@ -111,6 +227,23 @@ git commit --allow-empty -m "c6 0.6.8" -m "<发布说明正文>"
 ```
 正文会被直接排版成 GitHub Release 的说明，按外面看的读者写，不是给评审看的。
 功能提交仍可用自己的 `feat(...)`/`fix(...)` 主题；**发版说明只看这条 `c6 <版本>`**。
+
+**推之前把 `Check version identity`（ci.yml:405-434）在本地逐字复演一遍**——它是整条链
+最早的红灯，而它红的时候三种包已经打完了（`release` 因 `needs` 被 skip，GitHub 上看不见这版）：
+
+```bash
+_ver=$(tr -d '\n' < VERSION)
+_macro=$(sed -n 's/^#define C6C_VERSION "\(.*\)"$/\1/p' c6c/src/c6c.c6)
+[ "$_ver" = "$_macro" ] && echo "MATCH yes" || echo "MISMATCH: $_ver != $_macro"
+grep -n "^## ${_ver} — " CHANGELOG.md || echo "缺 CHANGELOG 段落"
+_c=$(git log --format='%H%x09%s' HEAD | awk -F'\t' -v want="c6 ${_ver}" '$2==want{print $1;exit}')
+[ -n "$_c" ] && echo "版本提交 $(git rev-parse --short $_c)" || echo "缺主题为 c6 ${_ver} 的提交"
+git log -1 --format='%b' "$_c" | grep -q '[^[:space:]]' && echo "正文非空" || echo "正文为空"
+```
+
+最容易漏的是第三条：**全仓库若没有一条主题正好等于 `c6 <VERSION>` 的提交，`package` 必红**。
+`git log --all --format='%h|%s' | grep -c '|c6 <VERSION>$'` 数一下再走。
+注意它扫的是 `HEAD`，所以这条提交必须**在 tag 上可达**（一般是 tag 顶点）。
 
 ### 5. 打附注 tag 并推送
 
@@ -128,11 +261,19 @@ gh run list --limit 3                                   # 一条 main push、一
 gh run watch <tag-run-id> --interval 20 --exit-status    # 退出码非 0 就是红了
 gh release list --limit 3
 gh release view v0.6.8                                  # 标题应是 "c6 0.6.8"，正文是版本提交正文
-gh release view v0.6.8 --json assets --jq '.assets[].name'   # deb / rpm / tar.gz / SHA256SUMS
+gh release view v0.6.8 --json assets --jq '.assets[].name'
+# 实际应有 **7 个资产**：deb / rpm / tgz 各一份 + 它们各自的 `.sha256` 边车
+# （CPACK_PACKAGE_CHECKSUM=SHA256 会产出并随 packages/* 上传）+ SHA256SUMS。
+# SHA256SUMS 只覆盖 3 个包本体，`sha256sum -c` 时 .sha256 不在内，这是预期不是缺漏。
 ```
 
-三个包（deb / rpm / tgz）+ `SHA256SUMS` 由 `package` job 产出，`release` job 只负责取用、
-排版、追加产物清单。
+产物来源分工：三个包由 `package` job 的 **cpack** 产出（`cmake -S . -B build-pkg` ——
+注意 `build-pkg` 是**构建目录名**不是 target；本地预演包时照 ci.yml 原样配）；
+`SHA256SUMS` 与 Release 的取用、排版、追加产物清单都在 `release` job 里做
+（ci.yml:670 附近现生成）。
+
+`check-install` 目标的安装契约现在是 **15 项**（c6 侧，另有「121 文件 / 59 篇文档」两条计数）；
+`c6c/tests` 里还有一套 `c6c 安装契约` 是 **12 项**——两套口径别混着引用。
 
 ## 常见故障
 

@@ -2723,7 +2723,36 @@ worker 时最长的那个函数决定尾巴）。
 两个都是"改完必须重跑：`test` / `stdtest` / `diagtest` / `tcc-tests2` /
 `selfhost`（fixpoint 逐字节）"——这几条是硬线，过一条都不行。
 
-### TLS 在 C99/LLVM 后端还没通（第 193 轮发现）
+### TLS 在 C99/LLVM 后端还没通（第 193 轮发现）**（C99/ast 侧已推翻并修复：批次 16（E-1，`7abd858`），豁免行 `fec5cb3` 摘除；下面是当时的记录）**
+
+**订正（批次 16 之后，本树实测）**：本段两句结论**已过期**——「C99 后端编出来跑段错误」和
+「先用 `native-only.txt` 把这条用例挡在三后端比对之外」都不再成立。`7abd858` 让新后端
+（`C6_EMIT_BACKEND=ast`）认得并发射 `__thread`，`tests/c/tls_atomic.c` 三向对拍 native /
+旧后端产物 / 新后端产物 **run rc=33、stdout 逐字节相同**（三向都是 0 字节空输出），新产物在
+`gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c` 下 **rc=0、告警 0 行**；`fec5cb3` 据此摘掉
+`native-only.txt` 里那行豁免（表里现在只剩 5 条内核内联汇编，与 TLS 无关），尺子从 legacy
+103/0/1 → **一致 104 / 不一致 0 / 跳过 1**（ast **一致 103 / 不一致 1 / 跳过 1**，不一致仍只有
+`cleanup_attr`；可比集 104 = 110 条语料 − 5 条 asm 豁免 − 1 条 compile-only）。
+
+当年判断错在哪（反向账，必须留着）：下「文本后端做不到 TLS」这句结论之前，**没人查过旧后端
+产物**。旧后端 `--emit-c` 的产物里 `grep -c '__thread'` = **0**，TLS 变量声明整段丢弃，它过尺靠
+的是单线程用例恰好同 rc（`c6c/src/header.c6:1386` 至今还硬拒 TLS 出头）⇒ 旧后端不是「做不到」，
+是「丢得干净」；「删除后只剩 native 支持 TLS」一并作废。新后端是**第一个真发 `__thread` 的文本
+后端**。本段猜对了方向（"直接用 C 的 `__thread`"），`7abd858` 走的就是这条路，但**产物只发
+`__thread`**：`_Thread_local` / `_Atomic` / `_Alignof` 在宿主口径
+`cc -std=c99 -pedantic -Wall -Wextra -Werror` 下被 gcc 直接拒（实测）。
+
+未结的两笔（**别混勾成"本条已结"**）：
+
+* **LLVM 后端的 TLS 定性未复核**。这条线上 `tls_atomic` 已纳入比对并过尺（本树实测
+  `tests/llvm-diff.sh`：**一致 104 / 不一致 0 / 跳过 1**），但那恰恰只是"同 stdout + rc"——
+  跟上面那笔旧账同一种证据，**不足以宣称 LLVM 后端已支持 TLS**。要定性得另做三向 + 产物核查；
+  逐条见 `tests/llvm-diff.sh` 头部注释。
+* **C11 `_Atomic` 的多线程原子语义仍待排批**。parse 把 `_Atomic` 落进 `AST_TF_ATOMIC` 位，
+  发射侧 `em_quals`（`std/analysis/emitc.c6:5281`）只发 `const/volatile/restrict`，即产物里
+  按 C99 **丢弃该限定符**（`_Atomic(T)` 括号形式仍显式失败）⇒ 单线程等价已证，**原子性没证**。
+  归属另开的 **C11 原子批（待排）**，登记见 `tests/c99-out-of-scope.txt` 门槛 4①；这是另一件事，
+  不随本条一起勾掉。
 
 `tests/c/tls_atomic.c` 在 native 下 33（对），C99 后端编出来跑**段错误**。
 最小复现：`__thread int x = 7; int main(void){ return x; }` 用 C99 后端编出来
@@ -2740,7 +2769,10 @@ asmblob 的 `__c6_fsbase`（`mov %fs:0,%rax`）在 `s_` 前缀形态下没接对
 （printf/malloc 全崩）。正确的修法是这两个后端**直接用 C 的 `__thread` /
 LLVM 的 `thread_local`**，不要我们那套"镜像 + 手工设 %fs"。那是后端级的改动
 （`c99.c6`/`llvm.c6` 要会发线程局部变量、`parse.c6` 的寻址方式要按后端分叉），
-目前先用 `tests/c/native-only.txt` 把这条用例挡在三后端比对之外。
+目前先用 `tests/c/native-only.txt` 把这条用例挡在三后端比对之外。**（此句已过期：那行豁免已由
+`fec5cb3` 摘掉，表里只剩 5 条 asm 豁免；依据与数字见本节开头的订正。另外本段"两个非 native 后端
+都链接 libc，`arch_prctl(ARCH_SET_FS)` 会把 glibc 踩坏"那段推理当时是拿旧后端那个手工设 `%fs`
+的形状说的，新后端发的是 C 层 `__thread`、基址归 libc/链接器管，不再走那条链。）**
 
 ### 第 194 轮：两个硬骨头落地（汇编器 + 内存）
 
@@ -2767,6 +2799,12 @@ LLVM 的 `thread_local`**，不要我们那套"镜像 + 手工设 %fs"。那是�
 * 顺带修的两条：`tests/run.sh` 一直传 `-c`（而 `-c` 不走构造函数表，
   `__thread` 的 `%fs` 基址没人设，`tls_atomic` 在 `make ctest` 里段错误），
   改成 `-o`；`ternary_npc.c` 去掉一条"限定符进类型 id 之前查不了"的断言。
+  **（这句里的"段错误"已过期，`-c` → `-o` 那笔 native 侧修复照旧有效）**：`ctest` 里
+  `tls_atomic` 今天不段错误——native 侧的 `%fs` 基址是本轮这次 `-o` 改动解决的，文本后端侧
+  是批次 16（`7abd858`）改成真发 C 层 `__thread`、基址交回 libc/链接器，`fec5cb3` 摘掉豁免行后
+  实测新后端产物 run rc=33 与 native 逐字节一致、严格口径 0 告警。当年把两件事写成一句
+  「`%fs` 基址没人设」，所以这行只对 native 那一半有解释力；文本后端那一半的账见
+  上一节「TLS 在 C99/LLVM 后端还没通」开头的订正。
 
 **tests2 剩下 9 条，按卡在哪归类**（这是 (3) 的现状账本）：
 
@@ -3496,7 +3534,7 @@ freestanding，`_start` 直接调 main），所以"一个源文件一个 `.o`、
 | `X64.fix[]` | 代码里的 rel32（call / lea rip+disp32） | `R_X86_64_PC32`；目标未定义时 `PLT32`（和 gcc 一个口径） |
 | `X64.labs_patch[]` | 代码里的 `&&label` imm64 | `R_X86_64_64`（`.text` 段符号 + 加数） |
 | `DFIX[]` | 数据里的符号地址（`&f`、`p = "x"`、`&a[3]`） | `R_X86_64_64` + 符号 + 解析期算好的加数 |
-| `C99_RLOFF[]` | 数据里指向数据段内部的裸偏移（字符串字面量） | `R_X86_64_64`（有名字用符号，没名字挂 `.data` 段符号） |
+| `DR_OFF[]` / `DR_TGT[]` | 数据里指向数据段内部的裸偏移（字符串字面量）；住在 `c6c/src/datareloc.c6`，三后端共用 | `R_X86_64_64`（有名字用符号，没名字挂 `.data` 段符号） |
 | `CLBL[]` | 数据里的 `&&label` | `R_X86_64_64`（`.text` 段符号） |
 
 段表：`.text` / `.data` / `.rela.text` / `.rela.data` / `.symtab` / `.strtab` /

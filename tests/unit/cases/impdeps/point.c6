@@ -1,0 +1,25 @@
+/* imp_struct.c6 的依赖模块（不是独立用例）。
+ * 这里刻意三种形状都给：结构体按值入参、按值返回、以及**改了形参再返回**
+ * （按值语义 = 调用方的 a 不能被改动，由 imp_struct.c6 的 b.x==5 判）。 */
+module impdeps.point;
+
+struct Point {
+    int x;
+    int y;
+};
+
+int sumxy(struct Point p)
+{
+    return p.x + p.y;
+}
+
+int sqxy(struct Point p)
+{
+    return p.x * p.x + p.y * p.y;
+}
+
+struct Point shifted(struct Point p, int k)
+{
+    p.x += k;
+    return p;
+}

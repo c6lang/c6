@@ -195,7 +195,7 @@ static void async_emit_wrapper(Sym *fn, Declarator *d, u32 body_sym, u32 tsize,
     ir_optimize(&FN);
     /* C99 async 帧：wrapper 也是普通函数，交给 pa_emit_fn 按后端分派，
      * 别硬编码 x64_compile（会把 x86 代码发进 C99 模式）。 */
-    if (C99_MODE)
+    if (emit_mode() & EM_C99)
         pa_emit_fn(&FN, (u32)fn->val);
     else
         x64_compile(&X64, &FN, (u32)fn->val);
@@ -577,8 +577,8 @@ static void pa_func_def(Sym *fn, Declarator *d)
         irfn_push(&FN, IR_RET, IRT_I64, 0, zero, 0, 0, 0);
     }
     scope_leave();
-    if (C99_MODE || llvm_mode() || wasm_mode()) {
-        if (C99_MODE && task_ty) {
+    if (emit_mode() & (EM_C99 | EM_LLVM | EM_WASM)) {
+        if ((emit_mode() & EM_C99) && task_ty) {
             /* C99 async 帧：和 native/wasm 一样，先补恢复分发再发任务体
              * （隐藏符号 f$body），最后按 body 的 nvreg 算 fsz 发 wrapper。 */
             u32 fsz = 0;
@@ -818,7 +818,7 @@ static void synth_test_main(void)
     s->is_func = 1;
     s->val = (i64)x64_sym(&X64, PA_TEST_MODE ? "c6c_test_main" : "main");
     PA_MAIN = s;
-    if (C99_MODE || llvm_mode()) {
+    if (emit_mode() & (EM_C99 | EM_LLVM)) {
         be_emit_fn(&FN, (u32)s->val);
         return;
     }

@@ -1,0 +1,81 @@
+/* stdpp.c6 —— std/analysis/pp.c6 的永久宿主 C 桥。
+ *
+ * public AST 后端用这里的 Pp 类型、双口径预处理实现与 pp_locate 共享代码恢复
+ * 真源坐标。本文件只提供宿主替身、裸 tag typedef 和同一份 pp.c6 的文本 include；
+ * 不携带独立 dump 命令。
+ *
+ * 排位：必须在 stdlex.c6（LxSlice/LxStr）与 stdast.c6（StdArena、分配器、
+ * StdUsize）之后，在 stdparse/stdemitc 之前。
+ *
+ * 本批的替身需求（名字与 stdast.c6 那批相同，替身**本体**已在那个文件里定义好，
+ * typedef / static 函数是 TU 级可见的，这里只重新 #define 一次别名）：
+ *   Str / LXS  —— std.text.str 的 `struct Str { char[:] s; }` 与 char[:] 复合字面量；
+ *                  宿主 C 用字段名一致（data/len）的 LxSlice / LxStr
+ *   Arena / arena_make / ARENA_ALLOC —— std.core.mem 的 bump 池。pp.c6 里两处方法糖
+ *                  `a->alloc(size, align)` 改写成 `ARENA_ALLOC(a, size, align)`：
+ *                  模块口径由 pp.c6 自己展开成原来的方法调用，C 口径直呼
+ *                  stdast.c6 的 stdx_arena_alloc（逐行照搬 mem.c6 的 alloc，
+ *                  放不下返回 0 且不动游标）——「分配失败只置 oom、不崩」这条
+ *                  边界两套口径必须同形
+ *   usize        —— std 是 unsigned long，c6c 根本没有这个名字
+ *   i64 / u64    —— std.core.types 是 signed/unsigned long long，而 c6c/src/c6c.c6
+ *                  顶部的 stdint 版是 long：**同宽不同型**。pp.c6 的 #if 求值全程
+ *                  走 i64/u64，不对齐的话两套口径的中间型不一样，对拍会假红
+ *
+ * 撞名（实测为准）：pp.c6 的 110 个 `pp_*` 函数名、16 个 `Pp*` 结构 tag、23 个
+ * `PP_*`/`PT_*` 枚举常量，与 c6c/src/** 逐个查过——**零撞名**，所以本桥没有 alias
+ * 段（对照 stdast.c6 那边实测撞了一个 `AstDump` tag）。原因是 c6c 自带的原生
+ * 预处理器（c6c/src/pp.c6，1,744 行）用的是另一套名字：入口 pp_new_src /
+ * pp_push_file / pp_active / pp_reset、#if 求值器 ev_prim / ev_cond、类型 Tok /
+ * SrcFile / Src、参数槽 arg_alloc。两套预处理器在同一个 TU 里并存：native 那份
+ * 服务 c6c 自己的 native 前端（-E / -I / 系统头），std 这份服务 public AST
+ * C99 后端与诊断坐标反查。#undef 仍留在整组最后。
+ */
+
+/* ---- 裸 tag 的 typedef（c6 的「结构体名即类型名」，grammar §3.7）----
+ * 放在 include 之前：宿主 C 里 `struct PpTok { … };` 之后裸写 `PpTok t` 不成立，
+ * pp.c6 内部大量 `PpTok z = { … }` / `PpMacro *m` / `Pp *pp` 都靠这个名字。
+ * 先 typedef 再定义结构体是标准 C，两套口径的字段布局与顺序一模一样。 */
+typedef struct PpOpts PpOpts;
+typedef struct PpFile PpFile;
+typedef struct PpFiles PpFiles;
+typedef struct PpHide PpHide;
+typedef struct PpTok PpTok;
+typedef struct PpMacro PpMacro;
+typedef struct PpMap PpMap;
+typedef struct PpLoc PpLoc;
+typedef struct PpResult PpResult;
+typedef struct PpOut PpOut;
+typedef struct PpCond PpCond;
+typedef struct PpTokBuf PpTokBuf;
+typedef struct PpStack PpStack;
+typedef struct Pp Pp;
+typedef struct PpEv PpEv;
+
+#define C6C_STD_C 1
+typedef signed long long StdI64;
+typedef unsigned long long StdU64;
+
+#define Str   LxStr                    /* stdlex.c6 给的 char[:] 替身包装 */
+#define LXS(d, n) ((LxSlice){ (char *)(d), (int)(n) })
+#define Arena StdArena                 /* stdast.c6 给的 bump 池替身 */
+#define arena_make stdx_arena_make
+#define ARENA_ALLOC(a, size, align) stdx_arena_alloc((StdArena *)(a), (size), (align))
+#define usize StdUsize
+#define i64   StdI64
+#define u64   StdU64
+
+#include "../../std/analysis/pp.c6"
+
+/* 替身与对齐宏只服务上面的 pp include，组尾全部还掉，避免后续 stdparse/
+ * stdemitc 静默落到 c6c 的同名符号。Pp 类型与 pp_locate 实现保持可用。 */
+#undef Str
+#undef LXS
+#undef Arena
+#undef arena_make
+#undef ARENA_ALLOC
+#undef usize
+#undef i64
+#undef u64
+#undef S            /* pp.c6 两口径各自 define 过同文本宏，还掉免得串到别处 */
+#undef C6C_STD_C

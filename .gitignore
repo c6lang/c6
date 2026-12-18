@@ -3,10 +3,18 @@
 
 # 环境/工具产生的临时文件
 /.marker-test
+/a.out
+/a.out.fn
+/*.log
+__pycache__/
+*.py[cod]
 *.o
 *.a
 *.exe
 *.core
+# 本地门禁/worker 的探针目录（避免被 commit --all 带进历史）
+/.vtmp/
+/.gate-tmp/
 # c6c 工程管理的运行时互斥锁（fcntl 记录锁的锚文件，非 c6c.lock 内容锁）
 .c6c.lock
 

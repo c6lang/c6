@@ -1,0 +1,66 @@
+/* stdlex.c6 —— std/analysis/lex.c6 的永久宿主 C 桥。
+ *
+ * public c6c 的 AST 后端与真 --dump-ast/--check 在本 TU 内使用这份词法器。
+ * c6c 的 stage0 由宿主 C 编译器直接编单个 TU；宿主 cc 不认 module/import、
+ * char[:] 与 test 块，所以本桥定义 C6C_STD_C，给出字段名与 c6 切片一致的
+ * LxSlice/LxStr 替身，再文本 include 同一份 lex.c6。两种口径只换写法，
+ * token 种类、行列号、三字符组与 pp-token 前缀语义均保持同源。
+ *
+ * 排位：必须在 main.c6 之前，且在任何复用 LxSlice/LxStr 或词法接口的
+ * std 桥之前。本文件是 public AST 前端的永久组成，不是命令行脚手架。
+ */
+
+/* c6 的 char[:] 在内存里就是 { 指针, 长度 }；宿主 C 里用同字段名的结构体顶替，
+ * 所以 `x.s.data` / `x.s.len` 两套口径写出来一模一样。
+ * Str 是它的一层包装（std/text/str.c6 的 `struct Str { char[:] s; }`）；
+ * lex.c6 只读 `.s`，不调 Str 上的方法，所以这个替身够用。 */
+typedef struct LxSlice {
+    char *data;
+    int len;
+} LxSlice;
+
+typedef struct LxStr {
+    LxSlice s;
+} LxStr;
+
+#define C6C_STD_C 1
+#define Str  LxStr
+#define LXS(d, n) ((LxSlice){ (char *)(d), (int)(n) })
+
+/* ---- 撞名对齐：整组 std 模块共用一套别名，include 完一起 #undef ----
+ *
+ * std.analysis.lex 的 TK_* 枚举常量与 c6c/src/lex.c6 的匿名枚举同名**不同值**
+ * （c6c 那份没有 TK_KEYWORD / TK_FLOAT，序号整体错位一位）：单 TU 里两份定义
+ * 直接撞；而且后并入的 std/analysis/parse.c6 也写 `TK_IDENT`。所以别名必须放在
+ * **桥上**、覆盖整组 include，而不是放在某个 std 文件里（放在 std 文件里、出了
+ * 那个文件就 #undef，后面的 std 模块会静默落回 c6c 自己的同名常量，值还不一样
+ * —— 是最难查的一类错）。
+ *
+ * 本桥只负责词法 TK_*；parser 的 Sym、TY_*、ty_* 在 stdparse.c6 对齐，Arena
+ * 在 stdast.c6 对齐。各桥在自己的 include 组尾同步 #undef，std 实现文件不
+ * 直接改指 c6c 的同名符号。 */
+#define TK_EOF     LX_TK_EOF
+#define TK_IDENT   LX_TK_IDENT
+#define TK_KEYWORD LX_TK_KEYWORD
+#define TK_NUM     LX_TK_NUM
+#define TK_FLOAT   LX_TK_FLOAT
+#define TK_STR     LX_TK_STR
+#define TK_CHAR    LX_TK_CHAR
+#define TK_PUNCT   LX_TK_PUNCT
+
+#include "../../std/analysis/lex.c6"
+
+/* 替身与对齐宏只服务上面的 lex include，用完立即还掉：后面的 main.c6 /
+ * ctu.c6 / embed.c6 使用 c6c 自己的 TK_* 值；stdparse 会在自己的 include
+ * 组内重新建立 std 词法别名。 */
+#undef Str
+#undef LXS
+#undef TK_EOF
+#undef TK_IDENT
+#undef TK_KEYWORD
+#undef TK_NUM
+#undef TK_FLOAT
+#undef TK_STR
+#undef TK_CHAR
+#undef TK_PUNCT
+#undef C6C_STD_C

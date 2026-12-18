@@ -1,0 +1,73 @@
+/* emitmode.c6 —— 发射模式查询口（全仓库唯一的一个）。
+ *
+ * 现状：一次编译通常只挑一种产物形态，但**没有谁保证只有一种**：
+ *   native .o（默认，x64.c6）、-S 文本汇编（asmout.c6）、--emit-c 的 C99
+ *   文本（stdemitc.c6 的进程内 AST 后端）、--emit-llvm 的 LLVM IR（llvm.c6）、
+ *   --target=wasm32 的 wasm 模块（wasm.c6）、--emit-ctu 的纯 C TU（ctu.c6）。
+ * 每个后端各自拿一个 int 记"我在"，而前端（parse_*.c6）与别的后端要按"这次
+ * 是谁在发"决定约定——聚合按值返回走哪套 ABI（parse_gc.c6 的 agg_ret_abi、
+ * parse_expr.c6 的 sret_slot/keep_agg_ret）、BSS 能不能落（parse_decl.c6 的
+ * pa_bss_ok）、号段表建不建（main.c6）、输出后缀用哪个（main.c6）——于是
+ * 直接读后端的体内变量会把前端和具体后端实现耦合；C99 模式位集中在本文件，
+ * 前端与其它后端统一经 emit_mode() 查询。
+ *
+ * 为什么要收成一个口：发射模式不只是后端自己要用，parse_*.c6、main.c6 与
+ * 其它共享逻辑也要读。状态放在这里，替换 C99 发射器不需要搬动这些消费方；
+ * EM_C99 当前对应 stdemitc.c6 的进程内 AST 后端。
+ *
+ * 三条口径：
+ *   1. **返回位掩码，不是单选枚举**：上面几个开关今天并不互斥（--emit-c 与
+ *      --emit-llvm 一起给不会被拒，-S 与各文本后端的组合也没人拦），原判据
+ *      全是 OR；收成"一个值"会把"同时开着"这层信息丢掉，也就改写了行为。
+ *      位之间没有优先级，EM_NATIVE 就是"一个都没开"＝ 0。
+ *   2. **只有 C99 那一位的状态住在这里**（EM_C99_ON）。llvm / wasm / -S /
+ *      ctu 的开关仍归各自后端所有，本文件经它们的 accessor 读，不碰它们体内
+ *      ——它们没有"整份删掉"的计划，不必先搬家。写 EM_C99_ON 的是本文件的
+ *      emit_mode_set_c99()；main.c6 处理 --emit-c 时调用，stdemitc.c6 随后
+ *      服务进程内 AST 后端。
+ *   3. **include 位置**：必须排在 parse.c6 / llvm.c6 / main.c6 等消费方之前；
+ *      其余后端的定义都在后面，所以这里只给前向声明——和 parse_core.c6 为
+ *      llvm_mode()/wasm_mode()/aso_on() 先声明是同一个套路。
+ */
+
+/* 产物形态位。EM_ = emit mode；注意别和 ELF 头里 e_machine 的 EM_*（如
+ * EM_X86_64）混：这里的是编译器内部的"谁在发射"，不落进任何产物。 */
+#define EM_NATIVE 0u          /* native：一个文本/异平台后端都没开 */
+#define EM_C99    (1u << 0)   /* --emit-c（进程内 AST → C99 文本后端） */
+#define EM_LLVM   (1u << 1)   /* --emit-llvm（LLVM IR 文本） */
+#define EM_WASM   (1u << 2)   /* --target=wasm32（wasm 二进制模块） */
+#define EM_ASM    (1u << 3)   /* -S（x86-64 汇编文本） */
+#define EM_CTU    (1u << 4)   /* --emit-ctu（纯 C 翻译单元） */
+
+/* 其它后端的模式 accessor：定义分别在 llvm.c6 / wasm.c6 / asmout.c6 / ctu.c6，
+ * 都排在本文件之后。 */
+static int llvm_mode(void);
+static int wasm_mode(void);
+static int aso_on(void);
+static int ctu_mode(void);
+
+/* 见文件头口径 2：C99 位由 emit_mode_set_c99() 置位，服务进程内 AST 后端。 */
+static u32 EM_C99_ON;
+
+static void emit_mode_set_c99(void) { EM_C99_ON = 1; }
+
+/* 唯一查询口：这次编译到底谁在发射。用法一律按位判，例如
+ *   if (emit_mode() & EM_C99) …
+ *   if (emit_mode() & (EM_C99 | EM_LLVM)) …     （等价于原来的 a() || b()）
+ * 别拿它当"等于哪种后端"用：多 bits 可以同时为真（口径 1）。 */
+static u32 emit_mode(void)
+{
+    u32 m = EM_NATIVE;
+
+    if (EM_C99_ON)
+        m |= EM_C99;
+    if (llvm_mode())
+        m |= EM_LLVM;
+    if (wasm_mode())
+        m |= EM_WASM;
+    if (aso_on())
+        m |= EM_ASM;
+    if (ctu_mode())
+        m |= EM_CTU;
+    return m;
+}

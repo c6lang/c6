@@ -59,13 +59,14 @@ CI 的 `no-tcc` 作业就是这条路的机器证据（构建完断言 `tcc/c6` 
 | `--emit-iface=路径` / `--use-iface` / `--iface-dir=目录` | 只和 `-c` 配套：额外写声明式模块接口 `.c6i` / `import a.b;` 改找 `.c6i` / 接口的附加搜索目录（等价于一个 `-I`） |
 | `-emit-header 文件` / `-emit-header=文件` / `--emit-header=文件` | 只和 `-c` 配套：把主模块文件自己的顶层导出写成普通 C 头，声明的名字按 `.o` 里的实际符号来（切片/元组生成 `<module>__slice_N` / `__tuple_N` typedef）。`#include`/`import` 进来的声明不导出；函数的形参/返回值必须是 C 能调的（整数/指针/`_Bool`/整数签名回调；float/double/bf16、按值聚合、`__int128` 会被拒绝），匿名聚合无 typedef、`T!error`、`__thread`、packed/aligned 布局、结构体里的浮点回调成员都会报错而不写头（理由见 [docs/reference/cli.md](../docs/reference/cli.md)） |
 | `--emit-ctu` | 第三个文本后端：per-TU C，一个输入出一个 `.c`；模式定了之后 `-c` 不改回去 |
-| `--emit-c99` | 新 C99 后端转交入口：把参数原样交给 `c6c99`（c6 -> AST -> 可读 C99；默认逐文件，`--single-c` 合并，`-o`/`-I`/`--line-markers`/`--dump-ast`/`--check`）；不编译、不产 `.o`；查找顺序 `C6_C99`（设了只用它）→ `<c6c 同目录>/c6c99` → `build/c6c99` → `c6c99`，退出码透传；默认构建/安装都带 `c6c99`（见 [docs/reference/c99-backend.md](../docs/reference/c99-backend.md)） |
+| `--emit-c` | **public 进程内 std AST → 可读 C99 后端**（`std/analysis/emitc.c6` + `src/stdemitc.c6`）：不转交其他程序、不产 `.o`。默认真实 per-file，`-o <已存在目录>/` 按输入 basename 拍平，目录不会自动创建；`--single-c` 合并全部输入与 import 闭包。支持 `-o`/`-I`/`--line-markers`/`--c99-runtime=shared\|inline\|none`/`--no-bounds`/`-test`（单文件）及真 `--dump-ast`/`--check`，详见 [docs/reference/c99-backend.md](../docs/reference/c99-backend.md) |
 | `-emit-errbase[=文件]` / `-errbase-file=文件` / `-no-errbase` | 错误码钉号表：按 `-fsyntax-only` 的口径把全部输入各当一个 TU 解析完，写表就停（默认 `./errbase.def`），不出 `.o` / 可执行文件；顶层 `std/` 输入跳过（std 号段内置，不写表）；指定的表必须存在（C128）；`-no-errbase` 不读也不写。语义见 [docs/manual/errors.md](../docs/manual/errors.md) |
-| `--ub 文件/目录...` / `-fub` | 不编译、不产 `.o` 的 UB 检查：把参数原样转交随 c6c 构建/安装的完整 `stdub`（16 类：DIV0/INTMIN/OVFL/SHIFT/OOB/NULL/UAF/DFREE/ESCAPE/UNINIT/VLA/OVERLAP/NULLARG/BADFREE/RACE/UNAUDITED），目录递归扫 `*.c6`；支持 `-W` 安全门、`-S` 健全模式、`-q`、`-n N`、`-h` 和 `/// c6ub-ignore`/`/// c6ub-proven`。查找顺序 `C6_STDUB`（设了只用它）→ `./build/stdub` → `./stdub` → `<c6c 同目录>/stdub`；默认构建/安装都带 stdub，退出码 0/1/2 原样返回 |
+| `--ub 文件/目录...` / `-fub` | 不编译、不产 `.o` 的 UB 检查：把参数原样转交随 c6c 构建/安装的完整 `stdub`（27 类：DIV0/INTMIN/OVFL/SHIFT/OOB/NULL/UAF/DFREE/ESCAPE/UNINIT/VLA/OVERLAP/NULLARG/BADFREE/RACE/ALIGN/STRICTALIAS/PTRARITH/PTRCMP/NULLCALL/CALLTYPE/DANGLE/UNINIT-STACK/RODATA/NORETURN/UNSEQ/UNAUDITED），目录递归扫 `*.c6`；支持 `-W` 安全门、`-S` 健全模式、`-q`、`-n N`、`-h` 和 `/// c6ub-ignore`/`/// c6ub-proven`。查找顺序 `C6_STDUB`（设了只用它）→ `./build/stdub` → `./stdub` → `<c6c 同目录>/stdub`；默认构建/安装都带 stdub，退出码 0/1/2 原样返回 |
 | `--llvm-no-prefix` | `--emit-llvm` 时符号不加 `c6_` 前缀（对接 tcc 风格的 C 侧 ABI） |
 | `-nostdinc` / `-include 文件` | 不搜系统 include（编内核必需：避开 `/usr/include` 里同名的 uapi 头）/ 编译前强制包含头文件，可多次 |
 | `-P` / `-x <语言>` / `-` / `-E -C|-CC` | 预处理去行标记 / 输入语言收下即可 / 从 stdin 读（落临时 `.c`）/ 保留注释只在 `-E` 下收下 |
-| `--check` / `--run` / `--test` | `-fsyntax-only` / `-run` / `-test` 的长别名；`-test-filter` 也支持分开写 `-test-filter <子串>` |
+| `--run` / `--test` | `-run` / `-test` 的长别名；`-test-filter` 也支持分开写 `-test-filter <子串>` |
+| `--dump-ast` / `--check` | public std AST/parser 诊断口，不要求另带 `--emit-c`：分别打印真实 AST / 只查错不写 C；非法输入 rc1 且带真实 `file:line:col`。它们与 native 前端的 `-fsyntax-only` 是不同路径，不要互相冒充 |
 | `-std=c89|c99|c11` | 只决定 `__STDC_VERSION__`，不改语法；c90 / gnu89 / gnu99 / c17 / gnu17 / c18 / gnu18 / iso9899:* 这些别名也认。`-O` 等价 `-O1`（默认 `-O0`） |
 | `-r` / `-Wl,-r`、`-T <脚本>` / `-Wl,-T,<脚本>` / `--script=<脚本>` | 部分链接出 ET_REL（`src/ldr.c6`）/ 按链接脚本布局 |
 | `--whole-archive` / `--no-whole-archive` / `-u <符号>` | 逐文件控制 `.a` 成员是否全进链接 / 把符号记为外部引用（不认识的 `-Wl,...` 会直接报错，不会被静默吞掉） |
@@ -521,11 +522,14 @@ API 一览：`c6_new` / `c6_delete` / `c6_error` / `c6_add_include_path` /
 ## 安装与包契约：没有 tcc 也能装出全套
 
 `cmake -DC6_ENABLE_TCC=OFF` 时安装清单按 c6c 自己的搜索规则来定落点。
-**除 `bin/` 外一切都在 `<prefix>/c6/` 下**。`c6c install` 与 CMake 安装用同一
-条落点规则，但它是纯文件拷贝，只装 c6c 自己能生成的文件（下表 ★ 的行）：
+**除 `bin/` 外一切都在 `<prefix>/c6/` 下**。默认 CMake 安装的 bin 是
+`c6` / `c6c` / `stdub` 三个名字、两件物理二进制：`c6` 与 `c6c` 同体，`stdub` 是
+独立 UB 检查器。`c6c install` 与 CMake 安装用同一条落点规则，但它按 `c6c.yaml`
+纯文件拷贝，只装 c6c 自己能生成且列入清单的文件（下表 ★ 的行），**不装 `stdub`**：
 
 ```
-★ bin/c6c                                 编译器（CMake 另装兼容别名 bin/c6）
+★ bin/c6c                                 编译器（CMake 另装同体的 bin/c6）
+  bin/stdub                               独立 UB 检查器（仅 CMake）
 ★ c6/include/*.h                          c6 语言自带头（stdio.h / stddef.h / sys/stat.h …）
 ★ c6/host/include/c6lib.h                 宿主 C 程序用的头（没有 libtcc.h）
   c6/lib/libc6c.a   c6/lib/libc6c.so      嵌入库（仅 CMake）
@@ -536,7 +540,8 @@ API 一览：`c6_new` / `c6_delete` / `c6_error` / `c6_add_include_path` /
 ```
 
 `c6c install` 生成不出 `.pc` 与 CMake Config/Targets，所以 pkgconf /
-`find_package`、嵌入库与文档只有 `cmake --install` 会装。
+`find_package`、嵌入库与文档只有 `cmake --install` 会装；`bin/c6` 与 `bin/stdub`
+也都只由 CMake 安装提供。
 
 c6c 用 `argv[0]` 推自己的目录去找 `<bin>/../c6/{include,lib/rt.c6}`，所以
 整棵树搬走、换前缀都还能自己找到自带头文件。

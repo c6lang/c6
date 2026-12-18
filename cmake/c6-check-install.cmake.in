@@ -77,6 +77,22 @@ list(LENGTH _c6_all_paths _c6_file_count)
 message(STATUS
   "check-install: ${_c6_file_count} 个文件/软链全部在 bin/ 与 ${_c6_c6root}/ 下")
 
+# ---------------------------------------------------------------------------
+# 已安装可执行文件清单：精确集合相等（不是「grep 子串在不在」）。
+# 期望集合来自 cmake/C6Install.cmake 顶部的权威清单 C6_INSTALLED_BINS，在
+# configure 时烘焙成下面的脚本；少一条（删了 install() 没改表）、多一条、
+# 名字打错都当场 FATAL_ERROR，报错点名缺谁 / 多谁。断言本体两个调用方共用，
+# 另一路是 cmake/C6Packaging.cmake 的 CPack 打包前校验。
+# ---------------------------------------------------------------------------
+set(C6_BINCHECK_ROOT "${_c6_root}")
+set(C6_BINCHECK_WHO "check-install")
+if(NOT EXISTS "@CMAKE_BINARY_DIR@/c6-installed-bin-manifest.cmake")
+  message(FATAL_ERROR
+    "check-install: 找不到权威清单脚本 @CMAKE_BINARY_DIR@/c6-installed-bin-manifest.cmake"
+    "（由 cmake/C6Install.cmake 在 configure 时生成）—— 重新 configure")
+endif()
+include("@CMAKE_BINARY_DIR@/c6-installed-bin-manifest.cmake")
+
 # 派生变量：这次安装是否会装 c6c（自举编译器本体 + 它自己的数据文件）。
 #   * C6_ENABLE_TCC=OFF：不构建 tcc，c6c 就是唯一编译器（装成 bin/c6 与 bin/c6c）；
 #   * C6_ENABLE_TCC=ON + C6_INSTALL_C6C=ON：c6c 作为第二个编译器与 tcc 并存。

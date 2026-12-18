@@ -1,0 +1,13 @@
+/* c6 单元回归（收编自 $TMPDIR/f1/shape/s11.c6）：**文件作用域**全局函数指针直接
+ * 用字面量初始化（`int (*gp)(int) = int(int x){...};`）。常量初始化位点降成
+ * 普通 static 函数的**地址常量**；对比：结构体成员的全局花括号形态三个前端都拒
+ * （见 clos_braced_member 头注），这条钉的是被支持的那一半。
+ * 退出码 0 = 断言通过。 */
+#include <stdio.h>
+int (*gp)(int) = int(int x) { return x + 7; };
+int main(void)
+{
+    int r = gp(3);
+    printf("glob=%d\n", r);
+    return r == 10 ? 0 : 1;
+}

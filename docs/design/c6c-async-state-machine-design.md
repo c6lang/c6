@@ -355,8 +355,19 @@ value = child->val                  ; child 指针在帧槽里，跨挂起有效
    （t 是已创建的任务句柄）暂不支持，用 `t->wait()` 后读 `t->val`。
 2. async 函数不能取地址/当函数指针传递；不能是变参函数；body 内不能用
    VLA、`alloca`、`__attribute__((cleanup))`。
-3. async 只在 native x64 后端实现；`--emit-c` / `--emit-llvm` 遇到 async
-   body 直接报错退出（rc=1），不会输出半截 C/LLVM。
+3. async 只在 native x64 后端实现；`--emit-llvm` 遇到 async body 直接报错退出
+   （rc=1），不会输出半截 LLVM。
+   > **2026-12-15 复核更正（`--emit-c` 那半句已过时）**：本节原写「`--emit-c` /
+   > `--emit-llvm` 遇到 async body 直接报错退出（rc=1）」。实测旧 C99 后端
+   > （`c6c/src/c99.c6`）对 **`tests/async.c6`**（仓库根的语料，不在 `c6c/tests/` 下）
+   > **不报错**：`c6c --emit-c` **rc=0**，产物含 **43 处** `s___c6_co_new2` /
+   > `s___c6_co_await2` 与任务体，宿主 `cc -w -O1` 编过、跑 **rc=0**；同输入 native 亦
+   > rc=0。也就是说「async 在文本后端一律 rc=1」是状态机改造期的旧口径，今天只对
+   > `--emit-llvm` 成立。这条与阶段 F 有关：AST 新后端对同一文件是 **rc=1**
+   > （`c6c99: error: 发射失败：有 50 处未支持构造`，含 `em_todo("AE_AWAIT")`、
+   > `em_todo("async function")`），**旧后端反而能出可跑的产物**，所以 async 属新后端
+   > 真缺口（批次 6），不许按「旧后端也不行」登记进 `c6c/tests/c99-out-of-scope.txt`。
+   > 契约见 `docs/design/c99-runtime-contract.md` A 节。
 4. 跨 TU 的 async 原型必须可见（`pa_async_proto_fix` 会重建同一张任务字段
    表）；没有原型的老式隐式声明不在支持范围。
 5. 旧的每任务一线程协程 ABI（`__c6_co_new/launch/publish`）已不被代码生成

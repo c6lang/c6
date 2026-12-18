@@ -1,0 +1,94 @@
+/* stdast.c6 —— std/analysis/ast.c6 与 cfg.c6 的永久宿主 C 桥。
+ *
+ * 本桥给出 StdArena、StdF64/StdUsize、切片替身与 AstDump→CbAstDump 撞名别名，
+ * 再按 ast、cfg 的依赖顺序文本 include。public AST 后端、真 --dump-ast/--check
+ * 与后续 stdpp/stdparse/stdemitc 都复用这里的 AST 类型和 arena；这些共享定义
+ * 必须保留。cfg 建在 AstStmt 上，与 ast 共用同一组别名和 #undef 边界。
+ *
+ * 排位：必须在 stdlex.c6 之后，在 stdpp/stdparse/stdemitc 之前。
+ */
+
+/* ---- 宿主 C 侧替身 ----
+ *
+ * f64 / usize：std.core.types 有、c6c 没有（c6c/src/c6c.c6 顶部只有
+ * u8/u16/u32/u64/i32/i64）。走「别名 + typedef 另一个名字」而不是直接
+ * `typedef double f64;`，是为了跟 stdlex.c6 的 Str/LXS 一样能 #undef 还回去，不给
+ * 本文件之后的 main.c6 / ctu.c6 留一个与 std 同名的全局类型。
+ *
+ * Arena：c6c/src/arena.c6 已经有一个**布局完全不同**的 `struct Arena`（块链 +
+ * total），std.core.mem 那个是 base/cur/end 三指针的 bump 池，同一个 TU 里两个不同
+ * 布局不可能共用，所以按配方（stdlex.c6 的撞名清单里早就记了「mem.c6 的 Arena」这一
+ * 笔）在本桥上做替身：`#define Arena StdArena` + `arena_make` / `ARENA_ALLOC`。字段
+ * 名与 std 一致，std 源码里 `x->cur` 这类写法两套口径一模一样；`arena_make` 在 c6c
+ * 侧没有同名符号，只有宏名要占住。
+ *
+ * stdx_arena_alloc 逐行照搬 std/core/mem.c6 的 alloc()：按 align 向上取整、放不下
+ * 返回 0 且**不动游标**、align 非 2 的幂按 1 处理 —— 「分配失败只把 AstBuilder.oom
+ * 置位、不崩」这条边界必须在两套口径下同形。 */
+typedef struct StdArena {
+    u8 *base;
+    u8 *cur;
+    u8 *end;
+} StdArena;
+
+static StdArena stdx_arena_make(void *buf, int n)
+{
+    StdArena a = { 0, 0, 0 };
+
+    a.base = (u8 *)buf;
+    a.cur = (u8 *)buf;
+    a.end = (u8 *)buf + (n > 0 ? (unsigned long)n : 0UL);
+    return a;
+}
+
+static void *stdx_arena_alloc(StdArena *self, int size, int align)
+{
+    unsigned long a = align > 0 ? (unsigned long)align : 1UL;
+    unsigned long start = 0UL;
+    u8 *np = 0;
+
+    if (a == 0UL || (a & (a - 1UL)) != 0UL)
+        a = 1UL;
+    start = (unsigned long)(size_t)self->cur;
+    np = (u8 *)((start + a - 1UL) & ~(a - 1UL));
+    if (size < 0 || np > self->end
+        || (unsigned long)(size_t)(self->end - np) < (unsigned long)size)
+        return 0;
+    self->cur = np + (unsigned long)size;
+    return np;
+}
+
+#define C6C_STD_C 1
+typedef double StdF64;
+typedef unsigned long StdUsize;
+
+#define C6C_STD_C 1
+#define Str   LxStr                    /* stdlex.c6 给的 char[:] 替身包装 */
+#define LXS(d, n) ((LxSlice){ (char *)(d), (int)(n) })
+#define Arena StdArena
+#define arena_make stdx_arena_make
+#define ARENA_ALLOC(a, size, align) stdx_arena_alloc((StdArena *)(a), (size), (align))
+#define f64   StdF64
+#define usize StdUsize
+
+/* ---- 撞名对齐：只保留共享 AST 实现需要的 AstDump 别名 ----
+ * c6c/src/asmout.c6 的 AstDump 是 native 汇编 AST 打印器，与本模块的 dump
+ * 游标同名不同物；宿主 C 同一 TU 中同 tag 不同体是硬错，故改为 CbAstDump。
+ * 词法 TK_* 由 stdlex/stdparse 各自管理，本桥不再另设一套。 */
+#define AstDump CbAstDump
+
+#include "../../std/analysis/ast.c6"
+#include "../../std/analysis/cfg.c6"
+
+/* 替身与 AstDump 别名只服务上面的 ast/cfg include，组尾全部还掉；Arena、
+ * AST 类型与 CbAstDump 实体仍供后续 stdpp/stdparse/stdemitc 共享。 */
+#undef Str
+#undef LXS
+#undef S            /* ast.c6 / cfg.c6 各自 define 过同文本宏，还掉免得串到别处 */
+#undef Arena
+#undef arena_make
+#undef ARENA_ALLOC
+#undef f64
+#undef usize
+#undef AstDump
+#undef C6C_STD_C

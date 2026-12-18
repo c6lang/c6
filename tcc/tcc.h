@@ -1686,6 +1686,12 @@ ST_FUNC int c6_param_role(Sym *params, int v);
 ST_FUNC void c6_macro_check_body(const int *body, Sym *params, int role);
 /* tccgen.c: is 'v' a typedef name here? */
 ST_FUNC int c6_is_typedef_name(int v);
+/* tccpp.c: an 'import' replays a module's declarations; the macros it defines
+   belong to that module and may not replace ones this unit already had.
+   Bracket the replay with these (nesting counts), reset between units. */
+ST_FUNC void c6_macro_replay_begin(void);
+ST_FUNC void c6_macro_replay_end(void);
+ST_FUNC void c6_macro_replay_reset(void);
 #endif
 ST_FUNC void skip_to_eol(int warn);
 ST_FUNC void preprocess(int is_bof);

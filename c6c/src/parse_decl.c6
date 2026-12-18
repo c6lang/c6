@@ -222,7 +222,7 @@ static void pa_set_reloc(int v)
 #define PA_BSS_MIN 64
 static int pa_bss_ok(void)
 {
-    return !PA_RELOC && !C99_MODE && !llvm_mode() && !aso_on();
+    return !PA_RELOC && !(emit_mode() & (EM_C99 | EM_LLVM | EM_ASM));
 }
 
 /* 文件作用域 `static` 的**发射名**：拿不到模块前缀那套（static 本来就

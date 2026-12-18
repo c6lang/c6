@@ -1,0 +1,17 @@
+/* c6 单元回归（收编自 $TMPDIR/f1/shape/s10.c6）：字面量外面**包显式强转**
+ * `(int (*)(int))<字面量>` ——初始化位点与**实参位点**都要拆掉强转照样降形；
+ * 曾经强转把字面量挡成「不是字面量」而走闭包路径。退出码 0 = 断言通过。 */
+#include <stdio.h>
+static int apply(int (*f)(int), int v)
+{
+    return f(v);
+}
+int main(void)
+{
+    int (*c)(int) = (int (*)(int))0;
+    c = (int (*)(int))int(int x) { return x - 4; };
+    int r1 = c(10);
+    int r2 = apply((int (*)(int))int(int x) { return x * 2; }, 21);
+    printf("cast=%d %d\n", r1, r2);
+    return (r1 == 6 && r2 == 42) ? 0 : 1;
+}

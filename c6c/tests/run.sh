@@ -117,5 +117,15 @@ if [ "$DIR" = "tests/c" ] && [ -f tests/capcomma.sh ]; then
         fail=$((fail + 1))
     fi
 fi
+# public --emit-c 单侧自证：130 份成功、2 份指定失败、20 条 golden 坐标 +
+# 现役路由钉（进程内成功 / --emit-c99 拒绝 / public == --emit-c-ast / 内部目录拒）。
+if [ "$DIR" = "tests/c" ] && [ -f tests/c99-inproc.sh ]; then
+    if C6C="$CC" sh tests/c99-inproc.sh; then
+        pass=$((pass + 1))
+    else
+        echo "FAIL c99-inproc（public --emit-c 单侧自证有红，见上面它的输出）"
+        fail=$((fail + 1))
+    fi
+fi
 echo "前端回归：通过 $pass / 失败 $fail / 跳过 $skip（gcc 作为 oracle）"
 [ "$fail" -eq 0 ]

@@ -1,0 +1,186 @@
+/* stdparse.c6 —— std/analysis/parse.c6 的永久宿主 C 桥。
+ *
+ * public AST 后端与真 --dump-ast/--check 共用这里的 Program/Type/Func 类型、
+ * parse_program_file、Sym/TY/TK 对齐别名和 PS_TOKP 环形 peek。宿主 C 不直接
+ * 接受 c6 的 module/import、裸 tag 与临时量取地址，本桥只补齐这些写法差异，
+ * 然后文本 include 同一份 parser；不携带独立 dump 命令。
+ *
+ * 排位：必须在 stdlex/stdast/stdpp 之后，在 stdemitc 之前。以下替身本体由
+ * 前面的桥提供，这里只重新建立本组宏别名：
+ *   Str / LXS  —— std.text.str 的 `struct Str { char[:] s; }` 与 char[:] 复合字面量；
+ *                  宿主 C 用字段名一致（data/len）的 LxSlice / LxStr
+ *   Arena / arena_make / ARENA_ALLOC —— std.core.mem 的 bump 池（parse.c6 三处
+ *                  `x->alloc(size, 8)` 已在源里改成 ARENA_ALLOC(x, size, 8)，两口径
+ *                  同一份写法；C 口径直呼 stdast.c6 的 stdx_arena_alloc）
+ *   i64 / u64  —— std.core.types 是 signed/unsigned long long，而 c6c 顶部
+ *                  stdint 版是 long：同宽不同型。数组长度、enum 值与常量折叠
+ *                  必须让两种口径使用完全相同的中间类型。
+ *   usize      —— parse.c6 不把它当类型用，因此这里不占住这个宏名。
+ *   TK_*       —— std.analysis.lex 的 token 种类，与 c6c/src/lex.c6 的同名枚举常量
+ *                  **不同值**（c6c 那份没有 TK_KEYWORD / TK_FLOAT，序号整体错位）。
+ *                  按配方的规矩 alias 放在桥上、覆盖整组 include（见 stdlex.c6 顶部）
+ *
+ * 撞名（**以实测为准**：先不带 alias 编一遍宿主 cc，把每条 error 抄下来；下表就是
+ * 那次的结果。前手账上「7 个 ty_* 冲突含假项」「10 处 alias」这两条在本文件被复核，
+ * 结论写在 std/analysis/parse.c6 顶部的口径注释里）：
+ *   函数名   ty_int / ty_float / ty_ptr / ty_func / ty_array / ty_slice
+ *            —— 撞 c6c/src/type.c6 与 parse_tmpl.c6 的类型 interning 入口。
+ *               **改名侧 = std 侧**（alias 成 ps_ty_*）：c6c 那六个是 native IR
+ *               类型表的热路径；std parse 这六个只在 parse.c6 内部被调（对外只露
+ *               Type*），在桥上对齐可以避免波及 native 前端引用面。
+ *   tag      Sym —— 撞 c6c/src/sym.c6 的 `struct Sym`（符号表节点）。同样改 std 侧
+ *               （PsSym）：c6c 的 Sym 被 main.c6 / obj.c6 / ld.c6 等到处用。
+ *   枚举常量 真撞 **10 个**：TY_VOID / TY_BOOL / TY_INT / TY_FLOAT / TY_PTR /
+ *            TY_ARRAY / TY_STRUCT / TY_UNION / TY_ENUM / TY_FUNC
+ *            —— 撞 c6c/src/type.c6 顶部匿名 enum 的同名项（宿主 C 里同一个 TU 两个
+ *               同名 enumerator 是硬错，而且**值不一样**：c6c 的 TY_INT=7、std 的
+ *               TY_INT=3（把 type.c6 顶部那个 enum 抠出来真编一遍取到的值：c6c 是
+ *               TY_VOID=0 / TY_BOOL=1 / TY_INT=7 / TY_FLOAT=15 / TY_PTR=19 /
+ *               TY_ARRAY=20 / TY_STRUCT=22 / TY_UNION=23 / TY_ENUM=24 / TY_FUNC=21，
+ *               std 侧对应 1/2/3/4/5/6/8/9/10/11 —— 十个全不等，静默落过去就是
+ *               最坏的一类错）。alias 成 PS_TY_*。
+ *               `TY_UNKNOWN` / `TY_SLICE` 在 c6c 侧**不存在**（去 alias 复编时 gcc
+ *               没有报这两条），仍一起 alias：同族留半套，将来 emitc 批次里
+ *               `TY_SLICE` 撞上 c6c 新增常量就是静默错值。
+ *   **真冲突合计 17 个名字**：函数 6（ty_int / ty_float / ty_ptr / ty_func /
+ *   ty_array / ty_slice）+ tag 1（Sym）+ 枚举常量 10（TY_*）。前手账上「7 个
+ *   ty_* 冲突」实测为 **6**（第 7 条 `ty_new` 在 c6c 侧没有同名定义），且其中
+ *   没有一条是关键字假项（前手把 `if` 记成函数名那条在本批复核为假：
+ *   `grep -c '^if\b' std/analysis/parse.c6` 只命中 if 语句，不是定义）。
+ *   其余 206 个函数名（`ps_*` / `parse_*` / `type_*` / `prog_*` / `attr_*` /
+ *   `declsym_*` / `tycache_*` / `node_*` / `fn_new` / `tf_new` / `sym_new_at`）与
+ *   其余 12 个 tag（Type / TypeField / TypeCache / Func / Program / Parser /
+ *   AttrInfo / GenCache / GenEnv / DeclSym / PsDesig / PsInitList）：去 alias 复编
+ *   宿主 cc，**没有第二个撞名**——c6c 自己的前端用 C6Type / AggLay / TyProbe /
+ *   parse_typespec / ps 无关的另一套命名。两个 enum tag（TyKind / SymKind）只在
+ *   定义处出现、字段一律 int，不给 typedef。
+ *   自测段的 `pp` / `findf` / `finds` / `find_decl` / `count_params` 不进 C 口径
+ *   （parse.c6 里已 #ifndef C6C_STD_C 排掉）。**实测这五个在 c6c/src 里没有同名
+ *   定义**，排掉它们的理由只有两条：宿主 C 不认 test 语法、而它们只被 test 块用；
+ *   外加 `pp` / `finds` 这类短名占住全局符号没好处。
+ */
+
+#define C6C_STD_C 1
+
+/* ---- 撞名对齐（组尾统一 #undef；配方见 stdlex.c6 顶部）---- */
+#define Sym        PsSym
+
+#define TY_UNKNOWN PS_TY_UNKNOWN
+#define TY_VOID    PS_TY_VOID
+#define TY_BOOL    PS_TY_BOOL
+#define TY_INT     PS_TY_INT
+#define TY_FLOAT   PS_TY_FLOAT
+#define TY_PTR     PS_TY_PTR
+#define TY_ARRAY   PS_TY_ARRAY
+#define TY_SLICE   PS_TY_SLICE
+#define TY_STRUCT  PS_TY_STRUCT
+#define TY_UNION   PS_TY_UNION
+#define TY_ENUM    PS_TY_ENUM
+#define TY_FUNC    PS_TY_FUNC
+
+#define ty_int        ps_ty_int
+#define ty_float      ps_ty_float
+#define ty_ptr        ps_ty_ptr
+#define ty_func       ps_ty_func
+#define ty_array      ps_ty_array
+#define ty_slice      ps_ty_slice
+
+/* TK_* 这一组是 parse.c6 自己要用词法器的 token 种类（stdast.c6 那批 #undef 之后
+ * 已经还回去了，这里再披一次）：值必须来自 std/analysis/lex.c6，绝不能落到
+ * c6c/src/lex.c6 的同名不同值常量上。 */
+#define TK_EOF     LX_TK_EOF
+#define TK_IDENT   LX_TK_IDENT
+#define TK_KEYWORD LX_TK_KEYWORD
+#define TK_NUM     LX_TK_NUM
+#define TK_FLOAT   LX_TK_FLOAT
+#define TK_STR     LX_TK_STR
+#define TK_CHAR    LX_TK_CHAR
+#define TK_PUNCT   LX_TK_PUNCT
+
+typedef signed long long StdPsI64;
+typedef unsigned long long StdPsU64;
+
+#define Str   LxStr                    /* stdlex.c6 给的 char[:] 替身包装 */
+#define LXS(d, n) ((LxSlice){ (char *)(d), (int)(n) })
+#define Arena StdArena                 /* stdast.c6 给的 bump 池替身 */
+#define arena_make stdx_arena_make
+#define ARENA_ALLOC(a, size, align) stdx_arena_alloc((StdArena *)(a), (size), (align))
+#define i64   StdPsI64
+#define u64   StdPsU64
+
+/* PS_TOKP 的 C 口径落点（见 std/analysis/parse.c6 顶部口径注释）：lx_peek 返回**值**
+ * Token，宿主 C 不能对临时量取地址（lvalue required as unary '&' operand），而
+ * parse.c6 有 25 处 `tok_is(&lx_peek(&self->lx, N), "...")`。8 槽环形缓冲保证同一
+ * 条表达式里两次 peek 不互相覆盖（实测只有一行用了两次，且在 || 两侧）。
+ * 行为等价：lx_peek 不改 lexer 状态（lex.c6 自测第 4 条就是验这个）。 */
+static Token std_ps_ring[8];
+static int std_ps_ri;
+
+static Token *std_ps_peek(Lexer *lx, int n)
+{
+    std_ps_ri = (std_ps_ri + 1) & 7;
+    std_ps_ring[std_ps_ri] = lx_peek(lx, n);
+    return &std_ps_ring[std_ps_ri];
+}
+
+/* ---- 裸 tag 的 typedef（c6 的「结构体名即类型名」，grammar §3.7）----
+ * 放在别名之后、include 之前：宿主 C 里 `struct Type { … };` 之后裸写 `Type *t`
+ * 不成立，parse.c6 从头到尾大量 `Type *`、`Sym *`、`Program *`、`Parser self`
+ * 都靠这些名字。`Sym` 这条经上面的 #define 展开成 `PsSym`，与 c6c 的 struct Sym
+ * 互不干扰（实测撞名清单见本文件顶部）。 */
+typedef struct Type Type;
+typedef struct TypeField TypeField;
+typedef struct PsSym PsSym;
+typedef struct Func Func;
+typedef struct Program Program;
+typedef struct Parser Parser;
+typedef struct AttrInfo AttrInfo;
+typedef struct GenCache GenCache;
+typedef struct GenEnv GenEnv;
+typedef struct TypeCache TypeCache;
+typedef struct DeclSym DeclSym;
+typedef struct PsDesig PsDesig;
+typedef struct PsInitList PsInitList;
+
+#include "../../std/analysis/parse.c6"
+
+/* 替身与对齐宏只服务上面的 parse include，组尾全部还掉，避免 stdemitc
+ * 落到 c6c 的同名不同值符号。Program/Type/Func、parse_program_file 与
+ * std_ps_ring/std_ps_ri/std_ps_peek 是共享实现，继续供 public AST 后端使用。 */
+#undef Str
+#undef LXS
+#undef S            /* parse.c6 两口径各自 define 过同文本宏，还掉免得串到别处 */
+#undef PS_TOKP      /* 同上：两口径各自 define */
+#undef Arena
+#undef arena_make
+#undef ARENA_ALLOC
+#undef i64
+#undef u64
+#undef Sym
+#undef TY_UNKNOWN
+#undef TY_VOID
+#undef TY_BOOL
+#undef TY_INT
+#undef TY_FLOAT
+#undef TY_PTR
+#undef TY_ARRAY
+#undef TY_SLICE
+#undef TY_STRUCT
+#undef TY_UNION
+#undef TY_ENUM
+#undef TY_FUNC
+#undef ty_int
+#undef ty_float
+#undef ty_ptr
+#undef ty_func
+#undef ty_array
+#undef ty_slice
+#undef TK_EOF
+#undef TK_IDENT
+#undef TK_KEYWORD
+#undef TK_NUM
+#undef TK_FLOAT
+#undef TK_STR
+#undef TK_CHAR
+#undef TK_PUNCT
+#undef C6C_STD_C

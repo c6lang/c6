@@ -1,0 +1,14 @@
+/* c6 单元回归（收编自 $TMPDIR/f1/shape/s14.c6）：**设计符初始化**成员用字面量
+ * （`.op = <字面量>`）。设计符把游标挪到指定成员，字面量要在**指定位点**降形；
+ * 与冗余花括号（clos_braced_member）是两条不同的初始化器路径。
+ * 退出码 0 = 断言通过。 */
+#include <stdio.h>
+struct Ops2 { int (*op)(int, int); int (*np)(int); };
+int main(void)
+{
+    struct Ops2 o = { .op = int(int a, int b) { return a - b; }, .np = int(int z) { return z; } };
+    int r1 = o.op(9, 4);
+    int r2 = o.np(6);
+    printf("design=%d %d\n", r1, r2);
+    return (r1 == 5 && r2 == 6) ? 0 : 1;
+}

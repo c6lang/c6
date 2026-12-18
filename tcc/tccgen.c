@@ -13703,6 +13703,9 @@ static void c6_module_import(const char *name)
     funcname = "";
     c6_expected_module = (char *)name;
     c6_importing++;
+    /* the module's macros stay with the module: it must not redefine what this
+       unit already has (c6c gives every module its own macro table) */
+    c6_macro_replay_begin();
 
     next();
     decl(VT_CONST);
@@ -13710,6 +13713,7 @@ static void c6_module_import(const char *name)
         tcc_error("'%s' does not declare 'module %s;'",
                   file->filename, name);
     tcc_close();
+    c6_macro_replay_end();
 
     c6_importing--;
     c6_expected_module = saved_expected;
@@ -16380,6 +16384,7 @@ static void c6_tu_reset(void)
     tcc_state->c6_gc_edges = NULL;
     tcc_state->c6_nb_gc_edges = tcc_state->c6_gc_edges_cap = 0;
     c6_importing = 0;
+    c6_macro_replay_reset();      /* an aborted unit leaves no replay behind */
     c6_expected_module = NULL;
     c6_self_pending = 0;
     /* the slice descriptors hold Sym pointers into the symbol pools that
@@ -16421,18 +16426,20 @@ static void c6_tu_reset(void)
 }
 
 /* Implicit conversion of a struct value to an interface value, e.g.
-   'render(circle)' or 'Drawable d = circle;'.  Returns 0 when no
-   conversion applies. */
+   'render(circle)' or 'Drawable d = circle;'.  A pointer to the struct
+   converts as well ('Shape s = &circle;' or 'return c;' from a function
+   returning 'Shape' with a 'Circle *' value): the interface's self then
+   holds the pointer itself, not the address of the pointer variable.
+   Returns 0 when no conversion applies. */
 static int c6_iface_convert(CType *dt)
 {
     C6Iface *ifc = 0;
     C6AutoImpl *a = 0;
     Sym *vs = 0;
-    int size = 0, align = 0, loc2 = 0;
+    CType *st = 0;
+    int size = 0, align = 0, loc2 = 0, is_ptr = 0;
 
     if (!tcc_state->c6_ext || !tcc_state->c6_nb_ifaces)
-        return 0;
-    if ((vtop->type.t & VT_BTYPE) != VT_STRUCT || !vtop->type.ref)
         return 0;
     ifc = c6_iface_of_type(dt);
     if (!ifc)
@@ -16440,10 +16447,25 @@ static int c6_iface_convert(CType *dt)
     /* an interface value stays an interface value: plain copy */
     if (c6_iface_of_type(&vtop->type))
         return 0;
+    /* the source is an aggregate value 'T' or a pointer 'T *' to one (the
+       same rule as c6c's store_conv / return path: 'Shape *' is not
+       dereferenced here, and neither is 'T **' or an array) */
+    st = &vtop->type;
+    if ((st->t & VT_BTYPE) == VT_PTR) {
+        if (st->t & VT_ARRAY)
+            return 0;
+        st = pointed_type(st);
+        if (!st || (st->t & VT_BTYPE) != VT_STRUCT || !st->ref
+            || (st->t & VT_ARRAY) || c6_iface_of_type(st))
+            return 0;
+        is_ptr = 1;
+    }
+    if ((st->t & VT_BTYPE) != VT_STRUCT || !st->ref)
+        return 0;
     /* a file scope initializer has no runtime code to build the value */
     if (nocode_wanted)
         return 0;
-    a = c6_auto_impl_ensure(ifc, vtop->type.ref->v & ~SYM_STRUCT);
+    a = c6_auto_impl_ensure(ifc, st->ref->v & ~SYM_STRUCT);
     if (!a)
         return 0;
     vs = a->vt_sym;
@@ -16453,8 +16475,15 @@ static int c6_iface_convert(CType *dt)
     loc = loc2;
 
     /* __tcc_iface_init(&src, &vtable, &tmp) */
-    gaddrof();                       /* &source struct */
-    vtop->type = char_pointer_type;
+    if (is_ptr) {
+        /* 'self' is the pointer value itself; taking its address again
+           would store a 'T **' and the dispatch would jump to garbage */
+        vtop->type = char_pointer_type;
+        c6_value_fallible = 0;      /* consumed, the way gaddrof() does */
+    } else {
+        gaddrof();                       /* &source struct */
+        vtop->type = char_pointer_type;
+    }
     vpushsym(&vs->type, vs);
     vtop->r |= VT_LVAL;
     gaddrof();                       /* &vtable */

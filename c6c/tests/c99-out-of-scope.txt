@@ -8,3 +8,162 @@
 # 从清单里拿掉的条件：对应特性实现之后这条自然就 PASS 了（脚本会在 -v 下
 # 提示"清单里这条已经过了，可以删掉"）。
 00046 匿名成员是 C11 特性（6.7.2.1p13）；卡点在同构匿名聚合共用 type id 导致成员名串扰：`struct { struct {int d;}; struct {int e;}; }` 里 e 的偏移取成 0
+
+# ===========================================================================
+# 第二张表：public c6c C99 **文本后端**（`--emit-c`）的能力账 —— 阶段 F 门槛 3
+# ===========================================================================
+#
+# 引用位置：docs/design/c99-legacy-removal.md §6.5 门槛 3（:349）与门槛 4（:350）。
+# 顺带记两处引用漂移：该文档 §8 只有三个坑（:374-378），**没有「坑 4」**，三笔旧后端
+# 账在门槛 4 那一条里；`native-only.txt` 的真实路径是 `c6c/tests/c/native-only.txt`。
+#
+# 两个消费者共用本文件，互不误伤：
+#   * 上面那张表（数字键）归 tests/c99-suite.sh，它只匹配 `^<数字名> `；本节的键
+#     一律非数字 ⇒ 对 c99suite 零影响（实测：加完本节记分板一字未动，
+#     149 通过 / 超出口径 1 / 闸门绿）。
+#   * 本节归 tests/c99-diff.sh，键是 tests/c/*.c 的**文件名**。现役 ast 腿执行
+#     public c6c 的 `--emit-c --single-c`，emit-backend.inc 将 `EMIT_READ_OOS` 设为 1；
+#     c99-diff.sh 引用处仍以 `${EMIT_READ_OOS:-0}` 兜底，兼容 dash 的 `set -u`。
+#     批 0 实测进程内 AST 尺子（`C6_EMIT_BACKEND=ast`）是**一致 107 / 不一致 0 / 跳过 1**；
+#     本批拆表后复跑应为**一致 112 / 不一致 0 / 跳过 1**（5 条 asm 豁免解除后重新进入可比集）。
+#     命中 ⇒ 计入 `跳过`，不计入 `不一致`；清单路径可用 `OOS=` 覆盖（同 c99-suite.sh）。
+#
+# 收条目的唯一口径（门槛 3 + 门槛 4）：
+#   native 在**同一把尺子**（native vs 文本后端：stdout + 退出码）上也过不了
+#   ⇒ 这条不该挡「删除旧后端」⇒ 才许写生效行；
+#   **native 能过而新后端过不了 ⇒ 新后端真缺口 ⇒ 一律只许写在注释里，红着**等批次补齐。
+#   现行定性用 native 与 public `c6c --emit-c --single-c` 产物在同一把尺子上对拍，
+#   **不能拿文档里的说法当结论**；下方保留历史上独立实现参与三向对拍的原始账目。
+#   **反向账（批 0 实测证据）**：旧后端在 `btc_bitops`/`mmio_readasm` 上 stdout 是
+#   `a=0 b=0 c=0 d=0 e=0` / `f=0`（**靠丢 asm 蒙出「能跑」但结果错**），
+#   native/AST 是 `a=8 b=0 c=28 d=1 e=20` / `f=1234`（monitor 2026-12-17 实测）。
+# 每条若登记，必须带三件事：为什么做不到 / native 同样不行 还是 新后端缺口 / 归属批次
+# （批次号 = docs/design/c99-emitc-parity.md「建议的补齐顺序」1–10）。
+#
+# **本表目前生效行：0 条。** 批 0 实测 ast 分支的 `cleanup_attr` **已不红**；
+# 进程内 AST 尺子为 **107/0/1**，拆表后复跑应为 **112/0/1**。
+# 这张表现在的作用是把「不支持 / 待补齐」显式化，不是给门禁静音。
+
+# --- 计数口径（以 c99-diff.sh 现状为准，本任务不改） ---
+# `native-only.txt` 的 **5 条**（批次 16 之后由 6 减到 5：`tls_atomic` 已摘行，见门槛 4①）
+# 在**两个分支**里都是整条排除、连 `跳过` 都不计，所以可比集 = 110 − 5 − compile-only 1 =
+# **104**，本来就已经把它们剔掉了；`跳过` 只装 compile-only 那 1 条。门槛 1 原文写的
+# 「`跳过 == 7`」（6 排除 + 1 compile-only）把「排除」与「跳过」混成了一个数，
+# 该表述已由 monitor 修掉（提交 3a0aa01）；那句里的「6 排除」随本次摘行同样过期为 5。
+
+# --- 门槛 4 的三笔账（全部**只记账、不进生效行**，每笔带实测） ---
+# ① `__thread` —— **批次 16（E-1，提交 `7abd858`）已结**：`native-only.txt` 里 `tls_atomic`
+#    那一行**及专属于它的注释已删掉**（摘行后那份只剩 5 条 asm 豁免，在 `native-only.txt:9-13`）。
+#    **原记（两段都作废，留着只为记错的过程）**：「旧后端同样做不到：文本后端还没发"构造函数里
+#    设 %fs 基址"那条，跑起来踩空（旧 `native-only.txt:4-5`）」＋「只在此钉一笔『删除后仍然只有
+#    native 支持』」⇒ 被 `7abd858` 上的三向实测推翻：**新后端是第一个真发 `__thread` 的文本后端**。
+#    同一批一并作废的旧账还有：「`emitc` 仍不发射 `__thread`（旧 `std/analysis/emitc.c6:7675-7677` 落到
+#    `em_todo("thread-local")`，且 `AST_DF_THREAD_LOCAL` 全仓 0 写点；产物里那 6 处 `__thread`
+#    全是自带运行时 blob）」——那条出口当时确实是**死路**（parse 从不置位），批次 16 补上写点
+#    （`std/analysis/parse.c6:4555-4556` 认 `__thread`/`_Thread_local` → 置 `AST_DF_THREAD_LOCAL`）并删了死路，
+#    现在产物里的 `__thread` 是**用户变量**，不再是运行时 blob。
+#    **三向对拍（2026-12-16 实测于 `7abd858` 树；`c6c/tests/c/tls_atomic.c`；中间产物全落 $TMPDIR，
+#    仓库无残留）**：native / 旧后端产物 / 新后端产物 **run rc 都是 33、stdout 三向逐字节相同**
+#    （三向都是 0 字节空输出）；新产物在 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c` 下
+#    **rc=0、告警 0 行**。新产物真发 `__thread`，三处原文：`static __thread int32_t a = 11;`、
+#    `__thread int64_t b = 3;`、函数内 `static __thread int32_t *p;` + 紧跟一条 `p = &a;`。
+#    **反向账（这次摘行的理由）**：旧后端产物里 `grep -c '__thread'` = **0**，TLS 变量 `a/b/c`
+#      的声明**一条都不剩** —— 它们在产物里只剩数据块的普通槽位（`D[153884] = 11` /
+#      `D[153888] = 3` / `D[153896] = 5`）⇒ 旧后端是把整条线程局部声明**静默丢掉**、靠**单线程
+#      用例恰好同 rc**过的尺子（`c6c/src/header.c6:1386` 还硬拒 TLS 出头：`cannot write a C header
+#      for thread-local variable`）。所以旧后端当年不是「做不到」，是「丢得干净」；
+#      「删除后只剩 native」更不成立。早先那三条挡箭牌——「asm 不是依赖」「`__thread` 旧后端同样
+#      是 `em_todo`」「运行时侧能力齐全」——**已全部撤销**（见 `docs/design/c99-legacy-removal.md`
+#      §门槛 4 与 `docs/design/c99-emitc-parity.md` 批次 16（E-1）），门槛 4 上一笔
+#      「旧后端也做不到」都不剩。
+#    尺子与普查（同一条权威命令口径）：摘行前 legacy **103 / 0 / 1**、ast **102 / 1 / 1**，
+#      普查 **发射 108/110、严格 83/110** ⇒ 摘行后 legacy **104 / 0 / 1**、ast **103 / 1 / 1**
+#      （不一致仍只有 `cleanup_attr(c99-emit)`），普查 **发射 109/110、严格 84/110**
+#      （发射红只剩 `cleanup_attr`；只进不退）。普查命令：`for f in c6c/tests/c/*.c`，发射 =
+#      `c6c99 -I c6c/tests/c --c99-runtime=inline --single-c -o $TMPDIR/x.c "$f"` 计成功，
+#      严格 = 产物再过 `gcc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -c`。
+#    **`_Atomic` 的已知损失（别被普查的绿掩盖）**：parse 把 `_Atomic` 落进 `AST_TF_ATOMIC` 位，
+#      但发射侧 `em_quals`（`std/analysis/emitc.c6:5281`）只发 `const/volatile/restrict`，即
+#      **按 C99 丢弃该限定符**（**不发 `volatile` 假装**；与旧后端「接受并丢弃」同口径）：用例里
+#      `_Atomic int c = 5;` 产物是 `int32_t c = 5;`；`_Atomic(T)` 括号形式仍**显式失败**（实测
+#      emit rc=1，两条 `error: 解析器没认出这个构造`，不落产物）。⇒ 单线程语义等价已证（上面
+#      三向 + 严格 0 告警），但**多线程原子语义在产物里是丢掉的**。归属：另开的 **C11 原子批
+#      （待排）**——parity 现有批次 1–16 与 C-A/C-B/C-C、N1–N9 里没有这一条，条目由 monitor 补进
+#      `docs/design/c99-emitc-parity.md`（本任务不碰 docs/**）。
+#    **F-0b 一笔（诊断降级同族）**：`__thread int g; static __thread int *p = &g;`（取另一个线程
+#      局部量的地址作初值）新后端 **emit rc=0、零诊断、产物非法 C**——宿主 cc 报
+#      `initializer element is not constant`；而 c6c native 前端**响亮拒绝**且文案精确：
+#      `'g' 是 __thread 变量：线程局部量的地址要运行期才算`；旧后端同形 **emit rc=1、产物为空**
+#      （宿主自然编不过）⇒ **不属新后端独有退步**，属 F-0 / S3 同族的**诊断降级**，待排 **F-0b**
+#      （结法：拆「声明 + 紧跟赋值」或显式 `em_todo`）。
+#    按本表口径：`tls_atomic` 现在既不需要豁免、也没有「旧后端能过而新后端过不了」的缺口
+#      ⇒ **生效行仍是 0 条**。
+# ② 用户内联汇编整族 —— **不是「设计上不支持」，是反向账**
+#    `invlpg` 三向对拍（2026-12-16 实测于本 worktree，中间产物全落 /tmp，仓库无残留）：
+#      native   `c6c c6c/tests/c/invlpg.c -o n`                    ⇒ rc=0，stdout `ok=7`
+#      旧后端   `c6c --emit-c invlpg.c -o old.c` ⇒ rc=0；gcc 编 old.c 再跑 ⇒ **rc=0，`ok=7`**
+#               产物里 `grep -c 'invlpg (%0)'` = **0**：用户 asm **整段被丢弃**，
+#               `s_c6c_invlpg_compile_only` 函数体一条指令都没发；产物那 13 处 `__asm__`
+#               全是 c6c 自带运行时 blob（`s___c6_atomic_*` / `s___c6_co_*` / `s___c6_th_spawn`），
+#               与用户 asm 无关。
+#      新后端   `c6c99 --emit-c99 --single-c invlpg.c`              ⇒ **rc=1**，`em_todo("AS_ASM")`，**无产物**
+#    ⇒ 在同一把尺子（stdout + rc）上**旧后端是过的**，按本表口径**不许登记**（撤销本任务
+#      早前一版误登记的两条生效行）。真相必须留下：旧后端过的方式是**静默丢弃用户 asm**，
+#      新后端是**显式报错** —— 属「新后端更诚实」的**反向账**，结掉它靠**补 asm 发射能力**。
+#      用例自身的判据写在文件头（「该函数不执行（特权指令），但必须编出 `0f 01 /7`」），
+#      两个文本后端都不满足，只有 native 满足 ⇒ 归 native 侧覆盖（tests/run.sh / ctest-c6c）。
+#    `ltr_clflush` 同族，两个 asm 块（`ltr %w0`、`clflush %0`）：native rc=0 `ok=9`；
+#      旧后端 rc=0 **`ok=9`（能过）**，但 `grep -c 'ltr %w0'`、`grep -c 'clflush %0'` 都是 0
+#      （只剩 `s_c6c_load_tr` / `s_c6c_clflush` 两个空壳）；新后端 rc=1（`有 2 处未支持构造`，无产物）
+#      ⇒ 同样不登记，同样是反向账。
+#    归属：**parity 现有批次 1–10 未排「用户 asm 发射」**（批次 6 只为线程 trampoline 发
+#      c6c 自己的 asm，不实现用户 `__asm__` 块）⇒ 记为**待排批次**，批次条目由 monitor 补进
+#      `docs/design/c99-emitc-parity.md`（本任务不碰 docs/**）。补齐后 `native-only.txt`
+#      那 5 行与这两笔同时了结。
+# ③ `async` / `await`
+#    实测旧后端**能过**：`c6c --emit-c tests/async.c6` rc=0，产物里 `__c6_co_` 命中 421 行
+#    （22 个去重符号，含 `s___c6_co_new2` / `s___c6_co_await2`）与 3 参任务体，宿主 gcc 编过、
+#    跑 rc=0 ⇒ 旧后端能过 ⇒ 新后端真缺口，**不登记**；批次 6。
+#    `docs/design/c6c-async-state-machine-design.md:358-359`「`--emit-c` 遇 async body 直接
+#    rc=1」是状态机改造期的过时口径，**已由 monitor 提交 3a0aa01 改掉**。
+
+# --- docs/reference/c99-backend.md:219-224「仍未支持」逐项（2026-12-16 实测旧后端） ---
+# 右列是旧后端 `c6c --emit-c` 对 `tests/*.c6` 的实测结论。「旧后端能过」= 新后端真缺口，
+# 按口径只写注释、不进生效行。c6 扩展在 `c6c/tests/c/*.c` 语料里没有对应文件名，
+# 写成生效行只会变成将来撞名的哑雷，所以本节**一条生效行都没有**。
+#  1 函数模板 `|T|`                 旧后端能过（generic_fn legacy rc=0）⇒ 新后端缺口（新 parse 即拒）；批次 4（generic_fn 只改善报错，函数模板单态化是新工作量）
+#  2 嵌套/依赖型复杂泛型与泛型函数   旧后端能过（generic / generic_fn legacy 均 rc=0）⇒ 新后端缺口；批次 4
+#  3 `async`/`await`                旧后端能过（见上面门槛 4③）⇒ 新后端缺口；批次 6
+#  4 迭代器 `foreach`               旧后端能过（foreach / foreach_iter legacy 均 rc=0）⇒ 新后端缺口；批次 7（foreach.c6 的 async 部分还要批次 6）
+#  5 结构体内联方法                 旧后端能过（method legacy rc=0）⇒ 新后端缺口；批次 4
+#  6 `@T`/GC（含托管捕获闭包）       旧后端能过（gc legacy rc=0，发 `__c6_gc_new`）⇒ 新后端缺口；批次 5
+#  7 变参/可失败/嵌套闭包           旧后端能过（closure legacy rc=0）⇒ 新后端缺口；批次 4（va_arg）/ 批次 8
+#  8 嵌套元组类型 `((int,int),int)`  旧后端能过（tests/tuple.c6 里就有 `((int, int), int) pack(...)`，legacy rc=0）⇒ 新后端缺口；批次 4
+#  9 元组元素是数组（`u[0][1]`）      旧后端**同样不行**，且卡在**前端**而非后端：`(int[2], int) u` 直接报 `'tuple' element cannot be an array type` ⇒ 两后端一致的语言层限制，不是删除造成的缺口；批次：无（要动的是语言层，不是 emitc）
+# 10 `t.__c6_t0` 直接成员名          旧后端**同样不行**：报 `结构体没有成员 '__c6_t1'`；tests/tuple.c6:4 已写明 `__c6_t0`/`__c6_t1` 是实现细节 ⇒ 两后端一致（用户不该依赖的名字）；批次：无
+# 11 `try`/`catch` 在 `for` 头等非表达式位置 探针未能定论：旧后端先撞上 `'catch' body must end with 'return', 'err()' or 'goto'`（探针的 catch 体本身不合法），够不到「非表达式位置」这条判据 ⇒ **不登记**，等有正经用例再判；批次 3（`catch (e)` 带括号绑定同根）
+# 12 `test` 块默认不输出            旧后端能过（产物含 `s_c6test_*` + `__c6c_test_run`）⇒ 新后端缺口；批次 9
+# 13 `#define` 不进生成 C           两后端一致（都靠预处理展开，`--emit-c` 产物里都不发 `#define`）⇒ 不是缺口，是口径
+# 14 不生成每模块 `.h`              两后端一致（`--emit-c` 都不产 .h，头归 `-emit-header`）⇒ 不是缺口，是口径
+# 15 `__thread` 与 5 条 asm 用例      `tls_atomic` 已随批次 16（`7abd858`）**摘行**（新后端真发 `__thread`，见门槛 4①）；剩下 btc_bitops / cmpxchg16b / mmio_readasm / xadd_btsimm / xchg_matching 仍在 `native-only.txt:9-13` 整条排除 ⇒ **本文件一律不重复登记**，只在上面 ①② 各记一笔账
+
+# --- ast 分支现在仍然红着的 **1 条**：新后端真缺口，一条都不许搬进生效行 ---
+# （2026-12-16 实测于 `7abd858` 树、`native-only.txt` 摘行**之后**：
+#   `C6_EMIT_BACKEND=ast C6C=$PWD/build/c6c C6C99=$PWD/build/c6c99 sh tests/c99-diff.sh`
+#   ⇒ 一致 103 / 不一致 1 / 跳过 1；同一棵树 legacy 尺子是 一致 104 / 不一致 0 / 跳过 1。
+#   摘行**之前**同一棵树量的是 ast 102 / 1 / 1、legacy 103 / 0 / 1 —— 差的正是 `tls_atomic`
+#   那一条整条排除（既不进 `一致` 也不进 `跳过`），故两把尺子的分母同步 +1，账见门槛 4①）
+#   cleanup_attr          `__attribute__((cleanup(...)))` 出现在 for 初始化，新前端不认（§6.4 parse 段）——纯 C 子集，属门槛 1 ⇒ 归**批次 C-C**（parity 批次 14），结掉后 ast 尺子应到 **104/0/1**（旧文案写的 103/0/1 是摘行前的分母）
+# --- 先前记在本节的另外 10 条：已逐批结掉（归属逐条核过，别再当红账抄回去） ---
+#   generic_array_decay   **批次 C-B**（提交 `2ff5ccf`）——发射层三段式在发射期解 `_Generic` / `__builtin_choose_expr`，产物外壳零残留
+#   ternary_npc           **批次 C-B**（同上，`_Generic` + 三元类型合并那条）
+#   packed_size           **批次 C-A**——packed/`_Alignas` 镜像 + `__alignof__` 发射
+#   complex               批次「显式发射三项清理」——三向实测 native/新/旧 = 0/0/0；正控值已进 `c99cli` 断言（c6c/tests/c99-cli.sh §20）
+#   is_constexpr          批次「显式发射三项清理」——三向实测 42/42/42；与 complex 同批进 §20 断言，改坏立刻变红
+#   invlpg                **批次 11**（用户 `__asm__` 原文透传，合入 `ce582c6`）；**定性保持「反向账」**——旧后端过尺子靠 `c6c/src/c99.c6:695` 的 `case IR_COMMENT` **整段丢弃用户 asm**，不是设计上做不到 ⇒ 依旧不许登记
+#   ltr_clflush           **批次 11**（同上，两个 asm 块 `ltr %w0` / `clflush %0`）；同样保持反向账定性，不登记
+#   typeof_func           前几批——typeof 全位（函数型 `AT_TYPEOF` 已能发射）
+#   typeof_qualifier      前几批——typeof 全位（带限定符形态，含看穿后的 unused 告警）
+#   glob_addr_paren       前几批——全局取址括号（与 `AT_TYPEOF` 同根）
+# 把它们塞进生效行 = 把「纯 C 子集没补齐」静音，那正是门槛 1 要挡的事；
+# 真要结掉它们，走批次，不走登记表。
