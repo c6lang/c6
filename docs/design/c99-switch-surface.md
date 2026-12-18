@@ -238,7 +238,7 @@
 - **旧 CLI 别名同批删**：`--emit-c99-single` 不再作为 public `--single-c` 的兼容别名；public 与 stdemitc 内层都按未知选项 rc2 拒绝。合并入口统一为 `--single-c`。7a 为 public 外层和内层各加定向拒绝断言，防止只删外层后由 stdemitc 静默收下。
 - **7b 示例与垃圾（已完成 `2881101`）**：删除无构建/安装/测试依赖的 `examples/c6c99.c6`（**1,925 行**）；删除 `git ls-files` 确认的 13 个根目录日志/C 残渣/空文件与 tracked pyc，补精准 ignore。`out/` 的 1,573 个 tracked 文件另立治理批，不混入。
 - **7c lock 与门禁（已完成 `6a78dac`）**：所有 `.c6` 改完后用 `c6c lock` 重生成真实闭包（6c+7a 快照为 **62 条**），不得手工凑数；三个独立入口与 `std/analysis/ub.c6` 不属于此闭包。升级 `pm-tests.sh` 现有单项钉，在 TMP 镜像同时验 `build --locked` 正例 rc0、缺 `src/pm.c6` 一条后 rc2 且报「不符」。
-- **7d 现行文档与 CHANGELOG**：README/CLI/C99 后端/安装布局与发版 skill 改为 public `--emit-c`、默认 per-file、`--single-c`、真 dump/check；安装 bin 为 `{c6,c6c,stdub}` 三名字/两产物。`stdub` 是独立 UB 检查器；不得写成「交付只有一个可执行文件」。历史设计文档与旧 CHANGELOG 段不做全仓替换。
+- **7d 现行文档与 CHANGELOG（已完成 `a6b8b13`）**：README/CLI/C99 后端/安装布局与发版 skill 改为 public `--emit-c`、默认 per-file、`--single-c`、真 dump/check；安装 bin 为 `{c6,c6c,stdub}` 三名字/两产物。`stdub` 是独立 UB 检查器；不得写成「交付只有一个可执行文件」。历史设计文档与旧 CHANGELOG 段不做全仓替换。
 - **依赖顺序**：必须先等 6c 合并，再按 **7a → 7b → 7c → 7d**。lock 含 main/stdemitc hash，不能提前生成；7d 不改 `.c6`，不会使 7c 失效。每批独立验收。
 
 7a 独立验收已合并 `4d80c89`：19 文件 **+213 / −1,997**（四个 dumper 明确块 1,557 行，另含专属宏与过期注释）；四旧 flag 与 `--emit-c99-single` 外层/内层均 rc2 未知选项零产物，真 `--dump-ast`/`--check` 正反例、per-file 与 single 严格编译、cli/ext/import **136/61/38**、inproc **130+2+4+20**、unit **87/0/0**、AST **112/0/1**、LLVM **107/0**、perf **12/12**、CTest **8/8**、daily **5/5**，fixpoint **4,735,248**。
@@ -246,6 +246,10 @@
 7b 独立验收已合并 `2881101`：15 文件 **+5 / −59,612**（14 deletion + `.gitignore` 5 条精准规则），`examples/*.c6` **115→114**；三份 boot 证据日志经 `git check-ignore` 验证不被根锚 `/*.log` 误伤，构建/测试对 example 零引用，C99 **136/61/38**、run **121/0/0**、CTest **8/8**、daily **5/5**。
 
 7c 独立验收已合并 `6a78dac`：lock 实测 **62 = 56 c6c/src + 6 std/analysis**，删陈旧 `src/c99.c6`，三个独立入口与 `ub.c6` 未被手工塞入；pm-tests/pmtest **88/0**，手工正例 rc0、只删 `src/pm.c6` 一行反例 rc2+「不符」，C99 **136/61/38**、inproc **130+2+4+20**、unit **87/0/0**、CTest **8/8**、daily **5/5**，fixpoint **4,735,248**。
+
+7d 独立验收已合并 `a6b8b13`：仅 9 个文档 **+212/−144**；CHANGELOG 唯一变更为 0.8.0 段头后插入 **34 行**，段头 U+2014 字节复核，0.7.0 及更早逐字节相同；`c99-stage-f-plan.md` 仅文首 +2 行历史提示。CLI 实测 public `--emit-c99`/`--emit-c99-single`、内层 `--emit-c99-single`、四旧 dump flag 均 rc2 零产物；真 dump/check、per-file/single/缺目录语义、build、CTest **8/8** 与 daily **5/5** 全过；现行文档完成账与 §8b/§8c 全 MATCH，未出现「交付只有一个可执行文件」。
+
+- **7e 内层旧别名封口（7d 验收追加）**：7d 实测发现内部 `--emit-c-ast --emit-c99` 仍被当同义模式收下并写 C（rc0），虽非独立程序转交、也不影响 7d 文档真实性，但与「旧 C99 CLI 清干净」口径不齐。小批让 stdemitc 内层也把 `--emit-c99` 按未知选项 rc2 拒绝并加回归钉；因改动 `stdemitc.c6`，`c6c.lock` 必须同批用 `c6c lock` 重生成，pm `--locked` 正/反门禁保持 88/0。7e 验收通过后才算阶段 F 冻结点，再执行发版串。
 
 ## 9. monitor 复核记录（不采信工人自报的部分，逐条）
 
