@@ -53,30 +53,14 @@ c6_ld_env(_c6c_ld_env)
 
 file(GLOB C6C_SRCS CONFIGURE_DEPENDS "${C6C_DIR}/src/*.c6")
 
-# std/analysis/*.c6 **也是** c6c 的真输入，必须一起进依赖清单。
+# std/analysis/*.c6 也是 c6c 的真输入：c6c.c6 的五条永久宿主 C 桥再文本
+# include lex/ast/cfg/pp/parse/emitc，把它们并入 public AST 后端所在单 TU。
+# CMake 命令行只看得到 c6c.c6，因此这里必须显式补齐 std 侧依赖，避免修改
+# parser、pp/locator 或发射器后构建与 selfhost 仍使用旧二进制。
 #
-# 机制（不是工具在编期读清单，是宿主 C 的文本 include）：src/c6c.c6:86/95/102/110
-# 依次 include 四个桥块，桥块再 `#include "../../std/analysis/<x>.c6"` 把 std 的分析层
-# 并进同一个 TU —— stdlex.c6:70 lex、stdast.c6:107-108 ast + cfg、stdpp.c6:72 pp、
-# stdparse.c6:157 parse（`cc -x c -M c6c/src/c6c.c6` 实测闭包正是这 5 个文件，
-# 其余 56 个都在 c6c/src 下）。CMake 只看得到命令行上那一个源文件：桥块本身在
-# C6C_SRCS 里，被桥块 include 的 std 侧文件却不在，于是改 std/analysis 不触发
-# c6c 重编（实测：touch std/analysis/parse.c6 → make 直接 "Built target c6c"，
-# 产物体 sha 不动），阶段 F 的 --parse-dump / --ast-dump / selfhost / CI fixpoint
-# 取证就全落在旧二进制上。
-#
-# 处置：整目录 glob，不逐个点名。三条理由——
-#   1. 阶段 F 的既定方向是把 std/analysis 全搬进 c6c（emitc/ub 是后面两批），名单每批都变；
-#      点名清单（C6CCheck.cmake 给 stdub/c6c99 写的那种）改一次要动一次 cmake；
-#   2. 多列的代价 = 改 emitc/ub 时白重编一次 c6c（≈50 s）；漏列的代价 = 拿旧二进制做取证，
-#      是**假绿**，两者不对称；
-#   3. 带 CONFIGURE_DEPENDS，**新增**文件下次构建自动进依赖，不用手工 reconfigure
-#      （src 那条 glob 一直带着，这里是补齐 std 侧）。
-#
-# 只做依赖、不碰命令行：C6C_SRCS 只出现在 add_custom_command 的 DEPENDS 里
-# （C6CBuild.cmake:23/32/55/78，覆盖 c6c / c6c-opt / libc6c.o 三条命令），从不作为
-# 编译输入拼进 COMMAND，所以往这里追加既不会把 std/analysis 编第二遍，也不会改变
-# 任何产物体（实测修前后 c6c/build/c6c 逐字节相同）。
+# 整目录 CONFIGURE_DEPENDS glob 同时覆盖新增文件；多列只会增加必要重编，
+# 漏列则会造成假绿。C6C_SRCS 仅进入 add_custom_command 的 DEPENDS，不拼进
+# 编译 COMMAND，所以 std 模块不会被单独编第二遍，产物命令也不变。
 file(GLOB C6C_STD_SRCS CONFIGURE_DEPENDS "${C6C_ROOT}/std/analysis/*.c6")
 list(APPEND C6C_SRCS ${C6C_STD_SRCS})
 

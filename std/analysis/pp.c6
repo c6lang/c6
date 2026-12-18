@@ -71,9 +71,9 @@
  *
  * 本文件同时被两个世界吃：
  *
- *  1. **模块口径**（默认分支）：examples/{c6c99,stdub}.c6 与 std/analysis/ub.c6
- *     靠 `import std.analysis.pp;` 用它（c99cli / c99ext / std-ub / ubcheck /
- *     ubpp 几条门禁跑的就是这份）。
+ *  1. **模块口径**（默认分支）：examples/stdub.c6 与 std/analysis/ub.c6 通过
+ *     import 使用，std 模块自测、std-ub/ubcheck/ubpp 覆盖；public c6c 的
+ *     c99 系列门禁走下面的宿主 C 单 TU 口径。
  *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c 的 stage0 是宿主 C 编译器把
  *     `src/c6c.c6` 一个 TU 直接编出来（cmake/C6CBuild.cmake:26-35），宿主 cc
  *     不认 module / import / `char[:]` / test 块。`c6c/src/stdpp.c6` 在文本

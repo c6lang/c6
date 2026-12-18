@@ -28,8 +28,8 @@
  *   同名节点」恒等于「最后插入的那个」—— 同名 shadow 就是后声明覆盖先声明。
  *   查找另挂一张 name 分桶索引（`Program.shash` + `Sym.inext`，见 `prog_index_add`）
  *   把单 TU 大工程的二次查找压成近似线性；桶链与 `syms` 链逐节点同序，命中结果
- *   与线性扫完全一致，`syms` 链本身一字未改（发射/遍历侧按表序走：`ub.c6` 的
- *   全局初始化调用序列、`--parse-dump` 的 Y 行）。
+ *   与线性扫完全一致，`syms` 链本身一字未改；发射/遍历侧按表序走，例如
+ *   `ub.c6` 的全局初始化调用序列。
  *   语义类型层（`Type`/`TypeField`）按 **x86-64 Linux SysV C ABI + c6** 给出完整
  *   的宽度/对齐/布局，供 `ub.c6` 的 `UB-ALIGN`/`UB-STRICTALIAS` 与全程序分析用：
  *   - 基础宽度/对齐：char/signed char/unsigned char 1/1、bool 1/1、short 2/2、
@@ -110,9 +110,9 @@
  *
  * 本文件同时被两个世界吃：
  *
- *  1. **模块口径**（默认分支）：examples/c6c99.c6 与 std/analysis/ub.c6 靠
- *     `import std.analysis.parse;` 用它（c99cli / c99ext / c99test / std-ub /
- *     ubcheck 几条门禁跑的就是这份）。
+ *  1. **模块口径**（默认分支）：examples/stdub.c6 与 std/analysis/ub.c6 通过
+ *     import 使用，std 模块自测、std-ub/ubcheck 覆盖；public c6c 的
+ *     c99cli/c99ext/c99test 走下面的宿主 C 单 TU 口径。
  *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c 的 stage0 是宿主 C 编译器把
  *     `src/c6c.c6` 一个 TU 直接编出来（cmake/C6CBuild.cmake:26-35），宿主 cc
  *     不认 module / import / `char[:]` / test 块。`c6c/src/stdparse.c6` 在文本
@@ -1195,9 +1195,8 @@ static Func *fn_new(Parser *self, Str name, Type *ret, int line, int col,
  * 文件一张表，表长不随总量涨，所以只有单 TU 中招。
  *
  * 怎么保证语义一字不变：
- * - `p->syms` 链本身**一行不改**（发射/遍历侧依赖它的顺序：`ub.c6:10005` 按表
- *   序给 SYM_GLOBAL 生成初始化调用，`c6c/src/stdparse.c6:543` 的 --parse-dump
- *   按表序打 Y 行）。索引只**另挂**一条 `inext` 链，不碰 `next`。
+ * - `p->syms` 链本身**一行不改**（发射/遍历侧依赖它的顺序：`ub.c6` 按表序
+ *   给 SYM_GLOBAL 生成初始化调用）。索引只**另挂**一条 `inext` 链，不碰 `next`。
  * - 不变量：**桶链顺序 == `p->syms` 链顺序在该桶上的限制**。入表只有 `prog_add`
  *   一处（头插），没有任何删除/搬动（全仓 grep `->syms` 只有这一处赋值）。于
  *   是「沿桶链扫、按 name+kind 过滤」与「沿 syms 扫、按 name+kind 过滤」在同一
@@ -1750,7 +1749,7 @@ static AttrInfo *attr_find(Program *p, void *key, int is_type)
 
 /* 布局属性的**发射层镜像**（本文件唯一的 side table + AST 双写点）：
  *   side table（AttrInfo）= 语义层的账 —— Type.is_packed / ty_packed_alignment
- *     （--parse-dump 的类型布局回读、sizeof 折叠、UB 引擎）只读它；
+ *     （语义布局回读、sizeof 折叠、UB 引擎）只读它；
  *   AstType.flags 的 AST_TF_PACKED / AstType.align、AstDecl.flags 的
  *     AST_DF_PACKED / AstDecl.align = 发射层的账 —— emitc 看不到 side table，
  *     重建 struct/声明时只能从这两个字段拿。

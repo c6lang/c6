@@ -1,58 +1,17 @@
-/* stdemitc.c6 —— 把 std/analysis/emitc.c6（新 C99 后端发射器，AST -> 可读 C99，
- *               14,096 行）按「宿主 C 口径」并进 c6c 单 TU（B-a 纯桥批）
+/* stdemitc.c6 —— public AST C99 后端的永久宿主 C 桥与进程内驱动。
  *
- * 配方与 stdlex.c6 / stdast.c6 / stdpp.c6 / stdparse.c6 完全一致（那四个是原本）：
- * std 侧保留 module 口径，同一份源码加 `#ifdef C6C_STD_C` 分支；本文件给出宿主 C
- * 侧的替身、裸 tag 的 typedef 与撞名 alias，然后文本 include，用完 #undef 还回去。
+ * public --emit-c 默认逐文件，--single-c 合并输入与 import 闭包；内部测试入口
+ * --emit-c-ast 与 public 单文件路共用 std_emitc_dump。真 --dump-ast/--check
+ * 也在此驱动 std parser/AST，不经过 native 前端，不 fork/exec。
  *
- * 排位：必须在 stdlex.c6（要 LxSlice/LxStr 替身）、stdast.c6（要 StdArena /
- * stdx_arena_make / stdx_arena_alloc、14 个 Ast* 的 typedef、`ast_*_kind_name`
- * 那批查询口）与 stdparse.c6（要 `Program` / `parse_program_file`，脚手架用它拿
- * AST）之后；本文件按「include 清单只追加到块尾」排在 src/c6c.c6 的最后。
- * emitc 整体搬完、旧发射器摘掉之后，这一行连同本文件摘除。
- * 本批接线（B-b 进程内脚手架）**：main.c6 里多了一条 `--emit-c-ast` 分支，调下面
- * 这段 SCAFFOLD。**不带该旗子时 c6c 的全部现有行为逐字节不变**：`--emit-c` 仍走
- * 旧后端（main.c6:1122 c99_set_mode()），`--emit-c99` 仍转交 c6c99（main.c6 的
- * c6c_run_c99）。本入口**不 fork、不 exec、不走 c6c_run_c99**：读盘/预处理/解析/
- * 发射全在本进程内跑桥进来的 std/analysis/{pp,parse,ast,emitc}.c6，把**单个合并
- * C 文件**写到 -o。函数名沿用 B-a 的 `std_emitc_dump`，但**输出汇已从「stdout 逐
- * 文件摘要」换成「-o 一份合并 .c」**——它是切默认要用的那条路，不是诊断口
- * （诊断口是 --lex-dump/--ast-dump/--pp-dump/--parse-dump 那四个）。等价性凭据：
- * 与 `c6c99 --emit-c99 --single-c --c99-runtime=inline` 逐字节对拍，钉在
- * c6c/tests/c99-inproc.sh。切默认并删旧后端之后连本行带 src/stdemitc.c6 一起摘。
+ * 本桥必须排在 stdlex/stdast/stdpp/stdparse 之后：它复用词法与切片替身、
+ * StdArena、Pp/pp_locate、Program/parse_program_file 和 AST 类型。这里只补
+ * StdEmI64/StdEmU64/StdEmF64、emitc 裸 tag typedef 与 C6C_STD_C 宏，再文本
+ * include 同一份 std/analysis/emitc.c6；模块与宿主两种口径只换写法，不换发射行为。
  *
- * B-a 的桥接纪律**一字未改**：本文件对 emitc.c6 的替身/typedef/include 与上一批
- * 相同，`std/analysis/emitc.c6` 本体本批一字未动（改动面只有本文件的 SCAFFOLD 段
- * 与 main.c6 的三处接线）。
- *
- * 本批替身需求（替身**本体**已在前三个桥里定义好，typedef / static 函数是 TU 级
- * 可见的，这里只重新 #define 一次别名）：
- *   Str / LXS  —— std.text.str 的 `struct Str { char[:] s; }` 与 char[:] 复合字面量；
- *                  emitc.c6 实测 8 处切片写法（含 `S` 宏那一行），两口径同一份写法
- *   i64 / u64  —— std.core.types 是 signed/unsigned long long，而 c6c/src/c6c.c6
- *                  顶部的 stdint 版是 long：**同宽不同型**。emitc.c6 的类型层与常量
- *                  折叠全程走 i64（`em_i64` / `em_cexpr_val` / case 值域…），不对齐
- *                  就是两套口径中间型不一样。
- *   f64        —— std 是 double；c6c 根本没有这个名字（`em_f64` 收 float/double/
- *                  long double 的位宽分支）。
- *                  名字各批自起（stdpp 用 StdI64/StdU64、stdparse 用 StdPsI64/
- *                  StdPsU64、本批 StdEmI64/StdEmU64/StdEmF64）：组尾已 #undef 还回，
- *                  复用别组的宏名只会让后一批静默踩前一批的 typedef。
- *   Arena      —— emitc.c6 的 C 口径自身不需要（`Arena` / `arena_make` 只出现在
- *                  被 #ifndef C6C_STD_C 排掉的自测段里）；**本批的脚手架要用**：
- *                  预处理池与 AST 池都靠它（与 c6c99 同尺寸同分配序列）。
- *   usize      —— 不给别名：emitc.c6 里 0 处把 `usize` 当类型用。
- *   TK_*       —— 不给别名：emitc.c6 不碰词法（`TK_` 全文 0 命中）。
- *
- * 撞名（实测为准）：emitc.c6 的顶层名与 c6c/src/** 的定义名逐个比对为**零撞名**
- * ——函数全带 em_ / emitc_ / cl_ 前缀，tag 全带 Em / Emit 前缀，枚举常量全带
- * EMITC_ / EM_ 前缀；再叠上 stdast/stdpp/stdparse 三批的实测结论（那三批各自只撞
- * 过 AstDump / 无 / 17 个，都是 parse 那族），本桥**一个 alias 都不需要**。落地铁证：
- * 去掉下面全部 typedef 直接编宿主 cc，报出来的只有「裸 tag 不是类型名」一类，
- * 没有一条 redefinition / conflicting types。#undef 仍留在整组最后。
- * 本批新增的脚手架符号一律 `std_em_` / `STD_EM_` 前缀（宿主 C 侧的 static，不来自
- * std 模块），与 c6c/src/** 实测零撞名：那里只有 std_em_* 这一族新名字，且
- * `grep -rn 'std_em_' c6c/src examples std` 除本文件外 0 命中。
+ * emitc 顶层名使用 em_/emitc_/cl_、Em 与 Emit 类型前缀、EMITC_/EM_ 常量前缀，与 c6c 现有
+ * 符号无撞名。本文件的 std_em_/STD_EM_ 驱动符号均为宿主侧 static 或宏，组尾
+ * 统一 #undef；五条 std 桥均为现役实现，不附随任何待拆除条件。
  */
 
 #define C6C_STD_C 1
@@ -96,53 +55,28 @@ typedef enum EmitPrec EmitPrec;
 
 #include "../../std/analysis/emitc.c6"
 
-/* ---- --emit-c-ast：进程内驱动上面这份发射器（B-b 脚手架，切默认后即摘） ----
+/* ---- public --emit-c 与内部 --emit-c-ast 的共用驱动 ----
  *
- * 用法：c6c --emit-c-ast [选项] 文件.c6 ...
+ * public 默认逐文件，--single-c 合并；内部入口保持恒 single，供路由与坐标测试
+ * 直接调用。两者都只认 --single-c 作为合并旗子，未知选项一律 rc2。
  *
- * 旗子集合**照 examples/c6c99.c6 现有的那套抄**（本入口只接它的「合并单文件」
- * 那条路，逐项对齐）：
- *   --emit-c99 / --single-c / --emit-c99-single  收下并忽略（本入口恒为合并模式）
- *   -o FILE            合并后的单个 C 文件写这里；不给写 ./a.c（与 c6c99 同）
- *   -I DIR / -IDIR     预处理与 import 闭包的搜索目录（可多次，上限 32，同 c6c99）
- *   --c99-runtime=MODE shared|inline|none，不给=AUTO（c6c99 单文件模式下 AUTO 就
- *                      是按需要 inline）——「--c99-runtime=inline 等价物」即此条
- *   --line-markers     额外发 #line N "path"
- *   --no-bounds        切片下标/区间不发边界检查
- *   -test              发 test 块并合成 runner main（合并模式天然支持）
- *   -test-filter[=子串] 只跑描述含该子串的 test 块
- *   -h / --help        这份说明
- * 不接的旗子按未知选项退 2，**不静默吞**：`--dump-ast` / `--check` 已有
- * --ast-dump / --parse-dump 两个进程内入口；`-o 目录`（逐文件模式）要的是
- * 路径映射 + mkdir -p + 共享 c6rt.h/.c 那套，不是本批的验收面（那条路仍在
- * c6c99 上，切默认批再定去留）。
+ * 主要选项：-o、-I/-IDIR、--c99-runtime=shared|inline|none、--line-markers、
+ * --no-bounds、-test/-test-filter，以及真 --dump-ast/--check。public 逐文件路
+ * 支持已有输出目录与 shared sidecar；内部 single 路拒绝 -o 目录。
  *
- * 与 `c6c99 --emit-c99 --single-c` 的逐字节等价**不靠**「两边都编得过 / 都跑出同样
- * stdout」，靠「同一份被调代码 + 同一条调用序列 + 同一组分配尺寸」：
- *   读盘 -> has_directive/scan_includes/pp_expand（预处理：keep_line=1、
- *   expand_system=0、missing_include_opaque=0、max_output=len*8+4096）->
- *   parse_program_file -> 沿 unit->imports DFS 后序 program_add_unit（import 闭包，
- *   环靠「先记账再递归」）-> 单 main 判定 -> EmitOpts{single_file=1, indent_width=4,
- *   emit_runtime=0, runtime_mode, no_bounds, test_mode, test_filter} ->
- *   emitc_open(buf=0)+emitc_program 量长度 -> emitc_open(body,need+1)+emitc_program
- *   +emitc_finish 重放（两趟长度必须相等）-> collect_includes 的前置 #include 段
- *   （先命令行文件、后闭包模块，按登记表序）+ 发射正文拼成一个文件写出去。
- * 上面每一步的尺寸/顺序/早退条件都逐行对齐 examples/c6c99.c6（那边是模块口径，
- * 这边是宿主 C 口径）；对拍凭据见 c6c/tests/c99-inproc.sh（113 份 c6c/tests/c/*.c
- * + examples 若干，逐字节 cmp）。
- *
- * 输出纪律与前几批同一条：可变长内容不外发到 stdout（本批写文件，整块 fwrite，
- * 不受 c6 运行时 4095 字节截断影响）；**指针值一个都不打**。
+ * 发射流水线：读盘 -> 指令扫描/pp_expand -> parse_program_file -> import DFS
+ * 后序建 AstProgram -> 单 main 预检 -> EmitOpts -> 两趟 emitc_program/emitc_unit
+ * （先量长度再重放，长度必须一致）-> 前置 #include 与正文拼接 -> 临时文件原子写。
+ * per-file 在同一份 peers 上逐 TU 发射，全部产物成功生成后才统一提交。
  */
-/* SCAFFOLD-BEGIN */
 
-#define STD_EM_MAX_IN       256    /* = c6c99 MAX_IN */
-#define STD_EM_MAX_INCDIRS  32     /* = c6c99 MAX_INCDIRS */
-#define STD_EM_MAX_PP_FILES 48     /* = c6c99 MAX_PP_FILES */
-#define STD_EM_PATH_CAP     1024   /* = c6c99 PATH_CAP */
-#define STD_EM_MAX_IMP      256    /* = c6c99 MAX_IMP */
-#define STD_EM_IMP_NAME_CAP 256    /* = c6c99 IMP_NAME_CAP */
-#define STD_EM_TODO_CAP     (8 * 1024 * 1024)  /* = c6c99 失败诊断趟的 dcap */
+#define STD_EM_MAX_IN       256    /* = 原独立实现 MAX_IN */
+#define STD_EM_MAX_INCDIRS  32     /* = 原独立实现 MAX_INCDIRS */
+#define STD_EM_MAX_PP_FILES 48     /* = 原独立实现 MAX_PP_FILES */
+#define STD_EM_PATH_CAP     1024   /* = 原独立实现 PATH_CAP */
+#define STD_EM_MAX_IMP      256    /* = 原独立实现 MAX_IMP */
+#define STD_EM_IMP_NAME_CAP 256    /* = 原独立实现 IMP_NAME_CAP */
+#define STD_EM_TODO_CAP     (8 * 1024 * 1024)  /* = 原独立实现 失败诊断趟的 dcap */
 
 /* 一个命令行输入；逐文件产物先全部留在内存，成功后才统一提交到磁盘。 */
 typedef struct StdEmItem {
@@ -159,7 +93,7 @@ typedef struct StdEmItem {
     int out_len;
 } StdEmItem;
 
-/* 引号 include 的虚拟文件表（= c6c99 的 IncludeSet）。 */
+/* 引号 include 的虚拟文件表（= 原独立实现 的 IncludeSet）。 */
 typedef struct StdEmIncSet {
     char *names[STD_EM_MAX_PP_FILES];
     char *data[STD_EM_MAX_PP_FILES];
@@ -167,7 +101,7 @@ typedef struct StdEmIncSet {
     int n;
 } StdEmIncSet;
 
-/* 命令行（= c6c99 的 Opts 去掉 dump_ast/check/single_c/outdir 那些分支开关）。 */
+/* 命令行（= 原独立实现 的 Opts 去掉 dump_ast/check/single_c/outdir 那些分支开关）。 */
 typedef struct StdEmOpts {
     int single_c;
     int dump_ast;
@@ -191,10 +125,8 @@ static void std_em_usage(FILE *out)
     fprintf(out,
             "用法: c6c --emit-c-ast [选项] 文件.c6 ...\n"
             "\n"
-            "【移植期脚手架】在本进程内跑 std.analysis.emitc（新 C99 后端），\n"
-            "把所有输入合并成**一个** C99 文件写到 -o。不 fork、不 exec、不转交\n"
-            "c6c99；产物与 `c6c99 --emit-c99 --single-c` 逐字节相同。\n"
-            "默认路由不受影响：--emit-c 仍是旧后端，--emit-c99 仍转交 c6c99。\n"
+            "内部测试入口：直接驱动 public AST C99 后端，恒合并成一个 C 文件。\n"
+            "与 public --emit-c --single-c 共用实现，不 fork、不 exec。\n"
             "\n"
             "  -o FILE             合并产物写这里（不给写 ./a.c）\n"
             "  -I DIR              预处理/import 搜索目录（可多次，最多 32 个）\n"
@@ -203,13 +135,15 @@ static void std_em_usage(FILE *out)
             "  --no-bounds         切片下标/区间不发边界检查\n"
             "  -test               发 test 块并合成 runner main\n"
             "  -test-filter[=子串] 只跑描述含该子串的 test 块\n"
-            "  --emit-c99 --single-c  兼容 c6c99 的写法：收下并忽略（恒合并）\n"
+            "  --single-c          合并输入与 import 闭包（内部入口默认如此）\n"
+            "  --dump-ast          输出 std AST 的真实 S 表达式，不写 C\n"
+            "  --check             std parser 只查错，不写 C\n"
             "  -h, --help          这份说明\n"
             "\n"
-            "退出码：0 成功；1 读盘/解析/发射/写文件错误；2 用法错误。\n");
+            "未知选项退 2；退出码：0 成功，1 读盘/解析/发射/写文件错误。\n");
 }
 
-/* ---- 文件读写（与 examples/c6c99.c6 的 read_file/write_file 同一份算法） ---- */
+/* ---- 文件读写（与 原独立实现 的 read_file/write_file 同一份算法） ---- */
 
 static char *std_em_read(const char *path, int *len)
 {
@@ -298,7 +232,7 @@ static int std_em_write_atomic(const char *path, const char *data, int len)
     return rc;
 }
 
-/* ---- 路径小工具（只认 '/'，不分配；= c6c99 同名函数） ---- */
+/* ---- 路径小工具（只认 '/'，不分配；= 原独立实现 同名函数） ---- */
 
 static int std_em_ends_slash(const char *s)
 {
@@ -307,8 +241,8 @@ static int std_em_ends_slash(const char *s)
     return n > 0 && s[n - 1] == '/';
 }
 
-/* 目录判定：c6c99 走 std.os.fs 的 fs_is_dir，本 TU 没桥那个模块，用同语义的
- * stat 版（长度上限与 c6c99 的 PATH_CAP 早退一致：超长一律当「不是目录」）。 */
+/* 目录判定：原独立实现 走 std.os.fs 的 fs_is_dir，本 TU 没桥那个模块，用同语义的
+ * stat 版（长度上限与 原独立实现 的 PATH_CAP 早退一致：超长一律当「不是目录」）。 */
 static int std_em_is_dir(const char *path)
 {
     struct stat st = { 0 };
@@ -402,11 +336,11 @@ static Str std_em_path(const char *z)
     return (Str){ LXS((char *)z, (int)strlen(z)) };
 }
 
-/* ---- 预处理接入（= c6c99 的 has_directive / logical_first_char / scan_includes
+/* ---- 预处理接入（= 原独立实现 的 has_directive / logical_first_char / scan_includes
  *      / preprocess；一行算法都不改，改的只有名字前缀与 char[:] 写法） ---- */
 
 /* C99 6.4.6 / 翻译阶段第 1 步的三字符组表（与 std/analysis/pp.c6 的 pp_tri_char
- * 同一张尺子；那边是 static，CLI 拿不到，c6c99 本地镜像了一份，这里镜像 c6c99
+ * 同一张尺子；那边是 static，CLI 拿不到，原独立实现 本地镜像了一份，这里镜像 原独立实现
  * 那一份——两条路必须逐字符同判，否则 has_directive 的结论会分叉）。 */
 static char std_em_tri_char(char c)
 {
@@ -574,7 +508,7 @@ static void std_em_inc_free(StdEmIncSet *set)
 }
 
 /* 预读引号 include：pp 的 include 解析只查虚拟文件表，真实文件由这里读进来。
- * 系统头（<...>）保持 opaque，不预读。顺序（当前文件目录 -> -I）与 c6c99 同。 */
+ * 系统头（<...>）保持 opaque，不预读。顺序（当前文件目录 -> -I）与 原独立实现 同。 */
 static void std_em_scan_includes(StdEmIncSet *set, const char *file_name,
                                  const char *src, int len,
                                  const char *const *incdirs, int ninc, int depth)
@@ -761,7 +695,7 @@ static int std_em_preprocess(Arena *a, const char *path, const char *src,
 }
 
 /* 解析错误统一按 `文件:行:列: error: ...` 报（诊断面；不改任何判定，
- * 也不影响产物字节）。口径与 c6c99 的 report_parse_errors 一致。 */
+ * 也不影响产物字节）。口径与 原独立实现 的 report_parse_errors 一致。 */
 static void std_em_report_parse_errors(const char *path, Program *p,
                                        PpResult *pp)
 {
@@ -840,7 +774,7 @@ static int std_em_locate(void *ctx, AstUnit *u, int line, int col, Str *path,
 }
 
 /* 发射失败时把产物缓冲里的 TODO 注释摘出来打 stderr（纯诊断路径）。
- * 坐标段照 c6c99 report_todos 拆成 path:line:col；区别只在诊断前缀。 */
+ * 坐标段照 原独立实现 report_todos 拆成 path:line:col；区别只在诊断前缀。 */
 static void std_em_report_todos(char *buf, int need)
 {
     int i = 0;
@@ -913,7 +847,7 @@ static void std_em_report_todos(char *buf, int need)
         fprintf(stderr, "c6c: --emit-c-ast:   （只列前 20 处）\n");
 }
 
-/* ---- import 闭包（= c6c99 的 imp_*：驱动层沿 unit->imports 递归补闭包，
+/* ---- import 闭包（= 原独立实现 的 imp_*：驱动层沿 unit->imports 递归补闭包，
  *      DFS 后序 program_add_unit；std/analysis 那一层零文件 IO） ---- */
 
 static char *std_em_imp_name[STD_EM_MAX_IMP];     /* 模块名（malloc 拷贝） */
@@ -1132,7 +1066,7 @@ static int std_em_imp_discover(const StdEmOpts *o, const char *nm,
         *bad = 1;
         return -1;
     }
-    /* 每个 import 文件一块自己的池：尺寸与 c6c99 同式，不跟主池抢容量 */
+    /* 每个 import 文件一块自己的池：尺寸与 原独立实现 同式，不跟主池抢容量 */
     cap_l = (long)len * 512 + (1 << 23);
     if (cap_l > (1 << 29))
         cap_l = 1 << 29;
@@ -1194,7 +1128,7 @@ static int std_em_imp_walk(const StdEmOpts *o, AstProgram *ap, int idx,
     return 0;
 }
 
-/* 与独立 c6c99 相同：真实 ast_dump，不是 native --ast-dump 的机械摘要。 */
+/* public --dump-ast：输出 std AST 的真实 S 表达式。 */
 static int std_em_dump_unit(AstUnit *u)
 {
     int cap = 1 << 16;
@@ -1265,10 +1199,10 @@ static int std_emitc_dump(int argc, char **argv, int at)
 
     memset(&o, 0, sizeof o);
     memset(&eo, 0, sizeof eo);
-    /* 内部移植入口保持原有“恒 single”契约；public --emit-c 才默认 per-file。 */
+    /* 内部测试入口恒 single；public --emit-c 默认 per-file。 */
     o.single_c = strcmp(argv[at], "--emit-c-ast") == 0 ? 1 : 0;
-    /* 1) 命令行（旗子集合与 examples/c6c99.c6 逐项对齐；合并模式恒成立，
-     *    所以 --emit-c99 / --single-c 只是「收下」，不改变任何判定）。 */
+    /* 1) 命令行：--emit-c 是模式标记，--single-c 选择合并；其余未知旗子
+     *    必须响亮退 2，不能静默吞下。 */
     for (i = at + 1; i < argc; i++) {
         const char *z = argv[i];
 
@@ -1278,8 +1212,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
         }
         if (strcmp(z, "--emit-c") == 0 || strcmp(z, "--emit-c99") == 0)
             continue;
-        if (strcmp(z, "--single-c") == 0
-            || strcmp(z, "--emit-c99-single") == 0) {
+        if (strcmp(z, "--single-c") == 0) {
             o.single_c = 1;
             continue;
         }
@@ -1366,9 +1299,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
         if (strcmp(z, "--") == 0)
             continue;
         if (z[0] == '-' && z[1] != 0) {
-            fprintf(stderr, "c6c: --emit-c-ast: 不认识的选项 %s\n", z);
-            fprintf(stderr, "c6c: --emit-c-ast: 本入口只做「合并成一个 .c」，"
-                            "--dump-ast/--check/-o 目录 请用 c6c99\n");
+            fprintf(stderr, "c6c: --emit-c-ast: 未知选项 %s\n", z);
             return 2;
         }
         if (o.nfiles >= STD_EM_MAX_IN) {
@@ -1455,7 +1386,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
         total += len;
     }
 
-    /* 3) 一次分配池：AST + 预处理中间结果都从它出（与 c6c99 同式同上限） */
+    /* 3) 一次分配池：AST + 预处理中间结果都从它出（与 原独立实现 同式同上限） */
     cap_l = total * 512 + (1 << 23);
     if (cap_l > (1 << 29))
         cap_l = 1 << 29;
@@ -1584,7 +1515,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
     if (o.check)
         return 0;
 
-    /* 7) 发射选项：与 c6c99 单文件模式那一组赋值逐项对齐 */
+    /* 7) 发射选项：与 原独立实现 单文件模式那一组赋值逐项对齐 */
     eo.single_file = o.single_c ? 1 : 0;
     eo.line_markers = o.line_markers ? 1 : 0;
     eo.indent_width = 4;
@@ -1669,7 +1600,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
             }
             free(one);
         }
-        /* 闭包带进来的依赖模块自己的 #include 也要进产物（与 c6c99 同序：
+        /* 闭包带进来的依赖模块自己的 #include 也要进产物（与 原独立实现 同序：
          * 先命令行文件、后登记表序遍历闭包，且只取「真进了 ap」的那些）。 */
         for (i = 0; i < std_em_imp_n; i++) {
             int ilen = 0;
@@ -1806,16 +1737,8 @@ static int std_emitc_dump(int argc, char **argv, int at)
     }
     return 0;
 }
-/* SCAFFOLD-END */
-
-/* 替身与对齐宏只服务于上面这组 std 模块（含脚手架），用完一律还掉：本文件按配方
- * 追加在 src/c6c.c6 include 清单的块尾，后面没有别的文件，但 c6c 的符号名
- * （Str / LXS / S / Arena / i64 / u64 / f64 …）绝不能被我们改指到别处去，留着就是
- * 「后面的 std 模块（cfg/ub）静默落在 c6c 同名不同值符号上」那个坑
- * （stdlex.c6:50-56、:147-151 两次警告）。
- * 14 个裸 tag 的 typedef 还不掉（typedef 不是宏），但 c6c/src/** 实测没有同名 tag，
- * 留着不会改指任何东西；后面的批次若新增同名符号，按 stdast.c6 撞 AstDump 那次
- * 的做法在本文件里给它们换名，而不是去改 c6c 既有符号。 */
+/* 替身与对齐宏只服务上面的 emitc include 与现役驱动，组尾全部还掉；
+ * 裸 tag typedef 不是宏，保留供同一 TU 的 public AST 后端使用。 */
 #undef Str
 #undef LXS
 #undef S            /* emitc.c6 两口径各自 define 过同文本宏，还掉免得串到别处 */

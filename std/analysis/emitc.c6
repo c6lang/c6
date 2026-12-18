@@ -28,10 +28,10 @@
  * - emitc_finish(self)：结束并补 NUL；返回总长度（不含 NUL）。缓冲放不下返回 -1
  *   且一个字节都不写；本次发射期间出现过未支持节点（nerr>0）返回 -2。
  * - emitc_errors(self)：返回累计未支持节点个数（NULL 返回 0）。
- * - emitc_set_locator(self, fn, ctx)：批次 N1 —— 挂「真原文件位置」反查回调
- *   （CLI 侧包 std.analysis.pp 的 pp_locate，见 examples/c6c99.c6）。挂上后
- *   em_todo 的出口坐标写成 `<path>:<line>:<col>`；拿不到映射退 `<path>:<line>:
- *   <col>(buf)`（pp 缓冲坐标，显式标注）；行号都没有写 `@ unknown`。
+ * - emitc_set_locator(self, fn, ctx)：挂真原文件位置反查回调；public c6c 的
+ *   stdemitc 驱动把 std.analysis.pp 的 pp_locate 包成回调注入。挂上后 em_todo
+ *   出口坐标写成 `<path>:<line>:<col>`；拿不到映射时显式标注 `(buf)`，
+ *   行号都没有则写 `@ unknown`。
  *
  * 设计：
  * - **两趟、失败不写半截**：`emitc_unit`/`emitc_program` 先在一份 `buf=0` 的副本上
@@ -135,9 +135,9 @@
  *
  * 本文件同时被两个世界吃：
  *
- *  1. **模块口径**（默认分支）：examples/{c6c99,stdub}.c6 靠 `import
- *     std.analysis.emitc;` 用它（c99cli / c99ext / `c6c/tests/c` 那 113 份语料的
- *     普查跑的就是这份）。
+ *  1. **模块口径**（默认分支）：独立 stdtest 模块自测直接 import 本文件；
+ *     public c6c 的 c99cli/c99ext/c99test 与 `c6c/tests/c` 那 113 份语料
+ *     走下面的宿主 C 单 TU 口径。
  *  2. **c6c 单 TU 口径**（`C6C_STD_C`）：c6c 的 stage0 是宿主 C 编译器（或
  *     tcc/c6）把 `src/c6c.c6` 一个 TU 直接编出来（cmake/C6CBuild.cmake:26-35），
  *     那一把不认 module / import / `char[:]` / test 块。`c6c/src/stdemitc.c6` 在
@@ -301,8 +301,8 @@ struct EmClean {
 /* 批次 N1-a：发射期「反查真原文件位置」的挂子。
  * emitc.c6 必须能作为独立模块单独编译链接（tests/regression.sh 的 stdtest 矩阵
  * 里 emitc 那行依赖只有 ast/mem/str，不含 pp），所以本模块**不**直接
- * import std.analysis.pp / 调 pp_locate；由调用方（examples/c6c99.c6）把
- * pp_locate 包成回调，经 emitc_set_locator 注入。
+ * import std.analysis.pp / 调 pp_locate；由 c6c/src/stdemitc.c6 的 public AST
+ * 驱动把 pp_locate 包成回调，经 emitc_set_locator 注入。
  * 约定：u = 当前所属 unit（em_owner_unit 口径，与符号改名同源）；line/col 是
  * 出错节点在 pp 展开缓冲里的坐标；反查成功返回 1 并填 *path/*oline/*ocol
  * （path 可为空串，em_todo 退化用当前 unit 路径），失败返回 0 ⇒ em_todo 打
@@ -1338,8 +1338,8 @@ static void em_collect_tuple(EmitC *self, AstType *t)
  * 扫描期（em_scan_type/em_scan_expr）只在真用到时记行，发射期按表序发一次；
  * 两趟都先走扫描，命中行在 preamble 之前定型，产物逐字节一致。
  *
- * 为什么还要「兜底声明」：CLI 把源文件里的 `#include` 原样重发在生成体
- * **之前**（examples/c6c99.c6 的 collect_includes，final = inc + body），那批
+ * 为什么还要「兜底声明」：public stdemitc 驱动把源文件里的 `#include` 原样
+ * 重发在生成体**之前**（std_em_collect_includes，final = inc + body），那批
  * 系统头已经把 features.h 跑完，我们后发的 feature 宏来不及影响它们。兜底
  * 声明在两种情况下都安全：C 允许重复的兼容函数原型；同名同类型的 typedef
  * 重定义 gcc/clang 在 `-std=c99 -pedantic` 下也不报（host_headers/strnlen
