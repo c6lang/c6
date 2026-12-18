@@ -14383,7 +14383,7 @@ test "二期：tuple/defer/err/f-string 降级与 runtime flags" {
     if (!strstr(out, "c6_try") || !strstr(out, " = f();")
         || !strstr(out, "c6_err_iserr()"))
         return err(5, "try 提升缺失");
-    if (!strstr(out, "c6_err_take()") || !strstr(out, "c6_catch_fallthrough()"))
+    if (!strstr(out, "c6_err_take()") || strstr(out, "c6_catch_fallthrough()"))
         return err(6, "catch 降级缺失");
     if (!strstr(out, "c6_fmt_begin()") || !strstr(out, "c6_fmt_int(")
         || !strstr(out, "\"3\""))
