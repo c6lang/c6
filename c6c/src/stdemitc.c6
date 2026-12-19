@@ -35,15 +35,16 @@ typedef double StdEmF64;
  * emitc.c6 从头到尾大量 `EmitC *self`、`EmitOpts opts`、`EmClean *c` 都靠这些名字。
  * 先 typedef 再定义结构体是标准 C，两套口径的字段布局与顺序一模一样（本批不许动
  * 任何字段顺序，产物体逐字节不变这条红线依赖它）。
- * 七个 struct tag 按源码出现序（EmitOpts 必须排在 EmitC 之前定义，因为 EmitC 里是
- * **按值**嵌的 EmitOpts）；七个 enum tag 只为「名字即类型名」这一条补齐，emitc.c6
- * 内部没有把它们当类型用。 */
+ * 八个 struct tag 按源码出现序（EmitOpts 必须排在 EmitC 之前定义，因为 EmitC 里是
+ * **按值**嵌的 EmitOpts；EmSpawn 同类）；七个 enum tag 只为「名字即类型名」这一条补齐，
+ * emitc.c6 内部没有把它们当类型用。 */
 typedef struct EmitOpts EmitOpts;
 typedef struct EmClean EmClean;
 typedef struct EmVis EmVis;
 typedef struct EmClosCap EmClosCap;
 typedef struct EmClosLit EmClosLit;
 typedef struct EmClosSig EmClosSig;
+typedef struct EmSpawn EmSpawn;
 typedef struct EmitC EmitC;
 typedef enum EmitCLimits EmitCLimits;
 typedef enum EmSymKind EmSymKind;
@@ -466,6 +467,36 @@ static char *std_em_collect_includes(const char *src, int len, int *out_len)
     buf[o] = 0;
     *out_len = o;
     return buf;
+}
+
+/* 按需可见性 feature 宏前缀：必须排在源文件重发的 #include 之前，否则
+ * glibc 的 features.h 已按默认 -std=c99 定型，pthread 读写锁/栅栏等类型
+ * 根本不会声明。位值同 emitc_feature_flags：1=POSIX、2=XOPEN、4=GNU。 */
+static int std_em_feat_write(char *buf, int flags)
+{
+    int o = 0;
+
+    if (!buf)
+        return 0;
+    if (flags & 1) {
+        const char *s = "#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n";
+        int n = (int)strlen(s);
+        memcpy(buf + o, s, (size_t)n);
+        o += n;
+    }
+    if (flags & 2) {
+        const char *s = "#ifndef _XOPEN_SOURCE\n#define _XOPEN_SOURCE 700\n#endif\n";
+        int n = (int)strlen(s);
+        memcpy(buf + o, s, (size_t)n);
+        o += n;
+    }
+    if (flags & 4) {
+        const char *s = "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n";
+        int n = (int)strlen(s);
+        memcpy(buf + o, s, (size_t)n);
+        o += n;
+    }
+    return o;
 }
 
 static int std_em_inc_find(StdEmIncSet *set, const char *name)
@@ -1157,27 +1188,77 @@ static int std_em_write_runtime(const char *root, int flags)
     char cp[STD_EM_PATH_CAP] = { 0 };
     EmitC e = { 0 };
     EmitOpts z = { 0 };
-    char buf[1 << 14] = { 0 };
+    char *buf = 0;
+    int cap = 0;
     int n = 0;
+    int got = 0;
 
     if (std_em_join_path(root, "c6rt.h", hp, (int)sizeof hp) != 0
         || std_em_join_path(root, "c6rt.c", cp, (int)sizeof cp) != 0)
         return -1;
-    emitc_open(&e, buf, (int)sizeof buf, z);
+    /* 两趟量长后按需堆分配：共享运行期随 GC/fstr/async/thread 持续变大，
+     * 固定小栈缓冲会截断 c6rt.c（写不出或写出半截产物）。量到多大就分多大，
+     * 既不爆栈也不留固定上限。 */
+    emitc_open(&e, 0, 0, z);
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_thread = (flags & 16) ? 1 : 0;
     n = emitc_runtime_header(&e);
-    if (n <= 0 || std_em_write(hp, buf, n) != 0)
+    if (n <= 0)
+        return -1;
+    cap = n + 1;
+    buf = (char *)malloc((size_t)cap);
+    if (!buf)
         return -1;
     memset(&e, 0, sizeof e);
-    emitc_open(&e, buf, (int)sizeof buf, z);
+    emitc_open(&e, buf, cap, z);
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
-    n = emitc_runtime_source(&e);
-    if (n <= 0 || std_em_write(cp, buf, n) != 0)
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_thread = (flags & 16) ? 1 : 0;
+    got = emitc_runtime_header(&e);
+    if (got != n || std_em_write(hp, buf, n) != 0) {
+        free(buf);
         return -1;
+    }
+    memset(&e, 0, sizeof e);
+    emitc_open(&e, 0, 0, z);
+    e.need_slice_rt = (flags & 1) ? 1 : 0;
+    e.need_err = (flags & 2) ? 1 : 0;
+    e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_thread = (flags & 16) ? 1 : 0;
+    n = emitc_runtime_source(&e);
+    if (n <= 0) {
+        free(buf);
+        return -1;
+    }
+    if (n + 1 > cap) {
+        char *nb = (char *)realloc(buf, (size_t)n + 1);
+
+        if (!nb) {
+            free(buf);
+            return -1;
+        }
+        buf = nb;
+        cap = n + 1;
+    }
+    memset(&e, 0, sizeof e);
+    emitc_open(&e, buf, cap, z);
+    e.need_slice_rt = (flags & 1) ? 1 : 0;
+    e.need_err = (flags & 2) ? 1 : 0;
+    e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_thread = (flags & 16) ? 1 : 0;
+    got = emitc_runtime_source(&e);
+    if (got != n || std_em_write(cp, buf, n) != 0) {
+        free(buf);
+        return -1;
+    }
+    free(buf);
     return 0;
 }
 
@@ -1539,6 +1620,9 @@ static int std_emitc_dump(int argc, char **argv, int at)
         int inclen = 0;
         char *final = 0;
         int finallen = 0;
+        char pre[256] = { 0 };
+        int prelen = 0;
+        int feat = 0;
 
         memset(&e, 0, sizeof e);
         emitc_open(&e, 0, 0, eo);
@@ -1578,6 +1662,8 @@ static int std_emitc_dump(int argc, char **argv, int at)
                             "（两趟长度不一致）\n");
             return 1;
         }
+        feat = emitc_feature_flags(&e);
+        prelen = std_em_feat_write(pre, feat);
         inc = (char *)malloc((size_t)std_em_imp_inc_cap(total_text) + 1);
         if (!inc) {
             free(body);
@@ -1625,18 +1711,20 @@ static int std_emitc_dump(int argc, char **argv, int at)
             }
             free(one);
         }
-        final = (char *)malloc((size_t)inclen + (size_t)need + 1);
+        final = (char *)malloc((size_t)prelen + (size_t)inclen + (size_t)need + 1);
         if (!final) {
             free(inc);
             free(body);
             fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
             return 1;
         }
+        if (prelen > 0)
+            memcpy(final, pre, (size_t)prelen);
         if (inclen > 0)
-            memcpy(final, inc, (size_t)inclen);
+            memcpy(final + prelen, inc, (size_t)inclen);
         if (need > 0)
-            memcpy(final + inclen, body, (size_t)need);
-        finallen = inclen + need;
+            memcpy(final + prelen + inclen, body, (size_t)need);
+        finallen = prelen + inclen + need;
         final[finallen] = 0;
         free(inc);
         free(body);
@@ -1665,6 +1753,9 @@ static int std_emitc_dump(int argc, char **argv, int at)
             char *body = 0;
             char *inc = 0;
             int inclen = 0;
+            char pre[256] = { 0 };
+            int prelen = 0;
+            int feat = 0;
 
             emitc_open(&e, 0, 0, eo);
             emitc_set_locator(&e, std_em_locate, 0);
@@ -1697,22 +1788,26 @@ static int std_emitc_dump(int argc, char **argv, int at)
                 free(body);
                 return 1;
             }
+            feat = emitc_feature_flags(&e);
+            prelen = std_em_feat_write(pre, feat);
             inc = std_em_collect_includes(it->text, it->text_len, &inclen);
             if (!inc) {
                 free(body);
                 return 1;
             }
-            it->out_data = (char *)malloc((size_t)inclen + (size_t)need + 1);
+            it->out_data = (char *)malloc((size_t)prelen + (size_t)inclen + (size_t)need + 1);
             if (!it->out_data) {
                 free(inc);
                 free(body);
                 return 1;
             }
+            if (prelen > 0)
+                memcpy(it->out_data, pre, (size_t)prelen);
             if (inclen > 0)
-                memcpy(it->out_data, inc, (size_t)inclen);
+                memcpy(it->out_data + prelen, inc, (size_t)inclen);
             if (need > 0)
-                memcpy(it->out_data + inclen, body, (size_t)need);
-            it->out_len = inclen + need;
+                memcpy(it->out_data + prelen + inclen, body, (size_t)need);
+            it->out_len = prelen + inclen + need;
             it->out_data[it->out_len] = 0;
             free(inc);
             free(body);
