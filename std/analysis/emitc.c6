@@ -366,6 +366,10 @@ struct EmitC {
      * 重定义。 */
     AstDecl *td_early[EMITC_MAX_NAMES];
     int n_td_early;
+    /* 顶层具名枚举 decl（同枚举符跨枚举重名时改成 `<tag>__<item>`） */
+    AstDecl *en_decl[EMITC_MAX_NAMES];
+    AstUnit *en_unit[EMITC_MAX_NAMES];
+    int n_en;
     /* 扫描期：每个函数体（AD_FUNC / AE_FN_LIT 的 body）覆盖的 bd_name 区间，
      * 局部聚合定义只在本体内真有裸名用时才补块作用域 typedef（避免
      * -Wunused-local-typedefs）。 */
@@ -577,7 +581,8 @@ static void em_proto_decl(EmitC *self, AstDecl *d);
 static void em_test_runner(EmitC *self);
 static void em_import_iface_reg(EmitC *self);
 static int em_tag_needs_typedef(EmitC *self, Str name);
-static void em_inline_items(EmitC *self, AstEnumItem *it);
+static u32 em_enum_err_base(EmitC *self, AstDecl *d);
+static void em_inline_items(EmitC *self, AstEnumItem *it, u32 ebase, AstDecl *owner);
 static void em_import_typedefs(EmitC *self);
 static void em_import_protos(EmitC *self);
 static void em_def_name(EmitC *self, Str name);
@@ -886,12 +891,37 @@ static int em_is_c_keyword(Str name)
     return 0;
 }
 
+/* 批次 C1：libtcc1 旧错误槽接口名（tests/err.c6 / try.c6 等源码直接声明并调用）
+ * 映射到本发射器自己的 c6_err_* inline helper。只列这张显式名单；其它
+ * `c6_`/`__c6_`/`__tcc_` 名字仍按原名加 c6u_ 前缀，行为不变。 */
+static const char *em_err_alias(Str name)
+{
+    if (em_str_is(name, "__tcc_err_flag_get"))
+        return "c6_err_flag_get";
+    if (em_str_is(name, "__tcc_err_id_get"))
+        return "c6_err_id_get";
+    if (em_str_is(name, "__tcc_err_msg_get"))
+        return "c6_err_msg_get";
+    if (em_str_is(name, "__tcc_err_clear"))
+        return "c6_err_clear";
+    if (em_str_is(name, "__tcc_err_set"))
+        return "c6_err_set";
+    return 0;
+}
+
 static void em_ident(EmitC *self, Str name)
 {
+    const char *al = 0;
+
     if (!self)
         return;
     if (name.s.len <= 0 || !name.s.data) {
         em_ch(self, '_');
+        return;
+    }
+    al = em_err_alias(name);
+    if (al) {
+        em_str(self, al);
         return;
     }
     if (em_str_has_prefix(name, "c6_") || em_str_has_prefix(name, "__c6_")
@@ -1953,6 +1983,8 @@ static Str em_recv_struct(AstType *t, int *is_ptr)
 
 /* 表达式求值为切片时返回元素类型；否则 0。识别：切片变量、返回切片的函数调用、
  * 切片变量的 .data 不是切片（返回 0，交给成员访问原样发）。 */
+static AstType *em_expr_type(EmitC *self, AstExpr *e);
+
 static AstType *em_slice_elem(EmitC *self, AstExpr *e)
 {
     AstType *t = 0;
@@ -1966,6 +1998,8 @@ static AstType *em_slice_elem(EmitC *self, AstExpr *e)
     } else {
         t = e->type;
     }
+    if (!t)
+        t = em_expr_type(self, e);
     if (t && t->kind == AT_SLICE)
         return t->elem;
     return 0;
@@ -2137,12 +2171,17 @@ static int em_is_top_func_name(EmitC *self, Str name)
     return 0;
 }
 
+static AstType *em_stmt_expr_type(EmitC *self, AstExpr *e);
+static AstType *em_type_real(EmitC *self, AstType *t);
+
 static AstType *em_expr_type(EmitC *self, AstExpr *e)
 {
     AstType *t = 0;
 
     if (!self || !e)
         return 0;
+    if (e->kind == AE_STMT_EXPR)
+        return em_stmt_expr_type(self, e);
     if (e->kind == AE_CAST || e->kind == AE_COMPOUND_LIT)
         return e->type;
     if (e->kind == AE_BINARY) {
@@ -2173,8 +2212,12 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
     }
     if (e->kind == AE_TUPLE_LIT)
         return e->type;
-    if (e->kind == AE_IDENT)
-        return em_name_lookup(self, e->name);
+    if (e->kind == AE_IDENT) {
+        t = em_name_lookup(self, e->name);
+        if (t && t->kind == AT_TYPEOF)
+            t = em_type_real(self, t);
+        return t;
+    }
     if (e->kind == AE_MEMBER) {
         int is_ptr = 0;
 
@@ -2279,6 +2322,22 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
     }
     if (e->kind == AE_TRY || e->kind == AE_CATCH)
         return em_expr_type(self, e->a);
+    return 0;
+}
+
+/* `({ ...; expr; })` 的值类型 = 体内最后一条表达式语句的类型。 */
+static AstType *em_stmt_expr_type(EmitC *self, AstExpr *e)
+{
+    AstStmt *st = 0;
+    AstStmt *last = 0;
+
+    if (!self || !e || !e->body)
+        return 0;
+    st = e->body->kind == AS_BLOCK ? e->body->body : e->body;
+    for (; st; st = st->next)
+        last = st;
+    if (last && last->kind == AS_EXPR && last->expr)
+        return em_expr_type(self, last->expr);
     return 0;
 }
 
@@ -3087,10 +3146,6 @@ static int em_method_for(EmitC *self, Str fname, Str rstruct, Str *out)
     int i = 0;
 
     if (rstruct.s.len <= 0 || fname.s.len <= 0)
-        return 0;
-    if (!em_name_in(self->meth, self->n_meth, fname))
-        return 0;
-    if (em_name_in(self->plain, self->n_plain, fname))
         return 0;
     for (i = 0; i < self->n_fr; i++) {
         if (em_str_eq(self->fr_name[i], fname)
@@ -4439,6 +4494,23 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     for (d = u->decls; d; d = d->next)
         em_gen_tmpl_add(self, d);
     for (d = u->decls; d; d = d->next) {
+        int seen = 0;
+        int ei = 0;
+
+        if (d->kind != AD_ENUM || d->name.s.len <= 0 || !d->items)
+            continue;
+        for (ei = 0; ei < self->n_en; ei++)
+            if (self->en_decl[ei] == d) {
+                seen = 1;
+                break;
+            }
+        if (!seen && self->n_en < EMITC_MAX_NAMES) {
+            self->en_decl[self->n_en] = d;
+            self->en_unit[self->n_en] = u;
+            self->n_en++;
+        }
+    }
+    for (d = u->decls; d; d = d->next) {
         if (d->kind == AD_FUNC)
             em_func_reg(self, d);
         else if (d->kind == AD_VAR) {
@@ -5488,7 +5560,7 @@ static void em_import_typedefs(EmitC *self)
                 em_str(self, "enum ");
                 if (d->name.s.len > 0)
                     em_def_tag(self, d->name);
-                em_inline_items(self, d->items);
+                em_inline_items(self, d->items, em_enum_err_base(self, d), d);
                 em_str(self, ";\n");
                 em_enum_typedef_after(self, d);
                 /* 匿名/具名 enum 的裸用同名也一样补别名 */
@@ -5921,6 +5993,8 @@ static void em_closure_wrap_expr(EmitC *self, AstType *dst, AstExpr *src,
     em_str(self, " })");
 }
 
+static void em_init_list(EmitC *self, AstExpr *args);
+
 static void em_return_value(EmitC *self, AstType *ret, AstExpr *e)
 {
     AstDecl *ifc = 0;
@@ -5952,6 +6026,19 @@ static void em_return_value(EmitC *self, AstType *ret, AstExpr *e)
             return;
         if (ret->kind == AT_TUPLE && e->kind == AE_INIT_LIST) {
             em_tuple_compound(self, ret, e->args, e->line, e->col);
+            return;
+        }
+        /* 聚合返回 `return {a, b};` 不是合法 C：发成带类型的复合字面量
+         * `(struct S){ a, b }`（tests/tuple_error.c6 的 struct Point）。 */
+        if (e->kind == AE_INIT_LIST
+            && (ret->kind == AT_STRUCT || ret->kind == AT_UNION
+                || (ret->kind == AT_NAMED
+                    && (ret->tag_kind == AST_TAG_STRUCT
+                        || ret->tag_kind == AST_TAG_UNION)))) {
+            em_ch(self, '(');
+            em_type_decl(self, ret, em_empty());
+            em_ch(self, ')');
+            em_init_list(self, e->args);
             return;
         }
     }
@@ -6077,9 +6164,103 @@ static void em_inline_fields(EmitC *self, AstField *f)
     em_ch(self, '}');
 }
 
-static void em_inline_items(EmitC *self, AstEnumItem *it)
+/* 模块 `enum Error` 的错误码号段基址：与 tcc 前端 mod.c6 同一条公式
+ *   id = (area << 27) | (slot << 12) | code
+ * 应用模块 area=0，slot=1+fnv1a32(模块名)%0x5FFF；std 模块 area=1，
+ * std.core.err 固定 0x6000，其它 std 模块散列到 0x6001..0x60FF。
+ * 0 始终是「没有错误」，不参与加基址（与 parse_tmpl.c6 一致）。 */
+static u32 em_mod_fnv1a(Str mod)
+{
+    u32 h = 2166136261u;
+    int i = 0;
+
+    for (i = 0; i < mod.s.len && mod.s.data; i++) {
+        h ^= (u32)(unsigned char)mod.s.data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int em_mod_is_std(Str mod)
+{
+    return mod.s.len >= 4 && mod.s.data && mod.s.data[0] == 's'
+        && mod.s.data[1] == 't' && mod.s.data[2] == 'd' && mod.s.data[3] == '.';
+}
+
+static u32 em_mod_err_base(Str mod)
+{
+    u32 area = 0;
+    u32 slot = 0;
+
+    if (!mod.s.data || mod.s.len <= 0)
+        return 0;
+    if (em_mod_is_std(mod)) {
+        area = 1;
+        if (em_str_is(mod, "std.core.err"))
+            slot = 0x6000u;
+        else
+            slot = 0x6001u + (em_mod_fnv1a(mod) % 0xFFu);
+    } else {
+        slot = 1u + (em_mod_fnv1a(mod) % 0x5FFFu);
+    }
+    return (area << 27) | (slot << 12);
+}
+
+static u32 em_enum_err_base(EmitC *self, AstDecl *d)
+{
+    AstUnit *u = 0;
+
+    if (!self || !d || d->kind != AD_ENUM || d->name.s.len != 5
+        || !em_str_is(d->name, "Error"))
+        return 0;
+    u = em_owner_unit(self);
+    if (!u || u->module.s.len <= 0)
+        return 0;
+    return em_mod_err_base(u->module);
+}
+
+/* 顶层枚举符名是否和同模块命名空间里的别的枚举冲突（至少两个枚举 decl
+ * 都有同名成员）。不同模块有各自前缀，不算冲突；块作用域枚举不进表。 */
+static int em_enum_name_dup(EmitC *self, AstDecl *owner, Str name)
+{
+    int i = 0;
+    int hit = 0;
+    int oi = -1;
+    AstUnit *ou = 0;
+    AstEnumItem *it = 0;
+
+    if (!self || !owner || name.s.len <= 0)
+        return 0;
+    for (i = 0; i < self->n_en; i++)
+        if (self->en_decl[i] == owner) {
+            oi = i;
+            break;
+        }
+    if (oi < 0)
+        return 0;
+    ou = self->en_unit[oi];
+    for (i = 0; i < self->n_en; i++) {
+        Str ma = ou ? ou->module : em_empty();
+        Str mb = self->en_unit[i] ? self->en_unit[i]->module : em_empty();
+
+        if (!em_str_eq(ma, mb))
+            continue;
+        for (it = self->en_decl[i]->items; it; it = it->next)
+            if (em_str_eq(it->name, name)) {
+                hit++;
+                break;
+            }
+        if (hit > 1)
+            return 1;
+    }
+    return 0;
+}
+
+static void em_inline_items(EmitC *self, AstEnumItem *it, u32 ebase, AstDecl *owner)
 {
     int first = 1;
+    i64 prev = 0;
+    int have_prev = 0;
 
     em_str(self, " {\n");
     self->indent++;
@@ -6088,8 +6269,46 @@ static void em_inline_items(EmitC *self, AstEnumItem *it)
             em_str(self, ",\n");
         first = 0;
         em_indent(self);
-        em_def_tag(self, it->name);
-        if (it->value) {
+        if (owner && owner->name.s.len > 0
+            && em_enum_name_dup(self, owner, it->name)) {
+            Str dn = em_pool_join(self, owner->name, S("__"), it->name);
+
+            if (self->pfx_tag && !self->in_function)
+                em_def_sym(self, dn);
+            else
+                em_ident(self, dn);
+        } else {
+            em_def_tag(self, it->name);
+        }
+        if (ebase) {
+            /* 每个成员都显式发带号段的值（隐式递增也要自己算：C 的 enum
+             * 自动 +1 会把 0 的下一个发成 1 而不是 base|1）。 */
+            i64 v = 0;
+            int folded = 0;
+
+            if (it->value) {
+                folded = em_cexpr_val(self, it->value, &v);
+            } else {
+                v = have_prev ? prev + 1 : 0;
+                folded = 1;
+            }
+            if (folded) {
+                i64 enc = v ? (v | (i64)ebase) : 0;
+
+                em_str(self, " = ");
+                em_i64(self, enc);
+                prev = v;
+                have_prev = 1;
+            } else if (it->value) {
+                em_str(self, " = (");
+                em_ice_expr(self, it->value);
+                em_str(self, " ? (");
+                em_ice_expr(self, it->value);
+                em_str(self, " | ");
+                em_i64(self, (i64)ebase);
+                em_str(self, ") : 0)");
+            }
+        } else if (it->value) {
             em_str(self, " = ");
             em_ice_expr(self, it->value);      /* 枚举值是 ICE */
         }
@@ -6241,7 +6460,7 @@ static void em_record_type(EmitC *self, AstType *t)
     }
     if (t->kind == AT_ENUM) {
         if (t->items)
-            em_inline_items(self, t->items);
+            em_inline_items(self, t->items, 0, 0);
         else
             /* 空 enum 在 C99 里不成立（`enum {}` 是语法错误）：补一个
                不用的枚举符，对象仍是 4 字节整型。 */
@@ -7846,7 +8065,29 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
     case AE_MEMBER:
         /* C 枚举常量没有 `E.ITEM` 语法；保留限定语义只用于类型推断。 */
         if (em_enum_qual_member(self, e)) {
-            em_ref_sym(self, e->name, 1 << EM_SYM_ITEM);
+            AstDecl *ed = em_struct_find(self, e->a->name);
+
+            if (ed && ed->kind == AD_ENUM && ed->name.s.len > 0
+                && em_enum_name_dup(self, ed, e->name)) {
+                Str dn = em_pool_join(self, ed->name, S("__"), e->name);
+                int si = em_sym_find(self, ed->name, 1 << EM_SYM_TAG);
+
+                if (si >= 0 && em_sym_external(ed)) {
+                    Str cn = em_pool_name(self,
+                        self->su_owner[si] ? self->su_owner[si]->module : em_empty(),
+                        dn);
+
+                    if (self->pool_of) {
+                        em_todo(self, "module symbol name pool", 0, 0);
+                        return;
+                    }
+                    em_ident(self, cn);
+                } else {
+                    em_ident(self, dn);
+                }
+            } else {
+                em_ref_sym(self, e->name, 1 << EM_SYM_ITEM);
+            }
             return;
         }
         /* `tu.module.origin.x` 这类模块限定链先整体解析（尾巴是字段，原样发） */
@@ -8548,10 +8789,18 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         }
         em_tuple_compound(self, e->type, e->args, e->line, e->col);
         return;
-    case AE_STMT_EXPR:
-        em_todo(self, "AE_STMT_EXPR", e->line, e->col);
+    case AE_STMT_EXPR: {
+        int ti = em_try_find(self, e);
+
+        if (ti >= 0 && self->try_temp[ti] >= 0) {
+            em_str(self, "c6_try");
+            em_i64(self, self->try_temp[ti]);
+            return;
+        }
+        em_todo(self, "AE_STMT_EXPR (unsupported position)", e->line, e->col);
         em_str(self, " 0");
         return;
+    }
     default:
         em_todo(self, ast_expr_kind_name(e->kind), e->line, e->col);
         em_str(self, " 0");
@@ -9270,7 +9519,7 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
             em_esc_str(self, d->init->text);
             em_str(self, "\", sizeof(\"");
             em_esc_str(self, d->init->text);
-            em_str(self, "\") - 1 }");
+            em_str(self, "\") }");
         } else if (el) {
             em_collect_slice(self, d->type->elem);
             em_str(self, " = { ");
@@ -9445,8 +9694,14 @@ static void em_ref_method_name(EmitC *self, Str sname, Str mname)
         em_ident(self, cn);
         return;
     }
-    /* 表里没有（块作用域结构体、static 方法等）：按原口径拼 `<结构>_<名>`，
-     * 只在结构体本身是本 unit 顶层符号时补模块前缀，保持与定义点一致 */
+    /* 表里没有（块作用域结构体、static 方法等）：普通调用过的名字不 mangle，
+     * 退回短名；纯方法调用才按原口径拼 `<结构>_<名>`，只在结构体本身是本 unit
+     * 顶层符号时补模块前缀，保持与定义点一致 */
+    if (!em_name_in(self->meth, self->n_meth, mname)
+        || em_name_in(self->plain, self->n_plain, mname)) {
+        em_ident(self, mname);
+        return;
+    }
     {
         int si = em_sym_find(self, sname, (1 << EM_SYM_TAG) | (1 << EM_SYM_TDEF)
                                             | (1 << EM_SYM_IFACE));
@@ -9829,7 +10084,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
         em_str(self, "enum ");
         if (d->name.s.len > 0)
             em_def_tag(self, d->name);
-        em_inline_items(self, d->items);
+        em_inline_items(self, d->items, em_enum_err_base(self, d), d);
         em_str(self, ";\n");
         em_pfx_leave(self, pfx_keep);
         em_enum_typedef_after(self, d);
@@ -9917,7 +10172,7 @@ static void em_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
             em_str(self, "enum ");
             if (d->name.s.len > 0)
                 em_ident(self, d->name);
-            em_inline_items(self, d->items);
+            em_inline_items(self, d->items, em_enum_err_base(self, d), d);
             em_str(self, ";\n");
             if (d->name.s.len > 0 && em_tag_needs_typedef(self, d->name)
                 && em_body_bare_demand(self, d->name))
@@ -9940,7 +10195,7 @@ static int em_has_try(AstExpr *e)
 
     if (!e)
         return 0;
-    if (e->kind == AE_TRY || e->kind == AE_CATCH)
+    if (e->kind == AE_TRY || e->kind == AE_CATCH || e->kind == AE_STMT_EXPR)
         return 1;
     if (em_has_try(e->a) || em_has_try(e->b) || em_has_try(e->c))
         return 1;
@@ -10087,6 +10342,59 @@ static void em_hoist_catch_node(EmitC *self, AstExpr *e)
     em_str(self, "}\n");
 }
 
+/* 语句表达式（GCC 扩展）在 C99 严格口径下不能发 `({ ... })`：把体降级成
+ * 当前语句前的普通块，最后一个表达式赋给临时量，原位置只留临时量名。 */
+static void em_hoist_stmt_expr_node(EmitC *self, AstExpr *e)
+{
+    AstType *t = em_stmt_expr_type(self, e);
+    AstStmt *st = 0;
+    AstStmt *last = 0;
+    int temp = 0;
+
+    if (!self || !e)
+        return;
+    if (!t || t->kind == AT_VOID) {
+        em_indent(self);
+        em_todo(self, "AE_STMT_EXPR (no value type)", e->line, e->col);
+        em_str(self, ";\n");
+        em_try_store(self, e, -1);
+        return;
+    }
+    temp = self->seq++;
+    em_indent(self);
+    em_type_decl(self, t, em_empty());
+    em_str(self, " c6_try");
+    em_i64(self, temp);
+    em_str(self, " = 0;\n");
+    em_try_store(self, e, temp);
+    em_indent(self);
+    em_str(self, "{\n");
+    self->indent++;
+    em_push_scope(self);
+    st = e->body ? (e->body->kind == AS_BLOCK ? e->body->body : e->body) : 0;
+    for (; st; st = st->next)
+        last = st;
+    st = e->body ? (e->body->kind == AS_BLOCK ? e->body->body : e->body) : 0;
+    for (; st; st = st->next) {
+        if (st == last && st->kind == AS_EXPR && st->expr) {
+            em_indent(self);
+            em_str(self, "c6_try");
+            em_i64(self, temp);
+            em_str(self, " = ");
+            em_expr(self, st->expr);
+            em_str(self, ";\n");
+        } else {
+            self->stmt_direct = 1;
+            em_stmt(self, st);
+            self->stmt_direct = 0;
+        }
+    }
+    em_pop_scope(self);
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+}
+
 static void em_hoist_walk(EmitC *self, AstExpr *e)
 {
     AstExpr *a = 0;
@@ -10095,6 +10403,10 @@ static void em_hoist_walk(EmitC *self, AstExpr *e)
 
     if (!e)
         return;
+    if (e->kind == AE_STMT_EXPR) {
+        em_hoist_stmt_expr_node(self, e);
+        return;
+    }
     if (e->kind == AE_TRY) {
         em_hoist_try_node(self, e);
         return;
@@ -11381,9 +11693,12 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_indent(self);
         em_ident(self, s->name);
         em_str(self, ":\n");
-        if (s->body)
+        if (s->body) {
+            /* 标号不改变块归属：它包装的语句仍是本块的直接子语句
+             * （`again: defer ...;` 的 defer 必须能登记进当前作用域）。 */
+            self->stmt_direct = is_direct;
             em_stmt(self, s->body);
-        else {
+        } else {
             em_indent(self);
             em_str(self, ";\n");
         }
@@ -11514,21 +11829,57 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             em_str(self, ";\n");
             return;
         }
-        em_indent(self);
-        em_str(self, "for (");
-        em_type_decl(self, bd->type, bd->name);
-        em_str(self, " = ");
-        em_expr(self, s->expr);
-        em_str(self, "; ");
-        em_ident(self, bd->name);
-        em_str(self, " < ");
-        em_expr(self, s->expr2);
-        em_str(self, "; ");
-        em_ident(self, bd->name);
-        em_str(self, "++)");
-        em_stmt_body(self, s->body);
-        self->flow_dead = 0;   /* 批次 F-0b（止血③）：循环出口流是活的 */
-        return;
+        /* 批次 C1：绑定是每轮的副本，循环计数器住隐藏槽里——`foreach
+         * (size_t i = 0:3) { i = 99; }` 写绑定不能改变迭代次数（同数组
+         * foreach 的隐藏下标口径）。 */
+        {
+            int k = self->seq++;
+
+            self->need_foreach = 1;
+            em_indent(self);
+            em_str(self, "{\n");
+            self->indent++;
+            em_indent(self);
+            em_type_decl(self, bd->type, em_empty());
+            em_str(self, " c6fe");
+            em_i64(self, k);
+            em_str(self, " = ");
+            em_expr(self, s->expr);
+            em_str(self, ";\n");
+            em_indent(self);
+            em_str(self, "for (; c6fe");
+            em_i64(self, k);
+            em_str(self, " < ");
+            em_expr(self, s->expr2);
+            em_str(self, "; c6fe");
+            em_i64(self, k);
+            em_str(self, "++) {\n");
+            self->indent++;
+            if (!em_str_is(bd->name, "_")) {
+                em_indent(self);
+                em_type_decl(self, bd->type, bd->name);
+                em_str(self, " = c6fe");
+                em_i64(self, k);
+                em_str(self, ";\n");
+                em_name_add(self, bd->name, bd->type);
+            }
+            if (self->n_loop < EMITC_MAX_SCOPES)
+                self->loop_mark[self->n_loop++] = self->n_sc;
+            em_push_break_barrier(self);
+            if (s->body)
+                em_stmt(self, s->body);
+            em_pop_break_barrier(self);
+            if (self->n_loop > 0)
+                self->n_loop--;
+            self->indent--;
+            em_indent(self);
+            em_str(self, "}\n");
+            self->indent--;
+            em_indent(self);
+            em_str(self, "}\n");
+            self->flow_dead = 0;   /* 批次 F-0b（止血③）：循环出口流是活的 */
+            return;
+        }
     case AS_TRY:
         em_try_stmt(self, s);
         self->flow_dead = 0;   /* 批次 F-0b（止血③）：try/catch 出口流汇合、保守当活 */
@@ -11626,6 +11977,7 @@ static void em_rt_err_impl(EmitC *self, int inl)
     em_str(self, "static __thread int c6_err_id;\n");
     em_str(self, "static __thread const char *c6_err_msg;\n");
     em_str(self, "static __thread char c6_err_buf[256];\n");
+    em_str(self, "/* [rt-alias:err] */\n");
     em_rt_pub(self, inl);
     em_str(self, "void c6_err_set(int id, const char *msg)\n{\n");
     em_str(self, "    size_t i = 0;\n");
@@ -11641,9 +11993,17 @@ static void em_rt_err_impl(EmitC *self, int inl)
     em_str(self, "    c6_err_msg = c6_err_buf;\n}\n");
     em_rt_pub(self, inl);
     em_str(self, "int c6_err_iserr(void)\n{\n    return c6_err_flag;\n}\n");
+    em_str(self, "/* [rt-alias:err] */\n");
     em_rt_pub(self, inl);
     em_str(self, "void c6_err_clear(void)\n{\n");
     em_str(self, "    c6_err_flag = 0;\n    c6_err_id = 0;\n    c6_err_msg = 0;\n}\n");
+    em_str(self, "/* [rt-alias:err] */\n");
+    em_rt_pub(self, inl);
+    em_str(self, "int c6_err_flag_get(void)\n{\n    return c6_err_flag;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "int c6_err_id_get(void)\n{\n    return c6_err_id;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "const char *c6_err_msg_get(void)\n{\n    return c6_err_msg;\n}\n");
     em_rt_pub(self, inl);
     em_str(self, "struct c6_err_info c6_err_take(void)\n{\n");
     em_str(self, "    struct c6_err_info e;\n");
@@ -11742,6 +12102,9 @@ static void em_rt_fstr_impl(EmitC *self, int inl)
     em_rt_pub(self, inl);
     em_str(self, "void c6_fmt_slice(const char *s, size_t n, const char *spec)\n{\n");
     em_str(self, "    if (!s) { s = \"\"; n = 0; }\n");
+    /* 字符串字面量切片的长度含结尾 NUL（与 native 一致），格式化时
+     * 不得把这个终结符当正文写出去。 */
+    em_str(self, "    if (n > 0 && s[n - 1] == 0) n--;\n");
     em_str(self, "    c6_fmt_str_spec(s, n, spec);\n}\n");
     em_rt_int(self, inl);
     em_str(self, "void c6_fmt_bin(unsigned long long v, struct c6_fspec *f)\n{\n");
@@ -11898,9 +12261,13 @@ static void em_rt_header(EmitC *self)
     em_str(self, "#ifndef C6RT_H\n#define C6RT_H\n");
     em_str(self, "#include <stddef.h>\n\n");
     if (er) {
+        em_str(self, "/* [rt-alias:err] */\n");
         em_str(self, "struct c6_err_info { int id; const char *msg; };\n");
         em_str(self, "void c6_err_set(int id, const char *msg);\n");
         em_str(self, "int c6_err_iserr(void);\n");
+        em_str(self, "int c6_err_flag_get(void);\n");
+        em_str(self, "int c6_err_id_get(void);\n");
+        em_str(self, "const char *c6_err_msg_get(void);\n");
         em_str(self, "void c6_err_clear(void);\n");
         em_str(self, "struct c6_err_info c6_err_take(void);\n");
         em_str(self, "struct c6_err_info c6_err_peek(void);\n");
@@ -12213,7 +12580,7 @@ static void em_type_def_decl(EmitC *self, AstDecl *d)
         em_str(self, "enum ");
         if (d->name.s.len > 0)
             em_def_tag(self, d->name);
-        em_inline_items(self, d->items);
+        em_inline_items(self, d->items, em_enum_err_base(self, d), d);
         em_str(self, ";\n");
         em_pfx_leave(self, pfx_keep);
         em_enum_typedef_after(self, d);
@@ -12962,8 +13329,22 @@ static int em_type_dup_program(AstProgram *p, AstUnit *cu, AstDecl *cd)
         for (d = u->decls; d; d = d->next) {
             if (u == cu && d == cd)
                 return 0;
-            if (d->kind == cd->kind && em_str_eq(d->name, cd->name))
+            if (d->kind != cd->kind || !em_str_eq(d->name, cd->name))
+                continue;
+            /* 合并模式下的去重只在「落地 C 名相同」时成立：模块前缀不同的
+             * 两个 enum Error（tu.err_ids vs std.core.err）各发各的
+             * `tu__err_ids__Error` / `std__core__err__Error`，按短名去重会把
+             * 后一个整段吞掉（tests/err_ids.c6 的 std.core.err 枚举缺定义）。
+             * 无模块/同模块的重复定义（如跨 TU 各自写的裸 struct Vec）仍去重。 */
+            if (u->module.s.len == 0 && cu->module.s.len == 0)
                 return 1;
+            if (u->module.s.len > 0 && cu->module.s.len > 0
+                && em_str_eq(u->module, cu->module))
+                return 1;
+            if (u->module.s.len > 0 && cu->module.s.len > 0
+                && !em_str_eq(u->module, cu->module))
+                continue;
+            /* 一边有模块一边没有：前缀不同（有前缀 vs 裸名），不算重复 */
         }
     }
     return 0;
