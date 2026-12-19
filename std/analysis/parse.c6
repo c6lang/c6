@@ -5889,6 +5889,84 @@ static AstExpr *ps_fstring_subexpr(Parser *self, Str txt, int line, int col)
     return e;
 }
 
+/* f-string 词法 token 保留源码转义写法（\"、\\、\n、\xHH、\NNN）。
+ * 解析插值与嵌套 f"..." 前先按 C 字符串转义解一层：外层 `\"` 变 `"`，
+ * 内层 f-string 才能作为子表达式重新词法化；文本片段仍是字面字节，由
+ * 发射层重新规范转义。 */
+static Str ps_fstr_unescape(Parser *self, Str raw)
+{
+    char *ub = 0;
+    int i = 0;
+    int j = 0;
+    int n = raw.s.len;
+
+    if (!raw.s.data || n <= 0)
+        return raw;
+    ub = (char *)ps_palloc(self->prog, n + 1);
+    if (!ub)
+        return raw;
+    while (i < n) {
+        int c = (unsigned char)raw.s.data[i++];
+        int v = 0;
+        int cnt = 0;
+
+        if (c == '\\' && i < n) {
+            int d = (unsigned char)raw.s.data[i++];
+
+            if (d == 'n')
+                c = 10;
+            else if (d == 'r')
+                c = 13;
+            else if (d == 't')
+                c = 9;
+            else if (d == 'a')
+                c = 7;
+            else if (d == 'b')
+                c = 8;
+            else if (d == 'f')
+                c = 12;
+            else if (d == 'v')
+                c = 11;
+            else if (d == '\\' || d == '"' || d == '\'' || d == '?')
+                c = d;
+            else if (d == 'x') {
+                while (i < n) {
+                    int h = (unsigned char)raw.s.data[i];
+                    int dv = -1;
+
+                    if (h >= '0' && h <= '9')
+                        dv = h - '0';
+                    else if (h >= 'a' && h <= 'f')
+                        dv = h - 'a' + 10;
+                    else if (h >= 'A' && h <= 'F')
+                        dv = h - 'A' + 10;
+                    if (dv < 0)
+                        break;
+                    v = v * 16 + dv;
+                    cnt++;
+                    i++;
+                }
+                c = cnt ? (v & 255) : 'x';
+            } else if (d >= '0' && d <= '7') {
+                v = d - '0';
+                cnt = 1;
+                while (cnt < 3 && i < n
+                       && raw.s.data[i] >= '0' && raw.s.data[i] <= '7') {
+                    v = v * 8 + (raw.s.data[i] - '0');
+                    cnt++;
+                    i++;
+                }
+                c = v & 255;
+            } else {
+                c = d;
+            }
+        }
+        ub[j++] = (char)c;
+    }
+    ub[j] = 0;
+    return (Str){ LXS(ub, j) };
+}
+
 static AstExpr *ps_fstring(Parser *self, Str tok, int l, int c, int start)
 {
     Str body = ps_empty();
@@ -5900,6 +5978,7 @@ static AstExpr *ps_fstring(Parser *self, Str tok, int l, int c, int start)
     if (tok.s.len < 3)
         return e_unknown(&self->b);
     body.s = LXS(tok.s.data + 2, tok.s.len - 3);
+    body = ps_fstr_unescape(self, body);
     while (i < body.s.len) {
         if (body.s.data[i] == '{') {
             int j = 0;
