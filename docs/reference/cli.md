@@ -242,8 +242,8 @@ CMake 安装与 `c6c install` 给出同一套落点：
 | `cmake --build build --target test-all` | `selftest` + `test` + `c6selfcheck` + 标准库 + freestanding/裸机（等价于 `ctest --test-dir build -L core -j N`） |
 | `cmake --build build --target check-all` | **提交/发布前跑这一条**：全部回归门禁用例（等价于 `ctest --test-dir build -L regression -LE aux -j N`）；每用例独占 `build/tests/<用例>/`，整组并发，fstest / tests2 / source-tree 三组用 `RESOURCE_LOCK` 互斥。`-DC6_CHECK_JOBS=1` 则整轮串行 |
 | `cmake --build build --target check-aux` | 单独跑 4 个 `aux` 用例（`check-tcc` / `ubcheck` / `safegate` / `bench-async`）；`bench-async` 需要 g++/rustc/go |
-| `cmake --build build --target fast` | **c6c 替换 c6 的快速门禁**（≈40 s）：`lint` + `unit`/`irtest`/`hello`/`ctest-c6c` + `runflag`/`testflag`/`pmtest` + `objcheck`/`ldcheck`/`dyncheck`/`sharedcheck`/`printfcheck`/`esccheck`/`tmplcheck`/`bcheck`/`dbgcheck`/`asmcheck`/`a64check`/`archcheck`/`embedcheck`/`pkgcheck` + 外部语料 `c99suite`（c-testsuite 150 条）+ 上游 `tests1-check`/`tests2-check` + `llvmtest`。就是 CMake target `fast` 本身，不走 ctest |
-| `cmake --build build --target check-all-c6c` | **c6c 替换 c6 的全量门禁**（≈4 min）：`check-all-c6c` 覆盖的全量验收（自举 fixpoint / 三后端 / std 381 / tests / 诊断 / c99suite / `build-tcc` 编出 tcc 跑上游 tests2 + 第三代 selfhost）再加 `tests1-check`、`tests2-check` 两条上游闸门 |
+| `cmake --build build --target fast` | **c6c 替换 c6 的快速门禁**（本机实测 118 s ≈2 min）：`lint` + `unitcheck`/`hello`/`ctest-c6c` + `runflag`/`testflag`/`outflag`/`pmtest`/`stage1check` + `objcheck`/`ldcheck`/`dyncheck`/`sharedcheck`/`sousecheck`/`printfcheck`/`esccheck`/`tmplcheck`/`bcheck`/`c99cli`/`c99ext`/`c99import`/`c99c6`/`ubcli`/`ubcli-complete`/`ubpp`/`dbgcheck`/`asmcheck`/`asmnativecheck`/`a64check`/`archcheck`/`wasmcheck`/`embedcheck`/`pkgcheck` + 外部语料 `c99suite`（c-testsuite 150 条）+ 上游 `tests1-check`/`tests2-check`/`ctutest` + LLVM 后端差分门禁（`C6C_LLVM_TARGETS`）。就是 CMake target `fast` 本身，不走 ctest |
+| `cmake --build build --target check-all-c6c` | **c6c 替换 c6 的全量门禁**（本机实测 90 s ≈1.5 min）：`check-all-c6c` 覆盖的全量验收（自举 fixpoint O0/O1/O2/O3 / 三后端 / std 401 / tests 162+96 / 诊断 327 / c99suite 149+超出口径 1 / `build-tcc` 编出 tcc 跑上游 tests2 118/8/18 + 第三代 selfhost）再加 `tests1-check`、`tests2-check` 两条上游闸门；`kernelvmlinux` 缺内核树时按脚本输出 SKIP(0) |
 | `cmake --build build --target check-c6c` | 同一套 c6c 验收的 ctest 入口（`-L c6c -LE perf`，ON 树 8 条用例；OFF 树另加 92 条回归为 100 条；`check-c6c-perf` 再加性能/内存门槛） |
 
 ### 标准库
@@ -287,8 +287,8 @@ CMake 安装与 `c6c install` 给出同一套落点：
 | 目标 | 作用 |
 |---|---|
 | `cmake --build build --target c99` | 兼容旧脚本的占位目标（c6c 用 `--emit-c`，tcc 形态用 `-c99`） |
-| `cmake --build build --target c99test` | 与 `selftest` 同一套用例，经 C 后端后用 `gcc` 编译运行 |
-| `cmake --build build --target c99tcc-test` | 同上，宿主编译器换成 `tcc/c6`（tcc 形态专属，整条链不需要 gcc） |
+| `cmake --build build --target c99test` | public `c6c --emit-c --single-c` 对 native 差分（`c6c/tests/c` 语料，`c6c/tests/c99-diff.sh`） |
+| `cmake --build build --target c99tcc-test` | tcc 形态专属（`C6_ENABLE_TCC=ON`）：同一个 `tcc/c6` 产出的 C 再由 tcc 自身编（整条链不需要 gcc） |
 
 ### 自举
 
