@@ -1205,6 +1205,8 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_fstr = (flags & 4) ? 1 : 0;
     e.need_gc = (flags & 8) ? 1 : 0;
     e.need_thread = (flags & 16) ? 1 : 0;
+    e.need_async = (flags & 32) ? 1 : 0;
+    e.need_gc_hooks = (flags & 64) ? 1 : 0;
     n = emitc_runtime_header(&e);
     if (n <= 0)
         return -1;
@@ -1219,6 +1221,8 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_fstr = (flags & 4) ? 1 : 0;
     e.need_gc = (flags & 8) ? 1 : 0;
     e.need_thread = (flags & 16) ? 1 : 0;
+    e.need_async = (flags & 32) ? 1 : 0;
+    e.need_gc_hooks = (flags & 64) ? 1 : 0;
     got = emitc_runtime_header(&e);
     if (got != n || std_em_write(hp, buf, n) != 0) {
         free(buf);
@@ -1231,6 +1235,8 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_fstr = (flags & 4) ? 1 : 0;
     e.need_gc = (flags & 8) ? 1 : 0;
     e.need_thread = (flags & 16) ? 1 : 0;
+    e.need_async = (flags & 32) ? 1 : 0;
+    e.need_gc_hooks = (flags & 64) ? 1 : 0;
     n = emitc_runtime_source(&e);
     if (n <= 0) {
         free(buf);
@@ -1253,6 +1259,8 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_fstr = (flags & 4) ? 1 : 0;
     e.need_gc = (flags & 8) ? 1 : 0;
     e.need_thread = (flags & 16) ? 1 : 0;
+    e.need_async = (flags & 32) ? 1 : 0;
+    e.need_gc_hooks = (flags & 64) ? 1 : 0;
     got = emitc_runtime_source(&e);
     if (got != n || std_em_write(cp, buf, n) != 0) {
         free(buf);
