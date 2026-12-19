@@ -2840,6 +2840,17 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
                         return em_method_ret_type(self, owner, gen, md);
                 }
             }
+            if (!rt) {
+                /* [C1/C2 整合] 模块限定调用（`tu.err_ids.fail_a()`）的接收者是
+                 * 限定名链而非类型化表达式：C2 这里直接 return 0 会让 C1 的
+                 * catch 操作数类型推断丢类型（tests/err_ids.c6 回归）。按 C1
+                 * 原口径先用可见/参数匹配的函数声明兜底，再退回名表。 */
+                AstDecl *fd = em_find_call_func_decl(self, e->a->name, e->args);
+
+                if (fd)
+                    return fd->type;
+                return em_name_lookup(self, e->a->name);
+            }
             return 0;
         }
         if (e->a && e->a->kind == AE_IDENT) {
