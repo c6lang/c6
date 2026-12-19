@@ -2,7 +2,7 @@
  *
  *     import std.encoding.x509;
  *
- *     X509Cert cert = { 0 };
+ *     X509ParsedCert cert = { 0 };
  *     cert.parse((u8[:]){ der, n }) catch e { ...; return e.id; };
  *     if (cert.verify(&issuer_cert.spki) != 1) { ... }
  *
@@ -354,7 +354,9 @@ struct X509NcSubtree {
     u8[:] data;
 };
 
-struct X509Cert {
+/* 不叫 X509Cert：std.data.x509 已有同名 struct，import 是文本内联，同 TU
+ * 里两个 X509Cert 会让后者整个解析/验签面读到前者的字段。 */
+struct X509ParsedCert {
     int parsed;
     u8[:] der;
     u8[:] tlv;
@@ -1199,7 +1201,7 @@ static int x509_gn_constructed_ok(int tag, int constructed)
     return constructed == 0;
 }
 
-static int!error x509_ext_san(X509Cert *c, Asn1 *r)
+static int!error x509_ext_san(X509ParsedCert *c, Asn1 *r)
 {
     Asn1Tag st = { 0 };
     Asn1Tag gt = { 0 };
@@ -1237,7 +1239,7 @@ static int!error x509_ext_san(X509Cert *c, Asn1 *r)
     return 1;
 }
 
-static int!error x509_ext_bc(X509Cert *c, Asn1 *r)
+static int!error x509_ext_bc(X509ParsedCert *c, Asn1 *r)
 {
     Asn1Tag st = { 0 };
     Asn1Tag ft = { 0 };
@@ -1286,7 +1288,7 @@ static int!error x509_ext_bc(X509Cert *c, Asn1 *r)
     return 1;
 }
 
-static int!error x509_ext_ku(X509Cert *c, Asn1 *r)
+static int!error x509_ext_ku(X509ParsedCert *c, Asn1 *r)
 {
     Asn1Tag bt = { 0 };
     u8[:] raw = (u8[:]){ (u8 *)0, 0 };
@@ -1341,7 +1343,7 @@ static int x509_eku_flag(u8[:] oid)
     return 0;
 }
 
-static int!error x509_ext_eku(X509Cert *c, Asn1 *r)
+static int!error x509_ext_eku(X509ParsedCert *c, Asn1 *r)
 {
     Asn1Tag st = { 0 };
     Asn1 sub = { 0 };
@@ -1372,7 +1374,7 @@ static int!error x509_ext_eku(X509Cert *c, Asn1 *r)
     return 1;
 }
 
-static int!error x509_ext_ski(X509Cert *c, Asn1 *r)
+static int!error x509_ext_ski(X509ParsedCert *c, Asn1 *r)
 {
     Asn1Tag ot = { 0 };
     u8[:] d = (u8[:]){ (u8 *)0, 0 };
@@ -1388,7 +1390,7 @@ static int!error x509_ext_ski(X509Cert *c, Asn1 *r)
     return 1;
 }
 
-static int!error x509_ext_aki(X509Cert *c, Asn1 *r)
+static int!error x509_ext_aki(X509ParsedCert *c, Asn1 *r)
 {
     Asn1Tag st = { 0 };
     Asn1Tag ft = { 0 };
@@ -1440,7 +1442,7 @@ static int!error x509_ext_aki(X509Cert *c, Asn1 *r)
     return 1;
 }
 
-static int!error x509_nc_subtrees(X509Cert *c, u8[:] d, int excluded)
+static int!error x509_nc_subtrees(X509ParsedCert *c, u8[:] d, int excluded)
 {
     Asn1 gr = { 0 };
     Asn1 ssub = { 0 };
@@ -1520,7 +1522,7 @@ static int!error x509_nc_subtrees(X509Cert *c, u8[:] d, int excluded)
     return 1;
 }
 
-static int!error x509_ext_nc(X509Cert *c, Asn1 *r)
+static int!error x509_ext_nc(X509ParsedCert *c, Asn1 *r)
 {
     Asn1Tag st = { 0 };
     Asn1Tag ft = { 0 };
@@ -1554,7 +1556,7 @@ static int!error x509_ext_nc(X509Cert *c, Asn1 *r)
     return 1;
 }
 
-static int!error x509_ext_dispatch(X509Cert *c, u32 *seen, u8[:] oid,
+static int!error x509_ext_dispatch(X509ParsedCert *c, u32 *seen, u8[:] oid,
                                    u8[:] oct, int critical)
 {
     Asn1 inner = { 0 };
@@ -1638,7 +1640,7 @@ static int!error x509_ext_dispatch(X509Cert *c, u32 *seen, u8[:] oid,
     return 1;
 }
 
-static int!error x509_extensions_body(X509Cert *c, Asn1 *r, Asn1Tag *et)
+static int!error x509_extensions_body(X509ParsedCert *c, Asn1 *r, Asn1Tag *et)
 {
     Asn1 esub = { 0 };
     Asn1 es = { 0 };
@@ -1702,7 +1704,7 @@ static int!error x509_extensions_body(X509Cert *c, Asn1 *r, Asn1Tag *et)
 
 /* ---------- tbsCertificate ---------- */
 
-static int!error x509_tbs_body(X509Cert *c, Asn1 *r)
+static int!error x509_tbs_body(X509ParsedCert *c, Asn1 *r)
 {
     Asn1Tag t = { 0 };
     Asn1Tag it = { 0 };
@@ -1793,9 +1795,9 @@ static int!error x509_tbs_body(X509Cert *c, Asn1 *r)
     return 1;
 }
 
-int!error parse(X509Cert *self, u8[:] der)
+int!error parse(X509ParsedCert *self, u8[:] der)
 {
-    X509Cert c = { 0 };
+    X509ParsedCert c = { 0 };
     Asn1 r = { 0 };
     Asn1 top = { 0 };
     Asn1 tbs = { 0 };
@@ -1805,7 +1807,7 @@ int!error parse(X509Cert *self, u8[:] der)
     u8[:] braw = (u8[:]){ (u8 *)0, 0 };
 
     if (self == 0)
-        return err(INVAL, "X509Cert 接收者为空");
+        return err(INVAL, "X509ParsedCert 接收者为空");
     if (der.data == 0 && der.len > 0)
         return err(INVAL, "证书输入指针为空但长度非零");
     if (der.len <= 0)
@@ -1852,7 +1854,7 @@ static int x509_rsa_hash_id(int hash)
     return 0;
 }
 
-static int!error x509_verify_rsa(X509Cert *self, X509Spki *key)
+static int!error x509_verify_rsa(X509ParsedCert *self, X509Spki *key)
 {
     RsaPub pk = { 0 };
     int rh = 0;
@@ -1881,7 +1883,7 @@ static int!error x509_verify_rsa(X509Cert *self, X509Spki *key)
     return 1;
 }
 
-static int!error x509_verify_ecdsa(X509Cert *self, X509Spki *key)
+static int!error x509_verify_ecdsa(X509ParsedCert *self, X509Spki *key)
 {
     EcdsaPub ep = { 0 };
     EcdsaSig es = { 0 };
@@ -1925,7 +1927,7 @@ static int!error x509_verify_ecdsa(X509Cert *self, X509Spki *key)
     return 1;
 }
 
-int!error verify(X509Cert *self, X509Spki *key)
+int!error verify(X509ParsedCert *self, X509Spki *key)
 {
     if (self == 0 || key == 0)
         return err(INVAL, "verify 参数为空");
@@ -1954,7 +1956,7 @@ int!error verify(X509Cert *self, X509Spki *key)
     return (try x509_verify_rsa(self, key));
 }
 
-int!error verify_issuer(X509Cert *self, X509Cert *issuer)
+int!error verify_issuer(X509ParsedCert *self, X509ParsedCert *issuer)
 {
     if (self == 0 || issuer == 0)
         return err(INVAL, "verify_issuer 参数为空");
@@ -1963,14 +1965,14 @@ int!error verify_issuer(X509Cert *self, X509Cert *issuer)
     return (try self->verify(&issuer->spki));
 }
 
-int valid_at(X509Cert *self, i64 now_sec)
+int valid_at(X509ParsedCert *self, i64 now_sec)
 {
     if (self == 0 || self->parsed == 0)
         return 0;
     return (now_sec >= self->not_before && now_sec <= self->not_after) ? 1 : 0;
 }
 
-int issuer_matches(X509Cert *self, X509Cert *issuer)
+int issuer_matches(X509ParsedCert *self, X509ParsedCert *issuer)
 {
     if (self == 0 || issuer == 0 || self->parsed == 0 || issuer->parsed == 0)
         return 0;
@@ -2329,7 +2331,7 @@ static int x509_t_eq_hex(u8[:] data, const char *hex)
     return memcmp(data.data, tmp, (size_t)n) == 0;
 }
 
-static int x509_t_parse_code(X509Cert *c, u8[:] der)
+static int x509_t_parse_code(X509ParsedCert *c, u8[:] der)
 {
     int pcode = 0;
 
@@ -2353,7 +2355,7 @@ spki_done:;
     return scode;
 }
 
-static int x509_t_verify_code(X509Cert *c, X509Spki *k)
+static int x509_t_verify_code(X509ParsedCert *c, X509Spki *k)
 {
     int vcode = 0;
 
@@ -2365,7 +2367,7 @@ verify_done:;
     return vcode;
 }
 
-static int x509_t_issuer_code(X509Cert *c, X509Cert *issuer)
+static int x509_t_issuer_code(X509ParsedCert *c, X509ParsedCert *issuer)
 {
     int icode = 0;
 
@@ -2390,10 +2392,10 @@ test "x509：RSA 证书解析与链验签" {
     int p1_int_n = 0;
     int p1_leaf_n = 0;
     int p1_pss_n = 0;
-    X509Cert p1_root = { 0 };
-    X509Cert p1_int = { 0 };
-    X509Cert p1_leaf = { 0 };
-    X509Cert p1_pss = { 0 };
+    X509ParsedCert p1_root = { 0 };
+    X509ParsedCert p1_int = { 0 };
+    X509ParsedCert p1_leaf = { 0 };
+    X509ParsedCert p1_pss = { 0 };
     X509Spki p1_spki = { 0 };
 
     p1_root_n = x509_t_hex(p1_root_b, X509_T_DER_CAP, x509_t_rsa_root);
@@ -2661,11 +2663,11 @@ test "x509：ECDSA 曲线解析与验签" {
     int p2_384ca_n = 0;
     int p2_384lf_n = 0;
     int p2_384s5_n = 0;
-    X509Cert p2_256ca = { 0 };
-    X509Cert p2_256lf = { 0 };
-    X509Cert p2_384ca = { 0 };
-    X509Cert p2_384lf = { 0 };
-    X509Cert p2_384s5 = { 0 };
+    X509ParsedCert p2_256ca = { 0 };
+    X509ParsedCert p2_256lf = { 0 };
+    X509ParsedCert p2_384ca = { 0 };
+    X509ParsedCert p2_384lf = { 0 };
+    X509ParsedCert p2_384s5 = { 0 };
     X509Spki p2_spki = { 0 };
 
     p2_256ca_n = x509_t_hex(p2_256ca_b, X509_T_DER_CAP, x509_t_ec256_ca);
@@ -2919,17 +2921,17 @@ test "x509：坏输入篡改与算法拒绝" {
     int p3_ec521_n = 0;
     int p3_mlen = 0;
     int p3_rc = 0;
-    X509Cert p3_root = { 0 };
-    X509Cert p3_int = { 0 };
-    X509Cert p3_leaf = { 0 };
-    X509Cert p3_pss = { 0 };
-    X509Cert p3_crit = { 0 };
-    X509Cert p3_ec256 = { 0 };
-    X509Cert p3_ec384 = { 0 };
-    X509Cert p3_ec521 = { 0 };
-    X509Cert p3_bad = { 0 };
-    X509Cert p3_keep = { 0 };
-    X509Cert p3_unp = { 0 };
+    X509ParsedCert p3_root = { 0 };
+    X509ParsedCert p3_int = { 0 };
+    X509ParsedCert p3_leaf = { 0 };
+    X509ParsedCert p3_pss = { 0 };
+    X509ParsedCert p3_crit = { 0 };
+    X509ParsedCert p3_ec256 = { 0 };
+    X509ParsedCert p3_ec384 = { 0 };
+    X509ParsedCert p3_ec521 = { 0 };
+    X509ParsedCert p3_bad = { 0 };
+    X509ParsedCert p3_keep = { 0 };
+    X509ParsedCert p3_unp = { 0 };
     X509Spki p3_spki = { 0 };
     X509Spki p3_unk = { 0 };
 
