@@ -17,8 +17,8 @@
 #   cmake --build build                       默认目标：c6 产品 + c6c + libc6c
 #   cmake --build build --target c6c          只编 c6c（`c6c/build/c6c`）
 #   cmake --build build --target c6c-lib      只编嵌入库 libc6c.a / .so
-#   cmake --build build --target fast         c6c 快速门禁（≈40 s，日常改一行）
-#   cmake --build build --target check-all-c6c  全量验收（≈7 min，含 c6c99selfhost ≈3.5 min）
+#   cmake --build build --target fast         c6c 快速门禁（≈85 s，合并树 -j8 暖态实测，日常改一行）
+#   cmake --build build --target check-all-c6c  全量验收（合并树 -j8 实测 ≈221 s，含 c6c99selfhost 单跑 ≈211 s 与 kernelvmlinux 阶段 B 真跑）
 #   cmake --build build --target help         CMake 自己会列出全部 target
 #   ctest -L c6c                              CTest 视角的同一套验收
 #

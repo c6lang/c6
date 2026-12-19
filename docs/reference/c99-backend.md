@@ -19,7 +19,7 @@ cmake --build build --target c99test                   # public c6c ast vs nativ
 
 mkdir -p /tmp/c6c-split
 ./c6c/build/c6c --emit-c --split-c -o /tmp/c6c-split/ -I c6c/src -I . c6c/src/c6c.c6
-# → c6c_split.h + 58 个 .c 分片；多文件自举链路见下文「public C99 后端自举」
+# → c6c_split.h (350,850 B) + 58 个 .c 分片 (3,787,180 B，共 59 文件 4,138,030 B)；多文件自举链路见下文「public C99 后端自举」
 cmake --build build --target c6c99selfhost             # public C99 多文件自举门禁（stage2/stage3 + fixpoint + native）
 ```
 
@@ -271,14 +271,14 @@ pthread 启动，不再与 crt 自带的 `_start` 撞多重定义；`_start` 自
 syscall 或 `ud2`/空指针写的运行语义原样保留。这是**宿主 libc 运行口径**，不是
 无 libc/裸机验证（真裸机路径见 `docs/manual/freestanding.md` 的 `fstest*`）。
 
-全语料 C99 门禁（2026-12-19 收官；2026-12-20 诊断兼容补齐与 sub-015 整合）：`cmake --build build --target c99c6`
+全语料 C99 门禁（2026-12-19 收官；2026-12-20 诊断兼容补齐、sub-015 整合与 sub-016 合入自举后合并树复测）：`cmake --build build --target c99c6`
 （`c6c/tests/c99-c6.sh`，接入 `fast` / `check-all-c6c` / CTest `c6c-c99c6`）用 public
 `c6c --emit-c --single-c` 覆盖 tests/ 111 份语料（tests 51 / c6ext 3 / exit 4 /
 abi 7 / c99 6 / errors 正常 40）加 3 个 `EXPECT-C99` 片段（4 行）加 315 个普通
 `EXPECT` 片段（316 行）加 `examples/freestanding_{fstr,go,noos}.c6` 3 份宿主运行
 示例，严格
 `-std=c99 -pedantic -Wall -Wextra -Werror -pthread`，正常路径发射通道要求无诊断输出；
-当前 **432 通过 / 0 失败**（整合后实测 23 s）。普通 EXPECT 的 public `--emit-c`
+当前 **432 通过 / 0 失败**（合并树实测 23 s、check-all 复验 24 s）。普通 EXPECT 的 public `--emit-c`
 兼容预检查在 `-D<片段>` 模式启用：用 native 前端预检并把英文诊断按
 `path:line: error: <文案>` 对齐，失败必须 rc!=0 且不落产物；无 `-D` 的常规发射保留
 C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源告警与环处理等）。
@@ -299,7 +299,7 @@ C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源�
   末行 `spawn: ok` 且 rc0；noos 期望 `ud2` 的 SIGILL（rc132）且 stdout 空，rc139
   （SIGSEGV=失败零地址写）直接红。三例仍是宿主 libc 运行口径，不替代裸机无 libc 验证。
 
-### public C99 后端自举（`c6c99selfhost`，2026-12-20 sub-014）
+### public C99 后端自举（`c6c99selfhost`，2026-12-20 sub-014；sub-016 合并树实测）
 
 c6c 自己的自举不再只走单文件对照，而是 public `--emit-c --split-c` 的**多文件发射
 → 宿主 cc 并行 `-c` → 链接 stage2 → 再发射 fixpoint → stage3** 全链。固定命令
@@ -307,16 +307,16 @@ c6c 自己的自举不再只走单文件对照，而是 public `--emit-c --split
 
 ```sh
 ./c6c/build/c6c --emit-c --split-c -o "$OUT/" -I c6c/src -I . c6c/src/c6c.c6
-# 输出 59 文件：c6c_split.h (347,742 B) + 58 个 .c 分片 (3,710,048 B 合计)
+# 输出 59 文件：c6c_split.h (350,850 B) + 58 个 .c 分片 (3,787,180 B 合计，总 4,138,030 B)
 find "$OUT" -name '*.c' -print0 | xargs -0 -n1 -P"$(nproc)" \
-  cc -std=c99 -O2 -Wall -Wextra -c -I "$OUT"   # 44 并发实测 14.2 s / 58 对象
-cc -o stage2 "$OUT"/*.o -lm -ldl -lpthread      # 68 ms / 2,056,912 B
+  cc -std=c99 -O2 -Wall -Wextra -c -I "$OUT"   # 44 并发实测 14.1 s（单跑 14.3 s）/ 58 对象
+cc -o stage2 "$OUT"/*.o -lm -ldl -lpthread      # 76 ms / 2,103,664 B
 stage2 --emit-c --split-c -o "$OUT2/" -I c6c/src -I . c6c/src/c6c.c6
 cmp 每个文件 stage1==stage2                    # 59/59 逐字节相同
 # stage2 产物并行编译 -> stage3，stage3 --version/-h + 再发射仍 59/59 相同
 ```
 
-- **多文件形态**：c6c.c6 的 include 闭包（61 个被包含源 + 根文件，62 条锁项）按
+- **多文件形态**：c6c.c6 的 include 闭包（61 个被包含源 + 根文件，62 条锁项；合并树 `c6c/c6c.lock` SHA-256 `0eaaaf805500fb852ed50c8145ae327dd0a2a0d4a6e8d80d0c9e2a5c6218cb4f`）按
   `pp_locate` 反查的原始文件归属分片；`c6c/src` 各片段各为一片，`std/analysis` 桥
   包含进来的源也按自身路径单独成片。共享头承接前导/typedef/struct/enum/tag typedef/
   切片/闭包/async 类型/函数原型/extern 全局；每个 `.c` 只放本文件自己的定义体，首行
@@ -327,17 +327,18 @@ cmp 每个文件 stage1==stage2                    # 59/59 逐字节相同
   ② 未定长数组的共享头 extern 从定义初值列表补长度（`ASMBLOBS[13]`、`AX_VEC`/
   `AX_VEX` 等，避免 `sizeof` 不完整数组类型）；③ 同一名字的多条 tentative 顶层
   变量（`NLOOP`、`DEF_DEPTH`）只发一条定义，避免链接多重定义。
-- **实测口径（本机 44 核，2026-12-20）**：发射 stage1 **57,765 ms**、stage2
-  **59,880 ms**、stage3 **59,566 ms**（check-all-c6c 复验；独立首跑
-  59,578/57,261/57,854 ms；均 rc0、stderr 空）；并行编译 stage2
-  **14,238 ms**、stage3 **14,362 ms**（`xargs -P 44`，58/58 对象）；
-  链接 74/68 ms；stage2 二进制 **2,056,912 B**，sha256
-  `0162fe8a9d04a88cc37ff37753aff1d131878fc6f9e2c5538b611a4bc0ee5a35`（stage2 与
-  stage3 二进制逐字节相同）；发射文件数 **59**（共享头 **347,742 B** + 58 分片
-  **3,710,048 B**，总 **4,057,790 B**）；三阶段 manifest sha256 均为
-  `702d3c92ca8d80a2572ba9cc9d31d39441967e1ce3eb0d93f4c77fbdb9a92ff5`（59/59 文件
-  逐字节 fixpoint）。门禁单跑总耗时 **206.9 s**（≈3.5 min），`check-all-c6c`
-  全量 **410.5 s**（≈6.8 min，含本门禁复验 12/12）。
+- **实测口径（本机 44 核，2026-12-20 sub-016 合并树）**：发射 stage1
+  **61,125 ms**、stage2 **58,482 ms**、stage3 **56,623 ms**（check-all-c6c
+  复验；合并树单跑 62,623/58,788/57,491 ms；均 rc0、stderr 空）；并行编译
+  stage2 **14,085 ms**、stage3 **14,032 ms**（`xargs -P 44`，58/58 对象；
+  单跑 14,321/14,346 ms）；链接 76/68 ms（单跑 70/68 ms）；stage2 二进制
+  **2,103,664 B**，sha256
+  `c112c391abe0940e620f4cd47e6c34bda3e7cde8f8533f81ae776be32992395d`（stage2 与
+  stage3 二进制逐字节相同）；发射文件数 **59**（共享头 **350,850 B** + 58 分片
+  **3,787,180 B**，总 **4,138,030 B**）；三阶段 manifest sha256 均为
+  `b62b51ef8f13385a8311728a2621744068acc4caab2e9dbcf85d311794b0d656`（59/59 文件
+  逐字节 fixpoint）。门禁单跑总耗时 **211.0 s**（≈3.5 min，12 通过 / 0 失败），
+  `check-all-c6c` 全量 **221.1 s**（≈3.7 min，含本门禁复验 12/0）。
 - **宿主 cc 告警来源**：门禁用 `-std=c99 -O2 -Wall -Wextra`（不加 `-w`/`-Werror`），
   58 片共 **61 条 warning / 0 error**：26 `-Wmissing-field-initializers`（`PpTok`/
   `Parser` 等初始化列表）、10 `-Wstrict-aliasing`、9 `-Wsign-compare`、4
@@ -351,8 +352,8 @@ cmp 每个文件 stage1==stage2                    # 59/59 逐字节相同
 - **门禁入口**：脚本 `c6c/tests/c99-selfhost.sh`（自包含 mktemp 目录 + cleanup，
   环境缺 c6c/cc/nm/sha256sum/语料退出 2，断言失败退出 1，每步 `timeout` 保护），
   CMake target **`c6c99selfhost`**，CTest **`c6c-c99selfhost`**（label `c6c`、
-  `RESOURCE_LOCK c6c-builddir`、`TIMEOUT 1800`），只接入 **`check-all-c6c`**（≈3.5 min
-  增量，不进 `fast`）。与 tcc 形态 `c99selfhost`/`c99selfhost-tcc` 名称明确区分。
+  `RESOURCE_LOCK c6c-builddir`、`TIMEOUT 1800`），只接入 **`check-all-c6c`**（单跑 211.0 s ≈3.5 min、
+  check-all-c6c 内复验 12/0；不进 `fast`）。与 tcc 形态 `c99selfhost`/`c99selfhost-tcc` 名称明确区分。
 
 ### 历史结果（2026-12-15/16：切换前出口盘点与三方对拍）
 
@@ -486,7 +487,7 @@ stdasync5**；上列现役 C99 门禁均被 `fast` / `check-all-c6c` 覆盖（`c
 `c99perf` 实测 **12/12 PASS**（single + per-file，rc0）。public C99 后端自举门禁
 `c6c99selfhost`（脚本 `c6c/tests/c99-selfhost.sh`、CTest `c6c-c99selfhost`，59 文件
 多文件发射 + 并行编译 stage2/stage3 + 三阶段逐字节 fixpoint + stage2 native 样例，
-实测 12/12 检查通过、≈3.5 min）只进 `check-all-c6c`，不进 `fast`；与 tcc 形态
+合并树实测 12/0 通过（12 项检查全过）、单跑 211.0 s ≈3.5 min、59 文件 4,138,030 B / manifest `b62b51ef8f13385a8311728a2621744068acc4caab2e9dbcf85d311794b0d656`）只进 `check-all-c6c`，不进 `fast`；与 tcc 形态
 `c99selfhost` 区分。
 
 ### 加 bench / 调阈值
