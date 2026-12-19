@@ -218,8 +218,16 @@ bare tests: 35 通过, 0 失败（跳过: defer_thread gc_drop gc_thread method 
   TU 一起编时，`c6_gc_new_lead` 会对 NULL 标签名做 `strcmp` 然后崩。拆成
   `-c` + 链接就绕开了（`build.sh` 现在就是这么做的），bug 本身没修。
 
-C99 输出后端不在这个范围：它生成的 C 文件依赖宿主 libc（`<stdlib.h>`、
-`<pthread.h>`）。
+C99 输出后端（public `c6c --emit-c`）生成的是依赖宿主 libc（`<stdlib.h>`、
+`<pthread.h>`）的 C，不是上面这条真裸机无 libc 路径。不过三份示例另有宿主运行
+适配：程序无 `main` 但定义 `_start` 时，发射器把 `_start`（原型/定义/调用）改名
+成 `c6_freestanding_start` 并合成宿主 `int32_t main(void)` 包装，生成的 C 用普通
+gcc 严格编译链接就能走宿主 crt/libc/TLS/pthread 启动，`_start` 里自己发 syscall
+的写/退出或 noos 的 `ud2`/零地址写语义原样保留；`c99c6` 门禁覆盖
+`examples/freestanding_{fstr,go,noos}.c6` 的严格 cc 与运行断言（fstr 输出 4 行 +
+rc0、go pthread 并发 + rc0、noos rc132 SIGILL 且 stdout 空，rc139 失败直接红）。
+这仍只是**宿主 libc 运行口径**，不证明无 libc/裸机语义；真无 libc 验证看上面的
+`fstest*`。
 
 #### 裸机上的 spawn 是真并发：自己写一个抢占式调度器
 

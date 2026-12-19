@@ -279,6 +279,13 @@ CMake 安装与 `c6c install` 给出同一套落点：
 | `cmake --build build --target wasmrt` | 编目标平台运行库 `tcc/libtcc1-<arch>.a`（需要 clang） |
 | `cmake --build build --target wasmtest` | `--target=<triple>` 出 `.wasm`，再用 node 跑一遍 |
 
+public `c6c --emit-c` 也覆盖 `examples/freestanding_{fstr,go,noos}.c6` 的宿主运行口径：
+程序无 `main` 但定义 `_start` 时，发射器把 `_start`（原型/定义/调用）改名
+`c6_freestanding_start` 并合成宿主 `int32_t main(void)` 包装，生成 C 由宿主 gcc
+严格编译链接运行（`c99c6` 门禁：fstr rc0/stdout 4 行、go `-pthread` 真并发 rc0、
+noos rc132 SIGILL 且 stdout 空；rc139 失败直接红）。它依赖宿主 libc，不是无 libc/
+裸机验证；真裸机仍走上面的 `fstest*`。
+
 ### C99 输出后端
 
 默认 c6c 用 `--emit-c`；tcc 形态用 `-c99` / `-o *.c`。两条路径的细节见

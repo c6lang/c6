@@ -331,12 +331,13 @@ c6c_target(c99import ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
 
 # tests/ 全语料 C99 单文件门禁：tests/*.c6 51、c6ext 3、exit 4、abi 7、c99 6
 # （generic 的陈旧 OUTPUT 14 单独记账，不改语料）、errors 正常 40 + EXPECT-C99
-# 3 片段；严格 -std=c99 -pedantic -Wall -Wextra -Werror -pthread，发射/编译/运行
+# 3 片段 + examples/freestanding_{fstr,go,noos}.c6 3 份无 main + _start 宿主运行
+# 适配；严格 -std=c99 -pedantic -Wall -Wextra -Werror -pthread，发射/编译/运行
 # 全走 public --emit-c --single-c；普通 EXPECT 未覆盖账只打印不伪绿。c99c6 进
 # fast / check-all-c6c。
 c6c_target(c99c6 ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
   COMMAND ./tests/c99-c6.sh
-  COMMENT "c6c: c99c6（tests/ 全语料 C99 单文件门禁：测试块/c6ext/exit/abi/c99/errors + EXPECT-C99）")
+  COMMENT "c6c: c99c6（tests/ 全语料 C99 单文件门禁：测试块/c6ext/exit/abi/c99/errors + EXPECT-C99 + freestanding 3 例）")
 
 # public 进程内 C99 后端性能门禁：语料在 c6c/bench/c99/，阈值在
 # c6c/bench/c99-thresholds.json；c99perf 只进 check-all-perf / CTest perf。

@@ -20,12 +20,19 @@
 #      foreach:test_vla、slice:test_vla_source、module_import:test_unknown_member_call）
 #      按 -D<frag> 发射/编译并核对诊断文本（emit 失败或 cc 失败都算“报错”）。
 #      普通 `// EXPECT` 的 native 诊断文案不逐条在 C99 侧复核，输出里单独记账。
+#   7) examples/freestanding_{fstr,go,noos}.c6 3 份：无 main 但定义 `_start` 的
+#      宿主运行适配。public `--emit-c --single-c` 把用户 `_start` 改名
+#      `c6_freestanding_start` 并合成 `int32_t main(void)` 包装，严格 cc 正常
+#      走宿主 crt/libc 启动：fstr 精确比对 4 行 stdout 且 rc0；go 依赖宿主
+#      pthread 真并发，三条输出齐全且 rc0；noos 全部断言通过走 ud2 的 SIGILL
+#      （rc132，stdout 空；若 rc139=SIGSEGV 表示断言失败，直接红；信号终止时
+#      shell/timeout 可能把 SIGILL 提示写进 stderr，故只钉 stdout 空）。
 #
 # 口径：
 #   * 严格 cc：-std=c99 -pedantic -Wall -Wextra -Werror -pthread（与 run-tests
 #     的 C99FLAGS 一致；-Werror 下编过即零告警）；
 #   * 发射/严格编译单条上限 TMO=120s，运行上限 RUN_TMO=60s，一律 timeout -k 5；
-#   * 语料集合计数写死（51/3/4/7/6/40，EXPECT-C99 3 片段/4 行），缩账直接红；
+#   * 语料集合计数写死（51/3/4/7/6/40，freestanding 示例 3，EXPECT-C99 3 片段/4 行），缩账直接红；
 #   * 不静默跳过：每份语料 + 每个 EXPECT-C99 片段各有一个 ok/FAIL 条目；
 #   * 退出码：0 = 全绿；1 = 有红；2 = 环境/语料集合不对。
 #
@@ -79,6 +86,7 @@ check_glob "tests/exit/*.c6" 4 "$ROOT"/tests/exit/*.c6
 check_glob "tests/abi/*.c6" 7 "$ROOT"/tests/abi/*.c6
 check_glob "tests/c99/*.c6" 6 "$ROOT"/tests/c99/*.c6
 check_glob "tests/errors/*.c6" 40 "$ROOT"/tests/errors/*.c6
+check_glob "examples/freestanding_*.c6" 3 "$ROOT"/examples/freestanding_*.c6
 if [ "$count_bad" -ne 0 ]; then
     echo "c99-c6: 语料集合计数不对（$count_bad 项），退出 2" >&2
     exit 2
@@ -510,11 +518,93 @@ for src in "$ROOT"/tests/errors/*.c6; do
     [ "$un" -gt 0 ] && gap_files=$((gap_files + 1))
 done
 
+# ---- 7. examples/freestanding_*.c6：无 main + _start 的宿主运行适配 ----
+free_ok=0
+free_bad=0
+for name in fstr go noos; do
+    src="$ROOT/examples/freestanding_$name.c6"
+    if [ ! -f "$src" ]; then
+        free_bad=$((free_bad + 1))
+        bad "freestanding/$name" "缺少示例源码 examples/freestanding_$name.c6"
+        continue
+    fi
+    c="$W/free-$name.c"
+    elog="$W/free-$name.elog"
+    rm -f "$c" "$elog"
+    timeout -k 5 "$TMO" "$C6C" --emit-c --single-c \
+        -I "$ROOT/tests" -I "$ROOT" -o "$c" "$src" >"$elog" 2>&1
+    erc=$?
+    detail=""
+    if [ "$erc" -ne 0 ] || [ ! -s "$c" ]; then
+        detail="emit rc=$erc artifact=$([ -s "$c" ] && echo yes || echo no) $(head -1 "$elog")"
+    elif [ -s "$elog" ]; then
+        detail="发射诊断非空：$(head -1 "$elog")"
+    elif ! grep -qF 'void c6_freestanding_start(void)' "$c" \
+        || ! grep -qF 'int32_t main(void)' "$c"; then
+        detail="生成 C 缺无 main + _start 宿主入口适配（c6_freestanding_start / int32_t main(void)）"
+    elif ! timeout -k 5 "$TMO" "$CC" $SCC -I "$ROOT/tests" -I "$ROOT" \
+            -o "$W/free-$name.bin" "$c" >"$W/free-$name.cc" 2>&1; then
+        detail="严格 cc 编不过：$(head -1 "$W/free-$name.cc")"
+    else
+        timeout -k 5 "$RUN_TMO" "$W/free-$name.bin" \
+            >"$W/free-$name.out" 2>"$W/free-$name.err"
+        got=$?
+        case "$name" in
+        fstr)
+            printf 'n=42 hex=0000002a pi=3.142\nslice / managed 42 / true\ndefer ran\nfreestanding: ok\n' \
+                >"$W/free-fstr.want"
+            if [ "$got" -ne 0 ]; then
+                detail="运行 rc=$got，期望 0；$(head -1 "$W/free-$name.err")"
+            elif ! cmp -s "$W/free-$name.out" "$W/free-fstr.want"; then
+                detail="stdout 与预期 4 行不一致：[$(tr '\n' '|' <"$W/free-$name.out")]"
+            elif [ -s "$W/free-$name.err" ]; then
+                detail="stderr 非空：$(head -1 "$W/free-$name.err")"
+            fi
+            ;;
+        go)
+            if [ "$got" -ne 0 ]; then
+                detail="运行 rc=$got，期望 0；$(head -1 "$W/free-$name.err")"
+            elif ! grep -qxF 'spinner 1: waiting' "$W/free-$name.out" \
+                || ! grep -qxF 'setter 2: done' "$W/free-$name.out"; then
+                detail="缺 spinner/setter 输出：[$(tr '\n' '|' <"$W/free-$name.out")]"
+            elif [ "$(tail -n 1 "$W/free-$name.out")" != "spawn: ok" ]; then
+                detail="末行不是 spawn: ok：[$(tail -n 1 "$W/free-$name.out")]"
+            elif [ "$(wc -l <"$W/free-$name.out" | tr -d ' ')" -ne 3 ]; then
+                detail="stdout 行数不是 3：[$(tr '\n' '|' <"$W/free-$name.out")]"
+            elif [ -s "$W/free-$name.err" ]; then
+                detail="stderr 非空：$(head -1 "$W/free-$name.err")"
+            fi
+            ;;
+        noos)
+            if [ "$got" -eq 139 ]; then
+                detail="运行 rc=139（SIGSEGV=失败写零地址，noos 断言未全部通过），期望 132（SIGILL=ud2 全通过）"
+            elif [ "$got" -ne 132 ]; then
+                detail="运行 rc=$got，期望 132（SIGILL=ud2 全断言通过；139 为失败）"
+            elif [ -s "$W/free-$name.out" ]; then
+                detail="stdout 非空：[$(tr '\n' '|' <"$W/free-$name.out")]"
+            fi
+            ;;
+        esac
+    fi
+    if [ -z "$detail" ]; then
+        free_ok=$((free_ok + 1))
+        case "$name" in
+        fstr) ok "freestanding/fstr: 严格 cc + 运行 rc=0，stdout 4 行全匹配（freestanding: ok）" ;;
+        go) ok "freestanding/go: 严格 cc + 运行 rc=0，pthread 并发 spinner/setter/spawn: ok" ;;
+        noos) ok "freestanding/noos: 严格 cc + 运行 rc=132（SIGILL=ud2 全断言通过，非 139）" ;;
+        esac
+    else
+        free_bad=$((free_bad + 1))
+        bad "freestanding/$name" "$detail"
+    fi
+done
+
 total=$((pass + fail))
 elapsed=$(( $(date +%s) - start ))
 echo
 echo "c99-c6: tests 全语料 111 份：tests $top_ok/$top_bad 失败 · c6ext $ext_ok/$ext_bad · exit $exit_ok/$exit_bad · abi $abi_ok/$abi_bad · c99 $c99_ok/$c99_bad（陈旧 OUTPUT 14 记账 $c99_known_drift 条）· errors 正常 $err_ok/$err_bad"
 echo "c99-c6: EXPECT-C99 片段 $exp_ok/$exp_bad 失败：foreach:test_vla · slice:test_vla_source · module_import:test_unknown_member_call"
+echo "c99-c6: freestanding 示例 $free_ok/$free_bad 失败：fstr（rc0/stdout 4 行）· go（rc0/pthread 并发）· noos（rc132/SIGILL=ud2 全通过，stdout 空）"
 echo "c99-c6: 普通 EXPECT 未覆盖账：$gap_lines 条/$gap_files 文件（普通 EXPECT 共 $((gap_lines + over_lines)) 条，其中 $over_lines 条被 EXPECT-C99 覆写；native 诊断文案口径不逐条复核，不伪绿）"
 echo "c99-c6: 通过 $total / 失败 $fail（耗时 ${elapsed}s）"
 [ "$fail" -eq 0 ] && [ "$pass" -gt 0 ]

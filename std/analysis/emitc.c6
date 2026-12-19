@@ -729,6 +729,8 @@ struct EmitC {
     int n_ts;
     int test_emitted;                   /* 1=本次发射已发过 runner */
     int has_main;                       /* 扫描期：当前程序/单元里有用户 main */
+    int has_start;                      /* 扫描期：当前程序/单元里有 `_start` 定义 */
+    int freestanding_start;             /* 1=无 main 且有 `_start`：宿主入口适配 */
     /* 不开 -test 且无 main 时，native 普通编译会静默依次运行 test 块；
      * C99 侧同样发 c6test_N + 静默 runner，避免产物无入口/helper 变 unused。 */
     /* 批次 F-0b（止血①）：文件作用域 `__thread` 变量名单独登记。su 表只收
@@ -8173,6 +8175,16 @@ static int em_unit_has_main(AstUnit *u)
     return 0;
 }
 
+static int em_unit_has_start(AstUnit *u)
+{
+    AstDecl *d = 0;
+
+    for (d = u ? u->decls : 0; d; d = d->next)
+        if (d->kind == AD_FUNC && d->body && em_str_is(d->name, "_start"))
+            return 1;
+    return 0;
+}
+
 static void em_scan_unit(EmitC *self, AstUnit *u)
 {
     AstDecl *d = 0;
@@ -8622,6 +8634,8 @@ static Str em_sym_src_name(EmitC *self, int i)
     sname = em_decl_recv_name(self, d, &sp, 0);
     if (sname.s.len > 0 && em_top_method_mangle(self, i, d))
         return em_pool_join(self, sname, S("_"), d->name);
+    if (self->freestanding_start && em_str_is(d->name, "_start"))
+        return S("c6_freestanding_start");
     return d->name;
 }
 
@@ -8634,6 +8648,9 @@ static Str em_sym_cname(EmitC *self, int i)
 
     if (!self || i < 0 || i >= self->n_su)
         return nm;
+    if (self->freestanding_start && self->su_decl[i]
+        && em_str_is(self->su_decl[i]->name, "_start"))
+        return S("c6_freestanding_start");
     if (self->su_cname[i].s.len > 0)
         return self->su_cname[i];
     u = self->su_owner[i];
@@ -8997,6 +9014,11 @@ static void em_ref_sym(EmitC *self, Str name, int kinds)
     if (!self)
         return;
     if (!em_sym_is_local(self, name)) {
+        if (self->freestanding_start && em_str_is(name, "_start")
+            && (kinds & (1 << EM_SYM_FUNC))) {
+            em_str(self, "c6_freestanding_start");
+            return;
+        }
         i = em_sym_find(self, name, kinds);
         if (i >= 0) {
             Str cn = em_sym_cname(self, i);
@@ -15692,6 +15714,11 @@ static void em_func_name(EmitC *self, AstDecl *d)
     Str sname = em_empty();
     Str cn = em_empty();
 
+    if (self->freestanding_start && d && d->kind == AD_FUNC
+        && em_str_is(d->name, "_start")) {
+        em_str(self, "c6_freestanding_start");
+        return;
+    }
     if (i >= 0) {
         cn = em_sym_cname(self, i);
         if (self->pool_of) {
@@ -16027,6 +16054,9 @@ static void em_test_runner(EmitC *self)
 
     if (!self || self->test_emitted)
         return;
+    /* freestanding 无 main：不跑静默 test runner（入口由 em_freestanding_main 接管） */
+    if (self->freestanding_start && !self->opts.test_mode)
+        return;
     if (!self->opts.test_mode && (self->has_main || self->n_ts <= 0))
         return;
     self->test_emitted = 1;
@@ -16152,6 +16182,25 @@ static void em_test_runner(EmitC *self)
     em_str(self, "printf(\"%d test(s), %d failure(s)\\n\", (int)c6_nrun, (int)c6_acc);\n");
     em_indent(self);
     em_str(self, "return c6_acc;\n");
+    self->indent--;
+    em_str(self, "}\n");
+}
+
+/* freestanding：程序没有 main 但定义了 `_start`。宿主 C 运行时（crt）自己
+ * 提供 `_start`，所以把用户 `_start` 改名成 `c6_freestanding_start`，并合成一个
+ * 宿主 `main` 调用它，走标准 libc/TLS/pthread 启动；`_start` 内部自己发 syscall
+ * 退出（fstr/go）或触发 ud2 / 空指针写（noos）的语义原样保留。 */
+static void em_freestanding_main(EmitC *self)
+{
+    if (!self || !self->freestanding_start || self->opts.test_mode)
+        return;
+    em_str(self, "/* ---- freestanding 宿主入口：_start -> c6_freestanding_start + main ---- */\n");
+    em_str(self, "int32_t main(void)\n{\n");
+    self->indent++;
+    em_indent(self);
+    em_str(self, "c6_freestanding_start();\n");
+    em_indent(self);
+    em_str(self, "return 0;\n");
     self->indent--;
     em_str(self, "}\n");
 }
@@ -22802,6 +22851,8 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     if (u->path.s.len > 0)
         self->file = u->path;
     self->has_main = em_unit_has_main(u);
+    self->has_start = em_unit_has_start(u);
+    self->freestanding_start = (!self->has_main && self->has_start) ? 1 : 0;
     em_scan_unit(self, u);
     em_gc_need_close(self);       /* [GC 批次] 闭合内嵌聚合描述符依赖 */
     em_preamble(self);
@@ -22834,6 +22885,7 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     em_clos_defs(self);
     em_gc_roots_unit(self, u, 0);   /* [GC 批次] 全局变量定义之后再发根构造/析构 */
     em_test_runner(self);
+    em_freestanding_main(self);
 }
 
 static void em_scan_program(EmitC *self, AstProgram *p)
@@ -22842,12 +22894,20 @@ static void em_scan_program(EmitC *self, AstProgram *p)
     AstDecl *d = 0;
 
     self->has_main = 0;
+    self->has_start = 0;
     for (u = p->units; u; u = u->next) {
         if (em_unit_has_main(u)) {
             self->has_main = 1;
             break;
         }
     }
+    for (u = p->units; u; u = u->next) {
+        if (em_unit_has_start(u)) {
+            self->has_start = 1;
+            break;
+        }
+    }
+    self->freestanding_start = (!self->has_main && self->has_start) ? 1 : 0;
     for (u = p->units; u; u = u->next) {
         self->cur_unit = u;
         self->ctx_unit = 0;
@@ -22926,6 +22986,7 @@ static void em_program_all(EmitC *self, AstProgram *p)
             em_gc_roots_unit(self, u, ui);
     }
     em_test_runner(self);
+    em_freestanding_main(self);
 }
 
 /* ---- async / await / co / task 状态机发射 ---- */
@@ -25901,6 +25962,8 @@ static void em_pass_reset_extra(EmitC *x)
     x->n_ts = 0;
     x->test_emitted = 0;
     x->has_main = 0;
+    x->has_start = 0;
+    x->freestanding_start = 0;
     {
         int i = 0;
 
