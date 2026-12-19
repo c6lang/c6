@@ -27,7 +27,9 @@
  * 也就是说单线程的 freestanding 程序直接可用；要 spawn / thread 才需要真正的
  * pthread 实现，要 async I/O 才需要 select。
  *
- * C99 输出后端不在这个范围：它生成的 C 依赖宿主 libc（stdlib + pthread）。
+ * C99 输出后端生成的 C 依赖宿主 libc（stdlib + pthread），不走本文件的真无 libc
+ * 路径；public `c6c --emit-c` 会把 _start 改名并合成宿主 main，由 c99c6 门禁严格
+ * cc 后核对宿主运行输出。
  */
 struct Box {
     int v;

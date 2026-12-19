@@ -153,9 +153,14 @@ typedef struct Opts {
     /* --emit-c 的 AST 驱动选项。普通 --emit-c 仍是逐文件；--single-c 才把
      * 命令行输入与 import 闭包合并成一份 C。其余选项原样交给进程内驱动。 */
     int single_c;
+    int split_c;
     int line_markers;
     int no_bounds;
     int runtime_mode;
+    /* -Wgeneric-depth：泛型实例化嵌套深度告警（tests/errors/generic.c6）。
+     * 其余 -W* 仍静默接受；这里把它落成显式开关，native 前端与 compat
+     * 诊断路径都读。 */
+    int warn_generic_depth;
     /* public AST 诊断口：--dump-ast；--check 与 native 的 -fsyntax-only 分开记。 */
     int dump_ast;
     int std_check;
@@ -247,6 +252,7 @@ static void usage(FILE *fp)
         "  -S                   只出汇编文本（x86-64 / GNU as 语法，交给 as 或 cc 汇编）\n"
         "  --emit-c             进程内 AST -> 可读 C99：默认逐文件，目录按 basename 拍平\n"
         "  --single-c           配 --emit-c：合并所有输入与 import 闭包成一个 .c\n"
+        "  --split-c            配 --emit-c 单输入 + -o 目录：按原始 .c6 源文件拆共享头 + 多个 .c\n"
         "  --dump-ast           std AST 的真实 S 表达式，不写 C\n"
         "  --check              std parser 只查错，不写 C（-fsyntax-only 仍走 native）\n"
         "  --emit-c-ast FILE... 【内部测试入口】直接驱动 public AST C99 后端，\n"
@@ -326,16 +332,19 @@ static int ctu_emit(const char *src, const char *out, int nfiles);
 /* stdemitc.c6 是 C99 后端本体，按「include 清单追加到块尾」排在 main.c6 之后，
  * 所以这里给它的进程内入口前置声明；--emit-c 与 --emit-c-ast 共用这一入口。 */
 static int std_emitc_dump(int argc, char **argv, int at);
+static int C6C_EMIT_PREFAIL;
+static int c6c_compat_precheck(void);
 
 /* --emit-c 已过完 c6c 自己的参数与互斥检查；只把 AST 驱动认得的选项转给它。
  * 默认是真实逐文件模式（一次调用、跨 TU peers），只有 --single-c 才合并。 */
 static int c6c_emit_ast(const char *out)
 {
-    int cap = 16 + O.nfiles + O.nincs * 2;
+    int cap = 16 + O.nfiles + O.nincs * 2 + O.ndefs * 2 + O.nundefs * 2;
     char **av = (char **)calloc((size_t)cap, sizeof(*av));
     int n = 0;
     int i = 0;
     int rc = 0;
+    int pre_bad = 0;
 
     if (!av) {
         diag_error_plain("内存不够（C99 命令行）");
@@ -367,16 +376,45 @@ static int c6c_emit_ast(const char *out)
         av[n++] = (char *)"-I";
         av[n++] = (char *)O.incs[i];
     }
+    for (i = 0; i < O.ndefs; i++) {
+        av[n++] = (char *)"-D";
+        av[n++] = (char *)O.defs[i];
+    }
+    for (i = 0; i < O.nundefs; i++) {
+        av[n++] = (char *)"-U";
+        av[n++] = (char *)O.undefs[i];
+    }
     if (O.single_c)
         av[n++] = (char *)"--single-c";
+    if (O.split_c)
+        av[n++] = (char *)"--split-c";
     if (out) {
         av[n++] = (char *)"-o";
         av[n++] = (char *)out;
     }
+    if (!O.dump_ast && !O.std_check) {
+        /* native 兼容预检只在 `-D<片段>` 聚焦模式下启用：tests/errors 的
+         * EXPECT 契约就是按片段定义的；无 -D 的常规 public --emit-c 保留
+         * C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源告警
+         * 与环处理等），不能拿 native 的拒绝口径拦掉合法公开发射。 */
+        if (O.ndefs > 0)
+            pre_bad = c6c_compat_precheck();
+        if (pre_bad >= 2) {
+            free(av);
+            return pre_bad;
+        }
+        C6C_EMIT_PREFAIL = pre_bad ? 1 : 0;
+    }
     for (i = 0; i < O.nfiles; i++)
         av[n++] = (char *)O.files[i];
     rc = std_emitc_dump(n, av, 1);
+    C6C_EMIT_PREFAIL = 0;
     free(av);
+    if (pre_bad) {
+        if (rc == 0)
+            fprintf(stderr, "c6c: --emit-c-ast: error: 有错误，未写任何输出\n");
+        return 1;
+    }
     return rc;
 }
 
@@ -445,9 +483,44 @@ static u64 ST_lines;
 static u64 ST_bytes;
 
 static void push_defines(void);
-/* -include 的处理（定义在 setup_incdirs 之后，这里先声明：scan_one/emit_one
+/* -include 的处理（定义在 setup_incdirs 之后，这里先声明：scan_first/emit_one
  * 在它前面就要用）。 */
 static int push_forceincs(void);
+
+/* public --emit-c 的诊断兼容预检：用 native 前端按与 M_CHECK 相同的口径把
+ * 输入完整解析一遍，诊断在 compat 模式按上游英文模板打到 stderr；正常
+ * 代码零输出。预检失败后仍跑 std 发射以收集 C99 侧 TODO（例如 VLA），
+ * 但 C6C_EMIT_PREFAIL 会拦住 stdemitc 写任何产物。 */
+static int c6c_compat_precheck(void)
+{
+    SrcFile *sf = 0;
+    int fi = 0;
+    int rc = 0;
+
+    pp_reset();
+    for (fi = O.nfiles - 1; fi >= 0; fi--) {
+        sf = src_load(O.files[fi]);
+        if (!sf) {
+            diag_error_plain("打不开源文件 '%s'", O.files[fi]);
+            return 2;
+        }
+        pp_push_file(sf, -1);
+    }
+    if (push_forceincs() != 0)
+        return 2;
+    push_defines();
+    PA_SYNTAX_ONLY = 1;
+    PA_COMPAT_DIAG = 1;
+    PA_GEN_DEPTH_WARN = O.warn_generic_depth;
+    C6C_COMPAT_MODE = 1;
+    pa_set_nfiles((u32)(O.nfiles < 1 ? 1 : O.nfiles));
+    rc = pa_compile_ex(0, progname, !O.nostdlib);
+    C6C_COMPAT_MODE = 0;
+    PA_COMPAT_DIAG = 0;
+    PA_GEN_DEPTH_WARN = 0;
+    PA_SYNTAX_ONLY = 0;
+    return rc ? 1 : 0;
+}
 
 static void scan_one(const char *path)
 {
@@ -1170,6 +1243,8 @@ for (i = 1; i < argc; i++) {
             emit_mode_set_c99(); /* 进程内 AST 后端：-o 写的是 .c 源文件 */
         } else if (strcmp(a, "--single-c") == 0) {
             O.single_c = 1;
+        } else if (strcmp(a, "--split-c") == 0) {
+            O.split_c = 1;
         } else if (strcmp(a, "--line-markers") == 0) {
             O.line_markers = 1;
         } else if (strcmp(a, "--no-bounds") == 0) {
@@ -1415,6 +1490,12 @@ for (i = 1; i < argc; i++) {
             diag_error_plain("不认识的链接器选项 '%s'（支持 -Wl,--allow-undefined"
                              " / -Wl,--dynamic / -Wl,-soname=名字）", a);
             return -1;
+        } else if (strcmp(a, "-Wgeneric-depth") == 0) {
+            O.warn_generic_depth = 1;
+            continue;
+        } else if (strcmp(a, "-Wno-generic-depth") == 0) {
+            O.warn_generic_depth = 0;
+            continue;
         } else if (a[0] == '-' && (a[1] == 'W' || a[1] == 'w')) {
             /* 告警开关：接受并记下来，目前没有告警子系统，静默忽略。
              * tests/errors/*.c6 的 `// FLAGS -Wgeneric-depth` 靠它才不吃错。 */
@@ -1618,6 +1699,18 @@ for (i = 1; i < argc; i++) {
     if ((O.single_c || O.line_markers || O.no_bounds || O.runtime_mode)
         && !(emit_mode() & EM_C99)) {
         diag_error_plain("--single-c/--line-markers/--no-bounds/--c99-runtime 只适用于 --emit-c");
+        return -1;
+    }
+    if (O.split_c && !(emit_mode() & EM_C99)) {
+        diag_error_plain("--split-c 只适用于 --emit-c");
+        return -1;
+    }
+    if (O.split_c && O.single_c) {
+        diag_error_plain("--split-c 不能与 --single-c 同用（合并单文件请只用 --single-c）");
+        return -1;
+    }
+    if (O.split_c && O.nfiles != 1) {
+        diag_error_plain("--split-c 需要恰好一个源文件（其 include/import 闭包按原始 .c6 来源分片）");
         return -1;
     }
     if (O.emit_header && (emit_mode() & (EM_C99 | EM_LLVM | EM_CTU))) {
@@ -2307,8 +2400,12 @@ int main(int argc, char **argv)
             diag_error_plain("--single-c 不能配 -o 目录（请给 .c 文件路径）");
             return 2;
         }
-        if ((emit_mode() & EM_C99) && !O.single_c && O.out && !out_is_dir
-            && O.nfiles > 1) {
+        if ((emit_mode() & EM_C99) && O.split_c && (!O.out || !out_is_dir)) {
+            diag_error_plain("--split-c 需要 -o 目录（共享头与多个 .c 分片写到该目录）");
+            return 2;
+        }
+        if ((emit_mode() & EM_C99) && !O.single_c && !O.split_c && O.out
+            && !out_is_dir && O.nfiles > 1) {
             diag_error_plain("多输入 + -o 文件需要 --single-c（或用 -o <dir>/ 逐文件输出）");
             return 2;
         }

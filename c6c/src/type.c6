@@ -7,8 +7,8 @@
  * 代价是每个类型一次 intern（哈希 + 字段比较），20k 类型 < 2 ms。
  *
  * 一个 C 语义细节：**同结构不同标签的两个 struct 是不同类型**（C11 6.2.7），
- * 所以 STRUCT/UNION/ENUM 的键里带 `tag`（声明层发的序号）；匿名结构（tag=0）
- * 才按形状 intern——复合字面量正需要这个。
+ * 所以 STRUCT/UNION/ENUM 的键里带 `tag`；匿名聚合（tag=0）把成员名/长度也进键
+ * （全匿名成员归一化成空仍按形状共享）——同布局异名不能共用 id，否则成员名表串扰。
  *
  * 内存所有权：`kids` 由类型表复制；`offs`/`bits` 由调用方用 arena 建好交进来
  * （省一次复制，见 ty_agg）。
@@ -64,6 +64,12 @@ typedef struct C6Type {
     const u32 *kids; /* PTR: [元类型] / ARRAY: [元素] / FUNC: [返回,形参...] / AGG: [成员...] */
     const u32 *offs; /* AGG: 每个成员的字节偏移 */
     const u32 *bits; /* AGG: 每个成员的位宽（0=普通成员） */
+    /* AGG: 成员名/长度（匿名成员是 NULL/0）。身份键的一部分：同布局但成员名
+     * 不同的匿名聚合不能共用 type id，否则成员名表（AGG）按 id 共享会串扰
+     * ——`struct { int d; }` 与 `struct { int e; }` 同 id 时，`v.e` 会顺着另一条
+     * 匿名成员链命中 `d` 的偏移。名字全空时归一化成 NULL（仍按形状 intern）。 */
+    const char **mnames;
+    const u32 *mlens;
 } C6Type;
 
 /* 类型记录按 1024 一块分块存：翻倍扩容要复制，在 arena 里复制过的旧数组永远
@@ -86,7 +92,7 @@ static TypeTable TT;
 
 static u32 ty_intern_full(u8 kind, u8 qual, u16 align, u32 size, u32 nkid, u32 a, u32 b,
                           u32 tag, const u32 *kids, u32 nbits, const u32 *bits,
-                          const u32 *offs);
+                          const u32 *offs, const char **names, const u32 *lens);
 static void tt_grow(void);
 static u32 ty_size(u32 id);
 static u16 ty_align_of(u32 id);
@@ -102,7 +108,8 @@ static u64 ty_hash_mix(u64 h, u32 v)
 }
 
 static u32 ty_hash(u8 kind, u8 qual, u16 align, u32 size, u32 nkid, u32 a, u32 b,
-                   u32 tag, const u32 *kids, u32 nbits, const u32 *bits)
+                   u32 tag, const u32 *kids, u32 nbits, const u32 *bits,
+                   const char **names, const u32 *lens)
 {
     u64 h = 0xcbf29ce484222325ULL;
     u32 i = 0;
@@ -117,11 +124,25 @@ static u32 ty_hash(u8 kind, u8 qual, u16 align, u32 size, u32 nkid, u32 a, u32 b
         h = ty_hash_mix(h, kids[i]);
     for (i = 0; i < nbits; i++)
         h = ty_hash_mix(h, bits[i]);
+    /* 聚合的成员名也进键（NULL 表与全匿名成员等价，都混 0）：同布局同名字的
+     * 匿名聚合仍共享 type id，名字不同则必须分开。 */
+    if (kind == TY_STRUCT || kind == TY_UNION) {
+        for (i = 0; i < nkid; i++) {
+            const char *nm = names ? names[i] : NULL;
+            u32 nl = nm && lens ? lens[i] : 0;
+            u32 j = 0;
+
+            h = ty_hash_mix(h, nl);
+            for (j = 0; j < nl; j++)
+                h = ty_hash_mix(h, (u8)nm[j]);
+        }
+    }
     return (u32)(h ^ (h >> 32));
 }
 
 static int ty_same(const C6Type *t, u8 kind, u8 qual, u16 align, u32 size, u32 nkid,
-                   u32 a, u32 b, u32 tag, const u32 *kids, u32 nbits, const u32 *bits)
+                   u32 a, u32 b, u32 tag, const u32 *kids, u32 nbits, const u32 *bits,
+                   const char **names, const u32 *lens)
 {
     u32 i = 0;
 
@@ -134,6 +155,19 @@ static int ty_same(const C6Type *t, u8 kind, u8 qual, u16 align, u32 size, u32 n
     for (i = 0; i < nbits; i++)
         if (!t->bits || t->bits[i] != bits[i])
             return 0;
+    if (kind == TY_STRUCT || kind == TY_UNION) {
+        for (i = 0; i < nkid; i++) {
+            const char *tn = t->mnames ? t->mnames[i] : NULL;
+            const char *nn = names ? names[i] : NULL;
+            u32 tl = tn && t->mlens ? t->mlens[i] : 0;
+            u32 nl = nn && lens ? lens[i] : 0;
+
+            if (tl != nl)
+                return 0;
+            if (tl && memcmp(tn, nn, (size_t)tl) != 0)
+                return 0;
+        }
+    }
     return 1;
 }
 
@@ -163,7 +197,8 @@ static void tt_init(void)
      * 如果第一个真类型拿到 id 0，就会被当成“没有类型”
      * （踩过：`char *msg` 的 char 是 id 0 → 走进 `if (!base)` → 变成 int，
      *  于是 `msg[1]` 按 4 字节步长取址、按 int 读）。 */
-    (void)ty_intern_full(TY_VOID, 0, 1, 0, 0, 0, 0, 0xFFFFFFFEu, NULL, 0, NULL, NULL);
+    (void)ty_intern_full(TY_VOID, 0, 1, 0, 0, 0, 0, 0xFFFFFFFEu, NULL, 0, NULL, NULL,
+                        NULL, NULL);
 }
 
 static void tt_grow(void)
@@ -187,7 +222,7 @@ static void tt_grow(void)
 
 static u32 ty_intern_full(u8 kind, u8 qual, u16 align, u32 size, u32 nkid, u32 a, u32 b,
                           u32 tag, const u32 *kids, u32 nbits, const u32 *bits,
-                          const u32 *offs)
+                          const u32 *offs, const char **names, const u32 *lens)
 {
     u32 h = 0;
     u32 slot = 0;
@@ -198,12 +233,13 @@ static u32 ty_intern_full(u8 kind, u8 qual, u16 align, u32 size, u32 nkid, u32 a
     /* 先扩容再定位：否则算出来的 slot 属于旧表 */
     if ((u64)(TT.n + 1) * 10 >= (u64)TT.cap * 7)
         tt_grow();
-    h = ty_hash(kind, qual, align, size, nkid, a, b, tag, kids, nbits, bits);
+    h = ty_hash(kind, qual, align, size, nkid, a, b, tag, kids, nbits, bits, names, lens);
     slot = h & (TT.cap - 1);
     while (TT.buckets[slot] != 0xFFFFFFFFu) {
         t = TY_AT(TT.buckets[slot]);
         if (t->hash == h &&
-            ty_same(t, kind, qual, align, size, nkid, a, b, tag, kids, nbits, bits))
+            ty_same(t, kind, qual, align, size, nkid, a, b, tag, kids, nbits, bits,
+                    names, lens))
             return TT.buckets[slot];
         slot = (slot + 1) & (TT.cap - 1);
     }
@@ -234,6 +270,22 @@ static u32 ty_intern_full(u8 kind, u8 qual, u16 align, u32 size, u32 nkid, u32 a
     t->kids = ty_dup(kids, nkid);
     t->offs = nkid ? offs : NULL;      /* 所有权：调用方给的 arena 数组 */
     t->bits = nbits ? bits : NULL;
+    if ((kind == TY_STRUCT || kind == TY_UNION) && names && lens && nkid) {
+        u32 i = 0;
+        u32 any = 0;
+
+        for (i = 0; i < nkid; i++)
+            if (names[i] && lens[i])
+                any = 1;
+        if (any) {
+            const char **cp = arena_alloc(&A_main, (size_t)nkid * sizeof(char *));
+
+            for (i = 0; i < nkid; i++)
+                cp[i] = names[i];
+            t->mnames = cp;
+            t->mlens = ty_dup(lens, nkid);
+        }
+    }
     TT.buckets[slot] = TT.n;
     TT.n++;
     return TT.n - 1;
@@ -241,7 +293,8 @@ static u32 ty_intern_full(u8 kind, u8 qual, u16 align, u32 size, u32 nkid, u32 a
 
 static u32 ty_leaf(u8 kind, u8 qual, u32 size, u16 align)
 {
-    return ty_intern_full(kind, qual, align, size, 0, 0, 0, TY_NO_TAG, NULL, 0, NULL, NULL);
+    return ty_intern_full(kind, qual, align, size, 0, 0, 0, TY_NO_TAG, NULL, 0, NULL, NULL,
+                          NULL, NULL);
 }
 
 static u32 ty_void(void)    { return ty_leaf(TY_VOID, 0, 0, 1); }
@@ -294,14 +347,16 @@ static u32 ty_qual(u32 id, u8 add)
     }
     nb = t->bits ? t->nkid : 0;
     return ty_intern_full(t->kind, (u8)(t->qual | add), t->align, t->size, t->nkid,
-                          t->a, t->b, t->tag, t->kids, nb, t->bits, t->offs);
+                          t->a, t->b, t->tag, t->kids, nb, t->bits, t->offs,
+                          t->mnames, t->mlens);
 }
 
 static u32 ty_ptr(u32 elem)
 {
     u32 k = elem;
 
-    return ty_intern_full(TY_PTR, 0, 8, 8, 1, 0, 0, TY_NO_TAG, &k, 0, NULL, NULL);
+    return ty_intern_full(TY_PTR, 0, 8, 8, 1, 0, 0, TY_NO_TAG, &k, 0, NULL, NULL,
+                          NULL, NULL);
 }
 
 /* 带限定符的指针层：`int *const`、`int *restrict`。限定符写在 `*` 后面时
@@ -314,7 +369,8 @@ static u32 ty_ptr_q(u32 elem, u8 qual)
 
     if (!qual)
         return ty_ptr(elem);
-    return ty_intern_full(TY_PTR, qual, 8, 8, 1, 0, 0, TY_NO_TAG, &k, 0, NULL, NULL);
+    return ty_intern_full(TY_PTR, qual, 8, 8, 1, 0, 0, TY_NO_TAG, &k, 0, NULL, NULL,
+                          NULL, NULL);
 }
 
 /* 闭包类型：一个机器字，指向堆上的 {代码指针, 捕获变量…}。
@@ -328,7 +384,8 @@ static u32 ty_closure(u32 fty)
 
     TY_HAS_CLOSURE = 1;
 
-    return ty_intern_full(TY_CLOSURE, 0, 8, 8, 1, 0, 0, TY_NO_TAG, &k, 0, NULL, NULL);
+    return ty_intern_full(TY_CLOSURE, 0, 8, 8, 1, 0, 0, TY_NO_TAG, &k, 0, NULL, NULL,
+                          NULL, NULL);
 }
 
 static int ty_is_closure(u32 id, u32 *fty)
@@ -354,12 +411,13 @@ static u32 ty_unqual(u32 t)
     /* 位数只对聚合类型有意义（`x->a` 是数组元素个数，不是位数） */
     nb = x->bits ? x->nkid : 0;
     return ty_intern_full(x->kind, 0, x->align, x->size, x->nkid, x->a, x->b,
-                          x->tag, x->kids, nb, x->bits, x->offs);
+                          x->tag, x->kids, nb, x->bits, x->offs, x->mnames, x->mlens);
 }
 
 static u32 ty_thread(void)
 {
-    return ty_intern_full(TY_THREAD, 0, 8, 8, 0, 0, 0, TY_NO_TAG, NULL, 0, NULL, NULL);
+    return ty_intern_full(TY_THREAD, 0, 8, 8, 0, 0, 0, TY_NO_TAG, NULL, 0, NULL, NULL,
+                          NULL, NULL);
 }
 
 static int ty_is_thread(u32 id)
@@ -371,7 +429,8 @@ static int ty_is_thread(u32 id)
  * （wait/done/kind/cancel/start + val，见 parse.c6 的内建成员）。 */
 static u32 ty_task(void)
 {
-    return ty_intern_full(TY_TASK, 0, 8, 8, 0, 0, 0, TY_NO_TAG, NULL, 0, NULL, NULL);
+    return ty_intern_full(TY_TASK, 0, 8, 8, 0, 0, 0, TY_NO_TAG, NULL, 0, NULL, NULL,
+                          NULL, NULL);
 }
 
 static int ty_is_taskh(u32 id)
@@ -385,7 +444,7 @@ static u32 ty_array(u32 elem, u32 n)
     u32 size = n ? ty_size(elem) * n : 0;
 
     return ty_intern_full(TY_ARRAY, 0, ty_align_of(elem), size, 1, n, 0, TY_NO_TAG,
-                          &k, 0, NULL, NULL);
+                          &k, 0, NULL, NULL, NULL, NULL);
 }
 
 /* 函数类型的**顶层**限定符一律丢掉（C11 6.7.6.3p15：形参的顶层限定符不影响
@@ -406,7 +465,8 @@ static u32 ty_func(u32 ret, const u32 *params, u32 n, u32 variadic)
     kids[0] = ty_unqual(ret);
     for (i = 0; i < n; i++)
         kids[i + 1] = ty_unqual(params[i]);
-    r = ty_intern_full(TY_FUNC, 0, 1, 0, n + 1, n, variadic, TY_NO_TAG, kids, 0, NULL, NULL);
+    r = ty_intern_full(TY_FUNC, 0, 1, 0, n + 1, n, variadic, TY_NO_TAG, kids, 0, NULL, NULL,
+                       NULL, NULL);
     return r;
 }
 
@@ -528,13 +588,19 @@ static void agg_layout(const u32 *mem, const u32 *bits, u32 n, int is_union, Agg
     }
 }
 
-static u32 ty_agg(const u32 *mem, const u32 *bits, u32 n, int is_union, u32 tag)
+static u32 ty_agg_names(const u32 *mem, const u32 *bits, const char **names,
+                        const u32 *lens, u32 n, int is_union, u32 tag)
 {
     AggLay L = {0};
 
     agg_layout(mem, bits, n, is_union, &L);
     return ty_intern_full(is_union ? TY_UNION : TY_STRUCT, 0, (u16)L.align, L.size, n, n,
-                          is_union ? 1u : 0u, tag, mem, n, L.bcopy, L.offs);
+                          is_union ? 1u : 0u, tag, mem, n, L.bcopy, L.offs, names, lens);
+}
+
+static u32 ty_agg(const u32 *mem, const u32 *bits, u32 n, int is_union, u32 tag)
+{
+    return ty_agg_names(mem, bits, NULL, NULL, n, is_union, tag);
 }
 
 /* 补全一个已经存在的（前置声明出来的）类型 id。
@@ -848,7 +914,7 @@ static int type_selftest(void)
         }
     }
 
-    /* 5. 同形状不同标签必须是不同类型；匿名结构按形状 intern */
+    /* 5. 同形状不同标签必须是不同类型；全匿名（无成员名）结构按形状 intern */
     {
         u32 m[1] = {0};
         u32 a = 0;

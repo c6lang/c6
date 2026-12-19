@@ -182,9 +182,10 @@ c6c_target(asmcheck ENV C6C=${C6C_BIN} COMMAND ./tests/asmcheck.sh)
 c6c_target(asmnativecheck ENV C6C=${C6C_BIN} OBJDUMP=${CMAKE_OBJDUMP}
   COMMAND ./tests/asm-native-check.sh
   COMMENT "c6c: asmnativecheck（native 内联汇编机器码 + 固定寄存器约束）")
-# c6c .o 链接进 Linux vmlinux 并在 qemu 启动（重量级：全内核链接 + 启动，
-# 不放 fast / check-all-c6c；由 CTest 用例 c6c-kernelvmlinux 单独调度）。
-# 脚本自带 K/QEMU_BIOS 环境默认值。
+# c6c .o 链接进 Linux vmlinux 并在 qemu 启动（重量级：默认阶段 B 用 6 个 c6c .o
+# 重链 vmlinux/bzImage + qemu 判据；阶段 A 全量 TU 用 SKIP_ALL_TU=0 显式诊断，有已知
+# i915 前端失败不冒充全绿）。不放 fast / check-all-c6c；由 CTest 用例 c6c-kernelvmlinux 单独调度。
+# 脚本自带 K/QEMU_BIOS 环境默认值与依赖不全 SKIP(0) 边界。
 c6c_target(kernelvmlinux ENV C6C=${C6C_BIN}
   COMMAND ./tests/kernel-vmlinux.sh
   COMMENT "c6c: kernelvmlinux（c6c .o 链接 vmlinux + qemu 启动验证）")
@@ -328,6 +329,33 @@ c6c_target(c99ext ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
 c6c_target(c99import ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
   COMMAND ./tests/c99-import.sh
   COMMENT "c6c: c99import（public import 闭包：unknown type name 归零 + 残余 error 集不增不减）")
+
+# tests/ 全语料 C99 单文件门禁：tests/*.c6 51、c6ext 3、exit 4、abi 7、c99 6
+# （c99 组含 generic 的 native rc/stdout 逐字节对照）、errors 正常 40 + EXPECT-C99
+# 3 片段 + 普通 EXPECT 未覆写 316 行/315 片段（321 行/40 文件 = 覆写 4 行/3 片段
+# + 未覆写 317 行/316 片段，其中 NATIVE-ONLY 1 行/1 片段显式 skip）+
+# examples/freestanding_{fstr,go,noos}.c6 3 份无 main + _start 宿主运行适配；严格
+# -std=c99 -pedantic -Wall -Wextra -Werror -pthread，发射/编译/运行全走 public
+# --emit-c --single-c；普通 EXPECT 片段逐条核对（-D<frag> 兼容预检英文诊断 + 非零 +
+# 无产物），共 111 + 3 + 315 + 3 = 432 项；无“未覆盖账只打印”残留。c99c6 进 fast /
+# check-all-c6c。
+c6c_target(c99c6 ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
+  COMMAND ./tests/c99-c6.sh
+  COMMENT "c6c: c99c6（tests/ 全语料 C99 单文件门禁：测试块/c6ext/exit/abi/c99/errors + EXPECT-C99 + 普通 EXPECT 诊断 + freestanding 3 例 432 项）")
+
+# public C99 后端自举（与 tcc 形态的 c99selfhost 区分）：c6c --emit-c --split-c
+# 把 c6c 自身源按原始 .c6 来源拆成共享声明头 c6c_split.h (350,850 B) + 58 个
+# 独立 `.c` 分片 (3,787,180 B 合计，总 4,138,030 B，共 59 文件，每片非空且有外部定义)；
+# 宿主 cc -std=c99 -O2 -Wall -Wextra 用 xargs -P $(nproc) 并行逐片 `-c` (61 警告记账，
+# 0 error) 再链接成 stage2 (2,103,664 B，sha256 c112c391abe0940e620f4cd47e6c34bda3e7cde8f8533f81ae776be32992395d)，
+# stage2 同命令再发射 59/59 逐字节 fixpoint (manifest sha256 b62b51ef8f13385a8311728a2621744068acc4caab2e9dbcf85d311794b0d656)，
+# 再并行编出 stage3 复验运行/再发射；另用 stage2 的 native 后端在 C6C_RT=c6c/lib/rt.c6
+# 下跑 tests/foreach.c6 -test (15/0) + 小 main 程序。全链在脚本 mktemp 内，不写 build；
+# 合并树实测单跑 211.0 s (12 通过/0 失败)，放进 check-all-c6c 复验 12/0
+# （不进 fast；check-all-c6c 全量本轮 221.1 s）；CTest 名 c6c-c99selfhost(label c6c)。
+c6c_target(c6c99selfhost ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
+  COMMAND ./tests/c99-selfhost.sh
+  COMMENT "c6c: c6c99selfhost（public C99 后端多文件自举：共享头+多分片并行编译 stage2/stage3 + 逐字节 fixpoint + native 样例）")
 
 # public 进程内 C99 后端性能门禁：语料在 c6c/bench/c99/，阈值在
 # c6c/bench/c99-thresholds.json；c99perf 只进 check-all-perf / CTest perf。

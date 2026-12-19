@@ -152,3 +152,10 @@
 泛型的 C103–C116 已全部落地：C106 与 C104 共用一条消息（多参数必须加括号），
 C109 由普通类型检查给出（`cannot convert 'struct Vect_char' to 'struct Vect_int'`），
 见 [generics-design.md](../design/generics-design.md) §9。）
+
+测试口径：`tests/errors/*.c6` 的每行 `// EXPECT <片段>: ...` 在 native
+`-fsyntax-only` 与 public `c6c --emit-c -D<片段>` 两条路径都要求给出对应英文诊断
+（public 失败时 rc!=0 且不落产物；无 `-D` 的常规 `--emit-c` 保留 C99 后端扩展语义）。
+门禁账见 [c99-backend.md](c99-backend.md)：普通 EXPECT 共 321 行/40 文件 = 4 行/3 片段
+被 `EXPECT-C99` 覆写 + 317 行/316 片段未覆写（其中 NATIVE-ONLY 1 行/1 片段显式 skip，
+实核 316 行/315 片段全过）；public `--emit-c` 上 318 个非 skip 片段逐个命中。

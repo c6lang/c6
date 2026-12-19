@@ -84,7 +84,11 @@ static u32 gen_postfix_ops(u32 v)
                     pa_expect_ch(']');
                     PEND_LVAL = 0;
                     if (k >= ty_member_n(ty0)) {
-                        pa_error("元组下标越界");
+                        if (PA_COMPAT_DIAG)
+                            pa_error("tuple index %u is out of range (0..%d)", k,
+                                     (int)ty_member_n(ty0) - 1);
+                        else
+                            pa_error("元组下标越界");
                         GEN_TY = ty_int();
                         v = a0;
                         continue;
@@ -159,6 +163,12 @@ static u32 gen_postfix_ops(u32 v)
                         hi = irfn_vreg(&FN);
                         irfn_push(&FN, IR_CONST, IRT_U64, hi, 0, 0, 0, 0);
                     }
+                    if (PA_COMPAT_DIAG && pa_is_ch(':')) {
+                        pa_error("slice bounds have no capacity");
+                        pa_advance();
+                        if (!pa_is_ch(']'))
+                            (void)value_of(gen_expr());
+                    }
                     pa_expect_ch(']');
                     tmp = frame_slots_for(16);
                     ta = irfn_vreg(&FN);
@@ -226,6 +236,12 @@ static u32 gen_postfix_ops(u32 v)
                 } else {
                     hi = irfn_vreg(&FN);
                     irfn_push(&FN, IR_CONST, IRT_U64, hi, 0, 0, 0, 0);
+                }
+                if (PA_COMPAT_DIAG && pa_is_ch(':')) {
+                    pa_error("slice bounds have no capacity");
+                    pa_advance();
+                    if (!pa_is_ch(']'))
+                        (void)value_of(gen_expr());
                 }
                 pa_expect_ch(']');
                 tmp = frame_slots_for(16);
@@ -395,6 +411,22 @@ static u32 gen_postfix_ops(u32 v)
                 FN.ops[FN.n - 1].flags |= 1;
             GEN_TY = ty_target(ft);
             v = keep_agg_ret(dst);
+            continue;
+        }
+        if (pa_is_ch('(') && PA_COMPAT_DIAG) {
+            pa_error("function pointer expected");
+            pa_advance();
+            if (!pa_accept_ch(')')) {
+                for (;;) {
+                    (void)gen_assign();
+                    if (!pa_accept_ch(','))
+                        break;
+                }
+                pa_expect_ch(')');
+            }
+            GEN_TY = ty_int();
+            PEND_LVAL = 0;
+            v = irfn_vreg(&FN);
             continue;
         }
         /* 任务句柄上的内建成员：`t->wait()` / `t->done()` / `t->kind()` /
@@ -612,6 +644,12 @@ static u32 gen_postfix_ops(u32 v)
             u32 mty = 0;
             u32 a2 = 0;
 
+            if (PA_COMPAT_DIAG && ty_is_closure(GEN_TY, NULL)) {
+                const char *cn = (PEND_SYM && PEND_SYM->name) ? PEND_SYM->name : "f";
+
+                pa_error("'%s' is a closure: it can only be called, compared with "
+                         "NULL, copied, moved or released", cn);
+            }
             pa_advance();
             if (E_WEAK && in_c6_tu()) {
                 char dnm[160] = {0};
@@ -1352,9 +1390,14 @@ static u32 gen_postfix(void)
         if (!PEND_MGD_SYM || PEND_MGD_SYM->is_mgd != 1) {
             char tnb[96] = {0};
 
-            agg_disp_name(mty3, tnb, sizeof(tnb));
-            pa_error("'move' needs a managed reference held in a slot, not a '%s'",
-                     tnb[0] ? tnb : "?");
+            if (PA_COMPAT_DIAG) {
+                pa_error("'move' needs a managed reference held in a slot, not a '%s'",
+                         ty_disp(mty3 ? mty3 : mty2));
+            } else {
+                agg_disp_name(mty3, tnb, sizeof(tnb));
+                pa_error("'move' needs a managed reference held in a slot, not a '%s'",
+                         tnb[0] ? tnb : "?");
+            }
         } else {
             if (mv_has(PEND_MGD_SYM->slot))
                 pa_error("'%s' was moved: assign a new reference before using it",
@@ -2551,6 +2594,169 @@ static u32 gen_postfix(void)
         Sym *s = sym_find(tok_data(t), t->len);
         int break_qualified = 1;
 
+        /* 泛型函数模板名不带 `@`：`id(3)`（C103）。 */
+        if (PA_COMPAT_DIAG && !s) {
+            Tmpl *bt = tmpl_find(tok_data(t), t->len);
+
+            if (bt && bt->is_func && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+                && TOK_EQ(pa_peek(1), "(")) {
+                pa_error("'%.*s' is generic: write '%.*s@...'", (int)t->len,
+                         tok_data(t), (int)t->len, tok_data(t));
+                pa_advance();
+                if (pa_accept_ch('(')) {
+                    int gd = 1;
+
+                    while (pa_cur()->kind != TK_EOF && gd > 0) {
+                        if (pa_is_ch('('))
+                            gd++;
+                        else if (pa_is_ch(')'))
+                            gd--;
+                        pa_advance();
+                    }
+                }
+                PEND_LVAL = 0;
+                PEND_BITS = 0;
+                PEND_BITOFF = 0;
+                return gen_int_lit(0, ty_int());
+            }
+        }
+        /* compat 模块/限定名的诊断（C14）：枚举限定、import 检查、
+         * 未知成员、`a.b.` 缺成员名、模块上 `->`。 */
+        if (PA_COMPAT_DIAG && !s
+            && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT && TOK_EQ(pa_peek(1), ".")) {
+            char chn[256] = {0};
+            char chp[256] = {0};
+            char cmod[256] = {0};
+            u32 chlen = t->len;
+            u32 chplen = t->len;
+            u32 ml3 = 0;
+            u32 nseg = 1;
+            u32 ci = 1;
+            int bad_name = 0;
+            int arrow = 0;
+            u32 next_i = 1;
+            Tok *lastseg = t;
+            Tok *aft = NULL;
+            u32 modlen = 0;
+            int imp_any = 0;
+            u32 pi2 = 0;
+
+            if (chlen < sizeof(chn) && chplen < sizeof(chp)) {
+                memcpy(chn, tok_data(t), chlen);
+                chn[chlen] = 0;
+                memcpy(chp, tok_data(t), chplen);
+                chp[chplen] = 0;
+                for (ci = 1; ci < 8; ci++) {
+                    Tok *dt = pa_peek((int)(ci * 2 - 1));
+                    Tok *st = pa_peek((int)(ci * 2));
+
+                    if (!(dt && dt->kind == TK_PUNCT && TOK_EQ(dt, ".")))
+                        break;
+                    if (!(st && st->kind == TK_IDENT)) {
+                        bad_name = 1;
+                        next_i = ci * 2 - 1;
+                        break;
+                    }
+                    if (chlen + st->len + 1 < sizeof(chn)) {
+                        chn[chlen++] = '.';
+                        memcpy(chn + chlen, tok_data(st), st->len);
+                        chlen += st->len;
+                        chn[chlen] = 0;
+                    }
+                    if (chplen + st->len + 2 < sizeof(chp)) {
+                        chp[chplen++] = '_';
+                        chp[chplen++] = '_';
+                        memcpy(chp + chplen, tok_data(st), st->len);
+                        chplen += st->len;
+                        chp[chplen] = 0;
+                    }
+                    nseg++;
+                    lastseg = st;
+                    next_i = ci * 2 + 1;
+                }
+            }
+            aft = pa_peek((int)next_i);
+            if (!bad_name && aft && aft->kind == TK_PUNCT && TOK_EQ(aft, "->"))
+                arrow = 1;
+            if (nseg >= 3 && chlen > lastseg->len + 1) {
+                modlen = chlen - lastseg->len - 1;
+                if (modlen < sizeof(cmod)) {
+                    memcpy(cmod, chn, modlen);
+                    cmod[modlen] = 0;
+                    ml3 = modlen;
+                }
+            }
+            for (pi2 = 0; pi2 + 1 < chlen; pi2++)
+                if (chn[pi2] == '.' && pa_imp_has(chn, pi2)) {
+                    imp_any = 1;
+                    break;
+                }
+            if (bad_name) {
+                pa_error("identifier expected after '.'");
+                while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                    pa_advance();
+                PEND_LVAL = 0;
+                PEND_BITS = 0;
+                PEND_BITOFF = 0;
+                return gen_int_lit(0, ty_int());
+            }
+            if (arrow) {
+                pa_error("'%.*s' is neither an enum nor an imported module (use "
+                         "'import %.*s;')", (int)t->len, tok_data(t),
+                         (int)t->len, tok_data(t));
+                while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                    pa_advance();
+                PEND_LVAL = 0;
+                PEND_BITS = 0;
+                PEND_BITOFF = 0;
+                return gen_int_lit(0, ty_int());
+            }
+            if (nseg >= 3 && ml3) {
+                if (!pa_imp_has(cmod, ml3) && !imp_any) {
+                    pa_error("'%s' is neither an enum nor an imported module (use "
+                             "'import %s;')", cmod, cmod);
+                    while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                        pa_advance();
+                    PEND_LVAL = 0;
+                    PEND_BITS = 0;
+                    PEND_BITOFF = 0;
+                    return gen_int_lit(0, ty_int());
+                }
+                if (pa_imp_has(cmod, ml3) && nseg == 3
+                    && !sym_find(tok_data(lastseg), lastseg->len)
+                    && !sym_find_tag(tok_data(lastseg), lastseg->len)
+                    && !sym_find(chn, chlen)
+                    && !sym_find(chp, chplen)
+                    && !(aft && aft->kind == TK_PUNCT && TOK_EQ(aft, "("))) {
+                    pa_error("'%s' undeclared", chn);
+                    while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                        pa_advance();
+                    PEND_LVAL = 0;
+                    PEND_BITS = 0;
+                    PEND_BITOFF = 0;
+                    return gen_int_lit(0, ty_int());
+                }
+            } else if (nseg == 2) {
+                Tok *s1u = pa_peek(2);
+
+                if (s1u && s1u->kind == TK_IDENT && s1u->len > 0
+                    && tok_data(s1u)[0] >= 'A' && tok_data(s1u)[0] <= 'Z'
+                    && !sym_find_tag(tok_data(t), t->len)
+                    && !pa_imp_has(tok_data(t), t->len)
+                    && !sym_find(tok_data(s1u), s1u->len)
+                    && !sym_find_tag(tok_data(s1u), s1u->len)) {
+                    pa_error("'%.*s' is neither an enum nor an imported module "
+                             "(use 'import %.*s;')", (int)t->len, tok_data(t),
+                             (int)t->len, tok_data(t));
+                    while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                        pa_advance();
+                    PEND_LVAL = 0;
+                    PEND_BITS = 0;
+                    PEND_BITOFF = 0;
+                    return gen_int_lit(0, ty_int());
+                }
+            }
+        }
 
         /* c6 的枚举限定名 `Color.RED`：名字里带点，不可能同时是变量或类型，
          * 所以先按 "Tag.成员" 整串查一次——**要在 `!s` 之前查**，
@@ -2570,6 +2776,20 @@ static u32 gen_postfix(void)
                 memcpy(qn + qk, tok_data(q2), q2->len);
                 qk += q2->len;
                 qs = sym_find(qn, qk);
+                if (!qs && PA_COMPAT_DIAG) {
+                    Sym *etg = sym_find_tag(tok_data(t), t->len);
+
+                    if (etg && (pa_etag_has(tok_data(t), t->len)
+                                || (etg->val && ty_kind((u32)etg->val) == TY_ENUM))) {
+                        pa_error("'%.*s' has no member '%.*s'", (int)t->len,
+                                 tok_data(t), (int)q2->len, tok_data(q2));
+                        pa_advance();
+                        pa_advance();
+                        pa_advance();
+                        PEND_LVAL = 0;
+                        return gen_int_lit(0, ty_int());
+                    }
+                }
                 if (qs) {
                     pa_advance();       /* Tag */
                     pa_advance();       /* . */

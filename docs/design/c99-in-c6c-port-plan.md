@@ -8,6 +8,8 @@
 的能力差集）、`docs/design/c99-legacy-removal.md`（旧后端删除面）、
 `c6c/docs/design.md`（一次 lowering + 流式 IR + 三个发射器）、`c6c/docs/plan.md` G5。
 
+> **2026-12-19 现状提示**：本页为形状取舍设计验证历史账；方案已落地为 public `c6c --emit-c` 的 std AST 进程内路径，独立 `c6c99` 已删除。现行门禁与限制见 [c99-backend.md](../reference/c99-backend.md) 与 [c99-switch-surface.md](c99-switch-surface.md) §11。
+
 三个候选形状：
 
 | 代号 | 一句话 | 今天的状态 |

@@ -780,17 +780,20 @@ static u32 gen_unary(void)
                     u32 hq = 0;
                     u32 hd = 0;
 
-                    /* 找 `;` 要跳过嵌套的 `{}` 和字符串字面量：嵌套 f-string
-                     * `f"{f\"{n;x}\"}"` 里那个 `;` 属于内层的格式说明。 */
+                    /* 找 `;` 要跳过嵌套的 `{}`/`()`/`[]` 和字符串字面量：嵌套
+                     * f-string `f"{f\"{n;x}\"}"` 里那个 `;` 属于内层的格式说明。
+                     * 和 tcc 一样，`;` 只在最外层出现一次，用来引出格式说明；
+                     * 出现在括号里面（或第二个）就是错。 */
                     while (hq < hlen) {
                         char hc = raw[hs + hq];
 
-                        if (hc == '{') {
+                        if (hc == '{' || hc == '(' || hc == '[') {
                             hd++;
-                        } else if (hc == '}') {
-                            if (hd == 0)
+                        } else if (hc == '}' || hc == ')' || hc == ']') {
+                            if (hc == '}' && hd == 0)
                                 break;
-                            hd--;
+                            if (hd > 0)
+                                hd--;
                         } else if (hc == '"' || hc == '\'') {
                             char qc = hc;
 
@@ -811,12 +814,20 @@ static u32 gen_unary(void)
                                         && raw[hs + hq + 1] == qc))
                                 hq++;
                             hq++;
-                        } else if (hc == ';' && hd == 0) {
-                            spec = raw + hs + hq + 1;
-                            sl = hlen - hq - 1;
-                            hlen = hq;
-                            if (sl == 0)
-                                pa_error("f-string: '{expr;spec}' 里的格式说明是空的");
+                        } else if (hc == ';') {
+                            if (hd == 0) {
+                                spec = raw + hs + hq + 1;
+                                sl = hlen - hq - 1;
+                                hlen = hq;
+                                if (sl == 0)
+                                    pa_error("f-string: '{expr;spec}' 里的格式说明是空的");
+                                break;
+                            }
+                            if (PA_COMPAT_DIAG)
+                                pa_error("f-string: ';' is only allowed once, to "
+                                         "start the format spec");
+                            else
+                                pa_error("f-string: ';' 只能出现一次，用来引出格式说明");
                             break;
                         }
                         hq++;
@@ -869,11 +880,20 @@ static u32 gen_unary(void)
                         if (hty == ty_void())
                             pa_error("f-string: void 值不能插值");
                         else if (stg && !ty_charish(stg) && !ty_is_slice(stg)
-                                 && !ty_is_agg(stg) && !ty_is_ptr(stg))
-                            pa_error("f-string: 只有字符切片能插值（%d 元素不行）",
-                                     (int)stg);
-                        else if (ty_is_agg(hty) && !ty_is_slice(hty))
-                            pa_error("f-string: 结构体/联合体的值不能插值");
+                                 && !ty_is_agg(stg) && !ty_is_ptr(stg)) {
+                            if (PA_COMPAT_DIAG)
+                                pa_error("cannot interpolate '%s': only a character slice holds text",
+                                         ty_disp(hty));
+                            else
+                                pa_error("f-string: 只有字符切片能插值（%d 元素不行）",
+                                         (int)stg);
+                        } else if (ty_is_agg(hty) && !ty_is_slice(hty)) {
+                            if (PA_COMPAT_DIAG)
+                                pa_error("cannot interpolate a value of type '%s'",
+                                         ty_disp(hty));
+                            else
+                                pa_error("f-string: 结构体/联合体的值不能插值");
+                        }
                         /* 别写成 `av[na++] = fstr_fmt_arg(..., &na)`：那个
                          * `na++` 和函数里对 na 的自增没有先后序，切片要占
                          * 两格时正好踩到（实参顺序一乱就段错误）。 */
@@ -1219,6 +1239,31 @@ static u32 gen_unary(void)
         return gen_postfix_ops(d);
     }
     /* `spawn f(a, b)`：软关键字——后面是 标识符 + `(` 才算 */
+    if (PA_COMPAT_DIAG && c6_kw() && PA_IS_IDENT("go")
+        && pa_peek(1)->kind == TK_IDENT
+        && pa_peek(2)->kind == TK_PUNCT
+        && (tok_eq(pa_peek(2), "(") || TOK_EQ(pa_peek(2), "@"))) {
+        u32 gv0 = 0;
+
+        pa_error("'go' was renamed to 'spawn'");
+        pa_advance();
+        pa_advance();
+        if (pa_is_ch('(')) {
+            int gd0 = 1;
+
+            pa_advance();
+            while (pa_cur()->kind != TK_EOF && gd0 > 0) {
+                if (pa_is_ch('('))
+                    gd0++;
+                else if (pa_is_ch(')'))
+                    gd0--;
+                pa_advance();
+            }
+        }
+        gv0 = gen_int_lit(0, ty_int());
+        GEN_TY = ty_thread();
+        return gv0;
+    }
     if (PA_IS_IDENT("spawn") && c6_kw() && pa_peek(1)->kind == TK_IDENT
         && pa_peek(2)->kind == TK_PUNCT
         && (tok_eq(pa_peek(2), "(") || TOK_EQ(pa_peek(2), "@"))) {
@@ -1264,7 +1309,10 @@ static u32 gen_unary(void)
             ss = sym_find(tok_data(pa_cur()), pa_cur()->len);
         }
         if (!ss || !ss->is_func) {
-            pa_error("spawn 后面要一个函数名");
+            if (PA_COMPAT_DIAG)
+                pa_error("the operand of 'spawn' must be a call of a plain function");
+            else
+                pa_error("spawn 后面要一个函数名");
             GEN_TY = ty_thread();
             return 0;
         }
@@ -1491,7 +1539,9 @@ static u32 gen_unary(void)
         Sym *ms = NULL;
 
         pa_advance();
+        PA_NEW_TYPE = 1;
         ty = parse_typespec();
+        PA_NEW_TYPE = 0;
         if (ty_is_closure(ty, NULL))
             pa_error("a closure cannot be created with 'new': use a function "
                      "literal or a function pointer");
@@ -1593,10 +1643,22 @@ static u32 gen_unary(void)
     if (pa_accept_ch('*')) {
         u32 p = 0;
         u32 ty = 0;
+        int opclos = ty_is_closure(GEN_TY, NULL);
+        Sym *osy = NULL;
 
-        if (ty_is_closure(GEN_TY, NULL))
-            pa_error("'closure' is opaque: it can only be called, compared with "
-                     "NULL, copied, moved or released");
+        if (PA_COMPAT_DIAG && pa_cur()->kind == TK_IDENT) {
+            osy = sym_find(tok_data(pa_cur()), pa_cur()->len);
+            if (osy && osy->type && ty_is_closure(osy->type, NULL))
+                opclos = 1;
+        }
+        if (opclos) {
+            if (PA_COMPAT_DIAG && osy)
+                pa_error("'%s' is a closure: it can only be called, compared with "
+                         "NULL, copied, moved or released", osy->name);
+            else
+                pa_error("'closure' is opaque: it can only be called, compared with "
+                         "NULL, copied, moved or released");
+        }
         p = value_of(gen_unary());
         ty = GEN_TY;
         /* C11 6.5.3.2p3：对**函数指示符**解引用是合法的（结果还是函数指示符，

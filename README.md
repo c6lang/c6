@@ -435,8 +435,8 @@ yay -Syu c6
 ```sh
 cmake -S . -B build   # 默认装到 ~/.local/bin；系统安装加 -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build build --parallel                  # 默认构建：自举编译器 c6c
-cmake --build build --target fast              # c6c 快速门禁 ≈40 s（含外部语料）
-cmake --build build --target check-all-c6c     # c6c 全量门禁 ≈4 min（Linux 内核编译另跑）
+cmake --build build --target fast              # c6c 快速门禁（合并树 -j8 暖态 ≈85 s，含外部语料）
+cmake --build build --target check-all-c6c     # c6c 全量门禁（合并树 -j8 ≈221 s，含 c6c99selfhost 与 kernelvmlinux 阶段 B 真跑；Linux 内核另可单跑）
 cmake --build build --target check-aux         # 4 个 aux 用例
 cmake --build build --target check-install     # 校验装出去的 CMake / pkgconf 库配置
 cmake --build build --target c6-help           # 常用命令与用例清单

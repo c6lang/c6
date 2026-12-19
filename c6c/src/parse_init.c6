@@ -1558,11 +1558,33 @@ static void gen_init_obj(u32 addr, u32 ty, u32 off)
 
                     if (ty_array_n(ety) == 0)
                         pa_error("不能切一个长度未知的数组");
-                    else if (ty_target(ety) != se0)
-                        pa_error("切片的元素类型和数组对不上");
+                    else if (ty_target(ety) != se0) {
+                        if (PA_COMPAT_DIAG) {
+                            char sb[160] = {0};
+                            char ab[160] = {0};
+
+                            ty_tdisp_into(se0, sb, sizeof(sb), 0);
+                            ty_tdisp_into(ty_target(ety), ab, sizeof(ab), 0);
+                            pa_error("cannot make a slice of '%s' from an array of '%s'",
+                                     sb, ab);
+                        } else {
+                            pa_error("切片的元素类型和数组对不上");
+                        }
+                    }
                 } else if (arr_len) {
-                    if (ty_is_ptr(ety) && ty_target(ety) != ty_slice_elem(ty))
-                        pa_error("切片的元素类型和数组对不上");
+                    if (ty_is_ptr(ety) && ty_target(ety) != ty_slice_elem(ty)) {
+                        if (PA_COMPAT_DIAG) {
+                            char sb[160] = {0};
+                            char ab[160] = {0};
+
+                            ty_tdisp_into(ty_slice_elem(ty), sb, sizeof(sb), 0);
+                            ty_tdisp_into(ty_target(ety), ab, sizeof(ab), 0);
+                            pa_error("cannot make a slice of '%s' from an array of '%s'",
+                                     sb, ab);
+                        } else {
+                            pa_error("切片的元素类型和数组对不上");
+                        }
+                    }
                 } else if (src_ptr) {
                     pa_error("不能从指针建切片，长度哪儿来？用 '(T[:]){p, n}'");
                 }
@@ -1644,13 +1666,19 @@ static void gen_one_local(u32 ty, Declarator *d)
             init_skip_value();
         return;
     }
+    if (PA_COMPAT_DIAG && pa_is_incomplete(ty))
+        pa_error("initialization of incomplete type");
     /* c6：变量声明就得初始化（静态局部、extern 例外——它们在数据段里，
      * 本来就是 0）。这跟 C 的"未初始化是未定义值"不是一回事：c6 认为读
      * 一个没写过初值的变量一定是 bug。 */
     if (in_c6_tu() && !PA_TMPL_BODY && !PA_SIG_ONLY && !PA_STATIC && !PA_EXTERN && !ty_is_func(ty)
-        && !d->vla && !pa_is_ch('=') && !pa_is_ch('{'))
-        pa_error("variable '%s' must be initialized",
-                 arena_strndup(&A_main, d->name, d->nlen));
+        && !d->vla && !pa_is_ch('=') && !pa_is_ch('{')) {
+        if (PA_COMPAT_DIAG && (ty_is_thread(ty) || ty_is_taskh(ty)))
+            pa_error("'=' expected");
+        else
+            pa_error("variable '%s' must be initialized",
+                     arena_strndup(&A_main, d->name, d->nlen));
+    }
     if (in_c6_tu() && !PA_SIG_ONLY && !d->mgd && ty_has_mgd(ty)) {
         char dnm[160] = {0};
 
@@ -1752,6 +1780,7 @@ static void gen_one_local(u32 ty, Declarator *d)
         ls = sym_add(d->name, d->nlen, gs->type, SC_GLOBAL);
         ls->goff = gs->goff;
         ls->val = gs->val;
+        ls->is_static = 1;
         return;
     }
     if (ty_is_array(ty) && ty_array_n(ty) == 0) {
@@ -1930,9 +1959,14 @@ static void gen_one_local(u32 ty, Declarator *d)
             /* `task t = …` 的类型是从初始化器推出来的：不是 async 调用
              * 就没法当任务句柄用（tests/errors/async.c6 的 test_task_init）。 */
             if ((ty == ty_thread() || ty_is_taskh(ty)) && vty != ty
-                && !ty_is_task_ptr(vty))
-                pa_error("the initializer of a 'task' variable must be a call of "
-                         "an 'async' function");
+                && !ty_is_task_ptr(vty)) {
+                if (PA_COMPAT_DIAG && ty == ty_thread())
+                    pa_error("the initializer of a 'thread' variable must be "
+                             "'spawn f(...)'");
+                else
+                    pa_error("the initializer of a 'task' variable must be a call of "
+                             "an 'async' function");
+            }
 
             /* 托管引用的来源就那么几种：`new`、另一个托管引用、`@f"…"`、
              * 空值。拿普通指针（`&n`、`Node *q`）去初始化 `@T` 等于凭空
@@ -2810,8 +2844,12 @@ static void gen_destructure(void)
         return;
     }
     if (ty_member_n(vty) != n) {
-        pa_error("解构的元素个数和元组不一致（%u vs %u）", (unsigned)n,
-                 (unsigned)ty_member_n(vty));
+        if (PA_COMPAT_DIAG)
+            pa_error("the tuple has %u elements but the pattern has %u",
+                     (unsigned)ty_member_n(vty), (unsigned)n);
+        else
+            pa_error("解构的元素个数和元组不一致（%u vs %u）", (unsigned)n,
+                     (unsigned)ty_member_n(vty));
         return;
     }
     for (k = 0; k < n; k++) {

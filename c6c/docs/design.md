@@ -141,12 +141,14 @@ c6c -E ... tcc/tcc.c > pp.c  &&  tcc -c pp.c -o pp.o     # 必须 0 诊断
    `{}` 用括号配对整段跳过（不解析）。成本估 0.05–0.1 µs/行（纯 token 循环）。
    收益：修掉 tcc 的“方法/切片/前向类型必须先声明”限制，且给 defer 序言判定提供依据（§6.3）。
 2. **符号表**：定长 64 B 条目（名字 span、类型 id、存储类、位置、模块、属性位）。
-3. **类型表**：hash-consing，`C6Type { kind, qual, align, size, nkid, a, b, tag, hash, kids[], offs[], bits[] }`
+3. **类型表**：hash-consing，`C6Type { kind, qual, align, size, nkid, a, b, tag, hash, kids[], offs[], bits[], mnames[], mlens[] }`
    同构类型共享一个 id → **类型相等就是 id 相等**（tcc 是 `CType` 到处按值复制再逐字段比，
    比较散在 30 处、布局反复算）。两个实现细节是实测逼出来的：
    - **键里必须带 struct 标签序号**：`struct A {int x;}` 与 `struct B {int x;}` 是不同类型
-     （C11 6.2.7），只按形状 intern 会把它们并成一个。匿名结构（tag=0）才按形状 intern
-     ——复合字面量正需要这个。
+     （C11 6.2.7），只按形状 intern 会把它们并成一个。匿名结构（tag=0）按形状 + 成员名
+     intern（成员全匿名的归一化成空，仍按形状共享；成员名不同的匿名聚合必须分开，否则
+     成员名表按 type id 共享会把成员名/偏移串到一起）——同布局同成员名的复合字面量正
+     需要共享。
    - **记录分块存**（1024 一块）：翻倍扩容要复制，而在 arena 里复制过的旧数组永远收不回来。
      20k 类型试过：分块前 arena 4.20 MB，分块后 2.25 MB（含哈希桶），≈112 B/类型。
 4. **模块接口 `.c6i`**（ADR-4）：一个模块的导出声明序列化成扁平缓冲（类型表 + 符号表 +

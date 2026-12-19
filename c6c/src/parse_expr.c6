@@ -58,6 +58,26 @@ static u32 ty_cplx_of_base(u32 base)
     return 0;
 }
 
+/* 现在解析的是不是形参里的类型说明符（`error e` 的报错口径）。 */
+static int PA_IN_PARAM_TYPE;
+/* `new T` 的类型解析里允许 `new shared T` 这种不带 `@` 的限定符写法。 */
+static int PA_NEW_TYPE;
+
+static void closure_sig_ty_chk(u32 ty)
+{
+    if (!PA_COMPAT_DIAG)
+        return;
+    while (ty_is_ptr(ty) || ty_is_array(ty))
+        ty = ty_target(ty);
+    if (ty_is_agg(ty)) {
+        if (!sym_tag_name(ty))
+            pa_error("a closure signature cannot use an anonymous "
+                     "'struct'/'union'/'enum': give it a tag");
+        else if (is_local_agg(ty))
+            pa_error("a closure signature cannot use a type declared in a block");
+    }
+}
+
 /* 类型说明符（含指针） */
 static u32 parse_closure_type(void)
 {
@@ -69,8 +89,11 @@ static u32 parse_closure_type(void)
     rty = parse_typespec();
     while (pa_accept_ch('*'))
         rty = ty_ptr(rty);
+    closure_sig_ty_chk(rty);
     int variadic = 0;
 
+    if (PA_COMPAT_DIAG && !pa_is_ch('('))
+        pa_error("a 'closure' type needs a full signature: 'closure RET (parameters)'");
     pa_expect_ch('(');
     while (np < TY_PARAM_MAX && !pa_is_ch(')') && pa_cur()->kind != TK_EOF) {
         u32 pt = 0;
@@ -84,6 +107,7 @@ static u32 parse_closure_type(void)
         pt = parse_typespec();
         while (pa_accept_ch('*'))
             pt = ty_ptr(pt);
+        closure_sig_ty_chk(pt);
         /* 形参名可以写（只做提示，不进类型） */
         if (pa_cur()->kind == TK_IDENT)
             pa_advance();
@@ -121,6 +145,45 @@ static int PA_II_PENDING;
  * 当别名处理，会注册 `v -> rsp` 并跳过存储分配，引用处变成未定义符号 `rsp`。
  * parse_typespec 见到 `register` 时置位，声明处据此走正常分配路径。 */
 static int SAW_REGISTER;
+
+/* 元组元素 `T (…)`：括号里不是 `*`/`(` 打头的嵌套声明符，而是函数参数表。
+ * 用于 compat 下提前报 `'tuple' element cannot be a function type`（否则
+ * parse_declarator 会把它当成 `(name)` 形态的嵌套声明符吞掉）。 */
+static int pa_tuple_fn_elem_look(void)
+{
+    int q = 0;
+    int d = 0;
+    int r = 0;
+
+    while (q < PA_LOOK && pa_peek(q) && pa_peek(q)->kind == TK_IDENT
+           && is_typename_tok(pa_peek(q)))
+        q++;
+    if (q == 0 || q >= PA_LOOK)
+        return 0;
+    if (!(pa_peek(q) && pa_peek(q)->kind == TK_PUNCT && tok_eq(pa_peek(q), "(")))
+        return 0;
+    if (q + 1 < PA_LOOK && pa_peek(q + 1) && pa_peek(q + 1)->kind == TK_PUNCT
+        && (tok_eq(pa_peek(q + 1), "*") || tok_eq(pa_peek(q + 1), "(")))
+        return 0;
+    for (r = q; r < PA_LOOK; r++) {
+        Tok *t = pa_peek(r);
+
+        if (!t || t->kind != TK_PUNCT)
+            continue;
+        if (tok_eq(t, "(")) {
+            d++;
+        } else if (tok_eq(t, ")")) {
+            d--;
+            if (d == 0) {
+                Tok *nx = pa_peek(r + 1);
+
+                return nx && nx->kind == TK_PUNCT
+                       && (tok_eq(nx, ",") || tok_eq(nx, ")"));
+            }
+        }
+    }
+    return 0;
+}
 
 static u32 parse_typespec(void)
 {
@@ -188,11 +251,15 @@ static u32 parse_typespec(void)
          * 当成"隐式 int 的元素名"悄悄放过（tests/errors/tuple.c6）。 */
         if (PA_IS_IDENT("error"))
             pa_error("'error' can only be a return type, not a tuple element");
+        if (PA_COMPAT_DIAG && pa_tuple_fn_elem_look())
+            pa_error("'tuple' element cannot be a function type");
         tys[tn++] = parse_typename();
         if (pa_is_ch(',')) {
             while (tn < TUPLE_MAXN && pa_accept_ch(',')) {
                 if (PA_IS_IDENT("error"))
                     pa_error("'error' can only be a return type, not a tuple element");
+                if (PA_COMPAT_DIAG && pa_tuple_fn_elem_look())
+                    pa_error("'tuple' element cannot be a function type");
                 tys[tn++] = parse_typename();
             }
             pa_expect_ch(')');
@@ -210,8 +277,10 @@ static u32 parse_typespec(void)
     /* 托管引用 `@T`：表示上和 `T *` 一样（对象头 + 引用计数还没做，
      * 见 docs/manual/gc.md 与 todo 的 P6-6）。`shared`/`weak`/`own` 是
      * 所有权修饰符，先按普通强引用处理。 */
+    int had_mgd_q = 0;
     while (c6_kw()
            && (PA_IS_IDENT("shared") || PA_IS_IDENT("weak") || PA_IS_IDENT("own"))) {
+        had_mgd_q = 1;
         if (PA_IS_IDENT("weak"))
             PA_MGD_KIND = 1;
         else if (PA_IS_IDENT("own"))
@@ -220,6 +289,8 @@ static u32 parse_typespec(void)
             PA_MGD_SHARED = 1;
         pa_advance();
     }
+    if (PA_COMPAT_DIAG && had_mgd_q && !pa_is_ch('@') && !PA_NEW_TYPE)
+        pa_error("'weak', 'own' and 'shared' are only valid in front of '@'");
     if (pa_is_ch('@')) {
         u32 it = 0;
         int save_at = PA_TYPE_ATOM;
@@ -228,6 +299,8 @@ static u32 parse_typespec(void)
         PA_TYPE_ATOM = 0;
         it = parse_typespec();
         PA_TYPE_ATOM = save_at;
+        if (PA_COMPAT_DIAG && it == ty_void())
+            pa_error("'@' needs an object type, not 'void'");
         /* 闭包本身就是一个托管引用（单字，堆上的 {代码, 环境}），外面再套
          * 一层 `@` 没有意义（tests/errors/closure_signature.c6）。 */
         if (ty_is_closure(it, NULL) && in_c6_tu())
@@ -303,8 +376,12 @@ static u32 parse_typespec(void)
         /* c6 错误通道返回类型：`T!error`。完整语义（错误值是个带 id 的载荷、
          * catch 绑定）还没做，这里先按 `T` 解析，返回 err(id,msg) 就是那个 id。 */
         if (pa_is_ch('!') && pa_peek(1) && pa_peek(1)->kind == TK_IDENT) {
-            if (base && ty_is_array(base))
-                pa_error("'!error' 不支持数组返回类型");
+            if (base && ty_is_array(base)) {
+                if (PA_COMPAT_DIAG)
+                    pa_error("'!error' does not support a '%s' return type", ty_disp(base));
+                else
+                    pa_error("'!error' 不支持数组返回类型");
+            }
             PA_FALLIBLE = 1;
             pa_advance();
             pa_advance();
@@ -398,11 +475,17 @@ static u32 parse_typespec(void)
         /* `async T f(…)`：c6c 没有协程调度器，async 函数就是普通函数（和
          * rt.c6 里那组 __c6_co_* 桩一个口径）。这里只把 async 吃掉。 */
         /* `async (int, int) f()`：返回类型也可以是元组，所以后面跟 `(` 也算。 */
+        /* `async @T f(…)` / `async weak @T`：返回引用却没写 shared。 */
         if (PA_IS_IDENT("async") && c6_kw() && pa_peek(1)
             && (pa_peek(1)->kind == TK_IDENT
-                || (pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "(")))) {
+                || (pa_peek(1)->kind == TK_PUNCT
+                    && (tok_eq(pa_peek(1), "(") || tok_eq(pa_peek(1), "@"))))) {
             pa_advance();
             PA_ASYNC = 1;
+            if (pa_is_ch('@')
+                || (c6_kw() && PA_IS_IDENT("own")))
+                pa_error("an 'async' return value that carries a reference "
+                         "requires 'shared'");
             /* `async (int, int) f(…)`：返回类型是元组。元组那条分支在说明符
              * 循环之前就判过了（那时当前还是 `async`），所以这里补一次。 */
             if (pa_is_ch('(')) {
@@ -520,8 +603,36 @@ static u32 parse_typespec(void)
     if (!base && !saw_int) {
         Tok *t = pa_cur();
 
+        if (PA_COMPAT_DIAG && t->kind == TK_IDENT && t->len == 5
+            && memcmp(tok_data(t), "error", 5) == 0
+            && (PA_IN_PARAM_TYPE
+                || (pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+                    && TOK_EQ(pa_peek(1), "[")))) {
+            Tok *e1 = pa_peek(1);
+
+            if (e1 && e1->kind == TK_PUNCT && TOK_EQ(e1, "[")) {
+                pa_error("'error' can only be a return type, not a slice element");
+                pa_advance();
+                if (pa_is_ch('[') && pa_peek(1)
+                    && pa_peek(1)->kind == TK_PUNCT && TOK_EQ(pa_peek(1), ":")) {
+                    pa_advance();
+                    pa_advance();
+                    if (pa_is_ch(']'))
+                        pa_advance();
+                    else
+                        pa_expect_ch(']');
+                    base = ty_slice_chk(ty_int());
+                } else {
+                    base = ty_int();
+                }
+            } else {
+                pa_error("'error' can only be a return type, not a parameter");
+                pa_advance();
+                base = ty_int();
+            }
+        }
         /* 模板实例可以直接写在类型位置：`Vect@int v;`（不带 `struct`） */
-        if (t->kind == TK_IDENT && pa_peek(1)->kind == TK_PUNCT
+        if (!base && t->kind == TK_IDENT && pa_peek(1)->kind == TK_PUNCT
             && TOK_EQ(pa_peek(1), "@")) {
             Tmpl *tp = tmpl_find(tok_data(t), t->len);
 
@@ -594,6 +705,45 @@ static u32 parse_typespec(void)
                         }
                         t = pa_cur();
                         s = ls2;
+                    } else if (PA_COMPAT_DIAG) {
+                        char qfull[256] = {0};
+                        char qmod[256] = {0};
+                        u32 qfl = 0;
+                        u32 qml = 0;
+                        u32 qi3 = 0;
+                        Tok *s1t3 = pa_peek(2);
+
+                        for (qi3 = 0; qi3 < qk2; qi3++) {
+                            Tok *kt3 = pa_peek((int)qi3);
+
+                            if (!kt3)
+                                break;
+                            if ((qi3 & 1) == 0) {
+                                if (qi3 > 0 && qfl + 1 < sizeof(qfull))
+                                    qfull[qfl++] = '.';
+                                if (qfl + kt3->len < sizeof(qfull)) {
+                                    memcpy(qfull + qfl, tok_data(kt3), kt3->len);
+                                    qfl += kt3->len;
+                                    qfull[qfl] = 0;
+                                }
+                            }
+                        }
+                        if (s1t3 && s1t3->kind == TK_IDENT
+                            && t->len + 1 + s1t3->len < sizeof(qmod)) {
+                            memcpy(qmod, tok_data(t), t->len);
+                            qml = t->len;
+                            qmod[qml++] = '.';
+                            memcpy(qmod + qml, tok_data(s1t3), s1t3->len);
+                            qml += s1t3->len;
+                            qmod[qml] = 0;
+                        }
+                        if (qfl && qml && pa_imp_has(qmod, qml)) {
+                            pa_error("'%s' undeclared", qfull);
+                            for (qi3 = 0; qi3 < qk2; qi3++)
+                                pa_advance();
+                            base = ty_int();
+                            goto typespec_done;
+                        }
                     }
                 }
             }
@@ -621,8 +771,17 @@ static u32 parse_typespec(void)
                  * 是在循环之后才认的，循环里那段 `!error` 处理走不到，
                  * 得在这里补一次，否则 `i64` 被当成声明符名字，报"顶层声明缺名字" */
                 if (pa_is_ch('!') && pa_peek(1) && pa_peek(1)->kind == TK_IDENT) {
-                    if (base && ty_is_array(base))
-                        pa_error("'!error' 不支持数组返回类型");
+                    if (base && ty_is_array(base)) {
+                        if (PA_COMPAT_DIAG) {
+                            char rb[160] = {0};
+
+                            ty_tdisp_into(base, rb, sizeof(rb), 0);
+                            pa_error("'!error' does not support a '%s' return type",
+                                     rb);
+                        } else {
+                            pa_error("'!error' 不支持数组返回类型");
+                        }
+                    }
                     PA_FALLIBLE = 1;
                     pa_advance();
                     pa_advance();
@@ -1062,7 +1221,13 @@ static u32 parse_param_list(u32 fnret, Declarator *d)
             d->variadic = 1;
             break;
         }
-        pt = parse_typespec();
+        {
+            int save_ptm = PA_IN_PARAM_TYPE;
+
+            PA_IN_PARAM_TYPE = 1;
+            pt = parse_typespec();
+            PA_IN_PARAM_TYPE = save_ptm;
+        }
         if (!pt)
             d->knr = 1;         /* 裸标识符形参：旧式（K&R）参数表 */
         PA_IN_PARAMS = 1;
@@ -2864,8 +3029,12 @@ static void iface_check_impl(u32 ty, u32 ifx)
         u32 i = 0;
 
         if (!ms || !ms->is_func) {
+            const char *inm = ty_disp(ty);
+
+            if (PA_COMPAT_DIAG && sym_tag_name(ty))
+                inm = sym_tag_name(ty);
             pa_error("'%s' does not implement interface '%.*s': missing method '%.*s'",
-                     ty_disp(ty), (int)IFACE_NLEN[ifx], IFACE_NAME[ifx],
+                     inm, (int)IFACE_NLEN[ifx], IFACE_NAME[ifx],
                      (int)IFACE_MLEN[ifx][k], IFACE_MET[ifx][k]);
             continue;
         }

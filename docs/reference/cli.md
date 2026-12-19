@@ -85,8 +85,9 @@ c6c 的类型系统只把 `const` 记在**对象**上（`int *const p`），基�
 
 | 选项 | 作用 |
 |---|---|
-| `--emit-c` | c6c 的 **public 进程内 std AST → 可读 C99 后端**，实现位于 `std/analysis/emitc.c6` + `c6c/src/stdemitc.c6`；不启动独立发射器、不产 `.o`。默认真实 per-file，支持 `-o`/`-I`/`--line-markers`/`--c99-runtime=shared\|inline\|none`/`--no-bounds` 与单文件 `-test`（[c99-backend.md](c99-backend.md)） |
+| `--emit-c` | c6c 的 **public 进程内 std AST → 可读 C99 后端**，实现位于 `std/analysis/emitc.c6` + `c6c/src/stdemitc.c6`；不启动独立发射器、不产 `.o`。默认真实 per-file，支持 `-o`/`-I`/`--line-markers`/`--c99-runtime=shared\|inline\|none`/`--no-bounds` 与单文件 `-test`（[c99-backend.md](c99-backend.md)）。在 `-D<片段>` 聚焦模式下启用 native 兼容诊断预检，按 `tests/errors/*.c6` 普通 `// EXPECT` 的英文文案报错（失败 rc1、不写产物）；无 `-D` 的常规发射保留 C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源告警与环处理等） |
 | `--single-c` | 配 `--emit-c`：把命令行输入及其 import 闭包合并成一个 `.c`；缺省输出 `a.c`，不能配 `-o <目录>/` |
+| `--split-c` | 配 `--emit-c` 的**多文件自举形态**：恰好一个输入 + 已有 `-o <目录>/`，按闭包里原始 `.c6` 来源拆成共享声明头 `<basename>_split.h` + 多个独立 `.c` 分片（c6c 自身 `c6c_split.h` + 58 分片；每片非空且含真实定义）。与 `--single-c` 互斥，不支持 `--dump-ast`/`--check`/`-test`；程序含闭包/async/GC/spawn/接口/泛型实例/test 时显式报错不落盘。见 [c99-backend.md](c99-backend.md)「public C99 后端自举」 |
 | `--dump-ast` / `--check` | public std AST/parser 诊断口，不要求另带 `--emit-c`：前者打印真实 AST，后者只查错且不写 C；非法输入 rc1，诊断带真实 `file:line:col`。native 的 `-fsyntax-only` 是另一条前端路径 |
 | `-c99` / `-o *.c` / `-o <目录>` / `-o <路径>/` | tcc 形态：选 C 后端；`-o <目录>` 给每个输入 TU 一个 `<目录>/<输入>.c` |
 | `--emit-llvm` | 两边都有：输出 LLVM IR（c6c 见 [c6c/README.md](../../c6c/README.md)，tcc 见 [llvm-backend.md](llvm-backend.md)） |
@@ -99,6 +100,11 @@ public C99 的逐文件输出规则如下：
   驱动不自动 `mkdir`；不给 `-o` 时写当前目录 `<basename>.c`。
 - 单输入也可给 `-o out.c`；多输入给 `-o out.c` 必须加 `--single-c`。两个输入拍平到
   同一路径会在写盘前以 rc2 报冲突；`--single-c` 中至多一个 `main`，多个以 rc1 拒绝。
+- `--split-c` 只接受单输入 + 现有 `-o <目录>/`：不按 basename 拍平，而按闭包里
+  原始 `.c6` 源文件分片（路径非字母数字字符换成 `_` 再加 `.c`）；给 `-o` 文件/
+  不存在目录、多输入或与 `--single-c` 同用都 rc2 拒绝。共享头承接类型/原型/extern，
+  分片只放各源文件自己的定义并首行 include 共享头；顶层 `static`/`inline` 提升为
+  外部链接、未定长数组 extern 从初值列表补上界、同名 tentative 变量只留一条定义。
 - `--dump-ast` 打印每个 unit 的真实 `ast_dump` 后退出 0，不写 C；`--check` 合法输入
   rc0、非法输入 rc1，成功或失败都不写 C。未知选项、缺参数与非法用法 rc2。
 - 旧的独立 C99 发射器、转交选项及其环境变量已经移除；旧合并别名在外层与内层均按
@@ -242,9 +248,9 @@ CMake 安装与 `c6c install` 给出同一套落点：
 | `cmake --build build --target test-all` | `selftest` + `test` + `c6selfcheck` + 标准库 + freestanding/裸机（等价于 `ctest --test-dir build -L core -j N`） |
 | `cmake --build build --target check-all` | **提交/发布前跑这一条**：全部回归门禁用例（等价于 `ctest --test-dir build -L regression -LE aux -j N`）；每用例独占 `build/tests/<用例>/`，整组并发，fstest / tests2 / source-tree 三组用 `RESOURCE_LOCK` 互斥。`-DC6_CHECK_JOBS=1` 则整轮串行 |
 | `cmake --build build --target check-aux` | 单独跑 4 个 `aux` 用例（`check-tcc` / `ubcheck` / `safegate` / `bench-async`）；`bench-async` 需要 g++/rustc/go |
-| `cmake --build build --target fast` | **c6c 替换 c6 的快速门禁**（≈40 s）：`lint` + `unit`/`irtest`/`hello`/`ctest-c6c` + `runflag`/`testflag`/`pmtest` + `objcheck`/`ldcheck`/`dyncheck`/`sharedcheck`/`printfcheck`/`esccheck`/`tmplcheck`/`bcheck`/`dbgcheck`/`asmcheck`/`a64check`/`archcheck`/`embedcheck`/`pkgcheck` + 外部语料 `c99suite`（c-testsuite 150 条）+ 上游 `tests1-check`/`tests2-check` + `llvmtest`。就是 CMake target `fast` 本身，不走 ctest |
-| `cmake --build build --target check-all-c6c` | **c6c 替换 c6 的全量门禁**（≈4 min）：`check-all-c6c` 覆盖的全量验收（自举 fixpoint / 三后端 / std 381 / tests / 诊断 / c99suite / `build-tcc` 编出 tcc 跑上游 tests2 + 第三代 selfhost）再加 `tests1-check`、`tests2-check` 两条上游闸门 |
-| `cmake --build build --target check-c6c` | 同一套 c6c 验收的 ctest 入口（`-L c6c -LE perf`，ON 树 8 条用例；OFF 树另加 92 条回归为 100 条；`check-c6c-perf` 再加性能/内存门槛） |
+| `cmake --build build --target fast` | **c6c 替换 c6 的快速门禁**（本机合并树 -j8 实测 85 s，含 c99c6 23 s）：`lint` + `unitcheck`/`hello`/`ctest-c6c` + `runflag`/`testflag`/`outflag`/`pmtest`/`stage1check` + `objcheck`/`ldcheck`/`dyncheck`/`sharedcheck`/`sousecheck`/`printfcheck`/`esccheck`/`tmplcheck`/`bcheck`/`c99cli`/`c99ext`/`c99import`/`c99c6`/`ubcli`/`ubcli-complete`/`ubpp`/`dbgcheck`/`asmcheck`/`asmnativecheck`/`a64check`/`archcheck`/`wasmcheck`/`embedcheck`/`pkgcheck` + 外部语料 `c99suite`（c-testsuite 150 条）+ 上游 `tests1-check`/`tests2-check`/`ctutest` + LLVM 后端差分门禁（`C6C_LLVM_TARGETS`）。就是 CMake target `fast` 本身，不走 ctest |
+| `cmake --build build --target check-all-c6c` | **c6c 替换 c6 的全量门禁**（本机合并树 -j8 实测 221 s，含 `c6c99selfhost` 12/0 与 `/tmp/linux-6.12` 下 `kernelvmlinux` 阶段 B 真链真启动 PASS（6 个 c6c .o 替换重链 + qemu 启动到 VFS panic，验证日志 `/tmp/c6c-vmlinux-backup.2297958`）；缺内核树且 `KERNEL_NO_DOWNLOAD=1` 时按脚本边界 SKIP(0)）：`check-all-c6c` 覆盖的全量验收（自举 fixpoint O0/O1/O2/O3 / 三后端 / std 401 / tests 162+96 / 诊断 327（43 文件，逐字命中 10 条） / c99c6 432/0（tests 111 份 + generic `OUTPUT 7` 统一 / 3 EXPECT-C99 / 315 普通 EXPECT 全覆盖 / freestanding 3 例） / c99suite 150/0（超出口径 0，00046 转正） / `c6c99selfhost` public C99 多文件自举 12/0（59 文件 4,138,030 B、manifest `b62b51ef8f13385a8311728a2621744068acc4caab2e9dbcf85d311794b0d656`） / `build-tcc` 编出 tcc 跑上游 tests2 118/8/18 + 第三代 selfhost）再加 `tests1-check`、`tests2-check` 两条上游闸门；`kernelvmlinux` 默认只跑阶段 B（Linux 6.12：6 个 c6c .o 替换重链 vmlinux/bzImage，qemu 启动到预期 VFS panic，实测 PASS），缺内核树/依赖按脚本边界 SKIP(0)；全量 TU 阶段 A 用 `SKIP_ALL_TU=0` 显式诊断（6.12：2870 TU，PASS=2781/FAIL=89，失败全在 i915 前端已知缺口，如实 exit 1，不冒充全绿） |
+| `cmake --build build --target check-c6c` | 同一套 c6c 验收的 ctest 入口（`-L c6c -LE perf`，ON 树 10 条用例；OFF 树另加 92 条回归为 102 条；`check-c6c-perf` 再加性能/内存门槛） |
 
 ### 标准库
 
@@ -279,6 +285,13 @@ CMake 安装与 `c6c install` 给出同一套落点：
 | `cmake --build build --target wasmrt` | 编目标平台运行库 `tcc/libtcc1-<arch>.a`（需要 clang） |
 | `cmake --build build --target wasmtest` | `--target=<triple>` 出 `.wasm`，再用 node 跑一遍 |
 
+public `c6c --emit-c` 也覆盖 `examples/freestanding_{fstr,go,noos}.c6` 的宿主运行口径：
+程序无 `main` 但定义 `_start` 时，发射器把 `_start`（原型/定义/调用）改名
+`c6_freestanding_start` 并合成宿主 `int32_t main(void)` 包装，生成 C 由宿主 gcc
+严格编译链接运行（`c99c6` 门禁：fstr rc0/stdout 4 行、go `-pthread` 真并发 rc0、
+noos rc132 SIGILL 且 stdout 空；rc139 失败直接红）。它依赖宿主 libc，不是无 libc/
+裸机验证；真裸机仍走上面的 `fstest*`。
+
 ### C99 输出后端
 
 默认 c6c 用 `--emit-c`；tcc 形态用 `-c99` / `-o *.c`。两条路径的细节见
@@ -287,8 +300,8 @@ CMake 安装与 `c6c install` 给出同一套落点：
 | 目标 | 作用 |
 |---|---|
 | `cmake --build build --target c99` | 兼容旧脚本的占位目标（c6c 用 `--emit-c`，tcc 形态用 `-c99`） |
-| `cmake --build build --target c99test` | 与 `selftest` 同一套用例，经 C 后端后用 `gcc` 编译运行 |
-| `cmake --build build --target c99tcc-test` | 同上，宿主编译器换成 `tcc/c6`（tcc 形态专属，整条链不需要 gcc） |
+| `cmake --build build --target c99test` | public `c6c --emit-c --single-c` 对 native 差分（`c6c/tests/c` 语料，`c6c/tests/c99-diff.sh`） |
+| `cmake --build build --target c99tcc-test` | tcc 形态专属（`C6_ENABLE_TCC=ON`）：同一个 `tcc/c6` 产出的 C 再由 tcc 自身编（整条链不需要 gcc） |
 
 ### 自举
 
@@ -296,7 +309,8 @@ CMake 安装与 `c6c install` 给出同一套落点：
 |---|---|
 | `cmake --build build --target selfhost` | **默认路径**：宿主 cc 引导出 c6c，c6c 编自己两遍，逐字节 fixpoint |
 | `cmake --build build --target c6selfcheck` | tcc 形态专属：`tcc/tcc.c` 拷成 `.c6` 用 c6 规则编译（「变量必须初始化」最严格的回归） |
-| `cmake --build build --target c99selfhost` | tcc 形态的 C99 路线：生成 C → `gcc` → `stage2` → `stage3` → 比对 |
+| `cmake --build build --target c6c99selfhost` | **public C99 后端的 c6c 自身多文件自举**：`--emit-c --split-c`（`c6c_split.h` 350,850 B + 58 `.c` 分片 3,787,180 B，共 59 文件 4,138,030 B）→ 宿主 cc `-std=c99 -O2 -Wall -Wextra` 并行 `-P $(nproc)` 逐片 `-c`（61 警告记账/0 error，check-all 实测 14.1 s、单跑 14.3 s）→ 链接 stage2（76 ms，2,103,664 B，sha256 `c112c391abe0940e620f4cd47e6c34bda3e7cde8f8533f81ae776be32992395d`）→ stage2 再发射 59/59 逐字节 fixpoint（manifest `b62b51ef8f13385a8311728a2621744068acc4caab2e9dbcf85d311794b0d656`）→ 并行编 stage3 复验运行/再发射（stage3 与 stage2 二进制 sha256 相同）+ stage2 native 样例 15/0；脚本 `c6c/tests/c99-selfhost.sh`，CTest `c6c-c99selfhost`（label `c6c`，`RESOURCE_LOCK c6c-builddir`，TIMEOUT 1800），门禁 12 通过 / 0 失败（单跑 211.0 s ≈3.5 min，check-all-c6c 复验 12/0；check-all-c6c 全量 221 s），只进 `check-all-c6c`，不进 `fast` |
+| `cmake --build build --target c99selfhost` | tcc 形态的 C99 路线（`-DC6_ENABLE_TCC=ON` 相关）：生成 C → `gcc` → `stage2` → `stage3` → 比对；与 `c6c99selfhost` 区分 |
 | `cmake --build build --target c99selfhost-tcc` | 同上，但生成的 C 也由 tcc 自己编（不需要 gcc） |
 
 默认路径与 tcc 形态的自举路线都会做 bootstrap fixpoint 比对，再用最终编译器编并运行一个小程序；

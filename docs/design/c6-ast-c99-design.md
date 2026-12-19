@@ -1,8 +1,8 @@
 # c6 → AST → 人类可读 C99 设计
 
-> **状态**：设计（阶段 D/E/F 部分已落地：`c6c99` CLI + `c6c --emit-c99` 转交 + `c99cli`/`c99perf` 门禁；见文末「实现记录」） · **索引**：[文档索引](../README.md) · **相关**：[c99-backend.md](../reference/c99-backend.md)、[cli.md](../reference/cli.md)、[ubcheck.md](../ubcheck.md)、[grammar.md](../reference/grammar.md)、[stdlib.md](../stdlib.md)
+> **状态**：设计已落地并接管现行 public `c6c --emit-c`（默认 per-file、`--single-c` 合并；旧 IR 后端与独立 `c6c99` 已删除；现役门禁 `c99cli`/`c99ext`/`c99import`/`c99c6`/`c99test`/`c99perf`；见文末「实现记录」与 [c99-backend.md](../reference/c99-backend.md)） · **索引**：[文档索引](../README.md) · **相关**：[c99-backend.md](../reference/c99-backend.md)、[cli.md](../reference/cli.md)、[ubcheck.md](../ubcheck.md)、[grammar.md](../reference/grammar.md)、[stdlib.md](../stdlib.md)
 >
-> 一句话：在 `std/analysis/` 补一份可复用的 c6 AST（`std.analysis.ast`），以它作为语法唯一事实来源；在 AST 之上做语义整理，再发**默认一源文件一 `.c`、可选单文件合并**的人类可读 C99。旧 `--emit-c` 保持不动，继续作为机器可读的差分尺子与自举通道。
+> 一句话：在 `std/analysis/` 补一份可复用的 c6 AST（`std.analysis.ast`），以它作为语法唯一事实来源；在 AST 之上做语义整理，再发**默认一源文件一 `.c`、可选单文件合并**的人类可读 C99。该设计已成现行实现；写作时的旧 `--emit-c` 路径已删除，历史口径保留在文末实现记录。
 
 ## 目录
 

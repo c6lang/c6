@@ -3,24 +3,28 @@
 # 由 cmake/C6C.cmake 在 C6CCheck.cmake 之后 include（依赖那里定义的全部
 # 验收 target 名字）。
 #
-#   fast            ≈40 s：日常改一行跑这条（外部语料也是它的一部分，不是可选）
-#   check-all-c6c   ≈4 min：提交/发布前，再加自举 fixpoint / std / 诊断 / 嵌出 tcc
-#                   （Linux 内核链接 + 启动拆成独立用例 c6c-kernelvmlinux，CI 单独跑）
+#   fast            ≈85 s（合并树 -j8 暖态实测）：日常改一行跑这条（外部语料也是它的一部分，不是可选）
+#   check-all-c6c   ≈221 s（合并树 -j8 实测，含 c6c99selfhost 多文件自举单跑 ≈211 s
+#                   但并发重叠、kernelvmlinux 阶段 B 真跑 PASS）：提交/发布前，再加自举
+#                   fixpoint / c99test / std / 诊断 / 嵌出 tcc（Linux 内核另注册独立用例
+#                   c6c-kernelvmlinux，CI 可单独调度；check-all-c6c 默认也真跑阶段 B）
 #   check-all-perf  再加验收 (4) 的跑分与内存门槛
 #
 # fast 挪出去的都是"要重跑一整遍全量编译"的：selfhost + selftest（两遍 ~12 MB
-# 全量编译）、stdtest（401 个模块）、test + diagtest（120+ 用例与 316 条诊断）、
-# c99test（51 条 gcc 差分，165 s）、build-tcc（编 tcc + 第三代 selfhost）。
+# 全量编译）、stdtest（401 个模块）、test（162 前端 / 96 跑通）+ diagtest（43 文件
+# 327 条诊断）、c99test（public C99 差分 112/0/跳过 1）、build-tcc（编 tcc + 第三代
+# selfhost）、c6c99selfhost（--split-c 多文件 c6c 自举，单跑 211.0 s；合并树
+# check-all-c6c 全量 221.1 s，含 c6c99selfhost 复验 12/0 与 kernelvmlinux 阶段 B PASS）。
 
 add_custom_target(fast
   DEPENDS lint unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
-          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext c99import ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
+          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext c99import c99c6 ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
           embedcheck pkgcheck tests2-check tests1-check ctutest c99suite ${C6C_LLVM_TARGETS}
-  COMMENT "c6c: fast（快速门禁 ≈40 s，含外部语料 c99suite / 上游 tests1·tests2 / native 内联汇编机器码 / wasm32 直出 / public C99 import 闭包 / tests/unit 单元测试（含 bf16 三后端））")
+  COMMENT "c6c: fast（快速门禁 ≈85 s（合并树 -j8 暖态），含外部语料 c99suite / 上游 tests1·tests2 / native 内联汇编机器码 / wasm32 直出 / public C99 import 闭包与 tests/ 全语料 c99c6 / tests/unit 单元测试（含 bf16 三后端））")
 
 add_custom_target(check-all-c6c
   DEPENDS unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
-          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext c99import ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
+          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext c99import c99c6 c6c99selfhost ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
           embedcheck pkgcheck ctutest selfhost selfhost-opt selftest stdtest diagtest c99test
           c99suite ${C6C_LLVM_TARGETS} test-c6c build-tcc tests1-check tests2-check regression-c6c kernelvmlinux
   COMMENT "c6c: check-all-c6c（全量验收：fixpoint / 全部后端 / wasm32 直出 / 语料 / 编出 tcc + 第三代 selfhost + c6c .o 链接 vmlinux 启动）")
@@ -83,17 +87,38 @@ if(BUILD_TESTING)
   set_tests_properties(c6c-c99import PROPERTIES LABELS "c6c" TIMEOUT 900
                        RESOURCE_LOCK "c6c-builddir")
 
+  # tests/ 全语料 C99 门禁（111 份语料 + 3 EXPECT-C99 片段 + 315 条普通 EXPECT 片段
+  # + freestanding 3 例 = 432 项检查；普通 EXPECT 逐片段 -D 兼容预检，失败非零且不落产物）。脚本只读
+  # 语料、产物全在 mktemp，不写 c6c/build/，仍挂同一把 RESOURCE_LOCK 与 public
+  # C99 家族一起串行，避免和写 builddir 的用例并发抢资源。
+  add_test(NAME c6c-c99c6
+           COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+                   --target c99c6)
+  set_tests_properties(c6c-c99c6 PROPERTIES LABELS "c6c" TIMEOUT 900
+                       RESOURCE_LOCK "c6c-builddir")
+
+  # public C99 后端 c6c 自举（--split-c 多文件 + 并行 -c 编 stage2/stage3 +
+  # 逐字节 fixpoint + native 样例）。与 tcc 形态的 regression `c99selfhost`
+  # 不同；产物全在脚本 mktemp，不写 build，仍挂 c6c-builddir 锁与 C99 家族串行。
+  add_test(NAME c6c-c99selfhost
+           COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+                   --target c6c99selfhost)
+  set_tests_properties(c6c-c99selfhost PROPERTIES LABELS "c6c" TIMEOUT 1800
+                       RESOURCE_LOCK "c6c-builddir")
+
   add_test(NAME c6c-pm
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target pmtest)
-  # pm-tests.sh 含两次 dogfood 自编译（各 ~200 s，加载中的 CI runner 上更慢），
-  # 83 项检查整体实测 ~1100 s；600 s 会超时，且在 -j 并发下 CTest 杀掉本用例
-  # 的 pmtest 构建进程树时会连带打断 c6c-check-all 里同一 target 的构建。
+  # pm-tests.sh 含两次 dogfood 自编译（加载中的 CI runner 上更慢），
+  # 88 项检查较重（含 install/--locked 正反/并发/新布局等）；TIMEOUT 给 1800 s 留余量，
+  # 且在 -j 并发下 CTest 杀掉本用例的 pmtest 构建进程树时会连带打断 c6c-check-all 里同一 target 的构建。
   set_tests_properties(c6c-pm PROPERTIES LABELS "c6c" TIMEOUT 1800
                        RESOURCE_LOCK "c6c-builddir")
 
-  # Linux 内核链接 + qemu 启动：重量级（下载/构建内核 + 启动），不放 c6c 标签，
-  # 免得 c6c 主 job 重复跑；CI 用 `ctest -R '^c6c-kernelvmlinux$'` 单独调度。
-  # 脚本在依赖不全时会 SKIP(0)，CI job 会先备好内核源码与 pc-bios 让它真跑。
+  # Linux 内核链接 + qemu 启动：重量级（gcc 基线 + 6 个 c6c .o 替换重链 + qemu 启动），
+  # 不放 c6c 标签，免得 c6c 主 job 重复跑；CI 用 `ctest -R '^c6c-kernelvmlinux$'` 单独调度。
+  # 脚本默认只跑阶段 B（SKIP_ALL_TU=1）；依赖不全/缺内核树时 SKIP(0)，CI job 备好
+  # /tmp/linux-6.12 与 pc-bios 让它真链真启动；全量 TU 阶段 A 用 SKIP_ALL_TU=0 显式诊断
+  # （6.12 实测 PASS=2781/FAIL=89，失败全在 i915 前端已知缺口，如实退出 1，不伪绿）。
   add_test(NAME c6c-kernelvmlinux
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target kernelvmlinux)
   set_tests_properties(c6c-kernelvmlinux PROPERTIES LABELS "linux-kernel" TIMEOUT 3600)

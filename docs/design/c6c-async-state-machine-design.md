@@ -1,5 +1,7 @@
 # c6c async 状态机移植设计（设计口径：状态机 + 单线程协作式，无固定上限）
 
+> **2026-12-19 状态**：本设计与 native/C99 两侧的 async/spawn/co/task/thread 路径均已落地（`tests/` 全语料 `c99c6` 与 `c99ext` 正例覆盖）；下文保留设计口径与验收门槛。
+>
 > 目标：把 `c6c/lib/rt.c6` 的「一任务一 OS 线程 + futex 交接 + poll 64 槽」实现，
 > 换成 c6 原本设计的「任务帧在任务块 + await 恢复标签 + 单线程 epoll 调度」。
 > 参考实现：`tcc/tccgen.c`（async 代码生成）+ `tcc/lib/libtcc1.c`（任务/帧/调度器），

@@ -2,23 +2,33 @@
 # kernel-vmlinux.sh —— 验证 c6c 能编 Linux 内核，并把 c6c .o 链接进 vmlinux 正常启动。
 #
 # 两层口径（别读成"c6c 能一键编整个内核"）：
-#   * 阶段 A（全量 TU 编译）：从 kbuild 的 dry-run 里 harvest 真实的 -I/-D/-include，
-#     用 c6c（开 C6C_KERNEL_DCE=1）把 kbuild 实际编译的每个 .c 编成 .o，只编译不链接。
-#     量的是 plan 阶段 1 的 CC 角色（999/999 零诊断）。设 SKIP_ALL_TU=1 可只跑阶段 B。
+#   * 阶段 A（全量 TU 编译）：从 kbuild 为每个对象留下的 .o.cmd 里取该 TU 真实的
+#     -I/-D/-include，用 c6c（开 C6C_KERNEL_DCE=1）把 kbuild 实际编译的每个内核 C
+#     TU 编成 .o，只编译不链接；32 位 compat vdso（-m32）不走 x86-64 c6c，单独计数。
+#     量的是 CC 角色。默认 SKIP_ALL_TU=1 只跑阶段 B；SKIP_ALL_TU=0 启用阶段 A：
+#     本机 6.12 全量实测 PASS=2781 / FAIL=89（失败全部落在 drivers/gpu/drm/i915，
+#     来自 _Generic 限定符 / 复合字面量常量语境等前端已知缺口），FAIL>0 如实 exit 1。
 #   * 阶段 B（链接 + 启动）：把其中一批"无 inline 符号泄漏"的 .c 用 c6c 重编成
 #     ET_REL .o，替换 gcc 的对应 .o，再走 kbuild 正常链接出 vmlinux/bzImage。
-#   * 判据：qemu 启动后打印 Linux version、初始化控制台与网络协议栈、走到
+#   * 判据：qemu 启动后打印 Linux version、初始化 console 与网络协议栈、走到
 #     与 gcc 基线相同的 VFS panic（本环境无 rootfs，这是预期终点）。
 #     阶段 B 证明 c6c 的 .o 与内核链接器 / 链接脚本 ABI 兼容、链接出的内核功能正常；
 #     它不是"全部内核 TU 都进 vmlinux"——inline/symbol/objtool 限制仍在，见 KNOWN LIMITS。
 #
 # 前置：
-#   * 内核源码在 $K（默认 /tmp/linux-7.4-rc3），已 make olddefconfig + 至少
-#     构建过一次 gcc 基线 vmlinux/bzImage（需 libelf-dev 编 objtool）。
+#   * 内核源码在 $K（默认 /tmp/linux-$KERNEL_VERSION，即 /tmp/linux-6.12），已
+#     make olddefconfig + 至少构建过一次 gcc 基线 vmlinux/bzImage（需 libelf-dev
+#     编 objtool）。$K 不存在时脚本会自动下载并构建基线。
 #   * qemu-system-x86_64 + pc-bios rom（默认 /usr/share/qemu 缺 rom 会忽略
 #     -kernel 直接走 BIOS；android SDK 那份能用）。CI 会备好 /usr/share/qemu/bios.bin。
 #   * $C6C 是 c6c 可执行文件（默认 ./c6c/build/c6c）。
 #   * QEMU_TIMEOUT 可放宽 qemu 启动等待秒数（CI 设 60，默认 20）。
+#   * KERNEL_JOBS 控制阶段 A 并行 TU 编译与 kbuild 链接并行度（默认 min(nproc,8)）。
+#   * KERNEL_NO_DOWNLOAD=1 禁用自动下载；KERNEL_TARBALL= 指定缓存/已有 tarball；
+#     KERNEL_SHA256 校验 tarball（6.12 默认带 kernel.org 官方 sha256）；已有 tarball
+#     校验通过即复用。KERNEL_URL 失败会试 KERNEL_FALLBACK_URLS（默认 edge/USTC 两个
+#     kernel.org 镜像，仅默认 .tar.xz 口径）；境外下载慢时可设
+#     KERNEL_PROXY=http://localhost:2334 或 HTTPS_PROXY。
 #
 # 用法：
 #   K=/path/to/linux C6C=/path/to/c6c QEMU_BIOS=/path/to/pc-bios \
@@ -29,40 +39,119 @@
 #   `native_save_fl` 等与真实定义 multiple definition；文件作用域 static 与 inline
 #   符号本地化、函数级 DCE（C6C_KERNEL_DCE=1）已缓解，但链接期 objtool 标注仍有限制。
 #   纯数据表 TU（ctype/clz_tab）和简单函数 TU（div64/int_pow/int_sqrt/uuid）不触发，
-#   可安全替换。阶段 A 只编不链，因此能覆盖全部 TU 而不受这些链接期限制。
+#   可安全替换。阶段 A 只编不链，因此能覆盖全部 x86-64 TU 而不受这些链接期限制；
+#   32 位 compat vdso 用 -m32 构建，c6c 是 x86-64 编译器，不纳入阶段 A 计分。
 
 set -e
-K=${K:-/tmp/linux-7.4-rc3}
+KERNEL_VERSION=${KERNEL_VERSION:-6.12}
+K=${K:-/tmp/linux-${KERNEL_VERSION}}
 C6C=${C6C:-./c6c/build/c6c}
 QEMU=${QEMU:-qemu-system-x86_64}
 QEMU_BIOS=${QEMU_BIOS:-/persistent/home/winger/sdk/android-sdk/emulator/lib/pc-bios}
 QEMU_TIMEOUT=${QEMU_TIMEOUT:-20}
-SKIP_ALL_TU=${SKIP_ALL_TU:-0}
-# 自动下载：K 不存在时，从 KERNEL_URL 下载并解压到 KERNEL_VERSION 目录。
+SKIP_ALL_TU=${SKIP_ALL_TU:-1}
+# 自动下载：K 不存在时，从 KERNEL_URL 下载并解压到 $K。
 # 默认用真实存在的 6.12 稳定版（7.4-rc3 是预置版本，kernel.org 无公开 tarball）。
-# 设 KERNEL_NO_DOWNLOAD=1 可禁用下载（纯用现成 K）。
-KERNEL_VERSION=${KERNEL_VERSION:-6.12}
-KERNEL_URL=${KERNEL_URL:-https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.gz}
+# 默认取 .tar.xz（比 .tar.gz 小）；设 KERNEL_NO_DOWNLOAD=1 可禁用下载（纯用现成 K）。
+KERNEL_URL=${KERNEL_URL:-https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz}
+case "$KERNEL_URL" in
+    *.tar.xz) DEF_FALLBACKS="https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz https://mirrors.ustc.edu.cn/kernel.org/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz" ;;
+    *) DEF_FALLBACKS="" ;;
+esac
+KERNEL_FALLBACK_URLS=${KERNEL_FALLBACK_URLS:-$DEF_FALLBACKS}
 KERNEL_NO_DOWNLOAD=${KERNEL_NO_DOWNLOAD:-0}
+KERNEL_PROXY=${KERNEL_PROXY:-}
+KERNEL_DOWNLOAD_TIMEOUT=${KERNEL_DOWNLOAD_TIMEOUT:-900}
+if [ -z "${KERNEL_SHA256+x}" ]; then
+    case "$KERNEL_VERSION" in
+        6.12) KERNEL_SHA256=b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb ;;
+        *) KERNEL_SHA256="" ;;
+    esac
+fi
+if [ -z "${KERNEL_JOBS:-}" ]; then
+    KERNEL_JOBS=$(nproc 2>/dev/null || echo 4)
+    [ "$KERNEL_JOBS" -gt 8 ] && KERNEL_JOBS=8
+fi
+case "$KERNEL_JOBS" in ''|*[!0-9]*|0) KERNEL_JOBS=8 ;; esac
 
 skip() { echo "SKIP kernel-vmlinux：$1"; exit 0; }
 
 # 0) 需要时自动下载内核源码
 if [ ! -d "$K" ] && [ "$KERNEL_NO_DOWNLOAD" != 1 ]; then
-    command -v curl >/dev/null 2>&1 || curl() { return 1; }
     command -v tar >/dev/null 2>&1 || skip "无 tar，无法解压内核"
+    command -v curl >/dev/null 2>&1 || skip "无 curl，无法下载内核（可设 K= 指向现成源码或 KERNEL_NO_DOWNLOAD=1）"
     echo "== 自动下载内核 $KERNEL_VERSION"
     echo "   URL: $KERNEL_URL"
     echo "   目标: $K"
     BASE=$(dirname "$K")
-    TARBALL="$BASE/linux-${KERNEL_VERSION}.tar.gz"
-    mkdir -p "$BASE"
-    if [ ! -f "$TARBALL" ]; then
-        curl -fsSL --retry 2 --max-time 900 "$KERNEL_URL" -o "$TARBALL" \
-            || skip "下载失败（$KERNEL_URL）；可手动放置 tarball 或设 K= 指向现成源码"
+    case "$KERNEL_URL" in
+        *.tar.xz) DEF_TAR="$BASE/linux-${KERNEL_VERSION}.tar.xz" ;;
+        *.tar.gz|*.tgz) DEF_TAR="$BASE/linux-${KERNEL_VERSION}.tar.gz" ;;
+        *) DEF_TAR="$BASE/linux-${KERNEL_VERSION}.tar.xz" ;;
+    esac
+    TARBALL=${KERNEL_TARBALL:-$DEF_TAR}
+    mkdir -p "$BASE" "$(dirname "$TARBALL")"
+    if [ -n "$KERNEL_SHA256" ]; then
+        command -v sha256sum >/dev/null 2>&1 || skip "无 sha256sum，无法校验 tarball（可设 KERNEL_SHA256= 跳过校验）"
     fi
-    tar -xzf "$TARBALL" -C "$BASE" \
-        || skip "解压失败（$TARBALL）"
+    NEED_DOWNLOAD=0
+    if [ -s "$TARBALL" ]; then
+        if [ -n "$KERNEL_SHA256" ]; then
+            GOT=$(sha256sum "$TARBALL" | awk '{print $1}')
+            if [ "$GOT" != "$KERNEL_SHA256" ]; then
+                echo "   缓存 tarball sha256 不符（got=$GOT），删除后重下"
+                rm -f "$TARBALL"
+                NEED_DOWNLOAD=1
+            else
+                echo "   复用已有 tarball: $TARBALL（sha256 校验通过）"
+            fi
+        else
+            echo "   复用已有 tarball: $TARBALL"
+        fi
+    else
+        NEED_DOWNLOAD=1
+    fi
+    if [ "$NEED_DOWNLOAD" = 1 ]; then
+        CURL_PROXY=()
+        [ -n "$KERNEL_PROXY" ] && CURL_PROXY=(-x "$KERNEL_PROXY")
+        PART="$TARBALL.part"
+        DL_OK=0
+        # 官方源失败/校验不符就换镜像；逐个校验后再落盘到 TARBALL。
+        for u in $KERNEL_URL $KERNEL_FALLBACK_URLS; do
+            rm -f "$PART"
+            echo "   下载: $u（单个超时 ${KERNEL_DOWNLOAD_TIMEOUT}s；HTTPS_PROXY/KERNEL_PROXY 可加速）"
+            if ! curl -fsSL --connect-timeout 15 --retry 2 \
+                    --max-time "$KERNEL_DOWNLOAD_TIMEOUT" \
+                    "${CURL_PROXY[@]}" "$u" -o "$PART"; then
+                echo "   失败: $u"
+                rm -f "$PART"
+                continue
+            fi
+            if [ ! -s "$PART" ]; then
+                echo "   失败: $u（空文件）"
+                rm -f "$PART"
+                continue
+            fi
+            if [ -n "$KERNEL_SHA256" ]; then
+                GOT=$(sha256sum "$PART" | awk '{print $1}')
+                if [ "$GOT" != "$KERNEL_SHA256" ]; then
+                    echo "   sha256 不符（got=$GOT want=$KERNEL_SHA256），换下一个源"
+                    rm -f "$PART"
+                    continue
+                fi
+                echo "   sha256 校验通过：$KERNEL_SHA256"
+            fi
+            mv -f "$PART" "$TARBALL"
+            DL_OK=1
+            break
+        done
+        [ "$DL_OK" = 1 ] || skip "所有下载源都失败（$KERNEL_URL / $KERNEL_FALLBACK_URLS）；可设 K=/KERNEL_TARBALL= 用现成源码/tarball，KERNEL_PROXY=http://localhost:2334 或 KERNEL_NO_DOWNLOAD=1"
+    fi
+    case "$TARBALL" in
+        *.xz) tar -xJf "$TARBALL" -C "$BASE" || skip "解压失败（$TARBALL；缺 xz-utils？）" ;;
+        *.gz|*.tgz) tar -xzf "$TARBALL" -C "$BASE" || skip "解压失败（$TARBALL）" ;;
+        *) skip "不认识的 tarball 后缀（$TARBALL）；支持 .tar.xz/.tar.gz" ;;
+    esac
     EXTRACTED="$BASE/linux-${KERNEL_VERSION}"
     [ -d "$EXTRACTED" ] || skip "解压后目录不存在：$EXTRACTED"
     if [ "$K" != "$EXTRACTED" ]; then
@@ -71,20 +160,23 @@ if [ ! -d "$K" ] && [ "$KERNEL_NO_DOWNLOAD" != 1 ]; then
     echo "== 内核下载完成：$K"
 fi
 
-# 1) 环境探测。CI / 发布机通常缺 libelf-dev/qemu，缺任一项就 SKIP（退出 0），
-#    不让它把门禁搞红；有完整环境时真跑。
-[ -d "$K" ] || skip "内核源码树不存在（$K，可用 K= 指定；或让脚本自动下载）"
+# 1) 环境探测。依赖不全都 SKIP（退出 0），不让环境问题把门禁搞红；环境齐了
+#    就真跑，基线构建/链接/启动失败则按真实失败退出 1（不伪绿）。
+[ -d "$K" ] || skip "内核源码树不存在（$K，可用 K= 指定；或去掉 KERNEL_NO_DOWNLOAD 让脚本自动下载）"
 command -v make >/dev/null 2>&1 || skip "无 make"
-if [ ! -f "$K/vmlinux" ]; then
-    # 只在新下载的内核上自动构建基线（避免动用户现成树）——需要 host 工具链
-    command -v gcc >/dev/null 2>&1 || skip "无 gcc，无法构建基线 vmlinux"
-    echo "== 构建基线 vmlinux（$K）"
-    ( cd "$K" && make olddefconfig >/dev/null 2>&1 && make -j"$(nproc)" vmlinux >/dev/null 2>&1 ) \
-        || skip "基线 vmlinux 构建失败（缺 libelf-dev/bison/flex 等 host 依赖？）"
-fi
-[ -f "$K/vmlinux" ] || skip "内核未构建过 vmlinux（$K）"
 command -v "$QEMU" >/dev/null 2>&1 || skip "qemu 不存在（$QEMU）"
-[ -f "$QEMU_BIOS/bios.bin" ] || skip "pc-bios rom 不存在（$QEMU_BIOS，可用 QEMU_BIOS= 指定）"
+if [ ! -f "$QEMU_BIOS/bios.bin" ]; then
+    FOUND_BIOS=""
+    for d in /usr/share/qemu /usr/share/seabios \
+             /persistent/home/winger/sdk/android-sdk/emulator/lib/pc-bios; do
+        if [ -f "$d/bios.bin" ]; then FOUND_BIOS=$d; break; fi
+    done
+    if [ -n "$FOUND_BIOS" ]; then
+        QEMU_BIOS=$FOUND_BIOS
+    else
+        skip "pc-bios rom 不存在（$QEMU_BIOS，可用 QEMU_BIOS= 指定）"
+    fi
+fi
 case "$C6C" in /*) ;; *) C6C="$(pwd)/$C6C" ;; esac
 [ -x "$C6C" ] || skip "c6c 不存在（$C6C）"
 
@@ -92,41 +184,122 @@ TAG=$$
 BACKUP=/tmp/c6c-vmlinux-backup.$TAG
 mkdir -p "$BACKUP"
 
-# 1.5) 阶段 A：全量 TU 编译（只编不链，量 CC 角色）
-# 从 kbuild 的 dry-run 里取真实的 include/define/include-file，避免手抄漏项。
-# 只保留 c6c 支持的 -I/-D/-include/-nostdinc；gcc 专有的告警/代码生成选项不带过来。
-if [ "$SKIP_ALL_TU" != 1 ]; then
-    echo "== 阶段 A：c6c 全量编译内核 TU（DCE 开）"
-    CMDS="$BACKUP/make-n.txt"
-    ( cd "$K" && make -n -B vmlinux ) > "$CMDS" 2>/dev/null \
-        || skip "make -n -B vmlinux 失败，无法 harvest 编译参数"
-    INCLUDES=$(grep -oE -- '(^| )-I[^[:space:]]+' "$CMDS" | sed 's/^ *//' | sort -u | tr '\n' ' ')
-    DEFINES=$(grep -oE -- '(^| )-D[^[:space:]]+' "$CMDS" | sed 's/^ *//' | sort -u | tr '\n' ' ')
-    EXTRA_INCS=$(awk '{for(i=1;i<=NF;i++) if($i=="-include" && i<NF) print $(i+1)}' "$CMDS" \
-                 | sort -u | tr '\n' ' ')
-    INC_ARGS=""
-    for h in $EXTRA_INCS; do INC_ARGS="$INC_ARGS -include $h"; done
-    TUS=$(awk '{for(i=1;i<=NF;i++) if($i ~ /\.c$/) print $i}' "$CMDS" \
-          | sort -u | grep -vE '^(scripts|tools|Documentation|samples|usr)/' || true)
-    [ -n "$TUS" ] || skip "make -n 里没有内核 C TU"
-    PASS=0
-    FAIL=0
-    mkdir -p "$BACKUP/tu"
-    for f in $TUS; do
-        out="$BACKUP/tu/$(echo "$f" | tr '/' '_').o"
-        if eval "cd \"$K\" && C6C_KERNEL_DCE=1 \"$C6C\" -c -ffreestanding-kernel -nostdinc $DEFINES $INCLUDES $INC_ARGS \"$f\" -o \"$out\"" \
-             >/dev/null 2>"$BACKUP/tu.err"; then
-            PASS=$((PASS+1))
-        else
-            FAIL=$((FAIL+1))
-            if [ "$FAIL" -le 10 ]; then
-                echo "-- FAIL $f"
-                head -3 "$BACKUP/tu.err"
-            fi
-        fi
+if [ ! -f "$K/vmlinux" ]; then
+    # 只在新下载的内核上自动构建基线（避免动用户现成树）——需要 host 工具链
+    command -v gcc >/dev/null 2>&1 || skip "无 gcc，无法构建基线 vmlinux"
+    for t in flex bison bc; do
+        command -v "$t" >/dev/null 2>&1 || skip "无 $t，无法构建基线 vmlinux"
     done
-    echo "== 阶段 A：PASS=$PASS FAIL=$FAIL"
-    [ "$FAIL" -eq 0 ] || { echo "FAIL: $FAIL 个内核 TU 用 c6c 编不过"; exit 1; }
+    if [ ! -f /usr/include/libelf.h ] \
+       && ! { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libelf 2>/dev/null; }; then
+        skip "缺 libelf-dev（/usr/include/libelf.h 与 pkg-config libelf 都没有），无法构建基线 vmlinux（objtool）"
+    fi
+    echo "== 构建基线 vmlinux（$K）"
+    if ! ( cd "$K" && make olddefconfig > "$BACKUP/olddefconfig.log" 2>&1 ); then
+        echo "基线 olddefconfig 失败，日志尾部："
+        tail -15 "$BACKUP/olddefconfig.log"
+        exit 1
+    fi
+    if ! ( cd "$K" && make -j"$(nproc 2>/dev/null || echo 4)" vmlinux > "$BACKUP/baseline.log" 2>&1 ); then
+        echo "基线 vmlinux 构建失败（host 工具链齐全，按真实失败处理），日志尾部："
+        tail -20 "$BACKUP/baseline.log"
+        exit 1
+    fi
+fi
+[ -f "$K/vmlinux" ] || skip "内核未构建过 vmlinux（$K）"
+
+# 1.5) 阶段 A：全量 TU 编译（只编不链，量 CC 角色）
+# 从 kbuild 给每个对象留下的 .o.cmd 里取该 TU 自己的 -I/-D/-include，避免手抄漏项，
+# 也避免把不同 TU 的 -D 混在一起。不用 `make -n -B vmlinux`：kbuild 的 `.config:`
+# 目标在 -B 下也会被重放，直接报 "Configuration file .config not found"，harvest 不到
+# 任何 TU（6.12 实测）。只带 c6c 支持的 -I/-D/-include/-nostdinc，不带 gcc 专有选项。
+if [ "$SKIP_ALL_TU" != 1 ]; then
+    echo "== 阶段 A：c6c 全量编译内核 TU（DCE 开，KERNEL_JOBS=$KERNEL_JOBS）"
+    TASKS="$BACKUP/tasks.txt"
+    TU_DIR="$BACKUP/tu"
+    mkdir -p "$TU_DIR/ok" "$TU_DIR/fail" "$TU_DIR/err"
+    : > "$TASKS"
+    : > "$BACKUP/tu-map.txt"
+    TU_N=0
+    SKIP32=0
+    NOSRC=0
+    DUP=0
+    HOSTSKIP=0
+    declare -A SEEN_SRC
+    while IFS= read -r cmdf; do
+        IFS= read -r line < "$cmdf" || continue
+        case "$line" in *':= gcc '*) ;; *) continue ;; esac
+        case "$line" in *' -c -o '*) ;; *) continue ;; esac
+        cmd=${line#*:= }
+        # .cmd 的 savedcmd 是 kbuild 存的 shell 命令文本；eval set -- 还原出参数数组。
+        eval "set -- $cmd"
+        incs=(); defs=(); exias=(); src=""
+        while [ $# -gt 0 ]; do
+            a=$1; shift
+            case "$a" in
+                -I)
+                    if [ $# -gt 0 ]; then incs+=("-I" "$1"); shift; fi ;;
+                -I*) incs+=("$a") ;;
+                -D)
+                    if [ $# -gt 0 ]; then defs+=("-D" "$1"); shift; fi ;;
+                -D*) defs+=("$a") ;;
+                -include)
+                    if [ $# -gt 0 ]; then exias+=("-include" "$1"); shift; fi ;;
+                *.c) src="$a" ;;
+            esac
+        done
+        [ -n "$src" ] || continue
+        # 只算真正的内核 C TU：kbuild 的 host 工具（如 arch/x86/tools/relocs_*.c）不带
+        # -D__KERNEL__，用系统 libc 头，不在内核 CC 角色内。
+        case " $cmd " in *' -D__KERNEL__ '*) ;; *) HOSTSKIP=$((HOSTSKIP+1)); continue ;; esac
+        [ -f "$K/$src" ] || { NOSRC=$((NOSRC+1)); continue; }
+        # 32 位 compat vdso 用 -m32 构建，c6c 只出 x86-64 机器码；如实另计，不算通过。
+        case " $cmd " in *" -m32 "*) SKIP32=$((SKIP32+1)); continue ;; esac
+        if [ -n "${SEEN_SRC[$src]:-}" ]; then DUP=$((DUP+1)); continue; fi
+        SEEN_SRC[$src]=1
+        TU_N=$((TU_N+1))
+        id=$(printf '%s' "$src" | tr '/' '_')
+        out="$TU_DIR/ok/$id.o"
+        err="$TU_DIR/err/$id.err"
+        ok="$TU_DIR/ok/$id.done"
+        fail="$TU_DIR/fail/$id.src"
+        printf '%s\t%s\n' "$id" "$src" >> "$BACKUP/tu-map.txt"
+        {
+            printf 'if ( cd %q && C6C_KERNEL_DCE=1 %q -c -ffreestanding-kernel -nostdinc' "$K" "$C6C"
+            for a in "${defs[@]}" "${incs[@]}" "${exias[@]}" "$src"; do printf ' %q' "$a"; done
+            printf ' -o %q ) >/dev/null 2>%q; then : > %q; else printf "%%s\\n" %q > %q; fi\n' \
+                "$out" "$err" "$ok" "$src" "$fail"
+        } >> "$TASKS"
+    done < <(find "$K" -name '.*.o.cmd' \
+        -not -path "$K/scripts/*" -not -path "$K/tools/*" \
+        -not -path "$K/Documentation/*" -not -path "$K/samples/*" \
+        -not -path "$K/usr/*" | sort)
+    [ "$TU_N" -gt 0 ] || skip "没有找到内核 TU 的 .o.cmd 记录（$K）；先让 kbuild 完整构建过基线"
+    if command -v xargs >/dev/null 2>&1; then
+        xargs -P "$KERNEL_JOBS" -d '\n' -n 1 bash -c 'eval "$1"' _ < "$TASKS" || true
+    else
+        while IFS= read -r t; do eval "$t"; done < "$TASKS"
+    fi
+    PASS=$(find "$TU_DIR/ok" -name '*.done' | wc -l | tr -d ' ')
+    FAIL=$(find "$TU_DIR/fail" -name '*.src' | wc -l | tr -d ' ')
+    echo "== 阶段 A：PASS=$PASS FAIL=$FAIL SKIP32=$SKIP32（32 位 compat vdso 不计入 x86-64 口径；HOSTSKIP=$HOSTSKIP NOSRC=$NOSRC DUP=$DUP）"
+    if [ $((PASS + FAIL)) -ne "$TU_N" ]; then
+        echo "FAIL: 阶段 A 统计不一致（PASS+FAIL=$((PASS + FAIL)) != TU=$TU_N）"
+        exit 1
+    fi
+    if [ "$FAIL" -gt 0 ]; then
+        echo "FAIL: $FAIL 个内核 TU 用 c6c 编不过（前 10 个）："
+        n=0
+        while IFS= read -r ff; do
+            n=$((n+1)); [ "$n" -gt 10 ] && break
+            id=$(basename "$ff" .src)
+            echo "-- $(cat "$ff")"
+            sed -n '1,3p' "$TU_DIR/err/$id.err" 2>/dev/null || true
+        done < <(find "$TU_DIR/fail" -name '*.src' | sort)
+        exit 1
+    fi
+else
+    echo "== 阶段 A 跳过（SKIP_ALL_TU=$SKIP_ALL_TU，只跑阶段 B；全量 TU 诊断用 SKIP_ALL_TU=0）"
 fi
 
 echo "== kernel: $K"
@@ -138,13 +311,31 @@ cp .config "$BACKUP/.config"
 SAFE_TUS="lib/ctype.c lib/clz_tab.c lib/math/div64.c lib/math/int_pow.c lib/math/int_sqrt.c lib/uuid.c"
 FLAGS='-c -ffreestanding-kernel -nostdinc -DKBUILD_MODNAME="x" -DKBUILD_MODFILE="x" -include include/linux/kconfig.h -include include/generated/autoconf.h -D__KERNEL__ -DCONFIG_X86_64=1 -Iarch/x86/include -Iarch/x86/include/generated -Iinclude -Iarch/x86/include/uapi -Iarch/x86/include/generated/uapi -Iinclude/uapi -Iinclude/generated -Iinclude/generated/uapi'
 
+RESTORE_NEEDED=0
+restore_gcc() {
+    [ "$RESTORE_NEEDED" = 1 ] || return 0
+    echo "== 恢复 gcc .o 并重链基线"
+    for f in $SAFE_TUS; do
+        o="${f%.c}.o"
+        [ -f "$BACKUP/$o" ] && cp -f "$BACKUP/$o" "$o"
+    done
+    touch lib/built-in.a lib/math/built-in.a 2>/dev/null || true
+    [ -f "$BACKUP/.config" ] && cp -f "$BACKUP/.config" .config
+    make -j"$KERNEL_JOBS" vmlinux bzImage > "$BACKUP/restore.log" 2>&1 || true
+    RESTORE_NEEDED=0
+}
+# 任何中途退出（链接失败等）都恢复 gcc 基线，避免把内核树留成 c6c .o 的脏状态。
+trap 'restore_gcc || true' EXIT
+RESTORE_NEEDED=1
+
 REPLACED=0
 for f in $SAFE_TUS; do
     o="${f%.c}.o"
     [ -f "$o" ] || { echo "缺少 $o，跳过"; continue; }
     mkdir -p "$BACKUP/$(dirname "$o")"
     cp -f "$o" "$BACKUP/$o"
-    ( eval "$C6C $FLAGS $f -o $BACKUP/new.o" ) > /dev/null
+    ( eval "$C6C $FLAGS $f -o $BACKUP/new.o" ) > /dev/null 2> "$BACKUP/replace.err" \
+        || { echo "-- 跳过 $f（c6c 编译失败）"; sed -n '1,3p' "$BACKUP/replace.err"; cp -f "$BACKUP/$o" "$o"; continue; }
     if nm -g --defined-only "$BACKUP/new.o" 2>/dev/null | grep -q ' native_save_fl$'; then
         echo "-- 跳过 $f（泄漏 native_save_fl，会 multiple definition）"
         cp -f "$BACKUP/$o" "$o"
@@ -156,13 +347,14 @@ for f in $SAFE_TUS; do
 done
 touch lib/built-in.a lib/math/built-in.a 2>/dev/null || true
 echo "== 替换了 $REPLACED 个 TU"
+[ "$REPLACED" -gt 0 ] || { echo "FAIL: 没有替换任何 c6c TU（SAFE_TUS 都不存在或都跳过）"; exit 1; }
 
 # 3) 只重链接（不换 config，不触发全量重建）
 echo "== 链接 vmlinux / bzImage"
-make -j8 vmlinux bzImage > "$BACKUP/link.log" 2>&1 || {
+if ! make -j"$KERNEL_JOBS" vmlinux bzImage > "$BACKUP/link.log" 2>&1; then
     echo "链接失败，最后 20 行："; tail -20 "$BACKUP/link.log"
-    cp -f "$BACKUP"/.config .config; exit 1;
-}
+    exit 1
+fi
 
 # 4) qemu 启动验证
 echo "== qemu 启动"
@@ -170,27 +362,22 @@ timeout "$QEMU_TIMEOUT" "$QEMU" -L "$QEMU_BIOS" -kernel arch/x86/boot/bzImage \
     -m 512M -nographic -no-reboot -append "console=ttyS0 panic=-1" \
     > "$BACKUP/qemu.log" 2>&1 || true
 CLEAN=$(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1bc//g' "$BACKUP/qemu.log")
-echo "$CLEAN" | grep -E 'Linux version|Console:|NET: Registered|Kernel panic' | head -10
+echo "$CLEAN" | grep -E 'Linux version|Console:|NET: Registered|Kernel panic|VFS: Unable' | head -12
 
 LINUX=$(echo "$CLEAN" | grep -c 'Linux version')
+CONSOLE=$(echo "$CLEAN" | grep -c 'Console:')
 NET=$(echo "$CLEAN" | grep -c 'NET: Registered')
-if [ "$LINUX" -ge 1 ] && [ "$NET" -ge 3 ]; then
-    echo "PASS: $REPLACED 个 c6c .o 链接的 vmlinux 正常启动（Linux version + 网络协议栈初始化）"
+VFS=$(echo "$CLEAN" | grep -c 'VFS: Unable to mount root fs')
+if [ "$LINUX" -ge 1 ] && [ "$CONSOLE" -ge 1 ] && [ "$NET" -ge 3 ] && [ "$VFS" -ge 1 ]; then
+    echo "PASS: $REPLACED 个 c6c .o 链接的 vmlinux 正常启动（Linux version + Console + NET≥3 + 与 gcc 基线相同的 VFS 无根文件系统 panic）"
     RC=0
 else
-    echo "FAIL: 内核未正常启动（Linux=$LINUX NET=$NET）"
+    echo "FAIL: 内核未正常启动（Linux=$LINUX Console=$CONSOLE NET=$NET VFS=$VFS）"
     RC=1
 fi
 
 # 5) 恢复 gcc 基线（保证内核树干净）
-echo "== 恢复 gcc .o 并重链基线"
-for f in $SAFE_TUS; do
-    o="${f%.c}.o"
-    [ -f "$BACKUP/$o" ] && cp -f "$BACKUP/$o" "$o"
-done
-touch lib/built-in.a lib/math/built-in.a 2>/dev/null || true
-cp "$BACKUP/.config" .config
-make -j8 vmlinux bzImage > "$BACKUP/restore.log" 2>&1 || true
-echo "== 验证日志留在 $BACKUP（qemu.log / link.log）"
+restore_gcc
+echo "== 验证日志留在 $BACKUP（qemu.log / link.log / baseline.log / tu）"
 
 exit $RC

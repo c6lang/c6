@@ -2,6 +2,8 @@
 
 生成：2026-12-15。基线：本 worktree `main`，`cmake --build build -j 40` 通过。
 
+> **2026-12-19 现状提示（不改上文日期账）**：本页是切换前的能力差集与对拍历史账，不是现役能力清单。现役 public `c6c --emit-c` 已接通闭包五形状、`async`/`await`/`spawn`/`co`/`task`/`thread`、GC、泛型、完整 `AS_ASM` 原文与 test 块发射/运行；现行限制与全语料门禁见 [c99-backend.md](../reference/c99-backend.md)。
+
 **只读诊断声明**：本文是本次任务唯一新增的文件。`std/analysis/emitc.c6`、`std/analysis/parse.c6`、`c6c/tests/c99-cli.sh`、`c6c/src/c99.c6` 均未改动（`std/analysis/emitc.c6` / `c6c/tests/c99-cli.sh` 由并行任务负责修复）。所有探针（`probe.c6`、`probe2.c6`）与中间产物放在 `/tmp/parity/`，不进仓库。
 
 ## 复现口径

@@ -133,6 +133,13 @@ static int ty_has_mgd(u32 ty)
 static void agg_disp_name(u32 ty, char *buf, size_t cap);
 static void pa_error(const char *fmt, ...);
 static int in_c6_tu(void);
+static int PA_COMPAT_DIAG;
+static int PA_GEN_DEPTH_WARN;
+static int ty_is_slice(u32 ty);
+static u32 ty_slice_elem(u32 ty);
+static int ty_is_tuple(u32 ty);
+static void pa_compat_error(const char *fmt, ...);
+static void pa_compat_warn(const char *fmt, ...);
 static int E_CLOSURE_LIT;
 static const char *E_CLOSURE_NAME;
 
@@ -142,14 +149,155 @@ static void closure_lit_check(u32 to_ty)
 {
     if (!E_CLOSURE_LIT || !in_c6_tu())
         return;
-    if (ty_is_ptr(to_ty) && ty_is_func(ty_target(to_ty)))
+    if (ty_is_ptr(to_ty) && ty_is_func(ty_target(to_ty))) {
+        if (PA_COMPAT_DIAG)
+            pa_error("a function literal cannot capture '%s': without captures it "
+                     "is a plain function pointer, so its body sees only its "
+                     "parameters and the file scope (pass the value in as a "
+                     "parameter)",
+                     E_CLOSURE_NAME ? E_CLOSURE_NAME : "?");
         pa_error("this literal captures '%s', so its value is a closure, not a "
                  "function pointer: use 'closure RET (parameters)' as the type, or "
                  "pass the value in as a parameter",
                  E_CLOSURE_NAME ? E_CLOSURE_NAME : "?");
+    }
 }
 
 
+
+/* tcc 口径的完整类型名（compat 诊断文本用）：标量/指针/数组/切片/聚合体都
+ * 按 C 写法给全，例如 `short`、`int *`、`int [2]`、`int[:]`、
+ * `struct Good (*)[2]`、`const char *`。普通 native 诊断仍走旧的短名。 */
+static void ty_tdisp_into(u32 ty, char *buf, size_t cap, int depth)
+{
+    u8 k = 0;
+
+    if (!ty || depth > 12) {
+        snprintf(buf, cap, "?");
+        return;
+    }
+    if (ty_is_slice(ty)) {
+        char eb[160] = {0};
+
+        ty_tdisp_into(ty_slice_elem(ty), eb, sizeof(eb), depth + 1);
+        snprintf(buf, cap, "%s[:]", eb);
+        return;
+    }
+    if (ty_is_tuple(ty)) {
+        snprintf(buf, cap, "tuple");
+        return;
+    }
+    k = ty_kind(ty);
+    if (k == TY_PTR) {
+        u32 t = ty_target(ty);
+
+        if (t == ty_void()) {
+            snprintf(buf, cap, "void *");
+            return;
+        }
+        if (ty_is_array(t)) {
+            char eb[160] = {0};
+            u32 n = ty_is_array(t) ? ty_array_n(t) : 0;
+
+            ty_tdisp_into(ty_target(t), eb, sizeof(eb), depth + 1);
+            if (n)
+                snprintf(buf, cap, "%s (*)[%u]", eb, n);
+            else
+                snprintf(buf, cap, "%s (*)[]", eb);
+            return;
+        }
+        if (ty_is_func(t)) {
+            char eb[160] = {0};
+
+            ty_tdisp_into(ty_func_ret(t), eb, sizeof(eb), depth + 1);
+            snprintf(buf, cap, "%s (*)()", eb);
+            return;
+        }
+        if (ty_is_agg(t)) {
+            char eb[160] = {0};
+
+            ty_tdisp_into(t, eb, sizeof(eb), depth + 1);
+            snprintf(buf, cap, "%s *", eb);
+            return;
+        }
+        if (ty_is_ptr(t)) {
+            char eb[160] = {0};
+
+            ty_tdisp_into(t, eb, sizeof(eb), depth + 1);
+            snprintf(buf, cap, "%s*", eb);
+            return;
+        }
+        {
+            char eb[160] = {0};
+
+            ty_tdisp_into(t, eb, sizeof(eb), depth + 1);
+            snprintf(buf, cap, "%s *", eb);
+        }
+        return;
+    }
+    if (k == TY_ARRAY) {
+        char eb[160] = {0};
+        u32 n = ty_array_n(ty);
+
+        ty_tdisp_into(ty_target(ty), eb, sizeof(eb), depth + 1);
+        if (n)
+            snprintf(buf, cap, "%s [%u]", eb, n);
+        else
+            snprintf(buf, cap, "%s []", eb);
+        return;
+    }
+    {
+        u8 q = TY_AT(ty)->qual;
+        char qp[16] = {0};
+        const char *base = 0;
+
+        if (q & TQ_CONST)
+            strcat(qp, "const ");
+        if (q & TQ_VOLATILE)
+            strcat(qp, "volatile ");
+        switch (k) {
+        case TY_VOID: base = "void"; break;
+        case TY_BOOL: base = "_Bool"; break;
+        case TY_CHAR: base = "char"; break;
+        case TY_SCHAR: base = "signed char"; break;
+        case TY_UCHAR: base = "unsigned char"; break;
+        case TY_SHORT: base = "short"; break;
+        case TY_USHORT: base = "unsigned short"; break;
+        case TY_INT: base = "int"; break;
+        case TY_UINT: base = "unsigned int"; break;
+        case TY_LONG: base = "long"; break;
+        case TY_ULONG: base = "unsigned long"; break;
+        case TY_LLONG: base = "long long"; break;
+        case TY_ULLONG: base = "unsigned long long"; break;
+        case TY_I128: base = "__int128"; break;
+        case TY_U128: base = "unsigned __int128"; break;
+        case TY_FLOAT: base = "float"; break;
+        case TY_DOUBLE: base = "double"; break;
+        case TY_LDOUBLE: base = "long double"; break;
+        case TY_BF16: base = "__bf16"; break;
+        case TY_STRUCT:
+        case TY_UNION: {
+            char ab[160] = {0};
+
+            agg_disp_name(ty, ab, sizeof(ab));
+            snprintf(buf, cap, "%s%s", qp, ab);
+            return;
+        }
+        case TY_ENUM: {
+            const char *tn = sym_tag_name(ty);
+
+            snprintf(buf, cap, "%senum %s", qp, tn ? tn : "<anonymous>");
+            return;
+        }
+        case TY_CLOSURE: base = "closure"; break;
+        case TY_THREAD: base = "thread"; break;
+        case TY_TASK: base = "task"; break;
+        case TY_FUNC: base = "function"; break;
+        default: base = "value"; break;
+        }
+        snprintf(buf, cap, "%s%s", qp, base);
+    }
+}
 
 /* 诊断里用的类型名：聚合体走 agg_disp_name，标量/指针给个短名。
  * 轮流用 4 块缓冲，同一条 pa_error 里出现两次也不会串。 */
@@ -160,6 +308,13 @@ static const char *ty_disp(u32 ty)
 
     k = (k + 1) & 3;
     b[k][0] = 0;
+    if (PA_COMPAT_DIAG) {
+        char cb[192] = {0};
+
+        ty_tdisp_into(ty, cb, sizeof(cb), 0);
+        snprintf(b[k], sizeof(b[k]), "%s", cb);
+        return b[k];
+    }
     if (ty_is_agg(ty)) {
         agg_disp_name(ty, b[k], sizeof(b[k]));
         return b[k];
@@ -212,6 +367,114 @@ static int is_local_agg(u32 ty)
 
     for (i = 0; i < NLOCAL_AGG; i++)
         if (LOCAL_AGG[i] == ty)
+            return 1;
+    return 0;
+}
+
+/* 已声明但尚未定义完整的 tag（`struct Fwd;`）。给 `Fwd f = {0};` 报
+ * `initialization of incomplete type`；前向 tag 在 c6 里可以裸当类型名用。 */
+#define PA_INC_MAX 256
+static u32 PA_INC_TY[PA_INC_MAX];
+static int PA_N_INC;
+
+static void pa_incomplete_add(u32 ty)
+{
+    int i = 0;
+
+    for (i = 0; i < PA_N_INC; i++)
+        if (PA_INC_TY[i] == ty)
+            return;
+    if (PA_N_INC < PA_INC_MAX)
+        PA_INC_TY[PA_N_INC++] = ty;
+}
+
+static int pa_is_incomplete(u32 ty)
+{
+    int i = 0;
+
+    for (i = 0; i < PA_N_INC; i++)
+        if (PA_INC_TY[i] == ty)
+            return 1;
+    return 0;
+}
+
+static void pa_incomplete_done(u32 ty)
+{
+    int i = 0;
+
+    while (i < PA_N_INC) {
+        if (PA_INC_TY[i] == ty) {
+            int j = i;
+
+            for (; j + 1 < PA_N_INC; j++)
+                PA_INC_TY[j] = PA_INC_TY[j + 1];
+            PA_N_INC--;
+            continue;
+        }
+        i++;
+    }
+}
+
+/* 枚举 tag / 已 import 模块名的登记表：给“限定名”诊断（tests/errors/
+ * enum_scope.c6、module_import.c6）判断一段点分前缀到底是枚举还是模块。 */
+#define PA_ETAG_MAX 512
+static char PA_ETAG_NAME[PA_ETAG_MAX][128];
+static u32 PA_ETAG_LEN[PA_ETAG_MAX];
+static int PA_N_ETAG;
+
+static void pa_etag_add(const char *nm, u32 len)
+{
+    u32 l = len < 120 ? len : 120;
+    int i = 0;
+
+    for (i = 0; i < PA_N_ETAG; i++)
+        if (PA_ETAG_LEN[i] == l && memcmp(PA_ETAG_NAME[i], nm, l) == 0)
+            return;
+    if (PA_N_ETAG < PA_ETAG_MAX) {
+        memcpy(PA_ETAG_NAME[PA_N_ETAG], nm, l);
+        PA_ETAG_LEN[PA_N_ETAG] = l;
+        PA_ETAG_NAME[PA_N_ETAG][l] = 0;
+        PA_N_ETAG++;
+    }
+}
+
+static int pa_etag_has(const char *nm, u32 len)
+{
+    int i = 0;
+
+    for (i = 0; i < PA_N_ETAG; i++)
+        if (PA_ETAG_LEN[i] == len && memcmp(PA_ETAG_NAME[i], nm, len) == 0)
+            return 1;
+    return 0;
+}
+
+#define PA_IMP_MAX 256
+static char PA_IMP_NAME[PA_IMP_MAX][160];
+static u32 PA_IMP_LEN[PA_IMP_MAX];
+static int PA_N_IMP;
+
+static void pa_imp_add(const char *nm, u32 len)
+{
+    u32 l = len < 150 ? len : 150;
+    int i = 0;
+
+    for (i = 0; i < PA_N_IMP; i++)
+        if (PA_IMP_LEN[i] == l && memcmp(PA_IMP_NAME[i], nm, l) == 0)
+            return;
+    if (PA_N_IMP < PA_IMP_MAX) {
+        memcpy(PA_IMP_NAME[PA_N_IMP], nm, l);
+        PA_IMP_LEN[PA_N_IMP] = l;
+        PA_IMP_NAME[PA_N_IMP][l] = 0;
+        PA_N_IMP++;
+    }
+}
+
+static int pa_imp_has(const char *nm, u32 len)
+{
+    int i = 0;
+
+    for (i = 0; i < PA_N_IMP; i++)
+        if (PA_IMP_LEN[i] == len && memcmp(PA_IMP_NAME[i], nm, len) == 0)
             return 1;
     return 0;
 }
@@ -1033,6 +1296,165 @@ static int in_c6_tu(void)
 #define c6_kw() in_c6_tu()
 
 static Tok *PA_ERR_AT;
+
+/* ---- public --emit-c 兼容诊断（PA_COMPAT_DIAG）----
+ * 口径来源：tests/errors/*.c6 的 // EXPECT 文本是上游 tcc 的英文诊断。公共
+ * C99 发射路径在解析前用 native 前端跑一遍语法/语义检查（不产产物），把
+ * native 的中文模板翻译成上游英文文本（fmt 表），并按 `path:line: error:`
+ * 打到 stderr；正常路径仍要求零输出。表里没列到的消息原样保留。 */
+typedef struct PaTr {
+    const char *zh;
+    const char *en;
+} PaTr;
+
+static const PaTr PA_TR[] = {
+    { "'main' 不能是 async", "'main' cannot be async" },
+    { "'async' 不能和 'inline' 一起用", "'async' cannot be combined with 'inline'" },
+    { "c6_io 只能写成 'await c6_io(fd, ev)'", "'c6_io' can only be used as 'await c6_io(fd, ev)'" },
+    { "'await' 只能出现在 async 函数里", "'await' is only allowed inside an 'async' function" },
+    { "'await' 的操作数必须是一次 async 调用（或 await c6_io(fd, ev)）",
+      "'await' requires a call to an 'async' function" },
+    { "'await' 不能出现在 defer 体里", "'await' is not allowed in a 'defer' body" },
+    { "'await' 不能出现在 sizeof/typeof 这种不求值上下文里",
+      "'await' is not allowed in an unevaluated context" },
+    { "'async' 不支持函数指针参数（任务结构写不回去）",
+      "'async' does not support this signature" },
+    { "'co' 只能在函数里用", "'co' can only be used inside a function" },
+    { "'co' 的操作数必须是一次 async 调用",
+      "the operand of 'co' must be the handle of an 'async' call" },
+    { "async 函数里不能用变长数组（任务结构要能整块搬）",
+      "a variable length array cannot be declared in an 'async' function" },
+    { "async 函数里不能用 alloca", "'alloca' cannot be used in an 'async' function" },
+    { "'drop' 必须返回 void：它在对象释放时跑，返回值没处去",
+      "'drop' must return void: it runs while the object is being released, where a value has nowhere to go" },
+    { "'drop' 不能失败（'!error'）：它在释放时跑，错误没处去",
+      "'drop' cannot fail ('!error'): it runs while the object is being released, where an error has nowhere to go" },
+    { "'drop' 不能失败：它在对象释放时跑，错误没处去",
+      "a destructor cannot fail: it runs while the object is being released, where an error has nowhere to go" },
+    { "'drop' 不能挂起：它在对象释放时跑",
+      "a destructor cannot suspend: it runs while the object is being released" },
+    { "析构函数不能直接调用：最后一个引用放掉时它自己会跑（`p = NULL` 就够了）",
+      "a destructor cannot be called: it runs when the last reference is released (use 'p = NULL')" },
+    { "'async' 函数不能做方法：'drop'", "'async' functions cannot be methods: 'drop'" },
+    { "'catch' 不能出现在 defer 体里", "'catch' is not allowed in a defer body" },
+    { "宏形参前面要写角色词（expr / stmt / ident / type）",
+      "every macro parameter needs a role: 'expr', 'stmt', 'ident' or 'type'" },
+    { "'[:]' 不能是 void 元素类型", "'[:]' cannot have a 'void' element type" },
+    { "不能从指针建切片，长度哪儿来？用 '(T[:]){p, n}'",
+      "cannot make a slice from a pointer; use '(T[:]){p, n}'" },
+    { "a range yields only an index",
+      "a range yields only an index: write 'foreach (size_t i = lo:hi) { ... }'" },
+    { "foreach 后面要一个 { … } 块", "'{' expected" },
+    { "结构体没有成员 '%.*s'", "field not found: %.*s" },
+    { "'%.*s' 不能出现在表达式里", "'%.*s' undeclared" },
+    { "未声明的标识符 '%.*s'", "'%.*s' undeclared" },
+    { "这里要 '%c'（当前是 '%.*s'）", "'%c' expected (got '%.*s')" },
+    { "这里要 '%s'（当前是 '%.*s'）", "'%s' expected (got '%.*s')" },
+    { "这里要一个表达式（当前是 '%.*s'）", "expression expected (got '%.*s')" },
+    { "常量表达式里出现未知名字 '%.*s'", "constant expression expected" },
+    { "'%.*s' needs %u type argument(s) (got %u)",
+      "'%.*s' needs %u type argument (got %u)" },
+    { "the element type of a 'tuple' must be declared at file scope, but '%s' is local",
+      "the element type of a tuple must be declared at file scope, but '%s' is local" },
+    { "解构目标不是左值", "lvalue expected" },
+    { "解构的右边不是元组", "destructuring requires a tuple value" },
+    { "f-string: 普通文本是借来的，不能存进托管引用（写 @f\"…\"）",
+      "cannot assign a 'char *' to '@char'" },
+    { "f-string: 新建的引用不能存进普通指针（目标要写成 @char）",
+      "a new reference cannot be stored in 'const char *'" },
+    { "f-string: '{}' 里要一个表达式", "f-string: '{}' needs an expression" },
+    { "f-string: 洞没闭合，缺 '}'", "f-string: missing '}'" },
+    { "f-string: 插值里不能用 'try'", "'try' is not allowed in an interpolation" },
+    { "f-string: '{expr;spec}' 里的格式说明是空的",
+      "f-string: empty format spec in '{expr;spec}'" },
+    { "f-string: 函数 '%.*s' 不是值，函数指针才是",
+      "cannot interpolate a value of type 'function'" },
+    { "f-string: void 值不能插值", "cannot interpolate a value of type 'void'" },
+    { "f-string: 未知的格式转换 '%c'",
+      "f-string: unknown conversion '%c' in a format spec" },
+    { "f-string: 格式宽度 %u 太大", "f-string: format width %u is too large" },
+    { "f-string: 格式精度 %u 太大", "f-string: format precision %u is too large" },
+    { "f-string: 浮点值不能用 '%c' 格式",
+      "f-string: a 'double' value takes no '%c' format spec" },
+    { "f-string: 整数值不能用 '%c' 格式",
+      "f-string: a 'int' value takes no '%c' format spec" },
+    { "f-string: 文本不能用 '%c' 格式",
+      "f-string: a 'const char *' value takes no '%c' format spec" },
+    { "'try' 要求当前函数返回 'T!error'",
+      "'try' requires the enclosing function to return 'T!error'" },
+    { "'try' 不能出现在 defer 体里", "'try' is not allowed in a defer body" },
+    { "'try' 要跟一次返回 'T!error' 的调用",
+      "'try' requires a call to a function returning 'T!error'" },
+    { 0, 0 }
+};
+
+static const char *pa_compat_fmt(const char *fmt)
+{
+    int i = 0;
+
+    if (!fmt)
+        return 0;
+    for (i = 0; PA_TR[i].zh; i++)
+        if (strcmp(PA_TR[i].zh, fmt) == 0)
+            return PA_TR[i].en;
+    return 0;
+}
+
+static void pa_compat_emit(const char *sev, Tok *t, const char *fmt,
+                           va_list ap)
+{
+    SrcFile *sf = t ? file_by_id(t->file) : 0;
+    char msg[1024] = {0};
+    int n = 0;
+
+    if (!sf && FILES.head)
+        sf = FILES.head;
+    n = snprintf(msg, sizeof(msg), "%s:%u: %s: ",
+                 sf ? src_path_of(sf) : "<internal>",
+                 sf ? src_line_of(sf, t->off) : 0, sev);
+    if (n < 0)
+        n = 0;
+    if (n > (int)sizeof(msg) - 2)
+        n = (int)sizeof(msg) - 2;
+    vsnprintf(msg + n, sizeof(msg) - (size_t)n, fmt, ap);
+    msg[sizeof(msg) - 1] = 0;
+    diag_emit(msg);
+}
+
+static void pa_compat_error(const char *fmt, ...)
+{
+    va_list ap = {0};
+    Tok *t = PA_ERR_AT ? PA_ERR_AT : pa_cur();
+
+    PA_ERRS++;
+    if (pa_err_cap < 0) {
+        const char *e = getenv("C6C_MAX_ERRORS");
+
+        pa_err_cap = e ? atoi(e) : (PA_COMPAT_DIAG ? 200 : 20);
+        if (pa_err_cap <= 0)
+            pa_err_cap = PA_COMPAT_DIAG ? 200 : 20;
+    }
+    if (PA_ERRS > (u32)pa_err_cap) {
+        diag_emit("c6c: 错误太多，停止");
+        exit(1);
+    }
+    if (getenv("C6C_DBG_COUNTS"))
+        pa_dbg_counts();
+    va_start(ap, fmt);
+    pa_compat_emit("error", t, fmt, ap);
+    va_end(ap);
+}
+
+static void pa_compat_warn(const char *fmt, ...)
+{
+    va_list ap = {0};
+    Tok *t = pa_cur();
+
+    va_start(ap, fmt);
+    pa_compat_emit("warning", t, fmt, ap);
+    va_end(ap);
+}
+
 static void pa_error(const char *fmt, ...)
 {
     va_list ap = {0};
@@ -1042,9 +1464,9 @@ static void pa_error(const char *fmt, ...)
     if (pa_err_cap < 0) {
         const char *e = getenv("C6C_MAX_ERRORS");
 
-        pa_err_cap = e ? atoi(e) : 20;
+        pa_err_cap = e ? atoi(e) : (PA_COMPAT_DIAG ? 200 : 20);
         if (pa_err_cap <= 0)
-            pa_err_cap = 20;
+            pa_err_cap = PA_COMPAT_DIAG ? 200 : 20;
     }
     if (PA_ERRS > (u32)pa_err_cap) {
         diag_emit("c6c: 错误太多，停止");
@@ -1052,6 +1474,14 @@ static void pa_error(const char *fmt, ...)
     }
     if (getenv("C6C_DBG_COUNTS"))
         pa_dbg_counts();
+    if (PA_COMPAT_DIAG) {
+        const char *ef = pa_compat_fmt(fmt);
+
+        va_start(ap, fmt);
+        pa_compat_emit("error", t, ef ? ef : fmt, ap);
+        va_end(ap);
+        return;
+    }
     {
         /* 文件 id 0 是**合法**的首个文件——不能拿 0 当"没有位置" */
         SrcFile *sf = file_by_id(t->file);

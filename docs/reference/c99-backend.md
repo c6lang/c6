@@ -15,7 +15,12 @@ mkdir -p /tmp/c99out
 ./c6c/build/c6c --emit-c -o /tmp/c99out/ prog.c6       # /tmp/c99out/prog.c
 ./c6c/build/c6c --emit-c --single-c -o /tmp/out.c prog.c6
 cc -std=c99 -o /tmp/prog /tmp/out.c && /tmp/prog       # 用任意 C 编译器编结果
-cmake --build build --target c99test                   # 同一套用例经 C 后端编译运行
+cmake --build build --target c99test                   # public c6c ast vs native 差分（c6c/tests/c；见下文）
+
+mkdir -p /tmp/c6c-split
+./c6c/build/c6c --emit-c --split-c -o /tmp/c6c-split/ -I c6c/src -I . c6c/src/c6c.c6
+# → c6c_split.h (350,850 B) + 58 个 .c 分片 (3,787,180 B，共 59 文件 4,138,030 B)；多文件自举链路见下文「public C99 后端自举」
+cmake --build build --target c6c99selfhost             # public C99 多文件自举门禁（stage2/stage3 + fixpoint + native）
 ```
 
 以下属于 **tcc 形态**（显式 `-DC6_ENABLE_TCC=ON`）：`tcc/c99-gen.c` 编进 `tcc/c6`，
@@ -29,19 +34,25 @@ cc -std=c99 -o prog out.c && ./prog        # 用任意 C 编译器编结果
 
 ./tcc/c6 -B tcc -c -o out/ a.c b.c         # out/a.c、out/b.c（每个 TU 一个 .c）
 
-cmake --build build --target c99test                                # 与 selftest 相同的用例，走 C 后端
-cmake --build build --target c99tcc-test                            # 同上，但宿主编译器换成 tcc 自己
+cmake --build build --target c99test                                # 现行 public c6c ast vs native 差分（c6c/tests/c；见下文）
+cmake --build build --target c99selfhost-tcc                        # tcc 形态：C 输出自举，宿主也用 tcc（见下文）
+
+# 注意：这里的 `c99selfhost` / `c99selfhost-tcc` 都是 tcc 形态；
+# c6c 自己 public `--emit-c` 的多文件自举是 `c6c99selfhost`（见下文）。
 ```
 
-`cmake --build build --target c99test` 跑与 `cmake --build build --target selftest` 相同的语料：`tests/*.c6`、`tests/c6ext/*.c6`、
-`tests/errors/*.c6`、`tests/exit/*.c6`、`tests/abi/*.c6`、`tests/c99/*.c6` 每个用例都先
-经同一个 `tcc/c6`（用 `-o ...c` 要 C 源码），再经
-`gcc -std=c99 -pedantic -Wall -Wextra -Werror -pthread` 编译，退出码、输出和诊断断言都相同。
-仅因 C 输出后端而不同的诊断，在 `tests/errors/*.c6` 里用 `// EXPECT-C99` 单独声明，
-其余断言共享。`C99CC=clang cmake --build build --target c99test` 换宿主编译器，`BACKEND=c99 tests/run-tests.sh`
-直接跑同一套。`cmake --build build --target c99tcc-test` 用 `C99CC=tcc/c6` 跑同一套语料（`C99FLAGS` 去掉
-gcc 专有开关），所以生成的 C 也必须满足 tcc——代价见下面「用 C 后端自举」。
-`tests/c99/c99test.c6` 另外用一个程序同时覆盖普通 C 与下面列出的所有 c6 特性。
+`cmake --build build --target c99test` 现在跑 `c6c/tests/c99-diff.sh`（`c6c/tests/c`
+语料，public `c6c --emit-c --single-c` 对 native 的差分）。tcc 形态的
+`BACKEND=c99 tests/run-tests.sh` 仍用 `tcc/c6 -o *.c` 生成 C、再由系统 cc 严格编译，
+覆盖顶层 `tests/*.c6` 等语料（`C99FLAGS` 默认
+`-std=c99 -pedantic -Wall -Wextra -Werror -pthread`）；仅因 C 输出后端而不同的诊断在
+`tests/errors/*.c6` 里用 `// EXPECT-C99` 单独声明，其余断言共享。public `--emit-c` 在
+`-D<片段>` 聚焦模式下做 native 兼容诊断预检（英文口径、失败非零且不落产物），无 `-D`
+的常规发射保留 C99 后端既有扩展语义。public
+`c99c6` 门禁（`c6c/tests/c99-c6.sh`，CMake target `c99c6`）把同一套顶层 tests/ 口径
+改走 public `c6c --emit-c --single-c`，其中 c6ext 其余断言按 `-test` + 同名 tu 复刻
+run-tests 口径（见下文「语料与 CLI 约定」）。`tests/c99/c99test.c6` 另外用一个程序同时
+覆盖普通 C 与下面列出的所有 c6 特性。
 
 `-c99` 只选输出后端，不是语言标准开关，被编译的语言仍然是 C。原生二进制里两个生成器都在：
 `-c99` 选中 C 生成器；`-o` 指向 `.c` 文件、已存在的目录或以 `/` 结尾的路径时也会自动选中。
@@ -88,8 +99,9 @@ cc -std=c99 -pedantic -Wall -Wextra -Werror -o prog out.c
 
 带 `test` 块但没有 `main` 的生成文件会得到一个合成的 `main` 来跑它们；有重定位但没有
 `main` 的文件改得到一个 `__attribute__((constructor))` 初始化器。带 `-test` 时合成的运行器
-替换用户 `main`（改名成 `__c99_orig_main`），与原生 `-test` 运行器一致；`cmake --build build --target c99test`
-就是这样驱动 test 块文件的。
+替换用户 `main`（改名成 `__c99_orig_main`），与原生 `-test` 运行器一致；public
+`cmake --build build --target c99c6`（`c6c/tests/c99-c6.sh`）就是这样驱动顶层 test 块文件的，
+`c99test` 则跑 `c6c/tests/c` 的 native vs C99 差分。
 
 不超过 8 字节、只含整数/指针字段的结构体走 x86-64 寄存器返回 ABI，所以能与普通 C 互操作
 （`tests/abi/`）。9–16 字节且字段全是整数/指针的结构体同样可以：生成的 C 按值返回它们，
@@ -100,9 +112,9 @@ cc -std=c99 -pedantic -Wall -Wextra -Werror -o prog out.c
 不支持（都给出明确错误而不是错编译）：计算 goto 与变长数组。非 POSIX 宿主上生成的运行时
 仍能编译，但 `async`/`spawn`/`c6_io` 需要平台移植。
 
-## 用 C 后端自举（tcc 形态）
+## 用 C 后端自举（tcc 形态：`c99selfhost` / `c99selfhost-tcc`）
 
-`cmake --build build --target c99selfhost` 是端到端证明：生成的 C 是一个能用的编译器，不只是能用的代码。
+`cmake --build build --target c99selfhost` 是 tcc 形态的端到端证明：生成的 C 是一个能用的编译器，不只是能用的代码。
 
 ```sh
 ./tcc/c6 -B tcc -DONE_SOURCE=1 -DC6_EXT -c99 -o build/selfhost/c99/tcc-c99.c tcc/tcc.c
@@ -128,6 +140,10 @@ cmp stage3.o stage4.o                    # 自举不动点
 导入的 libc 名字靠「私有标识符 + `__asm__` 标签」绕开宿主头文件；tcc 也支持 asm 标签，
 所以只有 `alias` 属性需要额外那条路。
 
+以上 `c99selfhost` / `c99selfhost-tcc` 是 tcc 形态（`tcc/c6 -c99` 生成 `tcc` 自己的 C）。
+public c6c `--emit-c` 的自身自举是另一条路：`c6c99selfhost`（`--split-c` 多文件 +
+并行编译 + 逐字节 fixpoint），见下文「public C99 后端自举（c6c99selfhost）」。
+
 ## public c6c：std AST → 可读 C99
 
 现行实现由 **`std/analysis/emitc.c6` + `c6c/src/stdemitc.c6`** 组成，直接运行在
@@ -149,13 +165,27 @@ mkdir -p /tmp/c99out
 ./c6c/build/c6c --emit-c -o /tmp/c99out/ c6c/bench/c99/arith.c6 c6c/bench/c99/array.c6
 ```
 
-选项：`--single-c`、`-o FILE|DIR`、`-I DIR`（可重复，传给预处理/头搜索）、
+选项：`--single-c`、`--split-c`、`-o FILE|DIR`、`-I DIR`（可重复，传给预处理/头搜索）、
 `--line-markers`（额外发 `#line N "path"`）、
 `--c99-runtime=shared|inline|none`（c6 运行时按需落法：切片边界、错误槽
 `c6_err_*`、格式化 `c6_fmt_*`；缺省 AUTO：单文件内联、逐文件共享，纯 C 子集不发）、
 `--no-bounds`（切片下标/区间不发边界检查 helper）、`--dump-ast`、`--check`、
 `-test` / `-test-filter`（仅 `--single-c`）与 `-h/--help`。旧别名
 `--emit-c99-single` 在 public 外层和 stdemitc 内层均按未知选项 rc2 拒绝。
+
+`--split-c`（配 `--emit-c`）是 c6c 自身自举用的多文件形态：只接受恰好一个命令行
+输入 + 已有 `-o <目录>/`，与 `--single-c` 互斥，不支持 `--dump-ast`/`--check`/`-test`。
+它用 `std.analysis.pp` 的 `pp_locate` 把每个顶层声明映射回原始 `.c6` 源文件，按来源
+拆成一份共享声明头 `<输入 basename>_split.h` 与若干独立 `.c` 分片（c6c 自身是
+`c6c_split.h` + 58 个 `c6c_src_*.c` / `c6c_src_______std_analysis_emitc.c` 等）。共享头
+含系统 include、前导/typedef/struct/enum/tag typedef/切片/闭包/async 类型、原型与
+extern 全局；每个分片只放该源文件自己的函数体/全局定义，首行 `#include "<hdr>"`，
+不是空壳文件。分片模式把顶层 `static`/`inline` 提升为外部链接，给未定长数组的 extern
+声明从定义的花括号初值推算显式上界（如 `extern const AsmBlob ASMBLOBS[13];`），并对
+同一名字的多条 tentative 顶层变量只保留选中的一条定义（如 `NLOOP`/`DEF_DEPTH`）。
+当前 `--split-c` 只支持不含闭包/async/GC/spawn/接口/泛型实例/test 的程序（c6c 自身
+满足），其它程序按显式 `em_todo` 报错且不落盘。单文件 `--single-c` 仍只作对照/其它
+门禁，最终自举门禁走多文件 + 并行编译。
 
 逐文件输出布局：
 
@@ -166,6 +196,10 @@ mkdir -p /tmp/c99out
 - 单输入 + `-o out.c`（逐文件模式）写该文件；多输入 + `-o out.c` 且没有
   `--single-c` 退出 2；`--single-c` + `-o <dir>/` 退出 2；两个输入拍平到同一输出
   路径会在写盘前退出 2 并报出两个输入；
+- `--split-c` 只给单输入 + 现有目录：写一份共享头 + 多个分片 `.c`（**不再**按输入
+  basename 拍平，而是按闭包里原始 `.c6` 源文件分片；分片名把源路径里的非字母数字
+  字符换成 `_` 后加 `.c`）；`-o` 缺省/给文件/给不存在目录、与 `--single-c` 同用、
+  多输入都 rc2 拒绝；
 - 单文件模式合并所有输入及 import 闭包，其中至多一个 `main`，多个退出 1。
 
 流程与错误口径：读源文件 → 若含预处理行则调用 `std.analysis.pp`（引号 include
@@ -182,7 +216,7 @@ public `--dump-ast` 打印每个 unit 的真实 `ast_dump` 后退出 0，不写 
 `file:line:col`，成功或失败都不写 C。这两个诊断口不要求另带 `--emit-c`；native
 前端的 `-fsyntax-only` 仍是另一条路径。
 
-已知限制：阶段 E 当前已落地常见 c6 扩展——切片 `T[:]`（数组隐式退化、
+已知限制：现行 public `c6c --emit-c` 已落地常见 c6 扩展——切片 `T[:]`（数组隐式退化、
 `s.data`/`s.len`、下标/区间 `s[i]`/`s[lo:hi]`、作形参/返回值）、`foreach`
 数组/切片迭代（区间 `foreach` 本已降级为 C `for`）、规范形态的方法（顶层函数
 首参为接收者，点调用 `x.m()`/`p->m()` mangle 成 `T_m`）；元组 `(T1,T2)` 落成
@@ -194,9 +228,11 @@ public `--dump-ast` 打印每个 unit 的真实 `ast_dump` 后退出 0，不写 
 `return err(id,msg)` 设槽并执行清理，`try` 提升为 clear + 调用 + iserr 检查并
 传播，`catch e { ... }` 读槽并运行处理块，`iserr()` 查槽；f-string/`@f-string`
 逐 part 求值并调用 `c6_fmt_*`（`c6_fmt_begin/text/str/slice/int/uint/bool/char/
-ptr/dbl/end[_dup]`），支持 `{expr}` 与宽度/对齐/精度/进制格式说明；简单泛型
-struct 单态化 `struct Vec@T` → `struct Vec_int`/`Vec_char`/`Vec_double`，实例
-按需生成并去重（与已有类型名冲突时加 `_gN` 后缀）。
+ptr/dbl/end[_dup]`），支持 `{expr}` 与宽度/对齐/精度/进制格式说明；泛型模板/应用
+（`struct Vec@T` → `struct Vec_int`/`Vec_char`/`Vec_double` 按需单态化并去重；
+`tests/generic.c6`、`tests/c99/generic_fn.c6` 全语料通过）；`async`/`await`、
+`spawn`/`co`/`task`/`thread`、GC（`@T`/`weak`/`own`/`shared`/`drop`）与完整
+`AS_ASM` 原文透传均已接通。
 
 接口与闭包：接口 `interface I { ... }` 落成两指针值
 `typedef struct I { void *obj; const struct I_vt *vt; } I;`，对用到的
@@ -208,21 +244,116 @@ struct 单态化 `struct Vec@T` → `struct Vec_int`/`Vec_char`/`Vec_double`，�
 `closure RET(params)` 映射为单指针 `void *`（`sizeof` 与 `void *` 相同）；
 无捕获/捕获字面量 `AE_FN_LIT` 生成 `struct c6_cenv_N`（`struct c6_closig_N head`
 加捕获字段）、`c6_fn_N` 与 `c6_cenv_N` 堆拷贝，调用发
-`((struct c6_closig_N *)(f))->code(f, args)`；支持标量/结构体/切片捕获（含每个
-闭包实例的状态副本、返回闭包、`defer` 清理、struct 返回值闭包、推断声明
-`f = int(){...};`），函数指针转闭包生成 `struct c6_cwrap_N` + 跳板 thunk +
-`c6_clos_new` 包装；数组捕获只允许 `sizeof(a)`（按数组类型发 `sizeof`，不落
-env 字段）。闭包变参、可失败闭包、托管 `@T`/`own`/`weak`/`shared` 捕获、嵌套
-闭包、非 `sizeof` 的数组捕获以及超过 16 个捕获按 `em_todo` 显式报未支持并计入
-`emitc_errors`，不输出错误语义 C。
+`((struct c6_closig_N *)(f))->code(f, args)`；标量/结构体/切片/数组/托管 `@T`
+捕获五形状已接通（含每个实例状态副本、返回闭包、嵌套闭包、`defer` 清理、
+struct 返回值闭包、推断声明 `f = int(){...};`；托管捕获走真实 GC 堆；数组按
+类型发 `sizeof`/env），函数指针转闭包生成 `struct c6_cwrap_N` + 跳板 thunk +
+`c6_clos_new` 包装。仍按 `em_todo` 显式报未支持并计入 `emitc_errors` 的只剩
+闭包边角：闭包赋给普通函数指针、未知/变参函数指针造闭包、`own`/`weak` 捕获边角；
+不输出错误语义 C。
 
-仍未支持（按未支持节点报 `emitc_errors` 并退出 1）：函数模板 `|T|`（当前
-parse 阶段即拒绝）、嵌套/依赖型复杂泛型与泛型函数、`async`/`await`、迭代器
-`foreach`、`@T`/GC（含托管捕获闭包）、变参/可失败/嵌套闭包、`u[0][1]` 与
-`t.__c6_t0` 直接成员名、`try`/`catch` 出现在 `for` 头等非表达式位置。
-`test` 块默认不输出；`#define` 由预处理展开后不进生成 C（**c6 宏声明**
+仍未支持（按未支持节点报 `emitc_errors` 并退出 1，或 parse 显式拒）：`async` 函数外的
+`AE_AWAIT`、`AE_STMT_EXPR`、接口缺失 vtable 的转换、`AD_MACRO`、
+`AT_TYPEOF`/`AT_AUTO`/`AT_VALUE`/`AT_UNKNOWN`、非区间非数组/切片
+`AS_FOREACH`、不完整 `AS_ASM` 原文或操作数名会被改名、嵌套元组类型/`u[0][1]`、
+`t.__c6_t0` 直接成员名、闭包上述边角；计算 goto 与 VLA 按明确错误拒绝。
+`AD_TEST`：普通编译无 main 时同 native 静默运行 test 块（发 `c6test_N` + 合成
+runner main）；有 main 且未开 `-test` 只留 `test:` 注释；开 `-test` 发全部
+`c6test_N` 与 runner（支持过滤串）。`#define` 由预处理展开后不进生成 C（**c6 宏声明**
 `expr f(...) { ... }` **同理被预处理消化**，`AD_MACRO` 出口因此不可达）；
 不生成每模块 `.h`。
+
+无 `main` 但定义 `_start` 的 freestanding 程序（`examples/freestanding_fstr.c6` /
+`freestanding_go.c6` / `freestanding_noos.c6`）走宿主入口适配：发射器把用户
+`_start` 的原型、定义与调用统一改名为 `c6_freestanding_start`，并在末尾合成宿主
+`int32_t main(void)` 包装调用它，生成的 C 因此可直接经宿主 cc 的 crt/libc/TLS/
+pthread 启动，不再与 crt 自带的 `_start` 撞多重定义；`_start` 自己发 `write`/`exit`
+syscall 或 `ud2`/空指针写的运行语义原样保留。这是**宿主 libc 运行口径**，不是
+无 libc/裸机验证（真裸机路径见 `docs/manual/freestanding.md` 的 `fstest*`）。
+
+全语料 C99 门禁（2026-12-19 收官；2026-12-20 诊断兼容补齐、sub-015 整合与 sub-016 合入自举后合并树复测）：`cmake --build build --target c99c6`
+（`c6c/tests/c99-c6.sh`，接入 `fast` / `check-all-c6c` / CTest `c6c-c99c6`）用 public
+`c6c --emit-c --single-c` 覆盖 tests/ 111 份语料（tests 51 / c6ext 3 / exit 4 /
+abi 7 / c99 6 / errors 正常 40）加 3 个 `EXPECT-C99` 片段（4 行）加 315 个普通
+`EXPECT` 片段（316 行）加 `examples/freestanding_{fstr,go,noos}.c6` 3 份宿主运行
+示例，严格
+`-std=c99 -pedantic -Wall -Wextra -Werror -pthread`，正常路径发射通道要求无诊断输出；
+当前 **432 通过 / 0 失败**（合并树实测 23 s、check-all 复验 24 s）。普通 EXPECT 的 public `--emit-c`
+兼容预检查在 `-D<片段>` 模式启用：用 native 前端预检并把英文诊断按
+`path:line: error: <文案>` 对齐，失败必须 rc!=0 且不落产物；无 `-D` 的常规发射保留
+C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源告警与环处理等）。
+另：sub-012 把匿名聚合成员名/长度纳入 `C6Type` 键（`type.c6`/`parse_tmpl.c6`），补掉同布局异成员名共享 type id 的串扰，`c99suite` 00046 转正至 **150/0（超出口径 0）**。
+口径注记：
+
+- `tests/c99/generic.c6` 的 `// OUTPUT 7` 已对齐实测/native 末行 `7`；该文件与其余
+  `tests/c99/*.c6` 统一走 `// OUTPUT` 子串匹配，并另做 native rc 与整段 stdout 逐字节对照；
+- `tests/errors/*.c6` 普通 `// EXPECT` 共 **321 行 / 40 文件**；其中 4 行/3 片段被
+  `// EXPECT-C99` 覆写并由 EXPECT-C99 段核对，未覆写 317 行/316 片段；其中 `NATIVE-ONLY`
+  的 `cycle_cross` 1 行/1 片段显式 skip，余下 **316 行/315 片段逐片段 `-D<frag>` 发射、
+  要求 rc!=0 + 无产物 + stderr 命中 EXPECT 全文**，实核 **315/0 失败**（不再有未核对的
+  blind 账；残余仅上述覆写 3 片段与 NATIVE-ONLY 1 片段）；
+- c6ext 按 run-tests 的 `build_test_exe` 口径走 `-test` + 同名 tu（只有 `c6mod` 有 tu）；
+  `tests/errors/gc_cycle_cross_tu.c6` 正常路径必须带 `tests/tu/gc_cycle_cross_tu.c6`；
+- freestanding 三例按无 main + `_start` 宿主入口适配发射后严格 cc + 运行核对：fstr
+  精确比对 4 行 stdout 且 rc0；go 用宿主 `-pthread` 真并发，spinner/setter 两行齐全、
+  末行 `spawn: ok` 且 rc0；noos 期望 `ud2` 的 SIGILL（rc132）且 stdout 空，rc139
+  （SIGSEGV=失败零地址写）直接红。三例仍是宿主 libc 运行口径，不替代裸机无 libc 验证。
+
+### public C99 后端自举（`c6c99selfhost`，2026-12-20 sub-014；sub-016 合并树实测）
+
+c6c 自己的自举不再只走单文件对照，而是 public `--emit-c --split-c` 的**多文件发射
+→ 宿主 cc 并行 `-c` → 链接 stage2 → 再发射 fixpoint → stage3** 全链。固定命令
+（仓库根、工作目录固定，保证原始 `.c6` 相对路径与分片名稳定）：
+
+```sh
+./c6c/build/c6c --emit-c --split-c -o "$OUT/" -I c6c/src -I . c6c/src/c6c.c6
+# 输出 59 文件：c6c_split.h (350,850 B) + 58 个 .c 分片 (3,787,180 B 合计，总 4,138,030 B)
+find "$OUT" -name '*.c' -print0 | xargs -0 -n1 -P"$(nproc)" \
+  cc -std=c99 -O2 -Wall -Wextra -c -I "$OUT"   # 44 并发实测 14.1 s（单跑 14.3 s）/ 58 对象
+cc -o stage2 "$OUT"/*.o -lm -ldl -lpthread      # 76 ms / 2,103,664 B
+stage2 --emit-c --split-c -o "$OUT2/" -I c6c/src -I . c6c/src/c6c.c6
+cmp 每个文件 stage1==stage2                    # 59/59 逐字节相同
+# stage2 产物并行编译 -> stage3，stage3 --version/-h + 再发射仍 59/59 相同
+```
+
+- **多文件形态**：c6c.c6 的 include 闭包（61 个被包含源 + 根文件，62 条锁项；合并树 `c6c/c6c.lock` SHA-256 `0eaaaf805500fb852ed50c8145ae327dd0a2a0d4a6e8d80d0c9e2a5c6218cb4f`）按
+  `pp_locate` 反查的原始文件归属分片；`c6c/src` 各片段各为一片，`std/analysis` 桥
+  包含进来的源也按自身路径单独成片。共享头承接前导/typedef/struct/enum/tag typedef/
+  切片/闭包/async 类型/函数原型/extern 全局；每个 `.c` 只放本文件自己的定义体，首行
+  `#include "c6c_split.h"`，且每个对象都至少有一个外部定义符号（门禁用 `nm -g
+  --defined-only` 逐片断言，不是空文件/单文件凑数）。`--single-c` 仅保留作中间对照/
+  其它门禁，不是本门禁的最终口径。
+- **分片模式修的三件事**：① 顶层 `static`/`inline` 提升外部链接（跨片可见）；
+  ② 未定长数组的共享头 extern 从定义初值列表补长度（`ASMBLOBS[13]`、`AX_VEC`/
+  `AX_VEX` 等，避免 `sizeof` 不完整数组类型）；③ 同一名字的多条 tentative 顶层
+  变量（`NLOOP`、`DEF_DEPTH`）只发一条定义，避免链接多重定义。
+- **实测口径（本机 44 核，2026-12-20 sub-016 合并树）**：发射 stage1
+  **61,125 ms**、stage2 **58,482 ms**、stage3 **56,623 ms**（check-all-c6c
+  复验；合并树单跑 62,623/58,788/57,491 ms；均 rc0、stderr 空）；并行编译
+  stage2 **14,085 ms**、stage3 **14,032 ms**（`xargs -P 44`，58/58 对象；
+  单跑 14,321/14,346 ms）；链接 76/68 ms（单跑 70/68 ms）；stage2 二进制
+  **2,103,664 B**，sha256
+  `c112c391abe0940e620f4cd47e6c34bda3e7cde8f8533f81ae776be32992395d`（stage2 与
+  stage3 二进制逐字节相同）；发射文件数 **59**（共享头 **350,850 B** + 58 分片
+  **3,787,180 B**，总 **4,138,030 B**）；三阶段 manifest sha256 均为
+  `b62b51ef8f13385a8311728a2621744068acc4caab2e9dbcf85d311794b0d656`（59/59 文件
+  逐字节 fixpoint）。门禁单跑总耗时 **211.0 s**（≈3.5 min，12 通过 / 0 失败），
+  `check-all-c6c` 全量 **221.1 s**（≈3.7 min，含本门禁复验 12/0）。
+- **宿主 cc 告警来源**：门禁用 `-std=c99 -O2 -Wall -Wextra`（不加 `-w`/`-Werror`），
+  58 片共 **61 条 warning / 0 error**：26 `-Wmissing-field-initializers`（`PpTok`/
+  `Parser` 等初始化列表）、10 `-Wstrict-aliasing`、9 `-Wsign-compare`、4
+  `-Wstringop-truncation`、3 `-Wrestrict`、2 `-Wpointer-sign`、2 `-Waddress`，其余为
+  `-Wformat-extra-args`/`-Wparentheses`/`-Wint-in-bool-context` 等零散项。全部来自
+  c6c 源码 C 兼容形态里既有写法，不是发射器生成的语法错误；门禁在摘要里记账，不靠
+  `-w` 掩盖为 0。
+- **stage2 仍保留 native 后端**：`C6C_RT=c6c/lib/rt.c6` 下 `stage2 -I c6c/include
+  -test tests/foreach.c6` 实测 **15 test(s), 0 failure(s)**；另编带 `main` 的小 c6
+  程序运行 stdout/退出码 7 正确。
+- **门禁入口**：脚本 `c6c/tests/c99-selfhost.sh`（自包含 mktemp 目录 + cleanup，
+  环境缺 c6c/cc/nm/sha256sum/语料退出 2，断言失败退出 1，每步 `timeout` 保护），
+  CMake target **`c6c99selfhost`**，CTest **`c6c-c99selfhost`**（label `c6c`、
+  `RESOURCE_LOCK c6c-builddir`、`TIMEOUT 1800`），只接入 **`check-all-c6c`**（单跑 211.0 s ≈3.5 min、
+  check-all-c6c 内复验 12/0；不进 `fast`）。与 tcc 形态 `c99selfhost`/`c99selfhost-tcc` 名称明确区分。
 
 ### 历史结果（2026-12-15/16：切换前出口盘点与三方对拍）
 
@@ -293,11 +424,13 @@ helper（使用切片边界/错误槽/f-string 的代码需自带实现）。`--
   （C19），`int main(void)` 返回确定性校验和（0-255）。扩展语料单文件模式内联
   runtime（自包含），逐文件模式额外发 `c6rt.c`（作为其中一个 `.c` 一起严格 `-c`
   编译）。
-- `c6c/tests/c99-ext.sh`（CMake target `c99ext`）现有 **61 项**：`slice`/`foreach`/
+- `c6c/tests/c99-ext.sh`（CMake target `c99ext`）现有 **62 项**：`slice`/`foreach`/
   `methods`/`tuple`/`defer`/`fstr`/`gen`/`cleanup`/`iface`/`closure` 等语料三向
-  差分、接口/闭包跨 TU 逐文件三向一致、闭包未支持构造（可失败/变参/嵌套/数组非 sizeof/托管捕获）显式报错且不落
-  产物、inline runtime 内容、泛型实例命名、共享 runtime 按需裁剪（err/fstr 不含
-  slice helper）、`--no-bounds`、`--c99-runtime=none` 与非法取值。
+  差分、接口/闭包跨 TU 逐文件三向一致、闭包五形状（可失败/变参/嵌套/数组/托管
+  捕获）正向发射+严格编译+与 native 同 rc（数组捕获另注 native 仍拒，C99 侧对照
+  核对）、`typeof(expr)` 等未支持边角显式报错且不落产物、inline runtime 内容、
+  泛型实例命名、共享 runtime 按需裁剪（err/fstr 不含 slice helper）、`--no-bounds`、
+  `--c99-runtime=none` 与非法取值。
 - 单文件模式：`c6c --emit-c --single-c -o out.c bench.c6`，生成 C 经宿主
   `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror` 编译+链接后运行。
 - 逐文件模式：先建 `outdir`，再跑 `c6c --emit-c -o outdir/ bench.c6`；检查生成的
@@ -347,8 +480,15 @@ ctest --test-dir build -LE perf                 # 常规回归排除性能门禁
 只进 `check-all-perf` 与 CTest `perf` 标签；CMake target `c99perf` 依赖 `c6c`，
 与 native 基线共用同一个 public 二进制。CLI 回归是
 `cmake --build build --target c99cli`（`c6c/tests/c99-cli.sh`，**136 项**），
-另有 `c99ext` **61 项**、`c99import` **38 项**；三者均接入 `fast` /
-`check-all-c6c`，性能门禁实测 **12/12**。
+另有 `c99ext` **62 项**、`c99import` **38 项**、`c99c6` **432 项**（tests/ 111 份
+语料 + 3 个 EXPECT-C99 片段 + 315 个普通 EXPECT 片段 + 3 份 freestanding 宿主运行示例）、`c99inproc` **132 成功 + 0 指定失败 + 4 路由钉 +
+stdasync5**；上列现役 C99 门禁均被 `fast` / `check-all-c6c` 覆盖（`c99c6` 另有 CTest
+`c6c-c99c6`；`c99inproc` 经 `ctest-c6c` 的 `tests/run.sh` 实际执行），性能门禁
+`c99perf` 实测 **12/12 PASS**（single + per-file，rc0）。public C99 后端自举门禁
+`c6c99selfhost`（脚本 `c6c/tests/c99-selfhost.sh`、CTest `c6c-c99selfhost`，59 文件
+多文件发射 + 并行编译 stage2/stage3 + 三阶段逐字节 fixpoint + stage2 native 样例，
+合并树实测 12/0 通过（12 项检查全过）、单跑 211.0 s ≈3.5 min、59 文件 4,138,030 B / manifest `b62b51ef8f13385a8311728a2621744068acc4caab2e9dbcf85d311794b0d656`）只进 `check-all-c6c`，不进 `fast`；与 tcc 形态
+`c99selfhost` 区分。
 
 ### 加 bench / 调阈值
 

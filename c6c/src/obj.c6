@@ -1873,6 +1873,22 @@ static void obj_write(const char *path)
                 ty = 0;
                 align = 1;
             } else if (k < NAMED_N && NAMED_NAME[k]) {
+                int fset9 = 0;
+                u32 fv9 = named_sec_flags(k, &fset9);
+
+                if (!C6C_TEXT_ALIGN_SET && !NAMED_IMG[k].n && !NAMED_SZ[k]
+                    && !fset9) {
+                    /* C 前端预登记（`sym_init` 的 PRE 列表）或只在头文件声明里
+                     * 出现的具名段，实际既没字节也没被 `.S` 引用：GCC 编普通 C
+                     * `.o` 根本不发这些空段，带 ALLOC 的 0 字节 PROGBITS 会被
+                     * 内核链接脚本当成 unplaced orphan（
+                     * CONFIG_LD_ORPHAN_WARN_LEVEL=error）直接拒链——6.12 x86 上
+                     * 第一个撞上的就是 `.irqentry.text`。这里发成 SHT_NULL 占住
+                     * 下标（符号 shndx 按常数算）；有内容 / `.S` 路径照旧发真段。 */
+                    ty = 0;
+                    flags = 0;
+                    align = 1;
+                } else {
                 /* **0 字节的具名段也要发段头**（GAS 就发）：`.altinstr_replacement`
                  * 常常整段空，但 `.altinstructions` 里的 `repl_offset` 重定位
                  * 就挂在这个段的段符号上。以前发成 SHT_NULL，`ld -r` 把符号
@@ -1893,14 +1909,9 @@ static void obj_write(const char *path)
                 /* `.S` 里 `.section name, "ax"` 的 flags 位（docs 438）：
                  * `.text..__x86.indirect_thunk` / `.altinstr_replacement`
                  * 必须是 ALLOC|EXEC，否则 objtool 不解码它们。 */
-                {
-                    int fset9 = 0;
-                    u32 fv9 = named_sec_flags(k, &fset9);
-
-                    if (fset9)
-                        flags = fv9 & (OBJ_SHF_ALLOC | OBJ_SHF_WRITE
-                                       | OBJ_SHF_EXEC);
-                }
+                if (fset9)
+                    flags = fv9 & (OBJ_SHF_ALLOC | OBJ_SHF_WRITE
+                                   | OBJ_SHF_EXEC);
                 sz = NAMED_IMG[k].n;
                 off = off_named[k];
                 /* `__ex_table` 的条目是 12 字节（4 字节对齐就够）。发成 8 会让
@@ -1923,6 +1934,7 @@ static void obj_write(const char *path)
                       : 1;      /* GAS：没写 .balign/.p2align 的具名段是 1，
                                  * 不是 8（`.o` 的对齐会被 `ld -r` 用来在
                                  * 输入段之间补齐）。 */
+                }
             } else {
                 ty = 0;         /* 空段 → SHT_NULL，避免 orphan 段报错 */
                 align = 1;
