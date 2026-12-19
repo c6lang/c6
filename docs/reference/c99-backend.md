@@ -254,8 +254,8 @@ abi 7 / c99 6 / errors 正常 40）加 3 个 `EXPECT-C99` 片段（4 行）加 3
 C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源告警与环处理等）。
 口径注记：
 
-- `tests/c99/generic.c6` 的 `// OUTPUT 14` 是已知陈旧测试注释：C99 与 native 实测末行
-  都是 `7`；门禁不改语料，按 native 整段 stdout 对齐 + 实测末行 `7` 核对并单记 1 条；
+- `tests/c99/generic.c6` 的 `// OUTPUT 7` 已对齐实测/native 末行 `7`；该文件与其余
+  `tests/c99/*.c6` 统一走 `// OUTPUT` 子串匹配，并另做 native rc 与整段 stdout 逐字节对照；
 - `tests/errors/*.c6` 普通 `// EXPECT` 共 **321 行 / 40 文件**；其中 4 行/3 片段被
   `// EXPECT-C99` 覆写并由 EXPECT-C99 段核对，未覆写 317 行/316 片段；其中 `NATIVE-ONLY`
   的 `cycle_cross` 1 行/1 片段显式 skip，余下 **316 行/315 片段逐片段 `-D<frag>` 发射、

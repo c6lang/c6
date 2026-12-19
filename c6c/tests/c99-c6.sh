@@ -12,9 +12,9 @@
 #   4) tests/abi/*.c6 7 份：c6 侧生成 C + 同名 _plain.c 各自严格编译成 .o 后链接，
 #      比对 // EXIT n；
 #   5) tests/c99/*.c6 6 份：emit rc0 且 stderr 为空（同 run-tests：合法源码不许带
-#      诊断噪声）、严格 cc、比 // EXIT（默认 0）与 // OUTPUT 子串；generic.c6 的
-#      `// OUTPUT 14` 是已知陈旧测试注释（C99 与 native 实测都是 7），门禁显式
-#      记账：按 native 实测核对整段 stdout 与末行 7，不改 tests 源码；
+#      诊断噪声）、严格 cc、比 // EXIT（默认 0）与 // OUTPUT 子串（generic.c6 的
+#      `// OUTPUT 7` 已对齐实测/native，统一走同一匹配路径）；generic.c6 另做
+#      native rc 与整段 stdout 逐字节对照；
 #   6) tests/errors/*.c6 40 份：正常路径（无 -D，带同名 tu 与 // FLAGS）emit rc0
 #      且 stderr 为空、严格 cc、跑 rc0；3 个 EXPECT-C99 片段（共 4 行：
 #      foreach:test_vla、slice:test_vla_source、module_import:test_unknown_member_call）
@@ -298,10 +298,9 @@ for src in "$ROOT"/tests/abi/*.c6; do
     fi
 done
 
-# ---- 5. tests/c99/*.c6：EXIT + OUTPUT（generic 陈旧注释显式记账）----
+# ---- 5. tests/c99/*.c6：EXIT + OUTPUT（generic.c6 另做 native 对照）----
 c99_ok=0
 c99_bad=0
-c99_known_drift=0
 for src in "$ROOT"/tests/c99/*.c6; do
     name=$(basename "$src" .c6)
     want=$(sed -n 's,^// *EXIT *\([0-9][0-9]*\)$,\1,p' "$src" | head -n 1)
@@ -333,16 +332,6 @@ for src in "$ROOT"/tests/c99/*.c6; do
             [ -z "$line" ] && continue
             val=$(printf '%s\n' "$line" | sed 's,^// *OUTPUT *,,')
             [ -z "$val" ] && continue
-            if [ "$name" = generic ] && [ "$val" = 14 ]; then
-                # 已知陈旧注释：tests/c99/generic.c6 写 OUTPUT 14，实际与 native
-                # 都是末行 7；不改 tests 源码，按实测 7 + native 整段 stdout 对齐核对。
-                c99_known_drift=$((c99_known_drift + 1))
-                if ! printf '%s\n' "$(cat "$W/c99-$name.out")" \
-                        | grep -qxF '7'; then
-                    miss="$miss 已知 OUTPUT 14 的实测末行 7 缺失"
-                fi
-                continue
-            fi
             if ! printf '%s\n' "$(cat "$W/c99-$name.out")" \
                     | grep -qF -- "$val"; then
                 miss="$miss 缺输出[$val]"
@@ -370,7 +359,7 @@ for src in "$ROOT"/tests/c99/*.c6; do
     if [ -z "$detail" ]; then
         c99_ok=$((c99_ok + 1))
         if [ "$name" = generic ]; then
-            ok "tests/c99/$name: 退出码 $got（已知注释 OUTPUT 14 陈旧，实测 7 与 native 逐字一致）"
+            ok "tests/c99/$name: 退出码 $got + OUTPUT 全部命中（native rc/stdout 逐字节一致）"
         else
             ok "tests/c99/$name: 退出码 $got + OUTPUT 全部命中"
         fi
@@ -708,7 +697,7 @@ done
 total=$((pass + fail))
 elapsed=$(( $(date +%s) - start ))
 echo
-echo "c99-c6: tests 全语料 111 份：tests $top_ok/$top_bad 失败 · c6ext $ext_ok/$ext_bad · exit $exit_ok/$exit_bad · abi $abi_ok/$abi_bad · c99 $c99_ok/$c99_bad（陈旧 OUTPUT 14 记账 $c99_known_drift 条）· errors 正常 $err_ok/$err_bad"
+echo "c99-c6: tests 全语料 111 份：tests $top_ok/$top_bad 失败 · c6ext $ext_ok/$ext_bad · exit $exit_ok/$exit_bad · abi $abi_ok/$abi_bad · c99 $c99_ok/$c99_bad · errors 正常 $err_ok/$err_bad"
 echo "c99-c6: EXPECT-C99 片段 $exp_ok/$exp_bad 失败：foreach:test_vla · slice:test_vla_source · module_import:test_unknown_member_call"
 echo "c99-c6: 普通 EXPECT 逐条复核 $ord_ok/$ord_bad 失败（钉死账：普通 EXPECT $ord_total 行/$ord_files 文件 = EXPECT-C99 覆写 $over_lines 行/$over_frags 片段 + 未覆写 $ord_unover_lines 行/$ord_unover_frags 片段；其中 NATIVE-ONLY $nat_lines 行/$nat_frags 片段显式 skip $ord_skip 片段；本轮核对 $((ord_unover_lines - nat_lines)) 行/$ord_ran 片段）"
 echo "c99-c6: freestanding 示例 $free_ok/$free_bad 失败：fstr（rc0/stdout 4 行）· go（rc0/pthread 并发）· noos（rc132/SIGILL=ud2 全通过，stdout 空）"
