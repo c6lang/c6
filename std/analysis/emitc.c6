@@ -1069,6 +1069,19 @@ static const char *em_err_alias(Str name)
     return 0;
 }
 
+/* [rt-alias:gc] GC 批次的公开 helper 别名：`__c6_str_len` 映射到 C99 运行期
+ * 的同名 helper `c6_str_len`（按托管字符串对象头记录的长度）。只有本 TU
+ * 确实用到 GC 运行时（self->need_gc）才改名；非 GC 程序的 `__c6_` 前缀
+ * 仍走原来的 `c6u_` 改写口径，不受影响。 */
+static const char *em_gc_alias(EmitC *self, Str name)
+{
+    if (!self || !self->need_gc)
+        return 0;
+    if (em_str_is(name, "__c6_str_len"))
+        return "c6_str_len";
+    return 0;
+}
+
 static void em_ident(EmitC *self, Str name)
 {
     const char *al = 0;
@@ -1086,6 +1099,11 @@ static void em_ident(EmitC *self, Str name)
         return;
     }
     al = em_err_alias(name);
+    if (al) {
+        em_str(self, al);
+        return;
+    }
+    al = em_gc_alias(self, name);
     if (al) {
         em_str(self, al);
         return;
@@ -3097,12 +3115,16 @@ static int em_gc_call_kind(EmitC *self, AstExpr *e)
     return 0;
 }
 
-/* [GC 批次] 表达式是否直接产生一份新的所有权（new / move / 托管返回调用）。 */
+/* [GC 批次] 表达式是否直接产生一份新的所有权（new / @f / move / 托管返回调用）。 */
 static int em_gc_rhs_fresh(EmitC *self, AstExpr *e)
 {
     if (!self || !e)
         return 0;
     if (e->kind == AE_UNARY && em_str_is(e->name, "new"))
+        return 1;
+    /* @f"..." 的结果现在是 RC=1 的 GC 托管字符串对象，本身就是新所有权 */
+    if (e->kind == AE_UNARY && em_str_is(e->name, "@")
+        && e->a && e->a->kind == AE_FSTRING)
         return 1;
     if (e->kind == AE_CALL) {
         if (e->a && e->a->kind == AE_IDENT && em_str_is(e->a->name, "move"))
@@ -3126,12 +3148,16 @@ static int em_gc_rhs_null(AstExpr *e)
     return 0;
 }
 
-/* [GC 批次] 表达式树里是否含可能进临时队列的托管热值（new/move/托管调用）。 */
+/* [GC 批次] 表达式树里是否含可能进临时队列的托管热值（new/@f/move/托管调用）。 */
 static int em_gc_expr_contains_tmp(EmitC *self, AstExpr *e)
 {
     if (!self || !e)
         return 0;
     if (e->kind == AE_UNARY && em_str_is(e->name, "new"))
+        return 1;
+    /* @f"..." 在非保留语境里包成 c6_gc_tmp，语句尾要 flush 释放 */
+    if (e->kind == AE_UNARY && em_str_is(e->name, "@")
+        && e->a && e->a->kind == AE_FSTRING)
         return 1;
     if (e->kind == AE_CALL) {
         if (e->a && e->a->kind == AE_IDENT && em_str_is(e->a->name, "move"))
@@ -4393,6 +4419,13 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
         && e->a && e->a->kind == AE_IDENT
         && em_type_ident_is_type(self, e->a->name))
         em_scan_type_ref(self, e->a->name);
+    /* [GC 批次] @f"..." 结果是一个 GC 托管字符串对象：即使没有显式 @char
+     * 声明（如直接作为实参/返回值），也要带 GC 运行时与 fstr 运行时。 */
+    if (e->kind == AE_UNARY && em_str_is(e->name, "@")
+        && e->a && e->a->kind == AE_FSTRING) {
+        self->need_fstr = 1;
+        self->need_gc = 1;
+    }
     if (e->kind == AE_MEMBER)
         em_scan_qual_ref(self, e);
     /* [GC 批次] new/move 扫描与描述符需求登记 */
@@ -9327,6 +9360,7 @@ static void em_expr(EmitC *self, AstExpr *e)
 {
     int gccall = 0;
     int gcmove = 0;
+    int gcat = 0;
     int gckeep = 0;
     int gcwrap = 0;
     AstType *gbase = 0;
@@ -9345,7 +9379,11 @@ static void em_expr(EmitC *self, AstExpr *e)
         if (e->a && e->a->kind == AE_IDENT && em_str_is(e->a->name, "move"))
             gcmove = 1;
     }
-    if (gccall > 0 || gcmove) {
+    /* [GC 批次] @f"..."：保留所有权语境裸发，否则包 c6_gc_tmp 由语句尾释放 */
+    if (self && self->need_gc && e && e->kind == AE_UNARY
+        && em_str_is(e->name, "@") && e->a && e->a->kind == AE_FSTRING)
+        gcat = 1;
+    if (gccall > 0 || gcmove || gcat) {
         gckeep = self->gc_keep;
         self->gc_keep = 0;
         if (!gckeep) {
@@ -14112,7 +14150,13 @@ static void em_rt_fstr_impl(EmitC *self, int inl)
     em_str(self, "char *c6_fmt_end_dup(void)\n{\n");
     em_str(self, "    char *r = c6_fmt_end();\n");
     em_str(self, "    size_t n = strlen(r) + 1;\n");
-    em_str(self, "    char *d = (char *)malloc(n);\n");
+    /* @f"..." 的结果必须是合法的 GC 托管对象（对象头 + 计数 + 作用域释放）。
+     * 带 GC 运行时时按字符数组分配（meta 记 n，__c6_str_len 可读）；只有
+     * fstr 没有 GC 的产物（不会出现 @f）仍保留普通副本实现。 */
+    if (self->need_gc)
+        em_str(self, "    char *d = (char *)c6_gc_new_arr_shared((long)n, (long)sizeof(char), 0);\n");
+    else
+        em_str(self, "    char *d = (char *)malloc(n);\n");
     em_str(self, "    if (!d) abort();\n");
     em_str(self, "    memcpy(d, r, n);\n");
     em_str(self, "    return d;\n}\n");
@@ -14364,6 +14408,8 @@ static void em_rt_gc_protos(EmitC *self, int inl)
     em_rt_gc_proto(self, inl, "unsigned long __c6_gc_refcount(const void *p)");
     em_rt_gc_proto(self, inl, "long __c6_gc_drain_budget(long n)");
     em_rt_gc_proto(self, inl, "void __c6_gc_shutdown(void)");
+    em_str(self, "/* [rt-alias:gc] */\n");
+    em_rt_gc_proto(self, inl, "unsigned long long c6_str_len(const void *p)");
     if (self->need_gc_spawn)
         em_rt_gc_proto(self, inl, "int c6_gc_spawn_run(void *(*fn)(void *), void *arg)");
 }
@@ -14790,6 +14836,21 @@ static void em_rt_gc_impl(EmitC *self, int inl)
     em_str(self, "    c6_gc_unlock();\n");
     em_str(self, "    return 0;\n");
     em_str(self, "}\n\n");
+    /* [rt-alias:gc] 托管字符串长度：对象头 meta 高位移位存元素个数，
+     * @f 分配的是 len+1 个字符，去掉结尾 NUL 就是文本长度（同 tcc c99-rt）。 */
+    em_str(self, "/* [rt-alias:gc] */\n");
+    em_rt_gc_head(self, inl, "unsigned long long c6_str_len(const void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    const c6_gc_hdr *h = 0;\n");
+    em_str(self, "    unsigned long long n = 0;\n");
+    em_str(self, "    if (!p)\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    h = (const c6_gc_hdr *)((const char *)p - sizeof(c6_gc_hdr));\n");
+    em_str(self, "    n = (unsigned long long)(h->meta >> 2);\n");
+    em_str(self, "    if (n && ((const char *)p)[n - 1] == 0)\n");
+    em_str(self, "        --n;\n");
+    em_str(self, "    return n;\n");
+    em_str(self, "}\n\n");
     em_rt_gc_head(self, inl, "void *__c6_gc_new(long sz, const c6_gc_desc *d)");
     em_str(self, "{\n");
     em_str(self, "    return c6_gc_new(sz, d);\n");
@@ -14855,6 +14916,13 @@ static void em_runtime_inline(EmitC *self)
     if (self->need_gc_spawn)
         em_str(self, "#include <pthread.h>\n");
     em_str(self, "/* c6 runtime (inline) */\n");
+    /* [GC 批次] GC 类型/原型必须先于 fstr：@f 的 c6_fmt_end_dup 在 GC 产物里
+     * 调用 c6_gc_new_arr_shared（inline 模式同样要先见原型）。 */
+    if (self->need_gc) {
+        em_rt_gc_types(self);
+        em_rt_gc_protos(self, 1);
+        any = 1;
+    }
     if (self->need_slice_rt) {
         em_rt_slice_impl(self, 1);
         any = 1;
@@ -14868,8 +14936,6 @@ static void em_runtime_inline(EmitC *self)
         any = 1;
     }
     if (self->need_gc) {
-        em_rt_gc_types(self);
-        em_rt_gc_protos(self, 1);
         em_rt_gc_impl(self, 1);
         any = 1;
     }
