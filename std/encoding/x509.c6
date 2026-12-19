@@ -1,0 +1,3145 @@
+/* std/encoding/x509：X.509 v3 证书解析 + 单级签名验签（零分配，只读视图）。
+ *
+ *     import std.encoding.x509;
+ *
+ *     X509Cert cert = { 0 };
+ *     cert.parse((u8[:]){ der, n }) catch e { ...; return e.id; };
+ *     if (cert.verify(&issuer_cert.spki) != 1) { ... }
+ *
+ * 用途：给 TLS 网关 / WebPKI 模块提供不分配、无外部依赖的 X.509 解析与
+ * RSA/ECDSA 单级验签。全部字段是原 DER 缓冲上的视图，解析不复制、不重编码；
+ * 验签对象是 `tbsCertificate` 的原始 DER 完整 TLV 字节（绝不是重编码结果）。
+ *
+ * 解析范围：
+ *   - Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm,
+ *     signatureValue BIT STRING }；保留 tbsCertificate 完整原始 TLV 切片。
+ *   - tbs：version（缺省 v1，[0] EXPLICIT INTEGER，值 1..3）、serialNumber、
+ *     signature AlgorithmIdentifier、issuer Name（完整 DN DER 切片）、
+ *     validity（UTCTime / GeneralizedTime -> UTC epoch 秒 i64）、subject Name、
+ *     subjectPublicKeyInfo（RSA: rsaEncryption + RSAPublicKey{n,e}；
+ *     EC: id-ecPublicKey + namedCurve prime256v1/secp384r1 + 点字节）、
+ *     可选 issuerUniqueID [1] / subjectUniqueID [2]、extensions [3]。
+ *   - 扩展：subjectAltName（GeneralName 全部条目视图，重点 [2] dNSName、
+ *     [7] iPAddress）、basicConstraints（isCA + pathLenConstraint 有无）、
+ *     keyUsage（16 位掩码）、extKeyUsage（serverAuth/clientAuth/codeSigning/
+ *     emailProtection/timeStamping/OCSPSigning/anyEKU 标志 + 未知条数）、
+ *     subjectKeyIdentifier、authorityKeyIdentifier（keyIdentifier）、
+ *     nameConstraints（permitted/excluded 的 dNSName/iPAddress 子条目视图）。
+ *     每个已识别扩展记录 critical 位，未识别 critical 扩展单独计数。
+ *   - 签名算法：sha256/384/512WithRSAEncryption（PKCS#1 v1.5）、
+ *     RSASSA-PSS（解析 params：hashAlgorithm / maskGenAlgorithm(MGF1+hash) /
+ *     saltLength / trailerField=1）、ecdsa-with-SHA256/384/512。
+ *
+ * 时间口径：
+ *   - not_before / not_after 是 Unix epoch 秒（UTC，i64），不是毫秒；
+ *     `valid_at(cert, now_sec)` 用同一单位做包含式比较。
+ *   - UTCTime 必须恰为 YYMMDDHHMMSSZ（13 字节），两位年按 RFC 5280：
+ *     YY < 50 -> 2000+YY，YY >= 50 -> 1900+YY；
+ *     GeneralizedTime 必须恰为 YYYYMMDDHHMMSSZ（15 字节），四位年原样。
+ *   - 月/日/时/分/秒范围逐项校验（含闰年日数），不接受到小数秒/时区偏移。
+ *
+ * 错误（enum Error，成功返回 1，失败 `T!error` 且不写半截输出）：
+ *   OK=0             成功占位（不用于成功返回）
+ *   INVAL=1          接收者为空 / 调用方参数非法 / 未 parse
+ *   DER=2            DER 截断、长度越界、非法 tag、多余字段、坏 OID 编码
+ *   MISSING=3        必需字段缺失
+ *   VERSION=4        version 非 1..3，或 v1/v2 出现不允许的可选字段
+ *   SERIAL=5         serialNumber 空/负数/非最短 INTEGER
+ *   TIME=6           时间格式或范围非法、notBefore 晚于 notAfter
+ *   NAME=7           issuer/subject Name 结构非法
+ *   SPKI=8           subjectPublicKeyInfo 结构 / RSA 内层 / EC 点编码非法
+ *   ALG=9            AlgorithmIdentifier 结构 / 参数非法
+ *   ALG_MISMATCH=10  tbs.signature 与外部 signatureAlgorithm 不一致
+ *   WEAK_SIG=11      MD5 / SHA-1 等弱签名算法（拒绝）
+ *   UNSUPP_SIG=12    未知或未支持的签名算法（拒绝）
+ *   SIG_BITS=13      BIT STRING unused != 0 或签名长度为空/非法
+ *   EXT=14           扩展结构非法 / 重复已知扩展
+ *   EXT_UNSUPP=15    证书含未识别的 critical 扩展（verify 拒绝）
+ *   LIMIT=16         SAN / NameConstraints 条目数超过固定上限
+ *   KEY_UNSUPP=17    提供者公钥算法/曲线与签名算法不匹配或不受支持
+ *   KEY_BAD=18       提供者公钥初始化失败（如 RSA 参数非法、EC 点不在曲线）
+ *   VERIFY=19        签名验签失败（底层 rsa/ecdsa 拒绝，消息里带底层码）
+ *   跨模块读取错误码请写全限定名，如 std.encoding.x509.WEAK_SIG。
+ *
+ * 不做 / 限制：
+ *   - 不做证书链构建、名称约束语义判定、有效期检查、吊销（CRL/OCSP/AIA）、
+ *     policy 映射或任何语义策略；仅供上层 WebPKI 判定。
+ *   - 未识别扩展只做 critical 记账（非 critical 忽略；critical 计数并在
+ *     verify 时拒绝），不解析其内容。
+ *   - SPKI/签名不支持 Ed25519/Ed448/DSA 等非 RSA/EC 公钥；RSA 公钥能力
+ *     受底层 rsa 模块约束（模数不超过 4096 位）；EC 只支持 P-256/P-384
+ *     （未压缩与压缩点均由底层 ecdsa 验证），P-521 等其它曲线解析时保留为
+ *     X509_CURVE_OTHER，verify 报 KEY_UNSUPP。
+ *   - MD5 / SHA-1 签名算法在 parse 时被归类为 X509_ALG_WEAK，verify 明确拒绝。
+ *   - DN 比较只提供原始 DER 字节相等（x509_dn_equal / issuer_matches），
+ *     不做 RFC 5280 的大小写折叠/空白折叠规范化。
+ *   - 不做 PEM 解码（调用方先用 std.encoding.base64 或 std.data.pem 解出 DER）。
+ *   - 零 malloc、无静态可变全局、无模块环：只 import types/asn1/rsa/ecdsa/
+ *     sha256/sha512；所有中间状态在栈上。
+ */
+
+#include <string.h>
+
+module std.encoding.x509;
+
+import std.core.types;
+import std.encoding.asn1;
+import std.encoding.rsa;
+import std.encoding.ecdsa;
+import std.encoding.sha256;
+import std.encoding.sha512;
+
+enum Error {
+    OK = 0,
+    INVAL = 1,
+    DER = 2,
+    MISSING = 3,
+    VERSION = 4,
+    SERIAL = 5,
+    TIME = 6,
+    NAME = 7,
+    SPKI = 8,
+    ALG = 9,
+    ALG_MISMATCH = 10,
+    WEAK_SIG = 11,
+    UNSUPP_SIG = 12,
+    SIG_BITS = 13,
+    EXT = 14,
+    EXT_UNSUPP = 15,
+    LIMIT = 16,
+    KEY_UNSUPP = 17,
+    KEY_BAD = 18,
+    VERIFY = 19,
+};
+
+enum X509Max {
+    X509_MAX_SAN = 32,
+    X509_MAX_NC = 16,
+    X509_MAX_HASH = 64,
+    X509_PSS_SALT_MAX = 512,
+    X509_SECS_PER_DAY = 86400,
+    X509_SECS_PER_HOUR = 3600,
+    X509_SECS_PER_MIN = 60,
+};
+
+enum X509AlgKind {
+    X509_ALG_NONE = 0,
+    X509_ALG_RSA_SHA256 = 1,
+    X509_ALG_RSA_SHA384 = 2,
+    X509_ALG_RSA_SHA512 = 3,
+    X509_ALG_RSA_PSS_SHA256 = 4,
+    X509_ALG_RSA_PSS_SHA384 = 5,
+    X509_ALG_RSA_PSS_SHA512 = 6,
+    X509_ALG_ECDSA_SHA256 = 7,
+    X509_ALG_ECDSA_SHA384 = 8,
+    X509_ALG_ECDSA_SHA512 = 9,
+    X509_ALG_WEAK = 10,
+    X509_ALG_UNKNOWN = 11,
+};
+
+enum X509HashKind {
+    X509_HASH_NONE = 0,
+    X509_HASH_SHA256 = 1,
+    X509_HASH_SHA384 = 2,
+    X509_HASH_SHA512 = 3,
+    X509_HASH_SHA1 = 4,
+    X509_HASH_MD5 = 5,
+};
+
+enum X509KeyKind {
+    X509_KEY_NONE = 0,
+    X509_KEY_RSA = 1,
+    X509_KEY_EC = 2,
+    X509_KEY_OTHER = 3,
+};
+
+enum X509CurveKind {
+    X509_CURVE_NONE = 0,
+    X509_CURVE_P256 = 1,
+    X509_CURVE_P384 = 2,
+    X509_CURVE_OTHER = 3,
+};
+
+enum X509EkuFlags {
+    X509_EKU_SERVER_AUTH = 1,
+    X509_EKU_CLIENT_AUTH = 2,
+    X509_EKU_CODE_SIGNING = 4,
+    X509_EKU_EMAIL_PROTECTION = 8,
+    X509_EKU_TIME_STAMPING = 16,
+    X509_EKU_OCSP_SIGNING = 32,
+    X509_EKU_ANY = 64,
+};
+
+enum X509KeyUsageBits {
+    X509_KU_DIGITAL_SIGNATURE = 1,
+    X509_KU_NON_REPUDIATION = 2,
+    X509_KU_KEY_ENCIPHERMENT = 4,
+    X509_KU_DATA_ENCIPHERMENT = 8,
+    X509_KU_KEY_AGREEMENT = 16,
+    X509_KU_KEY_CERT_SIGN = 32,
+    X509_KU_CRL_SIGN = 64,
+    X509_KU_ENCIPHER_ONLY = 128,
+    X509_KU_DECIPHER_ONLY = 256,
+};
+
+enum X509CritBits {
+    X509_CRIT_SAN = 1,
+    X509_CRIT_BC = 2,
+    X509_CRIT_KU = 4,
+    X509_CRIT_EKU = 8,
+    X509_CRIT_SKI = 16,
+    X509_CRIT_AKI = 32,
+    X509_CRIT_NC = 64,
+};
+
+enum X509OidLen {
+    X509_OID_LEN_9 = 9,
+    X509_OID_LEN_8 = 8,
+    X509_OID_LEN_7 = 7,
+    X509_OID_LEN_5 = 5,
+    X509_OID_LEN_4 = 4,
+    X509_OID_LEN_3 = 3,
+};
+
+enum X509Const {
+    X509_MAX_SAN_ENTRIES = 32,
+    X509_MAX_NC_ENTRIES = 16,
+    X509_UNUSED_MAX = 7,
+    X509_KU_MAX_BITS = 16,
+    X509_DAYS_PER_ERA = 146097,
+    X509_ERA_OFFSET = 719468,
+    X509_UTCTIME_LEN = 13,
+    X509_GENERALIZED_LEN = 15,
+    X509_YEAR_2000 = 2000,
+    X509_YEAR_1900 = 1900,
+    X509_PSS_DEFAULT_SALT = 20,
+    X509_SAN_IPV4_LEN = 4,
+    X509_SAN_IPV6_LEN = 16,
+    X509_NC_IPV4_LEN = 8,
+    X509_NC_IPV6_LEN = 32,
+    X509_P256_POINT_UNCOMPRESSED = 65,
+    X509_P256_POINT_COMPRESSED = 33,
+    X509_P384_POINT_UNCOMPRESSED = 97,
+    X509_P384_POINT_COMPRESSED = 49,
+    X509_POINT_UNCOMPRESSED_TAG = 0x04,
+    X509_POINT_COMPRESSED_EVEN = 0x02,
+    X509_POINT_COMPRESSED_ODD = 0x03,
+};
+
+/* OID 内容字节（去掉 tag+长度）。所有长度与 X509OidLen 钉死。 */
+static const u8 X509_OID_RSA_ENC[X509_OID_LEN_9] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+};
+static const u8 X509_OID_RSA_SHA256[X509_OID_LEN_9] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b,
+};
+static const u8 X509_OID_RSA_SHA384[X509_OID_LEN_9] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c,
+};
+static const u8 X509_OID_RSA_SHA512[X509_OID_LEN_9] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d,
+};
+static const u8 X509_OID_MD5_RSA[X509_OID_LEN_9] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04,
+};
+static const u8 X509_OID_SHA1_RSA[X509_OID_LEN_9] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05,
+};
+static const u8 X509_OID_RSA_PSS[X509_OID_LEN_9] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a,
+};
+static const u8 X509_OID_MGF1[X509_OID_LEN_9] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08,
+};
+static const u8 X509_OID_EC_PUB[X509_OID_LEN_7] = {
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+};
+static const u8 X509_OID_PRIME256V1[X509_OID_LEN_8] = {
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+};
+static const u8 X509_OID_SECP384R1[X509_OID_LEN_5] = {
+    0x2b, 0x81, 0x04, 0x00, 0x22,
+};
+static const u8 X509_OID_ECDSA_SHA256[X509_OID_LEN_8] = {
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+};
+static const u8 X509_OID_ECDSA_SHA384[X509_OID_LEN_8] = {
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03,
+};
+static const u8 X509_OID_ECDSA_SHA512[X509_OID_LEN_8] = {
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04,
+};
+static const u8 X509_OID_SHA256[X509_OID_LEN_9] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+};
+static const u8 X509_OID_SHA384[X509_OID_LEN_9] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
+};
+static const u8 X509_OID_SHA512[X509_OID_LEN_9] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
+};
+static const u8 X509_OID_SHA1_HASH[X509_OID_LEN_5] = {
+    0x2b, 0x0e, 0x03, 0x02, 0x1a,
+};
+static const u8 X509_OID_MD5_HASH[X509_OID_LEN_8] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05,
+};
+static const u8 X509_OID_EXT_SAN[X509_OID_LEN_3] = { 0x55, 0x1d, 0x11 };
+static const u8 X509_OID_EXT_BC[X509_OID_LEN_3] = { 0x55, 0x1d, 0x13 };
+static const u8 X509_OID_EXT_KU[X509_OID_LEN_3] = { 0x55, 0x1d, 0x0f };
+static const u8 X509_OID_EXT_EKU[X509_OID_LEN_3] = { 0x55, 0x1d, 0x25 };
+static const u8 X509_OID_EXT_SKI[X509_OID_LEN_3] = { 0x55, 0x1d, 0x0e };
+static const u8 X509_OID_EXT_AKI[X509_OID_LEN_3] = { 0x55, 0x1d, 0x23 };
+static const u8 X509_OID_EXT_NC[X509_OID_LEN_3] = { 0x55, 0x1d, 0x1e };
+static const u8 X509_OID_EKU_SERVER[X509_OID_LEN_8] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+};
+static const u8 X509_OID_EKU_CLIENT[X509_OID_LEN_8] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02,
+};
+static const u8 X509_OID_EKU_CODE[X509_OID_LEN_8] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03,
+};
+static const u8 X509_OID_EKU_EMAIL[X509_OID_LEN_8] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04,
+};
+static const u8 X509_OID_EKU_TIMESTAMP[X509_OID_LEN_8] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08,
+};
+static const u8 X509_OID_EKU_OCSP[X509_OID_LEN_8] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09,
+};
+static const u8 X509_OID_EKU_ANY[X509_OID_LEN_4] = {
+    0x55, 0x1d, 0x25, 0x00,
+};
+
+struct X509SigAlg {
+    int kind;
+    int hash;
+    int mgf_hash;
+    int salt_len;
+    int trailer;
+    int has_params;
+    int params_null;
+    u8[:] oid;
+    u8[:] params;
+};
+
+struct X509Spki {
+    int parsed;
+    int kind;
+    int curve;
+    int key_unused;
+    u8[:] alg_oid;
+    int has_params;
+    int params_null;
+    u8[:] params;
+    u8[:] curve_oid;
+    u8[:] rsa_n;
+    u8[:] rsa_e;
+    u8[:] ec_point;
+    u8[:] key_bits;
+    u8[:] raw;
+};
+
+struct X509GeneralName {
+    int tag;
+    int constructed;
+    u8[:] data;
+};
+
+struct X509NcSubtree {
+    int excluded;
+    int tag;
+    u8[:] data;
+};
+
+struct X509Cert {
+    int parsed;
+    u8[:] der;
+    u8[:] tlv;
+    u8[:] tbs_raw;
+    int version;
+    u8[:] serial;
+    X509SigAlg sig_alg;
+    X509SigAlg tbs_sig_alg;
+    u8[:] sig;
+    int sig_unused;
+    u8[:] issuer;
+    u8[:] subject;
+    i64 not_before;
+    i64 not_after;
+    X509Spki spki;
+    int ext_count;
+    int ext_present;
+    u32 critical_mask;
+    int unknown_critical;
+    int unknown_noncritical;
+    int san_present;
+    int san_critical;
+    int san_count;
+    X509GeneralName san[X509_MAX_SAN];
+    int bc_present;
+    int bc_critical;
+    int is_ca;
+    int pathlen_present;
+    i64 pathlen;
+    int ku_present;
+    int ku_critical;
+    u16 ku_mask;
+    int ku_nbits;
+    int eku_present;
+    int eku_critical;
+    u32 eku_flags;
+    int eku_unknown;
+    int ski_present;
+    int ski_critical;
+    u8[:] ski;
+    int aki_present;
+    int aki_critical;
+    int aki_keyid_present;
+    u8[:] aki_keyid;
+    int nc_present;
+    int nc_critical;
+    int nc_count;
+    X509NcSubtree nc[X509_MAX_NC];
+};
+
+/* ---------- 通用 DER 切片助手（全 static，内部用） ---------- */
+
+static int x509_tag_is(Asn1Tag *t, int cls, int con, int tag)
+{
+    if (t == 0)
+        return 0;
+    return t->cls == cls && t->constructed == con && t->tag == tag;
+}
+
+static u8[:] x509_body(Asn1 *r, Asn1Tag *t)
+{
+    u8[:] s = (u8[:]){ (u8 *)0, 0 };
+
+    if (r == 0 || t == 0 || r->bad || t->off < 0 || t->len < 0
+        || t->off + t->len > r->len)
+        return s;
+    s = (u8[:]){ (u8 *)(r->p + t->off), t->len };
+    return s;
+}
+
+static u8[:] x509_tlv(Asn1 *r, Asn1Tag *t)
+{
+    u8[:] s = (u8[:]){ (u8 *)0, 0 };
+    int off = 0;
+    int len = 0;
+
+    if (r == 0 || t == 0 || r->bad || t->off < 0 || t->len < 0
+        || t->off + t->len > r->len)
+        return s;
+    off = t->off - t->hdr;
+    len = t->hdr + t->len;
+    if (off < 0 || len < 0 || off + len > r->len)
+        return s;
+    s = (u8[:]){ (u8 *)(r->p + off), len };
+    return s;
+}
+
+static int!error x509_peek_tag(Asn1 *r, Asn1Tag *t)
+{
+    int rc = std.encoding.asn1.peek(r, t);
+
+    if (rc < 0)
+        return err(DER, "DER 截断/长度越界/非法长度编码");
+    return rc;
+}
+
+static int!error x509_need(Asn1 *r, Asn1Tag *t, int cls, int con, int tag)
+{
+    int rc = std.encoding.asn1.next(r, t);
+
+    if (rc < 0)
+        return err(DER, "DER 截断/长度越界/非法长度编码");
+    if (rc == 0)
+        return err(MISSING, "必需字段缺失");
+    if (!x509_tag_is(t, cls, con, tag))
+        return err(DER, "字段 tag 不符合 ASN.1 定义");
+    return 1;
+}
+
+static int!error x509_need_end(Asn1 *r)
+{
+    Asn1Tag t = { 0 };
+    int rc = 0;
+
+    rc = (try x509_peek_tag(r, &t));
+    if (rc != 0)
+        return err(DER, "字段后存在多余字节");
+    return 1;
+}
+
+static int x509_oid_valid(u8[:] oid)
+{
+    int i = 0;
+    int n = oid.len;
+
+    if (oid.data == 0 || n < 1)
+        return 0;
+    while (i < n) {
+        if (oid.data[i] == 0x80)
+            return 0;
+        while (i < n && (oid.data[i] & 0x80) != 0)
+            i++;
+        if (i >= n)
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+static int x509_oid_matches(u8[:] oid, const u8 *pat, int plen)
+{
+    if (oid.data == 0 || pat == 0 || oid.len != plen)
+        return 0;
+    return memcmp(oid.data, pat, (size_t)plen) == 0;
+}
+
+static int x509_slice_eq(u8[:] a, u8[:] b)
+{
+    if (a.len != b.len || a.len < 0)
+        return 0;
+    if (a.len == 0)
+        return 1;
+    if (a.data == 0 || b.data == 0)
+        return 0;
+    return memcmp(a.data, b.data, (size_t)a.len) == 0;
+}
+
+static int x509_int_content_ok(u8[:] c, int positive)
+{
+    if (c.data == 0 || c.len < 1)
+        return 0;
+    if (positive && (c.data[0] & 0x80) != 0)
+        return 0;
+    if (c.len > 1) {
+        if (c.data[0] == 0x00 && (c.data[1] & 0x80) == 0)
+            return 0;
+        if (c.data[0] == 0xff && (c.data[1] & 0x80) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+static int!error x509_oid_take(Asn1 *r, u8[:] *out)
+{
+    Asn1Tag t = { 0 };
+    u8[:] o = (u8[:]){ (u8 *)0, 0 };
+
+    try x509_need(r, &t, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                  std.encoding.asn1.ASN1_OID);
+    o = x509_body(r, &t);
+    if (!x509_oid_valid(o))
+        return err(DER, "OID 编码非法（空/截断/非最短 base-128）");
+    if (out != 0)
+        *out = o;
+    return 1;
+}
+
+static int x509_hash_oid(u8[:] oid)
+{
+    if (x509_oid_matches(oid, X509_OID_SHA256, X509_OID_LEN_9))
+        return X509_HASH_SHA256;
+    if (x509_oid_matches(oid, X509_OID_SHA384, X509_OID_LEN_9))
+        return X509_HASH_SHA384;
+    if (x509_oid_matches(oid, X509_OID_SHA512, X509_OID_LEN_9))
+        return X509_HASH_SHA512;
+    if (x509_oid_matches(oid, X509_OID_SHA1_HASH, X509_OID_LEN_5))
+        return X509_HASH_SHA1;
+    if (x509_oid_matches(oid, X509_OID_MD5_HASH, X509_OID_LEN_8))
+        return X509_HASH_MD5;
+    return X509_HASH_NONE;
+}
+
+/* 哈希 AlgorithmIdentifier（PSS params 内用；允许缺省或 NULL 参数）。 */
+static int!error x509_read_hash_alg(int *hash, Asn1 *r)
+{
+    Asn1Tag st = { 0 };
+    Asn1Tag pt = { 0 };
+    Asn1 sub = { 0 };
+    u8[:] oid = (u8[:]){ (u8 *)0, 0 };
+    int rc = 0;
+
+    try x509_need(r, &st, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    sub = std.encoding.asn1.asn1_sub(r, &st);
+    try x509_oid_take(&sub, &oid);
+    *hash = x509_hash_oid(oid);
+    rc = (try x509_peek_tag(&sub, &pt));
+    if (rc == 1) {
+        if (std.encoding.asn1.next(&sub, &pt) < 0)
+            return err(DER, "哈希算法参数 DER 截断");
+        if (!x509_tag_is(&pt, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                         std.encoding.asn1.ASN1_NULL))
+            return err(ALG, "哈希算法参数必须为 NULL 或缺省");
+        if (pt.len != 0)
+            return err(ALG, "哈希算法 NULL 参数必须零长度");
+    }
+    try x509_need_end(&sub);
+    return 1;
+}
+
+static int!error x509_pss_parse(X509SigAlg *al, Asn1 *pr)
+{
+    Asn1Tag ft = { 0 };
+    Asn1 in = { 0 };
+    int hash = X509_HASH_SHA1;
+    int mgf = X509_HASH_SHA1;
+    int salt = X509_PSS_DEFAULT_SALT;
+    int trailer = 1;
+    int last = -1;
+    int rc = 0;
+
+    for (;;) {
+        rc = (try x509_peek_tag(pr, &ft));
+        if (rc == 0)
+            break;
+        if (std.encoding.asn1.next(pr, &ft) < 0)
+            return err(DER, "RSASSA-PSS params DER 截断");
+        if (ft.cls != std.encoding.asn1.ASN1_CONTEXT || ft.constructed != 1
+            || ft.tag < 0 || ft.tag > 3)
+            return err(ALG, "RSASSA-PSS 参数字段 tag 非法");
+        if (ft.tag <= last)
+            return err(ALG, "RSASSA-PSS 参数字段重复或乱序");
+        last = ft.tag;
+        in = std.encoding.asn1.asn1_sub(pr, &ft);
+        if (ft.tag == 0) {
+            try x509_read_hash_alg(&hash, &in);
+            try x509_need_end(&in);
+        } else if (ft.tag == 1) {
+            Asn1Tag mt = { 0 };
+            Asn1 msub = { 0 };
+            u8[:] moid = (u8[:]){ (u8 *)0, 0 };
+
+            try x509_need(&in, &mt, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                          std.encoding.asn1.ASN1_SEQUENCE);
+            msub = std.encoding.asn1.asn1_sub(&in, &mt);
+            try x509_oid_take(&msub, &moid);
+            if (!x509_oid_matches(moid, X509_OID_MGF1, X509_OID_LEN_9))
+                return err(ALG, "maskGenAlgorithm 必须使用 MGF1");
+            try x509_read_hash_alg(&mgf, &msub);
+            try x509_need_end(&msub);
+            try x509_need_end(&in);
+        } else if (ft.tag == 2) {
+            Asn1Tag it = { 0 };
+            u8[:] ic = (u8[:]){ (u8 *)0, 0 };
+            i64 sv = 0;
+
+            try x509_need(&in, &it, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                          std.encoding.asn1.ASN1_INTEGER);
+            ic = x509_body(&in, &it);
+            if (!x509_int_content_ok(ic, 1))
+                return err(ALG, "saltLength 必须是非负最短 INTEGER");
+            if (std.encoding.asn1.asn1_int(&in, &it, &sv) != 0)
+                return err(ALG, "saltLength INTEGER 解码失败");
+            if (sv < 0 || sv > X509_PSS_SALT_MAX)
+                return err(ALG, "saltLength 超出支持范围 0..512");
+            salt = (int)sv;
+            try x509_need_end(&in);
+        } else {
+            Asn1Tag it = { 0 };
+            u8[:] ic = (u8[:]){ (u8 *)0, 0 };
+            i64 tv = 0;
+
+            try x509_need(&in, &it, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                          std.encoding.asn1.ASN1_INTEGER);
+            ic = x509_body(&in, &it);
+            if (!x509_int_content_ok(ic, 1))
+                return err(ALG, "trailerField 必须是非负最短 INTEGER");
+            if (std.encoding.asn1.asn1_int(&in, &it, &tv) != 0)
+                return err(ALG, "trailerField INTEGER 解码失败");
+            if (tv != 1)
+                return err(ALG, "trailerField 必须为 1");
+            trailer = 1;
+            try x509_need_end(&in);
+        }
+    }
+    al->hash = hash;
+    al->mgf_hash = mgf;
+    al->salt_len = salt;
+    al->trailer = trailer;
+    if (hash == X509_HASH_SHA1 || hash == X509_HASH_MD5)
+        al->kind = X509_ALG_WEAK;
+    else if (hash == X509_HASH_SHA256 && mgf == X509_HASH_SHA256)
+        al->kind = X509_ALG_RSA_PSS_SHA256;
+    else if (hash == X509_HASH_SHA384 && mgf == X509_HASH_SHA384)
+        al->kind = X509_ALG_RSA_PSS_SHA384;
+    else if (hash == X509_HASH_SHA512 && mgf == X509_HASH_SHA512)
+        al->kind = X509_ALG_RSA_PSS_SHA512;
+    else
+        al->kind = X509_ALG_UNKNOWN;
+    return 1;
+}
+
+/* 解析一个 AlgorithmIdentifier（从 r 取 SEQUENCE tag）。 */
+static int!error x509_alg_take(X509SigAlg *out, Asn1 *r)
+{
+    X509SigAlg al = { 0 };
+    Asn1Tag st = { 0 };
+    Asn1Tag pt = { 0 };
+    Asn1 sub = { 0 };
+    Asn1 psub = { 0 };
+    u8[:] oid = (u8[:]){ (u8 *)0, 0 };
+    int is_pss = 0;
+    int rc = 0;
+
+    try x509_need(r, &st, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    sub = std.encoding.asn1.asn1_sub(r, &st);
+    try x509_oid_take(&sub, &oid);
+    al.oid = oid;
+    al.kind = X509_ALG_UNKNOWN;
+    if (x509_oid_matches(oid, X509_OID_RSA_SHA256, X509_OID_LEN_9)) {
+        al.kind = X509_ALG_RSA_SHA256;
+        al.hash = X509_HASH_SHA256;
+    } else if (x509_oid_matches(oid, X509_OID_RSA_SHA384, X509_OID_LEN_9)) {
+        al.kind = X509_ALG_RSA_SHA384;
+        al.hash = X509_HASH_SHA384;
+    } else if (x509_oid_matches(oid, X509_OID_RSA_SHA512, X509_OID_LEN_9)) {
+        al.kind = X509_ALG_RSA_SHA512;
+        al.hash = X509_HASH_SHA512;
+    } else if (x509_oid_matches(oid, X509_OID_ECDSA_SHA256, X509_OID_LEN_8)) {
+        al.kind = X509_ALG_ECDSA_SHA256;
+        al.hash = X509_HASH_SHA256;
+    } else if (x509_oid_matches(oid, X509_OID_ECDSA_SHA384, X509_OID_LEN_8)) {
+        al.kind = X509_ALG_ECDSA_SHA384;
+        al.hash = X509_HASH_SHA384;
+    } else if (x509_oid_matches(oid, X509_OID_ECDSA_SHA512, X509_OID_LEN_8)) {
+        al.kind = X509_ALG_ECDSA_SHA512;
+        al.hash = X509_HASH_SHA512;
+    } else if (x509_oid_matches(oid, X509_OID_MD5_RSA, X509_OID_LEN_9)) {
+        al.kind = X509_ALG_WEAK;
+        al.hash = X509_HASH_MD5;
+    } else if (x509_oid_matches(oid, X509_OID_SHA1_RSA, X509_OID_LEN_9)) {
+        al.kind = X509_ALG_WEAK;
+        al.hash = X509_HASH_SHA1;
+    } else if (x509_oid_matches(oid, X509_OID_RSA_PSS, X509_OID_LEN_9)) {
+        is_pss = 1;
+        al.kind = X509_ALG_UNKNOWN;
+    }
+    rc = (try x509_peek_tag(&sub, &pt));
+    if (rc == 1) {
+        if (std.encoding.asn1.next(&sub, &pt) < 0)
+            return err(DER, "AlgorithmIdentifier 参数截断");
+        al.has_params = 1;
+        al.params = x509_tlv(&sub, &pt);
+        if (x509_tag_is(&pt, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                        std.encoding.asn1.ASN1_NULL)) {
+            if (pt.len != 0)
+                return err(ALG, "NULL 参数必须零长度");
+            al.params_null = 1;
+        }
+        if (is_pss) {
+            if (!x509_tag_is(&pt, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                             std.encoding.asn1.ASN1_SEQUENCE))
+                return err(ALG, "RSASSA-PSS params 必须是 SEQUENCE");
+            psub = std.encoding.asn1.asn1_sub(&sub, &pt);
+            try x509_pss_parse(&al, &psub);
+        }
+        try x509_need_end(&sub);
+    } else {
+        al.has_params = 0;
+        if (is_pss) {
+            al.hash = X509_HASH_SHA1;
+            al.mgf_hash = X509_HASH_SHA1;
+            al.salt_len = X509_PSS_DEFAULT_SALT;
+            al.trailer = 1;
+            al.kind = X509_ALG_WEAK;
+        }
+    }
+    if (!is_pss && al.kind != X509_ALG_UNKNOWN) {
+        if (al.has_params && !al.params_null)
+            return err(ALG, "该签名算法参数须为 NULL 或缺省");
+    }
+    *out = al;
+    return 1;
+}
+
+static int x509_null_param_same(X509SigAlg *a, X509SigAlg *b)
+{
+    /* 参数须逐字一致：两者都缺省，或两者都显式带 DER NULL。 */
+    if (a->has_params != b->has_params)
+        return 0;
+    if (!a->has_params)
+        return 1;
+    return a->params_null == 1 && b->params_null == 1;
+}
+
+static int x509_alg_equal(X509SigAlg *a, X509SigAlg *b)
+{
+    if (a == 0 || b == 0)
+        return 0;
+    if (a->kind == X509_ALG_NONE || b->kind == X509_ALG_NONE)
+        return 0;
+    if (a->kind != b->kind)
+        return 0;
+    if (!x509_slice_eq(a->oid, b->oid))
+        return 0;
+    if (a->kind == X509_ALG_RSA_PSS_SHA256 || a->kind == X509_ALG_RSA_PSS_SHA384
+        || a->kind == X509_ALG_RSA_PSS_SHA512)
+        return a->hash == b->hash && a->mgf_hash == b->mgf_hash
+            && a->salt_len == b->salt_len && a->trailer == b->trailer;
+    if (a->kind == X509_ALG_WEAK)
+        return a->hash == b->hash && x509_null_param_same(a, b);
+    if (a->kind == X509_ALG_UNKNOWN) {
+        if (a->has_params != b->has_params)
+            return 0;
+        if (!a->has_params)
+            return 1;
+        return x509_slice_eq(a->params, b->params);
+    }
+    return x509_null_param_same(a, b);
+}
+
+/* ---------- 时间 -> UTC epoch 秒 ---------- */
+
+static int x509_leap_year(int y)
+{
+    if (y % 4 != 0)
+        return 0;
+    if (y % 100 != 0)
+        return 1;
+    return y % 400 == 0;
+}
+
+static int x509_days_in_month(int y, int m)
+{
+    static const int dm[12] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
+    };
+
+    if (m == 2 && x509_leap_year(y) != 0)
+        return 29;
+    return dm[m - 1];
+}
+
+static i64 x509_days_from_civil(int year, int month, int day)
+{
+    i64 y = (i64)year;
+    i64 era = 0;
+    i64 yoe = 0;
+    i64 mp = 0;
+    i64 doy = 0;
+    i64 doe = 0;
+
+    if (month <= 2)
+        y = y - 1;
+    era = y / 400;
+    yoe = y - era * 400;
+    mp = (i64)month + (month > 2 ? -3 : 9);
+    doy = (153 * mp + 2) / 5 + (i64)day - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * X509_DAYS_PER_ERA + doe - X509_ERA_OFFSET;
+}
+
+static int x509_digit(u8 c) { return c >= '0' && c <= '9'; }
+
+static int x509_dec2(u8[:] d, int off)
+{
+    return (int)(d.data[off] - '0') * 10 + (int)(d.data[off + 1] - '0');
+}
+
+static int!error x509_time_take(Asn1 *r, i64 *out)
+{
+    Asn1Tag t = { 0 };
+    u8[:] d = (u8[:]){ (u8 *)0, 0 };
+    int rn = 0;
+    int i = 0;
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    int yy = 0;
+    i64 days = 0;
+    i64 secs = 0;
+
+    rn = std.encoding.asn1.next(r, &t);
+    if (rn < 0)
+        return err(DER, "有效期时间字段 DER 非法");
+    if (rn == 0)
+        return err(MISSING, "有效期缺时间字段");
+    if (t.cls != std.encoding.asn1.ASN1_UNIVERSAL || t.constructed != 0
+        || (t.tag != std.encoding.asn1.ASN1_UTCTIME
+            && t.tag != std.encoding.asn1.ASN1_GENERALIZEDTIME))
+        return err(TIME, "有效期必须是 UTCTime 或 GeneralizedTime");
+    d = x509_body(r, &t);
+    if (t.tag == std.encoding.asn1.ASN1_UTCTIME) {
+        if (d.len != X509_UTCTIME_LEN)
+            return err(TIME, "UTCTime 必须恰为 YYMMDDHHMMSSZ（13 字节）");
+        for (i = 0; i < 12; i++)
+            if (!x509_digit(d.data[i]))
+                return err(TIME, "UTCTime 前 12 字节必须为数字");
+        if (d.data[12] != 'Z')
+            return err(TIME, "UTCTime 必须以 Z 结束");
+        yy = x509_dec2(d, 0);
+        if (yy < 50)
+            year = X509_YEAR_2000 + yy;
+        else
+            year = X509_YEAR_1900 + yy;
+        month = x509_dec2(d, 2);
+        day = x509_dec2(d, 4);
+        hour = x509_dec2(d, 6);
+        minute = x509_dec2(d, 8);
+        second = x509_dec2(d, 10);
+    } else {
+        if (d.len != X509_GENERALIZED_LEN)
+            return err(TIME,
+                       "GeneralizedTime 必须恰为 YYYYMMDDHHMMSSZ（15 字节）");
+        for (i = 0; i < 14; i++)
+            if (!x509_digit(d.data[i]))
+                return err(TIME, "GeneralizedTime 前 14 字节必须为数字");
+        if (d.data[14] != 'Z')
+            return err(TIME, "GeneralizedTime 必须以 Z 结束");
+        year = (int)(d.data[0] - '0') * 1000
+            + (int)(d.data[1] - '0') * 100
+            + (int)(d.data[2] - '0') * 10 + (int)(d.data[3] - '0');
+        month = x509_dec2(d, 4);
+        day = x509_dec2(d, 6);
+        hour = x509_dec2(d, 8);
+        minute = x509_dec2(d, 10);
+        second = x509_dec2(d, 12);
+    }
+    if (year < 1)
+        return err(TIME, "年份必须 >= 1");
+    if (month < 1 || month > 12)
+        return err(TIME, "时间月份必须在 1..12");
+    if (day < 1 || day > x509_days_in_month(year, month))
+        return err(TIME, "时间日号超出当月天数");
+    if (hour > 23 || minute > 59 || second > 59)
+        return err(TIME, "时间时分秒超出范围");
+    days = x509_days_from_civil(year, month, day);
+    secs = days * (i64)X509_SECS_PER_DAY
+        + (i64)hour * (i64)X509_SECS_PER_HOUR
+        + (i64)minute * (i64)X509_SECS_PER_MIN + (i64)second;
+    *out = secs;
+    return 1;
+}
+
+/* ---------- Name（issuer / subject）校验并取完整 TLV ---------- */
+
+static int!error x509_name_take(Asn1 *r, u8[:] *out)
+{
+    Asn1Tag nt = { 0 };
+    Asn1Tag st = { 0 };
+    Asn1Tag at = { 0 };
+    Asn1Tag vt = { 0 };
+    Asn1 nsub = { 0 };
+    Asn1 ssub = { 0 };
+    Asn1 asub = { 0 };
+    int rc = 0;
+    int sets = 0;
+    int atvs = 0;
+
+    try x509_need(r, &nt, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    *out = x509_tlv(r, &nt);
+    nsub = std.encoding.asn1.asn1_sub(r, &nt);
+    for (;;) {
+        rc = (try x509_peek_tag(&nsub, &st));
+        if (rc == 0)
+            break;
+        if (std.encoding.asn1.next(&nsub, &st) < 0)
+            return err(DER, "Name RDN DER 截断");
+        if (!x509_tag_is(&st, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                         std.encoding.asn1.ASN1_SET))
+            return err(NAME, "Name 中的 RDN 必须是 SET");
+        ssub = std.encoding.asn1.asn1_sub(&nsub, &st);
+        atvs = 0;
+        for (;;) {
+            rc = (try x509_peek_tag(&ssub, &at));
+            if (rc == 0)
+                break;
+            if (std.encoding.asn1.next(&ssub, &at) < 0)
+                return err(DER, "AttributeTypeAndValue DER 截断");
+            if (!x509_tag_is(&at, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                             std.encoding.asn1.ASN1_SEQUENCE))
+                return err(NAME, "RDN 项必须是 SEQUENCE");
+            asub = std.encoding.asn1.asn1_sub(&ssub, &at);
+            try x509_oid_take(&asub, 0);
+            rc = std.encoding.asn1.next(&asub, &vt);
+            if (rc < 0)
+                return err(DER, "RDN 属性值 DER 截断");
+            if (rc == 0)
+                return err(NAME, "RDN 项缺少属性值");
+            try x509_need_end(&asub);
+            atvs++;
+        }
+        if (atvs == 0)
+            return err(NAME, "RDN SET 为空");
+        sets++;
+    }
+    if (sets == 0)
+        return err(NAME, "Name 为空");
+    return 1;
+}
+
+/* ---------- SPKI ---------- */
+
+static int x509_point_form_ok(u8[:] pt, int curve)
+{
+    int first = 0;
+
+    if (pt.data == 0 || pt.len < 1)
+        return 0;
+    first = (int)pt.data[0];
+    if (curve == X509_CURVE_P256) {
+        if (pt.len == X509_P256_POINT_UNCOMPRESSED
+            && first == X509_POINT_UNCOMPRESSED_TAG)
+            return 1;
+        if (pt.len == X509_P256_POINT_COMPRESSED
+            && (first == X509_POINT_COMPRESSED_EVEN
+                || first == X509_POINT_COMPRESSED_ODD))
+            return 1;
+        return 0;
+    }
+    if (curve == X509_CURVE_P384) {
+        if (pt.len == X509_P384_POINT_UNCOMPRESSED
+            && first == X509_POINT_UNCOMPRESSED_TAG)
+            return 1;
+        if (pt.len == X509_P384_POINT_COMPRESSED
+            && (first == X509_POINT_COMPRESSED_EVEN
+                || first == X509_POINT_COMPRESSED_ODD))
+            return 1;
+        return 0;
+    }
+    return pt.len >= 1;
+}
+
+static int!error x509_rsa_key_parse(X509Spki *s)
+{
+    Asn1 kr = { 0 };
+    Asn1 ksub = { 0 };
+    Asn1Tag rt = { 0 };
+    Asn1Tag nt = { 0 };
+    Asn1Tag et = { 0 };
+    u8[:] nraw = (u8[:]){ (u8 *)0, 0 };
+    u8[:] eraw = (u8[:]){ (u8 *)0, 0 };
+
+    if (s->key_unused != 0)
+        return err(SPKI, "RSA 公钥 BIT STRING unused 必须为 0");
+    if (s->key_bits.data == 0 || s->key_bits.len <= 0)
+        return err(SPKI, "RSA 公钥 BIT STRING 内容为空");
+    kr = std.encoding.asn1.asn1((const void *)s->key_bits.data,
+                                s->key_bits.len);
+    try x509_need(&kr, &rt, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    try x509_need_end(&kr);
+    ksub = std.encoding.asn1.asn1_sub(&kr, &rt);
+    try x509_need(&ksub, &nt, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                  std.encoding.asn1.ASN1_INTEGER);
+    nraw = x509_body(&ksub, &nt);
+    if (!x509_int_content_ok(nraw, 1))
+        return err(SPKI, "RSA 模数必须是正的规范 INTEGER");
+    try x509_need(&ksub, &et, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                  std.encoding.asn1.ASN1_INTEGER);
+    eraw = x509_body(&ksub, &et);
+    if (!x509_int_content_ok(eraw, 1))
+        return err(SPKI, "RSA 指数必须是正的规范 INTEGER");
+    try x509_need_end(&ksub);
+    s->rsa_n = nraw;
+    s->rsa_e = eraw;
+    return 1;
+}
+
+static int!error x509_spki_body(X509Spki *s, Asn1 *parent, Asn1Tag *t)
+{
+    Asn1 sub = { 0 };
+    Asn1 algsub = { 0 };
+    Asn1Tag at = { 0 };
+    Asn1Tag ot = { 0 };
+    Asn1Tag pt = { 0 };
+    Asn1Tag bt = { 0 };
+    u8[:] oid = (u8[:]){ (u8 *)0, 0 };
+    u8[:] braw = (u8[:]){ (u8 *)0, 0 };
+    int rc = 0;
+
+    s->raw = x509_tlv(parent, t);
+    s->parsed = 1;
+    sub = std.encoding.asn1.asn1_sub(parent, t);
+    try x509_need(&sub, &at, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    algsub = std.encoding.asn1.asn1_sub(&sub, &at);
+    try x509_oid_take(&algsub, &oid);
+    s->alg_oid = oid;
+    s->kind = X509_KEY_OTHER;
+    s->curve = X509_CURVE_NONE;
+    if (x509_oid_matches(oid, X509_OID_RSA_ENC, X509_OID_LEN_9)) {
+        s->kind = X509_KEY_RSA;
+    } else if (x509_oid_matches(oid, X509_OID_EC_PUB, X509_OID_LEN_7)) {
+        s->kind = X509_KEY_EC;
+    }
+    rc = (try x509_peek_tag(&algsub, &pt));
+    if (rc == 1) {
+        if (std.encoding.asn1.next(&algsub, &pt) < 0)
+            return err(DER, "SPKI 算法参数 DER 截断");
+        s->has_params = 1;
+        s->params = x509_tlv(&algsub, &pt);
+        if (x509_tag_is(&pt, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                        std.encoding.asn1.ASN1_NULL)) {
+            if (pt.len != 0)
+                return err(SPKI, "SPKI NULL 参数必须零长度");
+            s->params_null = 1;
+        }
+    } else {
+        s->has_params = 0;
+    }
+    try x509_need_end(&algsub);
+    try x509_need(&sub, &bt, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                  std.encoding.asn1.ASN1_BIT_STRING);
+    braw = x509_body(&sub, &bt);
+    if (braw.data == 0 || braw.len < 1)
+        return err(SPKI, "SPKI BIT STRING 缺少 unused-bits 字节");
+    s->key_unused = (int)braw.data[0];
+    if (s->key_unused > X509_UNUSED_MAX)
+        return err(SPKI, "SPKI BIT STRING unused 超过 7");
+    s->key_bits = (u8[:]){ braw.data + 1, braw.len - 1 };
+    try x509_need_end(&sub);
+    if (s->kind == X509_KEY_RSA) {
+        if (s->has_params && !s->params_null)
+            return err(SPKI, "rsaEncryption 参数必须为 NULL 或缺省");
+        try x509_rsa_key_parse(s);
+        return 1;
+    }
+    if (s->kind == X509_KEY_EC) {
+        Asn1 pr = { 0 };
+        Asn1Tag cot = { 0 };
+        u8[:] coid = (u8[:]){ (u8 *)0, 0 };
+
+        if (s->key_unused != 0)
+            return err(SPKI, "EC 公钥 BIT STRING unused 必须为 0");
+        if (!s->has_params || s->params_null)
+            return err(SPKI, "id-ecPublicKey 必须带 namedCurve OID 参数");
+        if (s->params.data == 0 || s->params.len <= 0)
+            return err(SPKI, "EC namedCurve 参数为空");
+        pr = std.encoding.asn1.asn1((const void *)s->params.data,
+                                    s->params.len);
+        try x509_need(&pr, &cot, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                      std.encoding.asn1.ASN1_OID);
+        coid = x509_body(&pr, &cot);
+        if (!x509_oid_valid(coid))
+            return err(SPKI, "EC curve OID 编码非法");
+        try x509_need_end(&pr);
+        s->curve_oid = coid;
+        if (x509_oid_matches(coid, X509_OID_PRIME256V1, X509_OID_LEN_8))
+            s->curve = X509_CURVE_P256;
+        else if (x509_oid_matches(coid, X509_OID_SECP384R1, X509_OID_LEN_5))
+            s->curve = X509_CURVE_P384;
+        else
+            s->curve = X509_CURVE_OTHER;
+        s->ec_point = s->key_bits;
+        if (!x509_point_form_ok(s->ec_point, s->curve))
+            return err(SPKI, "EC 公钥点编码/长度与曲线不匹配");
+        return 1;
+    }
+    return 1;
+}
+
+int!error parse(X509Spki *self, u8[:] der)
+{
+    X509Spki s = { 0 };
+    Asn1 r = { 0 };
+    Asn1Tag t = { 0 };
+
+    if (self == 0)
+        return err(INVAL, "X509Spki 接收者为空");
+    if (der.data == 0 && der.len > 0)
+        return err(INVAL, "SPKI 输入指针为空但长度非零");
+    if (der.len <= 0)
+        return err(DER, "SPKI 输入为空");
+    r = std.encoding.asn1.asn1((const void *)der.data, der.len);
+    try x509_need(&r, &t, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    if (r.pos != r.len)
+        return err(DER, "SPKI 顶层 SEQUENCE 后有多余字节");
+    try x509_spki_body(&s, &r, &t);
+    s.parsed = 1;
+    *self = s;
+    return 1;
+}
+
+/* ---------- 扩展 ---------- */
+
+static int!error x509_check_tlvs(u8[:] d, int nonempty)
+{
+    Asn1 r = { 0 };
+    Asn1Tag t = { 0 };
+    int rc = 0;
+    int count = 0;
+
+    if (d.data == 0 || d.len <= 0)
+        return err(EXT, "内层 TLV 列表为空");
+    r = std.encoding.asn1.asn1((const void *)d.data, d.len);
+    for (;;) {
+        rc = (try x509_peek_tag(&r, &t));
+        if (rc == 0)
+            break;
+        if (std.encoding.asn1.next(&r, &t) < 0)
+            return err(DER, "内层 TLV 列表截断");
+        count++;
+    }
+    if (nonempty != 0 && count == 0)
+        return err(EXT, "内层 TLV 列表为空");
+    return 1;
+}
+
+static int x509_gn_constructed_ok(int tag, int constructed)
+{
+    if (tag < 0 || tag > 8)
+        return 0;
+    if (tag == 0 || tag == 3 || tag == 4 || tag == 5)
+        return constructed == 1;
+    return constructed == 0;
+}
+
+static int!error x509_ext_san(X509Cert *c, Asn1 *r)
+{
+    Asn1Tag st = { 0 };
+    Asn1Tag gt = { 0 };
+    Asn1 sub = { 0 };
+    u8[:] gd = (u8[:]){ (u8 *)0, 0 };
+    int rc = 0;
+
+    c->san_present = 1;
+    try x509_need(r, &st, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    sub = std.encoding.asn1.asn1_sub(r, &st);
+    for (;;) {
+        rc = (try x509_peek_tag(&sub, &gt));
+        if (rc == 0)
+            break;
+        if (std.encoding.asn1.next(&sub, &gt) < 0)
+            return err(DER, "SAN GeneralName DER 截断");
+        if (gt.cls != std.encoding.asn1.ASN1_CONTEXT
+            || !x509_gn_constructed_ok(gt.tag, gt.constructed))
+            return err(EXT, "SAN GeneralName tag/构造位非法");
+        gd = x509_body(&sub, &gt);
+        if (gt.tag == 7
+            && gd.len != X509_SAN_IPV4_LEN && gd.len != X509_SAN_IPV6_LEN)
+            return err(EXT, "SAN iPAddress 长度须为 4 或 16");
+        if (c->san_count >= X509_MAX_SAN_ENTRIES)
+            return err(LIMIT, "SAN 条目数超过固定上限");
+        c->san[c->san_count].tag = gt.tag;
+        c->san[c->san_count].constructed = gt.constructed;
+        c->san[c->san_count].data = gd;
+        c->san_count++;
+    }
+    if (c->san_count == 0)
+        return err(EXT, "SAN 至少需要一个 GeneralName");
+    try x509_need_end(r);
+    return 1;
+}
+
+static int!error x509_ext_bc(X509Cert *c, Asn1 *r)
+{
+    Asn1Tag st = { 0 };
+    Asn1Tag ft = { 0 };
+    Asn1 sub = { 0 };
+    u8[:] d = (u8[:]){ (u8 *)0, 0 };
+    i64 v = 0;
+    int rc = 0;
+    int stage = 0;
+
+    c->bc_present = 1;
+    try x509_need(r, &st, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    sub = std.encoding.asn1.asn1_sub(r, &st);
+    for (;;) {
+        rc = (try x509_peek_tag(&sub, &ft));
+        if (rc == 0)
+            break;
+        if (std.encoding.asn1.next(&sub, &ft) < 0)
+            return err(DER, "basicConstraints DER 截断");
+        if (x509_tag_is(&ft, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                        std.encoding.asn1.ASN1_BOOLEAN)) {
+            if (stage != 0)
+                return err(EXT, "basicConstraints cA 重复或乱序");
+            d = x509_body(&sub, &ft);
+            if (d.data == 0 || d.len != 1)
+                return err(EXT, "basicConstraints cA BOOLEAN 长度非法");
+            c->is_ca = (d.data[0] != 0) ? 1 : 0;
+            stage = 1;
+        } else if (x509_tag_is(&ft, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                               std.encoding.asn1.ASN1_INTEGER)) {
+            if (stage == 2)
+                return err(EXT, "basicConstraints pathLen 重复");
+            d = x509_body(&sub, &ft);
+            if (!x509_int_content_ok(d, 1))
+                return err(EXT, "pathLenConstraint 必须是非负 INTEGER");
+            if (std.encoding.asn1.asn1_int(&sub, &ft, &v) != 0)
+                return err(EXT, "pathLenConstraint 解码失败");
+            c->pathlen_present = 1;
+            c->pathlen = v;
+            stage = 2;
+        } else {
+            return err(EXT, "basicConstraints 含未知字段");
+        }
+    }
+    try x509_need_end(r);
+    return 1;
+}
+
+static int!error x509_ext_ku(X509Cert *c, Asn1 *r)
+{
+    Asn1Tag bt = { 0 };
+    u8[:] raw = (u8[:]){ (u8 *)0, 0 };
+    int unused = 0;
+    int nbits = 0;
+    int i = 0;
+    u16 mask = 0;
+
+    c->ku_present = 1;
+    try x509_need(r, &bt, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                  std.encoding.asn1.ASN1_BIT_STRING);
+    raw = x509_body(r, &bt);
+    if (raw.data == 0 || raw.len < 1)
+        return err(EXT, "keyUsage BIT STRING 缺少 unused 字节");
+    unused = (int)raw.data[0];
+    if (unused > X509_UNUSED_MAX)
+        return err(EXT, "keyUsage BIT STRING unused 超过 7");
+    nbits = (raw.len - 1) * 8 - unused;
+    if (nbits <= 0)
+        return err(EXT, "keyUsage BIT STRING 没有有效位");
+    if (nbits > X509_KU_MAX_BITS)
+        return err(EXT, "keyUsage 位数超过 16 上限");
+    for (i = 0; i < nbits; i++) {
+        int byte = (int)raw.data[1 + i / 8];
+        int bit = 7 - (i % 8);
+
+        if (((byte >> bit) & 1) != 0)
+            mask = (u16)(mask | (1u << i));
+    }
+    c->ku_mask = mask;
+    c->ku_nbits = nbits;
+    try x509_need_end(r);
+    return 1;
+}
+
+static int x509_eku_flag(u8[:] oid)
+{
+    if (x509_oid_matches(oid, X509_OID_EKU_SERVER, X509_OID_LEN_8))
+        return X509_EKU_SERVER_AUTH;
+    if (x509_oid_matches(oid, X509_OID_EKU_CLIENT, X509_OID_LEN_8))
+        return X509_EKU_CLIENT_AUTH;
+    if (x509_oid_matches(oid, X509_OID_EKU_CODE, X509_OID_LEN_8))
+        return X509_EKU_CODE_SIGNING;
+    if (x509_oid_matches(oid, X509_OID_EKU_EMAIL, X509_OID_LEN_8))
+        return X509_EKU_EMAIL_PROTECTION;
+    if (x509_oid_matches(oid, X509_OID_EKU_TIMESTAMP, X509_OID_LEN_8))
+        return X509_EKU_TIME_STAMPING;
+    if (x509_oid_matches(oid, X509_OID_EKU_OCSP, X509_OID_LEN_8))
+        return X509_EKU_OCSP_SIGNING;
+    if (x509_oid_matches(oid, X509_OID_EKU_ANY, X509_OID_LEN_4))
+        return X509_EKU_ANY;
+    return 0;
+}
+
+static int!error x509_ext_eku(X509Cert *c, Asn1 *r)
+{
+    Asn1Tag st = { 0 };
+    Asn1 sub = { 0 };
+    u8[:] oid = (u8[:]){ (u8 *)0, 0 };
+    int rc = 0;
+    int count = 0;
+    int flag = 0;
+
+    c->eku_present = 1;
+    try x509_need(r, &st, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    sub = std.encoding.asn1.asn1_sub(r, &st);
+    for (;;) {
+        rc = (try x509_peek_tag(&sub, &st));
+        if (rc == 0)
+            break;
+        try x509_oid_take(&sub, &oid);
+        flag = x509_eku_flag(oid);
+        if (flag != 0)
+            c->eku_flags |= (u32)flag;
+        else
+            c->eku_unknown++;
+        count++;
+    }
+    if (count == 0)
+        return err(EXT, "extKeyUsage 至少需要一个 OID");
+    try x509_need_end(r);
+    return 1;
+}
+
+static int!error x509_ext_ski(X509Cert *c, Asn1 *r)
+{
+    Asn1Tag ot = { 0 };
+    u8[:] d = (u8[:]){ (u8 *)0, 0 };
+
+    c->ski_present = 1;
+    try x509_need(r, &ot, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                  std.encoding.asn1.ASN1_OCTET_STRING);
+    d = x509_body(r, &ot);
+    if (d.data == 0 || d.len <= 0)
+        return err(EXT, "subjectKeyIdentifier 不能为空");
+    c->ski = d;
+    try x509_need_end(r);
+    return 1;
+}
+
+static int!error x509_ext_aki(X509Cert *c, Asn1 *r)
+{
+    Asn1Tag st = { 0 };
+    Asn1Tag ft = { 0 };
+    Asn1 sub = { 0 };
+    u8[:] d = (u8[:]){ (u8 *)0, 0 };
+    int rc = 0;
+    int last = -1;
+    int entries = 0;
+
+    c->aki_present = 1;
+    try x509_need(r, &st, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    sub = std.encoding.asn1.asn1_sub(r, &st);
+    for (;;) {
+        rc = (try x509_peek_tag(&sub, &ft));
+        if (rc == 0)
+            break;
+        if (std.encoding.asn1.next(&sub, &ft) < 0)
+            return err(DER, "authorityKeyIdentifier DER 截断");
+        if (ft.cls != std.encoding.asn1.ASN1_CONTEXT || ft.tag < 0
+            || ft.tag > 2)
+            return err(EXT, "authorityKeyIdentifier 字段 tag 非法");
+        if (ft.tag <= last)
+            return err(EXT, "authorityKeyIdentifier 字段重复或乱序");
+        last = ft.tag;
+        d = x509_body(&sub, &ft);
+        if (ft.tag == 0) {
+            if (ft.constructed != 0)
+                return err(EXT, "AKI keyIdentifier 必须 primitive");
+            if (d.data == 0 || d.len <= 0)
+                return err(EXT, "AKI keyIdentifier 为空");
+            c->aki_keyid_present = 1;
+            c->aki_keyid = d;
+        } else if (ft.tag == 1) {
+            if (ft.constructed != 1)
+                return err(EXT, "AKI authorityCertIssuer 必须 constructed");
+            try x509_check_tlvs(d, 1);
+        } else {
+            if (ft.constructed != 0)
+                return err(EXT, "AKI serialNumber 必须 primitive");
+            if (!x509_int_content_ok(d, 1))
+                return err(EXT, "AKI serialNumber 必须是非负 INTEGER");
+        }
+        entries++;
+    }
+    if (entries == 0)
+        return err(EXT, "authorityKeyIdentifier 至少需要一个字段");
+    try x509_need_end(r);
+    return 1;
+}
+
+static int!error x509_nc_subtrees(X509Cert *c, u8[:] d, int excluded)
+{
+    Asn1 gr = { 0 };
+    Asn1 ssub = { 0 };
+    Asn1Tag st = { 0 };
+    Asn1Tag bt = { 0 };
+    Asn1Tag ft = { 0 };
+    u8[:] bd = (u8[:]){ (u8 *)0, 0 };
+    u8[:] fd = (u8[:]){ (u8 *)0, 0 };
+    int rc = 0;
+    int count = 0;
+    int last = -1;
+    int base_done = 0;
+
+    if (d.data == 0 || d.len <= 0)
+        return err(EXT, "GeneralSubtrees 为空");
+    gr = std.encoding.asn1.asn1((const void *)d.data, d.len);
+    for (;;) {
+        rc = (try x509_peek_tag(&gr, &st));
+        if (rc == 0)
+            break;
+        if (std.encoding.asn1.next(&gr, &st) < 0)
+            return err(DER, "GeneralSubtree DER 截断");
+        if (!x509_tag_is(&st, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                         std.encoding.asn1.ASN1_SEQUENCE))
+            return err(EXT, "GeneralSubtree 必须是 SEQUENCE");
+        ssub = std.encoding.asn1.asn1_sub(&gr, &st);
+        base_done = 0;
+        last = -1;
+        for (;;) {
+            rc = (try x509_peek_tag(&ssub, &bt));
+            if (rc == 0)
+                break;
+            if (std.encoding.asn1.next(&ssub, &bt) < 0)
+                return err(DER, "GeneralSubtree 字段 DER 截断");
+            if (base_done == 0) {
+                if (bt.cls != std.encoding.asn1.ASN1_CONTEXT
+                    || !x509_gn_constructed_ok(bt.tag, bt.constructed))
+                    return err(EXT, "GeneralSubtree base 非法");
+                bd = x509_body(&ssub, &bt);
+                if (bt.tag == 2) {
+                    if (bd.len <= 0)
+                        return err(EXT, "nameConstraints DNS 为空");
+                } else if (bt.tag == 7) {
+                    if (bd.len != X509_NC_IPV4_LEN
+                        && bd.len != X509_NC_IPV6_LEN)
+                        return err(EXT,
+                                   "nameConstraints iPAddress 长度须为 8 或 32");
+                }
+                if (bt.tag == 2 || bt.tag == 7) {
+                    if (c->nc_count >= X509_MAX_NC_ENTRIES)
+                        return err(LIMIT, "nameConstraints 条目超过上限");
+                    c->nc[c->nc_count].excluded = excluded;
+                    c->nc[c->nc_count].tag = bt.tag;
+                    c->nc[c->nc_count].data = bd;
+                    c->nc_count++;
+                }
+                base_done = 1;
+            } else {
+                if (bt.cls != std.encoding.asn1.ASN1_CONTEXT || bt.constructed != 0
+                    || bt.tag < 0 || bt.tag > 1)
+                    return err(EXT, "GeneralSubtree min/max tag 非法");
+                if (bt.tag <= last)
+                    return err(EXT, "GeneralSubtree min/max 重复或乱序");
+                last = bt.tag;
+                fd = x509_body(&ssub, &bt);
+                if (!x509_int_content_ok(fd, 1))
+                    return err(EXT,
+                               "GeneralSubtree min/max 必须是非负 INTEGER");
+            }
+        }
+        if (base_done == 0)
+            return err(EXT, "GeneralSubtree 缺少 base");
+        count++;
+    }
+    if (count == 0)
+        return err(EXT, "GeneralSubtrees 至少需要一个 GeneralSubtree");
+    return 1;
+}
+
+static int!error x509_ext_nc(X509Cert *c, Asn1 *r)
+{
+    Asn1Tag st = { 0 };
+    Asn1Tag ft = { 0 };
+    Asn1 sub = { 0 };
+    u8[:] d = (u8[:]){ (u8 *)0, 0 };
+    int rc = 0;
+    int last = -1;
+
+    c->nc_present = 1;
+    try x509_need(r, &st, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    sub = std.encoding.asn1.asn1_sub(r, &st);
+    for (;;) {
+        rc = (try x509_peek_tag(&sub, &ft));
+        if (rc == 0)
+            break;
+        if (std.encoding.asn1.next(&sub, &ft) < 0)
+            return err(DER, "nameConstraints DER 截断");
+        if (ft.cls != std.encoding.asn1.ASN1_CONTEXT || ft.constructed != 1
+            || ft.tag < 0 || ft.tag > 1)
+            return err(EXT, "nameConstraints 字段 tag 非法");
+        if (ft.tag <= last)
+            return err(EXT, "nameConstraints 字段重复或乱序");
+        last = ft.tag;
+        d = x509_body(&sub, &ft);
+        try x509_nc_subtrees(c, d, ft.tag == 1 ? 1 : 0);
+    }
+    if (last < 0)
+        return err(EXT, "nameConstraints 至少需要一个子树方向");
+    try x509_need_end(r);
+    return 1;
+}
+
+static int!error x509_ext_dispatch(X509Cert *c, u32 *seen, u8[:] oid,
+                                   u8[:] oct, int critical)
+{
+    Asn1 inner = { 0 };
+    u32 bit = 0;
+    int kind = 0;
+
+    if (x509_oid_matches(oid, X509_OID_EXT_SAN, X509_OID_LEN_3))
+        kind = 1;
+    else if (x509_oid_matches(oid, X509_OID_EXT_BC, X509_OID_LEN_3))
+        kind = 2;
+    else if (x509_oid_matches(oid, X509_OID_EXT_KU, X509_OID_LEN_3))
+        kind = 3;
+    else if (x509_oid_matches(oid, X509_OID_EXT_EKU, X509_OID_LEN_3))
+        kind = 4;
+    else if (x509_oid_matches(oid, X509_OID_EXT_SKI, X509_OID_LEN_3))
+        kind = 5;
+    else if (x509_oid_matches(oid, X509_OID_EXT_AKI, X509_OID_LEN_3))
+        kind = 6;
+    else if (x509_oid_matches(oid, X509_OID_EXT_NC, X509_OID_LEN_3))
+        kind = 7;
+    if (kind == 0) {
+        if (critical != 0)
+            c->unknown_critical++;
+        else
+            c->unknown_noncritical++;
+        return 1;
+    }
+    if (kind == 1)
+        bit = (u32)X509_CRIT_SAN;
+    else if (kind == 2)
+        bit = (u32)X509_CRIT_BC;
+    else if (kind == 3)
+        bit = (u32)X509_CRIT_KU;
+    else if (kind == 4)
+        bit = (u32)X509_CRIT_EKU;
+    else if (kind == 5)
+        bit = (u32)X509_CRIT_SKI;
+    else if (kind == 6)
+        bit = (u32)X509_CRIT_AKI;
+    else
+        bit = (u32)X509_CRIT_NC;
+    if ((*seen & bit) != 0)
+        return err(EXT, "已识别扩展重复出现");
+    *seen |= bit;
+    if (critical != 0) {
+        c->critical_mask |= bit;
+        if (kind == 1)
+            c->san_critical = 1;
+        else if (kind == 2)
+            c->bc_critical = 1;
+        else if (kind == 3)
+            c->ku_critical = 1;
+        else if (kind == 4)
+            c->eku_critical = 1;
+        else if (kind == 5)
+            c->ski_critical = 1;
+        else if (kind == 6)
+            c->aki_critical = 1;
+        else
+            c->nc_critical = 1;
+    }
+    if (oct.data == 0 || oct.len <= 0)
+        return err(EXT, "扩展 extnValue 为空");
+    inner = std.encoding.asn1.asn1((const void *)oct.data, oct.len);
+    if (kind == 1) {
+        try x509_ext_san(c, &inner);
+    } else if (kind == 2) {
+        try x509_ext_bc(c, &inner);
+    } else if (kind == 3) {
+        try x509_ext_ku(c, &inner);
+    } else if (kind == 4) {
+        try x509_ext_eku(c, &inner);
+    } else if (kind == 5) {
+        try x509_ext_ski(c, &inner);
+    } else if (kind == 6) {
+        try x509_ext_aki(c, &inner);
+    } else {
+        try x509_ext_nc(c, &inner);
+    }
+    try x509_need_end(&inner);
+    return 1;
+}
+
+static int!error x509_extensions_body(X509Cert *c, Asn1 *r, Asn1Tag *et)
+{
+    Asn1 esub = { 0 };
+    Asn1 es = { 0 };
+    Asn1 xsub = { 0 };
+    Asn1Tag est = { 0 };
+    Asn1Tag xt = { 0 };
+    Asn1Tag ft = { 0 };
+    u8[:] oid = (u8[:]){ (u8 *)0, 0 };
+    u8[:] oct = (u8[:]){ (u8 *)0, 0 };
+    u8[:] bc = (u8[:]){ (u8 *)0, 0 };
+    u32 seen = 0;
+    int rc = 0;
+    int critical = 0;
+    int rn = 0;
+
+    c->ext_present = 1;
+    esub = std.encoding.asn1.asn1_sub(r, et);
+    try x509_need(&esub, &est, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    es = std.encoding.asn1.asn1_sub(&esub, &est);
+    try x509_need_end(&esub);
+    for (;;) {
+        rc = (try x509_peek_tag(&es, &xt));
+        if (rc == 0)
+            break;
+        if (std.encoding.asn1.next(&es, &xt) < 0)
+            return err(DER, "Extension DER 截断");
+        if (!x509_tag_is(&xt, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                         std.encoding.asn1.ASN1_SEQUENCE))
+            return err(EXT, "Extension 必须是 SEQUENCE");
+        xsub = std.encoding.asn1.asn1_sub(&es, &xt);
+        try x509_oid_take(&xsub, &oid);
+        critical = 0;
+        rc = (try x509_peek_tag(&xsub, &ft));
+        if (rc == 1 && x509_tag_is(&ft, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                                   std.encoding.asn1.ASN1_BOOLEAN)) {
+            rn = std.encoding.asn1.next(&xsub, &ft);
+            if (rn < 0)
+                return err(DER, "Extension critical DER 截断");
+            bc = x509_body(&xsub, &ft);
+            if (bc.data == 0 || bc.len != 1)
+                return err(EXT, "Extension critical BOOLEAN 长度非法");
+            critical = (bc.data[0] != 0) ? 1 : 0;
+            rc = (try x509_peek_tag(&xsub, &ft));
+        }
+        if (rc == 0)
+            return err(EXT, "Extension 缺少 extnValue");
+        rn = std.encoding.asn1.next(&xsub, &ft);
+        if (rn < 0)
+            return err(DER, "Extension extnValue DER 截断");
+        if (!x509_tag_is(&ft, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                         std.encoding.asn1.ASN1_OCTET_STRING))
+            return err(EXT, "extnValue 必须是 OCTET STRING");
+        oct = x509_body(&xsub, &ft);
+        try x509_need_end(&xsub);
+        c->ext_count++;
+        try x509_ext_dispatch(c, &seen, oid, oct, critical);
+    }
+    return 1;
+}
+
+/* ---------- tbsCertificate ---------- */
+
+static int!error x509_tbs_body(X509Cert *c, Asn1 *r)
+{
+    Asn1Tag t = { 0 };
+    Asn1Tag it = { 0 };
+    Asn1Tag st = { 0 };
+    Asn1Tag bt = { 0 };
+    Asn1 nsub = { 0 };
+    Asn1 asub = { 0 };
+    u8[:] sc = (u8[:]){ (u8 *)0, 0 };
+    i64 v = 0;
+    i64 nb = 0;
+    i64 na = 0;
+    int rc = 0;
+    int rn = 0;
+    int last = 0;
+
+    rc = (try x509_peek_tag(r, &t));
+    if (rc == 1 && t.cls == std.encoding.asn1.ASN1_CONTEXT
+        && t.constructed == 1 && t.tag == 0) {
+        rn = std.encoding.asn1.next(r, &t);
+        if (rn < 0)
+            return err(DER, "version [0] DER 截断");
+        asub = std.encoding.asn1.asn1_sub(r, &t);
+        try x509_need(&asub, &it, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                      std.encoding.asn1.ASN1_INTEGER);
+        sc = x509_body(&asub, &it);
+        if (!x509_int_content_ok(sc, 1))
+            return err(VERSION, "version 必须是正的规范 INTEGER");
+        if (std.encoding.asn1.asn1_int(&asub, &it, &v) != 0)
+            return err(VERSION, "version INTEGER 解码失败");
+        try x509_need_end(&asub);
+        if (v < 0 || v > 2)
+            return err(VERSION, "version 非法（只支持 v1/v2/v3）");
+        c->version = (int)v + 1;
+    } else {
+        c->version = 1;
+    }
+    try x509_need(r, &t, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                  std.encoding.asn1.ASN1_INTEGER);
+    sc = x509_body(r, &t);
+    if (!x509_int_content_ok(sc, 1))
+        return err(SERIAL, "serialNumber 必须是正的规范 INTEGER");
+    c->serial = sc;
+    try x509_alg_take(&c->tbs_sig_alg, r);
+    try x509_name_take(r, &c->issuer);
+    try x509_need(r, &t, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    nsub = std.encoding.asn1.asn1_sub(r, &t);
+    try x509_time_take(&nsub, &nb);
+    try x509_time_take(&nsub, &na);
+    try x509_need_end(&nsub);
+    if (nb > na)
+        return err(TIME, "notBefore 晚于 notAfter");
+    c->not_before = nb;
+    c->not_after = na;
+    try x509_name_take(r, &c->subject);
+    try x509_need(r, &t, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    try x509_spki_body(&c->spki, r, &t);
+    for (;;) {
+        rc = (try x509_peek_tag(r, &t));
+        if (rc == 0)
+            break;
+        rn = std.encoding.asn1.next(r, &t);
+        if (rn < 0)
+            return err(DER, "tbs 可选字段 DER 截断");
+        if (t.cls != std.encoding.asn1.ASN1_CONTEXT || t.tag < 1 || t.tag > 3)
+            return err(DER, "tbs 出现未知的尾部字段");
+        if (t.tag <= last)
+            return err(DER, "tbs 可选字段重复或乱序");
+        if (t.tag == 1 || t.tag == 2) {
+            if (t.constructed != 0)
+                return err(DER, "UniqueID 必须是 primitive BIT STRING");
+            bt = t;
+            sc = x509_body(r, &bt);
+            if (sc.data == 0 || sc.len < 1 || sc.data[0] > X509_UNUSED_MAX)
+                return err(DER, "UniqueID BIT STRING 非法");
+            if (c->version < 2)
+                return err(VERSION, "v1 不允许 issuer/subjectUniqueID");
+        } else {
+            if (t.constructed != 1)
+                return err(DER, "extensions [3] 必须 constructed");
+            try x509_extensions_body(c, r, &t);
+            if (c->version != 3)
+                return err(VERSION, "extensions 只允许出现在 v3");
+        }
+        last = t.tag;
+    }
+    return 1;
+}
+
+int!error parse(X509Cert *self, u8[:] der)
+{
+    X509Cert c = { 0 };
+    Asn1 r = { 0 };
+    Asn1 top = { 0 };
+    Asn1 tbs = { 0 };
+    Asn1Tag t = { 0 };
+    Asn1Tag tt = { 0 };
+    Asn1Tag bt = { 0 };
+    u8[:] braw = (u8[:]){ (u8 *)0, 0 };
+
+    if (self == 0)
+        return err(INVAL, "X509Cert 接收者为空");
+    if (der.data == 0 && der.len > 0)
+        return err(INVAL, "证书输入指针为空但长度非零");
+    if (der.len <= 0)
+        return err(DER, "证书 DER 输入为空");
+    r = std.encoding.asn1.asn1((const void *)der.data, der.len);
+    try x509_need(&r, &t, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    if (r.pos != r.len)
+        return err(DER, "证书顶层 SEQUENCE 后有多余字节");
+    c.der = der;
+    c.tlv = x509_tlv(&r, &t);
+    top = std.encoding.asn1.asn1_sub(&r, &t);
+    try x509_need(&top, &tt, std.encoding.asn1.ASN1_UNIVERSAL, 1,
+                  std.encoding.asn1.ASN1_SEQUENCE);
+    c.tbs_raw = x509_tlv(&top, &tt);
+    tbs = std.encoding.asn1.asn1_sub(&top, &tt);
+    try x509_tbs_body(&c, &tbs);
+    try x509_alg_take(&c.sig_alg, &top);
+    try x509_need(&top, &bt, std.encoding.asn1.ASN1_UNIVERSAL, 0,
+                  std.encoding.asn1.ASN1_BIT_STRING);
+    braw = x509_body(&top, &bt);
+    if (braw.data == 0 || braw.len < 1)
+        return err(DER, "signatureValue BIT STRING 缺少 unused 字节");
+    if (braw.data[0] > X509_UNUSED_MAX)
+        return err(DER, "signatureValue unused 超过 7");
+    c.sig_unused = (int)braw.data[0];
+    c.sig = (u8[:]){ braw.data + 1, braw.len - 1 };
+    try x509_need_end(&top);
+    c.parsed = 1;
+    *self = c;
+    return 1;
+}
+
+/* ---------- 验签 ---------- */
+
+static int x509_rsa_hash_id(int hash)
+{
+    if (hash == X509_HASH_SHA256)
+        return std.encoding.rsa.RSA_HASH_SHA256;
+    if (hash == X509_HASH_SHA384)
+        return std.encoding.rsa.RSA_HASH_SHA384;
+    if (hash == X509_HASH_SHA512)
+        return std.encoding.rsa.RSA_HASH_SHA512;
+    return 0;
+}
+
+static int!error x509_verify_rsa(X509Cert *self, X509Spki *key)
+{
+    RsaPub pk = { 0 };
+    int rh = 0;
+    int hash = self->sig_alg.hash;
+
+    if (key->kind != X509_KEY_RSA)
+        return err(KEY_UNSUPP, "签名算法为 RSA，但提供者公钥不是 RSA");
+    rh = x509_rsa_hash_id(hash);
+    if (rh == 0)
+        return err(UNSUPP_SIG, "RSA 签名摘要算法不支持");
+    pk.init(key->rsa_n, key->rsa_e) catch e {
+        return err(KEY_BAD, f"RSA 公钥初始化失败（rsa 码 {e.id}）");
+    };
+    if (self->sig_alg.kind == X509_ALG_RSA_SHA256
+        || self->sig_alg.kind == X509_ALG_RSA_SHA384
+        || self->sig_alg.kind == X509_ALG_RSA_SHA512) {
+        pk.verify_pkcs1_v15(rh, self->tbs_raw, self->sig) catch e {
+            return err(VERIFY,
+                       f"RSA PKCS#1 v1.5 验签失败（rsa 码 {e.id}）");
+        };
+        return 1;
+    }
+    pk.verify_pss(rh, self->sig_alg.salt_len, self->tbs_raw, self->sig) catch e {
+        return err(VERIFY, f"RSA-PSS 验签失败（rsa 码 {e.id}）");
+    };
+    return 1;
+}
+
+static int!error x509_verify_ecdsa(X509Cert *self, X509Spki *key)
+{
+    EcdsaPub ep = { 0 };
+    EcdsaSig es = { 0 };
+    u8 dig[X509_MAX_HASH] = { 0 };
+    int ec_curve = 0;
+    int hlen = 0;
+    int hash = self->sig_alg.hash;
+
+    if (key->kind != X509_KEY_EC)
+        return err(KEY_UNSUPP, "签名算法为 ECDSA，但提供者公钥不是 EC");
+    if (key->curve == X509_CURVE_P256)
+        ec_curve = std.encoding.ecdsa.ECDSA_P256;
+    else if (key->curve == X509_CURVE_P384)
+        ec_curve = std.encoding.ecdsa.ECDSA_P384;
+    else
+        return err(KEY_UNSUPP, "仅支持 P-256 / P-384 曲线");
+    if (hash == X509_HASH_SHA256) {
+        std.encoding.sha256.sha256((const void *)self->tbs_raw.data,
+                                   (usize)self->tbs_raw.len, dig);
+        hlen = 32;
+    } else if (hash == X509_HASH_SHA384) {
+        std.encoding.sha512.sha384((const void *)self->tbs_raw.data,
+                                   (usize)self->tbs_raw.len, dig);
+        hlen = 48;
+    } else if (hash == X509_HASH_SHA512) {
+        std.encoding.sha512.sha512((const void *)self->tbs_raw.data,
+                                   (usize)self->tbs_raw.len, dig);
+        hlen = 64;
+    } else {
+        return err(UNSUPP_SIG, "ECDSA 签名摘要算法不支持");
+    }
+    ep.init(ec_curve, key->ec_point) catch e {
+        return err(KEY_BAD, f"ECDSA 公钥初始化失败（ecdsa 码 {e.id}）");
+    };
+    es.decode_der(ec_curve, self->sig) catch e {
+        return err(VERIFY, f"ECDSA 签名 DER 非法（ecdsa 码 {e.id}）");
+    };
+    ep.verify(&es, (u8[:]){ dig, hlen }) catch e {
+        return err(VERIFY, f"ECDSA 验签失败（ecdsa 码 {e.id}）");
+    };
+    return 1;
+}
+
+int!error verify(X509Cert *self, X509Spki *key)
+{
+    if (self == 0 || key == 0)
+        return err(INVAL, "verify 参数为空");
+    if (self->parsed == 0 || key->parsed == 0)
+        return err(INVAL, "证书或公钥尚未 parse");
+    if (self->sig_unused != 0)
+        return err(SIG_BITS, "signatureValue BIT STRING unused 非 0");
+    if (self->sig.data == 0 || self->sig.len <= 0)
+        return err(SIG_BITS, "signatureValue 长度为空");
+    if (self->tbs_raw.data == 0 || self->tbs_raw.len <= 0)
+        return err(INVAL, "tbsCertificate 原始切片为空");
+    if (self->unknown_critical > 0)
+        return err(EXT_UNSUPP, "证书含未识别的 critical 扩展");
+    if (!x509_alg_equal(&self->tbs_sig_alg, &self->sig_alg))
+        return err(ALG_MISMATCH,
+                   "tbs.signature 与外部 signatureAlgorithm 不一致");
+    if (self->sig_alg.kind == X509_ALG_WEAK)
+        return err(WEAK_SIG, "拒绝 MD5 / SHA-1 等弱签名算法");
+    if (self->sig_alg.kind == X509_ALG_UNKNOWN
+        || self->sig_alg.kind == X509_ALG_NONE)
+        return err(UNSUPP_SIG, "未知或未支持的签名算法");
+    if (self->sig_alg.kind == X509_ALG_ECDSA_SHA256
+        || self->sig_alg.kind == X509_ALG_ECDSA_SHA384
+        || self->sig_alg.kind == X509_ALG_ECDSA_SHA512)
+        return (try x509_verify_ecdsa(self, key));
+    return (try x509_verify_rsa(self, key));
+}
+
+int!error verify_issuer(X509Cert *self, X509Cert *issuer)
+{
+    if (self == 0 || issuer == 0)
+        return err(INVAL, "verify_issuer 参数为空");
+    if (issuer->parsed == 0)
+        return err(INVAL, "issuer 证书尚未 parse");
+    return (try self->verify(&issuer->spki));
+}
+
+int valid_at(X509Cert *self, i64 now_sec)
+{
+    if (self == 0 || self->parsed == 0)
+        return 0;
+    return (now_sec >= self->not_before && now_sec <= self->not_after) ? 1 : 0;
+}
+
+int issuer_matches(X509Cert *self, X509Cert *issuer)
+{
+    if (self == 0 || issuer == 0 || self->parsed == 0 || issuer->parsed == 0)
+        return 0;
+    return x509_slice_eq(self->issuer, issuer->subject);
+}
+
+int x509_dn_equal(u8[:] a, u8[:] b)
+{
+    return x509_slice_eq(a, b);
+}
+
+/* ---- 自测夹具与辅助（测试代码只看公开接口与公开字段） ---- */
+
+static const char x509_t_rsa_root[] =
+    "3082036f30820257a00302010202021001300d06092a864886f70d01010b0500"
+    "3037310b300906035504061302555331123010060355040a0c09583530392054"
+    "6573743114301206035504030c0b52534120526f6f74204341301e170d323631"
+    "3231393132333432345a170d3336313231363132333432345a3037310b300906"
+    "035504061302555331123010060355040a0c0958353039205465737431143012"
+    "06035504030c0b52534120526f6f7420434130820122300d06092a864886f70d"
+    "01010105000382010f003082010a0282010100fb71cb199e08f7770be5d77f53"
+    "7cdfe61bf5069bbcd1444c81b09c599125f9cbd7eefcff3f25d963e4f81fc026"
+    "f109fb63447ebbb9b23abd81b9aceaadd84ce3ec00ecffeb320969874d23c2ce"
+    "40b85023558f6d5c6b701b5a5021039f576f2182f64d02b12d964bc0ae14e9e2"
+    "5f2bd202b783baf234e71dea833aab5aa57cb7f1fab05c06e26eeae6d33561b9"
+    "04fef66333ed85a6b249d55fc4e25f19e037a2234effa90fcbfc10b8556e750b"
+    "0faaa1eba0a1f8f680e1d328994fbab156e174c5f7dc52d948aeaa0613a6add1"
+    "d855d2146959443c8cb255f973283f7176c38e3ab2d4cf5984829b4497d6e644"
+    "4d8592d9bcbfb1c413b3f3a7af60e9b9a09e130203010001a381843081813012"
+    "0603551d130101ff040830060101ff020101300e0603551d0f0101ff04040302"
+    "0106301d0603551d0e0416041471830433fc91667e6d0f06dc14b0a9d13059c7"
+    "01301f0603551d2304183016801471830433fc91667e6d0f06dc14b0a9d13059"
+    "c701301b06092b0601040183b20309040e0c0c726f6f742d6e6f6e6372697430"
+    "0d06092a864886f70d01010b050003820101003310e8d296fe482058fc72b026"
+    "9dde0f2aad8fb7e52643bea2f579b7760861c88334d2c4724cd06b69081f24ce"
+    "41d99ba9b8cdbd873713d5d9e62aa2a47498bc5c786e73fb39033749d573e3c5"
+    "5ebaacb92a48140c1b914adcac928fc20cb68c4ebb3d792dab2700f602e55c71"
+    "ba51a58a5c409a5fae33db552bc381e2e628e407a33d349e188b76cb7c74ef34"
+    "041dfece8fbb3d95c2e78b9b3196a909b9c8728cb9bef0dee2c106ee56978c08"
+    "e93d59fbcedfdddc1e080a2d223da586ce277a4b8ebcebdc95540a4cf7b99a56"
+    "e0487c9d026be488fae29dbfc62e91f6cda6fc30daad5109b9f7b671a3a94dd0"
+    "b19cd1939a3a638597776638e47eb4d38f4c56";
+
+static const char x509_t_rsa_int[] =
+    "3082039e30820286a00302010202021002300d06092a864886f70d01010b0500"
+    "3037310b300906035504061302555331123010060355040a0c09583530392054"
+    "6573743114301206035504030c0b52534120526f6f74204341301e170d323631"
+    "3231393132333432345a170d3331313231383132333432345a303f310b300906"
+    "035504061302555331123010060355040a0c09583530392054657374311c301a"
+    "06035504030c1352534120496e7465726d65646961746520434130820122300d"
+    "06092a864886f70d01010105000382010f003082010a02820101008daa5c3af4"
+    "950936b6be31a5601b9538b96ba6115f5a9c60cf85ea0523ec25f45aa6e89958"
+    "9a7ed2e34cb71ad1849abde763d31f257bda6b257a3a5ba7280592ae28896f67"
+    "91296c55104169570e155b20f6da09910f872c9a917e88b50f33639c2c97e604"
+    "55320fde07b84d704b1345b67d16394ab25867a95f7f74ba0e4e15ec6f42de4c"
+    "d67a17514160e1cbe9e0654db9b202e02b18f43af9c48a50bb70fbb4beb4f05b"
+    "9be8b0b85ebf3d633d6145b085a962701374039b0aa6a086f1860f3ad2bdae3c"
+    "6dac220de1b3beef0c428add90996a36cb465744b0441d51dd11957cb7928ac8"
+    "7247a43288aae6c99a8d4b184c29ad5aefa21eb9392ce2d1e2f77d0203010001"
+    "a381ab3081a830120603551d130101ff040830060101ff020100300e0603551d"
+    "0f0101ff040403020106301d0603551d0e041604146156ba7f178f39f02ed613"
+    "d696f1e3640ab347d9301f0603551d2304183016801471830433fc91667e6d0f"
+    "06dc14b0a9d13059c70130420603551d1e0101ff04383036a01d300f820d2e65"
+    "78616d706c652e74657374300a8708c0000200ffffff00a115301382112e6261"
+    "642e6578616d706c652e74657374300d06092a864886f70d01010b0500038201"
+    "010040043e81c79a8276e00a5a475d411b7c0ec34e0440047efce6b5df212421"
+    "ebda32a63564586c672afb098b9fb6803d274fda4280144c21f9c7cb6a103bba"
+    "10ecaadc7891e9a2e1db5b90064605cc73949b764bc3df8d952b5d94a4c052a5"
+    "392e7810492ae41c69a06adb2e0eee6a8ceaf3056e9e6c794cf5439fe01cf957"
+    "a15e5aa5397bcd9745c253cafe710f660d1bcfa80611ce42e2ff97578a09074c"
+    "14c0e1227dc47cd21863d576e0e4591f17f8be5d612d9ac39b9c1666b4e12b83"
+    "b9d999abb4806724d84d76bc095832cc456825468c99be1fe0163eded91fde5f"
+    "5357fba8dd211007f6563d305e5a8fd8d0456b2a4a952b5e72a82c3a2625c2ab"
+    "1d01";
+
+static const char x509_t_rsa_leaf[] =
+    "308203dc308202c4a00302010202021003300d06092a864886f70d01010b0500"
+    "303f310b300906035504061302555331123010060355040a0c09583530392054"
+    "657374311c301a06035504030c1352534120496e7465726d6564696174652043"
+    "41301e170d3236313231393132333432345a170d323930333233313233343234"
+    "5a303c310b300906035504061302555331123010060355040a0c095835303920"
+    "546573743119301706035504030c107273612e6578616d706c652e7465737430"
+    "820122300d06092a864886f70d01010105000382010f003082010a0282010100"
+    "ca2391a235356badc750ebb6ef089a16d4be2289b83015e3651eed8ddec48b24"
+    "9c4b26729c14bf49822361059da2bb1818f86d9c0070c984b76f637774166b9a"
+    "ba94c15a6c4387f77f9efcfc6c80a467ad84e49e2709092a150f8e56c6f1ad07"
+    "fadcb39e2b1f5a94b0d1e9cb3bba3ad030efee984b697247c98de5270abd8210"
+    "8c4984a1b678700b4e14ed758eec240af2a128d92c06ceb28d7c736c4bffa032"
+    "3076d99d98261e05e92a952995a4abb60f5ba144a3cb3eb0e7848946084459ad"
+    "64049a134198ab266894ecc900d3b8d162e07de3ed3b12b60c8219d2cd28b90d"
+    "3430389039917787845011b27db0840962bb54ec0362ef496d0a9d04a750d647"
+    "0203010001a381e43081e1300c0603551d130101ff04023000300e0603551d0f"
+    "0101ff0404030205a0301d0603551d250416301406082b060105050703010608"
+    "2b0601050507030230450603551d11043e303c82107273612e6578616d706c65"
+    "2e746573748210616c742e6578616d706c652e746573748704c000020a871020"
+    "010db8000000000000000000000001301d0603551d0e0416041432aa5ec7a5c7"
+    "d72af925155a42adddb81a533e12301f0603551d230418301680146156ba7f17"
+    "8f39f02ed613d696f1e3640ab347d9301b06092b0601040183b20301040e0c0c"
+    "6c6561662d6e6f6e63726974300d06092a864886f70d01010b05000382010100"
+    "7edcff3b127ab87d2e81bf0c8b7c085c4a2b131cb35a3569003d538c34b1c76d"
+    "17ada384f4b6c74026756094971e5bdcb5c7fe9785fef505bfa7ea6ff9670639"
+    "b366824d18761cbc83e69a77a96c1891304aec0c27780c654d8132dcd523b2cd"
+    "0cf0c236563b301bdca4814574e06d77bd8f51c783bfc6a775200418ac823217"
+    "2a9417d088d6ef413af785648fd38a2326c9834ed259c5a2cad7c39f7739a41b"
+    "89b80456d76f96b50e73574f9d43ee23495b49ecde31f92b9be0307ab1021904"
+    "d70ad3b04e42a25c1bc3f941c13adb29a53be5d47b2c8a816934c74677dd49ee"
+    "1b250bd148711043c1b5e0f91294c6f2bef9eea9411d7bc280676b665134b299";
+
+static const char x509_t_pss_leaf[] =
+    "308203f9308202ada00302010202021004304106092a864886f70d01010a3034"
+    "a00f300d06096086480165030402010500a11c301a06092a864886f70d010108"
+    "300d06096086480165030402010500a203020120303f310b3009060355040613"
+    "02555331123010060355040a0c09583530392054657374311c301a0603550403"
+    "0c1352534120496e7465726d656469617465204341301e170d32363132313931"
+    "32333432345a170d3239303332333132333432345a303c310b30090603550406"
+    "1302555331123010060355040a0c095835303920546573743119301706035504"
+    "030c107073732e6578616d706c652e7465737430820122300d06092a864886f7"
+    "0d01010105000382010f003082010a0282010100dc7782a933edce11fb119f0a"
+    "80af861a66faff0bf996d3b990a49d81c28e43b1702e6543f03fc0a2e38ea66d"
+    "03aac9aa4fd4f61bd7dd66aa6630929b89c1e80c7cae7186c3b5688b1d681e0d"
+    "a9b63e98382732de2a1e78d3c50cd9e250486de655cdc07803a7ce5b6f1eede6"
+    "27700244ec4d6f097b9269fdf21f129f5e6d36b19161be1fd0a129aeebd52735"
+    "47a8713e8c5e587a30b26e1a3478580e969a492be3b54c30dea9da534a865243"
+    "e1b7475bd7d7bad60b77f7da8a67ce2d288cda291ed1ba6175c699a4af4e7e47"
+    "7de98d9278f1ba11fc7a95c62503554135b0094abf34dc1aee82065497b5ac38"
+    "c0a2a943a7773f144431cbfd8a09917e4cbac0df0203010001a3819930819630"
+    "0c0603551d130101ff04023000300e0603551d0f0101ff040403020780301306"
+    "03551d25040c300a06082b0601050507030130210603551d11041a3018821070"
+    "73732e6578616d706c652e746573748704c0000214301d0603551d0e04160414"
+    "636ac310ff3413a7e543553d95dba31883401559301f0603551d230418301680"
+    "146156ba7f178f39f02ed613d696f1e3640ab347d9304106092a864886f70d01"
+    "010a3034a00f300d06096086480165030402010500a11c301a06092a864886f7"
+    "0d010108300d06096086480165030402010500a20302012003820101001db506"
+    "302cb61dd34f52ba63c188968a405bb3ff99faa534704dc97875ab807569c69d"
+    "010c5d03ba9e7bd6a431c03fe2e6c45b03f1ddbd3201f7903a585192705ec39f"
+    "612b5224d56dc1f091258836a34fededb4310a990fc798c7b665320c03c9f508"
+    "91f5f3e98d0e1ce89cd015429777819ed8e81164d6ac1d722e7478bbe3c760d4"
+    "ab09203783b79564f2299e7645d1057afbc8d1faf22a5c73ecaf7e59eafb0055"
+    "f724a662cdf7fe2c289d46a8927b38daf50dd03978a24335aa7a31fcf02cc426"
+    "abbf2e8fbd8bc0e75edd21a8a705154ea42b4c04ba1ab6e1366d2066ba125e30"
+    "1abfc1393b45ee1caebe421e5f461b6aa9190025c3b21136a54720ac69";
+
+static const char x509_t_crit_leaf[] =
+    "308203a23082028aa00302010202021005300d06092a864886f70d01010b0500"
+    "303f310b300906035504061302555331123010060355040a0c09583530392054"
+    "657374311c301a06035504030c1352534120496e7465726d6564696174652043"
+    "41301e170d3236313231393132333432345a170d323930333233313233343234"
+    "5a303d310b300906035504061302555331123010060355040a0c095835303920"
+    "54657374311a301806035504030c11637269742e6578616d706c652e74657374"
+    "30820122300d06092a864886f70d01010105000382010f003082010a02820101"
+    "0094776addce0face962bb50e8e663094bbe275fc8f521ed3cc10dbfa380c3a0"
+    "e26ad8505324cbb1e01cec256693a975a56259c6a56f9b036d8991a84851b5d8"
+    "c48409bc857fcf6275165b5584cd5b027f65f6b59c65aada7f6af25ef044d1cc"
+    "c09c9ee374a1cde848611e67f588390fc2b135ee111f125c11c2674bbfaacc87"
+    "a7133fd0bbe323dbcbdb40328ebedd89e6c421e96f7977c9e9c36cb9b37c85bc"
+    "6e081ff5606d0249da9c3d1081eac33e9a5d4d76f3966283c6ea0c9d8f65e556"
+    "d062436336f86f5ea349e9201e2ffe0d441828bec1183c86f91c721d9e021545"
+    "aca8303493cebdaf730a52e730c201f6cc339041e65583277b973466f18004dd"
+    "df0203010001a381a93081a6300c0603551d130101ff04023000300e0603551d"
+    "0f0101ff04040302078030220603551d11041b30198211637269742e6578616d"
+    "706c652e746573748704c000021e301d0603551d0e0416041449ecb2cf1cba17"
+    "b49c2f7d47f1fa9ddc234a6257301f0603551d230418301680146156ba7f178f"
+    "39f02ed613d696f1e3640ab347d9302206092b0601040183b203020101ff0412"
+    "0c10637269746963616c2d756e6b6e6f776e300d06092a864886f70d01010b05"
+    "0003820101008852c8ba33dd92cd47f6e9d0461fcc31e8e1af0a9c694ff5aa55"
+    "b497bdfb8be6fbaa6d8b39c35fdb0204a92c4994f78e5919c303b1c81789c263"
+    "d436b07cf6200f10956b63b21859247508ce78f60c4bc53bf2ecb07df822633c"
+    "8873e70ca7874e00863290017ba5c32122a6400fbc5320d9b88b80a680ee1223"
+    "7b86e29de22d4d00b11fec58fbf45fcb3da462a4818e6e10f2eca496716a3472"
+    "74e8323f36779fad4b9ce1cfc06e16d9cdcacd34dc18ae64dc84e571960ed7c6"
+    "8b7a5afe830491505b0c11154e5f8c23f0ae012851a88dceef55c50bdc86d43a"
+    "8bc2ec9591f5f557f6e6044060daea5539564a55d3e1e2c6ae9d7021bccb8a55"
+    "cbd047a33b8b";
+
+static const char x509_t_ec256_ca[] =
+    "308201c73082016ea00302010202022001300a06082a8648ce3d040302303931"
+    "0b300906035504061302555331123010060355040a0c09583530392054657374"
+    "3116301406035504030c0d454332353620526f6f74204341301e170d32363132"
+    "31393132333432345a170d3336313231363132333432345a3039310b30090603"
+    "5504061302555331123010060355040a0c095835303920546573743116301406"
+    "035504030c0d454332353620526f6f742043413059301306072a8648ce3d0201"
+    "06082a8648ce3d03010703420004fca46c0df8f944a42d010c11e387f25530a2"
+    "ae1ef1e4d0bf14cdb7c4cc3ee7acc51d2a7921716ae3673c4d2c9264a3585caa"
+    "6fd54f2081f3a3a5df4ec6774b26a366306430120603551d130101ff04083006"
+    "0101ff020100300e0603551d0f0101ff040403020106301d0603551d0e041604"
+    "14d114bca29bd4bba806f4fd29b36f10c40a0e107d301f0603551d2304183016"
+    "8014d114bca29bd4bba806f4fd29b36f10c40a0e107d300a06082a8648ce3d04"
+    "0302034700304402201e3c063cce174c6f77a803408396ed8559a773a0255ecd"
+    "84e0ad1428c9f7d870022058b7870c0470d24002ccc752651a8ef3da79849870"
+    "c1f6edae9a3e0f905d350e";
+
+static const char x509_t_ec256_leaf[] =
+    "3082020d308201b3a00302010202022002300a06082a8648ce3d040302303931"
+    "0b300906035504061302555331123010060355040a0c09583530392054657374"
+    "3116301406035504030c0d454332353620526f6f74204341301e170d32363132"
+    "31393132333432345a170d3239303332333132333432345a303e310b30090603"
+    "5504061302555331123010060355040a0c09583530392054657374311b301906"
+    "035504030c1265633235362e6578616d706c652e746573743059301306072a86"
+    "48ce3d020106082a8648ce3d03010703420004cfc6270dc4cfddfdcd615266a1"
+    "6ebac1c5ccb9bea6c55fc0830e1f0ca91a75bf37f47586ecc4d241df80ab02c5"
+    "19af388a0cef24a826d6303e37a71075049f51a381a53081a2300c0603551d13"
+    "0101ff04023000300e0603551d0f0101ff040403020780301d0603551d250416"
+    "301406082b0601050507030106082b0601050507030230230603551d11041c30"
+    "1a821265633235362e6578616d706c652e746573748704c0000228301d060355"
+    "1d0e04160414a64ec6ad75ef750a1e1c0e5a7d215f7d84e17c98301f0603551d"
+    "23041830168014d114bca29bd4bba806f4fd29b36f10c40a0e107d300a06082a"
+    "8648ce3d0403020348003045022100fd1154f0710a7ae1427b99d2757e42eed4"
+    "03d07755818466360880045ba025d602207b1fd0b1fb8a1d24c6432f6e82e14d"
+    "c6c0259ee759e4fbe7b1173819e441e9cc";
+
+static const char x509_t_ec384_ca[] =
+    "308202053082018ba00302010202023001300a06082a8648ce3d040303303931"
+    "0b300906035504061302555331123010060355040a0c09583530392054657374"
+    "3116301406035504030c0d454333383420526f6f74204341301e170d32363132"
+    "31393132333432345a170d3336313231363132333432345a3039310b30090603"
+    "5504061302555331123010060355040a0c095835303920546573743116301406"
+    "035504030c0d454333383420526f6f742043413076301006072a8648ce3d0201"
+    "06052b81040022036200049ce0efafd7799eb4f7fe4caab5424d0cfac8f1274c"
+    "74f3bee7f201d91dfd776e71049c847374b8cf553e387bac47947e2d726e41a7"
+    "b563944039f6c8b913a46fb3f6c13a31a90650c5096f618d98bb139f659c072a"
+    "292c13e3afad2712d46bdda366306430120603551d130101ff040830060101ff"
+    "020100300e0603551d0f0101ff040403020106301d0603551d0e041604149171"
+    "34a2a6463c24b8be1875d87f7a66c2e2b32f301f0603551d2304183016801491"
+    "7134a2a6463c24b8be1875d87f7a66c2e2b32f300a06082a8648ce3d04030303"
+    "68003065023100bf58caf5265ba867a6736a70c5e3decae355e282d257db73bc"
+    "4d6c0db009c6d50ccb971127e6bc07d4798f2b29786dc7023040ae19cc97a15a"
+    "e48ff1a94b2d190cae4ecd1017ae59ab95d32efa0bb25385b9686ee5e459fb24"
+    "d98e0a4541297cf5c9";
+
+static const char x509_t_ec384_leaf[] =
+    "30820240308201c6a00302010202023002300a06082a8648ce3d040303303931"
+    "0b300906035504061302555331123010060355040a0c09583530392054657374"
+    "3116301406035504030c0d454333383420526f6f74204341301e170d32363132"
+    "31393132333432345a170d3239303332333132333432345a303e310b30090603"
+    "5504061302555331123010060355040a0c09583530392054657374311b301906"
+    "035504030c1265633338342e6578616d706c652e746573743076301006072a86"
+    "48ce3d020106052b8104002203620004d5d571e1985a066e006ac4aa1e844c6e"
+    "58707a355ae4af39384fd1602a85d8c6b9ad0387b4f77fe6a74994e8b01866d0"
+    "835e0afeff75993505d14faf72073a130a209bb0419542a0a58b79079a4a3fbb"
+    "770d2a536e8e871c3695c5f1baed1c23a3819b308198300c0603551d130101ff"
+    "04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06"
+    "082b0601050507030130230603551d11041c301a821265633338342e6578616d"
+    "706c652e746573748704c0000232301d0603551d0e04160414ceff000165358e"
+    "2f69ac99116e3b46385b218269301f0603551d23041830168014917134a2a646"
+    "3c24b8be1875d87f7a66c2e2b32f300a06082a8648ce3d040303036800306502"
+    "3100e9b8f21e586e9f2d48eaedc866da0bd7f68496e1fa04692ca7bb7a935a99"
+    "94a66246d08243142a30c62f7784cbf8fe22023032622f6d092b57a3eb72a77c"
+    "c3536525e0f5a55bde0fcf1192e167a2ce108ce4d141337ee8b8ea676712a52e"
+    "7094f4ea";
+
+static const char x509_t_ec384s512_leaf[] =
+    "30820241308201c8a00302010202023003300a06082a8648ce3d040304303931"
+    "0b300906035504061302555331123010060355040a0c09583530392054657374"
+    "3116301406035504030c0d454333383420526f6f74204341301e170d32363132"
+    "31393132333432345a170d3239303332333132333432345a3042310b30090603"
+    "5504061302555331123010060355040a0c09583530392054657374311f301d06"
+    "035504030c166563333834733531322e6578616d706c652e7465737430763010"
+    "06072a8648ce3d020106052b810400220362000471beaf903837cb43fb1e6259"
+    "03ff7ccae3ded8dce1aaee67635ccd027244bacb3eb9e84f8f26365c3d8c4730"
+    "74b365578cf555b947608932166471708125e04164a2189571a3c97785ec0e37"
+    "64e3ffd6d960c849146f6f05264d5e249d7b300ba38199308196300c0603551d"
+    "130101ff04023000300e0603551d0f0101ff04040302078030130603551d2504"
+    "0c300a06082b0601050507030130210603551d11041a30188216656333383473"
+    "3531322e6578616d706c652e74657374301d0603551d0e04160414ffde6ec50d"
+    "89125ef01a466613408d54ea8b3b67301f0603551d23041830168014917134a2"
+    "a6463c24b8be1875d87f7a66c2e2b32f300a06082a8648ce3d04030403670030"
+    "640230477446a43bef5a165cd89233bf229fd0e4783f460bcac49a37e409369d"
+    "2086a0d4a7829b6e69cd00a291f8b57edc784f02307f8129d9bc03043cd5cb26"
+    "a399792bec1c9ae014fc635866059d78c17689cc607c4ef47a968226e1dd8c0e"
+    "e96376ce2f";
+
+static const char x509_t_ec521_ca[] =
+    "30820271308201d2a00302010202024001300a06082a8648ce3d040304303d31"
+    "0b300906035504061302555331123010060355040a0c09583530392054657374"
+    "311a301806035504030c11454335323120556e737570706f72746564301e170d"
+    "3236313231393132333432345a170d3239303332333132333432345a303d310b"
+    "300906035504061302555331123010060355040a0c0958353039205465737431"
+    "1a301806035504030c11454335323120556e737570706f7274656430819b3010"
+    "06072a8648ce3d020106052b81040023038186000400b538ade821fee0ec7c8f"
+    "7fd3c99628995b026913fd3dc37c44ea37b4a074f1e45c0ac90c055819688c0a"
+    "19ed48cf616d2e2781a597099c1eb548f07e51fd703f5b007abf7996c2b236af"
+    "5567b6b7603b429459d03f2a36ab1bc3494a2db9a96746486402fe6c19aa96cc"
+    "b980a553a99d4b2ffd4128ce5f83d68e3b38c42f45246bbeb7a37f307d301d06"
+    "03551d0e041604146dd220a3dcf34a9bf220ceafb09b33d8a77a68c7301f0603"
+    "551d230418301680146dd220a3dcf34a9bf220ceafb09b33d8a77a68c7300c06"
+    "03551d130101ff04023000300e0603551d0f0101ff040403020780301d060355"
+    "1d1104163014821265633532312e6578616d706c652e74657374300a06082a86"
+    "48ce3d04030403818c0030818802420125d88fca0a8d9191cb7310d60ff15de1"
+    "bf86382ea69a406bef1ca7a1a72b6c12fb5d31cbefae390bae2807c0885c7311"
+    "fe8d9893b4afa648e0fe958234e821495b024201b2f090cc94720dbbfe0c9603"
+    "67b705be1b927f0746a4feee3144e49ed62cb5d679220547e7e5a82b91a54ab0"
+    "e3085b096261d0192630252ca851274d89196069d4";
+
+
+enum X509TestConst {
+    X509_T_DER_CAP = 1200,
+    X509_T_HEX_TMP = 64,
+    X509_T_TBS_OFF = 4,
+    X509_T_P256_POINT_OFF_EC256_LEAF = 210,
+};
+
+static int x509_t_nib(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static int x509_t_hex(u8 *out, int cap, const char *hex)
+{
+    int n = 0;
+    int i = 0;
+    int hi = 0;
+    int lo = 0;
+
+    if (out == 0 || hex == 0)
+        return -1;
+    while (hex[i] != 0) {
+        if (hex[i + 1] == 0 || n >= cap)
+            return -1;
+        hi = x509_t_nib(hex[i]);
+        lo = x509_t_nib(hex[i + 1]);
+        if (hi < 0 || lo < 0)
+            return -1;
+        out[n] = (u8)((hi << 4) | lo);
+        n++;
+        i += 2;
+    }
+    return n;
+}
+
+static int x509_t_eq_hex(u8[:] data, const char *hex)
+{
+    u8 tmp[X509_T_HEX_TMP] = { 0 };
+    int n = 0;
+
+    /* <=64 字节的切片要求精确相等；更大的切片（RSA n / EC 点）只比前缀。 */
+    if (data.data == 0 || data.len < 0 || data.len > X509_T_DER_CAP)
+        return 0;
+    n = x509_t_hex(tmp, X509_T_HEX_TMP, hex);
+    if (n < 0)
+        return 0;
+    if (data.len <= X509_T_HEX_TMP) {
+        if (n != data.len)
+            return 0;
+    } else {
+        if (n > data.len)
+            return 0;
+    }
+    if (n == 0)
+        return 1;
+    return memcmp(data.data, tmp, (size_t)n) == 0;
+}
+
+static int x509_t_parse_code(X509Cert *c, u8[:] der)
+{
+    int pcode = 0;
+
+    c->parse(der) catch e {
+        pcode = (int)e.id;
+        goto parse_done;
+    };
+parse_done:;
+    return pcode;
+}
+
+static int x509_t_spki_code(X509Spki *k, u8[:] der)
+{
+    int scode = 0;
+
+    k->parse(der) catch e {
+        scode = (int)e.id;
+        goto spki_done;
+    };
+spki_done:;
+    return scode;
+}
+
+static int x509_t_verify_code(X509Cert *c, X509Spki *k)
+{
+    int vcode = 0;
+
+    c->verify(k) catch e {
+        vcode = (int)e.id;
+        goto verify_done;
+    };
+verify_done:;
+    return vcode;
+}
+
+static int x509_t_issuer_code(X509Cert *c, X509Cert *issuer)
+{
+    int icode = 0;
+
+    c->verify_issuer(issuer) catch e {
+        icode = (int)e.id;
+        goto issuer_done;
+    };
+issuer_done:;
+    return icode;
+}
+
+test "x509：RSA 证书解析与链验签" {
+    u8 p1_root_b[X509_T_DER_CAP] = { 0 };
+    u8 p1_int_b[X509_T_DER_CAP] = { 0 };
+    u8 p1_leaf_b[X509_T_DER_CAP] = { 0 };
+    u8 p1_pss_b[X509_T_DER_CAP] = { 0 };
+    u8[:] p1_root_v = (u8[:]){ p1_root_b, 0 };
+    u8[:] p1_int_v = (u8[:]){ p1_int_b, 0 };
+    u8[:] p1_leaf_v = (u8[:]){ p1_leaf_b, 0 };
+    u8[:] p1_pss_v = (u8[:]){ p1_pss_b, 0 };
+    int p1_root_n = 0;
+    int p1_int_n = 0;
+    int p1_leaf_n = 0;
+    int p1_pss_n = 0;
+    X509Cert p1_root = { 0 };
+    X509Cert p1_int = { 0 };
+    X509Cert p1_leaf = { 0 };
+    X509Cert p1_pss = { 0 };
+    X509Spki p1_spki = { 0 };
+
+    p1_root_n = x509_t_hex(p1_root_b, X509_T_DER_CAP, x509_t_rsa_root);
+    p1_int_n = x509_t_hex(p1_int_b, X509_T_DER_CAP, x509_t_rsa_int);
+    p1_leaf_n = x509_t_hex(p1_leaf_b, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p1_pss_n = x509_t_hex(p1_pss_b, X509_T_DER_CAP, x509_t_pss_leaf);
+    if (p1_root_n != 883 || p1_int_n != 930 || p1_leaf_n != 992
+        || p1_pss_n != 1021)
+        return err(1, "RSA 夹具 DER 长度解码不对");
+    p1_root_v = (u8[:]){ p1_root_b, p1_root_n };
+    p1_int_v = (u8[:]){ p1_int_b, p1_int_n };
+    p1_leaf_v = (u8[:]){ p1_leaf_b, p1_leaf_n };
+    p1_pss_v = (u8[:]){ p1_pss_b, p1_pss_n };
+    if (x509_t_parse_code(&p1_root, p1_root_v) != 0)
+        return err(2, "RSA 根证书解析失败");
+    if (x509_t_parse_code(&p1_int, p1_int_v) != 0)
+        return err(3, "RSA 中间证书解析失败");
+    if (x509_t_parse_code(&p1_leaf, p1_leaf_v) != 0)
+        return err(4, "RSA 叶证书解析失败");
+    if (x509_t_parse_code(&p1_pss, p1_pss_v) != 0)
+        return err(5, "RSA-PSS 叶证书解析失败");
+
+    if (p1_root.tbs_raw.len != 603 || p1_root.tbs_raw.data != p1_root_b + 4
+        || p1_root.tlv.len != 883 || p1_root.tlv.data != p1_root_b)
+        return err(6, "根证书 tbs 原始切片必须是原 DER 子串");
+    if (p1_int.tbs_raw.len != 650 || p1_int.tbs_raw.data != p1_int_b + 4)
+        return err(7, "中间证书 tbs 原始切片不对");
+    if (p1_leaf.tbs_raw.len != 712 || p1_leaf.tbs_raw.data != p1_leaf_b + 4)
+        return err(8, "叶证书 tbs 原始切片不对");
+    if (p1_pss.tbs_raw.len != 689 || p1_pss.tbs_raw.data != p1_pss_b + 4)
+        return err(9, "PSS 叶证书 tbs 原始切片不对");
+
+    if (p1_root.version != 3 || p1_int.version != 3
+        || p1_leaf.version != 3 || p1_pss.version != 3)
+        return err(10, "版本号应为 v3");
+    if (!x509_t_eq_hex(p1_root.serial, "1001")
+        || !x509_t_eq_hex(p1_int.serial, "1002")
+        || !x509_t_eq_hex(p1_leaf.serial, "1003")
+        || !x509_t_eq_hex(p1_pss.serial, "1004"))
+        return err(11, "serialNumber 值不对");
+
+    if (p1_root.not_before != 1797683664 || p1_root.not_after != 2113043664)
+        return err(12, "根证书有效期 epoch 不对");
+    if (p1_int.not_before != 1797683664 || p1_int.not_after != 1955363664)
+        return err(13, "中间证书有效期 epoch 不对");
+    if (p1_leaf.not_before != 1797683664 || p1_leaf.not_after != 1868963664)
+        return err(14, "叶证书有效期 epoch 不对");
+    if (p1_pss.not_before != 1797683664 || p1_pss.not_after != 1868963664)
+        return err(15, "PSS 叶证书有效期 epoch 不对");
+
+    if (!p1_root.issuer_matches(&p1_root)
+        || !p1_int.issuer_matches(&p1_root)
+        || !p1_leaf.issuer_matches(&p1_int)
+        || !p1_pss.issuer_matches(&p1_int))
+        return err(16, "issuer/subject 原始 DN 相等性不对");
+    if (!x509_dn_equal(p1_leaf.issuer, p1_int.subject)
+        || x509_dn_equal(p1_leaf.issuer, p1_root.subject) != 0
+        || p1_leaf.issuer_matches(&p1_root) != 0)
+        return err(17, "x509_dn_equal / issuer_matches 负例不对");
+
+    if (p1_leaf.valid_at(1797683664) != 1
+        || p1_leaf.valid_at(1797683663) != 0
+        || p1_leaf.valid_at(1868963664) != 1
+        || p1_leaf.valid_at(1868963665) != 0)
+        return err(18, "valid_at 时间边界（含端点）不对");
+    if (p1_root.valid_at(1797683664) != 1
+        || p1_root.valid_at(2113043664) != 1
+        || p1_root.valid_at(2113043665) != 0)
+        return err(19, "根证书 valid_at 不对");
+
+    if (p1_root.spki.kind != X509_KEY_RSA
+        || p1_root.spki.raw.len != 294
+        || p1_root.spki.raw.data != p1_root_b + 178
+        || p1_root.spki.key_unused != 0)
+        return err(20, "根证书 SPKI 定位/密钥类型不对");
+    if (p1_root.spki.rsa_n.len != 257
+        || !x509_t_eq_hex(p1_root.spki.rsa_n, "00fb71cb199e08f7")
+        || p1_root.spki.rsa_n.data[7] != 0xf7
+        || p1_root.spki.rsa_n.data[249] != 0xa7
+        || p1_root.spki.rsa_n.data[250] != 0xaf
+        || p1_root.spki.rsa_n.data[256] != 0x13
+        || !x509_t_eq_hex(p1_root.spki.rsa_e, "010001"))
+        return err(21, "根证书 RSA n/e 切片不对");
+    if (p1_root.sig_alg.kind != X509_ALG_RSA_SHA256
+        || p1_root.sig_alg.hash != X509_HASH_SHA256
+        || p1_root.tbs_sig_alg.kind != X509_ALG_RSA_SHA256
+        || p1_root.sig_alg.has_params != 1
+        || p1_root.sig_alg.params_null != 1
+        || !x509_t_eq_hex(p1_root.sig_alg.oid, "2a864886f70d01010b")
+        || p1_root.sig.len != 256 || p1_root.sig_unused != 0)
+        return err(22, "根证书签名算法/签名切片不对");
+    if (p1_root.ext_count != 5 || p1_root.critical_mask != 6
+        || p1_root.unknown_critical != 0
+        || p1_root.unknown_noncritical != 1)
+        return err(23, "根证书扩展计数/critical 标记不对");
+    if (p1_root.bc_present != 1 || p1_root.bc_critical != 1
+        || p1_root.is_ca != 1 || p1_root.pathlen_present != 1
+        || p1_root.pathlen != 1)
+        return err(24, "根证书 basicConstraints 不对");
+    if (p1_root.ku_present != 1 || p1_root.ku_critical != 1
+        || p1_root.ku_mask != 96 || p1_root.ku_nbits != 7)
+        return err(25, "根证书 keyUsage 不对");
+    if (p1_root.ski_present != 1 || p1_root.ski_critical != 0
+        || !x509_t_eq_hex(p1_root.ski,
+                          "71830433fc91667e6d0f06dc14b0a9d13059c701")
+        || p1_root.aki_present != 1 || p1_root.aki_critical != 0
+        || p1_root.aki_keyid_present != 1
+        || !x509_t_eq_hex(p1_root.aki_keyid,
+                          "71830433fc91667e6d0f06dc14b0a9d13059c701"))
+        return err(26, "根证书 SKI/AKI 不对");
+    if (p1_root.san_present != 0 || p1_root.san_count != 0
+        || p1_root.eku_present != 0 || p1_root.nc_present != 0
+        || p1_root.nc_count != 0)
+        return err(27, "根证书缺 SAN/EKU/NC 应为空");
+    if (x509_t_verify_code(&p1_root, &p1_root.spki) != 0
+        || x509_t_issuer_code(&p1_root, &p1_root) != 0)
+        return err(28, "根证书自签验签失败");
+
+    if (p1_int.spki.kind != X509_KEY_RSA
+        || p1_int.spki.raw.len != 294
+        || p1_int.spki.raw.data != p1_int_b + 186
+        || p1_int.spki.rsa_n.len != 257
+        || !x509_t_eq_hex(p1_int.spki.rsa_n, "008daa5c3af49509")
+        || !x509_t_eq_hex(p1_int.spki.rsa_e, "010001"))
+        return err(29, "中间证书 SPKI n 不对");
+    if (p1_int.ext_count != 5 || p1_int.critical_mask != 70
+        || p1_int.unknown_critical != 0
+        || p1_int.unknown_noncritical != 0)
+        return err(30, "中间证书扩展计数/critical 不对");
+    if (p1_int.bc_present != 1 || p1_int.bc_critical != 1
+        || p1_int.is_ca != 1 || p1_int.pathlen_present != 1
+        || p1_int.pathlen != 0 || p1_int.ku_critical != 1
+        || p1_int.ku_mask != 96 || p1_int.ku_nbits != 7)
+        return err(31, "中间证书 BC/KU 不对");
+    if (!x509_t_eq_hex(p1_int.ski,
+                       "6156ba7f178f39f02ed613d696f1e3640ab347d9")
+        || !x509_t_eq_hex(p1_int.aki_keyid,
+                          "71830433fc91667e6d0f06dc14b0a9d13059c701"))
+        return err(32, "中间证书 SKI/AKI 不对");
+    if (p1_int.nc_present != 1 || p1_int.nc_critical != 1
+        || p1_int.nc_count != 3 || p1_int.san_present != 0
+        || p1_int.eku_present != 0
+        || p1_int.nc[0].excluded != 0 || p1_int.nc[0].tag != 2
+        || !x509_t_eq_hex(p1_int.nc[0].data, "2e6578616d706c652e74657374")
+        || p1_int.nc[1].excluded != 0 || p1_int.nc[1].tag != 7
+        || !x509_t_eq_hex(p1_int.nc[1].data, "c0000200ffffff00")
+        || p1_int.nc[2].excluded != 1 || p1_int.nc[2].tag != 2
+        || !x509_t_eq_hex(p1_int.nc[2].data,
+                          "2e6261642e6578616d706c652e74657374"))
+        return err(33, "中间证书 nameConstraints 条目不对");
+    if (x509_t_issuer_code(&p1_int, &p1_root) != 0)
+        return err(34, "中间证书由根证书验签失败");
+
+    if (p1_leaf.spki.kind != X509_KEY_RSA
+        || p1_leaf.spki.raw.data != p1_leaf_b + 191
+        || p1_leaf.spki.rsa_n.len != 257
+        || !x509_t_eq_hex(p1_leaf.spki.rsa_n, "00ca2391a235356b")
+        || p1_leaf.spki.rsa_n.data[256] != 0x47
+        || !x509_t_eq_hex(p1_leaf.spki.rsa_e, "010001"))
+        return err(35, "叶证书 SPKI n/e 不对");
+    if (p1_leaf.sig_alg.kind != X509_ALG_RSA_SHA256
+        || p1_leaf.sig.len != 256 || p1_leaf.sig_unused != 0)
+        return err(36, "叶证书签名算法/签名长度不对");
+    if (p1_leaf.ext_count != 7 || p1_leaf.critical_mask != 6
+        || p1_leaf.unknown_critical != 0
+        || p1_leaf.unknown_noncritical != 1)
+        return err(37, "叶证书扩展计数/critical 不对");
+    if (p1_leaf.bc_present != 1 || p1_leaf.bc_critical != 1
+        || p1_leaf.is_ca != 0 || p1_leaf.pathlen_present != 0
+        || p1_leaf.ku_present != 1 || p1_leaf.ku_critical != 1
+        || p1_leaf.ku_mask != 5 || p1_leaf.ku_nbits != 3
+        || p1_leaf.eku_present != 1 || p1_leaf.eku_critical != 0
+        || p1_leaf.eku_flags != 3 || p1_leaf.eku_unknown != 0)
+        return err(38, "叶证书 BC/KU/EKU 不对");
+    if (p1_leaf.san_present != 1 || p1_leaf.san_critical != 0
+        || p1_leaf.san_count != 4
+        || p1_leaf.san[0].tag != 2 || p1_leaf.san[0].constructed != 0
+        || !x509_t_eq_hex(p1_leaf.san[0].data,
+                          "7273612e6578616d706c652e74657374")
+        || p1_leaf.san[1].tag != 2
+        || !x509_t_eq_hex(p1_leaf.san[1].data,
+                          "616c742e6578616d706c652e74657374")
+        || p1_leaf.san[2].tag != 7 || p1_leaf.san[2].constructed != 0
+        || !x509_t_eq_hex(p1_leaf.san[2].data, "c000020a")
+        || p1_leaf.san[3].tag != 7
+        || !x509_t_eq_hex(p1_leaf.san[3].data,
+                          "20010db8000000000000000000000001"))
+        return err(39, "叶证书 SAN 条目不对");
+    if (!x509_t_eq_hex(p1_leaf.ski,
+                       "32aa5ec7a5c7d72af925155a42adddb81a533e12")
+        || p1_leaf.aki_keyid_present != 1
+        || !x509_t_eq_hex(p1_leaf.aki_keyid,
+                          "6156ba7f178f39f02ed613d696f1e3640ab347d9"))
+        return err(40, "叶证书 SKI/AKI 不对");
+    if (x509_t_issuer_code(&p1_leaf, &p1_int) != 0)
+        return err(41, "叶证书由中间证书验签失败");
+    if (x509_t_spki_code(&p1_spki, p1_int.spki.raw) != 0
+        || p1_spki.parsed != 1
+        || p1_spki.kind != X509_KEY_RSA
+        || p1_spki.rsa_n.len != 257
+        || p1_spki.rsa_e.len != 3
+        || !x509_t_eq_hex(p1_spki.rsa_n, "008daa5c3af49509")
+        || !x509_t_eq_hex(p1_spki.rsa_e, "010001")
+        || x509_t_verify_code(&p1_leaf, &p1_spki) != 0)
+        return err(42, "独立 SPKI parse + verify 失败");
+
+    if (p1_pss.spki.kind != X509_KEY_RSA
+        || p1_pss.spki.raw.len != 294
+        || p1_pss.spki.raw.data != p1_pss_b + 243
+        || p1_pss.spki.rsa_n.len != 257
+        || !x509_t_eq_hex(p1_pss.spki.rsa_n, "00dc7782a933edce")
+        || !x509_t_eq_hex(p1_pss.spki.rsa_e, "010001"))
+        return err(43, "PSS 叶证书 SPKI n/e 不对");
+    if (p1_pss.sig_alg.kind != X509_ALG_RSA_PSS_SHA256
+        || p1_pss.sig_alg.hash != X509_HASH_SHA256
+        || p1_pss.sig_alg.mgf_hash != X509_HASH_SHA256
+        || p1_pss.sig_alg.salt_len != 32
+        || p1_pss.sig_alg.trailer != 1
+        || p1_pss.sig_alg.has_params != 1
+        || p1_pss.sig_alg.params_null != 0
+        || p1_pss.tbs_sig_alg.kind != X509_ALG_RSA_PSS_SHA256
+        || p1_pss.tbs_sig_alg.salt_len != 32
+        || !x509_t_eq_hex(p1_pss.sig_alg.oid, "2a864886f70d01010a")
+        || p1_pss.sig.len != 256 || p1_pss.sig_unused != 0)
+        return err(44, "PSS 参数/签名算法/签名切片不对");
+    if (p1_pss.ext_count != 6 || p1_pss.critical_mask != 6
+        || p1_pss.unknown_critical != 0
+        || p1_pss.unknown_noncritical != 0)
+        return err(45, "PSS 叶证书扩展计数不对");
+    if (p1_pss.bc_present != 1 || p1_pss.bc_critical != 1
+        || p1_pss.is_ca != 0 || p1_pss.pathlen_present != 0
+        || p1_pss.ku_critical != 1 || p1_pss.ku_mask != 1
+        || p1_pss.ku_nbits != 1 || p1_pss.eku_present != 1
+        || p1_pss.eku_critical != 0 || p1_pss.eku_flags != 1)
+        return err(46, "PSS 叶证书 BC/KU/EKU 不对");
+    if (p1_pss.san_present != 1 || p1_pss.san_count != 2
+        || p1_pss.san[0].tag != 2
+        || !x509_t_eq_hex(p1_pss.san[0].data,
+                          "7073732e6578616d706c652e74657374")
+        || p1_pss.san[1].tag != 7
+        || !x509_t_eq_hex(p1_pss.san[1].data, "c0000214"))
+        return err(47, "PSS 叶证书 SAN 不对");
+    if (!x509_t_eq_hex(p1_pss.ski,
+                       "636ac310ff3413a7e543553d95dba31883401559")
+        || !x509_t_eq_hex(p1_pss.aki_keyid,
+                          "6156ba7f178f39f02ed613d696f1e3640ab347d9"))
+        return err(48, "PSS 叶证书 SKI/AKI 不对");
+    if (x509_t_issuer_code(&p1_pss, &p1_int) != 0)
+        return err(49, "PSS 叶证书由中间证书验签失败");
+}
+
+test "x509：ECDSA 曲线解析与验签" {
+    u8 p2_256ca_b[X509_T_DER_CAP] = { 0 };
+    u8 p2_256lf_b[X509_T_DER_CAP] = { 0 };
+    u8 p2_384ca_b[X509_T_DER_CAP] = { 0 };
+    u8 p2_384lf_b[X509_T_DER_CAP] = { 0 };
+    u8 p2_384s5_b[X509_T_DER_CAP] = { 0 };
+    u8[:] p2_256ca_v = (u8[:]){ p2_256ca_b, 0 };
+    u8[:] p2_256lf_v = (u8[:]){ p2_256lf_b, 0 };
+    u8[:] p2_384ca_v = (u8[:]){ p2_384ca_b, 0 };
+    u8[:] p2_384lf_v = (u8[:]){ p2_384lf_b, 0 };
+    u8[:] p2_384s5_v = (u8[:]){ p2_384s5_b, 0 };
+    int p2_256ca_n = 0;
+    int p2_256lf_n = 0;
+    int p2_384ca_n = 0;
+    int p2_384lf_n = 0;
+    int p2_384s5_n = 0;
+    X509Cert p2_256ca = { 0 };
+    X509Cert p2_256lf = { 0 };
+    X509Cert p2_384ca = { 0 };
+    X509Cert p2_384lf = { 0 };
+    X509Cert p2_384s5 = { 0 };
+    X509Spki p2_spki = { 0 };
+
+    p2_256ca_n = x509_t_hex(p2_256ca_b, X509_T_DER_CAP, x509_t_ec256_ca);
+    p2_256lf_n = x509_t_hex(p2_256lf_b, X509_T_DER_CAP, x509_t_ec256_leaf);
+    p2_384ca_n = x509_t_hex(p2_384ca_b, X509_T_DER_CAP, x509_t_ec384_ca);
+    p2_384lf_n = x509_t_hex(p2_384lf_b, X509_T_DER_CAP, x509_t_ec384_leaf);
+    p2_384s5_n = x509_t_hex(p2_384s5_b, X509_T_DER_CAP,
+                            x509_t_ec384s512_leaf);
+    if (p2_256ca_n != 459 || p2_256lf_n != 529 || p2_384ca_n != 521
+        || p2_384lf_n != 580 || p2_384s5_n != 581)
+        return err(50, "ECDSA 夹具 DER 长度解码不对");
+    p2_256ca_v = (u8[:]){ p2_256ca_b, p2_256ca_n };
+    p2_256lf_v = (u8[:]){ p2_256lf_b, p2_256lf_n };
+    p2_384ca_v = (u8[:]){ p2_384ca_b, p2_384ca_n };
+    p2_384lf_v = (u8[:]){ p2_384lf_b, p2_384lf_n };
+    p2_384s5_v = (u8[:]){ p2_384s5_b, p2_384s5_n };
+    if (x509_t_parse_code(&p2_256ca, p2_256ca_v) != 0)
+        return err(51, "P-256 CA 解析失败");
+    if (x509_t_parse_code(&p2_256lf, p2_256lf_v) != 0)
+        return err(52, "P-256 叶证书解析失败");
+    if (x509_t_parse_code(&p2_384ca, p2_384ca_v) != 0)
+        return err(53, "P-384 CA 解析失败");
+    if (x509_t_parse_code(&p2_384lf, p2_384lf_v) != 0)
+        return err(54, "P-384 叶证书解析失败");
+    if (x509_t_parse_code(&p2_384s5, p2_384s5_v) != 0)
+        return err(55, "P-384 SHA-512 叶证书解析失败");
+
+    if (p2_256ca.tbs_raw.len != 370 || p2_256ca.tbs_raw.data != p2_256ca_b + 4
+        || p2_256lf.tbs_raw.len != 439 || p2_256lf.tbs_raw.data != p2_256lf_b + 4
+        || p2_384ca.tbs_raw.len != 399 || p2_384ca.tbs_raw.data != p2_384ca_b + 4
+        || p2_384lf.tbs_raw.len != 458 || p2_384lf.tbs_raw.data != p2_384lf_b + 4
+        || p2_384s5.tbs_raw.len != 460 || p2_384s5.tbs_raw.data != p2_384s5_b + 4)
+        return err(56, "ECDSA 证书 tbs 原始切片不对");
+
+    if (p2_256ca.version != 3 || p2_256lf.version != 3
+        || p2_384ca.version != 3 || p2_384lf.version != 3
+        || p2_384s5.version != 3
+        || !x509_t_eq_hex(p2_256ca.serial, "2001")
+        || !x509_t_eq_hex(p2_256lf.serial, "2002")
+        || !x509_t_eq_hex(p2_384ca.serial, "3001")
+        || !x509_t_eq_hex(p2_384lf.serial, "3002")
+        || !x509_t_eq_hex(p2_384s5.serial, "3003"))
+        return err(57, "ECDSA 证书版本/serial 不对");
+    if (p2_256ca.not_before != 1797683664
+        || p2_256ca.not_after != 2113043664
+        || p2_256lf.not_before != 1797683664
+        || p2_256lf.not_after != 1868963664
+        || p2_384ca.not_after != 2113043664
+        || p2_384lf.not_after != 1868963664
+        || p2_384s5.not_after != 1868963664)
+        return err(58, "ECDSA 证书有效期 epoch 不对");
+    if (!p2_256ca.issuer_matches(&p2_256ca)
+        || !p2_256lf.issuer_matches(&p2_256ca)
+        || !p2_384ca.issuer_matches(&p2_384ca)
+        || !p2_384lf.issuer_matches(&p2_384ca)
+        || !p2_384s5.issuer_matches(&p2_384ca)
+        || p2_256lf.issuer_matches(&p2_384ca) != 0
+        || !x509_dn_equal(p2_384lf.issuer, p2_384ca.subject))
+        return err(59, "ECDSA issuer/subject DN 匹配不对");
+
+    if (p2_256ca.spki.kind != X509_KEY_EC
+        || p2_256ca.spki.curve != X509_CURVE_P256
+        || p2_256ca.spki.raw.len != 91
+        || p2_256ca.spki.raw.data != p2_256ca_b + 179
+        || p2_256ca.spki.ec_point.len != 65
+        || !x509_t_eq_hex(p2_256ca.spki.ec_point, "04fca46c0df8f944")
+        || p2_256ca.spki.ec_point.data[64] != 0x26
+        || !x509_t_eq_hex(p2_256ca.spki.curve_oid, "2a8648ce3d030107")
+        || p2_256ca.sig_alg.kind != X509_ALG_ECDSA_SHA256
+        || p2_256ca.sig_alg.hash != X509_HASH_SHA256
+        || p2_256ca.sig_alg.has_params != 0
+        || !x509_t_eq_hex(p2_256ca.sig_alg.oid, "2a8648ce3d040302")
+        || p2_256ca.sig.len != 70 || p2_256ca.sig_unused != 0)
+        return err(60, "P-256 CA SPKI/算法/签名不对");
+    if (p2_256ca.ext_count != 4 || p2_256ca.critical_mask != 6
+        || p2_256ca.unknown_critical != 0
+        || p2_256ca.unknown_noncritical != 0
+        || p2_256ca.bc_present != 1 || p2_256ca.bc_critical != 1
+        || p2_256ca.is_ca != 1 || p2_256ca.pathlen_present != 1
+        || p2_256ca.pathlen != 0
+        || p2_256ca.ku_critical != 1 || p2_256ca.ku_mask != 96
+        || p2_256ca.ku_nbits != 7
+        || !x509_t_eq_hex(p2_256ca.ski,
+                          "d114bca29bd4bba806f4fd29b36f10c40a0e107d")
+        || !x509_t_eq_hex(p2_256ca.aki_keyid,
+                          "d114bca29bd4bba806f4fd29b36f10c40a0e107d")
+        || p2_256ca.san_present != 0 || p2_256ca.san_count != 0
+        || p2_256ca.eku_present != 0 || p2_256ca.nc_present != 0)
+        return err(61, "P-256 CA 扩展字段不对");
+    if (x509_t_verify_code(&p2_256ca, &p2_256ca.spki) != 0
+        || x509_t_issuer_code(&p2_256ca, &p2_256ca) != 0)
+        return err(62, "P-256 CA 自签验签失败");
+
+    if (p2_256lf.spki.kind != X509_KEY_EC
+        || p2_256lf.spki.curve != X509_CURVE_P256
+        || p2_256lf.spki.raw.len != 91
+        || p2_256lf.spki.raw.data != p2_256lf_b + 184
+        || p2_256lf.spki.ec_point.len != 65
+        || !x509_t_eq_hex(p2_256lf.spki.ec_point, "04cfc6270dc4cfdd")
+        || p2_256lf.spki.ec_point.data[64] != 0x51
+        || p2_256lf.sig_alg.kind != X509_ALG_ECDSA_SHA256
+        || p2_256lf.sig_alg.hash != X509_HASH_SHA256
+        || p2_256lf.sig.len != 71 || p2_256lf.sig_unused != 0)
+        return err(63, "P-256 叶证书 SPKI/算法/签名不对");
+    if (p2_256lf.ext_count != 6 || p2_256lf.critical_mask != 6
+        || p2_256lf.bc_critical != 1 || p2_256lf.is_ca != 0
+        || p2_256lf.pathlen_present != 0
+        || p2_256lf.ku_critical != 1 || p2_256lf.ku_mask != 1
+        || p2_256lf.ku_nbits != 1 || p2_256lf.eku_present != 1
+        || p2_256lf.eku_critical != 0 || p2_256lf.eku_flags != 3
+        || p2_256lf.san_present != 1 || p2_256lf.san_count != 2
+        || p2_256lf.san[0].tag != 2
+        || !x509_t_eq_hex(p2_256lf.san[0].data,
+                          "65633235362e6578616d706c652e74657374")
+        || p2_256lf.san[1].tag != 7
+        || !x509_t_eq_hex(p2_256lf.san[1].data, "c0000228"))
+        return err(64, "P-256 叶证书扩展字段不对");
+    if (!x509_t_eq_hex(p2_256lf.ski,
+                       "a64ec6ad75ef750a1e1c0e5a7d215f7d84e17c98")
+        || !x509_t_eq_hex(p2_256lf.aki_keyid,
+                          "d114bca29bd4bba806f4fd29b36f10c40a0e107d")
+        || x509_t_issuer_code(&p2_256lf, &p2_256ca) != 0
+        || p2_256lf.valid_at(1797683664) != 1
+        || p2_256lf.valid_at(1868963664) != 1
+        || p2_256lf.valid_at(1868963665) != 0)
+        return err(65, "P-256 叶证书 SKI/AKI/验签/有效期不对");
+
+    if (p2_384ca.spki.kind != X509_KEY_EC
+        || p2_384ca.spki.curve != X509_CURVE_P384
+        || p2_384ca.spki.raw.len != 120
+        || p2_384ca.spki.raw.data != p2_384ca_b + 179
+        || p2_384ca.spki.ec_point.len != 97
+        || !x509_t_eq_hex(p2_384ca.spki.curve_oid, "2b81040022")
+        || !x509_t_eq_hex(p2_384ca.spki.ec_point, "049ce0efafd7799e")
+        || p2_384ca.spki.ec_point.data[96] != 0xdd
+        || p2_384ca.sig_alg.kind != X509_ALG_ECDSA_SHA384
+        || p2_384ca.sig_alg.hash != X509_HASH_SHA384
+        || p2_384ca.sig.len != 103 || p2_384ca.sig_unused != 0)
+        return err(66, "P-384 CA SPKI/算法/签名不对");
+    if (p2_384ca.ext_count != 4 || p2_384ca.critical_mask != 6
+        || p2_384ca.bc_critical != 1 || p2_384ca.is_ca != 1
+        || p2_384ca.pathlen_present != 1 || p2_384ca.pathlen != 0
+        || p2_384ca.ku_critical != 1 || p2_384ca.ku_mask != 96
+        || p2_384ca.ku_nbits != 7
+        || !x509_t_eq_hex(p2_384ca.ski,
+                          "917134a2a6463c24b8be1875d87f7a66c2e2b32f")
+        || !x509_t_eq_hex(p2_384ca.aki_keyid,
+                          "917134a2a6463c24b8be1875d87f7a66c2e2b32f")
+        || p2_384ca.san_present != 0 || p2_384ca.san_count != 0
+        || p2_384ca.eku_present != 0
+        || x509_t_verify_code(&p2_384ca, &p2_384ca.spki) != 0)
+        return err(67, "P-384 CA 扩展/验签不对");
+
+    if (p2_384lf.spki.kind != X509_KEY_EC
+        || p2_384lf.spki.curve != X509_CURVE_P384
+        || p2_384lf.spki.raw.data != p2_384lf_b + 184
+        || p2_384lf.spki.ec_point.len != 97
+        || !x509_t_eq_hex(p2_384lf.spki.ec_point, "04d5d571e1985a06")
+        || !x509_t_eq_hex(p2_384lf.spki.curve_oid, "2b81040022")
+        || p2_384lf.sig_alg.kind != X509_ALG_ECDSA_SHA384
+        || p2_384lf.sig_alg.hash != X509_HASH_SHA384
+        || p2_384lf.sig.len != 103 || p2_384lf.sig_unused != 0)
+        return err(68, "P-384 叶证书 SPKI/算法/签名不对");
+    if (p2_384lf.ext_count != 6 || p2_384lf.critical_mask != 6
+        || p2_384lf.bc_critical != 1 || p2_384lf.is_ca != 0
+        || p2_384lf.pathlen_present != 0
+        || p2_384lf.ku_critical != 1 || p2_384lf.ku_mask != 1
+        || p2_384lf.ku_nbits != 1 || p2_384lf.eku_present != 1
+        || p2_384lf.eku_flags != 1
+        || p2_384lf.san_present != 1 || p2_384lf.san_count != 2
+        || p2_384lf.san[0].tag != 2
+        || !x509_t_eq_hex(p2_384lf.san[0].data,
+                          "65633338342e6578616d706c652e74657374")
+        || p2_384lf.san[1].tag != 7
+        || !x509_t_eq_hex(p2_384lf.san[1].data, "c0000232")
+        || !x509_t_eq_hex(p2_384lf.ski,
+                          "ceff000165358e2f69ac99116e3b46385b218269")
+        || !x509_t_eq_hex(p2_384lf.aki_keyid,
+                          "917134a2a6463c24b8be1875d87f7a66c2e2b32f"))
+        return err(69, "P-384 叶证书扩展字段不对");
+    if (x509_t_issuer_code(&p2_384lf, &p2_384ca) != 0)
+        return err(70, "P-384 叶证书验签失败");
+
+    if (p2_384s5.spki.kind != X509_KEY_EC
+        || p2_384s5.spki.curve != X509_CURVE_P384
+        || p2_384s5.spki.raw.data != p2_384s5_b + 188
+        || p2_384s5.spki.ec_point.len != 97
+        || !x509_t_eq_hex(p2_384s5.spki.ec_point, "0471beaf903837cb")
+        || p2_384s5.sig_alg.kind != X509_ALG_ECDSA_SHA512
+        || p2_384s5.sig_alg.hash != X509_HASH_SHA512
+        || p2_384s5.sig.len != 102 || p2_384s5.sig_unused != 0)
+        return err(71, "P-384 SHA-512 SPKI/算法/签名不对");
+    if (p2_384s5.ext_count != 6 || p2_384s5.critical_mask != 6
+        || p2_384s5.bc_critical != 1 || p2_384s5.is_ca != 0
+        || p2_384s5.ku_critical != 1 || p2_384s5.ku_mask != 1
+        || p2_384s5.eku_flags != 1
+        || p2_384s5.san_present != 1 || p2_384s5.san_count != 1
+        || p2_384s5.san[0].tag != 2
+        || !x509_t_eq_hex(p2_384s5.san[0].data,
+                          "6563333834733531322e6578616d706c652e74657374")
+        || !x509_t_eq_hex(p2_384s5.ski,
+                          "ffde6ec50d89125ef01a466613408d54ea8b3b67")
+        || !x509_t_eq_hex(p2_384s5.aki_keyid,
+                          "917134a2a6463c24b8be1875d87f7a66c2e2b32f"))
+        return err(72, "P-384 SHA-512 扩展字段不对");
+    if (x509_t_issuer_code(&p2_384s5, &p2_384ca) != 0)
+        return err(73, "P-384 SHA-512 叶证书验签失败");
+
+    if (x509_t_spki_code(&p2_spki, p2_384ca.spki.raw) != 0
+        || p2_spki.parsed != 1
+        || p2_spki.kind != X509_KEY_EC
+        || p2_spki.curve != X509_CURVE_P384
+        || p2_spki.ec_point.len != 97
+        || !x509_t_eq_hex(p2_spki.ec_point, "049ce0efafd7799e")
+        || x509_t_verify_code(&p2_384lf, &p2_spki) != 0)
+        return err(74, "P-384 独立 SPKI parse + verify 失败");
+    if (p2_384lf.valid_at(1797683664) != 1
+        || p2_384lf.valid_at(1797683663) != 0
+        || p2_384lf.valid_at(1868963664) != 1
+        || p2_384lf.valid_at(1868963665) != 0)
+        return err(75, "P-384 叶证书 valid_at 边界不对");
+}
+
+test "x509：坏输入篡改与算法拒绝" {
+    u8 p3_root_b[X509_T_DER_CAP] = { 0 };
+    u8 p3_int_b[X509_T_DER_CAP] = { 0 };
+    u8 p3_leaf_b[X509_T_DER_CAP] = { 0 };
+    u8 p3_pss_b[X509_T_DER_CAP] = { 0 };
+    u8 p3_crit_b[X509_T_DER_CAP] = { 0 };
+    u8 p3_ec256_b[X509_T_DER_CAP] = { 0 };
+    u8 p3_ec384_b[X509_T_DER_CAP] = { 0 };
+    u8 p3_ec521_b[X509_T_DER_CAP] = { 0 };
+    u8 p3_mut[X509_T_DER_CAP] = { 0 };
+    u8[:] p3_root_v = (u8[:]){ p3_root_b, 0 };
+    u8[:] p3_int_v = (u8[:]){ p3_int_b, 0 };
+    u8[:] p3_leaf_v = (u8[:]){ p3_leaf_b, 0 };
+    u8[:] p3_pss_v = (u8[:]){ p3_pss_b, 0 };
+    u8[:] p3_crit_v = (u8[:]){ p3_crit_b, 0 };
+    u8[:] p3_ec256_v = (u8[:]){ p3_ec256_b, 0 };
+    u8[:] p3_ec384_v = (u8[:]){ p3_ec384_b, 0 };
+    u8[:] p3_ec521_v = (u8[:]){ p3_ec521_b, 0 };
+    u8[:] p3_mut_v = (u8[:]){ p3_mut, 0 };
+    u8[:] p3_null_v = (u8[:]){ (u8 *)0, 4 };
+    int p3_root_n = 0;
+    int p3_int_n = 0;
+    int p3_leaf_n = 0;
+    int p3_pss_n = 0;
+    int p3_crit_n = 0;
+    int p3_ec256_n = 0;
+    int p3_ec384_n = 0;
+    int p3_ec521_n = 0;
+    int p3_mlen = 0;
+    int p3_rc = 0;
+    X509Cert p3_root = { 0 };
+    X509Cert p3_int = { 0 };
+    X509Cert p3_leaf = { 0 };
+    X509Cert p3_pss = { 0 };
+    X509Cert p3_crit = { 0 };
+    X509Cert p3_ec256 = { 0 };
+    X509Cert p3_ec384 = { 0 };
+    X509Cert p3_ec521 = { 0 };
+    X509Cert p3_bad = { 0 };
+    X509Cert p3_keep = { 0 };
+    X509Cert p3_unp = { 0 };
+    X509Spki p3_spki = { 0 };
+    X509Spki p3_unk = { 0 };
+
+    p3_root_n = x509_t_hex(p3_root_b, X509_T_DER_CAP, x509_t_rsa_root);
+    p3_int_n = x509_t_hex(p3_int_b, X509_T_DER_CAP, x509_t_rsa_int);
+    p3_leaf_n = x509_t_hex(p3_leaf_b, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_pss_n = x509_t_hex(p3_pss_b, X509_T_DER_CAP, x509_t_pss_leaf);
+    p3_crit_n = x509_t_hex(p3_crit_b, X509_T_DER_CAP, x509_t_crit_leaf);
+    p3_ec256_n = x509_t_hex(p3_ec256_b, X509_T_DER_CAP, x509_t_ec256_leaf);
+    p3_ec384_n = x509_t_hex(p3_ec384_b, X509_T_DER_CAP, x509_t_ec384_ca);
+    p3_ec521_n = x509_t_hex(p3_ec521_b, X509_T_DER_CAP, x509_t_ec521_ca);
+    if (p3_root_n != 883 || p3_int_n != 930 || p3_leaf_n != 992
+        || p3_pss_n != 1021 || p3_crit_n != 934 || p3_ec256_n != 529
+        || p3_ec384_n != 521 || p3_ec521_n != 629)
+        return err(77, "负例夹具 DER 长度解码不对");
+    p3_root_v = (u8[:]){ p3_root_b, p3_root_n };
+    p3_int_v = (u8[:]){ p3_int_b, p3_int_n };
+    p3_leaf_v = (u8[:]){ p3_leaf_b, p3_leaf_n };
+    p3_pss_v = (u8[:]){ p3_pss_b, p3_pss_n };
+    p3_crit_v = (u8[:]){ p3_crit_b, p3_crit_n };
+    p3_ec256_v = (u8[:]){ p3_ec256_b, p3_ec256_n };
+    p3_ec384_v = (u8[:]){ p3_ec384_b, p3_ec384_n };
+    p3_ec521_v = (u8[:]){ p3_ec521_b, p3_ec521_n };
+    if (x509_t_parse_code(&p3_root, p3_root_v) != 0)
+        return err(78, "负例基线根证书解析失败");
+    if (x509_t_parse_code(&p3_int, p3_int_v) != 0)
+        return err(79, "负例基线中间证书解析失败");
+    if (x509_t_parse_code(&p3_leaf, p3_leaf_v) != 0)
+        return err(80, "负例基线叶证书解析失败");
+    if (x509_t_parse_code(&p3_pss, p3_pss_v) != 0)
+        return err(81, "负例基线 PSS 叶证书解析失败");
+    if (x509_t_parse_code(&p3_crit, p3_crit_v) != 0)
+        return err(82, "未知 critical 叶证书应能解析");
+    if (x509_t_parse_code(&p3_ec256, p3_ec256_v) != 0)
+        return err(83, "负例基线 P-256 叶证书解析失败");
+    if (x509_t_parse_code(&p3_ec384, p3_ec384_v) != 0)
+        return err(84, "负例基线 P-384 CA 解析失败");
+    if (x509_t_parse_code(&p3_ec521, p3_ec521_v) != 0)
+        return err(85, "P-521 证书结构应能解析");
+    if (x509_t_verify_code(&p3_leaf, &p3_int.spki) != 0)
+        return err(86, "负例基线叶证书验签失败");
+
+    if (p3_crit.unknown_critical != 1 || p3_crit.unknown_noncritical != 0
+        || p3_crit.ext_count != 6 || p3_crit.critical_mask != 6
+        || p3_crit.issuer_matches(&p3_int) != 1)
+        return err(87, "未知 critical 扩展标记不对");
+    if (x509_t_verify_code(&p3_crit, &p3_int.spki) != EXT_UNSUPP
+        || x509_t_issuer_code(&p3_crit, &p3_int) != EXT_UNSUPP)
+        return err(88, "含未知 critical 扩展的证书 verify 应报 EXT_UNSUPP");
+
+    if (p3_ec521.spki.kind != X509_KEY_EC
+        || p3_ec521.spki.curve != X509_CURVE_OTHER
+        || p3_ec521.spki.ec_point.len != 133
+        || p3_ec521.sig_alg.kind != X509_ALG_ECDSA_SHA512
+        || x509_t_verify_code(&p3_ec521, &p3_ec521.spki) != KEY_UNSUPP)
+        return err(89, "P-521 曲线应解析为 OTHER 且 verify 报 KEY_UNSUPP");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut_v = (u8[:]){ p3_mut, 0 };
+    p3_rc = x509_t_parse_code(&p3_bad, p3_mut_v);
+    if (p3_rc != DER || p3_bad.parsed != 0 || p3_bad.tbs_raw.len != 0)
+        return err(90, "空输入应报 DER 且不写半截状态");
+    p3_rc = x509_t_parse_code(&p3_bad, p3_null_v);
+    if (p3_rc != INVAL)
+        return err(91, "空指针非零长度应报 INVAL");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[0] = 0x31;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != DER)
+        return err(92, "坏顶层 tag 应报 DER");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen - 1 };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != DER)
+        return err(93, "截断 DER 应报 DER");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[3] = 0xd0;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != DER)
+        return err(94, "外层长度偏小/长度错应报 DER");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[p3_mlen] = 0x00;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen + 1 };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != DER)
+        return err(95, "顶层 SEQUENCE 后多余字节应报 DER");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[21] = 0x80;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != DER)
+        return err(96, "非法 OID 编码应报 DER");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[12] = 0x03;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != VERSION)
+        return err(97, "版本号 4 应报 VERSION");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[104] = 0x33;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != TIME)
+        return err(98, "月份 13 的坏时间应报 TIME");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[715] = 0x75;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != 0
+        || x509_t_verify_code(&p3_bad, &p3_int.spki) != VERIFY)
+        return err(99, "改 TBS 1 字节后 parse 应仍成功、verify 应失败 VERIFY");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[991] = (u8)(p3_mut[991] ^ 1);
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != 0
+        || x509_t_verify_code(&p3_bad, &p3_int.spki) != VERIFY)
+        return err(100, "改签名 1 字节后 parse 应仍成功、verify 应失败 VERIFY");
+
+    if (x509_t_verify_code(&p3_leaf, &p3_root.spki) != VERIFY
+        || x509_t_issuer_code(&p3_leaf, &p3_root) != VERIFY
+        || p3_leaf.issuer_matches(&p3_root) != 0)
+        return err(101, "用错 issuer 公钥/证书应失败 VERIFY");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[29] = 0x05;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != 0
+        || x509_t_verify_code(&p3_bad, &p3_int.spki) != ALG_MISMATCH)
+        return err(102, "tbs 与外部签名算法不一致应报 ALG_MISMATCH");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[29] = 0x05;
+    p3_mut[728] = 0x05;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != 0
+        || p3_bad.sig_alg.kind != X509_ALG_WEAK
+        || p3_bad.sig_alg.hash != X509_HASH_SHA1
+        || x509_t_verify_code(&p3_bad, &p3_int.spki) != WEAK_SIG)
+        return err(103, "SHA-1 签名算法应被拒绝 WEAK_SIG");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[29] = 0x04;
+    p3_mut[728] = 0x04;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != 0
+        || p3_bad.sig_alg.kind != X509_ALG_WEAK
+        || p3_bad.sig_alg.hash != X509_HASH_MD5
+        || x509_t_verify_code(&p3_bad, &p3_int.spki) != WEAK_SIG)
+        return err(104, "MD5 签名算法应被拒绝 WEAK_SIG");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[735] = 0x01;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != 0
+        || p3_bad.sig_unused != 1
+        || x509_t_verify_code(&p3_bad, &p3_int.spki) != SIG_BITS)
+        return err(105, "signatureValue unused!=0 应报 SIG_BITS");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut[29] = 0x0e;
+    p3_mut[728] = 0x0e;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != 0
+        || p3_bad.sig_alg.kind != X509_ALG_UNKNOWN
+        || x509_t_verify_code(&p3_bad, &p3_int.spki) != UNSUPP_SIG)
+        return err(106, "未知签名算法应报 UNSUPP_SIG");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_pss_leaf);
+    p3_mut[83] = 0x1f;
+    p3_mut[759] = 0x1f;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != 0
+        || p3_bad.sig_alg.salt_len != 31
+        || x509_t_verify_code(&p3_bad, &p3_int.spki) != VERIFY)
+        return err(107, "PSS saltLength 改成 31 后应验签失败 VERIFY");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_pss_leaf);
+    p3_mut[759] = 0x1f;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != 0
+        || x509_t_verify_code(&p3_bad, &p3_int.spki) != ALG_MISMATCH)
+        return err(108, "PSS 内外 saltLength 不一致应报 ALG_MISMATCH");
+
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_ec256_leaf);
+    p3_mut[X509_T_P256_POINT_OFF_EC256_LEAF] = 0x05;
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen };
+    if (x509_t_parse_code(&p3_bad, p3_mut_v) != SPKI)
+        return err(109, "EC 点首字节非法应报 SPKI");
+
+    if (x509_t_parse_code(&p3_keep, p3_leaf_v) != 0)
+        return err(110, "保留状态测试的基线解析失败");
+    p3_mlen = x509_t_hex(p3_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    p3_mut_v = (u8[:]){ p3_mut, p3_mlen - 1 };
+    if (x509_t_parse_code(&p3_keep, p3_mut_v) != DER
+        || p3_keep.parsed != 1 || p3_keep.tbs_raw.len != 712
+        || p3_keep.sig_alg.kind != X509_ALG_RSA_SHA256)
+        return err(111, "parse 失败不得破坏接收者原有状态");
+
+    p3_mut_v = (u8[:]){ p3_leaf.spki.raw.data, p3_leaf.spki.raw.len - 1 };
+    if (x509_t_spki_code(&p3_spki, p3_mut_v) != DER
+        || p3_spki.parsed != 0)
+        return err(112, "截断 SPKI 应报 DER 且不写半截状态");
+
+    if (x509_t_verify_code(&p3_unp, &p3_unk) != INVAL)
+        return err(113, "未 parse 的证书/公钥 verify 应报 INVAL");
+
+    if (x509_dn_equal(p3_root.issuer, p3_root.subject) != 1
+        || x509_dn_equal(p3_root.issuer, p3_leaf.subject) != 0)
+        return err(114, "x509_dn_equal 相等/不等判断不对");
+}
