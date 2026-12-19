@@ -26,6 +26,15 @@
  *         catch e { ...; return ...; };
  *     int n = rsa_hash_len(RSA_HASH_SHA256);   // 32；未知返回 0
  *
+ * 小栈工作区入口（同步栈受限路径）：
+ *     RsaWork work = { 0 };   // 由调用方持有/复用；可放长生命周期存储
+ *     pk.verify_pkcs1_v15_ws(&work, RSA_HASH_SHA256, msg_slice, sig_slice)
+ *         catch e { ...; };
+ *     pk.verify_pss_ws(&work, RSA_HASH_SHA256, 32, msg_slice, sig_slice)
+ *         catch e { ...; };
+ *   大数组全在 RsaWork 中，*_ws 自身只用小栈局部；work 为空报 INVAL。
+ *   同一 work 不可并发共享；旧 verify_* 在自身栈上声明一个 RsaWork 转调。
+ *
  * 返回值与错误（enum Error）：
  *     OK=0      保留，不用于成功返回（成功返回 1）
  *     INVAL=1   公钥未初始化、参数/切片非法、n/e 非法、签名长度不等于 k
@@ -41,7 +50,8 @@
  *     可为 0、hashLen 或任意满足 emLen >= hLen + saltLen + 2 的值。
  *   - 模数支持 1024/2048/3072/4096 以及任意奇数位长（含非 8 倍数位长，
  *     如 1025 位时 emLen = k - 1）；最大 4096 位（128 个 32 位 limb）。
- *   - 零 malloc、无静态可变状态、无全局状态、无模块循环；全部中间缓冲在栈上。
+ *   - 零 malloc、无静态可变状态、无全局状态、无模块循环；大数组在调用方提供的
+ *     RsaWork 工作区中，*_ws 入口只用小栈局部（旧入口在自身栈上放一个 RsaWork）。
  *   - 模幂使用模块私有 32 位 limb 的 Montgomery CIOS 乘法（u64 累加），
  *     不依赖 std.core.bignum 的 1024 位上限。验签输入为公开数据，
  *     不要求完整常数时间；摘要比较与填充扫描仍使用无提前退出的累积 XOR/OR。
@@ -103,6 +113,24 @@ struct RsaPub {
     int k;
     int ebits;
     int valid;
+};
+
+/*
+ * RSA 验签工作区：调用方提供并复用的固定大数组集合（约 4.2 KiB）。
+ * 承载 Montgomery 乘法/模幂/EM/MGF1 临时缓冲；每次 *_ws 调用都会在内部
+ * 清零其所需的数组，因此连续复用不依赖调用间残留内容。
+ * 不引用任何全局/静态可变状态；不可多线程并发共享同一实例。
+ */
+struct RsaWork {
+    u32 mont_t[RSA_MAX_LIMBS + 2];
+    u32 mp_acc[RSA_MAX_LIMBS];
+    u32 mp_xm[RSA_MAX_LIMBS];
+    u32 mp_one[RSA_MAX_LIMBS];
+    u32 num[RSA_MAX_LIMBS];
+    u8 em[RSA_MAX_BYTES];
+    u8 aux[RSA_MAX_BYTES];
+    u8 hbuf[RSA_PSS_ZERO_BYTES + RSA_MAX_HASH + RSA_MAX_BYTES];
+    u8 hcalc[RSA_MAX_HASH];
 };
 
 /* SHA-256 / SHA-384 / SHA-512 的 DigestInfo DER 前缀（19 字节，后接摘要）。 */
@@ -288,12 +316,13 @@ static void rsa_double_mod(u32 *a, const u32 *n, int L)
 
 /*
  * Montgomery 乘法（CIOS）：r = a*b*R^{-1} mod n，R = 2^(32L)。
- * 输入 a,b < n；输出 r < n。r 可与 a/b 别名（结果先写入局部 t，再拷贝）。
+ * 输入 a,b < n；输出 r < n。r 可与 a/b 别名（结果先写入 work->mont_t，再拷贝）。
+ * 临时数组由调用方工作区提供；每次调用先清零 mont_t。
  */
-static void rsa_mont_mul(u32 *r, const u32 *a, const u32 *b,
+static void rsa_mont_mul(RsaWork *w, u32 *r, const u32 *a, const u32 *b,
                          const u32 *n, int L, u32 n0inv)
 {
-    u32 t[RSA_MAX_LIMBS + 2] = { 0 };
+    u32 *t = 0;
     u64 c = 0ull;
     u64 s = 0ull;
     u32 bi = 0u;
@@ -301,7 +330,8 @@ static void rsa_mont_mul(u32 *r, const u32 *a, const u32 *b,
     int i = 0;
     int j = 0;
 
-    memset(t, 0, sizeof t);
+    t = w->mont_t;
+    memset(w->mont_t, 0, sizeof w->mont_t);
     for (i = 0; i < L; i++) {
         bi = b[i];
         c = 0ull;
@@ -336,28 +366,31 @@ static void rsa_mont_mul(u32 *r, const u32 *a, const u32 *b,
  * 模幂 out = base^e mod n，按指数从最高位到最低位二进制平方乘。
  * 使用 Montgomery 形式：acc = R mod n，xm = base*R mod n；
  * 结束时 acc * 1 * R^{-1} = base^e mod n。base < n。
+ * 中间数组在 work 中复用；out 可与 base 别名（仅在最后一次乘法写入前 L limb）。
  */
-static void rsa_modpow(RsaPub *self, const u32 *base, u32 *out)
+static void rsa_modpow(RsaPub *self, RsaWork *w, const u32 *base, u32 *out)
 {
-    u32 acc[RSA_MAX_LIMBS] = { 0 };
-    u32 xm[RSA_MAX_LIMBS] = { 0 };
-    u32 one[RSA_MAX_LIMBS] = { 0 };
+    u32 *acc = 0;
+    u32 *xm = 0;
+    u32 *one = 0;
     int L = self->limbs;
     int i = 0;
 
-    memset(acc, 0, sizeof acc);
-    memset(xm, 0, sizeof xm);
-    memset(one, 0, sizeof one);
-    memset(out, 0, (usize)RSA_MAX_LIMBS * sizeof(u32));
+    acc = w->mp_acc;
+    xm = w->mp_xm;
+    one = w->mp_one;
+    memset(w->mp_acc, 0, sizeof w->mp_acc);
+    memset(w->mp_xm, 0, sizeof w->mp_xm);
+    memset(w->mp_one, 0, sizeof w->mp_one);
     one[0] = 1u;
-    rsa_mont_mul(acc, one, self->r2, self->n, L, self->n0inv);
-    rsa_mont_mul(xm, base, self->r2, self->n, L, self->n0inv);
+    rsa_mont_mul(w, acc, one, self->r2, self->n, L, self->n0inv);
+    rsa_mont_mul(w, xm, base, self->r2, self->n, L, self->n0inv);
     for (i = self->ebits - 1; i >= 0; i--) {
-        rsa_mont_mul(acc, acc, acc, self->n, L, self->n0inv);
+        rsa_mont_mul(w, acc, acc, acc, self->n, L, self->n0inv);
         if (((self->e[i / RSA_LIMB_BITS] >> (i % RSA_LIMB_BITS)) & 1u) != 0u)
-            rsa_mont_mul(acc, acc, xm, self->n, L, self->n0inv);
+            rsa_mont_mul(w, acc, acc, xm, self->n, L, self->n0inv);
     }
-    rsa_mont_mul(out, acc, one, self->n, L, self->n0inv);
+    rsa_mont_mul(w, out, acc, one, self->n, L, self->n0inv);
 }
 
 static void rsa_hash(int hash, const u8 *p, int len, u8 *out)
@@ -492,13 +525,12 @@ int init(RsaPub *self, u8[:] n, u8[:] e)
     return 1;
 }
 
-/* RSASSA-PKCS1-v1_5 验签。成功返回 1，失败返回 Error。 */
-int verify_pkcs1_v15(RsaPub *self, int hash, u8[:] msg, u8[:] sig)
+/* RSASSA-PKCS1-v1_5 验签（工作区版本）。成功返回 1，失败返回 Error。 */
+int verify_pkcs1_v15_ws(RsaPub *self, RsaWork *work, int hash, u8[:] msg, u8[:] sig)
 {
-    u8 em[RSA_MAX_BYTES] = { 0 };
-    u8 t[RSA_DI_MAX_LEN] = { 0 };
-    u32 mlimbs[RSA_MAX_LIMBS] = { 0 };
-    u32 slimb[RSA_MAX_LIMBS] = { 0 };
+    u8 *em = 0;
+    u8 *t = 0;
+    u32 *num = 0;
     int L = 0;
     int k = 0;
     int tlen = 0;
@@ -507,6 +539,11 @@ int verify_pkcs1_v15(RsaPub *self, int hash, u8[:] msg, u8[:] sig)
     int dif = 0;
     int i = 0;
 
+    if (work == 0)
+        return err(std.encoding.rsa.INVAL, "工作区为空");
+    em = work->em;
+    t = work->aux;
+    num = work->num;
     if (self->valid == 0)
         return err(std.encoding.rsa.INVAL, "公钥未初始化");
     if (rsa_hash_len(hash) == 0)
@@ -527,13 +564,13 @@ int verify_pkcs1_v15(RsaPub *self, int hash, u8[:] msg, u8[:] sig)
     if (k < tlen + RSA_PKCS1_MIN_OVERHEAD)
         return err(std.encoding.rsa.RANGE, "模数过小，无法容纳 PKCS#1 v1.5 编码");
 
-    memset(slimb, 0, sizeof slimb);
-    rsa_from_bytes(slimb, L, sig.data, k);
-    if (!rsa_lt(slimb, self->n, L))
+    memset(work->num, 0, sizeof work->num);
+    rsa_from_bytes(num, L, sig.data, k);
+    if (!rsa_lt(num, self->n, L))
         return err(std.encoding.rsa.RANGE, "签名整数不小于模数");
-    rsa_modpow(self, slimb, mlimbs);
-    memset(em, 0, sizeof em);
-    rsa_to_bytes(em, mlimbs, k);
+    rsa_modpow(self, work, num, num);
+    memset(work->em, 0, sizeof work->em);
+    rsa_to_bytes(em, num, k);
 
     pslen = k - tlen - 3;
     padbad = 0;
@@ -556,17 +593,25 @@ int verify_pkcs1_v15(RsaPub *self, int hash, u8[:] msg, u8[:] sig)
     return 1;
 }
 
-/* RSASSA-PSS 验签（MGF1 哈希 = 摘要哈希）。salt_len 由调用方给出。 */
-int verify_pss(RsaPub *self, int hash, int salt_len, u8[:] msg, u8[:] sig)
+/* 兼容旧入口：在自身栈上声明一个 RsaWork 并转发到工作区版本。 */
+int verify_pkcs1_v15(RsaPub *self, int hash, u8[:] msg, u8[:] sig)
 {
-    u8 em[RSA_MAX_BYTES] = { 0 };
-    u8 dbmask[RSA_MAX_BYTES] = { 0 };
-    u8 db[RSA_MAX_BYTES] = { 0 };
-    u8 mhash[RSA_MAX_HASH] = { 0 };
-    u8 hcalc[RSA_MAX_HASH] = { 0 };
-    u8 hbuf[RSA_PSS_ZERO_BYTES + RSA_MAX_HASH + RSA_MAX_BYTES] = { 0 };
-    u32 mlimbs[RSA_MAX_LIMBS] = { 0 };
-    u32 slimb[RSA_MAX_LIMBS] = { 0 };
+    RsaWork w = { 0 };
+    int rv = 0;
+
+    rv = self->verify_pkcs1_v15_ws(&w, hash, msg, sig) catch e {
+        return err(e.id, e.msg);
+    };
+    return rv;
+}
+
+/* RSASSA-PSS 验签（工作区版本）。成功返回 1，失败返回 Error。 */
+int verify_pss_ws(RsaPub *self, RsaWork *work, int hash, int salt_len,
+                  u8[:] msg, u8[:] sig)
+{
+    u8 *em = 0;
+    u8 *au = 0;
+    u32 *num = 0;
     int L = 0;
     int k = 0;
     int hlen = 0;
@@ -579,6 +624,11 @@ int verify_pss(RsaPub *self, int hash, int salt_len, u8[:] msg, u8[:] sig)
     int topmask = 0;
     int i = 0;
 
+    if (work == 0)
+        return err(std.encoding.rsa.INVAL, "工作区为空");
+    em = work->em;
+    au = work->aux;
+    num = work->num;
     if (self->valid == 0)
         return err(std.encoding.rsa.INVAL, "公钥未初始化");
     hlen = rsa_hash_len(hash);
@@ -606,15 +656,15 @@ int verify_pss(RsaPub *self, int hash, int salt_len, u8[:] msg, u8[:] sig)
     if (emlen > k || emlen > RSA_MAX_BYTES)
         return err(std.encoding.rsa.RANGE, "PSS emLen 超出范围");
 
-    memset(slimb, 0, sizeof slimb);
-    rsa_from_bytes(slimb, L, sig.data, k);
-    if (!rsa_lt(slimb, self->n, L))
+    memset(work->num, 0, sizeof work->num);
+    rsa_from_bytes(num, L, sig.data, k);
+    if (!rsa_lt(num, self->n, L))
         return err(std.encoding.rsa.RANGE, "签名整数不小于模数");
-    rsa_modpow(self, slimb, mlimbs);
-    if (!rsa_fits_bytes(mlimbs, L, emlen))
+    rsa_modpow(self, work, num, num);
+    if (!rsa_fits_bytes(num, L, emlen))
         return err(std.encoding.rsa.RANGE, "PSS 编码超出 emLen");
-    memset(em, 0, sizeof em);
-    rsa_to_bytes(em, mlimbs, emlen);
+    memset(work->em, 0, sizeof work->em);
+    rsa_to_bytes(em, num, emlen);
 
     if (em[emlen - 1] != RSA_PSS_TRAILER)
         return err(std.encoding.rsa.PADDING, "PSS 尾部字节非法");
@@ -626,34 +676,45 @@ int verify_pss(RsaPub *self, int hash, int salt_len, u8[:] msg, u8[:] sig)
         if ((em[0] & topmask) != 0)
             return err(std.encoding.rsa.PADDING, "PSS maskedDB 前导位非零");
     }
-    rsa_mgf1(hash, em + db_len, hlen, dbmask, db_len);
+    rsa_mgf1(hash, em + db_len, hlen, au, db_len);
     for (i = 0; i < db_len; i++)
-        db[i] = (u8)(em[i] ^ dbmask[i]);
+        au[i] = (u8)(em[i] ^ au[i]);
     if (unused > 0)
-        db[0] = (u8)(db[0] & (0xffu >> unused));
+        au[0] = (u8)(au[0] & (0xffu >> unused));
 
     pslen = emlen - hlen - salt_len - 2;
     dif = 0;
     for (i = 0; i < pslen; i++)
-        dif |= (int)db[i];
-    if (db[pslen] != RSA_PSS_DB_SEP)
+        dif |= (int)au[i];
+    if (au[pslen] != RSA_PSS_DB_SEP)
         dif |= 1;
     if (dif != 0)
         return err(std.encoding.rsa.PADDING, "PSS 填充结构非法");
 
-    memset(hbuf, 0, RSA_PSS_ZERO_BYTES);
-    rsa_hash(hash, msg.data, msg.len, mhash);
-    memcpy(hbuf + RSA_PSS_ZERO_BYTES, mhash, hlen);
+    memset(work->hbuf, 0, RSA_PSS_ZERO_BYTES);
+    rsa_hash(hash, msg.data, msg.len, work->hbuf + RSA_PSS_ZERO_BYTES);
     if (salt_len > 0)
-        memcpy(hbuf + RSA_PSS_ZERO_BYTES + hlen, db + pslen + 1, salt_len);
-    rsa_hash(hash, hbuf, RSA_PSS_ZERO_BYTES + hlen + salt_len, hcalc);
+        memcpy(work->hbuf + RSA_PSS_ZERO_BYTES + hlen, au + pslen + 1, salt_len);
+    rsa_hash(hash, work->hbuf, RSA_PSS_ZERO_BYTES + hlen + salt_len, work->hcalc);
 
     dif = 0;
     for (i = 0; i < hlen; i++)
-        dif |= (int)(em[db_len + i] ^ hcalc[i]);
+        dif |= (int)(em[db_len + i] ^ work->hcalc[i]);
     if (dif != 0)
         return err(std.encoding.rsa.DIGEST, "PSS 摘要不匹配");
     return 1;
+}
+
+/* 兼容旧入口：在自身栈上声明一个 RsaWork 并转发到工作区版本。 */
+int verify_pss(RsaPub *self, int hash, int salt_len, u8[:] msg, u8[:] sig)
+{
+    RsaWork w = { 0 };
+    int rv = 0;
+
+    rv = self->verify_pss_ws(&w, hash, salt_len, msg, sig) catch e {
+        return err(e.id, e.msg);
+    };
+    return rv;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -973,6 +1034,54 @@ static int rsa_t_init_code(RsaPub *pk, u8[:] n_in, u8[:] e_in)
     };
     init_done:;
     return init_code;
+}
+
+static int rsa_t_v15_ws_ok(RsaPub *pk, RsaWork *work, int hash,
+                           u8[:] msg, u8[:] sig)
+{
+    int v15w_rc = 0;
+
+    v15w_rc = pk->verify_pkcs1_v15_ws(work, hash, msg, sig) catch e {
+        return 0;
+    };
+    return v15w_rc == 1 ? 1 : 0;
+}
+
+static int rsa_t_v15_ws_code(RsaPub *pk, RsaWork *work, int hash,
+                             u8[:] msg, u8[:] sig)
+{
+    int v15w_code = 0;
+
+    pk->verify_pkcs1_v15_ws(work, hash, msg, sig) catch e {
+        v15w_code = (int)e.id;
+        goto v15w_done;
+    };
+    v15w_done:;
+    return v15w_code;
+}
+
+static int rsa_t_pss_ws_ok(RsaPub *pk, RsaWork *work, int hash, int salt_len,
+                           u8[:] msg, u8[:] sig)
+{
+    int pssw_rc = 0;
+
+    pssw_rc = pk->verify_pss_ws(work, hash, salt_len, msg, sig) catch e {
+        return 0;
+    };
+    return pssw_rc == 1 ? 1 : 0;
+}
+
+static int rsa_t_pss_ws_code(RsaPub *pk, RsaWork *work, int hash, int salt_len,
+                             u8[:] msg, u8[:] sig)
+{
+    int pssw_code = 0;
+
+    pk->verify_pss_ws(work, hash, salt_len, msg, sig) catch e {
+        pssw_code = (int)e.id;
+        goto pssw_done;
+    };
+    pssw_done:;
+    return pssw_code;
 }
 
 test "rsa：PKCS#1 v1.5 正例" {
@@ -1330,4 +1439,301 @@ test "rsa：PSS 负例" {
     p4_sb[p4_sl - 1] = (u8)(p4_sb[p4_sl - 1] ^ 1);
     if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES, p4_msg1, p4_sig) == 0)
         return err(90, "PSS 篡改签名应被拒绝");
+}
+
+test "rsa：工作区 ws 正例与复用" {
+    char p5_m1[] = "rsa-std-verify-v1";
+    char p5_m2[] = "rsa-std-verify-4096";
+    u8 p5_zero = 0;
+    u8 p5_sb[RSA_MAX_BYTES] = { 0 };
+    RsaPub p5_k1 = { 0 };
+    RsaPub p5_k5 = { 0 };
+    RsaPub p5_k2 = { 0 };
+    RsaPub p5_k4 = { 0 };
+    RsaWork p5_w1 = { 0 };
+    RsaWork p5_w2 = { 0 };
+    u8[:] p5_msg1 = (u8[:]){ (u8 *)p5_m1, 0 };
+    u8[:] p5_msg2 = (u8[:]){ (u8 *)p5_m2, 0 };
+    u8[:] p5_empty = (u8[:]){ &p5_zero, 0 };
+    u8[:] p5_sig = (u8[:]){ p5_sb, 0 };
+    int p5_sl = 0;
+
+    p5_msg1 = (u8[:]){ (u8 *)p5_m1, (int)sizeof p5_m1 - 1 };
+    p5_msg2 = (u8[:]){ (u8 *)p5_m2, (int)sizeof p5_m2 - 1 };
+    if (!rsa_t_setup(&p5_k1, rsa_t_n1024, RSA_MAX_BYTES / 4 + 1))
+        return err(101, "1024 位 ws 公钥初始化失败");
+    if (!rsa_t_setup(&p5_k5, rsa_t_n1025, RSA_MAX_BYTES / 4 + 1))
+        return err(102, "1025 位 ws 公钥初始化失败");
+    if (!rsa_t_setup(&p5_k2, rsa_t_n2048, RSA_MAX_BYTES / 2 + 1))
+        return err(103, "2048 位 ws 公钥初始化失败");
+    if (!rsa_t_setup(&p5_k4, rsa_t_n4096, RSA_MAX_BYTES + 1))
+        return err(104, "4096 位 ws 公钥初始化失败");
+
+    /* 脏工作区：ws 入口必须自行覆盖/清零所用槽位，不依赖残留内容。 */
+    p5_w1.mont_t[0] = (u32)0xffffffffu;
+    p5_w1.mp_acc[3] = (u32)0x12345678u;
+    p5_w1.mp_xm[5] = 7;
+    p5_w1.mp_one[7] = 9;
+    p5_w1.num[0] = 1;
+    p5_w1.em[0] = 0xaa;
+    p5_w1.aux[1] = 0x55;
+    p5_w1.hbuf[0] = 0x77;
+    p5_w1.hcalc[0] = 0x99;
+    p5_w2.mont_t[2] = (u32)0xdeadbeefu;
+    p5_w2.mp_acc[0] = 1;
+    p5_w2.em[2] = 0x33;
+    p5_w2.hbuf[1] = 0x44;
+
+    /* PKCS#1 v1.5 SHA-256（1024 / 1025 / 2048）与空消息。 */
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s1024_v15_256);
+    if (p5_sl != RSA_MAX_BYTES / 4)
+        return err(105, "1024 位 v1.5 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_v15_ws_ok(&p5_k1, &p5_w1, RSA_HASH_SHA256, p5_msg1, p5_sig))
+        return err(106, "1024 位 v1.5 SHA-256 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s1025_v15_256);
+    if (p5_sl != RSA_MAX_BYTES / 4 + 1)
+        return err(107, "1025 位 v1.5 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_v15_ws_ok(&p5_k5, &p5_w1, RSA_HASH_SHA256, p5_msg1, p5_sig))
+        return err(108, "1025 位 v1.5 SHA-256 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_256);
+    if (p5_sl != RSA_MAX_BYTES / 2)
+        return err(109, "2048 位 v1.5 SHA-256 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_v15_ws_ok(&p5_k2, &p5_w1, RSA_HASH_SHA256, p5_msg1, p5_sig))
+        return err(110, "2048 位 v1.5 SHA-256 ws 验签失败");
+
+    /* 同一 work 失败后继续使用前，先交替复用另一个 work 与 SHA-384。 */
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_384);
+    if (p5_sl != RSA_MAX_BYTES / 2)
+        return err(111, "2048 位 v1.5 SHA-384 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_v15_ws_ok(&p5_k2, &p5_w2, RSA_HASH_SHA384, p5_msg1, p5_sig))
+        return err(112, "2048 位 v1.5 SHA-384 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_512);
+    if (p5_sl != RSA_MAX_BYTES / 2)
+        return err(113, "2048 位 v1.5 SHA-512 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_v15_ws_ok(&p5_k2, &p5_w1, RSA_HASH_SHA512, p5_msg1, p5_sig))
+        return err(114, "2048 位 v1.5 SHA-512 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s4096_v15_512);
+    if (p5_sl != RSA_MAX_BYTES)
+        return err(115, "4096 位 v1.5 SHA-512 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_v15_ws_ok(&p5_k4, &p5_w2, RSA_HASH_SHA512, p5_msg2, p5_sig))
+        return err(116, "4096 位 v1.5 SHA-512 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_256_e);
+    if (p5_sl != RSA_MAX_BYTES / 2)
+        return err(117, "2048 位空消息 v1.5 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_v15_ws_ok(&p5_k2, &p5_w1, RSA_HASH_SHA256, p5_empty, p5_sig))
+        return err(118, "2048 位空消息 v1.5 SHA-256 ws 验签失败");
+
+    /* PSS SHA-256/384（saltLen=hashLen）与增加 SHA-512/4096 覆盖。 */
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s1024_pss_256_32);
+    if (p5_sl != RSA_MAX_BYTES / 4)
+        return err(119, "1024 位 PSS ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_pss_ws_ok(&p5_k1, &p5_w1, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                         p5_msg1, p5_sig))
+        return err(120, "1024 位 PSS SHA-256 salt=32 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s1025_pss_256_32);
+    if (p5_sl != RSA_MAX_BYTES / 4 + 1)
+        return err(121, "1025 位 PSS ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_pss_ws_ok(&p5_k5, &p5_w1, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                         p5_msg1, p5_sig))
+        return err(122, "1025 位 PSS SHA-256 salt=32 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_256_32);
+    if (p5_sl != RSA_MAX_BYTES / 2)
+        return err(123, "2048 位 PSS SHA-256 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_pss_ws_ok(&p5_k2, &p5_w2, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                         p5_msg1, p5_sig))
+        return err(124, "2048 位 PSS SHA-256 salt=32 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_384_48);
+    if (p5_sl != RSA_MAX_BYTES / 2)
+        return err(125, "2048 位 PSS SHA-384 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_pss_ws_ok(&p5_k2, &p5_w1, RSA_HASH_SHA384, RSA_SHA384_BYTES,
+                         p5_msg1, p5_sig))
+        return err(126, "2048 位 PSS SHA-384 salt=48 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_512_64);
+    if (p5_sl != RSA_MAX_BYTES / 2)
+        return err(127, "2048 位 PSS SHA-512 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_pss_ws_ok(&p5_k2, &p5_w2, RSA_HASH_SHA512, RSA_SHA512_BYTES,
+                         p5_msg1, p5_sig))
+        return err(128, "2048 位 PSS SHA-512 salt=64 ws 验签失败");
+
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s4096_pss_384_48);
+    if (p5_sl != RSA_MAX_BYTES)
+        return err(129, "4096 位 PSS SHA-384 ws 签名夹具长度不对");
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_pss_ws_ok(&p5_k4, &p5_w1, RSA_HASH_SHA384, RSA_SHA384_BYTES,
+                         p5_msg2, p5_sig))
+        return err(130, "4096 位 PSS SHA-384 salt=48 ws 验签失败");
+
+    /* 同一 work 连续复用回 v1.5，仍在原工作区实例上成功。 */
+    p5_sl = rsa_t_hex(p5_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_256);
+    p5_sig = (u8[:]){ p5_sb, p5_sl };
+    if (!rsa_t_v15_ws_ok(&p5_k2, &p5_w1, RSA_HASH_SHA256, p5_msg1, p5_sig))
+        return err(131, "工作区 ws 连续复用 v1.5 验签失败");
+}
+
+test "rsa：工作区 ws 负例" {
+    char p6_m1[] = "rsa-std-verify-v1";
+    char p6_m2[] = "rsa-std-verify-v2";
+    u8 p6_nb[RSA_MAX_BYTES + 2] = { 0 };
+    u8 p6_sb[RSA_MAX_BYTES + 1] = { 0 };
+    u8 p6_zero_sig[RSA_MAX_BYTES] = { 0 };
+    RsaPub p6_k1 = { 0 };
+    RsaPub p6_k2 = { 0 };
+    RsaPub p6_k4 = { 0 };
+    RsaWork p6_w = { 0 };
+    RsaWork *p6_nw = 0;
+    u8[:] p6_msg1 = (u8[:]){ (u8 *)p6_m1, 0 };
+    u8[:] p6_msg2 = (u8[:]){ (u8 *)p6_m2, 0 };
+    u8[:] p6_sig = (u8[:]){ p6_sb, 0 };
+    u8[:] p6_trunc = (u8[:]){ p6_sb, 0 };
+    u8[:] p6_long = (u8[:]){ p6_sb, 0 };
+    u8[:] p6_nbytes = (u8[:]){ p6_nb + 1, 0 };
+    u8[:] p6_szero = (u8[:]){ p6_zero_sig, 0 };
+    int p6_nl = 0;
+    int p6_sl = 0;
+
+    p6_msg1 = (u8[:]){ (u8 *)p6_m1, (int)sizeof p6_m1 - 1 };
+    p6_msg2 = (u8[:]){ (u8 *)p6_m2, (int)sizeof p6_m2 - 1 };
+    if (!rsa_t_setup(&p6_k1, rsa_t_n1024, RSA_MAX_BYTES / 4 + 1))
+        return err(141, "1024 位 ws 负例公钥初始化失败");
+    if (!rsa_t_setup(&p6_k2, rsa_t_n2048, RSA_MAX_BYTES / 2 + 1))
+        return err(142, "2048 位 ws 负例公钥初始化失败");
+    if (!rsa_t_setup(&p6_k4, rsa_t_n4096, RSA_MAX_BYTES + 1))
+        return err(143, "4096 位 ws 负例公钥初始化失败");
+    p6_nl = rsa_t_hex(p6_nb, RSA_MAX_BYTES + 2, rsa_t_n2048);
+    if (p6_nl != RSA_MAX_BYTES / 2 + 1)
+        return err(144, "2048 位模数夹具长度不对");
+    p6_nbytes = (u8[:]){ p6_nb + 1, p6_nl - 1 };
+
+    p6_sl = rsa_t_hex(p6_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_256);
+    if (p6_sl != RSA_MAX_BYTES / 2)
+        return err(145, "2048 位 v1.5 ws 负例夹具长度不对");
+    p6_sig = (u8[:]){ p6_sb, p6_sl };
+    p6_trunc = (u8[:]){ p6_sb, p6_sl - 1 };
+    p6_long = (u8[:]){ p6_sb, p6_sl + 1 };
+
+    if (rsa_t_v15_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, p6_msg2, p6_sig)
+        != std.encoding.rsa.DIGEST)
+        return err(146, "ws v1.5 篡改消息应报 DIGEST");
+    if (rsa_t_v15_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA384, p6_msg1, p6_sig)
+        == 0)
+        return err(147, "ws v1.5 错误哈希算法应被拒绝");
+    if (rsa_t_v15_ws_code(&p6_k2, &p6_w, 99, p6_msg1, p6_sig)
+        != std.encoding.rsa.UNSUPP)
+        return err(148, "ws v1.5 未知哈希编号应报 UNSUPP");
+    if (rsa_t_v15_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, p6_msg1, p6_trunc)
+        != std.encoding.rsa.INVAL)
+        return err(149, "ws v1.5 截断签名应报 INVAL");
+    if (rsa_t_v15_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, p6_msg1, p6_long)
+        != std.encoding.rsa.INVAL)
+        return err(150, "ws v1.5 超长签名应报 INVAL");
+    if (rsa_t_v15_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, p6_msg1, p6_nbytes)
+        != std.encoding.rsa.RANGE)
+        return err(151, "ws v1.5 sig == n 应报 RANGE");
+    if (rsa_t_v15_ws_code(&p6_k1, &p6_w, RSA_HASH_SHA256, p6_msg1, p6_sig)
+        != std.encoding.rsa.INVAL)
+        return err(152, "ws v1.5 错误公钥（1024 位）应被拒绝");
+    if (rsa_t_v15_ws_code(&p6_k4, &p6_w, RSA_HASH_SHA256, p6_msg1, p6_sig)
+        != std.encoding.rsa.INVAL)
+        return err(153, "ws v1.5 错误公钥（4096 位）应被拒绝");
+    if (rsa_t_v15_ws_code(&p6_k2, p6_nw, RSA_HASH_SHA256, p6_msg1, p6_sig)
+        != std.encoding.rsa.INVAL)
+        return err(154, "ws v1.5 空工作区应报 INVAL");
+
+    p6_szero = (u8[:]){ p6_zero_sig, RSA_MAX_BYTES / 2 };
+    if (rsa_t_v15_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, p6_msg1, p6_szero)
+        != std.encoding.rsa.PADDING)
+        return err(155, "ws v1.5 s=0 应报 PADDING");
+    p6_zero_sig[RSA_MAX_BYTES / 2 - 1] = 1;
+    if (rsa_t_v15_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, p6_msg1, p6_szero)
+        != std.encoding.rsa.PADDING)
+        return err(156, "ws v1.5 s=1 应报 PADDING");
+
+    p6_sb[p6_sl - 1] = (u8)(p6_sb[p6_sl - 1] ^ 1);
+    if (rsa_t_v15_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, p6_msg1, p6_sig)
+        == 0)
+        return err(157, "ws v1.5 篡改签名应被拒绝");
+    p6_sb[p6_sl - 1] = (u8)(p6_sb[p6_sl - 1] ^ 1);
+    if (!rsa_t_v15_ws_ok(&p6_k2, &p6_w, RSA_HASH_SHA256, p6_msg1, p6_sig))
+        return err(158, "ws v1.5 负例失败后复用工作区正例失败");
+
+    p6_sl = rsa_t_hex(p6_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_256_32);
+    if (p6_sl != RSA_MAX_BYTES / 2)
+        return err(159, "2048 位 PSS ws 负例夹具长度不对");
+    p6_sig = (u8[:]){ p6_sb, p6_sl };
+    p6_trunc = (u8[:]){ p6_sb, p6_sl - 1 };
+    p6_long = (u8[:]){ p6_sb, p6_sl + 1 };
+
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg2, p6_sig) != std.encoding.rsa.DIGEST)
+        return err(160, "ws PSS 篡改消息应报 DIGEST");
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES / 2,
+                          p6_msg1, p6_sig) != std.encoding.rsa.PADDING)
+        return err(161, "ws PSS 错误 salt=16 应报 PADDING");
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, 99, RSA_SHA256_BYTES, p6_msg1, p6_sig)
+        != std.encoding.rsa.UNSUPP)
+        return err(162, "ws PSS 未知哈希编号应报 UNSUPP");
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg1, p6_trunc) != std.encoding.rsa.INVAL)
+        return err(163, "ws PSS 截断签名应报 INVAL");
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg1, p6_long) != std.encoding.rsa.INVAL)
+        return err(164, "ws PSS 超长签名应报 INVAL");
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg1, p6_nbytes) != std.encoding.rsa.RANGE)
+        return err(165, "ws PSS sig == n 应报 RANGE");
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, -1, p6_msg1, p6_sig)
+        != std.encoding.rsa.INVAL)
+        return err(166, "ws PSS 负 salt 应报 INVAL");
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_MAX_BYTES,
+                          p6_msg1, p6_sig) != std.encoding.rsa.RANGE)
+        return err(167, "ws PSS salt 超出容量应报 RANGE");
+    if (rsa_t_pss_ws_code(&p6_k1, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg1, p6_sig) != std.encoding.rsa.INVAL)
+        return err(168, "ws PSS 错误公钥（1024 位）应被拒绝");
+    if (rsa_t_pss_ws_code(&p6_k4, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg1, p6_sig) != std.encoding.rsa.INVAL)
+        return err(169, "ws PSS 错误公钥（4096 位）应被拒绝");
+    if (rsa_t_pss_ws_code(&p6_k2, p6_nw, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg1, p6_sig) != std.encoding.rsa.INVAL)
+        return err(170, "ws PSS 空工作区应报 INVAL");
+
+    p6_zero_sig[RSA_MAX_BYTES / 2 - 1] = 0;
+    p6_szero = (u8[:]){ p6_zero_sig, RSA_MAX_BYTES / 2 };
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg1, p6_szero) != std.encoding.rsa.PADDING)
+        return err(171, "ws PSS s=0 应报 PADDING");
+    p6_zero_sig[RSA_MAX_BYTES / 2 - 1] = 1;
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg1, p6_szero) != std.encoding.rsa.PADDING)
+        return err(172, "ws PSS s=1 应报 PADDING");
+
+    p6_sb[p6_sl - 1] = (u8)(p6_sb[p6_sl - 1] ^ 1);
+    if (rsa_t_pss_ws_code(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                          p6_msg1, p6_sig) == 0)
+        return err(173, "ws PSS 篡改签名应被拒绝");
+    p6_sb[p6_sl - 1] = (u8)(p6_sb[p6_sl - 1] ^ 1);
+    if (!rsa_t_pss_ws_ok(&p6_k2, &p6_w, RSA_HASH_SHA256, RSA_SHA256_BYTES,
+                         p6_msg1, p6_sig))
+        return err(174, "ws PSS 负例失败后复用工作区正例失败");
 }
