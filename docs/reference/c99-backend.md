@@ -238,8 +238,8 @@ abi 7 / c99 6 / errors 正常 40）加 3 个 `EXPECT-C99` 片段（4 行），�
 `-std=c99 -pedantic -Wall -Wextra -Werror -pthread`，正常路径发射通道要求无诊断输出；
 当前 **114 通过 / 0 失败**（实测 11–12 s）。口径注记：
 
-- `tests/c99/generic.c6` 的 `// OUTPUT 14` 是已知陈旧测试注释：C99 与 native 实测末行
-  都是 `7`；门禁不改语料，按 native 整段 stdout 对齐 + 实测末行 `7` 核对并单记 1 条；
+- `tests/c99/generic.c6` 的 `// OUTPUT 7` 已对齐实测/native 末行 `7`；该文件与其余
+  `tests/c99/*.c6` 统一走 `// OUTPUT` 子串匹配，并另做 native rc 与整段 stdout 逐字节对照；
 - `tests/errors/*.c6` 普通 `// EXPECT` 共 **321 条 / 40 文件**；其中 4 条被
   `// EXPECT-C99` 覆写并由门禁核对（3 片段/4 行），其余 **317 条 / 40 文件**属 native
   诊断文案口径，不在 C99 门禁逐条复核（输出里明账，不伪绿；`NATIVE-ONLY` 的

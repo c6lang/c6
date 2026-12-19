@@ -330,7 +330,7 @@ c6c_target(c99import ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
   COMMENT "c6c: c99import（public import 闭包：unknown type name 归零 + 残余 error 集不增不减）")
 
 # tests/ 全语料 C99 单文件门禁：tests/*.c6 51、c6ext 3、exit 4、abi 7、c99 6
-# （generic 的陈旧 OUTPUT 14 单独记账，不改语料）、errors 正常 40 + EXPECT-C99
+# （c99 组含 generic 的 native rc/stdout 逐字节对照）、errors 正常 40 + EXPECT-C99
 # 3 片段；严格 -std=c99 -pedantic -Wall -Wextra -Werror -pthread，发射/编译/运行
 # 全走 public --emit-c --single-c；普通 EXPECT 未覆盖账只打印不伪绿。c99c6 进
 # fast / check-all-c6c。
