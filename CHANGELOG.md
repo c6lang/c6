@@ -7,7 +7,28 @@
 
 ## 未发布
 
-（暂无）
+### 标准库第九十五批：RSA / ECDSA / X.509 / WebPKI
+
+- **`std/encoding/rsa.c6`**：RSA 公钥验签（PKCS#1 v1.5 与 RSASSA-PSS，SHA-256/384/512，
+  零分配）：`RsaPub.init`/`verify_pkcs1_v15`/`verify_pss` 与 workspace 版
+  `verify_pkcs1_v15_ws`/`verify_pss_ws`、`RsaWork` 复用、`rsa_hash_len`；模长 ≤4096 位，
+  只验签不签名。
+- **`std/encoding/ecdsa.c6`**：ECDSA 公钥验签（P-256/P-384，压缩/未压缩点，零分配）：
+  `EcdsaPub.init`/`init_xy`/`verify`、`EcdsaSig.decode_der`/`decode_rs`、`EcdsaWork`；
+  只验签，不做签名/ECDH。
+- **`std/encoding/x509.c6`**：X.509 v3 DER 解析与单级验签（零分配，区别于旧
+  `std.data.x509` 的字段读取）：`X509ParsedCert.parse`/`verify_ws`/`verify`/
+  `verify_issuer`/`verify_issuer_ws`/`issuer_matches`/`valid_at`、`x509_dn_equal`；
+  支持 RSA PKCS#1 v1.5/PSS 与 ECDSA，不做 PEM/链/CRL/OCSP。
+- **`std/encoding/webpki.c6`**：离线 WebPKI 证书链校验与 TLS 1.3 CertificateVerify
+  （零分配）：`webpki_work_init`、`webpki_verify_chain`（信任锚、SAN 主机名/IP、有效期、
+  EKU/KU、BasicConstraints/路径长度、NameConstraints、弱算法/关键扩展、环与深度上限）、
+  `webpki_verify_cv`/`webpki_verify_cv_der`（`CvScheme`：RSA-PSS 0x0804/0x0805/0x0806、
+  ECDSA P-256 0x0403 / P-384 0x0503）、`webpki_reason_text`、`webpki_dn_equal`；不做
+  CRL/OCSP/CT/证书库。
+- 集成示例 `examples/stdwebpki.c6`（`ctest --test-dir build -R '^std-webpki$'`，30 条检查）；
+  四个模块的 `deps` 行已登记进 `tests/regression.sh` 的 `stdtest`；`std/` 到 **405** 个
+  模块（encoding 59 / net 70）。
 
 ## 0.8.0 — 2026-12-18
 

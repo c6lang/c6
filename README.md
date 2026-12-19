@@ -556,7 +556,7 @@ std/os/                     操作系统：流、文件系统与目录树、路�
   std/os/lock.c6            std.os.lock            文件建议锁（fcntl）：lock_open、FileLock 的 acquire(exclusive, wait_ms)/try_acquire/release/is_held/close_file；wait_ms<0 阻塞、0 只试一次、>0 重试到超时，整文件锁按进程合并
   std/os/mmap.c6            std.os.mmap            文件/匿名映射：map_file(path, writable)（可写 MAP_SHARED、只读 MAP_PRIVATE，空文件是坏映射）、map_anon（清零）、Map 的 data/size/sync/read_at/write_at/unmap；read_at/write_at 带边界检查
 
-std/encoding/               编解码与压缩：Base32/Base64/Base85/十六进制/百分号、MD5/SHA-1/SHA-256/SHA-512、HKDF/PBKDF2、AES/ChaCha20/Poly1305、安全随机、DEFLATE/zlib/gzip/tar、位流、UUID、Punycode/IDNA、分帧、LZ4/RLE/Snappy、hexdump、DER/ASN.1、HOTP/TOTP、GIF 的 LZW、HPACK 头压缩
+std/encoding/               编解码与压缩：Base32/Base64/Base85/十六进制/百分号、MD5/SHA-1/SHA-256/SHA-512、HKDF/PBKDF2、AES/ChaCha20/Poly1305、安全随机、DEFLATE/zlib/gzip/tar、位流、UUID、Punycode/IDNA、分帧、LZ4/RLE/Snappy、hexdump、DER/ASN.1、HOTP/TOTP、GIF 的 LZW、HPACK 头压缩、RSA/ECDSA/X.509/WebPKI 验签
   std/encoding/base32.c6    std.encoding.base32    Base32（RFC 4648）：b32_encode/b32_decode/b32hex_encode/b32hex_decode、显式表与填充策略、b32_valid（跳过空白、接受省略填充与小写）
   std/encoding/base85.c6    std.encoding.base85    Ascii85（Adobe）与 Z85（ZeroMQ）：a85_encode/decode、a85_encoded_len/decoded_len/valid（`z` 简写、部分组、跳过空白、`~>` 终止），z85_encode/decode/valid（长度必须 4/5 的倍数、严格字母表）
   std/encoding/base58.c6    std.encoding.base58    Bitcoin Base58：b58_encode/b58_decode、b58_encoded_len（上界）/b58_valid（前导零写 1）
@@ -593,6 +593,10 @@ std/encoding/               编解码与压缩：Base32/Base64/Base85/十六进�
   std/encoding/hpack.c6     std.encoding.hpack     HPACK 头压缩（RFC 7541）：静态/动态表 + 前缀整数 + Huffman，编码端不插表、解码端按对端指令插；敏感头强制 never-indexed
   std/encoding/punycode.c6  std.encoding.punycode  Punycode（RFC 3492）+ IDNA：punycode_encode/decode、idna_encode/decode（xn--、Unicode 句点、63/255 字节上限）
   std/encoding/uuid.c6      std.encoding.uuid      UUID（RFC 9562/4122）：uuid_v4/Rand.v4_seeded、uuid_v7/uuid_v7_at/time_v7、v5 与四个预定义命名空间 uuid_ns_dns/uuid_ns_url/uuid_ns_oid/uuid_ns_x500、uuid_parse/format/format_simple/format_upper、version/variant/eq/uuid_nil/is_nil
+  std/encoding/rsa.c6       std.encoding.rsa       RSA 公钥验签（PKCS#1 v1.5 / RSASSA-PSS，SHA-256/384/512）：RsaPub.init/verify_pkcs1_v15/verify_pss（含 *_ws 工作区版）、RsaWork、rsa_hash_len；模长 ≤4096，只验签不签名
+  std/encoding/ecdsa.c6     std.encoding.ecdsa     ECDSA 验签（P-256/P-384）：EcdsaPub.init/init_xy/verify、EcdsaSig.decode_der/decode_rs、EcdsaWork；压缩/未压缩点，只验签不做签名/ECDH
+  std/encoding/x509.c6      std.encoding.x509      X.509 v3 DER 解析与单级验签：X509ParsedCert.parse/verify/verify_ws/verify_issuer/verify_issuer_ws/issuer_matches/valid_at、x509_dn_equal；与旧 std.data.x509 区分，不做 PEM/链/CRL/OCSP
+  std/encoding/webpki.c6    std.encoding.webpki    离线 WebPKI：webpki_verify_chain（信任锚、SAN/主机名、有效期、路径与 NameConstraints）、webpki_verify_cv/_der（TLS 1.3 CertificateVerify）、webpki_reason_text；不做吊销
 
 std/data/                   数据格式：JSON、CSV、INI、.properties/.env、TOML、XML、查询串/表单、Bencode、MessagePack、CBOR、PEM、X.509 证书、JWT
   std/data/csv.c6           std.data.csv           RFC 4180 CSV：零分配 CsvReader（引号/跨行/CRLF）+ csv_write_row
@@ -947,6 +951,7 @@ cmake --build build --target std-mgmt     # 编译并运行 examples/stdmgmt.c6�
 cmake --build build --target std-util     # 编译并运行 examples/stdutil.c6（第九十一批 CIDR/字节序/排序键/断词）
 ctest --test-dir build -R '^std-quic$'  # 编译并运行 examples/stdquic.c6（第九十四批 QUIC/HTTP/3 全栈）
 cmake --build build --target std-h2       # 编译并运行 examples/stdh2.c6（第九十二批 HPACK 与 h2c 客户端/服务端）
+ctest --test-dir build -R '^std-webpki$'  # 编译并运行 examples/stdwebpki.c6（第九十五批 RSA/ECDSA/X.509/WebPKI）
 # 覆盖面盘点（还缺什么、什么时候到头）：docs/stdlib-coverage.md
 cmake --build build --target bench-async  # 六语言异步基准：c6 / C / C++20 / Go / Rust / Uya 打一张对比表
 ```
