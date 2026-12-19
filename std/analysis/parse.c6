@@ -7232,6 +7232,13 @@ static AstExpr *ps_unary_inner(Parser *self)
         return ps_expr_fin(self, e, l, c, start);
     }
     if (ps_at(self, "@")) {
+        /* `@T(params) { ... }`：函数字面量返回类型本身就是托管指针。
+         * 先按字面量试解析，别让一元 `@` 把返回类型吃成裸 T（那样
+         * 函数返回 managed 指针会发成返回裸 T）。试不中会整段回滚。 */
+        AstExpr *fl = ps_try_fn_lit(self);
+
+        if (fl)
+            return fl;
         ps_adv(self);
         set_pos(&self->b, l, c);
         e = e_unary(&self->b, AST_OP_NONE, ps_unary(self));
