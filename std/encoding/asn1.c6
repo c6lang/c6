@@ -287,7 +287,9 @@ Str asn1_string(Asn1 *self, Asn1Tag *t)
 
 /* ---- 自测 ---- */
 
-static int hexval(int c)
+/* 带 asn1_ 前缀：import 是文本内联，多个 std 模块的自测里都有 static
+ * hexval/unhex（签名与实现各不相同）；不带前缀会在同 TU 被后定义顶掉。 */
+static int asn1_hexval(int c)
 {
     if (c >= '0' && c <= '9')
         return c - '0';
@@ -296,12 +298,12 @@ static int hexval(int c)
     return -1;
 }
 
-static int unhex(const char *s, u8 *dst, int cap)
+static int asn1_unhex(const char *s, u8 *dst, int cap)
 {
     int n = 0;
 
     while (s[0] && s[1] && n < cap) {
-        int hi = hexval(s[0]), lo = hexval(s[1]);
+        int hi = asn1_hexval(s[0]), lo = asn1_hexval(s[1]);
 
         if (hi < 0 || lo < 0)
             return -1;
@@ -320,20 +322,20 @@ test "基本类型：INTEGER / OID / BIT STRING / 时间" {
     i64 v = 0;
 
     /* INTEGER 5 */
-    n = unhex("020105", der, (int)sizeof der);
+    n = asn1_unhex("020105", der, (int)sizeof der);
     r = asn1(der, n);
     if (r.next(&t) != 1 || t.cls != ASN1_UNIVERSAL || t.tag != ASN1_INTEGER)
         return err(1, "INTEGER tag 不对");
     if (asn1_int(&r, &t, &v) != 0 || v != 5)
         return err(2, "INTEGER 5 解码不对");
     /* INTEGER -1（0xff） */
-    n = unhex("0201ff", der, (int)sizeof der);
+    n = asn1_unhex("0201ff", der, (int)sizeof der);
     r = asn1(der, n);
     r.next(&t);
     if (asn1_int(&r, &t, &v) != 0 || v != -1)
         return err(3, "INTEGER -1 解码不对");
     /* OID 1.2.840.113549.1.1.11（sha256WithRSAEncryption） */
-    n = unhex("06092a864886f70d01010b", der, (int)sizeof der);
+    n = asn1_unhex("06092a864886f70d01010b", der, (int)sizeof der);
     r = asn1(der, n);
     if (r.next(&t) != 1)
         return err(4, "OID tag 不对");
@@ -344,7 +346,7 @@ test "基本类型：INTEGER / OID / BIT STRING / 时间" {
             || strcmp(oid, "1.2.840.113549.1.1.11") != 0)
             return err(5, "OID 点分十进制不对");
         /* OID 2.5.4.3（CN） */
-        n = unhex("0603550403", der, (int)sizeof der);
+        n = asn1_unhex("0603550403", der, (int)sizeof der);
         r = asn1(der, n);
         r.next(&t);
         if (asn1_oid(&r, &t, oid, (int)sizeof oid) < 0
@@ -352,7 +354,7 @@ test "基本类型：INTEGER / OID / BIT STRING / 时间" {
             return err(6, "CN 的 OID 不对");
     }
     /* BIT STRING：unused=0 + 0xde 0xad */
-    n = unhex("030300dead", der, (int)sizeof der);
+    n = asn1_unhex("030300dead", der, (int)sizeof der);
     r = asn1(der, n);
     r.next(&t);
     {
@@ -364,7 +366,7 @@ test "基本类型：INTEGER / OID / BIT STRING / 时间" {
             return err(7, "BIT STRING 不对");
     }
     /* UTCTime 260101000000Z -> 2026-01-01 00:00:00 */
-    n = unhex("170d3236303130313030303030305a", der, (int)sizeof der);
+    n = asn1_unhex("170d3236303130313030303030305a", der, (int)sizeof der);
     r = asn1(der, n);
     r.next(&t);
     {
@@ -375,7 +377,7 @@ test "基本类型：INTEGER / OID / BIT STRING / 时间" {
             return err(8, "UTCTime 不对");
     }
     /* GeneralizedTime 20500101123045Z */
-    n = unhex("180f32303530303130313132333034355a", der, (int)sizeof der);
+    n = asn1_unhex("180f32303530303130313132333034355a", der, (int)sizeof der);
     r = asn1(der, n);
     r.next(&t);
     {
@@ -394,7 +396,7 @@ test "嵌套 SEQUENCE、长长度与坏结构" {
     int n = 0, count = 0;
 
     /* SEQUENCE { INTEGER 1, UTF8String "hi" }，长度用 0x81 长形式 */
-    n = unhex("3081070201010c026869", der, (int)sizeof der);
+    n = asn1_unhex("3081070201010c026869", der, (int)sizeof der);
     r = asn1(der, n);
     if (r.next(&t) != 1 || t.tag != ASN1_SEQUENCE || !t.constructed)
         return err(10, "外层 SEQUENCE 不对");
@@ -425,23 +427,23 @@ test "嵌套 SEQUENCE、长长度与坏结构" {
     /* 坏结构：长度越界、不定长、截断 */
     {
         u8 bad[16] = { 0 };
-        int m = unhex("3005 020101", bad, (int)sizeof bad);
+        int m = asn1_unhex("3005 020101", bad, (int)sizeof bad);
 
         if (asn1(bad, m).next(&t) != -1)
             return err(16, "长度越界应该 -1");
-        m = unhex("3080 020101", bad, (int)sizeof bad);
+        m = asn1_unhex("3080 020101", bad, (int)sizeof bad);
         if (asn1(bad, m).next(&t) != -1)
             return err(17, "不定长应该 -1");
-        m = unhex("02 05 01", bad, (int)sizeof bad);
+        m = asn1_unhex("02 05 01", bad, (int)sizeof bad);
         if (asn1(bad, m).next(&t) != -1)
             return err(18, "内容截断应该 -1");
-        m = unhex("02 85 0102030405", bad, (int)sizeof bad);
+        m = asn1_unhex("02 85 0102030405", bad, (int)sizeof bad);
         if (asn1(bad, m).next(&t) != -1)
             return err(19, "5 字节长度应该 -1");
     }
     /* peek 不前进 */
     {
-        int m = unhex("020105", der, (int)sizeof der);
+        int m = asn1_unhex("020105", der, (int)sizeof der);
         Asn1 pr = asn1(der, m);
         Asn1Tag p1 = { 0 }, p2 = { 0 };
 

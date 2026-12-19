@@ -288,7 +288,9 @@ X509Cert x509_parse(const void *der, int n)
 
 /* ---- 自测 ---- */
 
-static int hexval(int c)
+/* 带 x509_ 前缀：import 是文本内联，c6c 前端按短名合并同 TU 的 static；
+ * 多个 std 模块的自测都有 hexval/unhex，不带前缀会被后定义顶掉。 */
+static int x509_hexval(int c)
 {
     if (c >= '0' && c <= '9')
         return c - '0';
@@ -297,12 +299,12 @@ static int hexval(int c)
     return -1;
 }
 
-static int unhex(const char *s, u8 *dst, int cap)
+static int x509_unhex(const char *s, u8 *dst, int cap)
 {
     int n = 0;
 
     while (s[0] && s[1] && n < cap) {
-        int hi = hexval(s[0]), lo = hexval(s[1]);
+        int hi = x509_hexval(s[0]), lo = x509_hexval(s[1]);
 
         if (hi < 0 || lo < 0)
             return -1;
@@ -344,7 +346,7 @@ static const char *CERT_DER =
 
 test "自签证书的字段" {
     u8 der[1024] = { 0 };
-    int n = unhex(CERT_DER, der, (int)sizeof der);
+    int n = x509_unhex(CERT_DER, der, (int)sizeof der);
     X509Cert c = x509_parse(der, n);
 
     if (!c.valid)
@@ -379,7 +381,7 @@ test "自签证书的字段" {
 
 test "坏证书与边界" {
     u8 der[1024] = { 0 };
-    int n = unhex(CERT_DER, der, (int)sizeof der);
+    int n = x509_unhex(CERT_DER, der, (int)sizeof der);
 
     /* 截断 */
     if (x509_parse(der, n - 1).valid)
