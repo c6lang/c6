@@ -4,7 +4,9 @@
  *
  *     X509ParsedCert cert = { 0 };
  *     cert.parse((u8[:]){ der, n }) catch e { ...; return e.id; };
- *     if (cert.verify(&issuer_cert.spki) != 1) { ... }
+ *     X509Work work = { 0 };
+ *     cert.verify_ws(&issuer_cert.spki, &work) catch e { ...; };
+ *     旧入口 cert.verify(&issuer_cert.spki) 保持兼容（原路径，底层旧入口自带工作区）。
  *
  * 用途：给 TLS 网关 / WebPKI 模块提供不分配、无外部依赖的 X.509 解析与
  * RSA/ECDSA 单级验签。全部字段是原 DER 缓冲上的视图，解析不复制、不重编码；
@@ -75,7 +77,9 @@
  *     不做 RFC 5280 的大小写折叠/空白折叠规范化。
  *   - 不做 PEM 解码（调用方先用 std.encoding.base64 或 std.data.pem 解出 DER）。
  *   - 零 malloc、无静态可变全局、无模块环：只 import types/asn1/rsa/ecdsa/
- *     sha256/sha512；所有中间状态在栈上。
+ *     sha256/sha512；大数组在调用方 X509Work 工作区中，verify_ws /
+ *     verify_issuer_ws 只用小栈局部；旧 verify / verify_issuer 保持原路径
+ *     （底层 rsa/ecdsa 旧入口在自身栈上放工作区）。
  */
 
 #include <string.h>
@@ -405,6 +409,21 @@ struct X509ParsedCert {
     int nc_critical;
     int nc_count;
     X509NcSubtree nc[X509_MAX_NC];
+};
+
+/*
+ * X.509 单级验签组合工作区：合并 RSA/ECDSA 子工作区、公钥/签名临时结构与
+ * 摘要缓冲，供 verify_ws / verify_issuer_ws 使用（约 11 KiB）。
+ * 调用方持有并复用；每次调用都会重新 init/decode，不依赖上次残留内容。
+ * 无静态可变状态；不可多线程并发共享同一实例。
+ */
+struct X509Work {
+    RsaPub rsa_pub;
+    RsaWork rsa_work;
+    EcdsaPub ec_pub;
+    EcdsaSig ec_sig;
+    EcdsaWork ec_work;
+    u8 dig[X509_MAX_HASH];
 };
 
 /* ---------- 通用 DER 切片助手（全 static，内部用） ---------- */
@@ -1927,6 +1946,94 @@ static int!error x509_verify_ecdsa(X509ParsedCert *self, X509Spki *key)
     return 1;
 }
 
+static int!error x509_verify_rsa_ws(X509ParsedCert *self, X509Spki *key,
+                                    X509Work *work)
+{
+    RsaPub *pk = 0;
+    RsaWork *rw = 0;
+    int rh = 0;
+    int hash = self->sig_alg.hash;
+
+    if (work == 0)
+        return err(INVAL, "工作区为空");
+    pk = &work->rsa_pub;
+    rw = &work->rsa_work;
+    if (key->kind != X509_KEY_RSA)
+        return err(KEY_UNSUPP, "签名算法为 RSA，但提供者公钥不是 RSA");
+    rh = x509_rsa_hash_id(hash);
+    if (rh == 0)
+        return err(UNSUPP_SIG, "RSA 签名摘要算法不支持");
+    pk->init(key->rsa_n, key->rsa_e) catch e {
+        return err(KEY_BAD, f"RSA 公钥初始化失败（rsa 码 {e.id}）");
+    };
+    if (self->sig_alg.kind == X509_ALG_RSA_SHA256 ||
+        self->sig_alg.kind == X509_ALG_RSA_SHA384 ||
+        self->sig_alg.kind == X509_ALG_RSA_SHA512) {
+        pk->verify_pkcs1_v15_ws(rw, rh, self->tbs_raw, self->sig) catch e {
+            return err(VERIFY,
+                       f"RSA PKCS#1 v1.5 验签失败（rsa 码 {e.id}）");
+        };
+        return 1;
+    }
+    pk->verify_pss_ws(rw, rh, self->sig_alg.salt_len, self->tbs_raw,
+                      self->sig) catch e {
+        return err(VERIFY, f"RSA-PSS 验签失败（rsa 码 {e.id}）");
+    };
+    return 1;
+}
+
+static int!error x509_verify_ecdsa_ws(X509ParsedCert *self, X509Spki *key,
+                                      X509Work *work)
+{
+    EcdsaPub *ep = 0;
+    EcdsaSig *es = 0;
+    EcdsaWork *ew = 0;
+    u8 *dig = 0;
+    int ec_curve = 0;
+    int hlen = 0;
+    int hash = self->sig_alg.hash;
+
+    if (work == 0)
+        return err(INVAL, "工作区为空");
+    ep = &work->ec_pub;
+    es = &work->ec_sig;
+    ew = &work->ec_work;
+    dig = work->dig;
+    if (key->kind != X509_KEY_EC)
+        return err(KEY_UNSUPP, "签名算法为 ECDSA，但提供者公钥不是 EC");
+    if (key->curve == X509_CURVE_P256)
+        ec_curve = std.encoding.ecdsa.ECDSA_P256;
+    else if (key->curve == X509_CURVE_P384)
+        ec_curve = std.encoding.ecdsa.ECDSA_P384;
+    else
+        return err(KEY_UNSUPP, "仅支持 P-256 / P-384 曲线");
+    if (hash == X509_HASH_SHA256) {
+        std.encoding.sha256.sha256((const void *)self->tbs_raw.data,
+                                   (usize)self->tbs_raw.len, dig);
+        hlen = 32;
+    } else if (hash == X509_HASH_SHA384) {
+        std.encoding.sha512.sha384((const void *)self->tbs_raw.data,
+                                   (usize)self->tbs_raw.len, dig);
+        hlen = 48;
+    } else if (hash == X509_HASH_SHA512) {
+        std.encoding.sha512.sha512((const void *)self->tbs_raw.data,
+                                   (usize)self->tbs_raw.len, dig);
+        hlen = 64;
+    } else {
+        return err(UNSUPP_SIG, "ECDSA 签名摘要算法不支持");
+    }
+    ep->init_ws(ew, ec_curve, key->ec_point) catch e {
+        return err(KEY_BAD, f"ECDSA 公钥初始化失败（ecdsa 码 {e.id}）");
+    };
+    es->decode_der_ws(ew, ec_curve, self->sig) catch e {
+        return err(VERIFY, f"ECDSA 签名 DER 非法（ecdsa 码 {e.id}）");
+    };
+    ep->verify_ws(ew, es, (u8[:]){ dig, hlen }) catch e {
+        return err(VERIFY, f"ECDSA 验签失败（ecdsa 码 {e.id}）");
+    };
+    return 1;
+}
+
 int!error verify(X509ParsedCert *self, X509Spki *key)
 {
     if (self == 0 || key == 0)
@@ -1956,6 +2063,37 @@ int!error verify(X509ParsedCert *self, X509Spki *key)
     return (try x509_verify_rsa(self, key));
 }
 
+int!error verify_ws(X509ParsedCert *self, X509Spki *key, X509Work *work)
+{
+    if (self == 0 || key == 0)
+        return err(INVAL, "verify_ws 参数为空");
+    if (work == 0)
+        return err(INVAL, "工作区为空");
+    if (self->parsed == 0 || key->parsed == 0)
+        return err(INVAL, "证书或公钥尚未 parse");
+    if (self->sig_unused != 0)
+        return err(SIG_BITS, "signatureValue BIT STRING unused 非 0");
+    if (self->sig.data == 0 || self->sig.len <= 0)
+        return err(SIG_BITS, "signatureValue 长度为空");
+    if (self->tbs_raw.data == 0 || self->tbs_raw.len <= 0)
+        return err(INVAL, "tbsCertificate 原始切片为空");
+    if (self->unknown_critical > 0)
+        return err(EXT_UNSUPP, "证书含未识别的 critical 扩展");
+    if (!x509_alg_equal(&self->tbs_sig_alg, &self->sig_alg))
+        return err(ALG_MISMATCH,
+                   "tbs.signature 与外部 signatureAlgorithm 不一致");
+    if (self->sig_alg.kind == X509_ALG_WEAK)
+        return err(WEAK_SIG, "拒绝 MD5 / SHA-1 等弱签名算法");
+    if (self->sig_alg.kind == X509_ALG_UNKNOWN
+        || self->sig_alg.kind == X509_ALG_NONE)
+        return err(UNSUPP_SIG, "未知或未支持的签名算法");
+    if (self->sig_alg.kind == X509_ALG_ECDSA_SHA256
+        || self->sig_alg.kind == X509_ALG_ECDSA_SHA384
+        || self->sig_alg.kind == X509_ALG_ECDSA_SHA512)
+        return (try x509_verify_ecdsa_ws(self, key, work));
+    return (try x509_verify_rsa_ws(self, key, work));
+}
+
 int!error verify_issuer(X509ParsedCert *self, X509ParsedCert *issuer)
 {
     if (self == 0 || issuer == 0)
@@ -1963,6 +2101,17 @@ int!error verify_issuer(X509ParsedCert *self, X509ParsedCert *issuer)
     if (issuer->parsed == 0)
         return err(INVAL, "issuer 证书尚未 parse");
     return (try self->verify(&issuer->spki));
+}
+
+int!error verify_issuer_ws(X509ParsedCert *self, X509ParsedCert *issuer, X509Work *work)
+{
+    if (self == 0 || issuer == 0)
+        return err(INVAL, "verify_issuer_ws 参数为空");
+    if (work == 0)
+        return err(INVAL, "工作区为空");
+    if (issuer->parsed == 0)
+        return err(INVAL, "issuer 证书尚未 parse");
+    return (try self->verify_ws(&issuer->spki, work));
 }
 
 int valid_at(X509ParsedCert *self, i64 now_sec)
@@ -2377,6 +2526,30 @@ static int x509_t_issuer_code(X509ParsedCert *c, X509ParsedCert *issuer)
     };
 issuer_done:;
     return icode;
+}
+
+static int x509_t_verify_ws_code(X509ParsedCert *c, X509Spki *k, X509Work *w)
+{
+    int vwcode = 0;
+
+    c->verify_ws(k, w) catch e {
+        vwcode = (int)e.id;
+        goto verify_ws_done;
+    };
+verify_ws_done:;
+    return vwcode;
+}
+
+static int x509_t_issuer_ws_code(X509ParsedCert *c, X509ParsedCert *issuer, X509Work *w)
+{
+    int iwcode = 0;
+
+    c->verify_issuer_ws(issuer, w) catch e {
+        iwcode = (int)e.id;
+        goto issuer_ws_done;
+    };
+issuer_ws_done:;
+    return iwcode;
 }
 
 test "x509：RSA 证书解析与链验签" {
@@ -3144,4 +3317,270 @@ test "x509：坏输入篡改与算法拒绝" {
     if (x509_dn_equal(p3_root.issuer, p3_root.subject) != 1
         || x509_dn_equal(p3_root.issuer, p3_leaf.subject) != 0)
         return err(114, "x509_dn_equal 相等/不等判断不对");
+}
+
+test "x509：工作区 ws 正例与复用" {
+    u8 w1_root_b[X509_T_DER_CAP] = { 0 };
+    u8 w1_int_b[X509_T_DER_CAP] = { 0 };
+    u8 w1_leaf_b[X509_T_DER_CAP] = { 0 };
+    u8 w1_pss_b[X509_T_DER_CAP] = { 0 };
+    u8 w1_e256ca_b[X509_T_DER_CAP] = { 0 };
+    u8 w1_e256lf_b[X509_T_DER_CAP] = { 0 };
+    u8 w1_e384ca_b[X509_T_DER_CAP] = { 0 };
+    u8 w1_e384lf_b[X509_T_DER_CAP] = { 0 };
+    u8 w1_e384s5_b[X509_T_DER_CAP] = { 0 };
+    int w1_root_n = 0;
+    int w1_int_n = 0;
+    int w1_leaf_n = 0;
+    int w1_pss_n = 0;
+    int w1_e256ca_n = 0;
+    int w1_e256lf_n = 0;
+    int w1_e384ca_n = 0;
+    int w1_e384lf_n = 0;
+    int w1_e384s5_n = 0;
+    X509ParsedCert w1_root = { 0 };
+    X509ParsedCert w1_int = { 0 };
+    X509ParsedCert w1_leaf = { 0 };
+    X509ParsedCert w1_pss = { 0 };
+    X509ParsedCert w1_e256ca = { 0 };
+    X509ParsedCert w1_e256lf = { 0 };
+    X509ParsedCert w1_e384ca = { 0 };
+    X509ParsedCert w1_e384lf = { 0 };
+    X509ParsedCert w1_e384s5 = { 0 };
+    X509Spki w1_spki = { 0 };
+    X509Work w1_work = { 0 };
+
+    w1_root_n = x509_t_hex(w1_root_b, X509_T_DER_CAP, x509_t_rsa_root);
+    w1_int_n = x509_t_hex(w1_int_b, X509_T_DER_CAP, x509_t_rsa_int);
+    w1_leaf_n = x509_t_hex(w1_leaf_b, X509_T_DER_CAP, x509_t_rsa_leaf);
+    w1_pss_n = x509_t_hex(w1_pss_b, X509_T_DER_CAP, x509_t_pss_leaf);
+    w1_e256ca_n = x509_t_hex(w1_e256ca_b, X509_T_DER_CAP, x509_t_ec256_ca);
+    w1_e256lf_n = x509_t_hex(w1_e256lf_b, X509_T_DER_CAP, x509_t_ec256_leaf);
+    w1_e384ca_n = x509_t_hex(w1_e384ca_b, X509_T_DER_CAP, x509_t_ec384_ca);
+    w1_e384lf_n = x509_t_hex(w1_e384lf_b, X509_T_DER_CAP, x509_t_ec384_leaf);
+    w1_e384s5_n = x509_t_hex(w1_e384s5_b, X509_T_DER_CAP,
+                            x509_t_ec384s512_leaf);
+    if (w1_root_n != 883 || w1_int_n != 930 || w1_leaf_n != 992
+        || w1_pss_n != 1021 || w1_e256ca_n != 459 || w1_e256lf_n != 529
+        || w1_e384ca_n != 521 || w1_e384lf_n != 580 || w1_e384s5_n != 581)
+        return err(301, "ws 正例夹具 DER 长度不对");
+    if (x509_t_parse_code(&w1_root, (u8[:]){ w1_root_b, w1_root_n }) != 0)
+        return err(302, "ws 根证书解析失败");
+    if (x509_t_parse_code(&w1_int, (u8[:]){ w1_int_b, w1_int_n }) != 0)
+        return err(303, "ws 中间证书解析失败");
+    if (x509_t_parse_code(&w1_leaf, (u8[:]){ w1_leaf_b, w1_leaf_n }) != 0)
+        return err(304, "ws RSA 叶证书解析失败");
+    if (x509_t_parse_code(&w1_pss, (u8[:]){ w1_pss_b, w1_pss_n }) != 0)
+        return err(305, "ws PSS 叶证书解析失败");
+    if (x509_t_parse_code(&w1_e256ca, (u8[:]){ w1_e256ca_b, w1_e256ca_n }) != 0)
+        return err(306, "ws P-256 CA 解析失败");
+    if (x509_t_parse_code(&w1_e256lf, (u8[:]){ w1_e256lf_b, w1_e256lf_n }) != 0)
+        return err(307, "ws P-256 叶证书解析失败");
+    if (x509_t_parse_code(&w1_e384ca, (u8[:]){ w1_e384ca_b, w1_e384ca_n }) != 0)
+        return err(308, "ws P-384 CA 解析失败");
+    if (x509_t_parse_code(&w1_e384lf, (u8[:]){ w1_e384lf_b, w1_e384lf_n }) != 0)
+        return err(309, "ws P-384 叶证书解析失败");
+    if (x509_t_parse_code(&w1_e384s5, (u8[:]){ w1_e384s5_b, w1_e384s5_n }) != 0)
+        return err(310, "ws P-384 SHA-512 叶证书解析失败");
+
+    /* 脏工作区：各 ws 入口自行覆盖/清零所用槽位，不依赖先前内容。 */
+    w1_work.dig[0] = 0xff;
+    w1_work.rsa_work.mont_t[0] = (u32)0xffffffffu;
+    w1_work.rsa_work.em[0] = 0xaa;
+    w1_work.ec_work.mont_t[0] = (u32)0xdeadbeefu;
+    w1_work.ec_work.mod_t[1] = (u32)7;
+    w1_work.ec_pub.curve = 123;
+    w1_work.ec_sig.curve = 456;
+    w1_work.ec_pub.ready = 1;
+    w1_work.ec_sig.ready = 1;
+
+    if (x509_t_issuer_ws_code(&w1_leaf, &w1_int, &w1_work) != 0)
+        return err(311, "ws RSA PKCS#1 叶由中间验签失败");
+    if (x509_t_verify_ws_code(&w1_leaf, &w1_int.spki, &w1_work) != 0)
+        return err(312, "ws RSA PKCS#1 verify_ws 失败");
+    if (x509_t_issuer_ws_code(&w1_int, &w1_root, &w1_work) != 0)
+        return err(313, "ws RSA PKCS#1 中间由根验签失败");
+    if (x509_t_verify_ws_code(&w1_root, &w1_root.spki, &w1_work) != 0)
+        return err(314, "ws RSA PKCS#1 根自签失败");
+    if (x509_t_issuer_ws_code(&w1_pss, &w1_int, &w1_work) != 0)
+        return err(315, "ws RSA-PSS 叶由中间验签失败");
+    if (x509_t_verify_ws_code(&w1_e256lf, &w1_e256ca.spki, &w1_work) != 0)
+        return err(316, "ws P-256 叶 verify_ws 失败");
+    if (x509_t_issuer_ws_code(&w1_e256lf, &w1_e256ca, &w1_work) != 0)
+        return err(317, "ws P-256 叶由 CA 验签失败");
+    if (x509_t_issuer_ws_code(&w1_e256ca, &w1_e256ca, &w1_work) != 0)
+        return err(318, "ws P-256 CA 自签失败");
+    if (x509_t_issuer_ws_code(&w1_e384lf, &w1_e384ca, &w1_work) != 0)
+        return err(319, "ws P-384 叶由 CA 验签失败");
+    if (x509_t_issuer_ws_code(&w1_e384ca, &w1_e384ca, &w1_work) != 0)
+        return err(320, "ws P-384 CA 自签失败");
+    if (x509_t_issuer_ws_code(&w1_e384s5, &w1_e384ca, &w1_work) != 0)
+        return err(321, "ws P-384 SHA-512 叶由 CA 验签失败");
+    if (x509_t_spki_code(&w1_spki, w1_int.spki.raw) != 0
+        || w1_spki.parsed != 1)
+        return err(322, "ws 独立 SPKI parse 失败");
+    if (x509_t_verify_ws_code(&w1_leaf, &w1_spki, &w1_work) != 0)
+        return err(323, "ws 独立 SPKI verify_ws 失败");
+    if (x509_t_issuer_ws_code(&w1_leaf, &w1_int, &w1_work) != 0)
+        return err(324, "ws 复用后 RSA 叶验签失败");
+    if (x509_t_issuer_ws_code(&w1_pss, &w1_int, &w1_work) != 0)
+        return err(325, "ws 复用后 RSA-PSS 验签失败");
+    if (x509_t_issuer_ws_code(&w1_e384s5, &w1_e384ca, &w1_work) != 0)
+        return err(326, "ws 复用后 P-384 SHA-512 验签失败");
+}
+
+test "x509：工作区 ws 负例" {
+    u8 w2_root_b[X509_T_DER_CAP] = { 0 };
+    u8 w2_int_b[X509_T_DER_CAP] = { 0 };
+    u8 w2_leaf_b[X509_T_DER_CAP] = { 0 };
+    u8 w2_pss_b[X509_T_DER_CAP] = { 0 };
+    u8 w2_crit_b[X509_T_DER_CAP] = { 0 };
+    u8 w2_e256_b[X509_T_DER_CAP] = { 0 };
+    u8 w2_e384_b[X509_T_DER_CAP] = { 0 };
+    u8 w2_e521_b[X509_T_DER_CAP] = { 0 };
+    u8 w2_mut[X509_T_DER_CAP] = { 0 };
+    int w2_root_n = 0;
+    int w2_int_n = 0;
+    int w2_leaf_n = 0;
+    int w2_pss_n = 0;
+    int w2_crit_n = 0;
+    int w2_e256_n = 0;
+    int w2_e384_n = 0;
+    int w2_e521_n = 0;
+    int w2_mlen = 0;
+    X509ParsedCert w2_root = { 0 };
+    X509ParsedCert w2_int = { 0 };
+    X509ParsedCert w2_leaf = { 0 };
+    X509ParsedCert w2_pss = { 0 };
+    X509ParsedCert w2_crit = { 0 };
+    X509ParsedCert w2_e256 = { 0 };
+    X509ParsedCert w2_e384 = { 0 };
+    X509ParsedCert w2_e521 = { 0 };
+    X509ParsedCert w2_bad = { 0 };
+    X509ParsedCert w2_unp = { 0 };
+    X509ParsedCert *w2_nc = 0;
+    X509Spki w2_unk = { 0 };
+    X509Spki *w2_nk = 0;
+    X509Work w2_work = { 0 };
+    X509Work *w2_nw = 0;
+
+    w2_root_n = x509_t_hex(w2_root_b, X509_T_DER_CAP, x509_t_rsa_root);
+    w2_int_n = x509_t_hex(w2_int_b, X509_T_DER_CAP, x509_t_rsa_int);
+    w2_leaf_n = x509_t_hex(w2_leaf_b, X509_T_DER_CAP, x509_t_rsa_leaf);
+    w2_pss_n = x509_t_hex(w2_pss_b, X509_T_DER_CAP, x509_t_pss_leaf);
+    w2_crit_n = x509_t_hex(w2_crit_b, X509_T_DER_CAP, x509_t_crit_leaf);
+    w2_e256_n = x509_t_hex(w2_e256_b, X509_T_DER_CAP, x509_t_ec256_leaf);
+    w2_e384_n = x509_t_hex(w2_e384_b, X509_T_DER_CAP, x509_t_ec384_ca);
+    w2_e521_n = x509_t_hex(w2_e521_b, X509_T_DER_CAP, x509_t_ec521_ca);
+    if (w2_root_n != 883 || w2_int_n != 930 || w2_leaf_n != 992
+        || w2_pss_n != 1021 || w2_crit_n != 934 || w2_e256_n != 529
+        || w2_e384_n != 521 || w2_e521_n != 629)
+        return err(341, "ws 负例夹具 DER 长度不对");
+    if (x509_t_parse_code(&w2_root, (u8[:]){ w2_root_b, w2_root_n }) != 0)
+        return err(342, "ws 负例根证书解析失败");
+    if (x509_t_parse_code(&w2_int, (u8[:]){ w2_int_b, w2_int_n }) != 0)
+        return err(343, "ws 负例中间证书解析失败");
+    if (x509_t_parse_code(&w2_leaf, (u8[:]){ w2_leaf_b, w2_leaf_n }) != 0)
+        return err(344, "ws 负例叶证书解析失败");
+    if (x509_t_parse_code(&w2_pss, (u8[:]){ w2_pss_b, w2_pss_n }) != 0)
+        return err(345, "ws 负例 PSS 叶证书解析失败");
+    if (x509_t_parse_code(&w2_crit, (u8[:]){ w2_crit_b, w2_crit_n }) != 0)
+        return err(346, "ws 负例 critical 叶证书应能解析");
+    if (x509_t_parse_code(&w2_e256, (u8[:]){ w2_e256_b, w2_e256_n }) != 0)
+        return err(347, "ws 负例 P-256 叶证书解析失败");
+    if (x509_t_parse_code(&w2_e384, (u8[:]){ w2_e384_b, w2_e384_n }) != 0)
+        return err(348, "ws 负例 P-384 CA 解析失败");
+    if (x509_t_parse_code(&w2_e521, (u8[:]){ w2_e521_b, w2_e521_n }) != 0)
+        return err(349, "ws 负例 P-521 证书应能解析");
+    if (x509_t_verify_ws_code(&w2_leaf, &w2_int.spki, &w2_work) != 0)
+        return err(350, "ws 负例基线 RSA 验签失败");
+
+    w2_mlen = x509_t_hex(w2_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    w2_mut[715] = 0x75;
+    if (x509_t_parse_code(&w2_bad, (u8[:]){ w2_mut, w2_mlen }) != 0
+        || x509_t_verify_ws_code(&w2_bad, &w2_int.spki, &w2_work) != VERIFY)
+        return err(351, "ws 改 TBS 1 字节应解析成功且报 VERIFY");
+    w2_mlen = x509_t_hex(w2_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    w2_mut[991] = (u8)(w2_mut[991] ^ 1);
+    if (x509_t_parse_code(&w2_bad, (u8[:]){ w2_mut, w2_mlen }) != 0
+        || x509_t_verify_ws_code(&w2_bad, &w2_int.spki, &w2_work) != VERIFY)
+        return err(352, "ws 改签名 1 字节应解析成功且报 VERIFY");
+    if (x509_t_verify_ws_code(&w2_leaf, &w2_root.spki, &w2_work) != VERIFY
+        || x509_t_issuer_ws_code(&w2_leaf, &w2_root, &w2_work) != VERIFY)
+        return err(353, "ws 错 issuer 公钥/证书应报 VERIFY");
+    if (x509_t_issuer_ws_code(&w2_e256, &w2_e384, &w2_work) != VERIFY)
+        return err(354, "ws P-256 叶用错 CA 应报 VERIFY");
+    if (x509_t_verify_ws_code(&w2_crit, &w2_int.spki, &w2_work) != EXT_UNSUPP
+        || x509_t_issuer_ws_code(&w2_crit, &w2_int, &w2_work) != EXT_UNSUPP)
+        return err(355, "ws 未知 critical 应报 EXT_UNSUPP");
+    if (x509_t_verify_ws_code(&w2_e521, &w2_e521.spki, &w2_work) != KEY_UNSUPP
+        || x509_t_issuer_ws_code(&w2_e521, &w2_e521, &w2_work) != KEY_UNSUPP)
+        return err(356, "ws P-521 应报 KEY_UNSUPP");
+
+    w2_mlen = x509_t_hex(w2_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    w2_mut[29] = 0x05;
+    if (x509_t_parse_code(&w2_bad, (u8[:]){ w2_mut, w2_mlen }) != 0
+        || x509_t_verify_ws_code(&w2_bad, &w2_int.spki, &w2_work)
+           != ALG_MISMATCH)
+        return err(357, "ws 内外签名算法不一致应报 ALG_MISMATCH");
+    w2_mlen = x509_t_hex(w2_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    w2_mut[29] = 0x05;
+    w2_mut[728] = 0x05;
+    if (x509_t_parse_code(&w2_bad, (u8[:]){ w2_mut, w2_mlen }) != 0
+        || w2_bad.sig_alg.kind != X509_ALG_WEAK
+        || x509_t_verify_ws_code(&w2_bad, &w2_int.spki, &w2_work) != WEAK_SIG)
+        return err(358, "ws SHA-1 应报 WEAK_SIG");
+    w2_mlen = x509_t_hex(w2_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    w2_mut[29] = 0x04;
+    w2_mut[728] = 0x04;
+    if (x509_t_parse_code(&w2_bad, (u8[:]){ w2_mut, w2_mlen }) != 0
+        || w2_bad.sig_alg.kind != X509_ALG_WEAK
+        || x509_t_verify_ws_code(&w2_bad, &w2_int.spki, &w2_work) != WEAK_SIG)
+        return err(359, "ws MD5 应报 WEAK_SIG");
+    w2_mlen = x509_t_hex(w2_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    w2_mut[735] = 0x01;
+    if (x509_t_parse_code(&w2_bad, (u8[:]){ w2_mut, w2_mlen }) != 0
+        || w2_bad.sig_unused != 1
+        || x509_t_verify_ws_code(&w2_bad, &w2_int.spki, &w2_work) != SIG_BITS)
+        return err(360, "ws signatureValue unused!=0 应报 SIG_BITS");
+    w2_mlen = x509_t_hex(w2_mut, X509_T_DER_CAP, x509_t_rsa_leaf);
+    w2_mut[29] = 0x0e;
+    w2_mut[728] = 0x0e;
+    if (x509_t_parse_code(&w2_bad, (u8[:]){ w2_mut, w2_mlen }) != 0
+        || w2_bad.sig_alg.kind != X509_ALG_UNKNOWN
+        || x509_t_verify_ws_code(&w2_bad, &w2_int.spki, &w2_work)
+           != UNSUPP_SIG)
+        return err(361, "ws 未知签名算法应报 UNSUPP_SIG");
+
+    w2_mlen = x509_t_hex(w2_mut, X509_T_DER_CAP, x509_t_pss_leaf);
+    w2_mut[83] = 0x1f;
+    w2_mut[759] = 0x1f;
+    if (x509_t_parse_code(&w2_bad, (u8[:]){ w2_mut, w2_mlen }) != 0
+        || w2_bad.sig_alg.salt_len != 31
+        || x509_t_verify_ws_code(&w2_bad, &w2_int.spki, &w2_work) != VERIFY)
+        return err(362, "ws PSS saltLength=31 应报 VERIFY");
+    w2_mlen = x509_t_hex(w2_mut, X509_T_DER_CAP, x509_t_pss_leaf);
+    w2_mut[759] = 0x1f;
+    if (x509_t_parse_code(&w2_bad, (u8[:]){ w2_mut, w2_mlen }) != 0
+        || x509_t_verify_ws_code(&w2_bad, &w2_int.spki, &w2_work)
+           != ALG_MISMATCH)
+        return err(363, "ws PSS 内外 saltLength 不一致应报 ALG_MISMATCH");
+
+    if (x509_t_verify_ws_code(&w2_unp, &w2_unk, &w2_work) != INVAL
+        || x509_t_issuer_ws_code(&w2_unp, &w2_int, &w2_work) != INVAL)
+        return err(364, "ws 未 parse 证书/公钥应报 INVAL");
+    if (x509_t_verify_ws_code(&w2_leaf, &w2_int.spki, w2_nw) != INVAL
+        || x509_t_issuer_ws_code(&w2_leaf, &w2_int, w2_nw) != INVAL)
+        return err(365, "ws 空工作区应报 INVAL");
+    if (x509_t_verify_ws_code(w2_nc, &w2_int.spki, &w2_work) != INVAL
+        || x509_t_verify_ws_code(&w2_leaf, w2_nk, &w2_work) != INVAL
+        || x509_t_issuer_ws_code(&w2_leaf, w2_nc, &w2_work) != INVAL)
+        return err(366, "ws 空证书/公钥指针应报 INVAL");
+
+    if (x509_t_verify_ws_code(&w2_leaf, &w2_int.spki, &w2_work) != 0)
+        return err(367, "ws 负例后复用 RSA 验签失败");
+    if (x509_t_issuer_ws_code(&w2_pss, &w2_int, &w2_work) != 0)
+        return err(368, "ws 负例后复用 PSS 验签失败");
+    if (x509_t_issuer_ws_code(&w2_e384, &w2_e384, &w2_work) != 0)
+        return err(369, "ws 负例后复用 P-384 CA 验签失败");
 }

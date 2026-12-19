@@ -59,8 +59,9 @@
  *   - 固定 12 个 32 位小端 limb（R = 2^384），P-256 常量高位补零；两曲线共用
  *     CIOS Montgomery 乘法/归约，inverse 用 Fermat（p-2 / n-2），
  *     Jacobian 点倍/点加与 MSB 双倍-加法标量乘。
- *   - 所有中间数组在栈上，零 malloc、无可变全局状态、无第三方依赖、
- *     无模块循环依赖（只 import std.core.types）；曲线常量为 static const。
+ *   - 大数组在调用方提供的 EcdsaWork 工作区中，各 *_ws 入口只用小栈局部
+ *     （旧入口在自身栈上放一个 EcdsaWork 转调）；零 malloc、无可变全局状态、
+ *     无第三方依赖、无模块循环依赖（只 import std.core.types）；曲线常量为 static const。
  *   - 公开接口为结构体方法；辅助函数全是模块内 static。
  *
  * 限制：
@@ -144,6 +145,105 @@ struct EcdsaJac {
     u32 x[ECDSA_LIMBS];
     u32 y[ECDSA_LIMBS];
     u32 z[ECDSA_LIMBS];
+};
+
+/*
+ * ECDSA 验签工作区：调用方提供/复用的固定大数组集合（约 4.9 KiB）。
+ * 承载域运算、Montgomery 乘幂、Jacobian 点倍/点加/标量乘与验签临时缓冲。
+ * 每个 *_ws 入口都会清零或完整覆盖自己使用的槽位，连续复用不依赖残留内容。
+ * 无全局/静态可变状态；不可多线程并发共享同一实例。
+ */
+struct EcdsaWork {
+    u32 mod_t[ECDSA_LIMBS];
+    u32 mont_t[ECDSA_LIMBS + 2];
+    u32 small_acc[ECDSA_LIMBS];
+    u32 small_cur[ECDSA_LIMBS];
+    u32 from_one[ECDSA_LIMBS];
+    u32 pow_one[ECDSA_LIMBS];
+    u32 pow_acc[ECDSA_LIMBS];
+    u32 pow_base[ECDSA_LIMBS];
+    u32 inv_e[ECDSA_LIMBS];
+    u32 rhs_x2[ECDSA_LIMBS];
+    u32 rhs_x3[ECDSA_LIMBS];
+    u32 rhs_am[ECDSA_LIMBS];
+    u32 rhs_bm[ECDSA_LIMBS];
+    u32 rhs_ax[ECDSA_LIMBS];
+    u32 curve_xm[ECDSA_LIMBS];
+    u32 curve_ym[ECDSA_LIMBS];
+    u32 curve_rhs[ECDSA_LIMBS];
+    u32 curve_y2[ECDSA_LIMBS];
+    u32 sqrt_ym[ECDSA_LIMBS];
+    u32 sqrt_yp[ECDSA_LIMBS];
+    u32 sqrt_zero[ECDSA_LIMBS];
+    u32 sqrt_chk[ECDSA_LIMBS];
+    u32 dbl_x1[ECDSA_LIMBS];
+    u32 dbl_y1[ECDSA_LIMBS];
+    u32 dbl_z1[ECDSA_LIMBS];
+    u32 dbl_delta[ECDSA_LIMBS];
+    u32 dbl_gamma[ECDSA_LIMBS];
+    u32 dbl_beta[ECDSA_LIMBS];
+    u32 dbl_t1[ECDSA_LIMBS];
+    u32 dbl_t2[ECDSA_LIMBS];
+    u32 dbl_alpha[ECDSA_LIMBS];
+    u32 dbl_x3[ECDSA_LIMBS];
+    u32 dbl_z3[ECDSA_LIMBS];
+    u32 dbl_y3[ECDSA_LIMBS];
+    u32 dbl_tmp[ECDSA_LIMBS];
+    u32 dbl_g2[ECDSA_LIMBS];
+    u32 add_x1[ECDSA_LIMBS];
+    u32 add_y1[ECDSA_LIMBS];
+    u32 add_z1[ECDSA_LIMBS];
+    u32 add_x2[ECDSA_LIMBS];
+    u32 add_y2[ECDSA_LIMBS];
+    u32 add_z2[ECDSA_LIMBS];
+    u32 add_z1z1[ECDSA_LIMBS];
+    u32 add_z2z2[ECDSA_LIMBS];
+    u32 add_u1[ECDSA_LIMBS];
+    u32 add_u2[ECDSA_LIMBS];
+    u32 add_s1[ECDSA_LIMBS];
+    u32 add_s2[ECDSA_LIMBS];
+    u32 add_h[ECDSA_LIMBS];
+    u32 add_rr[ECDSA_LIMBS];
+    u32 add_i2[ECDSA_LIMBS];
+    u32 add_j[ECDSA_LIMBS];
+    u32 add_v[ECDSA_LIMBS];
+    u32 add_t1[ECDSA_LIMBS];
+    u32 add_t2[ECDSA_LIMBS];
+    u32 add_t3[ECDSA_LIMBS];
+    u32 add_t4[ECDSA_LIMBS];
+    u32 add_x3[ECDSA_LIMBS];
+    u32 add_y3[ECDSA_LIMBS];
+    u32 add_z3[ECDSA_LIMBS];
+    EcdsaJac mul_acc;
+    u32 vs_rm[ECDSA_LIMBS];
+    u32 vs_sm[ECDSA_LIMBS];
+    u32 vs_em[ECDSA_LIMBS];
+    u32 vs_wm[ECDSA_LIMBS];
+    u32 vs_u1m[ECDSA_LIMBS];
+    u32 vs_u2m[ECDSA_LIMBS];
+    EcdsaJac ma_g;
+    EcdsaJac ma_q;
+    EcdsaJac ma_p1;
+    EcdsaJac ma_p2;
+    EcdsaJac ma_sum;
+    u32 ma_one[ECDSA_LIMBS];
+    u32 ma_zm[ECDSA_LIMBS];
+    u32 ma_qxm[ECDSA_LIMBS];
+    u32 ma_qym[ECDSA_LIMBS];
+    u32 ma_zinv[ECDSA_LIMBS];
+    u32 ma_zinv2[ECDSA_LIMBS];
+    u32 ma_xm[ECDSA_LIMBS];
+    u32 ma_xp[ECDSA_LIMBS];
+    u32 init_x[ECDSA_LIMBS];
+    u32 init_y[ECDSA_LIMBS];
+    u32 dec_r[ECDSA_LIMBS];
+    u32 dec_s[ECDSA_LIMBS];
+    u32 ver_e[ECDSA_LIMBS];
+    u32 ver_r[ECDSA_LIMBS];
+    u32 ver_s[ECDSA_LIMBS];
+    u32 ver_u1[ECDSA_LIMBS];
+    u32 ver_u2[ECDSA_LIMBS];
+    u32 ver_xp[ECDSA_LIMBS];
 };
 
 /* NIST P-256 (secp256r1) 常量，12 limb 小端，高位补零。 */
@@ -276,13 +376,15 @@ static int ec_cmp(const u32 *a, const u32 *b)
     return 0;
 }
 
-static void ec_add_mod(u32 *r, const u32 *a, const u32 *b, const u32 *m)
+static void ec_add_mod(EcdsaWork *w, u32 *r, const u32 *a, const u32 *b,
+                       const u32 *m)
 {
-    u32 t[ECDSA_LIMBS] = { 0 };
+    u32 *t = 0;
     u64 c = 0;
     u64 borrow = 0;
     u64 sub = 0;
     int i = 0;
+    t = w->mod_t;
     for (i = 0; i < ECDSA_LIMBS; i++) {
         u64 x = (u64)a[i] + (u64)b[i] + c;
         t[i] = (u32)x;
@@ -305,13 +407,15 @@ static void ec_add_mod(u32 *r, const u32 *a, const u32 *b, const u32 *m)
     }
 }
 
-static void ec_sub_mod(u32 *r, const u32 *a, const u32 *b, const u32 *m)
+static void ec_sub_mod(EcdsaWork *w, u32 *r, const u32 *a, const u32 *b,
+                       const u32 *m)
 {
-    u32 t[ECDSA_LIMBS] = { 0 };
+    u32 *t = 0;
     u64 borrow = 0;
     u64 sub = 0;
     u64 c = 0;
     int i = 0;
+    t = w->mod_t;
     borrow = 0;
     for (i = 0; i < ECDSA_LIMBS; i++) {
         sub = (u64)b[i] + borrow;
@@ -349,10 +453,10 @@ static u32 ec_n0(const u32 *m)
     return 0u - inv;
 }
 
-static void ec_mont_mul(u32 *r, const u32 *a, const u32 *b,
+static void ec_mont_mul(EcdsaWork *w, u32 *r, const u32 *a, const u32 *b,
                         const u32 *m, u32 n0)
 {
-    u32 t[ECDSA_LIMBS + 2] = { 0 };
+    u32 *t = 0;
     u64 c = 0;
     u64 ai = 0;
     u64 x = 0;
@@ -365,6 +469,9 @@ static void ec_mont_mul(u32 *r, const u32 *a, const u32 *b,
     int j = 0;
     int ge = 0;
 
+    t = w->mont_t;
+    for (i = 0; i < ECDSA_LIMBS + 2; i++)
+        t[i] = 0u;
     for (i = 0; i < ECDSA_LIMBS; i++) {
         c = 0;
         ai = (u64)a[i];
@@ -408,65 +515,80 @@ static void ec_mont_mul(u32 *r, const u32 *a, const u32 *b,
     }
 }
 
-static void ec_to_mont(u32 *r, const u32 *a, const u32 *m,
+static void ec_to_mont(EcdsaWork *w, u32 *r, const u32 *a, const u32 *m,
                        u32 n0, const u32 *r2)
 {
-    ec_mont_mul(r, a, r2, m, n0);
+    ec_mont_mul(w, r, a, r2, m, n0);
 }
 
-static void ec_from_mont(u32 *r, const u32 *a, const u32 *m, u32 n0)
+static void ec_from_mont(EcdsaWork *w, u32 *r, const u32 *a, const u32 *m,
+                         u32 n0)
 {
-    u32 one[ECDSA_LIMBS] = { 0 };
+    u32 *one = 0;
+    one = w->from_one;
+    ec_zero(w->from_one);
     one[0] = 1u;
-    ec_mont_mul(r, a, one, m, n0);
+    ec_mont_mul(w, r, a, one, m, n0);
 }
 
-static void ec_small_mul(u32 *r, const u32 *a, u32 n, const u32 *m)
+static void ec_small_mul(EcdsaWork *w, u32 *r, const u32 *a, u32 n,
+                         const u32 *m)
 {
-    u32 acc[ECDSA_LIMBS] = { 0 };
-    u32 cur[ECDSA_LIMBS] = { 0 };
-    u32 w = n;
+    u32 *acc = 0;
+    u32 *cur = 0;
+    u32 wv = n;
+    acc = w->small_acc;
+    cur = w->small_cur;
+    ec_zero(acc);
+    ec_zero(cur);
     ec_copy(cur, a);
-    while (w != 0u) {
-        if ((w & 1u) != 0u)
-            ec_add_mod(acc, acc, cur, m);
-        w = w >> 1;
-        if (w != 0u)
-            ec_add_mod(cur, cur, cur, m);
+    while (wv != 0u) {
+        if ((wv & 1u) != 0u)
+            ec_add_mod(w, acc, acc, cur, m);
+        wv = wv >> 1;
+        if (wv != 0u)
+            ec_add_mod(w, cur, cur, cur, m);
     }
     ec_copy(r, acc);
 }
 
-static void ec_pow_mont(u32 *r, const u32 *a, const u32 *e,
+static void ec_pow_mont(EcdsaWork *w, u32 *r, const u32 *a, const u32 *e,
                         const u32 *m, u32 n0, const u32 *r2)
 {
-    u32 one[ECDSA_LIMBS] = { 0 };
-    u32 acc[ECDSA_LIMBS] = { 0 };
-    u32 base[ECDSA_LIMBS] = { 0 };
-    u32 w = 0u;
+    u32 *one = 0;
+    u32 *acc = 0;
+    u32 *base = 0;
+    u32 wv = 0u;
     int i = 0;
     int bit = 0;
+    one = w->pow_one;
+    acc = w->pow_acc;
+    base = w->pow_base;
+    ec_zero(one);
+    ec_zero(acc);
+    ec_zero(base);
     one[0] = 1u;
-    ec_mont_mul(acc, one, r2, m, n0);
+    ec_mont_mul(w, acc, one, r2, m, n0);
     ec_copy(base, a);
     for (i = ECDSA_LIMBS - 1; i >= 0; i--) {
-        w = e[i];
+        wv = e[i];
         for (bit = ECDSA_LIMB_BITS - 1; bit >= 0; bit--) {
-            ec_mont_mul(acc, acc, acc, m, n0);
-            if (((w >> bit) & 1u) != 0u)
-                ec_mont_mul(acc, acc, base, m, n0);
+            ec_mont_mul(w, acc, acc, acc, m, n0);
+            if (((wv >> bit) & 1u) != 0u)
+                ec_mont_mul(w, acc, acc, base, m, n0);
         }
     }
     ec_copy(r, acc);
 }
 
-static void ec_inv_mont(u32 *r, const u32 *a, const u32 *m,
+static void ec_inv_mont(EcdsaWork *w, u32 *r, const u32 *a, const u32 *m,
                         u32 n0, const u32 *r2)
 {
-    u32 e[ECDSA_LIMBS] = { 0 };
+    u32 *e = 0;
     u64 borrow = 2;
     u64 mi = 0;
     int i = 0;
+    e = w->inv_e;
     for (i = 0; i < ECDSA_LIMBS; i++) {
         mi = (u64)m[i];
         if (mi >= borrow) {
@@ -477,7 +599,7 @@ static void ec_inv_mont(u32 *r, const u32 *a, const u32 *m,
             borrow = 1;
         }
     }
-    ec_pow_mont(r, a, e, m, n0, r2);
+    ec_pow_mont(w, r, a, e, m, n0, r2);
 }
 
 static int ec_ctx_get(int curve, EcdsaCtx *c)
@@ -519,24 +641,28 @@ static int ec_ctx_get(int curve, EcdsaCtx *c)
     return 0;
 }
 
-static void ec_fmul(u32 *r, const u32 *a, const u32 *b, const EcdsaCtx *c)
+static void ec_fmul(EcdsaWork *w, u32 *r, const u32 *a, const u32 *b,
+                     const EcdsaCtx *c)
 {
-    ec_mont_mul(r, a, b, c->p, c->pn0);
+    ec_mont_mul(w, r, a, b, c->p, c->pn0);
 }
 
-static void ec_fadd(u32 *r, const u32 *a, const u32 *b, const EcdsaCtx *c)
+static void ec_fadd(EcdsaWork *w, u32 *r, const u32 *a, const u32 *b,
+                    const EcdsaCtx *c)
 {
-    ec_add_mod(r, a, b, c->p);
+    ec_add_mod(w, r, a, b, c->p);
 }
 
-static void ec_fsub(u32 *r, const u32 *a, const u32 *b, const EcdsaCtx *c)
+static void ec_fsub(EcdsaWork *w, u32 *r, const u32 *a, const u32 *b,
+                    const EcdsaCtx *c)
 {
-    ec_sub_mod(r, a, b, c->p);
+    ec_sub_mod(w, r, a, b, c->p);
 }
 
-static void ec_fsmall(u32 *r, const u32 *a, u32 n, const EcdsaCtx *c)
+static void ec_fsmall(EcdsaWork *w, u32 *r, const u32 *a, u32 n,
+                      const EcdsaCtx *c)
 {
-    ec_small_mul(r, a, n, c->p);
+    ec_small_mul(w, r, a, n, c->p);
 }
 
 static void ec_jac_zero(EcdsaJac *j)
@@ -553,77 +679,108 @@ static void ec_jac_copy(EcdsaJac *r, const EcdsaJac *a)
     ec_copy(r->z, a->z);
 }
 
-static void ec_rhs_mont(u32 *out, const u32 *xm, const EcdsaCtx *c)
+static void ec_rhs_mont(EcdsaWork *w, u32 *out, const u32 *xm,
+                        const EcdsaCtx *c)
 {
-    u32 x2[ECDSA_LIMBS] = { 0 };
-    u32 x3[ECDSA_LIMBS] = { 0 };
-    u32 am[ECDSA_LIMBS] = { 0 };
-    u32 bm[ECDSA_LIMBS] = { 0 };
-    u32 ax[ECDSA_LIMBS] = { 0 };
-    ec_fmul(x2, xm, xm, c);
-    ec_fmul(x3, x2, xm, c);
-    ec_to_mont(am, c->a, c->p, c->pn0, c->pr2);
-    ec_fmul(ax, am, xm, c);
-    ec_fadd(out, x3, ax, c);
-    ec_to_mont(bm, c->b, c->p, c->pn0, c->pr2);
-    ec_fadd(out, out, bm, c);
+    u32 *x2 = 0;
+    u32 *x3 = 0;
+    u32 *am = 0;
+    u32 *bm = 0;
+    u32 *ax = 0;
+    x2 = w->rhs_x2;
+    x3 = w->rhs_x3;
+    am = w->rhs_am;
+    bm = w->rhs_bm;
+    ax = w->rhs_ax;
+    ec_fmul(w, x2, xm, xm, c);
+    ec_fmul(w, x3, x2, xm, c);
+    ec_to_mont(w, am, c->a, c->p, c->pn0, c->pr2);
+    ec_fmul(w, ax, am, xm, c);
+    ec_fadd(w, out, x3, ax, c);
+    ec_to_mont(w, bm, c->b, c->p, c->pn0, c->pr2);
+    ec_fadd(w, out, out, bm, c);
 }
 
-static int ec_on_curve(const EcdsaCtx *c, const u32 *x, const u32 *y)
+static int ec_on_curve(EcdsaWork *w, const EcdsaCtx *c, const u32 *x,
+                       const u32 *y)
 {
-    u32 xm[ECDSA_LIMBS] = { 0 };
-    u32 ym[ECDSA_LIMBS] = { 0 };
-    u32 rhs[ECDSA_LIMBS] = { 0 };
-    u32 y2[ECDSA_LIMBS] = { 0 };
-    ec_to_mont(xm, x, c->p, c->pn0, c->pr2);
-    ec_to_mont(ym, y, c->p, c->pn0, c->pr2);
-    ec_rhs_mont(rhs, xm, c);
-    ec_fmul(y2, ym, ym, c);
+    u32 *xm = 0;
+    u32 *ym = 0;
+    u32 *rhs = 0;
+    u32 *y2 = 0;
+    xm = w->curve_xm;
+    ym = w->curve_ym;
+    rhs = w->curve_rhs;
+    y2 = w->curve_y2;
+    ec_to_mont(w, xm, x, c->p, c->pn0, c->pr2);
+    ec_to_mont(w, ym, y, c->p, c->pn0, c->pr2);
+    ec_rhs_mont(w, rhs, xm, c);
+    ec_fmul(w, y2, ym, ym, c);
     return ec_cmp(y2, rhs) == 0 ? 1 : 0;
 }
 
-static int ec_sqrt_mont_to_plain(u32 *y_out, const u32 *rhs_mont,
-                                  int odd, const EcdsaCtx *c)
+static int ec_sqrt_mont_to_plain(EcdsaWork *w, u32 *y_out,
+                                 const u32 *rhs_mont, int odd,
+                                 const EcdsaCtx *c)
 {
-    u32 ym[ECDSA_LIMBS] = { 0 };
-    u32 yp[ECDSA_LIMBS] = { 0 };
-    u32 zero[ECDSA_LIMBS] = { 0 };
-    u32 chk_m[ECDSA_LIMBS] = { 0 };
-    u32 chk[ECDSA_LIMBS] = { 0 };
+    u32 *ym = 0;
+    u32 *yp = 0;
+    u32 *zero = 0;
+    u32 *chk = 0;
     int parity = 0;
-    ec_pow_mont(ym, rhs_mont, c->sqexp, c->p, c->pn0, c->pr2);
-    ec_from_mont(yp, ym, c->p, c->pn0);
+    ym = w->sqrt_ym;
+    yp = w->sqrt_yp;
+    zero = w->sqrt_zero;
+    chk = w->sqrt_chk;
+    ec_zero(zero);
+    ec_pow_mont(w, ym, rhs_mont, c->sqexp, c->p, c->pn0, c->pr2);
+    ec_from_mont(w, yp, ym, c->p, c->pn0);
     parity = ((yp[0] & 1u) != 0u) ? 1 : 0;
     if (parity != odd)
-        ec_sub_mod(yp, zero, yp, c->p);
+        ec_sub_mod(w, yp, zero, yp, c->p);
     parity = ((yp[0] & 1u) != 0u) ? 1 : 0;
     if (parity != odd)
         return 0;
-    ec_to_mont(ym, yp, c->p, c->pn0, c->pr2);
-    ec_fmul(chk, ym, ym, c);
+    ec_to_mont(w, ym, yp, c->p, c->pn0, c->pr2);
+    ec_fmul(w, chk, ym, ym, c);
     if (ec_cmp(chk, rhs_mont) != 0)
         return 0;
     ec_copy(y_out, yp);
     return 1;
 }
 
-static void ec_double(EcdsaJac *r, const EcdsaJac *p, const EcdsaCtx *c)
+static void ec_double(EcdsaWork *w, EcdsaJac *r, const EcdsaJac *p,
+                      const EcdsaCtx *c)
 {
-    u32 x1[ECDSA_LIMBS] = { 0 };
-    u32 y1[ECDSA_LIMBS] = { 0 };
-    u32 z1[ECDSA_LIMBS] = { 0 };
-    u32 delta[ECDSA_LIMBS] = { 0 };
-    u32 gamma[ECDSA_LIMBS] = { 0 };
-    u32 beta[ECDSA_LIMBS] = { 0 };
-    u32 t1[ECDSA_LIMBS] = { 0 };
-    u32 t2[ECDSA_LIMBS] = { 0 };
-    u32 alpha[ECDSA_LIMBS] = { 0 };
-    u32 x3[ECDSA_LIMBS] = { 0 };
-    u32 z3[ECDSA_LIMBS] = { 0 };
-    u32 y3[ECDSA_LIMBS] = { 0 };
-    u32 tmp[ECDSA_LIMBS] = { 0 };
-    u32 g2[ECDSA_LIMBS] = { 0 };
+    u32 *x1 = 0;
+    u32 *y1 = 0;
+    u32 *z1 = 0;
+    u32 *delta = 0;
+    u32 *gamma = 0;
+    u32 *beta = 0;
+    u32 *t1 = 0;
+    u32 *t2 = 0;
+    u32 *alpha = 0;
+    u32 *x3 = 0;
+    u32 *z3 = 0;
+    u32 *y3 = 0;
+    u32 *tmp = 0;
+    u32 *g2 = 0;
 
+    x1 = w->dbl_x1;
+    y1 = w->dbl_y1;
+    z1 = w->dbl_z1;
+    delta = w->dbl_delta;
+    gamma = w->dbl_gamma;
+    beta = w->dbl_beta;
+    t1 = w->dbl_t1;
+    t2 = w->dbl_t2;
+    alpha = w->dbl_alpha;
+    x3 = w->dbl_x3;
+    z3 = w->dbl_z3;
+    y3 = w->dbl_y3;
+    tmp = w->dbl_tmp;
+    g2 = w->dbl_g2;
     ec_copy(x1, p->x);
     ec_copy(y1, p->y);
     ec_copy(z1, p->z);
@@ -631,59 +788,83 @@ static void ec_double(EcdsaJac *r, const EcdsaJac *p, const EcdsaCtx *c)
         ec_jac_zero(r);
         return;
     }
-    ec_fmul(delta, z1, z1, c);
-    ec_fmul(gamma, y1, y1, c);
-    ec_fmul(beta, x1, gamma, c);
-    ec_fsub(t1, x1, delta, c);
-    ec_fadd(t2, x1, delta, c);
-    ec_fmul(tmp, t1, t2, c);
-    ec_fsmall(alpha, tmp, 3u, c);
-    ec_fmul(tmp, alpha, alpha, c);
-    ec_fsmall(t1, beta, 8u, c);
-    ec_fsub(x3, tmp, t1, c);
-    ec_fadd(t1, y1, z1, c);
-    ec_fmul(tmp, t1, t1, c);
-    ec_fsub(tmp, tmp, gamma, c);
-    ec_fsub(z3, tmp, delta, c);
-    ec_fsmall(t1, beta, 4u, c);
-    ec_fsub(t2, t1, x3, c);
-    ec_fmul(tmp, alpha, t2, c);
-    ec_fmul(g2, gamma, gamma, c);
-    ec_fsmall(t1, g2, 8u, c);
-    ec_fsub(y3, tmp, t1, c);
+    ec_fmul(w, delta, z1, z1, c);
+    ec_fmul(w, gamma, y1, y1, c);
+    ec_fmul(w, beta, x1, gamma, c);
+    ec_fsub(w, t1, x1, delta, c);
+    ec_fadd(w, t2, x1, delta, c);
+    ec_fmul(w, tmp, t1, t2, c);
+    ec_fsmall(w, alpha, tmp, 3u, c);
+    ec_fmul(w, tmp, alpha, alpha, c);
+    ec_fsmall(w, t1, beta, 8u, c);
+    ec_fsub(w, x3, tmp, t1, c);
+    ec_fadd(w, t1, y1, z1, c);
+    ec_fmul(w, tmp, t1, t1, c);
+    ec_fsub(w, tmp, tmp, gamma, c);
+    ec_fsub(w, z3, tmp, delta, c);
+    ec_fsmall(w, t1, beta, 4u, c);
+    ec_fsub(w, t2, t1, x3, c);
+    ec_fmul(w, tmp, alpha, t2, c);
+    ec_fmul(w, g2, gamma, gamma, c);
+    ec_fsmall(w, t1, g2, 8u, c);
+    ec_fsub(w, y3, tmp, t1, c);
     ec_copy(r->x, x3);
     ec_copy(r->y, y3);
     ec_copy(r->z, z3);
 }
 
-static void ec_add(EcdsaJac *out, const EcdsaJac *p, const EcdsaJac *q,
-                   const EcdsaCtx *c)
+static void ec_add(EcdsaWork *w, EcdsaJac *out, const EcdsaJac *p,
+                   const EcdsaJac *q, const EcdsaCtx *c)
 {
-    u32 x1[ECDSA_LIMBS] = { 0 };
-    u32 y1[ECDSA_LIMBS] = { 0 };
-    u32 z1[ECDSA_LIMBS] = { 0 };
-    u32 x2[ECDSA_LIMBS] = { 0 };
-    u32 y2[ECDSA_LIMBS] = { 0 };
-    u32 z2[ECDSA_LIMBS] = { 0 };
-    u32 z1z1[ECDSA_LIMBS] = { 0 };
-    u32 z2z2[ECDSA_LIMBS] = { 0 };
-    u32 u1[ECDSA_LIMBS] = { 0 };
-    u32 u2[ECDSA_LIMBS] = { 0 };
-    u32 s1[ECDSA_LIMBS] = { 0 };
-    u32 s2[ECDSA_LIMBS] = { 0 };
-    u32 h[ECDSA_LIMBS] = { 0 };
-    u32 rr[ECDSA_LIMBS] = { 0 };
-    u32 i2[ECDSA_LIMBS] = { 0 };
-    u32 j[ECDSA_LIMBS] = { 0 };
-    u32 v[ECDSA_LIMBS] = { 0 };
-    u32 t1[ECDSA_LIMBS] = { 0 };
-    u32 t2[ECDSA_LIMBS] = { 0 };
-    u32 t3[ECDSA_LIMBS] = { 0 };
-    u32 t4[ECDSA_LIMBS] = { 0 };
-    u32 x3[ECDSA_LIMBS] = { 0 };
-    u32 y3[ECDSA_LIMBS] = { 0 };
-    u32 z3[ECDSA_LIMBS] = { 0 };
+    u32 *x1 = 0;
+    u32 *y1 = 0;
+    u32 *z1 = 0;
+    u32 *x2 = 0;
+    u32 *y2 = 0;
+    u32 *z2 = 0;
+    u32 *z1z1 = 0;
+    u32 *z2z2 = 0;
+    u32 *u1 = 0;
+    u32 *u2 = 0;
+    u32 *s1 = 0;
+    u32 *s2 = 0;
+    u32 *h = 0;
+    u32 *rr = 0;
+    u32 *i2 = 0;
+    u32 *j = 0;
+    u32 *v = 0;
+    u32 *t1 = 0;
+    u32 *t2 = 0;
+    u32 *t3 = 0;
+    u32 *t4 = 0;
+    u32 *x3 = 0;
+    u32 *y3 = 0;
+    u32 *z3 = 0;
 
+    x1 = w->add_x1;
+    y1 = w->add_y1;
+    z1 = w->add_z1;
+    x2 = w->add_x2;
+    y2 = w->add_y2;
+    z2 = w->add_z2;
+    z1z1 = w->add_z1z1;
+    z2z2 = w->add_z2z2;
+    u1 = w->add_u1;
+    u2 = w->add_u2;
+    s1 = w->add_s1;
+    s2 = w->add_s2;
+    h = w->add_h;
+    rr = w->add_rr;
+    i2 = w->add_i2;
+    j = w->add_j;
+    v = w->add_v;
+    t1 = w->add_t1;
+    t2 = w->add_t2;
+    t3 = w->add_t3;
+    t4 = w->add_t4;
+    x3 = w->add_x3;
+    y3 = w->add_y3;
+    z3 = w->add_z3;
     ec_copy(x1, p->x);
     ec_copy(y1, p->y);
     ec_copy(z1, p->z);
@@ -698,63 +879,65 @@ static void ec_add(EcdsaJac *out, const EcdsaJac *p, const EcdsaJac *q,
         ec_jac_copy(out, p);
         return;
     }
-    ec_fmul(z1z1, z1, z1, c);
-    ec_fmul(z2z2, z2, z2, c);
-    ec_fmul(u1, x1, z2z2, c);
-    ec_fmul(u2, x2, z1z1, c);
-    ec_fmul(t1, z2, z2z2, c);
-    ec_fmul(s1, y1, t1, c);
-    ec_fmul(t1, z1, z1z1, c);
-    ec_fmul(s2, y2, t1, c);
-    ec_fsub(h, u2, u1, c);
-    ec_fsub(rr, s2, s1, c);
-    ec_fsmall(rr, rr, 2u, c);
+    ec_fmul(w, z1z1, z1, z1, c);
+    ec_fmul(w, z2z2, z2, z2, c);
+    ec_fmul(w, u1, x1, z2z2, c);
+    ec_fmul(w, u2, x2, z1z1, c);
+    ec_fmul(w, t1, z2, z2z2, c);
+    ec_fmul(w, s1, y1, t1, c);
+    ec_fmul(w, t1, z1, z1z1, c);
+    ec_fmul(w, s2, y2, t1, c);
+    ec_fsub(w, h, u2, u1, c);
+    ec_fsub(w, rr, s2, s1, c);
+    ec_fsmall(w, rr, rr, 2u, c);
     if (ec_is_zero(h)) {
         if (ec_is_zero(rr))
-            ec_double(out, p, c);
+            ec_double(w, out, p, c);
         else
             ec_jac_zero(out);
         return;
     }
-    ec_fsmall(t1, h, 2u, c);
-    ec_fmul(i2, t1, t1, c);
-    ec_fmul(j, h, i2, c);
-    ec_fmul(v, u1, i2, c);
-    ec_fmul(x3, rr, rr, c);
-    ec_fsub(x3, x3, j, c);
-    ec_fsmall(t1, v, 2u, c);
-    ec_fsub(x3, x3, t1, c);
-    ec_fsub(t1, v, x3, c);
-    ec_fmul(t2, rr, t1, c);
-    ec_fmul(t3, s1, j, c);
-    ec_fsmall(t4, t3, 2u, c);
-    ec_fsub(y3, t2, t4, c);
-    ec_fadd(t1, z1, z2, c);
-    ec_fmul(t2, t1, t1, c);
-    ec_fsub(t2, t2, z1z1, c);
-    ec_fsub(t2, t2, z2z2, c);
-    ec_fmul(z3, t2, h, c);
+    ec_fsmall(w, t1, h, 2u, c);
+    ec_fmul(w, i2, t1, t1, c);
+    ec_fmul(w, j, h, i2, c);
+    ec_fmul(w, v, u1, i2, c);
+    ec_fmul(w, x3, rr, rr, c);
+    ec_fsub(w, x3, x3, j, c);
+    ec_fsmall(w, t1, v, 2u, c);
+    ec_fsub(w, x3, x3, t1, c);
+    ec_fsub(w, t1, v, x3, c);
+    ec_fmul(w, t2, rr, t1, c);
+    ec_fmul(w, t3, s1, j, c);
+    ec_fsmall(w, t4, t3, 2u, c);
+    ec_fsub(w, y3, t2, t4, c);
+    ec_fadd(w, t1, z1, z2, c);
+    ec_fmul(w, t2, t1, t1, c);
+    ec_fsub(w, t2, t2, z1z1, c);
+    ec_fsub(w, t2, t2, z2z2, c);
+    ec_fmul(w, z3, t2, h, c);
     ec_copy(out->x, x3);
     ec_copy(out->y, y3);
     ec_copy(out->z, z3);
 }
 
-static void ec_mul(EcdsaJac *r, const EcdsaJac *p, const u32 *s,
-                   const EcdsaCtx *c)
+static void ec_mul(EcdsaWork *w, EcdsaJac *r, const EcdsaJac *p,
+                   const u32 *s, const EcdsaCtx *c)
 {
-    EcdsaJac acc = { { 0 }, { 0 }, { 0 } };
-    u32 w = 0u;
+    EcdsaJac *acc = 0;
+    u32 wv = 0u;
     int i = 0;
     int bit = 0;
+    acc = &w->mul_acc;
+    ec_jac_zero(acc);
     for (i = ECDSA_LIMBS - 1; i >= 0; i--) {
-        w = s[i];
+        wv = s[i];
         for (bit = ECDSA_LIMB_BITS - 1; bit >= 0; bit--) {
-            ec_double(&acc, &acc, c);
-            if (((w >> bit) & 1u) != 0u)
-                ec_add(&acc, &acc, p, c);
+            ec_double(w, acc, acc, c);
+            if (((wv >> bit) & 1u) != 0u)
+                ec_add(w, acc, acc, p, c);
         }
     }
-    ec_jac_copy(r, &acc);
+    ec_jac_copy(r, acc);
 }
 
 static void ec_load_be(u32 *r, const u8 *p, int n)
@@ -863,74 +1046,97 @@ static int ec_parse_der(const u8 *d, int n, u32 *r, u32 *s)
     return 1;
 }
 
-static void ec_verify_scalars(const EcdsaCtx *c, const u32 *e,
+static void ec_verify_scalars(EcdsaWork *w, const EcdsaCtx *c, const u32 *e,
                               const u32 *r, const u32 *s,
                               u32 *u1_out, u32 *u2_out)
 {
-    u32 rm[ECDSA_LIMBS] = { 0 };
-    u32 sm[ECDSA_LIMBS] = { 0 };
-    u32 em[ECDSA_LIMBS] = { 0 };
-    u32 wm[ECDSA_LIMBS] = { 0 };
-    u32 u1m[ECDSA_LIMBS] = { 0 };
-    u32 u2m[ECDSA_LIMBS] = { 0 };
-    ec_to_mont(rm, r, c->n, c->nn0, c->nr2);
-    ec_to_mont(sm, s, c->n, c->nn0, c->nr2);
-    ec_to_mont(em, e, c->n, c->nn0, c->nr2);
-    ec_inv_mont(wm, sm, c->n, c->nn0, c->nr2);
-    ec_mont_mul(u1m, em, wm, c->n, c->nn0);
-    ec_mont_mul(u2m, rm, wm, c->n, c->nn0);
-    ec_from_mont(u1_out, u1m, c->n, c->nn0);
-    ec_from_mont(u2_out, u2m, c->n, c->nn0);
+    u32 *rm = 0;
+    u32 *sm = 0;
+    u32 *em = 0;
+    u32 *wm = 0;
+    u32 *u1m = 0;
+    u32 *u2m = 0;
+    rm = w->vs_rm;
+    sm = w->vs_sm;
+    em = w->vs_em;
+    wm = w->vs_wm;
+    u1m = w->vs_u1m;
+    u2m = w->vs_u2m;
+    ec_to_mont(w, rm, r, c->n, c->nn0, c->nr2);
+    ec_to_mont(w, sm, s, c->n, c->nn0, c->nr2);
+    ec_to_mont(w, em, e, c->n, c->nn0, c->nr2);
+    ec_inv_mont(w, wm, sm, c->n, c->nn0, c->nr2);
+    ec_mont_mul(w, u1m, em, wm, c->n, c->nn0);
+    ec_mont_mul(w, u2m, rm, wm, c->n, c->nn0);
+    ec_from_mont(w, u1_out, u1m, c->n, c->nn0);
+    ec_from_mont(w, u2_out, u2m, c->n, c->nn0);
 }
 
-static int ec_mul_add_x(const EcdsaCtx *c, const u32 *qx, const u32 *qy,
-                        const u32 *u1, const u32 *u2, u32 *x_out)
+static int ec_mul_add_x(EcdsaWork *w, const EcdsaCtx *c, const u32 *qx,
+                        const u32 *qy, const u32 *u1, const u32 *u2,
+                        u32 *x_out)
 {
-    EcdsaJac g = { { 0 }, { 0 }, { 0 } };
-    EcdsaJac q = { { 0 }, { 0 }, { 0 } };
-    EcdsaJac p1 = { { 0 }, { 0 }, { 0 } };
-    EcdsaJac p2 = { { 0 }, { 0 }, { 0 } };
-    EcdsaJac sum = { { 0 }, { 0 }, { 0 } };
-    u32 one[ECDSA_LIMBS] = { 0 };
-    u32 zm[ECDSA_LIMBS] = { 0 };
-    u32 qxm[ECDSA_LIMBS] = { 0 };
-    u32 qym[ECDSA_LIMBS] = { 0 };
-    u32 zinv[ECDSA_LIMBS] = { 0 };
-    u32 zinv2[ECDSA_LIMBS] = { 0 };
-    u32 xm[ECDSA_LIMBS] = { 0 };
-    u32 xp[ECDSA_LIMBS] = { 0 };
+    EcdsaJac *g = 0;
+    EcdsaJac *q = 0;
+    EcdsaJac *p1 = 0;
+    EcdsaJac *p2 = 0;
+    EcdsaJac *sum = 0;
+    u32 *one = 0;
+    u32 *zm = 0;
+    u32 *qxm = 0;
+    u32 *qym = 0;
+    u32 *zinv = 0;
+    u32 *zinv2 = 0;
+    u32 *xm = 0;
+    u32 *xp = 0;
+    g = &w->ma_g;
+    q = &w->ma_q;
+    p1 = &w->ma_p1;
+    p2 = &w->ma_p2;
+    sum = &w->ma_sum;
+    one = w->ma_one;
+    zm = w->ma_zm;
+    qxm = w->ma_qxm;
+    qym = w->ma_qym;
+    zinv = w->ma_zinv;
+    zinv2 = w->ma_zinv2;
+    xm = w->ma_xm;
+    xp = w->ma_xp;
+    ec_zero(one);
     one[0] = 1u;
-    ec_to_mont(zm, one, c->p, c->pn0, c->pr2);
-    ec_to_mont(qxm, qx, c->p, c->pn0, c->pr2);
-    ec_to_mont(qym, qy, c->p, c->pn0, c->pr2);
-    ec_to_mont(g.x, c->gx, c->p, c->pn0, c->pr2);
-    ec_to_mont(g.y, c->gy, c->p, c->pn0, c->pr2);
-    ec_copy(g.z, zm);
-    ec_copy(q.x, qxm);
-    ec_copy(q.y, qym);
-    ec_copy(q.z, zm);
-    ec_mul(&p1, &g, u1, c);
-    ec_mul(&p2, &q, u2, c);
-    ec_add(&sum, &p1, &p2, c);
-    if (ec_is_zero(sum.z))
+    ec_to_mont(w, zm, one, c->p, c->pn0, c->pr2);
+    ec_to_mont(w, qxm, qx, c->p, c->pn0, c->pr2);
+    ec_to_mont(w, qym, qy, c->p, c->pn0, c->pr2);
+    ec_to_mont(w, g->x, c->gx, c->p, c->pn0, c->pr2);
+    ec_to_mont(w, g->y, c->gy, c->p, c->pn0, c->pr2);
+    ec_copy(g->z, zm);
+    ec_copy(q->x, qxm);
+    ec_copy(q->y, qym);
+    ec_copy(q->z, zm);
+    ec_mul(w, p1, g, u1, c);
+    ec_mul(w, p2, q, u2, c);
+    ec_add(w, sum, p1, p2, c);
+    if (ec_is_zero(sum->z))
         return 0;
-    ec_inv_mont(zinv, sum.z, c->p, c->pn0, c->pr2);
-    ec_fmul(zinv2, zinv, zinv, c);
-    ec_fmul(xm, sum.x, zinv2, c);
-    ec_from_mont(xp, xm, c->p, c->pn0);
+    ec_inv_mont(w, zinv, sum->z, c->p, c->pn0, c->pr2);
+    ec_fmul(w, zinv2, zinv, zinv, c);
+    ec_fmul(w, xm, sum->x, zinv2, c);
+    ec_from_mont(w, xp, xm, c->p, c->pn0);
     ec_copy(x_out, xp);
     return 1;
 }
 
-int!error init(EcdsaPub *self, int curve, u8[:] point)
+int!error init_ws(EcdsaPub *self, EcdsaWork *w, int curve, u8[:] point)
 {
     EcdsaCtx c = { 0 };
-    u32 x[ECDSA_LIMBS] = { 0 };
-    u32 y[ECDSA_LIMBS] = { 0 };
-    u32 xm[ECDSA_LIMBS] = { 0 };
-    u32 rhs[ECDSA_LIMBS] = { 0 };
+    u32 *x = 0;
+    u32 *y = 0;
     int coord = 0;
 
+    if (w == 0)
+        return err(std.encoding.ecdsa.INVAL, "工作区为空");
+    x = w->init_x;
+    y = w->init_y;
     if (self == 0)
         return err(std.encoding.ecdsa.INVAL, "公钥接收者为空");
     if (!ec_ctx_get(curve, &c))
@@ -948,9 +1154,9 @@ int!error init(EcdsaPub *self, int curve, u8[:] point)
         ec_load_be(x, point.data + 1, coord);
         if (ec_cmp(x, c.p) >= 0)
             return err(std.encoding.ecdsa.POINT, "x 坐标 >= p");
-        ec_to_mont(xm, x, c.p, c.pn0, c.pr2);
-        ec_rhs_mont(rhs, xm, &c);
-        if (!ec_sqrt_mont_to_plain(y, rhs,
+        ec_to_mont(w, w->curve_xm, x, c.p, c.pn0, c.pr2);
+        ec_rhs_mont(w, w->curve_rhs, w->curve_xm, &c);
+        if (!ec_sqrt_mont_to_plain(w, y, w->curve_rhs,
                 (int)point.data[0] == (int)ECDSA_COMPRESSED_ODD ? 1 : 0, &c))
             return err(std.encoding.ecdsa.POINT,
                        "压缩点不存在匹配奇偶的平方根");
@@ -960,7 +1166,7 @@ int!error init(EcdsaPub *self, int curve, u8[:] point)
     }
     if (ec_cmp(x, c.p) >= 0 || ec_cmp(y, c.p) >= 0)
         return err(std.encoding.ecdsa.POINT, "公钥坐标 >= p");
-    if (!ec_on_curve(&c, x, y))
+    if (!ec_on_curve(w, &c, x, y))
         return err(std.encoding.ecdsa.POINT, "公钥点不在曲线上");
     self->curve = curve;
     ec_copy(self->x, x);
@@ -969,13 +1175,24 @@ int!error init(EcdsaPub *self, int curve, u8[:] point)
     return 1;
 }
 
-int!error init_xy(EcdsaPub *self, int curve, u8[:] xb, u8[:] yb)
+int!error init(EcdsaPub *self, int curve, u8[:] point)
+{
+    EcdsaWork w = { 0 };
+    return (try self->init_ws(&w, curve, point));
+}
+
+int!error init_xy_ws(EcdsaPub *self, EcdsaWork *w, int curve,
+                     u8[:] xb, u8[:] yb)
 {
     EcdsaCtx c = { 0 };
-    u32 x[ECDSA_LIMBS] = { 0 };
-    u32 y[ECDSA_LIMBS] = { 0 };
+    u32 *x = 0;
+    u32 *y = 0;
     int coord = 0;
 
+    if (w == 0)
+        return err(std.encoding.ecdsa.INVAL, "工作区为空");
+    x = w->init_x;
+    y = w->init_y;
     if (self == 0)
         return err(std.encoding.ecdsa.INVAL, "公钥接收者为空");
     if (!ec_ctx_get(curve, &c))
@@ -989,7 +1206,7 @@ int!error init_xy(EcdsaPub *self, int curve, u8[:] xb, u8[:] yb)
     ec_load_be(y, yb.data, yb.len);
     if (ec_cmp(x, c.p) >= 0 || ec_cmp(y, c.p) >= 0)
         return err(std.encoding.ecdsa.POINT, "公钥坐标 >= p");
-    if (!ec_on_curve(&c, x, y))
+    if (!ec_on_curve(w, &c, x, y))
         return err(std.encoding.ecdsa.POINT, "公钥点不在曲线上");
     self->curve = curve;
     ec_copy(self->x, x);
@@ -998,13 +1215,23 @@ int!error init_xy(EcdsaPub *self, int curve, u8[:] xb, u8[:] yb)
     return 1;
 }
 
-int!error decode_der(EcdsaSig *self, int curve, u8[:] der)
+int!error init_xy(EcdsaPub *self, int curve, u8[:] xb, u8[:] yb)
+{
+    EcdsaWork w = { 0 };
+    return (try self->init_xy_ws(&w, curve, xb, yb));
+}
+
+int!error decode_der_ws(EcdsaSig *self, EcdsaWork *w, int curve, u8[:] der)
 {
     EcdsaCtx c = { 0 };
-    u32 r[ECDSA_LIMBS] = { 0 };
-    u32 s[ECDSA_LIMBS] = { 0 };
+    u32 *r = 0;
+    u32 *s = 0;
     int st = 0;
 
+    if (w == 0)
+        return err(std.encoding.ecdsa.INVAL, "工作区为空");
+    r = w->dec_r;
+    s = w->dec_s;
     if (self == 0)
         return err(std.encoding.ecdsa.INVAL, "签名接收者为空");
     if (!ec_ctx_get(curve, &c))
@@ -1026,12 +1253,23 @@ int!error decode_der(EcdsaSig *self, int curve, u8[:] der)
     return 1;
 }
 
-int!error decode_rs(EcdsaSig *self, int curve, u8[:] rb, u8[:] sb)
+int!error decode_der(EcdsaSig *self, int curve, u8[:] der)
+{
+    EcdsaWork w = { 0 };
+    return (try self->decode_der_ws(&w, curve, der));
+}
+
+int!error decode_rs_ws(EcdsaSig *self, EcdsaWork *w, int curve,
+                       u8[:] rb, u8[:] sb)
 {
     EcdsaCtx c = { 0 };
-    u32 r[ECDSA_LIMBS] = { 0 };
-    u32 s[ECDSA_LIMBS] = { 0 };
+    u32 *r = 0;
+    u32 *s = 0;
 
+    if (w == 0)
+        return err(std.encoding.ecdsa.INVAL, "工作区为空");
+    r = w->dec_r;
+    s = w->dec_s;
     if (self == 0)
         return err(std.encoding.ecdsa.INVAL, "签名接收者为空");
     if (!ec_ctx_get(curve, &c))
@@ -1051,17 +1289,31 @@ int!error decode_rs(EcdsaSig *self, int curve, u8[:] rb, u8[:] sb)
     return 1;
 }
 
-int!error verify(EcdsaPub *self, EcdsaSig *sig, u8[:] digest)
+int!error decode_rs(EcdsaSig *self, int curve, u8[:] rb, u8[:] sb)
+{
+    EcdsaWork w = { 0 };
+    return (try self->decode_rs_ws(&w, curve, rb, sb));
+}
+
+int!error verify_ws(EcdsaPub *self, EcdsaWork *w, EcdsaSig *sig, u8[:] digest)
 {
     EcdsaCtx c = { 0 };
-    u32 e[ECDSA_LIMBS] = { 0 };
-    u32 r[ECDSA_LIMBS] = { 0 };
-    u32 s[ECDSA_LIMBS] = { 0 };
-    u32 u1[ECDSA_LIMBS] = { 0 };
-    u32 u2[ECDSA_LIMBS] = { 0 };
-    u32 xp[ECDSA_LIMBS] = { 0 };
+    u32 *e = 0;
+    u32 *r = 0;
+    u32 *s = 0;
+    u32 *u1 = 0;
+    u32 *u2 = 0;
+    u32 *xp = 0;
     int take = 0;
 
+    if (w == 0)
+        return err(std.encoding.ecdsa.INVAL, "工作区为空");
+    e = w->ver_e;
+    r = w->ver_r;
+    s = w->ver_s;
+    u1 = w->ver_u1;
+    u2 = w->ver_u2;
+    xp = w->ver_xp;
     if (self == 0 || sig == 0)
         return err(std.encoding.ecdsa.INVAL, "verify 参数为空");
     if (self->ready == 0 || sig->ready == 0)
@@ -1075,7 +1327,7 @@ int!error verify(EcdsaPub *self, EcdsaSig *sig, u8[:] digest)
         return err(std.encoding.ecdsa.INVAL, "摘要为空");
     if (ec_cmp(self->x, c.p) >= 0 || ec_cmp(self->y, c.p) >= 0)
         return err(std.encoding.ecdsa.POINT, "公钥坐标 >= p");
-    if (!ec_on_curve(&c, self->x, self->y))
+    if (!ec_on_curve(w, &c, self->x, self->y))
         return err(std.encoding.ecdsa.POINT, "公钥点不在曲线上");
     ec_copy(r, sig->r);
     ec_copy(s, sig->s);
@@ -1084,15 +1336,21 @@ int!error verify(EcdsaPub *self, EcdsaSig *sig, u8[:] digest)
     take = digest.len < c.coord ? digest.len : c.coord;
     ec_load_be(e, digest.data, take);
     if (ec_cmp(e, c.n) >= 0)
-        ec_sub_mod(e, e, c.n, c.n);
-    ec_verify_scalars(&c, e, r, s, u1, u2);
-    if (!ec_mul_add_x(&c, self->x, self->y, u1, u2, xp))
+        ec_sub_mod(w, e, e, c.n, c.n);
+    ec_verify_scalars(w, &c, e, r, s, u1, u2);
+    if (!ec_mul_add_x(w, &c, self->x, self->y, u1, u2, xp))
         return err(std.encoding.ecdsa.MISMATCH, "验签点为无穷远");
     if (ec_cmp(xp, c.n) >= 0)
-        ec_sub_mod(xp, xp, c.n, c.n);
+        ec_sub_mod(w, xp, xp, c.n, c.n);
     if (ec_cmp(xp, r) != 0)
         return err(std.encoding.ecdsa.MISMATCH, "ECDSA 签名不匹配");
     return 1;
+}
+
+int!error verify(EcdsaPub *self, EcdsaSig *sig, u8[:] digest)
+{
+    EcdsaWork w = { 0 };
+    return (try self->verify_ws(&w, sig, digest));
 }
 
 static int ec_hexval(char ch)
@@ -1126,6 +1384,69 @@ static int ec_unhex(u8 *dst, int cap, const char *s)
         dst[i] = (u8)((hi << 4) | lo);
     }
     return n / 2;
+}
+
+static int ecws_init_code(EcdsaPub *k, EcdsaWork *w, int curve, u8[:] point)
+{
+    int ei_code = 0;
+
+    k->init_ws(w, curve, point) catch e {
+        ei_code = (int)e.id;
+        goto ei_done;
+    };
+ei_done:;
+    return ei_code;
+}
+
+static int ecws_init_xy_code(EcdsaPub *k, EcdsaWork *w, int curve,
+                             u8[:] xb, u8[:] yb)
+{
+    int exy_code = 0;
+
+    k->init_xy_ws(w, curve, xb, yb) catch e {
+        exy_code = (int)e.id;
+        goto exy_done;
+    };
+exy_done:;
+    return exy_code;
+}
+
+static int ecws_der_code(EcdsaSig *sig, EcdsaWork *w, int curve, u8[:] der)
+{
+    int ed_code = 0;
+
+    sig->decode_der_ws(w, curve, der) catch e {
+        ed_code = (int)e.id;
+        goto ed_done;
+    };
+ed_done:;
+    return ed_code;
+}
+
+static int ecws_rs_code(EcdsaSig *sig, EcdsaWork *w, int curve,
+                        u8[:] rb, u8[:] sb)
+{
+    int ers_code = 0;
+
+    sig->decode_rs_ws(w, curve, rb, sb) catch e {
+        ers_code = (int)e.id;
+        goto ers_done;
+    };
+ers_done:;
+    return ers_code;
+}
+
+static int ecws_verify_code(EcdsaPub *k, EcdsaWork *w, EcdsaSig *sig,
+                            u8[:] digest)
+{
+    int ev_code = 0;
+
+    k->verify_ws(w, sig, digest) catch e {
+        ev_code = (int)e.id;
+        goto ev_done;
+    };
+ev_done:;
+    return ev_code;
 }
 
 test "ECDSA 正例验签 P-256/SHA-256 P-384/SHA-384" {
@@ -1991,3 +2312,319 @@ b7_bad_xy_ok:;
         return err(164, "失败的 init_xy 破坏了原公钥");
     };
 }
+
+test "ECDSA 工作区 ws 正例与复用" {
+    u8 c1_pub[97] = { 0 };
+    u8 c1_dig[64] = { 0 };
+    u8 c1_der[128] = { 0 };
+    u8 c1_r[48] = { 0 };
+    u8 c1_s[48] = { 0 };
+    u8 c1_x[48] = { 0 };
+    u8 c1_y[48] = { 0 };
+    EcdsaPub c1_k = { 0, 0, { 0 }, { 0 } };
+    EcdsaSig c1_sig = { 0, 0, { 0 }, { 0 } };
+    EcdsaWork c1_w1 = { 0 };
+    EcdsaWork c1_w2 = { 0 };
+    int c1_pn = 0;
+    int c1_dn = 0;
+    int c1_en = 0;
+    int c1_rn = 0;
+    int c1_sn = 0;
+    int c1_xn = 0;
+    int c1_yn = 0;
+
+    /* 脏工作区：各 *_ws 入口应自行覆盖或清零所用槽位。 */
+    c1_w1.mont_t[0] = (u32)0xffffffffu;
+    c1_w1.mod_t[2] = (u32)5;
+    c1_w1.ver_e[0] = (u32)1;
+    c1_w1.ver_r[1] = (u32)2;
+    c1_w1.ver_s[2] = (u32)3;
+    c1_w1.init_x[3] = (u32)4;
+    c1_w1.dec_r[1] = (u32)6;
+    c1_w1.sqrt_zero[0] = (u32)7;
+    c1_w1.pow_acc[2] = (u32)8;
+    c1_w2.mont_t[1] = (u32)0xdeadbeefu;
+    c1_w2.from_one[0] = (u32)1;
+    c1_w2.pow_one[1] = (u32)2;
+    c1_w2.add_u1[2] = (u32)3;
+
+    /* P-256 / SHA-256 正例。 */
+    c1_pn = ec_unhex(c1_pub, (int)sizeof c1_pub,
+        "04a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef073aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76da1");
+    c1_dn = ec_unhex(c1_dig, (int)sizeof c1_dig,
+        "26287332c4c00512bf0aaff99c6f0f4f2dd6cb070949073f33225cb9722a38e4");
+    c1_en = ec_unhex(c1_der, (int)sizeof c1_der,
+        "304502200a602847dd49bdcc420d20ebacaa3d5c27d96dbbeee320a04c590baecf40c8a3022100b3edf5c9b85614b7ec7a4c0c55513996f457665194cc770936242c6c3d078c47");
+    if (c1_pn != 65 || c1_dn != 32 || c1_en != 71)
+        return err(201, "ws P-256 夹具长度不对");
+    if (ecws_init_code(&c1_k, &c1_w1, ECDSA_P256, (u8[:]){ c1_pub, c1_pn }) != 0)
+        return err(202, "ws P-256 公钥 init 失败");
+    if (ecws_der_code(&c1_sig, &c1_w1, ECDSA_P256, (u8[:]){ c1_der, c1_en }) != 0)
+        return err(203, "ws P-256 DER 签名 decode 失败");
+    if (ecws_verify_code(&c1_k, &c1_w1, &c1_sig, (u8[:]){ c1_dig, c1_dn }) != 0)
+        return err(204, "ws P-256/SHA-256 正例验签失败");
+
+    /* P-384 / SHA-384 正例，用第二个独立工作区。 */
+    c1_pn = ec_unhex(c1_pub, (int)sizeof c1_pub,
+        "04d2ad9e235bb0e78c9bdbe15d7a99bff9024d17cd8b4dea61412e20e2afedd5a62f190ae02421d1526b278475b33696ccd91eb5dd8f196fc8cf68d3a1207ec8aab47c78a97ef8f31919777a8612d5e748fb41518842b4800cce630c489f7e9c43");
+    c1_dn = ec_unhex(c1_dig, (int)sizeof c1_dig,
+        "f6047b53f1d7101fef10955b21509569757568f25fad31cbb67223f69a7974f5594a4bd27925123458ddcaab2a144b21");
+    c1_en = ec_unhex(c1_der, (int)sizeof c1_der,
+        "3065023100c8d481e28cc56d6a94422fdbcaae47ea08c211f6aa06e0b4714c1500c270514432a65048fce4604ac4ff737d39defd0e0230146af0e688ccdfb510fe9df4d38cc15e5191cb0ba350b7920e050348f852bc56ce36845d6b3a05c1ed550675acdd206d");
+    if (c1_pn != 97 || c1_dn != 48 || c1_en != 103)
+        return err(205, "ws P-384 夹具长度不对");
+    if (ecws_init_code(&c1_k, &c1_w2, ECDSA_P384, (u8[:]){ c1_pub, c1_pn }) != 0)
+        return err(206, "ws P-384 公钥 init 失败");
+    if (ecws_der_code(&c1_sig, &c1_w2, ECDSA_P384, (u8[:]){ c1_der, c1_en }) != 0)
+        return err(207, "ws P-384 DER 签名 decode 失败");
+    if (ecws_verify_code(&c1_k, &c1_w2, &c1_sig, (u8[:]){ c1_dig, c1_dn }) != 0)
+        return err(208, "ws P-384/SHA-384 正例验签失败");
+
+    /* P-256 / SHA-512 摘要 64 字节左截断（DER 签名）。 */
+    c1_pn = ec_unhex(c1_pub, (int)sizeof c1_pub,
+        "04a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef073aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76da1");
+    c1_dn = ec_unhex(c1_dig, (int)sizeof c1_dig,
+        "2f31c58c2a3a7c200ef78b1a9fea2f38a3bd1e22e24c1c2ff87065d15fc07d03b4513a6cdd814803cfa2e4dd9110474d4e86548b4e7aceb3a0ef1ff86d240140");
+    c1_en = ec_unhex(c1_der, (int)sizeof c1_der,
+        "3045022100d527af318f415179d8ea990eaf7eed4ba098a8c46e7d8cb2fe574832134a570d02207020beb4dce795ae0512ee1e350461a3bd1933f353617b1e31e8c944fcebdbc3");
+    if (c1_pn != 65 || c1_dn != 64 || c1_en != 71)
+        return err(209, "ws P-256 SHA-512 夹具长度不对");
+    if (ecws_init_code(&c1_k, &c1_w1, ECDSA_P256, (u8[:]){ c1_pub, c1_pn }) != 0)
+        return err(210, "ws P-256 SHA-512 init 失败");
+    if (ecws_der_code(&c1_sig, &c1_w1, ECDSA_P256, (u8[:]){ c1_der, c1_en }) != 0)
+        return err(211, "ws P-256 SHA-512 DER decode 失败");
+    if (ecws_verify_code(&c1_k, &c1_w1, &c1_sig, (u8[:]){ c1_dig, c1_dn }) != 0)
+        return err(212, "ws P-256/SHA-512 左截断验签失败");
+
+    /* P-256 / SHA-256 + init_xy_ws + decode_rs_ws。 */
+    c1_dn = ec_unhex(c1_dig, (int)sizeof c1_dig,
+        "26287332c4c00512bf0aaff99c6f0f4f2dd6cb070949073f33225cb9722a38e4");
+    c1_xn = ec_unhex(c1_x, (int)sizeof c1_x,
+        "a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef073");
+    c1_yn = ec_unhex(c1_y, (int)sizeof c1_y,
+        "aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76da1");
+    c1_rn = ec_unhex(c1_r, (int)sizeof c1_r,
+        "0a602847dd49bdcc420d20ebacaa3d5c27d96dbbeee320a04c590baecf40c8a3");
+    c1_sn = ec_unhex(c1_s, (int)sizeof c1_s,
+        "00b3edf5c9b85614b7ec7a4c0c55513996f457665194cc770936242c6c3d078c47");
+    if (c1_dn != 32 || c1_xn != 32 || c1_yn != 32 || c1_rn != 32
+        || c1_sn != 33)
+        return err(213, "ws init_xy/raw 夹具长度不对");
+    if (ecws_init_xy_code(&c1_k, &c1_w1, ECDSA_P256,
+                          (u8[:]){ c1_x, c1_xn }, (u8[:]){ c1_y, c1_yn }) != 0)
+        return err(214, "ws P-256 init_xy 失败");
+    if (ecws_rs_code(&c1_sig, &c1_w1, ECDSA_P256,
+                     (u8[:]){ c1_r, c1_rn }, (u8[:]){ c1_s, c1_sn }) != 0)
+        return err(215, "ws P-256 decode_rs 失败");
+    if (ecws_verify_code(&c1_k, &c1_w1, &c1_sig, (u8[:]){ c1_dig, c1_dn }) != 0)
+        return err(216, "ws P-256 raw r/s 验签失败");
+    /* 回到初始 P-256 DER 签名，仍在 c1_w1 上连续复用。 */
+    c1_pn = ec_unhex(c1_pub, (int)sizeof c1_pub,
+        "04a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef073aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76da1");
+    c1_dn = ec_unhex(c1_dig, (int)sizeof c1_dig,
+        "26287332c4c00512bf0aaff99c6f0f4f2dd6cb070949073f33225cb9722a38e4");
+    c1_en = ec_unhex(c1_der, (int)sizeof c1_der,
+        "304502200a602847dd49bdcc420d20ebacaa3d5c27d96dbbeee320a04c590baecf40c8a3022100b3edf5c9b85614b7ec7a4c0c55513996f457665194cc770936242c6c3d078c47");
+    if (c1_pn != 65 || c1_dn != 32 || c1_en != 71)
+        return err(214, "ws 连续复用夹具长度不对");
+    if (ecws_init_code(&c1_k, &c1_w1, ECDSA_P256, (u8[:]){ c1_pub, c1_pn }) != 0)
+        return err(215, "ws 连续复用 P-256 init 失败");
+    if (ecws_der_code(&c1_sig, &c1_w1, ECDSA_P256, (u8[:]){ c1_der, c1_en }) != 0)
+        return err(216, "ws 连续复用 P-256 decode 失败");
+    if (ecws_verify_code(&c1_k, &c1_w1, &c1_sig, (u8[:]){ c1_dig, c1_dn }) != 0)
+        return err(217, "ws 连续复用 P-256 验签失败");
+}
+
+test "ECDSA 工作区 ws 负例" {
+    u8 c2_pub[97] = { 0 };
+    u8 c2_dig[64] = { 0 };
+    u8 c2_der[128] = { 0 };
+    u8 c2_rb[48] = { 0 };
+    u8 c2_sb[48] = { 0 };
+    EcdsaPub c2_k = { 0, 0, { 0 }, { 0 } };
+    EcdsaSig c2_s = { 0, 0, { 0 }, { 0 } };
+    EcdsaWork c2_w = { 0 };
+    EcdsaWork *c2_nw = 0;
+    int c2_pn = 0;
+    int c2_dn = 0;
+    int c2_en = 0;
+    int c2_rn = 0;
+    int c2_sn = 0;
+
+    c2_pn = ec_unhex(c2_pub, (int)sizeof c2_pub,
+        "04a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef073aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76da1");
+    c2_dn = ec_unhex(c2_dig, (int)sizeof c2_dig,
+        "26287332c4c00512bf0aaff99c6f0f4f2dd6cb070949073f33225cb9722a38e4");
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der,
+        "304502200a602847dd49bdcc420d20ebacaa3d5c27d96dbbeee320a04c590baecf40c8a3022100b3edf5c9b85614b7ec7a4c0c55513996f457665194cc770936242c6c3d078c47");
+    if (c2_pn != 65 || c2_dn != 32 || c2_en != 71)
+        return err(221, "ws 负例基线夹具长度不对");
+    if (ecws_init_code(&c2_k, &c2_w, ECDSA_P256, (u8[:]){ c2_pub, c2_pn }) != 0)
+        return err(222, "ws 负例基线公钥 init 失败");
+    if (ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, c2_en }) != 0)
+        return err(223, "ws 负例基线 DER decode 失败");
+    if (ecws_verify_code(&c2_k, &c2_w, &c2_s, (u8[:]){ c2_dig, c2_dn }) != 0)
+        return err(224, "ws 负例基线验签失败");
+
+    c2_dig[c2_dn - 1] = (u8)(c2_dig[c2_dn - 1] ^ 1u);
+    if (ecws_verify_code(&c2_k, &c2_w, &c2_s, (u8[:]){ c2_dig, c2_dn })
+        != (int)std.encoding.ecdsa.MISMATCH)
+        return err(225, "ws 篡改摘要应报 MISMATCH");
+    c2_dig[c2_dn - 1] = (u8)(c2_dig[c2_dn - 1] ^ 1u);
+    if (ecws_verify_code(&c2_k, &c2_w, &c2_s, (u8[:]){ c2_dig, c2_dn }) != 0)
+        return err(226, "ws 摘要恢复后复用验签失败");
+
+    c2_s.r[0] = (u32)(c2_s.r[0] ^ 1u);
+    if (ecws_verify_code(&c2_k, &c2_w, &c2_s, (u8[:]){ c2_dig, c2_dn })
+        != (int)std.encoding.ecdsa.MISMATCH)
+        return err(227, "ws 篡改签名应报 MISMATCH");
+    c2_s.r[0] = (u32)(c2_s.r[0] ^ 1u);
+    if (ecws_verify_code(&c2_k, &c2_w, &c2_s, (u8[:]){ c2_dig, c2_dn }) != 0)
+        return err(228, "ws 篡改签名恢复后复用验签失败");
+
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der, "3006020100020101");
+    if (c2_en != 8
+        || ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, c2_en })
+           != (int)std.encoding.ecdsa.SIG)
+        return err(229, "ws DER r=0 应报 SIG");
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der,
+        "3026022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551020101");
+    if (ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, c2_en })
+        != (int)std.encoding.ecdsa.SIG)
+        return err(230, "ws DER r=n 应报 SIG");
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der,
+        "3026020101022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    if (ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, c2_en })
+        != (int)std.encoding.ecdsa.SIG)
+        return err(231, "ws DER s=n 应报 SIG");
+
+    c2_rn = ec_unhex(c2_rb, (int)sizeof c2_rb, "00");
+    c2_sn = ec_unhex(c2_sb, (int)sizeof c2_sb, "01");
+    if (c2_rn != 1 || c2_sn != 1
+        || ecws_rs_code(&c2_s, &c2_w, ECDSA_P256,
+                        (u8[:]){ c2_rb, c2_rn }, (u8[:]){ c2_sb, c2_sn })
+           != (int)std.encoding.ecdsa.SIG)
+        return err(232, "ws 直接 r=0 应报 SIG");
+    c2_rn = ec_unhex(c2_rb, (int)sizeof c2_rb,
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    c2_sn = ec_unhex(c2_sb, (int)sizeof c2_sb, "01");
+    if (c2_rn != 32
+        || ecws_rs_code(&c2_s, &c2_w, ECDSA_P256,
+                        (u8[:]){ c2_rb, c2_rn }, (u8[:]){ c2_sb, c2_sn })
+           != (int)std.encoding.ecdsa.SIG)
+        return err(233, "ws 直接 r=n 应报 SIG");
+
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der,
+        "304502200a602847dd49bdcc420d20ebacaa3d5c27d96dbbeee320a04c590baecf40c8a3022100b3edf5c9b85614b7ec7a4c0c55513996f457665194cc770936242c6c3d078c47");
+    if (c2_en != 71
+        || ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, c2_en - 1 })
+           != (int)std.encoding.ecdsa.DER)
+        return err(234, "ws 截断 DER 应报 DER");
+    if (ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, 0 })
+        != (int)std.encoding.ecdsa.DER)
+        return err(235, "ws 空 DER 应报 DER");
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der,
+        "30460221000a602847dd49bdcc420d20ebacaa3d5c27d96dbbeee320a04c590baecf40c8a3022100b3edf5c9b85614b7ec7a4c0c55513996f457665194cc770936242c6c3d078c47");
+    if (ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, c2_en })
+        != (int)std.encoding.ecdsa.DER)
+        return err(236, "ws 非最短 INTEGER 应报 DER");
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der, "3006020180020101");
+    if (ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, c2_en })
+        != (int)std.encoding.ecdsa.DER)
+        return err(237, "ws 负 INTEGER 应报 DER");
+
+    c2_pn = ec_unhex(c2_pub, (int)sizeof c2_pub,
+        "04a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef073aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76da1");
+    c2_pub[c2_pn - 1] = (u8)(c2_pub[c2_pn - 1] ^ 1u);
+    if (ecws_init_code(&c2_k, &c2_w, ECDSA_P256, (u8[:]){ c2_pub, c2_pn })
+        != (int)std.encoding.ecdsa.POINT)
+        return err(238, "ws 离曲线点应报 POINT");
+    c2_pub[0] = 0x05;
+    if (ecws_init_code(&c2_k, &c2_w, ECDSA_P256, (u8[:]){ c2_pub, c2_pn })
+        != (int)std.encoding.ecdsa.POINT)
+        return err(239, "ws 非法点前缀应报 POINT");
+
+    c2_pn = ec_unhex(c2_pub, (int)sizeof c2_pub,
+        "04a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef073aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76da1");
+    if (ecws_init_code(&c2_k, &c2_w, ECDSA_P256, (u8[:]){ c2_pub, c2_pn }) != 0)
+        return err(240, "ws 曲线负例基线公钥 init 失败");
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der,
+        "3065023100c8d481e28cc56d6a94422fdbcaae47ea08c211f6aa06e0b4714c1500c270514432a65048fce4604ac4ff737d39defd0e0230146af0e688ccdfb510fe9df4d38cc15e5191cb0ba350b7920e050348f852bc56ce36845d6b3a05c1ed550675acdd206d");
+    if (c2_en != 103
+        || ecws_der_code(&c2_s, &c2_w, ECDSA_P384, (u8[:]){ c2_der, c2_en }) != 0)
+        return err(241, "ws P-384 签名 decode 失败");
+    c2_dn = ec_unhex(c2_dig, (int)sizeof c2_dig,
+        "26287332c4c00512bf0aaff99c6f0f4f2dd6cb070949073f33225cb9722a38e4");
+    if (ecws_verify_code(&c2_k, &c2_w, &c2_s, (u8[:]){ c2_dig, c2_dn })
+        != (int)std.encoding.ecdsa.CURVE)
+        return err(242, "ws 公钥/签名曲线不一致应报 CURVE");
+    if (ecws_init_code(&c2_k, &c2_w, 99, (u8[:]){ c2_pub, c2_pn })
+        != (int)std.encoding.ecdsa.CURVE)
+        return err(243, "ws 未知曲线 init 应报 CURVE");
+    if (ecws_der_code(&c2_s, &c2_w, 99, (u8[:]){ c2_der, c2_en })
+        != (int)std.encoding.ecdsa.CURVE)
+        return err(244, "ws 未知曲线 decode 应报 CURVE");
+
+    c2_pn = ec_unhex(c2_pub, (int)sizeof c2_pub,
+        "04a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef073aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76da1");
+    if (ecws_init_code(&c2_k, &c2_w, ECDSA_P256, (u8[:]){ c2_pub, c2_pn }) != 0)
+        return err(245, "ws 错公钥基线 init 失败");
+    c2_dn = ec_unhex(c2_dig, (int)sizeof c2_dig,
+        "de45fc7a528bd53a7a593cd29920687ebfe59b8b704b1fccd520a56e37824590");
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der,
+        "3045022062c6fd8e4487e8d8d50d4e3b75dc8178975b0d8fbb19194d939fd4ea47906561022100acb8ee98b37a82bba280ad2b63beeb2094f203689e42d644deaf4bcc3787fc63");
+    if (c2_dn != 32 || c2_en != 71)
+        return err(246, "ws 错公钥夹具长度不对");
+    if (ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, c2_en }) != 0)
+        return err(247, "ws 错公钥签名 decode 失败");
+    if (ecws_verify_code(&c2_k, &c2_w, &c2_s, (u8[:]){ c2_dig, c2_dn })
+        != (int)std.encoding.ecdsa.MISMATCH)
+        return err(248, "ws 错误公钥应报 MISMATCH");
+
+    c2_pn = ec_unhex(c2_pub, (int)sizeof c2_pub,
+        "04a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef073aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76da1");
+    c2_dn = ec_unhex(c2_dig, (int)sizeof c2_dig,
+        "26287332c4c00512bf0aaff99c6f0f4f2dd6cb070949073f33225cb9722a38e4");
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der,
+        "304502200a602847dd49bdcc420d20ebacaa3d5c27d96dbbeee320a04c590baecf40c8a3022100b3edf5c9b85614b7ec7a4c0c55513996f457665194cc770936242c6c3d078c47");
+    if (ecws_init_code(&c2_k, c2_nw, ECDSA_P256, (u8[:]){ c2_pub, c2_pn })
+        != (int)std.encoding.ecdsa.INVAL)
+        return err(249, "ws init 空工作区应报 INVAL");
+    if (ecws_init_xy_code(&c2_k, c2_nw, ECDSA_P256,
+                          (u8[:]){ c2_rb, 0 }, (u8[:]){ c2_sb, 0 })
+        != (int)std.encoding.ecdsa.INVAL)
+        return err(250, "ws init_xy 空工作区应报 INVAL");
+    if (ecws_der_code(&c2_s, c2_nw, ECDSA_P256, (u8[:]){ c2_der, c2_en })
+        != (int)std.encoding.ecdsa.INVAL)
+        return err(251, "ws decode_der 空工作区应报 INVAL");
+    if (ecws_rs_code(&c2_s, c2_nw, ECDSA_P256,
+                     (u8[:]){ c2_rb, 1 }, (u8[:]){ c2_sb, 1 })
+        != (int)std.encoding.ecdsa.INVAL)
+        return err(252, "ws decode_rs 空工作区应报 INVAL");
+    if (ecws_verify_code(&c2_k, c2_nw, &c2_s, (u8[:]){ c2_dig, c2_dn })
+        != (int)std.encoding.ecdsa.INVAL)
+        return err(253, "ws verify 空工作区应报 INVAL");
+
+    if (ecws_init_code(&c2_k, &c2_w, ECDSA_P256, (u8[:]){ c2_pub, c2_pn }) != 0)
+        return err(254, "ws 负例后复用 P-256 init 失败");
+    if (ecws_der_code(&c2_s, &c2_w, ECDSA_P256, (u8[:]){ c2_der, c2_en }) != 0)
+        return err(255, "ws 负例后复用 P-256 decode 失败");
+    if (ecws_verify_code(&c2_k, &c2_w, &c2_s, (u8[:]){ c2_dig, c2_dn }) != 0)
+        return err(256, "ws 负例后复用 P-256 验签失败");
+
+    c2_pn = ec_unhex(c2_pub, (int)sizeof c2_pub,
+        "04d2ad9e235bb0e78c9bdbe15d7a99bff9024d17cd8b4dea61412e20e2afedd5a62f190ae02421d1526b278475b33696ccd91eb5dd8f196fc8cf68d3a1207ec8aab47c78a97ef8f31919777a8612d5e748fb41518842b4800cce630c489f7e9c43");
+    c2_dn = ec_unhex(c2_dig, (int)sizeof c2_dig,
+        "f6047b53f1d7101fef10955b21509569757568f25fad31cbb67223f69a7974f5594a4bd27925123458ddcaab2a144b21");
+    c2_en = ec_unhex(c2_der, (int)sizeof c2_der,
+        "3065023100c8d481e28cc56d6a94422fdbcaae47ea08c211f6aa06e0b4714c1500c270514432a65048fce4604ac4ff737d39defd0e0230146af0e688ccdfb510fe9df4d38cc15e5191cb0ba350b7920e050348f852bc56ce36845d6b3a05c1ed550675acdd206d");
+    if (c2_pn != 97 || c2_dn != 48 || c2_en != 103)
+        return err(257, "ws P-384 复用夹具长度不对");
+    if (ecws_init_code(&c2_k, &c2_w, ECDSA_P384, (u8[:]){ c2_pub, c2_pn }) != 0)
+        return err(258, "ws 负例后复用 P-384 init 失败");
+    if (ecws_der_code(&c2_s, &c2_w, ECDSA_P384, (u8[:]){ c2_der, c2_en }) != 0)
+        return err(259, "ws 负例后复用 P-384 decode 失败");
+    if (ecws_verify_code(&c2_k, &c2_w, &c2_s, (u8[:]){ c2_dig, c2_dn }) != 0)
+        return err(260, "ws 负例后复用 P-384 验签失败");
+}
+
