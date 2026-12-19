@@ -12581,7 +12581,8 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
             em_todo(self, "AE_CAST without type", e->line, e->col);
         /* ISO C 禁止函数指针与对象指针直接强转（gcc -pedantic 报
          * -Wpedantic）；用联合体成员转换保住值比较语义。 */
-        if (e->type && e->a && e->type->kind == AT_PTR) {
+        if (e->type && e->a && e->type->kind == AT_PTR
+            && !em_rval_is_fnlit(e->a)) {
             AstType *ft = em_resolve_td(self, em_expr_type(self, e->a));
 
             if (ft && ft->kind == AT_PTR && ft->elem
