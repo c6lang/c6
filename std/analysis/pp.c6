@@ -3258,6 +3258,61 @@ static void pp_do_directive(Pp *pp, PpTok *hash_tok, PpTok *d, int dn,
             && pp_streq_c(d[1].text, "once") && file_id >= 0
             && file_id < PP_MAX_FILES)
             pp->file_once[file_id] = 1;
+        else if (active && dn >= 2 && d[1].kind == PT_IDENT
+                 && pp_streq_c(d[1].text, "pack")) {
+            /* `#pragma pack(push,1)` / `pack(pop)` / `pack(N)` 往 token 流里
+             * 注入 `__c6_pack(N);`，让语法分析在正确位置切换布局口径。 */
+            int pv = 0;
+            int k = 2;
+            int ok = 0;
+
+            if (k < dn && pp_tok_is(&d[k], "(")) {
+                k++;
+                if (k < dn && d[k].kind == PT_IDENT
+                    && pp_streq_c(d[k].text, "push")) {
+                    k++;
+                    pv = 0;
+                    if (k < dn && pp_tok_is(&d[k], ","))
+                        k++;
+                    if (k < dn && d[k].kind == PT_NUM) {
+                        i64 v = pp_parse_int(d[k].text, &ok);
+                        pv = (int)v;
+                    }
+                } else if (k < dn && d[k].kind == PT_IDENT
+                           && pp_streq_c(d[k].text, "pop")) {
+                    k++;
+                    pv = 0;
+                    if (k < dn && pp_tok_is(&d[k], ","))
+                        k++;
+                    if (k < dn && d[k].kind == PT_NUM) {
+                        i64 v = pp_parse_int(d[k].text, &ok);
+                        pv = (int)v;
+                    }
+                } else if (k < dn && d[k].kind == PT_NUM) {
+                    i64 v = pp_parse_int(d[k].text, &ok);
+                    pv = (int)v;
+                }
+            }
+            {
+                PpTok q = { 0 };
+
+                q = pp_tok_syn(pp, PT_IDENT, S("__c6_pack"), hash_tok);
+                q.flags = 1;
+                pp_tb_push(pp, out, q);
+                q = pp_tok_syn(pp, PT_PUNCT, S("("), hash_tok);
+                q.flags = 1;
+                pp_tb_push(pp, out, q);
+                q = pp_mk_num_i64(pp, (i64)pv, hash_tok);
+                q.flags = 1;
+                pp_tb_push(pp, out, q);
+                q = pp_tok_syn(pp, PT_PUNCT, S(")"), hash_tok);
+                q.flags = 1;
+                pp_tb_push(pp, out, q);
+                q = pp_tok_syn(pp, PT_PUNCT, S(";"), hash_tok);
+                q.flags = 1;
+                pp_tb_push(pp, out, q);
+            }
+        }
         return;
     }
     if (active)
