@@ -7593,6 +7593,10 @@ static int ps_is_decl(Parser *self)
         return 1;
     if (self->tok.kind != TK_IDENT)
         return 0;
+    /* [GC 批次] `new T;` / `new T[n];` 是表达式语句（丢弃的 new），不是声明：
+     * 以前 `new Node;` 被「IDENT + IDENT 像类型+名」误判成声明。 */
+    if (ps_is_ident(self, "new"))
+        return 0;
     if (ps_is_ident(self, "typeof") || ps_is_ident(self, "__typeof__"))
         return 1;
     /* 批次 16（E-1）：`__thread int *p = &a;` 写在函数体里时，下面那条

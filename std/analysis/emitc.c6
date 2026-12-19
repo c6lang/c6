@@ -200,6 +200,10 @@ enum EmitCLimits {
     /* 批次 15：GNU 区间 case `case lo ... hi:` 的发射约束。 */
     EMITC_CASE_MAX_SPAN = 256, /* 跨度上限：hi-lo+1 超过它就不展开，显式 TODO（防产出行数爆炸的 C） */
     EMITC_CASE_MAX = 128,      /* 单 switch 内为重叠检测而登记的 case 分支上限 */
+    /* [GC 批次] 托管引用按需运行时/描述符/全局根/TU 内 spawn 包装器上限 */
+    EMITC_MAX_GCS = 128,
+    EMITC_MAX_GC_ROOTS = 128,
+    EMITC_MAX_GC_SPAWNS = 16,
 };
 
 /* 模块符号表条目的种类；em_sym_find 的 kinds 是 (1 << 本枚举值) 的掩码 */
@@ -282,7 +286,12 @@ struct EmitOpts {
 enum EmCleanKind {
     EM_CL_DEFER = 0,         /* defer / errdefer（body != 0） */
     EM_CL_VAR,               /* 块内声明的 `__attribute__((cleanup(fn)))` */
-    EM_CL_FOR_INIT           /* 同上，但挂在为这条 for 现搭的合成块里 */
+    EM_CL_FOR_INIT,          /* 同上，但挂在为这条 for 现搭的合成块里 */
+    /* [GC 批次] 托管局部量自动清理 */
+    EM_CL_GC_VAR,            /* @T/own/shared 单槽 -> c6_gc_release_slot */
+    EM_CL_GC_WEAK,           /* weak @T 单槽 -> c6_gc_weak_clear */
+    EM_CL_GC_ARR,            /* @T/own/shared 数组 -> c6_gc_release_arr */
+    EM_CL_GC_ARR_WEAK        /* weak @T 数组 -> c6_gc_weak_arr_clear */
 };
 
 /* defer/errdefer/cleanup 清理项：按源码顺序登记，退出时逆序展开。 */
@@ -296,6 +305,7 @@ struct EmClean {
     Str fn;
     Str var;
     int kind;                /* EmCleanKind */
+    i64 gc_n;                /* [GC 批次] 托管数组元素数 */
 };
 
 /* 批次 N1-a：发射期「反查真原文件位置」的挂子。
@@ -549,6 +559,25 @@ struct EmitC {
      * 「this statement may fall through」（cleanup_attr.c 的红正是这条）。
      * 标号/分支汇合/循环出口这些「新入口」把它清回 0。 */
     int flow_dead;
+    /* [GC 批次] 托管引用（@T/weak/own/shared/move/drop）按需扫描状态。
+     * 全部在 em_pass_reset_extra 清空，避免两趟/多 unit 串味。 */
+    int need_gc;                       /* 本 TU 用到托管引用（需 GC 运行时） */
+    int need_gc_spawn;                 /* 本 TU 用了 spawn */
+    int gc_keep;                       /* 1=当前表达式处于「保留所有权」语境（初始化/返回/转移） */
+    int n_gc_need;                     /* 需要描述符的 struct tag 列表 */
+    Str gc_need_tag[EMITC_MAX_GCS];
+    AstUnit *gc_need_unit[EMITC_MAX_GCS];
+    int n_gc_roots;                    /* 文件作用域托管变量（构造函数注册根） */
+    Str gc_root_name[EMITC_MAX_GC_ROOTS];
+    AstUnit *gc_root_unit[EMITC_MAX_GC_ROOTS];
+    int gc_root_kind[EMITC_MAX_GC_ROOTS]; /* 0=weak, 1=strong/own/shared */
+    int gc_root_arr[EMITC_MAX_GC_ROOTS];  /* 1=托管引用数组（逐元素注册根） */
+    i64 gc_root_n[EMITC_MAX_GC_ROOTS];    /* 数组元素个数 */
+    int n_gc_spawn;                    /* spawn 目标函数名（TU 内生成 trampoline） */
+    Str gc_spawn_name[EMITC_MAX_GC_SPAWNS];
+    AstUnit *gc_spawn_unit[EMITC_MAX_GC_SPAWNS];
+    AstDecl *gc_spawn_decl[EMITC_MAX_GC_SPAWNS];
+    int gc_desc_done[EMITC_MAX_GCS];   /* 描述符递归发射完成标记 */
 };
 
 /* 批次 9 用到的内部接口先声明（定义在文件后面的「批次 9」段里）：
@@ -587,6 +616,10 @@ static Str em_sym_cname(EmitC *self, int i);
 static void em_test_register(EmitC *self, AstDecl *d);
 static void em_test_func(EmitC *self, int n, AstDecl *d);
 static void em_ref_method_name(EmitC *self, Str sname, Str mname);
+/* [GC 批次] spawn 参数块辅助（定义在文件后段的 aux 段） */
+static int em_gc_param_count(AstDecl *fd);
+static AstParam *em_gc_param_at(AstDecl *fd, int idx);
+static Str em_gc_arg_name(int i);
 
 /* ---- 小工具：视图比较 ---- */
 
@@ -632,6 +665,108 @@ static int em_str_has_prefix(Str a, const char *z)
         if (a.s.data[i] != z[i])
             return 0;
     return 1;
+}
+
+/* [GC 批次] 托管引用类型判定：@T / weak @T / own @T / shared @T。
+ * 0=非托管；1=strong(@T)；2=weak；3=own；4=shared。
+ * base 输出剥掉全部托管包装后的底层类型。 */
+static AstType *em_gc_unwrap(AstType *t)
+{
+    int guard = 0;
+
+    while (t && guard < 8) {
+        if (t->kind == AT_MANAGED || t->kind == AT_WEAK
+            || t->kind == AT_OWN || t->kind == AT_SHARED)
+            t = t->elem;
+        else
+            break;
+        guard++;
+    }
+    return t;
+}
+
+static int em_gc_kind_of(AstType *t, AstType **base)
+{
+    int k = 0;
+    int guard = 0;
+
+    while (t && guard < 8) {
+        if (t->kind == AT_WEAK)
+            k = 2;
+        else if (t->kind == AT_SHARED)
+            { if (!k) k = 4; }
+        else if (t->kind == AT_OWN)
+            { if (!k) k = 3; }
+        else if (t->kind == AT_MANAGED)
+            { if (!k) k = 1; }
+        else
+            break;
+        t = t->elem;
+        guard++;
+    }
+    if (base)
+        *base = t;
+    return k;
+}
+
+/* [GC 批次] 字段描述符 kind：weak 保留 2，own 保留 3，其余 strong/shared 按 1。 */
+static int em_gc_desc_kind(int k)
+{
+    if (k == 2)
+        return 2;
+    if (k == 3)
+        return 3;
+    return 1;
+}
+
+/* [GC 批次] 表达式是否是可寻址的左值（取弱槽地址/保留原槽所有权用）。 */
+static int em_gc_is_lvalue(AstExpr *e)
+{
+    if (!e)
+        return 0;
+    if (e->kind == AE_IDENT || e->kind == AE_MEMBER || e->kind == AE_INDEX)
+        return 1;
+    if (e->kind == AE_UNARY && e->op == AST_OP_DEREF)
+        return 1;
+    return 0;
+}
+
+/* [GC 批次] 定长托管引用数组类型判定：返回元素托管 kind 或 0，*n=长度。 */
+static int em_gc_array_info(AstType *t, AstType **elem, i64 *n)
+{
+    AstType *eb = 0;
+    int k = 0;
+
+    if (elem)
+        *elem = 0;
+    if (n)
+        *n = -1;
+    if (!t || t->kind != AT_ARRAY || !t->elem)
+        return 0;
+    k = em_gc_kind_of(t->elem, &eb);
+    if (k <= 0)
+        return 0;
+    if (elem)
+        *elem = eb;
+    if (n)
+        *n = (t->has_len && t->n_elem >= 0) ? t->n_elem : 1;
+    return k;
+}
+
+/* [GC 批次] 声明类型是否会触发 GC 清理（单槽托管或托管引用数组）。 */
+static int em_gc_type_is_managed(AstType *t)
+{
+    AstType *b = 0;
+    AstType *el = 0;
+    i64 n = -1;
+
+    if (!t)
+        return 0;
+    if (em_gc_kind_of(t, &b) > 0)
+        return 1;
+    if (em_gc_array_info(t, &el, &n) > 0)
+        return 1;
+    return 0;
 }
 
 static Str em_empty(void)
@@ -892,6 +1027,12 @@ static void em_ident(EmitC *self, Str name)
         return;
     if (name.s.len <= 0 || !name.s.data) {
         em_ch(self, '_');
+        return;
+    }
+    if (em_str_has_prefix(name, "__c6_gc_")) {
+        /* [GC 批次] 运行时公开 ABI 名（__c6_gc_live/refcount/...）由用户
+         * 直接调，必须原样落到 c6rt.h / inline runtime 的声明上。 */
+        em_sv(self, name);
         return;
     }
     if (em_str_has_prefix(name, "c6_") || em_str_has_prefix(name, "__c6_")
@@ -1377,6 +1518,9 @@ static const struct EmVis em_vis_tab[] = {
       "extern char *strtok_r(char *s, const char *delim, char **saveptr);" },
     { "strcasecmp", EMVIS_F_POSIX, "<strings.h>",
       "extern int strcasecmp(const char *s1, const char *s2);" },
+    /* [GC 批次] gc_thread.c6 的限时等待用 usleep：glibc 在严格 -std=c99 下
+     * 不声明的 BSD/POSIX 扩展，补 _GNU_SOURCE + <unistd.h> 与兜底原型。 */
+    { "usleep", EMVIS_F_GNU, "<unistd.h>", "extern int usleep(unsigned int usec);" },
     { 0, 0, 0, 0 }
 };
 
@@ -1934,9 +2078,22 @@ static Str em_named_tag(Str name, int tag_kind)
 /* 表达式 t 求值为指针/值时其「接收者结构名」（去掉一层指针）；空=不是聚合 */
 static Str em_recv_struct(AstType *t, int *is_ptr)
 {
+    AstType *gb = 0;
+    int gk = 0;
+
     *is_ptr = 0;
     if (!t)
         return em_empty();
+    /* [GC 批次] @T/own/shared 接收者按底层聚合指针推方法接收者 */
+    gk = em_gc_kind_of(t, &gb);
+    if (gk > 0 && (gk == 1 || gk == 3 || gk == 4) && gb && t->kind != AT_PTR) {
+        if (gb->kind == AT_PTR && gb->elem) {
+            t = gb;
+        } else if (gb->kind == AT_NAMED || gb->kind == AT_STRUCT || gb->kind == AT_UNION) {
+            *is_ptr = 1;
+            return gb->name;
+        }
+    }
     if (t->kind == AT_PTR && t->elem) {
         if (t->elem->kind == AT_NAMED)
             { *is_ptr = 1; return t->elem->name; }
@@ -2063,6 +2220,17 @@ static AstType *em_struct_field_type(EmitC *self, AstType *t, Str name, int *is_
     *is_ptr = 0;
     if (!self || !t)
         return 0;
+    /* [GC 批次] 托管引用字段先剥包装（@T/weak/own/shared 都是指针语义） */
+    {
+        AstType *gb = 0;
+        int gk = em_gc_kind_of(t, &gb);
+        if (gk > 0 && gb) {
+            *is_ptr = 1;
+            t = gb;
+            if (t->kind == AT_PTR && t->elem)
+                t = t->elem;
+        }
+    }
     if (t->kind == AT_NAMED && t->tag_kind == AST_TAG_NONE) {
         x = em_typedef_find(self, t->name);
         if (x)
@@ -2159,6 +2327,9 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
     if (e->kind == AE_UNARY) {
         if (em_str_is(e->name, "@"))
             return em_expr_type(self, e->a);
+        /* [GC 批次] `new T` / `new T[n]` 的类型由 parse 存在节点上 */
+        if (em_str_is(e->name, "new"))
+            return e->type ? e->type : 0;
         t = em_expr_type(self, e->a);
         if (t && t->kind == AT_PTR
             && (e->op == AST_OP_DEREF || e->op == 0))
@@ -2216,7 +2387,8 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
         if (!t)
             return 0;
         if (t->kind == AT_PTR || t->kind == AT_ARRAY || t->kind == AT_SLICE
-            || t->kind == AT_MANAGED || t->kind == AT_WEAK || t->kind == AT_OWN)
+            || t->kind == AT_MANAGED || t->kind == AT_WEAK || t->kind == AT_OWN
+            || t->kind == AT_SHARED)
             return t->elem;
         if (t->kind == AT_TUPLE && e->b && e->b->kind == AE_INT)
             return em_tuple_elem(t, e->b->ival);
@@ -2244,6 +2416,9 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
             AstType *ft = em_name_lookup(self, e->a->name);
             AstType *ct = 0;
 
+            /* [GC 批次] move(x) 的类型跟随实参（所有权转移后仍同类型） */
+            if (em_str_is(e->a->name, "move") && e->args)
+                return em_expr_type(self, e->args);
             if (em_is_top_func_name(self, e->a->name))
                 return ft;
             ct = em_closure_resolve(self, ft);
@@ -2279,6 +2454,81 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
     }
     if (e->kind == AE_TRY || e->kind == AE_CATCH)
         return em_expr_type(self, e->a);
+    return 0;
+}
+
+/* [GC 批次] 调用的返回类型若是强/own/shared 托管引用，调用结果是一份
+ * 「热引用」（fresh ownership）：调用者要么存进自有槽，要么临时借用后释放。
+ * move 单独在表达式内部处理，不在此列。 */
+static int em_gc_call_kind(EmitC *self, AstExpr *e)
+{
+    AstType *rt = 0;
+    AstType *base = 0;
+    int k = 0;
+
+    if (!self || !e || e->kind != AE_CALL)
+        return 0;
+    if (e->a && e->a->kind == AE_IDENT && em_str_is(e->a->name, "move"))
+        return 0;
+    rt = em_expr_type(self, e);
+    k = em_gc_kind_of(rt, &base);
+    if (k == 1 || k == 3 || k == 4)
+        return k;
+    return 0;
+}
+
+/* [GC 批次] 表达式是否直接产生一份新的所有权（new / move / 托管返回调用）。 */
+static int em_gc_rhs_fresh(EmitC *self, AstExpr *e)
+{
+    if (!self || !e)
+        return 0;
+    if (e->kind == AE_UNARY && em_str_is(e->name, "new"))
+        return 1;
+    if (e->kind == AE_CALL) {
+        if (e->a && e->a->kind == AE_IDENT && em_str_is(e->a->name, "move"))
+            return 1;
+        if (em_gc_call_kind(self, e) > 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* [GC 批次] 空值常量（NULL / 0）。 */
+static int em_gc_rhs_null(AstExpr *e)
+{
+    if (!e)
+        return 0;
+    if (e->kind == AE_INT && e->ival == 0)
+        return 1;
+    if (e->kind == AE_IDENT && (em_str_is(e->name, "NULL")
+        || em_str_is(e->name, "null") || em_str_is(e->name, "nil")))
+        return 1;
+    return 0;
+}
+
+/* [GC 批次] 表达式树里是否含可能进临时队列的托管热值（new/move/托管调用）。 */
+static int em_gc_expr_contains_tmp(EmitC *self, AstExpr *e)
+{
+    if (!self || !e)
+        return 0;
+    if (e->kind == AE_UNARY && em_str_is(e->name, "new"))
+        return 1;
+    if (e->kind == AE_CALL) {
+        if (e->a && e->a->kind == AE_IDENT && em_str_is(e->a->name, "move"))
+            return 1;
+        if (em_gc_call_kind(self, e) > 0)
+            return 1;
+    }
+    if (em_gc_expr_contains_tmp(self, e->a))
+        return 1;
+    if (em_gc_expr_contains_tmp(self, e->b))
+        return 1;
+    if (em_gc_expr_contains_tmp(self, e->c))
+        return 1;
+    if (em_gc_expr_contains_tmp(self, e->args))
+        return 1;
+    if (em_gc_expr_contains_tmp(self, e->next))
+        return 1;
     return 0;
 }
 
@@ -3163,10 +3413,14 @@ static void em_scan_type(EmitC *self, AstType *t)
         return;
     case AT_PTR:
     case AT_ARRAY:
+        em_scan_type(self, t->elem);
+        em_scan_expr(self, t->len_expr);
+        return;
     case AT_MANAGED:
     case AT_WEAK:
     case AT_OWN:
     case AT_SHARED:
+        self->need_gc = 1;   /* [GC 批次] 出现托管引用类型即需运行时 */
         em_scan_type(self, t->elem);
         em_scan_expr(self, t->len_expr);
         return;
@@ -3327,6 +3581,155 @@ static void em_ge_walk(EmitC *self, AstExpr *e)
     em_ge_walk(self, e->args);
 }
 
+/* [GC 批次] 扫描期登记需要描述符的 struct tag（new 的底层聚合 + 按值嵌入的
+ * 内部聚合）。描述符只对含托管字段或带 drop 的类型有意义，但这里宁可给
+ * 每个 new 到的 struct 都发（emit 决定 drop/字段表），避免发射期再查表串趟。 */
+static int em_gc_need_find(EmitC *self, Str tag, AstUnit *u)
+{
+    int i = 0;
+
+    if (!self)
+        return -1;
+    for (i = 0; i < self->n_gc_need; i++)
+        if (em_str_eq(self->gc_need_tag[i], tag) && self->gc_need_unit[i] == u)
+            return i;
+    return -1;
+}
+
+static int em_gc_need_add(EmitC *self, Str tag, AstUnit *u)
+{
+    int i = 0;
+
+    if (!self || tag.s.len <= 0)
+        return -1;
+    if (em_gc_need_find(self, tag, u) >= 0)
+        return em_gc_need_find(self, tag, u);
+    if (self->n_gc_need >= EMITC_MAX_GCS)
+        return -1;
+    i = self->n_gc_need++;
+    self->gc_need_tag[i] = tag;
+    self->gc_need_unit[i] = u;
+    self->gc_desc_done[i] = 0;
+    return i;
+}
+
+static void em_gc_need_add_type(EmitC *self, AstType *t, AstUnit *u)
+{
+    AstType *base = 0;
+    AstDecl *sd = 0;
+
+    if (!self || !t)
+        return;
+    if (!u)
+        u = self->cur_unit;
+    base = t;
+    if (base->kind == AT_ARRAY)
+        base = base->elem;
+    (void)em_gc_kind_of(base, &base);
+    base = em_resolve_td(self, base);
+    if (!base || (base->kind != AT_NAMED && base->kind != AT_STRUCT))
+        return;
+    if (base->name.s.len <= 0)
+        return;
+    sd = em_struct_find(self, base->name);
+    if (!sd || (sd->kind != AD_STRUCT && sd->kind != AD_UNION))
+        return;
+    (void)em_gc_need_add(self, base->name, u);
+}
+
+static int em_gc_spawn_find(EmitC *self, Str name, AstUnit *u)
+{
+    int i = 0;
+
+    if (!self)
+        return -1;
+    for (i = 0; i < self->n_gc_spawn; i++)
+        if (em_str_eq(self->gc_spawn_name[i], name) && self->gc_spawn_unit[i] == u)
+            return i;
+    return -1;
+}
+
+static AstDecl *em_gc_find_func_decl(EmitC *self, AstUnit *u, Str name)
+{
+    AstDecl *d = 0;
+    AstDecl *proto = 0;
+
+    if (!self || !u || name.s.len <= 0)
+        return 0;
+    for (d = u->decls; d; d = d->next) {
+        if (d->kind != AD_FUNC || !em_str_eq(d->name, name))
+            continue;
+        if (d->body)
+            return d;
+        if (!proto)
+            proto = d;
+    }
+    return proto;
+}
+
+static void em_gc_spawn_add(EmitC *self, AstExpr *call)
+{
+    Str name = em_empty();
+    AstUnit *u = 0;
+    int i = 0;
+
+    if (!self || !call || call->kind != AE_CALL)
+        return;
+    if (!call->a || call->a->kind != AE_IDENT)
+        return;
+    name = call->a->name;
+    u = self->cur_unit;
+    self->need_gc = 1;
+    self->need_gc_spawn = 1;
+    if (em_gc_spawn_find(self, name, u) >= 0)
+        return;
+    if (self->n_gc_spawn >= EMITC_MAX_GC_SPAWNS)
+        return;
+    i = self->n_gc_spawn++;
+    self->gc_spawn_name[i] = name;
+    self->gc_spawn_unit[i] = u;
+    self->gc_spawn_decl[i] = em_gc_find_func_decl(self, u, name);
+}
+
+static void em_gc_root_add(EmitC *self, AstDecl *d)
+{
+    AstType *base = 0;
+    AstType *el = 0;
+    i64 an = 1;
+    int k = 0;
+    int ak = 0;
+    int kind = 1;
+    int is_arr = 0;
+    int i = 0;
+
+    if (!self || !d || d->name.s.len <= 0)
+        return;
+    k = em_gc_kind_of(d->type, &base);
+    if (k <= 0) {
+        /* [GC 批次] 文件作用域托管引用数组也逐个元素登记根 */
+        ak = em_gc_array_info(d->type, &el, &an);
+        if (ak <= 0)
+            return;
+        is_arr = 1;
+        k = ak;
+    }
+    if (k == 2)
+        kind = 0;
+    if (self->n_gc_roots >= EMITC_MAX_GC_ROOTS)
+        return;
+    for (i = 0; i < self->n_gc_roots; i++)
+        if (em_str_eq(self->gc_root_name[i], d->name)
+            && self->gc_root_unit[i] == self->cur_unit)
+            return;
+    self->need_gc = 1;
+    i = self->n_gc_roots++;
+    self->gc_root_name[i] = d->name;
+    self->gc_root_unit[i] = self->cur_unit;
+    self->gc_root_kind[i] = kind;
+    self->gc_root_arr[i] = is_arr;
+    self->gc_root_n[i] = an > 0 ? an : 1;
+}
+
 static void em_scan_expr(EmitC *self, AstExpr *e)
 {
     AstFStrPart *p = 0;
@@ -3356,6 +3759,14 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
     }
     if (e->kind == AE_MEMBER)
         em_scan_qual_ref(self, e);
+    /* [GC 批次] new/move 扫描与描述符需求登记 */
+    if (e->kind == AE_UNARY && em_str_is(e->name, "new")) {
+        self->need_gc = 1;
+        em_gc_need_add_type(self, e->type, self->cur_unit);
+    }
+    if (e->kind == AE_CALL && e->a && e->a->kind == AE_IDENT
+        && em_str_is(e->a->name, "move"))
+        self->need_gc = 1;
     if (e->kind == AE_FN_LIT) {
         self->need_closure = 1;
         em_csig_add(self, e->type, e->params, e->flags);
@@ -3400,6 +3811,8 @@ static void em_scan_stmt(EmitC *self, AstStmt *s)
         self->need_err = 1;
     if (s->kind == AS_DEFER || s->kind == AS_ERRDEFER)
         self->need_err = 1;
+    if (s->kind == AS_SPAWN)
+        em_gc_spawn_add(self, s->expr);
     em_scan_type(self, s->type);
     em_scan_expr(self, s->expr);
     em_scan_expr(self, s->expr2);
@@ -4448,6 +4861,7 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
             if ((d->flags & AST_DF_THREAD_LOCAL) && d->name.s.len > 0
                 && self->n_tls_g < EMITC_MAX_TLS)
                 self->tls_g[self->n_tls_g++] = d->name;
+            em_gc_root_add(self, d);   /* [GC 批次] 全局托管槽注册为根 */
         }
         else if (d->kind == AD_TEST)
             em_test_register(self, d);
@@ -4460,7 +4874,7 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     self->rt_mode = self->opts.runtime_mode;
     self->need_slice_rt = (self->n_slices > 0);
     if (self->rt_mode == EMIT_RT_AUTO) {
-        if (self->n_slices <= 0 && !self->need_err && !self->need_fstr)
+        if (self->n_slices <= 0 && !self->need_err && !self->need_fstr && !self->need_gc)
             self->rt_mode = EMIT_RT_NONE;
         else
             self->rt_mode = self->opts.single_file ? EMIT_RT_INLINE : EMIT_RT_SHARED;
@@ -4468,7 +4882,8 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     self->rt_bounds = (self->rt_mode == EMIT_RT_SHARED || self->rt_mode == EMIT_RT_INLINE)
                       && !self->opts.no_bounds;
     self->need_slice_rt = self->rt_bounds && self->n_slices > 0;
-    self->need_runtime = (self->need_slice_rt || self->need_err || self->need_fstr)
+    /* [GC 批次] GC 运行时也走同一套按需内联/共享发射 */
+    self->need_runtime = (self->need_slice_rt || self->need_err || self->need_fstr || self->need_gc)
                          && (self->rt_mode == EMIT_RT_SHARED
                              || self->rt_mode == EMIT_RT_INLINE);
 }
@@ -4906,7 +5321,7 @@ static int em_sym_fn_mangled(EmitC *self, AstUnit *u, AstDecl *fd)
     for (i = 0; i < t.n_plain; i++)
         if (em_str_eq(t.plain[i], fd->name))
             hit_plain = 1;
-    return hit_dot && !hit_plain;
+    return (hit_dot && !hit_plain) || em_str_is(fd->name, "drop");
 }
 
 /* 一个 unit 的文件作用域外部符号全部登记（含 struct 内联方法、枚举成员） */
@@ -6481,12 +6896,21 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
     case AT_MANAGED:
     case AT_WEAK:
     case AT_OWN:
-    case AT_SHARED:
-        em_type_decl(self, t->elem, em_empty());
+    case AT_SHARED: {
+        /* [GC 批次] 所有托管/限定引用都是裸指针：剥掉嵌套包装再发底层类型，
+         * 避免 `shared @T` 这类双层包装发成 `T **`。 */
+        AstType *gb = em_gc_unwrap(t);
+
+        em_quals(self, t->flags);
+        if (!gb)
+            em_str(self, "void");
+        else
+            em_type_decl(self, gb, em_empty());
         em_str(self, " *");
         if (name.s.len > 0)
             em_ident(self, name);
         return;
+    }
     case AT_GENERIC: {
         int gi = em_gen_find(self, t);
 
@@ -7771,15 +8195,223 @@ static void em_bf16_init(EmitC *self, AstExpr *e, AstType *t, int runtime)
     em_str(self, " }");
 }
 
+/* [GC 批次] 托管引用发射辅助 ------------------------------------------------ */
+
+/* 生成可寻址槽表达式 `&(lvalue)`（弱槽读写/释放/迁移都要槽地址）。 */
+static void em_gc_slot_ref(EmitC *self, AstExpr *e)
+{
+    em_str(self, "&(");
+    em_expr(self, e);
+    em_ch(self, ')');
+}
+
+/* 类型底层聚合 tag（剥托管包装、数组取元素、解 typedef，并确认结构体表里有定义）。 */
+static Str em_gc_tag_of_type(EmitC *self, AstType *t)
+{
+    AstType *base = 0;
+    AstDecl *sd = 0;
+
+    if (!self || !t)
+        return em_empty();
+    base = t;
+    if (base->kind == AT_ARRAY)
+        base = base->elem;
+    (void)em_gc_kind_of(base, &base);
+    base = em_resolve_td(self, base);
+    if (!base)
+        return em_empty();
+    if (base->kind != AT_NAMED && base->kind != AT_STRUCT
+        && base->kind != AT_UNION)
+        return em_empty();
+    if (base->name.s.len <= 0)
+        return em_empty();
+    sd = em_struct_find(self, base->name);
+    if (!sd || (sd->kind != AD_STRUCT && sd->kind != AD_UNION))
+        return em_empty();
+    return base->name;
+}
+
+static int em_gc_desc_find(EmitC *self, AstType *t)
+{
+    Str tag = em_gc_tag_of_type(self, t);
+    int i = 0;
+
+    if (!self || tag.s.len <= 0)
+        return -1;
+    for (i = 0; i < self->n_gc_need; i++)
+        if (self->gc_need_unit[i] == self->cur_unit
+            && em_str_eq(self->gc_need_tag[i], tag))
+            return i;
+    for (i = 0; i < self->n_gc_need; i++)
+        if (em_str_eq(self->gc_need_tag[i], tag))
+            return i;
+    return -1;
+}
+
+static void em_gc_emit_desc_ptr(EmitC *self, AstType *t)
+{
+    Str tag = em_gc_tag_of_type(self, t);
+    int idx = em_gc_desc_find(self, t);
+
+    if (idx < 0 || tag.s.len <= 0) {
+        em_str(self, "0");
+        return;
+    }
+    em_str(self, "&c6_gc_desc_");
+    em_ident(self, tag);
+}
+
+/* `new T` / `new T[n]` / `new shared T`：所有对象头/字段析构由 GC 运行时按
+ * 描述符处理；表达式类型在 AST 节点 e->type 上。keep=1 时裸返回所有权，
+ * 否则包 c6_gc_tmp 进临时队列（语句尾 flush 释放借用实参/丢弃值）。 */
+static void em_gc_emit_new(EmitC *self, AstExpr *e)
+{
+    AstType *t = e ? e->type : 0;
+    AstType *base = 0;
+    int is_arr = 0;
+    int is_shared = 0;
+    int mgk = 0;
+    int keep = self->gc_keep;
+
+    if (!t) {
+        em_str(self, keep ? "c6_gc_new(sizeof(int), 0)"
+                          : "c6_gc_tmp(c6_gc_new(sizeof(int), 0))");
+        return;
+    }
+    base = t;
+    if (t->kind == AT_ARRAY) {
+        is_arr = 1;
+        base = t->elem;
+    }
+    mgk = em_gc_kind_of(base, &base);
+    if (mgk == 4)
+        is_shared = 1;
+    if (!base)
+        base = t;
+    if (!keep)
+        em_str(self, "c6_gc_tmp(");
+    if (is_arr) {
+        em_str(self, is_shared ? "c6_gc_new_arr_shared("
+                               : "c6_gc_new_arr(");
+        if (t->has_len && t->n_elem >= 0)
+            em_i64(self, t->n_elem);
+        else if (t->len_expr)
+            em_expr(self, t->len_expr);
+        else
+            em_str(self, "0");
+        em_str(self, ", sizeof(");
+        em_type_name(self, base);
+        em_str(self, "), ");
+        em_gc_emit_desc_ptr(self, t);
+        em_ch(self, ')');
+    } else {
+        em_str(self, is_shared ? "c6_gc_new_shared(sizeof("
+                               : "c6_gc_new(sizeof(");
+        em_type_name(self, base);
+        em_str(self, "), ");
+        em_gc_emit_desc_ptr(self, t);
+        em_ch(self, ')');
+    }
+    if (!keep)
+        em_ch(self, ')');
+}
+
+/* 托管赋值（plain assignment）：按目标种类/右值形态选 store/store_adopt/weak_store。 */
+static void em_gc_emit_assign(EmitC *self, AstExpr *e, int lk)
+{
+    AstExpr *rhs = e ? e->b : 0;
+    AstType *rb = 0;
+    int rk = 0;
+
+    if (lk == 2) {
+        em_str(self, "c6_gc_weak_store((void **)");
+        em_gc_slot_ref(self, e->a);
+        em_str(self, ", ");
+        if (em_gc_rhs_null(rhs))
+            em_str(self, "0");
+        else
+            em_expr(self, rhs);
+        em_ch(self, ')');
+        return;
+    }
+    if (em_gc_rhs_null(rhs)) {
+        em_str(self, "c6_gc_store_adopt((void **)");
+        em_gc_slot_ref(self, e->a);
+        em_str(self, ", 0)");
+        return;
+    }
+    rk = em_gc_kind_of(em_expr_type(self, rhs), &rb);
+    if (rk == 2 && em_gc_is_lvalue(rhs)) {
+        em_str(self, "c6_gc_store_adopt((void **)");
+        em_gc_slot_ref(self, e->a);
+        em_str(self, ", c6_gc_weak_upgrade((void **)");
+        em_gc_slot_ref(self, rhs);
+        em_str(self, "))");
+        return;
+    }
+    if (em_gc_rhs_fresh(self, rhs)) {
+        em_str(self, "c6_gc_store_adopt((void **)");
+        em_gc_slot_ref(self, e->a);
+        em_str(self, ", ");
+        self->gc_keep = 1;
+        em_expr(self, rhs);
+        self->gc_keep = 0;
+        em_ch(self, ')');
+        return;
+    }
+    em_str(self, "c6_gc_store((void **)");
+    em_gc_slot_ref(self, e->a);
+    em_str(self, ", ");
+    em_expr(self, rhs);
+    em_ch(self, ')');
+}
+
 static void em_expr(EmitC *self, AstExpr *e)
 {
+    int gccall = 0;
+    int gcmove = 0;
+    int gckeep = 0;
+    int gcwrap = 0;
+    AstType *gbase = 0;
+
     if (em_bf16_rvalue(self, e)) {
         em_str(self, "c6_bf16_load(");
         em_expr_inner(self, e);
         em_ch(self, ')');
         return;
     }
+    /* [GC 批次] 返回强/own/shared 引用的调用：keep=1 时裸调用（所有权直接
+     * 交给初始化槽/返回值/移交目标），否则包成临时借用值 c6_gc_tmp(...)，
+     * 由语句尾 c6_gc_tmp_flush() 归还计数。 */
+    if (self && self->need_gc && e && e->kind == AE_CALL) {
+        gccall = em_gc_call_kind(self, e);
+        if (e->a && e->a->kind == AE_IDENT && em_str_is(e->a->name, "move"))
+            gcmove = 1;
+    }
+    if (gccall > 0 || gcmove) {
+        gckeep = self->gc_keep;
+        self->gc_keep = 0;
+        if (!gckeep) {
+            gcwrap = 1;
+            if (gccall > 0) {
+                (void)em_gc_kind_of(em_expr_type(self, e), &gbase);
+                em_str(self, "((");
+                if (gbase)
+                    em_type_name(self, gbase);
+                else
+                    em_str(self, "void");
+                em_str(self, " *)c6_gc_tmp(");
+            } else {
+                em_str(self, "c6_gc_tmp(");
+            }
+        }
+    }
     em_expr_inner(self, e);
+    if (gcwrap) {
+        em_ch(self, ')');
+        if (gccall > 0)
+            em_ch(self, ')');
+    }
 }
 
 static void em_expr_inner(EmitC *self, AstExpr *e)
@@ -7907,6 +8539,18 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         AstExpr *cf = e->a;
         AstType *ct = 0;
 
+        /* [GC 批次] move(x)：交出槽内所有权并清零源槽，结果是一份裸热引用 */
+        if (cf && cf->kind == AE_IDENT && em_str_is(cf->name, "move")) {
+            if (e->args && em_gc_is_lvalue(e->args)) {
+                em_str(self, "c6_gc_move((void **)");
+                em_gc_slot_ref(self, e->args);
+                em_ch(self, ')');
+            } else {
+                em_todo(self, "move() needs an lvalue slot", e->line, e->col);
+                em_str(self, " 0");
+            }
+            return;
+        }
         /* `__builtin_constant_p(x)` 在发射期定值，不交给宿主编译器判：
          * gcc -O1 看见 `int v = 8;` 就把 `__builtin_constant_p(v)` 折成 1，
          * tests/c/const_builtin.c:47 的 `if (__builtin_constant_p(v)) return 5;`
@@ -8075,6 +8719,11 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
                 em_expr(self, e->a);
             return;
         }
+        /* [GC 批次] new T / new T[n] / new shared T */
+        if (e->op == AST_OP_NONE && em_str_is(e->name, "new")) {
+            em_gc_emit_new(self, e);
+            return;
+        }
         if (e->op != AST_OP_POS && e->op != AST_OP_NEG
             && e->op != AST_OP_NOT && e->op != AST_OP_BNOT
             && e->op != AST_OP_ADDR && e->op != AST_OP_DEREF
@@ -8109,8 +8758,18 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         return;
     case AE_ASSIGN: {
         AstType *lt = em_expr_type(self, e->a);
+        AstType *lb = 0;
         int plain_assign = (e->op == 0 || e->op == AST_OP_ASSIGN);
+        int lk = 0;
 
+        /* [GC 批次] 托管槽赋值：普通 `=` 加引用计数/弱引用登记 */
+        if (self->need_gc && plain_assign) {
+            lk = em_gc_kind_of(lt, &lb);
+            if (lk > 0) {
+                em_gc_emit_assign(self, e, lk);
+                return;
+            }
+        }
         if (em_is_bf16_type(self, lt)) {
             em_str(self, "c6_bf16_store(&");
             em_expr_inner(self, e->a);
@@ -8616,6 +9275,51 @@ static void em_cleanup_call(EmitC *self, Str fn, Str var)
     em_str(self, ");\n");
 }
 
+/* [GC 批次] 单条清理项发射：defer 体 / cleanup(fn) / 托管槽释放 / 弱槽注销 /
+ * 托管数组逐元素释放。 */
+static void em_gc_clean_entry(EmitC *self, EmClean *c, int fold_err)
+{
+    if (!self || !c)
+        return;
+    if (c->body) {
+        em_emit_cleanup_body(self, c->body, fold_err);
+        return;
+    }
+    if (c->kind == EM_CL_GC_VAR) {
+        em_indent(self);
+        em_str(self, "c6_gc_release_slot((void **)&(");
+        em_ident(self, c->var);
+        em_str(self, "));\n");
+        return;
+    }
+    if (c->kind == EM_CL_GC_WEAK) {
+        em_indent(self);
+        em_str(self, "c6_gc_weak_clear((void **)&(");
+        em_ident(self, c->var);
+        em_str(self, "));\n");
+        return;
+    }
+    if (c->kind == EM_CL_GC_ARR) {
+        em_indent(self);
+        em_str(self, "c6_gc_release_arr((void **)(");
+        em_ident(self, c->var);
+        em_str(self, "), ");
+        em_i64(self, c->gc_n > 0 ? c->gc_n : 1);
+        em_str(self, ");\n");
+        return;
+    }
+    if (c->kind == EM_CL_GC_ARR_WEAK) {
+        em_indent(self);
+        em_str(self, "c6_gc_weak_arr_clear((void **)(");
+        em_ident(self, c->var);
+        em_str(self, "), ");
+        em_i64(self, c->gc_n > 0 ? c->gc_n : 1);
+        em_str(self, ");\n");
+        return;
+    }
+    em_cleanup_call(self, c->fn, c->var);
+}
+
 /* 展开 [0, from) 中 scope >= min_scope 的清理项（逆序）。
  * include_err=1 时包含 errdefer；fold_err 是清理体里 iserr() 的折叠值。
  * skip_forinit=1 用于 break/continue：for 的 init 声明属于 for 自己的作用域，
@@ -8642,10 +9346,7 @@ static void em_run_cleanups_range(EmitC *self, int from, int min_scope,
             continue;
         if (skip_forinit && self->cl[i].kind == EM_CL_FOR_INIT)
             continue;
-        if (self->cl[i].body)
-            em_emit_cleanup_body(self, self->cl[i].body, fold_err);
-        else
-            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+        em_gc_clean_entry(self, &self->cl[i], fold_err);
     }
     self->flow_dead = dead_keep;
 }
@@ -8687,10 +9388,7 @@ static void em_run_cleanups_break(EmitC *self)
             continue;
         if (self->cl[i].kind == EM_CL_FOR_INIT)
             continue;
-        if (self->cl[i].body)
-            em_emit_cleanup_body(self, self->cl[i].body, 0);
-        else
-            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+        em_gc_clean_entry(self, &self->cl[i], 0);
     }
     self->flow_dead = dead_keep;
 }
@@ -8708,10 +9406,7 @@ static void em_run_cleanups_goto(EmitC *self, int target_depth)
             continue;
         if (self->sc_depth[self->cl[i].scope] <= target_depth)
             continue;
-        if (self->cl[i].body)
-            em_emit_cleanup_body(self, self->cl[i].body, 0);
-        else
-            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+        em_gc_clean_entry(self, &self->cl[i], 0);
     }
     self->flow_dead = dead_keep;
 }
@@ -8810,12 +9505,59 @@ static void em_cleanup_var(EmitC *self, AstDecl *d, int for_init, int is_direct)
     self->n_cl++;
 }
 
+/* [GC 批次] 登记托管局部量自动清理（单槽/弱槽/数组），和 defer/cleanup
+ * 共用同一清理栈，于是 return/break/continue/goto/err 与作用域收尾全覆盖。 */
+static void em_gc_cleanup_var(EmitC *self, AstDecl *d, int for_init, int is_direct)
+{
+    AstType *base = 0;
+    AstType *el = 0;
+    i64 n = 1;
+    int k = 0;
+    int ak = 0;
+    int idx = 0;
+
+    if (!self || !d || !self->in_function || d->name.s.len <= 0)
+        return;
+    if (d->flags & (AST_DF_STATIC | AST_DF_EXTERN))
+        return;
+    k = em_gc_kind_of(d->type, &base);
+    if (k == 0)
+        ak = em_gc_array_info(d->type, &el, &n);
+    if (k == 0 && ak == 0)
+        return;
+    if (self->n_cl >= EMITC_MAX_CLEANUPS || (!for_init && !is_direct)) {
+        em_todo(self, "managed reference local (needs block scope / cleanup stack full)",
+                d->line, d->col);
+        return;
+    }
+    idx = self->n_cl++;
+    self->cl[idx].body = 0;
+    self->cl[idx].is_err = 0;
+    self->cl[idx].scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+    self->cl[idx].var = d->name;
+    self->cl[idx].fn = em_empty();
+    self->cl[idx].gc_n = n > 0 ? n : 1;
+    if (k == 2)
+        self->cl[idx].kind = EM_CL_GC_WEAK;
+    else if (k > 0)
+        self->cl[idx].kind = EM_CL_GC_VAR;
+    else if (ak == 2)
+        self->cl[idx].kind = EM_CL_GC_ARR_WEAK;
+    else
+        self->cl[idx].kind = EM_CL_GC_ARR;
+}
+
 /* 错误路径的返回哨兵：整数 -1，浮点/指针/聚合全零，void 直接 return。 */
 static void em_return_sentinel(EmitC *self)
 {
     AstType *t = self->cur_ret;
     AstDecl *d = 0;
 
+    /* [GC 批次] 错误/哨兵返回前清掉当前语句的临时借用值 */
+    if (self->need_gc) {
+        em_indent(self);
+        em_str(self, "c6_gc_tmp_flush();\n");
+    }
     em_indent(self);
     em_str(self, "return");
     if (t && t->kind != AT_VOID) {
@@ -9130,10 +9872,117 @@ static int em_tls_init_bad(EmitC *self, AstExpr *e, int addr, int depth)
     }
 }
 
+/* [GC 批次] 托管局部量的初值右部：按右值形态落引用计数/弱槽登记。
+ * 返回所有权（new/move/托管返回调用）裸赋值；借用强引用 retain +1；
+ * weak 本地槽登记弱表；从 weak 槽升级则 weak_upgrade（原子 try-incref）。 */
+static void em_gc_var_init_rhs(EmitC *self, AstDecl *d, int mgk)
+{
+    AstExpr *e = d ? d->init : 0;
+    AstType *rb = 0;
+    int rk = 0;
+
+    if (!self || !d || !e)
+        return;
+    if (mgk == 2) {
+        if (em_gc_rhs_null(e)) {
+            em_str(self, " = NULL");
+            return;
+        }
+        em_str(self, " = c6_gc_weak_store((void **)&(");
+        em_ident(self, d->name);
+        em_str(self, "), ");
+        em_expr(self, e);
+        em_ch(self, ')');
+        return;
+    }
+    if (em_gc_rhs_null(e)) {
+        em_str(self, " = NULL");
+        return;
+    }
+    if (em_gc_rhs_fresh(self, e)) {
+        self->gc_keep = 1;
+        em_str(self, " = ");
+        em_expr(self, e);
+        self->gc_keep = 0;
+        return;
+    }
+    rk = em_gc_kind_of(em_expr_type(self, e), &rb);
+    if (rk == 2 && em_gc_is_lvalue(e)) {
+        em_str(self, " = c6_gc_weak_upgrade((void **)");
+        em_gc_slot_ref(self, e);
+        em_ch(self, ')');
+        return;
+    }
+    em_str(self, " = c6_gc_retain(");
+    em_expr(self, e);
+    em_ch(self, ')');
+}
+
 /* 声明初值的右部（` = <降级后的初值>`）。拆成独立函数是为了让函数作用域的
  * 裸 `__thread` 能把「声明 + 赋值」发成两条语句（理由见 em_var_decl 里
  * 批次 16 那段）：两处必须共用同一套降级（接口转换、闭包包装、
  * 函数字面量→普通函数指针、元组花括号），少一条就是另一份口径。 */
+/* [GC 批次] 托管引用数组的初值列表：强/own/shared 元素借引用要 retain、
+ * 新值（new/move/托管返回）直接转移所有权；weak 元素登记弱槽但不计数。
+ * C 初始化式里可以直接取本数组元素地址交给 weak_store（该 helper 只按
+ * 槽地址登记、不读旧槽值），因此不必拆成「声明 + 后续赋值」两条语句。 */
+static void em_gc_arr_init_rhs(EmitC *self, AstDecl *d, int ak, i64 n)
+{
+    AstExpr *a = d ? d->init : 0;
+    int idx = 0;
+    int first = 1;
+
+    if (!self || !d)
+        return;
+    if (!a || a->kind != AE_INIT_LIST) {
+        em_str(self, " = { 0 }");
+        return;
+    }
+    em_str(self, " = ");
+    if (!a->args) {
+        em_str(self, "{ 0 }");
+        return;
+    }
+    em_str(self, "{ ");
+    for (a = a->args; a; a = a->next) {
+        if (n > 0 && idx >= n)
+            break;
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        if (em_gc_rhs_null(a)) {
+            em_str(self, "0");
+        } else if (ak == 2) {
+            em_str(self, "c6_gc_weak_store((void **)&(");
+            em_ident(self, d->name);
+            em_ch(self, '[');
+            em_i64(self, idx);
+            em_str(self, "]), ");
+            em_expr(self, a);
+            em_ch(self, ')');
+        } else if (em_gc_rhs_fresh(self, a)) {
+            self->gc_keep = 1;
+            em_expr(self, a);
+            self->gc_keep = 0;
+        } else {
+            AstType *rb = 0;
+            int rk = em_gc_kind_of(em_expr_type(self, a), &rb);
+
+            if (rk == 2 && em_gc_is_lvalue(a)) {
+                em_str(self, "c6_gc_weak_upgrade((void **)");
+                em_gc_slot_ref(self, a);
+                em_ch(self, ')');
+            } else {
+                em_str(self, "c6_gc_retain(");
+                em_expr(self, a);
+                em_ch(self, ')');
+            }
+        }
+        idx++;
+    }
+    em_str(self, " }");
+}
+
 static void em_var_init_rhs(EmitC *self, AstDecl *d)
 {
     AstDecl *ifc = d->type ? em_iface_of_type(self, d->type) : 0;
@@ -9185,6 +10034,21 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
     int tls_split = 0;
     /* 批次 F-0b（止血①）：1=静态存储期的 TLS 初值不是链接期常量，见下 */
     int tls_nc = 0;
+    /* [GC 批次] 函数作用域本地托管槽/托管数组（非 static/extern） */
+    int gc_ok = 0;
+    int gc_mg = 0;
+    int gc_arr = 0;
+    i64 gc_an = 1;
+    AstType *gc_el = 0;
+    AstType *gc_base = 0;
+
+    gc_ok = self && self->in_function && d
+            && !(d->flags & (AST_DF_STATIC | AST_DF_EXTERN));
+    if (gc_ok) {
+        gc_mg = em_gc_kind_of(d->type, &gc_base);
+        if (gc_mg == 0)
+            gc_arr = em_gc_array_info(d->type, &gc_el, &gc_an);
+    }
 
     if (tls_auto) {
         tls_split = stmt && !self->in_closure && d->type
@@ -9257,7 +10121,11 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
     em_layout_attrs(self, (d->flags & AST_DF_PACKED) != 0, d->align);
     em_type_decl(self, d->type, d->name);
     em_pfx_leave(self, pfx_keep);
-    if (d->name.s.len > 0 && em_name_in(self->ge_dead, self->n_ge_dead, d->name))
+    if (d->name.s.len > 0
+        && (em_name_in(self->ge_dead, self->n_ge_dead, d->name)
+            || (self->need_gc && !self->in_function
+                && (d->flags & AST_DF_STATIC)
+                && !(d->flags & AST_DF_EXTERN))))
         em_str(self, " __attribute__((unused))");
     if (d->type && d->type->kind == AT_SLICE && d->init) {
         /* int[:] s = a;  —— 数组退化为切片（init 是数组名的 AE_IDENT） */
@@ -9293,8 +10161,18 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
         if (tls_nc)
             em_todo(self, "thread-local static initializer is not a link-time constant",
                     d->line, d->col);
+        else if (gc_ok && gc_mg > 0)
+            em_gc_var_init_rhs(self, d, gc_mg);
+        else if (gc_ok && gc_arr > 0 && d->init->kind == AE_INIT_LIST)
+            em_gc_arr_init_rhs(self, d, gc_arr, gc_an);
         else
             em_var_init_rhs(self, d);
+    } else if (!d->init && !tls_split && gc_ok && (gc_mg > 0 || gc_arr > 0)) {
+        /* [GC 批次] 托管局部量缺省初始化也显式落空，避免栈垃圾被当指针释放 */
+        if (gc_arr > 0)
+            em_str(self, " = { 0 }");
+        else
+            em_str(self, " = NULL");
     }
     if (self->in_function)
         em_name_add(self, d->name, d->type);
@@ -9388,8 +10266,13 @@ static Str em_func_mangle_struct(EmitC *self, AstDecl *d)
     if (d && d->params && d->name.s.len > 0) {
         Str s0 = em_recv_struct(d->params->type, &sp);
 
-        if (s0.s.len > 0 && em_name_in(self->meth, self->n_meth, d->name)
-            && !em_name_in(self->plain, self->n_plain, d->name))
+        /* [GC 批次] `void drop(struct T *self)` 是 T 的析构方法：
+         * 定义点永远按 `<T>_drop` 落地（即使源码里从不点调用它），
+         * 否则多个结构体的析构同名互相覆盖，描述符也无从指向。 */
+        if (s0.s.len > 0
+            && ((em_name_in(self->meth, self->n_meth, d->name)
+                 && !em_name_in(self->plain, self->n_plain, d->name))
+                || em_str_is(d->name, "drop")))
             sname = s0;
     }
     return sname;
@@ -9464,6 +10347,9 @@ static void em_func_head(EmitC *self, AstDecl *d)
 {
     if (d->flags & AST_DF_STATIC)
         em_str(self, "static ");
+    if (self->need_gc && (d->flags & AST_DF_STATIC)
+        && !(d->flags & AST_DF_EXTERN))
+        em_str(self, "__attribute__((unused)) ");
     if (d->flags & AST_DF_EXTERN)
         em_str(self, "extern ");
     if (d->flags & AST_DF_INLINE)
@@ -9652,7 +10538,12 @@ static void em_test_runner(EmitC *self)
     self->test_emitted = 1;
     f = self->opts.test_filter;
     em_str(self, "/* ---- -test runner（判定与报告格式同 c6c/lib/rt.c6 __c6c_test_run） ---- */\n");
-    em_str(self, "static int c6_test_run(const char *desc, void (*fn)(void))\n{\n");
+    /* [GC 批次] GC 单元的严格 C99 验收会给无 test 块的源也带 -test；
+     * helper 没人调时加 unused 属性避免 -Werror=unused-function（非 GC 产物不变）。 */
+    if (self->need_gc)
+        em_str(self, "static __attribute__((unused)) int c6_test_run(const char *desc, void (*fn)(void))\n{\n");
+    else
+        em_str(self, "static int c6_test_run(const char *desc, void (*fn)(void))\n{\n");
     self->indent++;
     em_indent(self);
     em_str(self, "c6_err_clear();\n");
@@ -9898,6 +10789,12 @@ static void em_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
              * 写一条声明、`if (c) int x = 1;` 这类）就没有自己的作用域可登记，
              * 宁可 em_todo 也不发一个会清错时机/清错次数的调用。 */
             em_cleanup_var(self, d, 0, is_direct);
+            em_gc_cleanup_var(self, d, 0, is_direct);
+            if (self->need_gc && d->init
+                && em_gc_expr_contains_tmp(self, d->init)) {
+                em_indent(self);
+                em_str(self, "c6_gc_tmp_flush();\n");
+            }
         } else if (d->kind == AD_TYPEDEF) {
             em_typedef_decl(self, d, 0);
         } else if (d->kind == AD_STRUCT || d->kind == AD_UNION) {
@@ -10282,9 +11179,43 @@ static void em_err_set_call(EmitC *self, AstExpr *e)
     em_ch(self, ')');
 }
 
+/* [GC 批次] 托管返回类型种类（返回强/own/shared 引用时调用者拿一份新所有权）。 */
+static int em_gc_return_kind(EmitC *self)
+{
+    AstType *base = 0;
+    int k = 0;
+
+    if (!self)
+        return 0;
+    k = em_gc_kind_of(self->cur_ret, &base);
+    if (k == 1 || k == 3 || k == 4)
+        return k;
+    return 0;
+}
+
+/* [GC 批次] 返回表达式若是本地托管槽，找到它的清理项以便转移所有权时清空源槽。 */
+static int em_gc_find_strong_cl(EmitC *self, AstExpr *e)
+{
+    int i = 0;
+
+    if (!self || !e || e->kind != AE_IDENT)
+        return -1;
+    for (i = self->n_cl - 1; i >= 0; i--) {
+        if (self->cl[i].kind != EM_CL_GC_VAR)
+            continue;
+        if (em_str_eq(self->cl[i].var, e->name))
+            return i;
+    }
+    return -1;
+}
+
 static void em_return_stmt(EmitC *self, AstStmt *s)
 {
     AstExpr *e = s ? s->expr : 0;
+    int gc_ret = 0;
+    int gc_fresh = 0;
+    int gc_loc = -1;
+    int need_flush = 0;
 
     em_hoist_expr(self, e);
     if (e && e->kind == AE_ERR && e->args) {
@@ -10295,6 +11226,10 @@ static void em_return_stmt(EmitC *self, AstStmt *s)
         em_return_sentinel(self);
         return;
     }
+    /* [GC 批次] 托管返回语义：new/move/托管调用结果直接转移所有权；本地槽
+     * 返回时清空源槽再走清理；借字段/形参返回先 retain +1 再把值交给调用者。 */
+    if (self->need_gc && e)
+        gc_ret = em_gc_return_kind(self);
     if (!e || (self->cur_ret && self->cur_ret->kind == AT_VOID)) {
         /* void 函数里写 `return 0;`（test 块的成功出口就是这样）：值丢掉，
          * 但不能发成裸的 `0;`——那是「statement with no effect」，严格
@@ -10305,21 +11240,53 @@ static void em_return_stmt(EmitC *self, AstStmt *s)
             em_str(self, ";\n");
         }
         em_run_cleanups_all(self, 0, 0);
+        if (self->need_gc && e && em_gc_expr_contains_tmp(self, e)) {
+            em_indent(self);
+            em_str(self, "c6_gc_tmp_flush();\n");
+        }
         em_indent(self);
         em_str(self, "return;\n");
         return;
     }
-    if (self->n_cl > 0) {
+    need_flush = self->need_gc && (gc_ret > 0 || em_gc_expr_contains_tmp(self, e));
+    if (self->n_cl > 0 || gc_ret > 0 || need_flush) {
         int tid = self->seq++;
 
+        if (gc_ret > 0) {
+            gc_fresh = em_gc_rhs_fresh(self, e);
+            if (!gc_fresh && e->kind == AE_IDENT)
+                gc_loc = em_gc_find_strong_cl(self, e);
+        }
         em_indent(self);
         em_type_decl(self, self->cur_ret, em_empty());
         em_str(self, " c6_ret");
         em_i64(self, tid);
         em_str(self, " = ");
+        if (gc_ret > 0 && gc_fresh)
+            self->gc_keep = 1;
         em_return_value(self, self->cur_ret, e);
+        if (gc_ret > 0)
+            self->gc_keep = 0;
         em_str(self, ";\n");
+        if (gc_ret > 0) {
+            if (gc_loc >= 0) {
+                /* 本地槽转移：清空源槽，随后清理链里的释放体看到空槽无操作 */
+                em_indent(self);
+                em_ident(self, e->name);
+                em_str(self, " = 0;\n");
+            } else if (!gc_fresh) {
+                /* 借字段/形参/NULL：先给调用者加一份计数，再释放本地引用 */
+                em_indent(self);
+                em_str(self, "(void)c6_gc_retain(c6_ret");
+                em_i64(self, tid);
+                em_str(self, ");\n");
+            }
+        }
         em_run_cleanups_all(self, 0, 0);
+        if (need_flush) {
+            em_indent(self);
+            em_str(self, "c6_gc_tmp_flush();\n");
+        }
         em_indent(self);
         em_str(self, "return c6_ret");
         em_i64(self, tid);
@@ -10462,9 +11429,16 @@ static int em_for_init_has_cleanup(AstStmt *init)
 
     if (!init || init->kind != AS_DECL)
         return 0;
-    for (d = init->decls; d; d = d->next)
-        if (d->kind == AD_VAR && d->cleanup.s.len > 0)
+    for (d = init->decls; d; d = d->next) {
+        if (d->kind != AD_VAR)
+            continue;
+        if (d->cleanup.s.len > 0)
             return 1;
+        /* [GC 批次] 托管 for-init 声明同样需要合成块承接清理 */
+        if (!(d->flags & (AST_DF_STATIC | AST_DF_EXTERN))
+            && em_gc_type_is_managed(d->type))
+            return 1;
+    }
     return 0;
 }
 
@@ -10488,6 +11462,12 @@ static void em_for_init_decls(EmitC *self, AstStmt *init)
         em_var_decl(self, d, 1);
         em_str(self, ";\n");
         em_cleanup_var(self, d, 1, 1);
+        em_gc_cleanup_var(self, d, 1, 1);
+        if (self->need_gc && d->init
+            && em_gc_expr_contains_tmp(self, d->init)) {
+            em_indent(self);
+            em_str(self, "c6_gc_tmp_flush();\n");
+        }
     }
 }
 
@@ -11163,6 +12143,11 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_indent(self);
         em_expr(self, s->expr);
         em_str(self, ";\n");
+        if (self->need_gc && s->expr
+            && em_gc_expr_contains_tmp(self, s->expr)) {
+            em_indent(self);
+            em_str(self, "c6_gc_tmp_flush();\n");
+        }
         return;
     case AS_EMPTY:
         em_indent(self);
@@ -11543,11 +12528,103 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_todo(self, "AS_CO", s->line, s->col);
         em_str(self, ";\n");
         return;
-    case AS_SPAWN:
+    case AS_SPAWN: {
+        /* [GC 批次] spawn f(args)：参数块在创建线程前保留托管实参，线程
+         * trampoline 跑完目标函数后释放参数并 free 参数块。 */
+        Str tn = em_empty();
+        int si = -1;
+        AstDecl *fd = 0;
+        AstParam *pa = 0;
+        AstExpr *arg = 0;
+        int np = 0;
+        int i = 0;
+        int tid = 0;
+
+        if (s->expr && s->expr->kind == AE_CALL && s->expr->a
+            && s->expr->a->kind == AE_IDENT)
+            tn = s->expr->a->name;
+        si = em_gc_spawn_find(self, tn, self->cur_unit);
+        if (si < 0) {
+            em_indent(self);
+            em_todo(self, "AS_SPAWN", s->line, s->col);
+            em_str(self, ";\n");
+            return;
+        }
+        fd = self->gc_spawn_decl[si];
+        np = em_gc_param_count(fd);
+        if (np <= 0) {
+            em_indent(self);
+            em_str(self, "c6_gc_spawn_run(c6_gc_spawn_tramp_");
+            em_i64(self, si);
+            em_str(self, ", 0);\n");
+            return;
+        }
+        tid = self->seq++;
         em_indent(self);
-        em_todo(self, "AS_SPAWN", s->line, s->col);
-        em_str(self, ";\n");
+        em_str(self, "{\n");
+        self->indent++;
+        em_indent(self);
+        em_str(self, "struct c6_gc_spawn_p_");
+        em_i64(self, si);
+        em_str(self, " *c6_sp");
+        em_i64(self, tid);
+        em_str(self, " = (struct c6_gc_spawn_p_");
+        em_i64(self, si);
+        em_str(self, " *)malloc(sizeof(struct c6_gc_spawn_p_");
+        em_i64(self, si);
+        em_str(self, "));\n");
+        arg = s->expr->args;
+        for (i = 0; i < np && arg; i++) {
+            AstType *base = 0;
+            int k = 0;
+
+            pa = em_gc_param_at(fd, i);
+            if (!pa || !pa->type) {
+                arg = arg->next;
+                continue;
+            }
+            em_indent(self);
+            em_str(self, "c6_sp");
+            em_i64(self, tid);
+            em_str(self, "->");
+            em_sv(self, em_gc_arg_name(i));
+            em_str(self, " = ");
+            k = em_gc_kind_of(pa->type, &base);
+            if (k == 2) {
+                em_str(self, "c6_gc_weak_store((void **)&(c6_sp");
+                em_i64(self, tid);
+                em_str(self, "->");
+                em_sv(self, em_gc_arg_name(i));
+                em_str(self, "), ");
+                em_expr(self, arg);
+                em_ch(self, ')');
+            } else if (k > 0) {
+                if (em_gc_rhs_fresh(self, arg)) {
+                    self->gc_keep = 1;
+                    em_expr(self, arg);
+                    self->gc_keep = 0;
+                } else {
+                    em_str(self, "c6_gc_retain(");
+                    em_expr(self, arg);
+                    em_ch(self, ')');
+                }
+            } else {
+                em_expr(self, arg);
+            }
+            em_str(self, ";\n");
+            arg = arg->next;
+        }
+        em_indent(self);
+        em_str(self, "c6_gc_spawn_run(c6_gc_spawn_tramp_");
+        em_i64(self, si);
+        em_str(self, ", (void *)c6_sp");
+        em_i64(self, tid);
+        em_str(self, ");\n");
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
         return;
+    }
     case AS_TASK:
         em_indent(self);
         em_todo(self, "AS_TASK", s->line, s->col);
@@ -11860,6 +12937,571 @@ static void em_rt_fstr_impl(EmitC *self, int inl)
     em_str(self, "    c6_fmt_put(c6_fmt_cur(), tmp, strlen(tmp));\n}\n");
 }
 
+static void em_rt_gc_types(EmitC *self)
+{
+    em_str(self, "typedef struct c6_gc_desc c6_gc_desc;\n");
+    em_str(self, "struct c6_gc_field {\n");
+    em_str(self, "    unsigned long off;\n");
+    em_str(self, "    int kind;\n");
+    em_str(self, "    unsigned long count;\n");
+    em_str(self, "    unsigned long stride;\n");
+    em_str(self, "    const struct c6_gc_desc *sub;\n");
+    em_str(self, "};\n");
+    em_str(self, "struct c6_gc_desc {\n");
+    em_str(self, "    void (*drop)(void *);\n");
+    em_str(self, "    const struct c6_gc_field *fields;\n");
+    em_str(self, "    unsigned long nfields;\n");
+    em_str(self, "    unsigned long size;\n");
+    em_str(self, "};\n");
+    em_str(self, "typedef struct c6_gc_hdr c6_gc_hdr;\n");
+    em_str(self, "struct c6_gc_hdr {\n");
+    em_str(self, "    long rc;\n");
+    em_str(self, "    long meta;\n");
+    em_str(self, "    c6_gc_desc *desc;\n");
+    em_str(self, "    long pad;\n");
+    em_str(self, "};\n");
+    em_ch(self, '\n');
+}
+
+static void em_rt_gc_proto(EmitC *self, int inl, const char *sig)
+{
+    if (inl)
+        em_str(self, "static inline ");
+    em_str(self, sig);
+    em_str(self, ";\n");
+}
+
+static void em_rt_gc_head(EmitC *self, int inl, const char *sig)
+{
+    if (inl)
+        em_str(self, "static inline ");
+    em_str(self, sig);
+    em_str(self, "\n");
+}
+
+static void em_rt_gc_protos(EmitC *self, int inl)
+{
+    em_rt_gc_proto(self, inl, "void c6_gc_lock(void)");
+    em_rt_gc_proto(self, inl, "void c6_gc_unlock(void)");
+    em_rt_gc_proto(self, inl, "int c6_gc_qpush(void ***arr, unsigned long *cap, unsigned long *n, void *val)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_alloc(long sz, long esz, long nel, const c6_gc_desc *d, int atomic)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_retain(void *p)");
+    em_rt_gc_proto(self, inl, "void c6_gc_release(void *p)");
+    em_rt_gc_proto(self, inl, "void c6_gc_drain_locked(void)");
+    em_rt_gc_proto(self, inl, "void c6_gc_weak_clear_obj_locked(void *p)");
+    em_rt_gc_proto(self, inl, "void c6_gc_destroy_one(void *p, const c6_gc_desc *d)");
+    em_rt_gc_proto(self, inl, "void c6_gc_destroy_fields(void *p, const c6_gc_desc *d)");
+    em_rt_gc_proto(self, inl, "void c6_gc_release_slot(void **slot)");
+    em_rt_gc_proto(self, inl, "void c6_gc_release_arr(void **arr, unsigned long n)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_move(void **slot)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_tmp(void *p)");
+    em_rt_gc_proto(self, inl, "void c6_gc_tmp_flush(void)");
+    em_rt_gc_proto(self, inl, "void c6_gc_store(void **slot, void *nv)");
+    em_rt_gc_proto(self, inl, "void c6_gc_store_adopt(void **slot, void *nv)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_new(long sz, const c6_gc_desc *d)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_new_shared(long sz, const c6_gc_desc *d)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_new_arr(long n, long esz, const c6_gc_desc *d)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_new_arr_shared(long n, long esz, const c6_gc_desc *d)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_weak_store(void **slot, void *p)");
+    em_rt_gc_proto(self, inl, "void *c6_gc_weak_upgrade(void **slot)");
+    em_rt_gc_proto(self, inl, "void c6_gc_weak_clear(void **slot)");
+    em_rt_gc_proto(self, inl, "void c6_gc_weak_arr_clear(void **arr, unsigned long n)");
+    em_rt_gc_proto(self, inl, "void c6_gc_root_strong(void **slot)");
+    em_rt_gc_proto(self, inl, "void c6_gc_root_weak(void **slot)");
+    em_rt_gc_proto(self, inl, "void c6_gc_shutdown(void)");
+    em_rt_gc_proto(self, inl, "long c6_gc_live_count(void)");
+    em_rt_gc_proto(self, inl, "long c6_gc_refcount_long(const void *p)");
+    em_rt_gc_proto(self, inl, "long c6_gc_drain(long n)");
+    em_rt_gc_proto(self, inl, "void *__c6_gc_new(long sz, const c6_gc_desc *d)");
+    em_rt_gc_proto(self, inl, "void *__c6_gc_new_arr(long n, long esz, const c6_gc_desc *d)");
+    em_rt_gc_proto(self, inl, "void __c6_gc_retain(void *p)");
+    em_rt_gc_proto(self, inl, "void __c6_gc_release(void *p)");
+    em_rt_gc_proto(self, inl, "void __c6_gc_weak(void **slot, void *p)");
+    em_rt_gc_proto(self, inl, "void __c6_gc_root(void **slot)");
+    em_rt_gc_proto(self, inl, "unsigned long __c6_gc_live(void)");
+    em_rt_gc_proto(self, inl, "unsigned long __c6_gc_refcount(const void *p)");
+    em_rt_gc_proto(self, inl, "long __c6_gc_drain_budget(long n)");
+    em_rt_gc_proto(self, inl, "void __c6_gc_shutdown(void)");
+    if (self->need_gc_spawn)
+        em_rt_gc_proto(self, inl, "int c6_gc_spawn_run(void *(*fn)(void *), void *arg)");
+}
+
+static void em_rt_gc_impl(EmitC *self, int inl)
+{
+    em_str(self, "struct c6_gc_weak_ent {\n");
+    em_str(self, "    void **slot;\n");
+    em_str(self, "    void *obj;\n");
+    em_str(self, "};\n");
+    em_str(self, "static long c6_gc_live_n = 0;\n");
+    em_str(self, "static volatile int c6_gc_lk = 0;\n");
+    em_str(self, "static __thread int c6_gc_lk_n = 0;\n");
+    em_str(self, "static int c6_gc_draining = 0;\n");
+    em_str(self, "static void **c6_gc_pending = 0;\n");
+    em_str(self, "static unsigned long c6_gc_pending_n = 0;\n");
+    em_str(self, "static unsigned long c6_gc_pending_cap = 0;\n");
+    em_str(self, "static struct c6_gc_weak_ent *c6_gc_weak = 0;\n");
+    em_str(self, "static unsigned long c6_gc_weak_n = 0;\n");
+    em_str(self, "static unsigned long c6_gc_weak_cap = 0;\n");
+    em_str(self, "static void **c6_gc_root_slot = 0;\n");
+    em_str(self, "static unsigned long c6_gc_root_n = 0;\n");
+    em_str(self, "static unsigned long c6_gc_root_cap = 0;\n");
+    em_str(self, "static void **c6_gc_wroot_slot = 0;\n");
+    em_str(self, "static unsigned long c6_gc_wroot_n = 0;\n");
+    em_str(self, "static unsigned long c6_gc_wroot_cap = 0;\n");
+    em_str(self, "static __thread void **c6_gc_tmp_q = 0;\n");
+    em_str(self, "static __thread unsigned long c6_gc_tmp_n = 0;\n");
+    em_str(self, "static __thread unsigned long c6_gc_tmp_cap = 0;\n");
+    em_ch(self, '\n');
+    em_rt_gc_head(self, inl, "void c6_gc_lock(void)");
+    em_str(self, "{\n");
+    em_str(self, "    if (c6_gc_lk_n == 0) {\n");
+    em_str(self, "        while (__atomic_exchange_n(&c6_gc_lk, 1, __ATOMIC_ACQUIRE) != 0) {\n");
+    em_str(self, "        }\n");
+    em_str(self, "    }\n");
+    em_str(self, "    c6_gc_lk_n++;\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_unlock(void)");
+    em_str(self, "{\n");
+    em_str(self, "    c6_gc_lk_n--;\n");
+    em_str(self, "    if (c6_gc_lk_n == 0)\n");
+    em_str(self, "        __atomic_store_n(&c6_gc_lk, 0, __ATOMIC_RELEASE);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "int c6_gc_qpush(void ***arr, unsigned long *cap, unsigned long *n, void *val)");
+    em_str(self, "{\n");
+    em_str(self, "    if (*n >= *cap) {\n");
+    em_str(self, "        unsigned long nc = *cap ? *cap * 2 : 64;\n");
+    em_str(self, "        void **na = (void **)realloc(*arr, nc * sizeof(void *));\n");
+    em_str(self, "        if (!na)\n");
+    em_str(self, "            return 0;\n");
+    em_str(self, "        *arr = na;\n");
+    em_str(self, "        *cap = nc;\n");
+    em_str(self, "    }\n");
+    em_str(self, "    (*arr)[(*n)++] = val;\n");
+    em_str(self, "    return 1;\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_alloc(long sz, long esz, long nel, const c6_gc_desc *d, int atomic)");
+    em_str(self, "{\n");
+    em_str(self, "    long total = sz;\n");
+    em_str(self, "    c6_gc_hdr *h;\n");
+    em_str(self, "    if (esz > 0 && nel >= 0)\n");
+    em_str(self, "        total = esz * nel;\n");
+    em_str(self, "    if (total < 0)\n");
+    em_str(self, "        total = 0;\n");
+    em_str(self, "    h = (c6_gc_hdr *)malloc((size_t)total + sizeof(c6_gc_hdr));\n");
+    em_str(self, "    if (!h)\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    h->rc = 1;\n");
+    em_str(self, "    h->meta = (nel << 2) | (atomic ? 1 : 0);\n");
+    em_str(self, "    h->desc = (c6_gc_desc *)d;\n");
+    em_str(self, "    h->pad = 0;\n");
+    em_str(self, "    memset((char *)h + sizeof(c6_gc_hdr), 0, (size_t)total);\n");
+    em_str(self, "    __atomic_add_fetch(&c6_gc_live_n, 1, __ATOMIC_SEQ_CST);\n");
+    em_str(self, "    return (char *)h + sizeof(c6_gc_hdr);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_new(long sz, const c6_gc_desc *d)");
+    em_str(self, "{\n");
+    em_str(self, "    return c6_gc_alloc(sz, 0, 1, d, 0);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_new_shared(long sz, const c6_gc_desc *d)");
+    em_str(self, "{\n");
+    em_str(self, "    return c6_gc_alloc(sz, 0, 1, d, 1);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_new_arr(long n, long esz, const c6_gc_desc *d)");
+    em_str(self, "{\n");
+    em_str(self, "    return c6_gc_alloc(0, esz, n, d, 0);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_new_arr_shared(long n, long esz, const c6_gc_desc *d)");
+    em_str(self, "{\n");
+    em_str(self, "    return c6_gc_alloc(0, esz, n, d, 1);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_retain(void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    c6_gc_hdr *h;\n");
+    em_str(self, "    if (!p)\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    h = (c6_gc_hdr *)((char *)p - sizeof(c6_gc_hdr));\n");
+    em_str(self, "    __atomic_add_fetch(&h->rc, 1, __ATOMIC_SEQ_CST);\n");
+    em_str(self, "    return p;\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_weak_clear_obj_locked(void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    unsigned long i = 0;\n");
+    em_str(self, "    while (i < c6_gc_weak_n) {\n");
+    em_str(self, "        if (c6_gc_weak[i].obj == p) {\n");
+    em_str(self, "            if (c6_gc_weak[i].slot)\n");
+    em_str(self, "                *c6_gc_weak[i].slot = 0;\n");
+    em_str(self, "            c6_gc_weak_n--;\n");
+    em_str(self, "            c6_gc_weak[i] = c6_gc_weak[c6_gc_weak_n];\n");
+    em_str(self, "            continue;\n");
+    em_str(self, "        }\n");
+    em_str(self, "        i++;\n");
+    em_str(self, "    }\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_destroy_fields(void *p, const c6_gc_desc *d)");
+    em_str(self, "{\n");
+    em_str(self, "    unsigned long i = 0;\n");
+    em_str(self, "    if (!d || !d->fields)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    for (i = 0; i < d->nfields; i++) {\n");
+    em_str(self, "        const struct c6_gc_field *f = &d->fields[i];\n");
+    em_str(self, "        unsigned long k = 0;\n");
+    em_str(self, "        for (k = 0; k < f->count; k++) {\n");
+    em_str(self, "            char *fp = (char *)p + f->off + k * f->stride;\n");
+    em_str(self, "            if (f->kind == 1 || f->kind == 3) {\n");
+    em_str(self, "                void **slot = (void **)fp;\n");
+    em_str(self, "                void *child = *slot;\n");
+    em_str(self, "                if (child) {\n");
+    em_str(self, "                    *slot = 0;\n");
+    em_str(self, "                    c6_gc_release(child);\n");
+    em_str(self, "                }\n");
+    em_str(self, "            } else if (f->kind == 2) {\n");
+    em_str(self, "                c6_gc_weak_clear((void **)fp);\n");
+    em_str(self, "            } else if (f->kind == 4) {\n");
+    em_str(self, "                c6_gc_destroy_one(fp, f->sub);\n");
+    em_str(self, "            }\n");
+    em_str(self, "        }\n");
+    em_str(self, "    }\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_destroy_one(void *p, const c6_gc_desc *d)");
+    em_str(self, "{\n");
+    em_str(self, "    if (d && d->drop)\n");
+    em_str(self, "        d->drop(p);\n");
+    em_str(self, "    c6_gc_destroy_fields(p, d);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_drain_locked(void)");
+    em_str(self, "{\n");
+    em_str(self, "    if (c6_gc_draining)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    c6_gc_draining = 1;\n");
+    em_str(self, "    while (c6_gc_pending_n > 0) {\n");
+    em_str(self, "        void *p = c6_gc_pending[--c6_gc_pending_n];\n");
+    em_str(self, "        c6_gc_hdr *h = (c6_gc_hdr *)((char *)p - sizeof(c6_gc_hdr));\n");
+    em_str(self, "        const c6_gc_desc *d = h->desc;\n");
+    em_str(self, "        long nel = h->meta >> 2;\n");
+    em_str(self, "        if (d && nel > 0) {\n");
+    em_str(self, "            unsigned long esz = d->size ? d->size : 1;\n");
+    em_str(self, "            long k = 0;\n");
+    em_str(self, "            for (k = 0; k < nel; k++)\n");
+    em_str(self, "                c6_gc_destroy_one((char *)p + (unsigned long)k * esz, d);\n");
+    em_str(self, "        }\n");
+    em_str(self, "        c6_gc_weak_clear_obj_locked(p);\n");
+    em_str(self, "        free(h);\n");
+    em_str(self, "    }\n");
+    em_str(self, "    c6_gc_draining = 0;\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_release(void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    c6_gc_hdr *h;\n");
+    em_str(self, "    long nv;\n");
+    em_str(self, "    if (!p)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    h = (c6_gc_hdr *)((char *)p - sizeof(c6_gc_hdr));\n");
+    em_str(self, "    nv = __atomic_sub_fetch(&h->rc, 1, __ATOMIC_SEQ_CST);\n");
+    em_str(self, "    if (nv > 0 || nv < 0)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    __atomic_fetch_or(&h->meta, 2, __ATOMIC_SEQ_CST);\n");
+    em_str(self, "    __atomic_sub_fetch(&c6_gc_live_n, 1, __ATOMIC_SEQ_CST);\n");
+    em_str(self, "    c6_gc_lock();\n");
+    em_str(self, "    if (!c6_gc_qpush(&c6_gc_pending, &c6_gc_pending_cap, &c6_gc_pending_n, p)) {\n");
+    em_str(self, "        const c6_gc_desc *d = h->desc;\n");
+    em_str(self, "        long nel = h->meta >> 2;\n");
+    em_str(self, "        if (d && nel > 0) {\n");
+    em_str(self, "            unsigned long esz = d->size ? d->size : 1;\n");
+    em_str(self, "            long k = 0;\n");
+    em_str(self, "            for (k = 0; k < nel; k++)\n");
+    em_str(self, "                c6_gc_destroy_one((char *)p + (unsigned long)k * esz, d);\n");
+    em_str(self, "        }\n");
+    em_str(self, "        c6_gc_weak_clear_obj_locked(p);\n");
+    em_str(self, "        free(h);\n");
+    em_str(self, "    } else {\n");
+    em_str(self, "        c6_gc_drain_locked();\n");
+    em_str(self, "    }\n");
+    em_str(self, "    c6_gc_unlock();\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_release_slot(void **slot)");
+    em_str(self, "{\n");
+    em_str(self, "    void *p;\n");
+    em_str(self, "    if (!slot)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    p = *slot;\n");
+    em_str(self, "    if (!p)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    *slot = 0;\n");
+    em_str(self, "    c6_gc_release(p);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_release_arr(void **arr, unsigned long n)");
+    em_str(self, "{\n");
+    em_str(self, "    unsigned long i = 0;\n");
+    em_str(self, "    if (!arr)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    for (i = 0; i < n; i++)\n");
+    em_str(self, "        c6_gc_release_slot(&arr[i]);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_store(void **slot, void *nv)");
+    em_str(self, "{\n");
+    em_str(self, "    void *old;\n");
+    em_str(self, "    if (!slot)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    old = *slot;\n");
+    em_str(self, "    if (old == nv)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    if (nv)\n");
+    em_str(self, "        c6_gc_retain(nv);\n");
+    em_str(self, "    *slot = nv;\n");
+    em_str(self, "    if (old)\n");
+    em_str(self, "        c6_gc_release(old);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_store_adopt(void **slot, void *nv)");
+    em_str(self, "{\n");
+    em_str(self, "    void *old;\n");
+    em_str(self, "    if (!slot)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    old = *slot;\n");
+    em_str(self, "    if (old == nv)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    *slot = nv;\n");
+    em_str(self, "    if (old)\n");
+    em_str(self, "        c6_gc_release(old);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_move(void **slot)");
+    em_str(self, "{\n");
+    em_str(self, "    void *p;\n");
+    em_str(self, "    if (!slot)\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    p = *slot;\n");
+    em_str(self, "    *slot = 0;\n");
+    em_str(self, "    return p;\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_tmp(void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    if (!p)\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    (void)c6_gc_qpush(&c6_gc_tmp_q, &c6_gc_tmp_cap, &c6_gc_tmp_n, p);\n");
+    em_str(self, "    return p;\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_tmp_flush(void)");
+    em_str(self, "{\n");
+    em_str(self, "    while (c6_gc_tmp_n > 0) {\n");
+    em_str(self, "        void *p = c6_gc_tmp_q[--c6_gc_tmp_n];\n");
+    em_str(self, "        c6_gc_release(p);\n");
+    em_str(self, "    }\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_weak_store(void **slot, void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    unsigned long i = 0;\n");
+    em_str(self, "    if (!slot)\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    c6_gc_lock();\n");
+    em_str(self, "    for (i = 0; i < c6_gc_weak_n; i++) {\n");
+    em_str(self, "        if (c6_gc_weak[i].slot == slot) {\n");
+    em_str(self, "            if (p) {\n");
+    em_str(self, "                c6_gc_weak[i].obj = p;\n");
+    em_str(self, "                *slot = p;\n");
+    em_str(self, "            } else {\n");
+    em_str(self, "                *slot = 0;\n");
+    em_str(self, "                c6_gc_weak_n--;\n");
+    em_str(self, "                c6_gc_weak[i] = c6_gc_weak[c6_gc_weak_n];\n");
+    em_str(self, "            }\n");
+    em_str(self, "            c6_gc_unlock();\n");
+    em_str(self, "            return p;\n");
+    em_str(self, "        }\n");
+    em_str(self, "    }\n");
+    em_str(self, "    if (!p) {\n");
+    em_str(self, "        *slot = 0;\n");
+    em_str(self, "        c6_gc_unlock();\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    }\n");
+    em_str(self, "    if (c6_gc_weak_n >= c6_gc_weak_cap) {\n");
+    em_str(self, "        unsigned long nc = c6_gc_weak_cap ? c6_gc_weak_cap * 2 : 64;\n");
+    em_str(self, "        struct c6_gc_weak_ent *ne = (struct c6_gc_weak_ent *)realloc(c6_gc_weak, nc * sizeof(struct c6_gc_weak_ent));\n");
+    em_str(self, "        if (!ne) {\n");
+    em_str(self, "            *slot = p;\n");
+    em_str(self, "            c6_gc_unlock();\n");
+    em_str(self, "            return p;\n");
+    em_str(self, "        }\n");
+    em_str(self, "        c6_gc_weak = ne;\n");
+    em_str(self, "        c6_gc_weak_cap = nc;\n");
+    em_str(self, "    }\n");
+    em_str(self, "    c6_gc_weak[c6_gc_weak_n].slot = slot;\n");
+    em_str(self, "    c6_gc_weak[c6_gc_weak_n].obj = p;\n");
+    em_str(self, "    c6_gc_weak_n++;\n");
+    em_str(self, "    *slot = p;\n");
+    em_str(self, "    c6_gc_unlock();\n");
+    em_str(self, "    return p;\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *c6_gc_weak_upgrade(void **slot)");
+    em_str(self, "{\n");
+    em_str(self, "    void *p;\n");
+    em_str(self, "    c6_gc_hdr *h;\n");
+    em_str(self, "    long r = 0;\n");
+    em_str(self, "    if (!slot)\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    c6_gc_lock();\n");
+    em_str(self, "    p = *slot;\n");
+    em_str(self, "    if (!p) {\n");
+    em_str(self, "        c6_gc_unlock();\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    }\n");
+    em_str(self, "    h = (c6_gc_hdr *)((char *)p - sizeof(c6_gc_hdr));\n");
+    em_str(self, "    if ((__atomic_load_n(&h->meta, __ATOMIC_SEQ_CST) & 2) != 0) {\n");
+    em_str(self, "        c6_gc_unlock();\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    }\n");
+    em_str(self, "    r = __atomic_load_n(&h->rc, __ATOMIC_SEQ_CST);\n");
+    em_str(self, "    while (r > 0) {\n");
+    em_str(self, "        if (__atomic_compare_exchange_n(&h->rc, &r, r + 1, 0,\n");
+    em_str(self, "                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {\n");
+    em_str(self, "            c6_gc_unlock();\n");
+    em_str(self, "            return p;\n");
+    em_str(self, "        }\n");
+    em_str(self, "    }\n");
+    em_str(self, "    c6_gc_unlock();\n");
+    em_str(self, "    return 0;\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_weak_clear(void **slot)");
+    em_str(self, "{\n");
+    em_str(self, "    unsigned long i = 0;\n");
+    em_str(self, "    if (!slot)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    c6_gc_lock();\n");
+    em_str(self, "    for (i = 0; i < c6_gc_weak_n; i++) {\n");
+    em_str(self, "        if (c6_gc_weak[i].slot == slot) {\n");
+    em_str(self, "            *slot = 0;\n");
+    em_str(self, "            c6_gc_weak_n--;\n");
+    em_str(self, "            c6_gc_weak[i] = c6_gc_weak[c6_gc_weak_n];\n");
+    em_str(self, "            break;\n");
+    em_str(self, "        }\n");
+    em_str(self, "    }\n");
+    em_str(self, "    *slot = 0;\n");
+    em_str(self, "    c6_gc_unlock();\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_weak_arr_clear(void **arr, unsigned long n)");
+    em_str(self, "{\n");
+    em_str(self, "    unsigned long i = 0;\n");
+    em_str(self, "    if (!arr)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    for (i = 0; i < n; i++)\n");
+    em_str(self, "        c6_gc_weak_clear(&arr[i]);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_root_strong(void **slot)");
+    em_str(self, "{\n");
+    em_str(self, "    unsigned long i = 0;\n");
+    em_str(self, "    if (!slot)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    c6_gc_lock();\n");
+    em_str(self, "    for (i = 0; i < c6_gc_root_n; i++)\n");
+    em_str(self, "        if (c6_gc_root_slot[i] == slot) {\n");
+    em_str(self, "            c6_gc_unlock();\n");
+    em_str(self, "            return;\n");
+    em_str(self, "        }\n");
+    em_str(self, "    (void)c6_gc_qpush(&c6_gc_root_slot, &c6_gc_root_cap, &c6_gc_root_n, (void *)slot);\n");
+    em_str(self, "    c6_gc_unlock();\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_root_weak(void **slot)");
+    em_str(self, "{\n");
+    em_str(self, "    unsigned long i = 0;\n");
+    em_str(self, "    if (!slot)\n");
+    em_str(self, "        return;\n");
+    em_str(self, "    c6_gc_lock();\n");
+    em_str(self, "    for (i = 0; i < c6_gc_wroot_n; i++)\n");
+    em_str(self, "        if (c6_gc_wroot_slot[i] == slot) {\n");
+    em_str(self, "            c6_gc_unlock();\n");
+    em_str(self, "            return;\n");
+    em_str(self, "        }\n");
+    em_str(self, "    (void)c6_gc_qpush(&c6_gc_wroot_slot, &c6_gc_wroot_cap, &c6_gc_wroot_n, (void *)slot);\n");
+    em_str(self, "    c6_gc_unlock();\n");
+    em_str(self, "    if (*slot)\n");
+    em_str(self, "        c6_gc_weak_store(slot, *slot);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void c6_gc_shutdown(void)");
+    em_str(self, "{\n");
+    em_str(self, "    unsigned long i = 0;\n");
+    em_str(self, "    c6_gc_lock();\n");
+    em_str(self, "    c6_gc_drain_locked();\n");
+    em_str(self, "    for (i = 0; i < c6_gc_root_n; i++)\n");
+    em_str(self, "        if (c6_gc_root_slot[i])\n");
+    em_str(self, "            c6_gc_release_slot(c6_gc_root_slot[i]);\n");
+    em_str(self, "    c6_gc_root_n = 0;\n");
+    em_str(self, "    for (i = 0; i < c6_gc_wroot_n; i++)\n");
+    em_str(self, "        if (c6_gc_wroot_slot[i])\n");
+    em_str(self, "            c6_gc_weak_clear(c6_gc_wroot_slot[i]);\n");
+    em_str(self, "    c6_gc_wroot_n = 0;\n");
+    em_str(self, "    c6_gc_unlock();\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "long c6_gc_live_count(void)");
+    em_str(self, "{\n");
+    em_str(self, "    return __atomic_load_n(&c6_gc_live_n, __ATOMIC_SEQ_CST);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "long c6_gc_refcount_long(const void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    const c6_gc_hdr *h;\n");
+    em_str(self, "    if (!p)\n");
+    em_str(self, "        return 0;\n");
+    em_str(self, "    h = (const c6_gc_hdr *)((const char *)p - sizeof(c6_gc_hdr));\n");
+    em_str(self, "    return __atomic_load_n(&h->rc, __ATOMIC_SEQ_CST);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "long c6_gc_drain(long n)");
+    em_str(self, "{\n");
+    em_str(self, "    (void)n;\n");
+    em_str(self, "    c6_gc_lock();\n");
+    em_str(self, "    c6_gc_drain_locked();\n");
+    em_str(self, "    c6_gc_unlock();\n");
+    em_str(self, "    return 0;\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *__c6_gc_new(long sz, const c6_gc_desc *d)");
+    em_str(self, "{\n");
+    em_str(self, "    return c6_gc_new(sz, d);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void *__c6_gc_new_arr(long n, long esz, const c6_gc_desc *d)");
+    em_str(self, "{\n");
+    em_str(self, "    return c6_gc_new_arr(n, esz, d);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void __c6_gc_retain(void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    c6_gc_retain(p);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void __c6_gc_release(void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    c6_gc_release(p);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void __c6_gc_weak(void **slot, void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    (void)c6_gc_weak_store(slot, p);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void __c6_gc_root(void **slot)");
+    em_str(self, "{\n");
+    em_str(self, "    c6_gc_root_strong(slot);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "unsigned long __c6_gc_live(void)");
+    em_str(self, "{\n");
+    em_str(self, "    return (unsigned long)c6_gc_live_count();\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "unsigned long __c6_gc_refcount(const void *p)");
+    em_str(self, "{\n");
+    em_str(self, "    return (unsigned long)c6_gc_refcount_long(p);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "long __c6_gc_drain_budget(long n)");
+    em_str(self, "{\n");
+    em_str(self, "    return c6_gc_drain(n);\n");
+    em_str(self, "}\n\n");
+    em_rt_gc_head(self, inl, "void __c6_gc_shutdown(void)");
+    em_str(self, "{\n");
+    em_str(self, "    c6_gc_shutdown();\n");
+    em_str(self, "}\n\n");
+    if (self->need_gc_spawn) {
+    em_rt_gc_head(self, inl, "int c6_gc_spawn_run(void *(*fn)(void *), void *arg)");
+    em_str(self, "{\n");
+    em_str(self, "    pthread_t th;\n");
+    em_str(self, "    if (pthread_create(&th, 0, fn, arg) != 0) {\n");
+    em_str(self, "        free(arg);\n");
+    em_str(self, "        return -1;\n");
+    em_str(self, "    }\n");
+    em_str(self, "    pthread_detach(th);\n");
+    em_str(self, "    return 0;\n");
+    em_str(self, "}\n\n");
+    }
+}
+
 static void em_runtime_inline(EmitC *self)
 {
     int any = 0;
@@ -11868,6 +13510,8 @@ static void em_runtime_inline(EmitC *self)
     em_str(self, "#include <stdlib.h>\n");
     em_str(self, "#include <string.h>\n");
     em_str(self, "#include <stdint.h>\n");
+    if (self->need_gc_spawn)
+        em_str(self, "#include <pthread.h>\n");
     em_str(self, "/* c6 runtime (inline) */\n");
     if (self->need_slice_rt) {
         em_rt_slice_impl(self, 1);
@@ -11881,6 +13525,12 @@ static void em_runtime_inline(EmitC *self)
         em_rt_fstr_impl(self, 1);
         any = 1;
     }
+    if (self->need_gc) {
+        em_rt_gc_types(self);
+        em_rt_gc_protos(self, 1);
+        em_rt_gc_impl(self, 1);
+        any = 1;
+    }
     if (any)
         em_ch(self, '\n');
 }
@@ -11891,8 +13541,9 @@ static void em_rt_header(EmitC *self)
     int sl = self->need_slice_rt;
     int er = self->need_err;
     int fs = self->need_fstr;
+    int gc = self->need_gc;
 
-    if (!sl && !er && !fs)
+    if (!sl && !er && !fs && !gc)
         sl = 1;
     em_str(self, "/* c6rt.h -- c6 shared runtime (generated) */\n");
     em_str(self, "#ifndef C6RT_H\n#define C6RT_H\n");
@@ -11924,6 +13575,10 @@ static void em_rt_header(EmitC *self)
         em_str(self, "void c6_fmt_ptr(const void *p, const char *spec);\n");
         em_str(self, "void c6_fmt_dbl(double v, const char *spec);\n\n");
     }
+    if (gc) {
+        em_rt_gc_types(self);
+        em_rt_gc_protos(self, 0);
+    }
     em_str(self, "#endif /* C6RT_H */\n");
 }
 
@@ -11933,14 +13588,17 @@ static void em_rt_source(EmitC *self)
     int sl = self->need_slice_rt;
     int er = self->need_err;
     int fs = self->need_fstr;
+    int gc = self->need_gc;
 
-    if (!sl && !er && !fs)
+    if (!sl && !er && !fs && !gc)
         sl = 1;
     em_str(self, "/* c6rt.c -- c6 shared runtime (generated) */\n");
     em_str(self, "#include \"c6rt.h\"\n");
     em_str(self, "#include <stdio.h>\n");
     em_str(self, "#include <stdlib.h>\n");
     em_str(self, "#include <string.h>\n");
+    if (self->need_gc_spawn)
+        em_str(self, "#include <pthread.h>\n");
     em_str(self, "#include <stdint.h>\n\n");
     if (sl)
         em_rt_slice_impl(self, 0);
@@ -11948,6 +13606,8 @@ static void em_rt_source(EmitC *self)
         em_rt_err_impl(self, 0);
     if (fs)
         em_rt_fstr_impl(self, 0);
+    if (gc)
+        em_rt_gc_impl(self, 0);
 }
 
 /* ---- 接口 vtable / 闭包 env、thunk 的类型与函数定义 ---- */
@@ -12780,6 +14440,8 @@ static void em_preamble(EmitC *self)
     em_vis_emit(self);
     if (self->need_closure)
         em_str(self, "#include <stdlib.h>\n#include <string.h>\n");
+    else if (self->need_gc)
+        em_str(self, "#include <stdlib.h>\n");
     if (self->need_runtime && self->rt_mode == EMIT_RT_SHARED)
         em_str(self, "#include \"c6rt.h\"\n");
     em_ch(self, '\n');
@@ -13067,6 +14729,497 @@ static void em_protos_program(EmitC *self, AstProgram *p)
         em_ch(self, '\n');
 }
 
+
+/* [GC 批次] 描述符/根/线程参数块发射：全部放在原型之后、unit 正文之前。 */
+static AstDecl *em_gc_find_struct(EmitC *self, AstUnit *u, Str tag)
+{
+    AstDecl *d = 0;
+
+    if (!self || tag.s.len <= 0)
+        return 0;
+    d = em_struct_find(self, tag);
+    if (d && (d->kind == AD_STRUCT || d->kind == AD_UNION))
+        return d;
+    for (d = u ? u->decls : 0; d; d = d->next)
+        if ((d->kind == AD_STRUCT || d->kind == AD_UNION)
+            && em_str_eq(d->name, tag))
+            return d;
+    return 0;
+}
+
+static AstDecl *em_gc_find_drop(EmitC *self, AstUnit *u, Str tag)
+{
+    AstDecl *d = 0;
+
+    if (!self || !u || tag.s.len <= 0)
+        return 0;
+    for (d = u->decls; d; d = d->next) {
+        int sp = 0;
+        Str s0 = em_empty();
+
+        if (d->kind != AD_FUNC || !em_str_eq(d->name, S("drop")) || !d->params)
+            continue;
+        s0 = em_recv_struct(d->params->type, &sp);
+        if (em_str_eq(s0, tag))
+            return d;
+    }
+    return 0;
+}
+
+/* 字段是否按值内嵌含托管字段的 struct：返回嵌入聚合 tag。 */
+static int em_gc_embed_info(EmitC *self, AstType *t, Str *out_tag)
+{
+    AstType *base = 0;
+    int k = 0;
+    AstDecl *sd = 0;
+
+    if (out_tag)
+        *out_tag = em_empty();
+    if (!self || !t)
+        return 0;
+    base = t;
+    if (base->kind == AT_ARRAY)
+        base = base->elem;
+    k = em_gc_kind_of(base, &base);
+    if (k > 0)
+        return 0;
+    base = em_resolve_td(self, base);
+    if (!base)
+        return 0;
+    if (base->kind != AT_NAMED && base->kind != AT_STRUCT
+        && base->kind != AT_UNION)
+        return 0;
+    if (base->name.s.len <= 0)
+        return 0;
+    sd = em_struct_find(self, base->name);
+    if (!sd || (sd->kind != AD_STRUCT && sd->kind != AD_UNION))
+        return 0;
+    if (out_tag)
+        *out_tag = base->name;
+    return 1;
+}
+
+static i64 em_gc_arr_n(AstType *t)
+{
+    if (!t || t->kind != AT_ARRAY)
+        return 1;
+    if (t->has_len && t->n_elem >= 0)
+        return t->n_elem;
+    return 0;
+}
+
+static int em_gc_field_wants(EmitC *self, AstType *t)
+{
+    AstType *base = 0;
+    Str inner = em_empty();
+    int k = 0;
+
+    if (!self || !t)
+        return 0;
+    if (t->kind == AT_ARRAY) {
+        if (!t->elem)
+            return 0;
+        k = em_gc_kind_of(t->elem, &base);
+        if (k > 0)
+            return 1;
+        return em_gc_embed_info(self, t, &inner);
+    }
+    k = em_gc_kind_of(t, &base);
+    if (k > 0)
+        return 1;
+    return em_gc_embed_info(self, t, &inner);
+}
+
+static int em_gc_need_tag_idx(EmitC *self, Str tag)
+{
+    int i = 0;
+
+    if (!self)
+        return -1;
+    for (i = 0; i < self->n_gc_need; i++)
+        if (em_str_eq(self->gc_need_tag[i], tag))
+            return i;
+    return -1;
+}
+
+/* 递归闭合描述符依赖：按值内嵌的聚合也要有描述符（含自己的 drop/字段）。 */
+static void em_gc_need_close(EmitC *self)
+{
+    int changed = 1;
+    int guard = 0;
+    int i = 0;
+
+    if (!self)
+        return;
+    while (changed && guard < 16) {
+        changed = 0;
+        guard++;
+        for (i = 0; i < self->n_gc_need; i++) {
+            AstUnit *u = self->gc_need_unit[i];
+            AstDecl *sd = em_gc_find_struct(self, u, self->gc_need_tag[i]);
+            AstField *f = 0;
+
+            if (!sd)
+                continue;
+            for (f = sd->fields; f; f = f->next) {
+                Str inner = em_empty();
+
+                if (!em_gc_embed_info(self, f->type, &inner))
+                    continue;
+                if (inner.s.len <= 0)
+                    continue;
+                if (em_gc_need_find(self, inner, u) < 0) {
+                    if (em_gc_need_add(self, inner, u) >= 0)
+                        changed = 1;
+                }
+            }
+        }
+    }
+}
+
+static void em_gc_emit_struct_ref(EmitC *self, Str tag)
+{
+    em_str(self, "struct ");
+    em_ref_type_name(self, tag);
+}
+
+static void em_gc_desc_emit_one(EmitC *self, int idx, int depth)
+{
+    Str tag = em_empty();
+    AstUnit *u = 0;
+    AstDecl *sd = 0;
+    AstDecl *dr = 0;
+    AstField *f = 0;
+    int fieldsn = 0;
+    int i = 0;
+
+    if (!self || idx < 0 || idx >= self->n_gc_need)
+        return;
+    if (self->gc_desc_done[idx] || depth > 8)
+        return;
+    self->gc_desc_done[idx] = 1;
+    tag = self->gc_need_tag[idx];
+    u = self->gc_need_unit[idx];
+    sd = em_gc_find_struct(self, u, tag);
+    if (!sd)
+        return;
+    /* 先让内嵌聚合的描述符落在外层描述符之前，字段表才能取地址。 */
+    for (f = sd->fields; f; f = f->next) {
+        Str inner = em_empty();
+
+        if (!em_gc_embed_info(self, f->type, &inner))
+            continue;
+        i = em_gc_need_tag_idx(self, inner);
+        if (i >= 0 && i != idx)
+            em_gc_desc_emit_one(self, i, depth + 1);
+    }
+    for (f = sd->fields; f; f = f->next)
+        if (em_gc_field_wants(self, f->type))
+            fieldsn++;
+    dr = em_gc_find_drop(self, u, tag);
+    if (dr) {
+        em_str(self, "static __attribute__((unused)) void c6_gc_drop_wrap_");
+        em_ident(self, tag);
+        em_str(self, "(void *p)\n{\n    ");
+        em_func_name(self, dr);
+        em_str(self, "((struct ");
+        em_ref_type_name(self, tag);
+        em_str(self, " *)p);\n}\n\n");
+    }
+    if (fieldsn > 0) {
+        em_str(self, "static const struct c6_gc_field c6_gc_fld_");
+        em_ident(self, tag);
+        em_str(self, "[] __attribute__((unused)) = {\n");
+        for (f = sd->fields; f; f = f->next) {
+            AstType *t = f->type;
+            AstType *base = 0;
+            Str inner = em_empty();
+            int k = 0;
+            int is_arr = 0;
+            i64 n = 1;
+
+            if (!t || !em_gc_field_wants(self, t))
+                continue;
+            is_arr = (t->kind == AT_ARRAY);
+            base = is_arr ? t->elem : t;
+            n = is_arr ? em_gc_arr_n(t) : 1;
+            k = em_gc_kind_of(base, &base);
+            em_str(self, "    { offsetof(struct ");
+            em_ref_type_name(self, tag);
+            em_str(self, ", ");
+            em_ident(self, f->name);
+            em_str(self, "), ");
+            if (k > 0) {
+                em_i64(self, em_gc_desc_kind(k));
+                em_str(self, ", ");
+                em_i64(self, n);
+                em_str(self, ", sizeof(void *), 0");
+            } else {
+                /* 按值内嵌聚合：逐元素按子描述符递归析构 */
+                (void)em_gc_embed_info(self, t, &inner);
+                em_str(self, "4, ");
+                em_i64(self, n);
+                em_str(self, ", sizeof(struct ");
+                em_ref_type_name(self, inner);
+                em_str(self, "), ");
+                i = em_gc_need_tag_idx(self, inner);
+                if (i >= 0) {
+                    em_str(self, "&c6_gc_desc_");
+                    em_ident(self, inner);
+                } else {
+                    em_str(self, "0");
+                }
+            }
+            em_str(self, " },\n");
+        }
+        em_str(self, "};\n\n");
+    }
+    em_str(self, "static const struct c6_gc_desc c6_gc_desc_");
+    em_ident(self, tag);
+    em_str(self, " __attribute__((unused)) = {\n    ");
+    if (dr) {
+        em_str(self, "c6_gc_drop_wrap_");
+        em_ident(self, tag);
+    } else {
+        em_str(self, "0");
+    }
+    em_str(self, ", ");
+    if (fieldsn > 0) {
+        em_str(self, "c6_gc_fld_");
+        em_ident(self, tag);
+    } else {
+        em_str(self, "0");
+    }
+    em_str(self, ", ");
+    em_i64(self, fieldsn);
+    em_str(self, ", sizeof(struct ");
+    em_ref_type_name(self, tag);
+    em_str(self, ")\n};\n\n");
+}
+
+static int em_gc_param_count(AstDecl *fd)
+{
+    AstParam *p = 0;
+    int n = 0;
+
+    if (!fd)
+        return 0;
+    for (p = fd->params; p; p = p->next) {
+        if (!p->type)
+            continue;
+        if (p->type->kind == AT_VOID)
+            continue;
+        if (em_str_is(p->name, "..."))
+            break;
+        n++;
+    }
+    return n;
+}
+
+static AstParam *em_gc_param_at(AstDecl *fd, int idx)
+{
+    AstParam *p = 0;
+    int i = 0;
+
+    if (!fd)
+        return 0;
+    for (p = fd->params; p; p = p->next) {
+        if (!p->type || p->type->kind == AT_VOID)
+            continue;
+        if (em_str_is(p->name, "..."))
+            break;
+        if (i == idx)
+            return p;
+        i++;
+    }
+    return 0;
+}
+
+static Str em_gc_arg_name(int i)
+{
+    switch (i) {
+    case 0: return S("a0");
+    case 1: return S("a1");
+    case 2: return S("a2");
+    case 3: return S("a3");
+    case 4: return S("a4");
+    case 5: return S("a5");
+    case 6: return S("a6");
+    case 7: return S("a7");
+    case 8: return S("a8");
+    case 9: return S("a9");
+    case 10: return S("a10");
+    case 11: return S("a11");
+    case 12: return S("a12");
+    case 13: return S("a13");
+    case 14: return S("a14");
+    default: return S("a15");
+    }
+}
+
+/* spawn 参数块 + trampoline：参数进入时 retain（`new` 直接收所有权），
+ * 线程函数返回后把参数块里的托管引用释放，然后 free 参数块。 */
+static void em_gc_spawn_emit(EmitC *self, int idx)
+{
+    AstDecl *fd = 0;
+    AstParam *pa = 0;
+    int np = 0;
+    int i = 0;
+
+    if (!self || idx < 0 || idx >= self->n_gc_spawn)
+        return;
+    fd = self->gc_spawn_decl[idx];
+    np = em_gc_param_count(fd);
+    if (np > 0) {
+        em_str(self, "struct c6_gc_spawn_p_");
+        em_i64(self, idx);
+        em_str(self, " {\n");
+        for (i = 0; i < np; i++) {
+            pa = em_gc_param_at(fd, i);
+            if (!pa || !pa->type)
+                continue;
+            em_str(self, "    ");
+            em_type_decl(self, pa->type, em_gc_arg_name(i));
+            em_str(self, ";\n");
+        }
+        em_str(self, "};\n\n");
+    }
+    em_str(self, "static __attribute__((unused)) void *c6_gc_spawn_tramp_");
+    em_i64(self, idx);
+    em_str(self, "(void *arg)\n{\n");
+    if (np == 0) {
+        em_str(self, "    (void)arg;\n");
+    } else {
+        em_str(self, "    struct c6_gc_spawn_p_");
+        em_i64(self, idx);
+        em_str(self, " *p = (struct c6_gc_spawn_p_");
+        em_i64(self, idx);
+        em_str(self, " *)arg;\n");
+    }
+    em_str(self, "    ");
+    if (fd)
+        em_func_name(self, fd);
+    else
+        em_ref_sym(self, self->gc_spawn_name[idx], (1 << EM_SYM_FUNC));
+    em_ch(self, '(');
+    for (i = 0; i < np; i++) {
+        if (i > 0)
+            em_str(self, ", ");
+        em_str(self, "p->");
+        em_sv(self, em_gc_arg_name(i));
+    }
+    em_str(self, ");\n");
+    if (np > 0) {
+        for (i = 0; i < np; i++) {
+            AstType *base = 0;
+            int k = 0;
+
+            pa = em_gc_param_at(fd, i);
+            if (!pa || !pa->type)
+                continue;
+            k = em_gc_kind_of(pa->type, &base);
+            if (k <= 0)
+                continue;
+            em_str(self, "    ");
+            if (k == 2)
+                em_str(self, "c6_gc_weak_clear((void **)&(p->");
+            else
+                em_str(self, "c6_gc_release_slot((void **)&(p->");
+            em_sv(self, em_gc_arg_name(i));
+            em_str(self, "));\n");
+        }
+        em_str(self, "    free(p);\n");
+    }
+    em_str(self, "    return 0;\n}\n\n");
+}
+
+static void em_gc_aux_unit(EmitC *self, AstUnit *u, int ui)
+{
+    int i = 0;
+    int ns = 0;
+
+    (void)ui;
+    if (!self || !u)
+        return;
+    self->cur_unit = u;
+    for (i = 0; i < self->n_gc_need; i++)
+        if (self->gc_need_unit[i] == u)
+            em_gc_desc_emit_one(self, i, 0);
+    for (i = 0; i < self->n_gc_spawn; i++)
+        if (self->gc_spawn_unit[i] == u)
+            ns++;
+    for (i = 0; i < self->n_gc_spawn; i++) {
+        if (self->gc_spawn_unit[i] != u)
+            continue;
+        em_gc_spawn_emit(self, i);
+    }
+}
+
+/* [GC 批次] 全局根的构造/析构函数必须排在全局变量定义之后（C 要先声明
+ * 才能取地址）；描述符和 spawn 跳板仍提前发，供函数体引用。 */
+static void em_gc_roots_unit(EmitC *self, AstUnit *u, int ui)
+{
+    int i = 0;
+    int nr = 0;
+
+    if (!self || !u)
+        return;
+    for (i = 0; i < self->n_gc_roots; i++)
+        if (self->gc_root_unit[i] == u)
+            nr++;
+    if (nr <= 0)
+        return;
+    self->cur_unit = u;
+    em_str(self, "static void c6_gc_init_");
+    em_i64(self, ui);
+    em_str(self, "(void) __attribute__((constructor));\n");
+    em_str(self, "static void c6_gc_fini_");
+    em_i64(self, ui);
+    em_str(self, "(void) __attribute__((destructor));\n");
+    em_str(self, "static void c6_gc_init_");
+    em_i64(self, ui);
+    em_str(self, "(void)\n{\n");
+    for (i = 0; i < self->n_gc_roots; i++) {
+        if (self->gc_root_unit[i] != u)
+            continue;
+        if (self->gc_root_arr[i]) {
+            /* [GC 批次] 数组根逐元素注册；每元素一个独立槽地址，shutdown
+             * 逐个 release/clear，不依赖描述符。 */
+            em_str(self, "    { int c6_gi_");
+            em_i64(self, i);
+            em_str(self, "; for (c6_gi_");
+            em_i64(self, i);
+            em_str(self, " = 0; c6_gi_");
+            em_i64(self, i);
+            em_str(self, " < ");
+            em_i64(self, self->gc_root_n[i]);
+            em_str(self, "; c6_gi_");
+            em_i64(self, i);
+            em_str(self, "++) ");
+            if (self->gc_root_kind[i] == 0)
+                em_str(self, "c6_gc_root_weak((void **)&(");
+            else
+                em_str(self, "c6_gc_root_strong((void **)&(");
+            em_ref_sym(self, self->gc_root_name[i], (1 << EM_SYM_VAR));
+            em_str(self, "[c6_gi_");
+            em_i64(self, i);
+            em_str(self, "])); }\n");
+        } else {
+            em_str(self, "    ");
+            if (self->gc_root_kind[i] == 0)
+                em_str(self, "c6_gc_root_weak((void **)&(");
+            else
+                em_str(self, "c6_gc_root_strong((void **)&(");
+            em_ref_sym(self, self->gc_root_name[i], (1 << EM_SYM_VAR));
+            em_str(self, "));\n");
+        }
+    }
+    em_str(self, "}\n");
+    em_str(self, "static void c6_gc_fini_");
+    em_i64(self, ui);
+    em_str(self, "(void)\n{\n    c6_gc_shutdown();\n}\n\n");
+}
+
 static int em_import_in_decls(AstUnit *u, Str name)
 {
     AstDecl *d = 0;
@@ -13161,6 +15314,7 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     if (u->path.s.len > 0)
         self->file = u->path;
     em_scan_unit(self, u);
+    em_gc_need_close(self);       /* [GC 批次] 闭合内嵌聚合描述符依赖 */
     em_preamble(self);
     /* 次序：接口值类型 → 裸 tag 自动 typedef → 用户 typedef → 自动 helper
      * （slice/tuple/generic）→ struct/union/enum 定义。helper 的体引用用户
@@ -13180,9 +15334,11 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     em_clos_types(self);
     em_protos_unit(self, u);
     em_import_protos(self);
+    em_gc_aux_unit(self, u, 0);   /* [GC 批次] 描述符/全局根/spawn 跳板 */
     em_iface_funcs(self);
     em_clos_funcs(self);
     em_unit_body(self, u, 0, 0);
+    em_gc_roots_unit(self, u, 0);   /* [GC 批次] 全局变量定义之后再发根构造/析构 */
     em_test_runner(self);
 }
 
@@ -13206,6 +15362,7 @@ static void em_program_all(EmitC *self, AstProgram *p)
     if (!p || !p->units)
         return;
     em_scan_program(self, p);
+    em_gc_need_close(self);       /* [GC 批次] 闭合内嵌聚合描述符依赖 */
     em_preamble(self);
     /* 次序同 em_unit_all：helper 结构体夹在「用户 typedef」与「聚合定义」之间
      * ——前者给它提供裸用的别名，后者按值内嵌它。 */
@@ -13239,6 +15396,12 @@ static void em_program_all(EmitC *self, AstProgram *p)
     em_iface_vt_types(self);
     em_clos_types(self);
     em_protos_program(self, p);
+    {
+        int ui = 0;
+
+        for (u = p->units; u; u = u->next, ui++)
+            em_gc_aux_unit(self, u, ui);
+    }
     em_iface_funcs(self);
     em_clos_funcs(self);
     for (u = p->units; u; u = u->next) {
@@ -13246,6 +15409,12 @@ static void em_program_all(EmitC *self, AstProgram *p)
             em_ch(self, '\n');
         first = 0;
         em_unit_body(self, u, p, 1);
+    }
+    {
+        int ui = 0;
+
+        for (u = p->units; u; u = u->next, ui++)
+            em_gc_roots_unit(self, u, ui);
     }
     em_test_runner(self);
 }
@@ -13267,6 +15436,18 @@ static void em_pass_reset_extra(EmitC *x)
     x->need_err = 0;
     x->need_fstr = 0;
     x->need_bf16 = 0;
+    /* [GC 批次] 两趟/多 unit 重置按需扫描状态 */
+    x->need_gc = 0;
+    x->need_gc_spawn = 0;
+    x->gc_keep = 0;
+    x->n_gc_need = 0;
+    x->n_gc_roots = 0;
+    x->n_gc_spawn = 0;
+    {
+        int gi = 0;
+        for (gi = 0; gi < EMITC_MAX_GCS; gi++)
+            x->gc_desc_done[gi] = 0;
+    }
     x->n_vis = 0;
     x->in_ice = 0;
     x->n_cl = 0;
@@ -13423,6 +15604,8 @@ int emitc_unit(EmitC *self, AstUnit *u)
     self->need_slice_rt = m.need_slice_rt;
     self->need_err = m.need_err;
     self->need_fstr = m.need_fstr;
+    self->need_gc = m.need_gc;                 /* [GC 批次] */
+    self->need_gc_spawn = m.need_gc_spawn;     /* [GC 批次] */
     self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
@@ -13474,6 +15657,8 @@ int emitc_unit(EmitC *self, AstUnit *u)
     self->need_slice_rt = w.need_slice_rt;
     self->need_err = w.need_err;
     self->need_fstr = w.need_fstr;
+    self->need_gc = w.need_gc;                 /* [GC 批次] */
+    self->need_gc_spawn = w.need_gc_spawn;     /* [GC 批次] */
     return n;
 }
 
@@ -13519,6 +15704,8 @@ int emitc_program(EmitC *self, AstProgram *p)
     self->need_slice_rt = m.need_slice_rt;
     self->need_err = m.need_err;
     self->need_fstr = m.need_fstr;
+    self->need_gc = m.need_gc;                 /* [GC 批次] */
+    self->need_gc_spawn = m.need_gc_spawn;     /* [GC 批次] */
     self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
@@ -13572,6 +15759,8 @@ int emitc_program(EmitC *self, AstProgram *p)
     self->need_slice_rt = w.need_slice_rt;
     self->need_err = w.need_err;
     self->need_fstr = w.need_fstr;
+    self->need_gc = w.need_gc;                 /* [GC 批次] */
+    self->need_gc_spawn = w.need_gc_spawn;     /* [GC 批次] */
     return n;
 }
 
@@ -13619,6 +15808,10 @@ int emitc_runtime_flags(EmitC *self)
         f |= 2;
     if (self->need_fstr)
         f |= 4;
+    if (self->need_gc)
+        f |= 8;
+    if (self->need_gc_spawn)
+        f |= 16;
     return f;
 }
 

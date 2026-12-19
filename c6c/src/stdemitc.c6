@@ -1167,6 +1167,8 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_gc_spawn = (flags & 16) ? 1 : 0;
     n = emitc_runtime_header(&e);
     if (n <= 0 || std_em_write(hp, buf, n) != 0)
         return -1;
@@ -1175,6 +1177,8 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_gc_spawn = (flags & 16) ? 1 : 0;
     n = emitc_runtime_source(&e);
     if (n <= 0 || std_em_write(cp, buf, n) != 0)
         return -1;
