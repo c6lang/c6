@@ -3064,8 +3064,8 @@ ELF_HDR + s->goff)`。也就是说同一个对象只要被"声明"两次（同�
 自产语料证明不了"标准里还有没想到的"，所以引了一份外部标准用例当闸门：
 `third_party/c-testsuite/single-exec/`（scc 的 c-testsuite，150 条 portable 单文件，
 ISC）。跑法 `make c99suite`（就是 `tests/c99-suite.sh`），口径和判类见
-`docs/acceptance.md` 的 (5)。当前 **通过 149 / 超出口径 1**，唯一那条 `00046` 是
-C11 匿名成员，不是 C99 的账。
+`docs/acceptance.md` 的 (5)。当前 **通过 150 / 超出口径 0（150/150 全过）**；原先
+唯一那条 `00046`（C11 匿名成员）已在 native 前端修复转正并摘出超出口径表。
 
 这一轮从这套用例里清出来的语言层缺口（都已修，各自一个 commit）：声明表里函数声
 明符后面跟 `,`、`pp_pushback` 会丢合成 EOF、静态初始化器里的复合字面量地址、

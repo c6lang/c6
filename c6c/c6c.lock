@@ -106,7 +106,7 @@
     ["src/stdparse.c6", 9364, "45314870"],
     ["src/stdpp.c6", 4265, "c1d709ee"],
     ["src/sym.c6", 23146, "bdffdddb"],
-    ["src/type.c6", 34279, "fc393195"],
+    ["src/type.c6", 37122, "fef9ea9a"],
     ["src/wasm.c6", 132531, "23e29ac4"],
     ["src/x64.c6", 120236, "b722c34c"]
   ]
