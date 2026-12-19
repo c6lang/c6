@@ -101,9 +101,11 @@ if(BUILD_TESTING)
   set_tests_properties(c6c-pm PROPERTIES LABELS "c6c" TIMEOUT 1800
                        RESOURCE_LOCK "c6c-builddir")
 
-  # Linux 内核链接 + qemu 启动：重量级（下载/构建内核 + 启动），不放 c6c 标签，
-  # 免得 c6c 主 job 重复跑；CI 用 `ctest -R '^c6c-kernelvmlinux$'` 单独调度。
-  # 脚本在依赖不全时会 SKIP(0)，CI job 会先备好内核源码与 pc-bios 让它真跑。
+  # Linux 内核链接 + qemu 启动：重量级（gcc 基线 + 6 个 c6c .o 替换重链 + qemu 启动），
+  # 不放 c6c 标签，免得 c6c 主 job 重复跑；CI 用 `ctest -R '^c6c-kernelvmlinux$'` 单独调度。
+  # 脚本默认只跑阶段 B（SKIP_ALL_TU=1）；依赖不全/缺内核树时 SKIP(0)，CI job 备好
+  # /tmp/linux-6.12 与 pc-bios 让它真链真启动；全量 TU 阶段 A 用 SKIP_ALL_TU=0 显式诊断
+  # （6.12 实测 PASS=2781/FAIL=89，失败全在 i915 前端已知缺口，如实退出 1，不伪绿）。
   add_test(NAME c6c-kernelvmlinux
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target kernelvmlinux)
   set_tests_properties(c6c-kernelvmlinux PROPERTIES LABELS "linux-kernel" TIMEOUT 3600)
