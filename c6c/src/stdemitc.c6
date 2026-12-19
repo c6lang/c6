@@ -1157,7 +1157,7 @@ static int std_em_write_runtime(const char *root, int flags)
     char cp[STD_EM_PATH_CAP] = { 0 };
     EmitC e = { 0 };
     EmitOpts z = { 0 };
-    char buf[1 << 14] = { 0 };
+    char buf[1 << 19] = { 0 };
     int n = 0;
 
     if (std_em_join_path(root, "c6rt.h", hp, (int)sizeof hp) != 0
@@ -1167,6 +1167,8 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_async = (flags & 32) ? 1 : 0;
+    e.need_gc_hooks = (flags & 64) ? 1 : 0;
     n = emitc_runtime_header(&e);
     if (n <= 0 || std_em_write(hp, buf, n) != 0)
         return -1;
@@ -1175,6 +1177,8 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_async = (flags & 32) ? 1 : 0;
+    e.need_gc_hooks = (flags & 64) ? 1 : 0;
     n = emitc_runtime_source(&e);
     if (n <= 0 || std_em_write(cp, buf, n) != 0)
         return -1;

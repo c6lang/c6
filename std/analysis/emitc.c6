@@ -200,6 +200,15 @@ enum EmitCLimits {
     /* 批次 15：GNU 区间 case `case lo ... hi:` 的发射约束。 */
     EMITC_CASE_MAX_SPAN = 256, /* 跨度上限：hi-lo+1 超过它就不展开，显式 TODO（防产出行数爆炸的 C） */
     EMITC_CASE_MAX = 128,      /* 单 switch 内为重叠检测而登记的 case 分支上限 */
+    EMITC_MAX_AFN = 160,       /* async 函数表上限 */
+    EMITC_MAX_AFIELD = 256,    /* 单个 async 体的帧字段上限 */
+    EMITC_MAX_ALOC = 256,      /* async 局部/形参名字映射上限 */
+    EMITC_MAX_AWAIT = 128,     /* async 体内 await/强制求值节点映射上限 */
+    EMITC_MAX_ASITE = 128,     /* async 体内恢复站点上限 */
+    EMITC_MAX_ATAS = 64,       /* 当前函数里泛型 task 句柄变量表 */
+    EMITC_ASYNC_CAP = 65536,   /* async 体文本临时捕获缓冲 */
+    EMITC_ASYNC_SCRATCH = 32768, /* frame 内临时槽字节数 */
+    EMITC_ACNAME_MAX = 220
 };
 
 /* 模块符号表条目的种类；em_sym_find 的 kinds 是 (1 << 本枚举值) 的掩码 */
@@ -282,7 +291,8 @@ struct EmitOpts {
 enum EmCleanKind {
     EM_CL_DEFER = 0,         /* defer / errdefer（body != 0） */
     EM_CL_VAR,               /* 块内声明的 `__attribute__((cleanup(fn)))` */
-    EM_CL_FOR_INIT           /* 同上，但挂在为这条 for 现搭的合成块里 */
+    EM_CL_FOR_INIT,          /* 同上，但挂在为这条 for 现搭的合成块里 */
+    EM_CL_TASK               /* task 句柄：作用域退出/回卷时 c6_co_destroy */
 };
 
 /* defer/errdefer/cleanup 清理项：按源码顺序登记，退出时逆序展开。 */
@@ -296,6 +306,7 @@ struct EmClean {
     Str fn;
     Str var;
     int kind;                /* EmCleanKind */
+    int field;               /* EM_CL_TASK：>=0=async 帧字段号，-1=普通变量 */
 };
 
 /* 批次 N1-a：发射期「反查真原文件位置」的挂子。
@@ -309,6 +320,43 @@ struct EmClean {
  * 缓冲坐标并显式标 (buf)，绝不静默打假坐标。 */
 typedef int (*EmLocFn)(void *ctx, AstUnit *u, int line, int col, Str *path,
                        int *oline, int *ocol);
+
+struct EmAsyncFn {
+    AstDecl *decl;
+    AstUnit *unit;
+    Str name;
+    int nmgd;
+    int fallible;
+    int cname_done;
+    int cname_len;
+    char cname[EMITC_ACNAME_MAX];
+};
+
+struct EmAField {
+    AstType *type;
+    int kind;                /* 0=普通类型字段，1=void* 任务句柄 */
+};
+
+struct EmALoc {
+    Str name;
+    int kind;                /* 1=帧字段普通局部，2=帧字段泛型 task 句柄 */
+    int field;
+    int scope;
+};
+
+struct EmAwMap {
+    AstExpr *node;
+    int mode;                /* 1=标量/值结果槽，2=聚合子任务 live val，3=void，
+                                4=c6_io rev，5=强制求值临时槽 */
+    int off;
+    int child_off;
+    int fn_idx;
+    int fresh;
+};
+typedef struct EmAsyncFn EmAsyncFn;
+typedef struct EmAField EmAField;
+typedef struct EmALoc EmALoc;
+typedef struct EmAwMap EmAwMap;
 
 struct EmitC {
     char *buf;
@@ -457,6 +505,8 @@ struct EmitC {
     int need_slice_rt;  /* 需要切片边界 helper */
     int need_err;       /* 需要错误槽 helper（T!error/try/catch/err/iserr） */
     int need_fstr;      /* 需要 f-string 格式化 helper */
+    int need_async;     /* 扫描期发现 async/await/co/task */
+    int need_gc_hooks;  /* async 托管形参/返回值需要 GC hook */
     int rt_mode;        /* 解析后的 EMIT_RT_*（AUTO 在扫描末尾定案） */
     int rt_bounds;      /* 1=发边界检查（shared/inline 且未 --no-bounds） */
     int need_foreach;     /* 扫描期发现用了数组/切片 foreach（迭代器暂不支持） */
@@ -553,6 +603,30 @@ struct EmitC {
      * 「this statement may fall through」（cleanup_attr.c 的红正是这条）。
      * 标号/分支汇合/循环出口这些「新入口」把它清回 0。 */
     int flow_dead;
+    /* ---- async / await / co / task 状态机发射状态 ---- */
+    EmAsyncFn afn[EMITC_MAX_AFN];
+    int n_afn;
+    EmAField afield[EMITC_MAX_AFIELD];
+    int n_afield;
+    EmALoc aloc[EMITC_MAX_ALOC];
+    int n_aloc;
+    EmAwMap awmap[EMITC_MAX_AWAIT];
+    int n_awmap;
+    int async_active;       /* 正在发射 async body */
+    int async_alloc;        /* 1=局部声明落在帧里；0=defer 体内同步本地 */
+    int async_fn_idx;       /* 当前 async 函数在 afn 里的下标 */
+    int async_scratch;      /* 当前 async 体已用临时字节数 */
+    int async_nsites;       /* 当前 async 体站点数 */
+    int async_fallible;
+    int async_mgd_n;
+    int async_has_ret;      /* 返回类型非 void */
+    AstType *async_ret;
+    AstType syn_task_long;
+    int async_cont[EMITC_MAX_SCOPES];
+    int n_async_cont;
+    Str tas_name[EMITC_MAX_ATAS];
+    int tas_scope[EMITC_MAX_ATAS];
+    int n_tas;
 };
 
 /* 批次 9 用到的内部接口先声明（定义在文件后面的「批次 9」段里）：
@@ -592,6 +666,42 @@ static Str em_sym_cname(EmitC *self, int i);
 static void em_test_register(EmitC *self, AstDecl *d);
 static void em_test_func(EmitC *self, int n, AstDecl *d);
 static void em_ref_method_name(EmitC *self, Str sname, Str mname);
+/* async 状态机辅助（定义在文件后段） */
+static int em_async_fn_add(EmitC *self, AstDecl *d);
+static int em_async_fn_by_name(EmitC *self, Str name);
+static int em_async_fn_by_tag(EmitC *self, Str tag);
+static Str em_async_cname(EmitC *self, int idx);
+static int em_async_tag_ref(EmitC *self, Str tag);
+static AstType *em_async_struct_field(EmitC *self, Str tagname, Str field);
+static int em_async_is_generic_task(EmitC *self, AstExpr *e);
+static int em_async_is_task_any(EmitC *self, AstExpr *e);
+static int em_async_task_member(EmitC *self, AstExpr *e);
+static int em_async_task_method_call(EmitC *self, AstExpr *e);
+static int em_async_name_out(EmitC *self, AstExpr *e);
+static int em_async_aw_temp_out(EmitC *self, AstExpr *e);
+static int em_async_await_out(EmitC *self, AstExpr *e);
+static AstType *em_async_await_type(EmitC *self, AstExpr *e);
+static void em_async_prepare_expr(EmitC *self, AstExpr *e);
+static void em_async_call_emit(EmitC *self, AstExpr *e, int runval);
+static int em_async_has_await(AstExpr *e);
+static void em_async_func_def(EmitC *self, AstDecl *d);
+static void em_async_proto_decl(EmitC *self, AstDecl *d);
+static void em_async_task_defs(EmitC *self);
+static void em_async_decl_stmt(EmitC *self, AstStmt *s, int is_direct);
+static void em_async_task_stmt(EmitC *self, AstStmt *s);
+static void em_async_return_stmt(EmitC *self, AstStmt *s);
+static void em_async_destruct_stmt(EmitC *self, AstStmt *s);
+static void em_async_while_stmt(EmitC *self, AstStmt *s);
+static void em_async_do_stmt(EmitC *self, AstStmt *s);
+static void em_async_for_stmt(EmitC *self, AstStmt *s);
+static void em_async_foreach_stmt(EmitC *self, AstStmt *s);
+static void em_async_co_stmt(EmitC *self, AstStmt *s);
+static AstType *em_async_param_storage(EmitC *self, AstType *t);
+static void em_async_cleanup_one(EmitC *self, int idx, int fold_err);
+static void em_async_emit_unwind(EmitC *self, int fresh_off);
+static int em_async_site_new(EmitC *self);
+static void em_async_try_stmt(EmitC *self, AstStmt *s);
+static int em_async_is_task_type(EmitC *self, AstType *t);
 
 /* ---- 小工具：视图比较 ---- */
 
@@ -906,6 +1016,48 @@ static const char *em_err_alias(Str name)
         return "c6_err_clear";
     if (em_str_is(name, "__tcc_err_set"))
         return "c6_err_set";
+    if (em_str_is(name, "__c6_co_new2"))
+        return "c6_co_new2";
+    if (em_str_is(name, "__c6_co_launch2"))
+        return "c6_co_launch2";
+    if (em_str_is(name, "__c6_co_gate2"))
+        return "c6_co_gate2";
+    if (em_str_is(name, "__c6_co_suspend"))
+        return "c6_co_suspend";
+    if (em_str_is(name, "__c6_co_restore"))
+        return "c6_co_restore";
+    if (em_str_is(name, "__c6_co_set_io"))
+        return "c6_co_set_io";
+    if (em_str_is(name, "__c6_co_io_wait"))
+        return "c6_co_io_wait";
+    if (em_str_is(name, "__c6_co_rev"))
+        return "c6_co_rev";
+    if (em_str_is(name, "__c6_co_await2"))
+        return "c6_co_await2";
+    if (em_str_is(name, "__c6_co_finish"))
+        return "c6_co_finish";
+    if (em_str_is(name, "__c6_co_arg2"))
+        return "c6_co_arg2";
+    if (em_str_is(name, "__c6_co_run"))
+        return "c6_co_run";
+    if (em_str_is(name, "__c6_co_wait"))
+        return "c6_co_wait";
+    if (em_str_is(name, "__c6_co_start"))
+        return "c6_co_start";
+    if (em_str_is(name, "__c6_co_destroy"))
+        return "c6_co_destroy";
+    if (em_str_is(name, "__c6_co_kind"))
+        return "c6_co_kind";
+    if (em_str_is(name, "__c6_co_state"))
+        return "c6_co_state";
+    if (em_str_is(name, "__c6_co_detach"))
+        return "c6_co_detach";
+    if (em_str_is(name, "__c6_co_ownval"))
+        return "c6_co_ownval";
+    if (em_str_is(name, "__c6_co_unwind_flag"))
+        return "c6_co_unwind_flag";
+    if (em_str_is(name, "c6_io"))
+        return "c6_io";
     return 0;
 }
 
@@ -2118,6 +2270,10 @@ static AstType *em_struct_field_type(EmitC *self, AstType *t, Str name, int *is_
     if (t->kind == AT_STRUCT || t->kind == AT_UNION)
         return em_fields_type(t->fields, name);
     if (t->kind == AT_NAMED) {
+        AstType *at = em_async_struct_field(self, t->name, name);
+
+        if (at)
+            return at;
         d = em_struct_find(self, t->name);
         if (d)
             return em_fields_type(d->fields, name);
@@ -2223,6 +2379,9 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
 
         if (em_enum_qual_member(self, e))
             return &self->syn_enum_int;
+        if (e->op == AST_OP_ARROW && em_str_is(e->name, "val")
+            && em_async_is_generic_task(self, e->a))
+            return &self->syn_task_long;
         t = em_expr_type(self, e->a);
         if (t && t->kind == AT_TUPLE) {
             Str nm = e->name;
@@ -2266,6 +2425,12 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
         return 0;
     }
     if (e->kind == AE_CALL) {
+        if (e->a && e->a->kind == AE_MEMBER
+            && (em_str_is(e->a->name, "wait") || em_str_is(e->a->name, "done")
+                || em_str_is(e->a->name, "kind") || em_str_is(e->a->name, "cancel")
+                || em_str_is(e->a->name, "start"))
+            && em_async_is_task_any(self, e->a->a))
+            return &self->syn_enum_int;
         if (e->a && e->a->kind == AE_MEMBER) {
             AstType *rt = em_expr_type(self, e->a->a);
             AstDecl *ifc = em_iface_of_type(self, rt);
@@ -2322,6 +2487,8 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
     }
     if (e->kind == AE_TRY || e->kind == AE_CATCH)
         return em_expr_type(self, e->a);
+    if (e->kind == AE_AWAIT)
+        return em_async_await_type(self, e);
     return 0;
 }
 
@@ -3396,6 +3563,8 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
     } else if (e->kind == AE_TRY || e->kind == AE_CATCH
                || e->kind == AE_ISERR || e->kind == AE_ERR) {
         self->need_err = 1;
+    } else if (e->kind == AE_AWAIT) {
+        self->need_async = 1;
     } else if (e->kind == AE_CALL && e->a) {
         if (e->a->kind == AE_MEMBER)
             em_name_set_add(self->meth, &self->n_meth, e->a->name);
@@ -3409,6 +3578,16 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
         /* 批次 9：命中别的 unit 的顶层符号 -> 本 TU 要补声明 */
         em_scan_ref(self, e->name);
     }
+    if (e->kind == AE_AWAIT)
+        self->need_async = 1;
+    if (e->kind == AE_IDENT
+        && (em_str_is(e->name, "c6_io")
+            || em_str_has_prefix(e->name, "__c6_co_")
+            || em_str_has_prefix(e->name, "c6_co_")))
+        self->need_async = 1;
+    if (e->kind == AE_CALL && e->a && e->a->kind == AE_IDENT
+        && em_async_fn_by_name(self, e->a->name) >= 0)
+        self->need_async = 1;
     if (e->kind == AE_MEMBER)
         em_scan_qual_ref(self, e);
     if (e->kind == AE_FN_LIT) {
@@ -3455,6 +3634,8 @@ static void em_scan_stmt(EmitC *self, AstStmt *s)
         self->need_err = 1;
     if (s->kind == AS_DEFER || s->kind == AS_ERRDEFER)
         self->need_err = 1;
+    if (s->kind == AS_CO || s->kind == AS_TASK)
+        self->need_async = 1;
     em_scan_type(self, s->type);
     em_scan_expr(self, s->expr);
     em_scan_expr(self, s->expr2);
@@ -3477,6 +3658,8 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
         em_struct_add(self, d->name, d);
     if (d->kind == AD_TEST)
         em_test_register(self, d);
+    if (d->kind == AD_FUNC && (d->flags & AST_DF_ASYNC))
+        (void)em_async_fn_add(self, d);
     if (d->kind == AD_INTERFACE && d->name.s.len > 0) {
         AstDecl *m = 0;
 
@@ -4476,8 +4659,18 @@ static void em_pre_register(EmitC *self, AstUnit *cur, AstProgram *peers)
                 em_iface_add(self, d->name, d);
             else if (d->kind == AD_TYPEDEF && d->type)
                 em_typedef_add(self, d->name, d->type);
-            else if (d->kind == AD_FUNC)
+            else if (d->kind == AD_FUNC) {
                 em_func_reg(self, d);
+                if (d->flags & AST_DF_ASYNC) {
+                    int sa = self->need_async;
+                    int se = self->need_err;
+                    int sg = self->need_gc_hooks;
+                    (void)em_async_fn_add(self, d);
+                    self->need_async = sa;
+                    self->need_err = se;
+                    self->need_gc_hooks = sg;
+                }
+            }
         }
     }
 }
@@ -4524,6 +4717,9 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
         else if (d->kind == AD_TEST)
             em_test_register(self, d);
     }
+    for (d = u->decls; d; d = d->next)
+        if (d->kind == AD_FUNC && (d->flags & AST_DF_ASYNC))
+            (void)em_async_fn_add(self, d);
     em_scan_decl(self, u->decls);
     em_collect_unit(self, u);
     if (self->opts.test_mode)
@@ -4532,7 +4728,8 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     self->rt_mode = self->opts.runtime_mode;
     self->need_slice_rt = (self->n_slices > 0);
     if (self->rt_mode == EMIT_RT_AUTO) {
-        if (self->n_slices <= 0 && !self->need_err && !self->need_fstr)
+        if (self->n_slices <= 0 && !self->need_err && !self->need_fstr
+            && !self->need_async)
             self->rt_mode = EMIT_RT_NONE;
         else
             self->rt_mode = self->opts.single_file ? EMIT_RT_INLINE : EMIT_RT_SHARED;
@@ -4540,7 +4737,8 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     self->rt_bounds = (self->rt_mode == EMIT_RT_SHARED || self->rt_mode == EMIT_RT_INLINE)
                       && !self->opts.no_bounds;
     self->need_slice_rt = self->rt_bounds && self->n_slices > 0;
-    self->need_runtime = (self->need_slice_rt || self->need_err || self->need_fstr)
+    self->need_runtime = (self->need_slice_rt || self->need_err
+                          || self->need_fstr || self->need_async)
                          && (self->rt_mode == EMIT_RT_SHARED
                              || self->rt_mode == EMIT_RT_INLINE);
 }
@@ -6576,10 +6774,12 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
             em_str(self, "union ");
         else if (t->tag_kind == AST_TAG_ENUM)
             em_str(self, "enum ");
-        if (t->name.s.len > 0)
-            em_ref_type_any(self, t->name);
-        else
+        if (t->name.s.len > 0) {
+            if (!em_async_tag_ref(self, t->name))
+                em_ref_type_any(self, t->name);
+        } else {
             em_ch(self, '_');
+        }
         em_name_tail(self, name);
         return;
     case AT_STRUCT:
@@ -8011,6 +8211,8 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         em_ch(self, '0');
         return;
     }
+    if (self->async_active && em_async_aw_temp_out(self, e))
+        return;
     switch (e->kind) {
     case AE_UNKNOWN:
         em_todo(self, "AE_UNKNOWN", e->line, e->col);
@@ -8058,11 +8260,15 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
                 return;
             }
         }
+        if (self->async_active && em_async_name_out(self, e))
+            return;
         /* 批次 9：顶层函数/全局/枚举成员按所属模块加前缀（局部名不动） */
         em_ref_sym(self, e->name, (1 << EM_SYM_FUNC) | (1 << EM_SYM_VAR)
                      | (1 << EM_SYM_ITEM));
         return;
     case AE_MEMBER:
+        if (em_async_task_member(self, e))
+            return;
         /* C 枚举常量没有 `E.ITEM` 语法；保留限定语义只用于类型推断。 */
         if (em_enum_qual_member(self, e)) {
             AstDecl *ed = em_struct_find(self, e->a->name);
@@ -8180,6 +8386,16 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
                     e->line, e->col);
             em_str(self, " 0");
             return;
+        }
+        if (em_async_task_method_call(self, e))
+            return;
+        if (cf && cf->kind == AE_IDENT) {
+            int afi = em_async_fn_by_name(self, cf->name);
+
+            if (afi >= 0) {
+                em_async_call_emit(self, e, 0);
+                return;
+            }
         }
         /* 接口方法调用 s.m(...)：降级为 s.vt->m(s.obj, ...) */
         if (cf && cf->kind == AE_MEMBER && cf->name.s.len > 0) {
@@ -8711,11 +8927,16 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         return;
     }
     case AE_AWAIT:
+        if (self->async_active && em_async_await_out(self, e))
+            return;
         em_todo(self, "AE_AWAIT", e->line, e->col);
         em_str(self, " 0");
         return;
     case AE_ISERR:
-        em_str(self, "c6_err_iserr()");
+        if (self->async_active && self->in_cleanup)
+            em_str(self, self->cleanup_err ? "1" : "0");
+        else
+            em_str(self, "c6_err_iserr()");
         return;
     case AE_ERR:
         if (!e->args) {
@@ -8843,11 +9064,15 @@ static void em_emit_cleanup_body(EmitC *self, AstStmt *body, int fold_err)
 {
     int old_in = self->in_cleanup;
     int old_err = self->cleanup_err;
+    int old_alloc = self->async_alloc;
 
     self->in_cleanup = 1;
     self->cleanup_err = fold_err;
+    if (self->async_active)
+        self->async_alloc = 0;
     if (body)
         em_stmt(self, body);
+    self->async_alloc = old_alloc;
     self->in_cleanup = old_in;
     self->cleanup_err = old_err;
 }
@@ -8891,10 +9116,7 @@ static void em_run_cleanups_range(EmitC *self, int from, int min_scope,
             continue;
         if (skip_forinit && self->cl[i].kind == EM_CL_FOR_INIT)
             continue;
-        if (self->cl[i].body)
-            em_emit_cleanup_body(self, self->cl[i].body, fold_err);
-        else
-            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+        em_async_cleanup_one(self, i, fold_err);
     }
     self->flow_dead = dead_keep;
 }
@@ -8936,10 +9158,7 @@ static void em_run_cleanups_break(EmitC *self)
             continue;
         if (self->cl[i].kind == EM_CL_FOR_INIT)
             continue;
-        if (self->cl[i].body)
-            em_emit_cleanup_body(self, self->cl[i].body, 0);
-        else
-            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+        em_async_cleanup_one(self, i, 0);
     }
     self->flow_dead = dead_keep;
 }
@@ -8957,10 +9176,7 @@ static void em_run_cleanups_goto(EmitC *self, int target_depth)
             continue;
         if (self->sc_depth[self->cl[i].scope] <= target_depth)
             continue;
-        if (self->cl[i].body)
-            em_emit_cleanup_body(self, self->cl[i].body, 0);
-        else
-            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+        em_async_cleanup_one(self, i, 0);
     }
     self->flow_dead = dead_keep;
 }
@@ -8997,6 +9213,10 @@ static void em_pop_scope(EmitC *self)
         if (!self->flow_dead)
             em_run_cleanups_range(self, self->n_cl, idx, 0, 0, 0);
         self->n_cl = base;
+        while (self->n_aloc > 0 && self->aloc[self->n_aloc - 1].scope >= idx)
+            self->n_aloc--;
+        while (self->n_tas > 0 && self->tas_scope[self->n_tas - 1] >= idx)
+            self->n_tas--;
         self->n_sc--;
     }
     if (self->lex_depth > 0)
@@ -9053,6 +9273,7 @@ static void em_cleanup_var(EmitC *self, AstDecl *d, int for_init, int is_direct)
     self->cl[self->n_cl].is_err = 0;
     self->cl[self->n_cl].scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
     self->cl[self->n_cl].kind = for_init ? EM_CL_FOR_INIT : EM_CL_VAR;
+    self->cl[self->n_cl].field = -1;
     self->cl[self->n_cl].var = d->name;
     si = em_sym_find(self, d->cleanup, (1 << EM_SYM_FUNC));
     self->cl[self->n_cl].fn = si >= 0 ? em_sym_cname(self, si) : d->cleanup;
@@ -9618,10 +9839,6 @@ static void em_struct_decl(EmitC *self, AstDecl *d)
 
 static void em_func_notes(EmitC *self, AstDecl *d)
 {
-    if (d->flags & AST_DF_ASYNC) {
-        em_todo(self, "async function", d->line, d->col);
-        em_ch(self, '\n');
-    }
     if ((d->flags & AST_DF_FALLIBLE)
         || (d->type && (d->type->flags & AST_TF_FALLIBLE)))
         em_str(self, "/* fallible */ ");
@@ -9739,6 +9956,11 @@ static void em_func_scope_push(EmitC *self, AstParam *p)
     self->scope_mark = self->n_names;
     self->in_function = 1;
     self->flow_dead = 0;   /* 批次 F-0b（止血③）：函数体从「活着」起步 */
+    self->n_tas = 0;
+    self->n_aloc = 0;
+    self->n_afield = 0;
+    self->n_awmap = 0;
+    self->async_scratch = 0;
     for (; p; p = p->next)
         if (p->name.s.len > 0)
             em_name_add(self, p->name, p->type);
@@ -10029,6 +10251,10 @@ static void em_top_decl(EmitC *self, AstDecl *d)
         return;
     case AD_FUNC:
         em_decl_marker(self, d);
+        if (d->flags & AST_DF_ASYNC) {
+            em_async_func_def(self, d);
+            return;
+        }
         em_func_notes(self, d);
         em_func_head(self, d);
         if (d->body) {
@@ -10153,6 +10379,20 @@ static void em_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
              * 写一条声明、`if (c) int x = 1;` 这类）就没有自己的作用域可登记，
              * 宁可 em_todo 也不发一个会清错时机/清错次数的调用。 */
             em_cleanup_var(self, d, 0, is_direct);
+            if (d->flags & (AST_DF_STATIC | AST_DF_EXTERN)) {
+                /* file/static storage: no auto task cleanup */
+            } else if (em_async_is_task_type(self, d->type) && self->in_function
+                       && is_direct && d->name.s.len > 0
+                       && self->n_cl < EMITC_MAX_CLEANUPS) {
+                self->cl[self->n_cl].body = 0;
+                self->cl[self->n_cl].is_err = 0;
+                self->cl[self->n_cl].scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+                self->cl[self->n_cl].kind = EM_CL_TASK;
+                self->cl[self->n_cl].field = -1;
+                self->cl[self->n_cl].fn = em_empty();
+                self->cl[self->n_cl].var = d->name;
+                self->n_cl++;
+            }
         } else if (d->kind == AD_TYPEDEF) {
             em_typedef_decl(self, d, 0);
         } else if (d->kind == AD_STRUCT || d->kind == AD_UNION) {
@@ -11428,9 +11668,20 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_ch(self, '\n');
         return;
     case AS_DECL:
+        if (self->async_active) {
+            em_async_decl_stmt(self, s, is_direct);
+            return;
+        }
         em_decl_stmt(self, s, is_direct);
         return;
     case AS_EXPR:
+        if (self->async_active)
+            em_async_prepare_expr(self, s->expr);
+        if (self->async_active && s->expr && s->expr->kind == AE_AWAIT) {
+            em_indent(self);
+            em_str(self, "(void)0;\n");
+            return;
+        }
         em_hoist_expr(self, s->expr);
         if (s->expr && s->expr->kind == AE_ASSIGN
             && (s->expr->op == 0 || s->expr->op == AST_OP_ASSIGN)
@@ -11481,12 +11732,19 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_str(self, ";\n");
         return;
     case AS_IF:
+        if (self->async_active)
+            em_async_prepare_expr(self, s->expr);
         em_hoist_expr(self, s->expr);
         em_indent(self);
         em_if_core(self, s);
         self->flow_dead = 0;   /* 批次 F-0b（止血③）：if 汇合后流是活的 */
         return;
     case AS_WHILE:
+        if (self->async_active && em_async_has_await(s->expr)) {
+            em_async_while_stmt(self, s);
+            self->flow_dead = 0;
+            return;
+        }
         em_indent(self);
         em_str(self, "while (");
         em_expr(self, s->expr);
@@ -11495,6 +11753,11 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         self->flow_dead = 0;   /* 批次 F-0b（止血③）：循环出口流是活的 */
         return;
     case AS_DO:
+        if (self->async_active && em_async_has_await(s->expr)) {
+            em_async_do_stmt(self, s);
+            self->flow_dead = 0;
+            return;
+        }
         em_indent(self);
         em_str(self, "do");
         if (self->n_loop < EMITC_MAX_SCOPES)
@@ -11532,6 +11795,11 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
          * **只有确实有 cleanup 才搭这个块**：现有语料里 for 循环的产物必须一字不变。 */
         int hoist = em_for_init_has_cleanup(s->init);
 
+        if (self->async_active && self->async_alloc) {
+            em_async_for_stmt(self, s);
+            self->flow_dead = 0;
+            return;
+        }
         if (hoist) {
             em_indent(self);
             em_str(self, "{\n");
@@ -11566,6 +11834,8 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         return;
     }
     case AS_SWITCH:
+        if (self->async_active)
+            em_async_prepare_expr(self, s->expr);
         em_hoist_expr(self, s->expr);
         em_indent(self);
         em_str(self, "switch (");
@@ -11648,6 +11918,11 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             em_stmt(self, s->body);
         return;
     case AS_RETURN:
+        if (self->async_active) {
+            em_async_return_stmt(self, s);
+            self->flow_dead = 1;
+            return;
+        }
         em_return_stmt(self, s);
         /* 批次 F-0b（止血③）：return 终结流向（上面的 em_return_stmt 已按作用域
          * 发过 cleanup）。em_return_stmt 内部的 em_run_cleanups_* 已存还 flow_dead，
@@ -11715,11 +11990,20 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         self->cl[self->n_cl].body = s->body;
         self->cl[self->n_cl].is_err = (s->kind == AS_ERRDEFER);
         self->cl[self->n_cl].scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+        self->cl[self->n_cl].kind = EM_CL_DEFER;
+        self->cl[self->n_cl].field = -1;
+        self->cl[self->n_cl].fn = em_empty();
+        self->cl[self->n_cl].var = em_empty();
         self->n_cl++;
         em_indent(self);
         em_str(self, s->kind == AS_DEFER ? "/* defer */\n" : "/* errdefer */\n");
         return;
     case AS_FOREACH:
+        if (self->async_active && self->async_alloc) {
+            em_async_foreach_stmt(self, s);
+            self->flow_dead = 0;
+            return;
+        }
         if (!(s->flags & AST_SF_RANGE)) {
             /* 数组/切片 foreach：降级为对下标循环；迭代器暂不支持 */
             AstType *cel = em_slice_elem(self, s->expr);
@@ -11881,6 +12165,11 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             return;
         }
     case AS_TRY:
+        if (self->async_active) {
+            em_async_try_stmt(self, s);
+            self->flow_dead = 0;
+            return;
+        }
         em_try_stmt(self, s);
         self->flow_dead = 0;   /* 批次 F-0b（止血③）：try/catch 出口流汇合、保守当活 */
         return;
@@ -11890,9 +12179,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_str(self, ";\n");
         return;
     case AS_CO:
-        em_indent(self);
-        em_todo(self, "AS_CO", s->line, s->col);
-        em_str(self, ";\n");
+        em_async_co_stmt(self, s);
         return;
     case AS_SPAWN:
         em_indent(self);
@@ -11900,9 +12187,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_str(self, ";\n");
         return;
     case AS_TASK:
-        em_indent(self);
-        em_todo(self, "AS_TASK", s->line, s->col);
-        em_str(self, ";\n");
+        em_async_task_stmt(self, s);
         return;
     case AS_THREAD:
         em_indent(self);
@@ -11910,6 +12195,10 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_str(self, ";\n");
         return;
     case AS_DESTRUCT:
+        if (self->async_active && self->async_alloc) {
+            em_async_destruct_stmt(self, s);
+            return;
+        }
         em_destruct_stmt(self, s);
         return;
     case AS_ASM:
@@ -12223,6 +12512,236 @@ static void em_rt_fstr_impl(EmitC *self, int inl)
     em_str(self, "    c6_fmt_put(c6_fmt_cur(), tmp, strlen(tmp));\n}\n");
 }
 
+/* ---- async / await / co / task 运行期（C99 状态机 + epoll/poll） ---- */
+static void em_rt_async_header(EmitC *self, int inl)
+{
+    em_str(self, "enum { C6_CO_KIND_DONE = 0, C6_CO_KIND_ERR = 1, C6_CO_KIND_RUNNING = 2, C6_CO_STATE_NEW = 0, C6_CO_STATE_DONE = -1, C6_CO_EV_READ = 1, C6_CO_EV_WRITE = 2 };\n");
+    if (inl)
+        em_str(self, "static long c6_co_unwind_flag;\n");
+    else
+        em_str(self, "extern long c6_co_unwind_flag;\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void *c6_co_new2(long (*fn)(void *, void *, long), long tsize, long fsz, void *env, long run, long val_off);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void *c6_co_launch2(void *h);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_gate2(void *task, long site);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_suspend(void *task, long kind, long site);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_restore(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_set_io(void *task, long fd, long ev);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_io_wait(void *task, long fd, long ev, long site);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_rev(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_await2(void *child, void *parent);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_finish(void *task, long kind);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void *c6_co_arg2(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_run(void);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_wait(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_start(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_destroy(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_kind(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_state(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_detach(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_ownval(void *task);\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_io(long fd, long ev);\n");
+    if (self->need_gc_hooks) {
+        em_str(self, "void c6_gc_retain(void *p);\n");
+        em_str(self, "void c6_gc_release(void *p);\n");
+    }
+    em_ch(self, '\n');
+}
+
+static void em_rt_async_impl(EmitC *self, int inl)
+{
+    int use_err = self->need_err;
+    int use_gc = self->need_gc_hooks;
+
+    em_str(self, "#include <poll.h>\n#include <sys/epoll.h>\n#include <errno.h>\n");
+    if (!inl) {
+        em_str(self, "long c6_co_unwind_flag = 0;\n");
+    } else {
+        em_str(self, "static long c6_co_unwind_flag = 0;\n");
+    }
+    em_str(self, "struct C6Co2 {\n");
+    em_str(self, "    long (*fn3)(void *, void *, long);\n");
+    em_str(self, "    void *task;\n    void *frame;\n    void *env;\n");
+    em_str(self, "    long tsize, fsz, val_off;\n    long resume;\n");
+    em_str(self, "    long wait_fd, wait_ev, wait_rev;\n");
+    em_str(self, "    int waiting, wait_kind, want_io;\n");
+    em_str(self, "    int detached, entered, poisoned, nogate, busy, unwind, poll_only;\n");
+    em_str(self, "    int val_mgd, done;\n    long task_kind, task_state;\n");
+    em_str(self, "    int err_flag, err_id;\n    char err_buf[256];\n");
+    em_str(self, "    int magic;\n    struct C6Co2 *rnext;\n");
+    em_str(self, "    struct C6Co2 *child, *parent;\n");
+    em_str(self, "};\n");
+    em_str(self, "static struct C6Co2 *c6_co2_run = 0;\n");
+    em_str(self, "static struct C6Co2 *c6_co2_cur = 0;\n");
+    em_str(self, "static long c6_co2_reapneed = 0;\n");
+    em_str(self, "static int c6_co2_epfd = -1;\n");
+    em_str(self, "static int *c6_co2_fds = 0;\nstatic int *c6_co2_evs = 0;\n");
+    em_str(self, "static int c6_co2_nf = 0;\nstatic int c6_co2_cap = 0;\n");
+    em_str(self, "static int *c6_co2_armed = 0;\nstatic int c6_co2_narmed = 0;\nstatic int c6_co2_acap = 0;\n");
+    em_str(self, "static struct pollfd *c6_co2_pf = 0;\nstatic struct C6Co2 **c6_co2_pw = 0;\n");
+    em_str(self, "static int c6_co2_pcap = 0;\n");
+    /* internal helper prototypes */
+    em_rt_int(self, inl);
+    em_str(self, "struct C6Co2 *c6_co2_find(void *task);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_call(struct C6Co2 *c);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_park(struct C6Co2 *c);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_restore_err(struct C6Co2 *c);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_force(struct C6Co2 *c, long kind);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_abort(struct C6Co2 *c);\n");
+    em_rt_int(self, inl);
+    em_str(self, "long c6_co2_poll_all(void);\n");
+    em_rt_int(self, inl);
+    em_str(self, "long c6_co2_wait_all(void);\n");
+    em_rt_int(self, inl);
+    em_str(self, "struct C6Co2 *c6_co2_leaf(struct C6Co2 *c);\n");
+    em_rt_int(self, inl);
+    em_str(self, "long c6_co2_reap(long *bad);\n");
+    em_rt_int(self, inl);
+    em_str(self, "long c6_co2_pump_top(void);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_pump_target(struct C6Co2 *t);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_destroy(struct C6Co2 *c);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_write_hdr(struct C6Co2 *c);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_release_hooks(struct C6Co2 *c);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_rlink(struct C6Co2 *c);\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_unlink(struct C6Co2 *c);\n");
+    /* alloc size helper */
+    em_rt_int(self, inl);
+    em_str(self, "long c6_co2_a16(long n)\n{\n    return (n + 15L) & ~15L;\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_write_hdr(struct C6Co2 *c)\n{\n    if (!c || !c->task) return;\n    *(long *)((char *)c->task + 0) = c->task_kind;\n    *(long *)((char *)c->task + 8) = c->task_state;\n    *(void **)((char *)c->task + 24) = (void *)c;\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_rlink(struct C6Co2 *c)\n{\n    if (!c) return;\n    c->rnext = c6_co2_run;\n    c6_co2_run = c;\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_unlink(struct C6Co2 *c)\n{\n    struct C6Co2 *p = c6_co2_run;\n    struct C6Co2 *prev = 0;\n    while (p) {\n        if (p == c) {\n            if (prev) prev->rnext = p->rnext;\n            else c6_co2_run = p->rnext;\n            p->rnext = 0;\n            return;\n        }\n        prev = p;\n        p = p->rnext;\n    }\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "struct C6Co2 *c6_co2_find(void *task)\n{\n    struct C6Co2 *c = c6_co2_run;\n    if (!task) return 0;\n    while (c) {\n        if (c->task == task) return c;\n        c = c->rnext;\n    }\n    return 0;\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_park(struct C6Co2 *c)\n{\n    if (!c) return;\n");
+    if (use_err) {
+        em_str(self, "    c->err_flag = c6_err_flag_get();\n");
+        em_str(self, "    c->err_id = c6_err_id_get();\n");
+        em_str(self, "    {\n        const char *m = c6_err_msg_get();\n        int i = 0;\n        if (m) { while (m[i] && i < 255) { c->err_buf[i] = m[i]; i++; } }\n        c->err_buf[i] = 0;\n    }\n");
+        em_str(self, "    if (c->err_flag) c6_err_clear();\n");
+    } else {
+        em_str(self, "    c->err_flag = 0; c->err_id = 0;\n");
+    }
+    em_str(self, "}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_restore_err(struct C6Co2 *c)\n{\n    if (!c) return;\n");
+    if (use_err) {
+        em_str(self, "    if (c->err_flag) c6_err_set(c->err_id, c->err_buf);\n    else if (c6_err_flag_get()) c6_err_clear();\n");
+    }
+    em_str(self, "    c->err_flag = 0; c->err_id = 0; c->err_buf[0] = 0;\n}\n");
+    /* release hooks */
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_release_hooks(struct C6Co2 *c)\n{\n");
+    if (use_gc) {
+        em_str(self, "    if (!c || !c->task) return;\n");
+        em_str(self, "    if (c->val_mgd && c->val_off > 0) {\n        void *vp = *(void **)((char *)c->task + c->val_off);\n        if (vp) c6_gc_release(vp);\n        *(void **)((char *)c->task + c->val_off) = 0;\n    }\n");
+        em_str(self, "    {\n        long n = *(long *)((char *)c->task + 16);\n        long i = 0;\n        for (i = 0; i < n; i++) {\n            void *vp = *(void **)((char *)c->task + 32 + 8 * i);\n            if (vp) c6_gc_release(vp);\n            *(void **)((char *)c->task + 32 + 8 * i) = 0;\n        }\n    }\n");
+    } else {
+        em_str(self, "    (void)c;\n");
+    }
+    em_str(self, "}\n");
+    /* force done */
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_force(struct C6Co2 *c, long kind)\n{\n    if (!c) return;\n    c->task_kind = kind ? C6_CO_KIND_ERR : C6_CO_KIND_DONE;\n    c->task_state = C6_CO_STATE_DONE;\n    c->done = 1;\n    c->waiting = 0; c->wait_kind = 0; c->want_io = 0; c->resume = 0;\n    c6_co2_write_hdr(c);\n    if (c->detached) c6_co2_reapneed = 1;\n}\n");
+    /* call */
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_call(struct C6Co2 *c)\n{\n    long site = 0;\n    struct C6Co2 *saved = 0;\n    if (!c || c->done || !c->fn3) return;\n    c->busy++;\n    c->waiting = 0; c->wait_kind = 0; c->want_io = 0;\n    site = c->resume;\n    saved = c6_co2_cur;\n    c6_co2_cur = c;\n    c->fn3(c->task, c->frame, site);\n    c6_co2_cur = saved;\n    c->busy--;\n    c->entered = 1;\n    if (c->done || (c->task && *(long *)((char *)c->task + 8) == C6_CO_STATE_DONE)) {\n        c->done = 1;\n        c->waiting = 0; c->wait_kind = 0; c->want_io = 0; c->resume = 0;\n        if (c->task) {\n            c->task_kind = *(long *)((char *)c->task + 0);\n            c->task_state = C6_CO_STATE_DONE;\n        }\n        if (c->detached) c6_co2_reapneed = 1;\n    } else if (!c->waiting) {\n        c6_co2_force(c, C6_CO_KIND_ERR);\n    }\n}\n");
+    /* wait_all helpers */
+    em_rt_int(self, inl);
+    em_str(self, "long c6_co2_poll_all(void)\n{\n    int n = 0;\n    int i = 0;\n    int woke = 0;\n    struct C6Co2 *c = c6_co2_run;\n    for (;;) {\n        n = 0; c = c6_co2_run;\n        while (c) {\n            if (!c->done && c->waiting && c->want_io && !c->poisoned && c->wait_fd >= 0) n++;\n            c = c->rnext;\n        }\n        if (n <= 0) return -1;\n        if (n > c6_co2_pcap) {\n            int nc = c6_co2_pcap ? c6_co2_pcap * 2 : 16;\n            while (nc < n) nc *= 2;\n            c6_co2_pf = (struct pollfd *)realloc(c6_co2_pf, (size_t)nc * sizeof(struct pollfd));\n            c6_co2_pw = (struct C6Co2 **)realloc(c6_co2_pw, (size_t)nc * sizeof(struct C6Co2 *));\n            if (!c6_co2_pf || !c6_co2_pw) return -1;\n            c6_co2_pcap = nc;\n        }\n        n = 0; c = c6_co2_run;\n        while (c) {\n            if (!c->done && c->waiting && c->want_io && !c->poisoned && c->wait_fd >= 0) {\n                int pe = 0;\n                if (c->wait_ev & 1) pe |= POLLIN;\n                if (c->wait_ev & 2) pe |= POLLOUT;\n                c6_co2_pf[n].fd = (int)c->wait_fd;\n                c6_co2_pf[n].events = (short)pe;\n                c6_co2_pf[n].revents = 0;\n                c6_co2_pw[n] = c;\n                n++;\n            }\n            c = c->rnext;\n        }\n        {\n            int pr = poll(c6_co2_pf, (nfds_t)n, -1);\n            if (pr < 0) { if (errno == EINTR) continue; return -1; }\n            if (pr == 0) continue;\n        }\n        woke = 0;\n        for (i = 0; i < n; i++) {\n            int re = c6_co2_pf[i].revents;\n            if (!re) continue;\n            if (re & (POLLERR | POLLHUP | POLLNVAL)) {\n                c6_co2_pw[i]->wait_rev = 3;\n                c6_co2_pw[i]->want_io = 0;\n                woke = 1;\n            } else {\n                long r = 0;\n                if ((c6_co2_pw[i]->wait_ev & 1) && (re & POLLIN)) r |= 1;\n                if ((c6_co2_pw[i]->wait_ev & 2) && (re & POLLOUT)) r |= 2;\n                if (r) {\n                    c6_co2_pw[i]->wait_rev = r;\n                    c6_co2_pw[i]->want_io = 0;\n                    woke = 1;\n                }\n            }\n        }\n        if (woke) return 1;\n    }\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "long c6_co2_wait_all(void)\n{\n    int i = 0;\n    int use_poll = 0;\n    struct C6Co2 *c = 0;\n    c = c6_co2_run;\n    if (c6_co2_epfd < 0) {\n        c6_co2_epfd = epoll_create(16);\n        if (c6_co2_epfd < 0) return c6_co2_poll_all();\n    }\n    /* gather unique fds */\n    c6_co2_nf = 0;\n    while (c) {\n        if (!c->done && c->waiting && c->want_io && !c->poisoned && c->wait_fd >= 0) {\n            long fd = c->wait_fd;\n            int ev = (int)(c->wait_ev & 3);\n            int found = 0;\n            if (c->poll_only) use_poll = 1;\n            for (i = 0; i < c6_co2_nf; i++) {\n                if (c6_co2_fds[i] == (int)fd) { c6_co2_evs[i] |= ev; found = 1; break; }\n            }\n            if (!found) {\n                if (c6_co2_nf >= c6_co2_cap) {\n                    int nc = c6_co2_cap ? c6_co2_cap * 2 : 16;\n                    c6_co2_fds = (int *)realloc(c6_co2_fds, (size_t)nc * sizeof(int));\n                    c6_co2_evs = (int *)realloc(c6_co2_evs, (size_t)nc * sizeof(int));\n                    if (!c6_co2_fds || !c6_co2_evs) return -1;\n                    c6_co2_cap = nc;\n                }\n                c6_co2_fds[c6_co2_nf] = (int)fd;\n                c6_co2_evs[c6_co2_nf] = ev;\n                c6_co2_nf++;\n            }\n        }\n        c = c->rnext;\n    }\n    if (c6_co2_nf <= 0) return -1;\n    if (use_poll) return c6_co2_poll_all();\n    /* remove stale armed fds */\n    {\n        int k = 0;\n        while (k < c6_co2_narmed) {\n            int fd = c6_co2_armed[k];\n            int present = 0;\n            for (i = 0; i < c6_co2_nf; i++) if (c6_co2_fds[i] == fd) { present = 1; break; }\n            if (!present) {\n                struct epoll_event ee;\n                memset(&ee, 0, sizeof ee);\n                epoll_ctl(c6_co2_epfd, EPOLL_CTL_DEL, fd, &ee);\n                c6_co2_armed[k] = c6_co2_armed[c6_co2_narmed - 1];\n                c6_co2_narmed--;\n            } else k++;\n        }\n    }\n    for (i = 0; i < c6_co2_nf; i++) {\n        struct epoll_event ee;\n        int fd = c6_co2_fds[i];\n        int ev = c6_co2_evs[i];\n        int was = 0;\n        int k = 0;\n        for (k = 0; k < c6_co2_narmed; k++) if (c6_co2_armed[k] == fd) { was = 1; break; }\n        memset(&ee, 0, sizeof ee);\n        ee.events = 0;\n        if (ev & 1) ee.events |= EPOLLIN;\n        if (ev & 2) ee.events |= EPOLLOUT;\n        ee.data.fd = fd;\n        if (epoll_ctl(c6_co2_epfd, was ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &ee) != 0) {\n            use_poll = 1;\n            break;\n        }\n        if (!was) {\n            if (c6_co2_narmed >= c6_co2_acap) {\n                int nc = c6_co2_acap ? c6_co2_acap * 2 : 16;\n                int *na = (int *)realloc(c6_co2_armed, (size_t)nc * sizeof(int));\n                if (!na) return -1;\n                c6_co2_armed = na;\n                c6_co2_acap = nc;\n            }\n            c6_co2_armed[c6_co2_narmed++] = fd;\n        }\n    }\n    if (use_poll) {\n        c = c6_co2_run;\n        while (c) {\n            if (!c->done && c->waiting && c->want_io && !c->poisoned && c->wait_fd >= 0)\n                c->poll_only = 1;\n            c = c->rnext;\n        }\n        return c6_co2_poll_all();\n    }\n    {\n        struct epoll_event evbuf[32];\n        for (;;) {\n            int nev = epoll_wait(c6_co2_epfd, evbuf, 32, -1);\n            int woke = 0;\n            int ei = 0;\n            if (nev < 0) {\n                if (errno == EINTR) continue;\n                return c6_co2_poll_all();\n            }\n            if (nev == 0) continue;\n            for (ei = 0; ei < nev; ei++) {\n                int fd = evbuf[ei].data.fd;\n                unsigned evs = evbuf[ei].events;\n                c = c6_co2_run;\n                while (c) {\n                    if (!c->done && c->waiting && c->want_io && !c->poisoned && (int)c->wait_fd == fd) {\n                        long r = 0;\n                        if (evs & (EPOLLERR | EPOLLHUP)) r = 3;\n                        else {\n                            if ((c->wait_ev & 1) && (evs & EPOLLIN)) r |= 1;\n                            if ((c->wait_ev & 2) && (evs & EPOLLOUT)) r |= 2;\n                        }\n                        if (r) { c->wait_rev = r; c->want_io = 0; woke = 1; }\n                    }\n                    c = c->rnext;\n                }\n            }\n            if (woke) return 1;\n            c = c6_co2_run;\n            while (c) {\n                if (!c->done && c->waiting && c->want_io && !c->poisoned && c->wait_fd >= 0) c->poll_only = 1;\n                c = c->rnext;\n            }\n            return c6_co2_poll_all();\n        }\n    }\n}\n");
+    /* leaf / reap / abort / destroy */
+    em_rt_int(self, inl);
+    em_str(self, "struct C6Co2 *c6_co2_leaf(struct C6Co2 *c)\n{\n    int d = 0;\n    if (!c) return 0;\n    while (c->child && d < 64) {\n        struct C6Co2 *ch = c->child;\n        if (ch->done) break;\n        c = ch;\n        d++;\n    }\n    return c;\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "long c6_co2_reap(long *bad)\n{\n    long n = 0;\n    struct C6Co2 *c = c6_co2_run;\n    while (c) {\n        struct C6Co2 *nx = c->rnext;\n        if (c->detached && (c->done || c->poisoned)) {\n            int fail = c->poisoned || c->task_kind == C6_CO_KIND_ERR;\n            if (fail && bad) (*bad)++;\n            c6_co2_destroy(c);\n            n++;\n        }\n        c = nx;\n    }\n    return n;\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_destroy(struct C6Co2 *c)\n{\n    if (!c) return;\n    if (!c->done) c6_co2_abort(c);\n    if (c->child && c->child->parent == c) c->child->parent = 0;\n    c->child = 0;\n    if (c->parent && c->parent->child == c) c->parent->child = 0;\n    c6_co2_release_hooks(c);\n    c6_co2_unlink(c);\n    if (c->env) free(c->env);\n    c->env = 0;\n    c->task = 0;\n    c->magic = 0;\n    c->done = 1;\n    free(c);\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_abort(struct C6Co2 *c)\n{\n    int i = 0;\n    if (!c || c->done) return;\n    c6_co_unwind_flag++;\n    if (c->child) {\n        struct C6Co2 *ch = c->child;\n        c->child = 0;\n        if (ch->parent == c) ch->parent = 0;\n        if (!ch->done) c6_co2_abort(ch);\n    }\n    if (!c->entered) {\n        c6_co2_force(c, C6_CO_KIND_DONE);\n        c6_co_unwind_flag--;\n        return;\n    }\n    c->waiting = 0; c->wait_kind = 0; c->want_io = 0;\n    c->task_kind = 4;\n    c6_co2_write_hdr(c);\n    c->unwind = 1;\n    for (i = 0; i < 64 && !c->done; i++) {\n        c6_co2_call(c);\n    }\n    if (!c->done) c6_co2_force(c, C6_CO_KIND_ERR);\n    c->unwind = 0;\n    c6_co_unwind_flag--;\n}\n");
+    /* pump target/top */
+    em_rt_int(self, inl);
+    em_str(self, "void c6_co2_pump_target(struct C6Co2 *t)\n{\n    (void)t;\n    (void)c6_co2_pump_top();\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "long c6_co2_pump_top(void)\n{\n    long bad = 0;\n    if (c6_co2_cur) return 0;\n    for (;;) {\n        long r = 0;\n        int ran = 0;\n        int nio = 0;\n        struct C6Co2 *c = 0;\n        r = c6_co2_reap(&bad);\n        if (r > 0) continue;\n        c = c6_co2_run;\n        while (c) {\n            struct C6Co2 *nx = c->rnext;\n            if (!c->done) {\n                struct C6Co2 *leaf = c6_co2_leaf(c);\n                if (leaf && !leaf->done && !leaf->busy) {\n                    if (!(leaf->waiting && leaf->want_io)) {\n                        c6_co2_call(leaf);\n                        ran = 1;\n                    }\n                }\n            }\n            c = nx;\n        }\n        if (ran) continue;\n        c = c6_co2_run;\n        while (c) {\n            if (!c->done && c->waiting && c->want_io && !c->poisoned && c->wait_fd >= 0) nio++;\n            c = c->rnext;\n        }\n        if (nio > 0) {\n            long w = c6_co2_wait_all();\n            if (w < 0) break;\n            continue;\n        }\n        r = c6_co2_reap(&bad);\n        if (r > 0) continue;\n        break;\n    }\n    return bad;\n}\n");
+    /* public API */
+    em_rt_pub(self, inl);
+    em_str(self, "void *c6_co_new2(long (*fn)(void *, void *, long), long tsize, long fsz, void *env, long run, long valo)\n{\n    long total = 0;\n    char *blk = 0;\n    struct C6Co2 *c = 0;\n    total = c6_co2_a16((long)sizeof(struct C6Co2)) + c6_co2_a16(tsize) + fsz + 16;\n    blk = (char *)malloc((size_t)total);\n    if (!blk) return 0;\n    memset(blk, 0, (size_t)total);\n    c = (struct C6Co2 *)blk;\n    c->magic = 0x51C0C6;\n    c->fn3 = fn;\n    c->tsize = tsize; c->fsz = fsz; c->val_off = valo;\n    c->env = env;\n    c->nogate = run ? 1 : 0;\n    c->detached = run ? 1 : 0;\n    c->task = (void *)(blk + c6_co2_a16((long)sizeof(struct C6Co2)));\n    c->frame = (void *)((char *)c->task + c6_co2_a16(tsize) + fsz);\n    c->wait_fd = -1;\n    c->task_kind = C6_CO_KIND_DONE;\n    c->task_state = C6_CO_STATE_NEW;\n    c6_co2_write_hdr(c);\n    return (void *)c;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void *c6_co_launch2(void *h)\n{\n    struct C6Co2 *c = (struct C6Co2 *)h;\n    if (!c || c->magic != 0x51C0C6) return 0;\n    if (!c6_co2_find(c->task)) c6_co2_rlink(c);\n    if (!c->done && !c->entered) c6_co2_call(c);\n    return c->task;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_gate2(void *task, long site)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (!c) return 0;\n    if (c->nogate) return 0;\n    c->resume = site;\n    c->wait_kind = 3; c->waiting = 1; c->want_io = 0;\n    c6_co2_park(c);\n    return 1;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_suspend(void *task, long kind, long site)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (!c) return;\n    c->resume = site;\n    c->wait_kind = (int)kind; c->waiting = 1;\n    c6_co2_park(c);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_restore(void *task)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (!c) return 0;\n    c6_co2_restore_err(c);\n    return c->wait_rev;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_set_io(void *task, long fd, long ev)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (!c) return;\n    c->wait_fd = fd; c->wait_ev = ev;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_io_wait(void *task, long fd, long ev, long site)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (!c) return 0;\n    c->wait_fd = fd; c->wait_ev = ev; c->wait_rev = 0;\n    c->want_io = 1; c->resume = site; c->wait_kind = 1; c->waiting = 1;\n    c->poll_only = 0;\n    if (fd < 0) { c->poisoned = 1; if (c->detached) c6_co2_reapneed = 1; }\n    c6_co2_park(c);\n    return 0;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_rev(void *task)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    return c ? c->wait_rev : 0;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_await2(void *child, void *parent)\n{\n    struct C6Co2 *cc = c6_co2_find(child);\n    struct C6Co2 *pc = parent ? c6_co2_find(parent) : 0;\n    if (!cc) return 0;\n    if (pc) pc->child = cc;\n    if (cc->done) return 0;\n    cc->parent = pc;\n    return 1;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_finish(void *task, long kind)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (!c) return 0;\n    c6_co2_force(c, kind);\n    return 0;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void *c6_co_arg2(void *task)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    return c ? c->env : 0;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_run(void)\n{\n    if (c6_co2_cur) return 0;\n    return c6_co2_pump_top();\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_wait(void *task)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    struct C6Co2 *saved = 0;\n    if (!c) return -1;\n    if (c->poisoned && !c->done) return -1;\n    if (!c->done) {\n        saved = c6_co2_cur;\n        c6_co2_cur = 0;\n        c6_co2_pump_target(c);\n        c6_co2_cur = saved;\n        c = c6_co2_find(task);\n    }\n    if (!c || !c->done) return -1;\n    return c->task_kind == C6_CO_KIND_ERR ? -1 : 0;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_start(void *task)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (!c) return C6_CO_KIND_DONE;\n    if (c->done) return c->task_kind;\n    if (!c->busy) c6_co2_call(c);\n    if (c->done) return c->task_kind;\n    return c->poisoned ? C6_CO_KIND_ERR : C6_CO_KIND_RUNNING;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_destroy(void *task)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (!c) return;\n    c6_co2_destroy(c);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_kind(void *task)\n{\n    if (!task) return C6_CO_KIND_DONE;\n    return *(long *)((char *)task + 0);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_co_state(void *task)\n{\n    if (!task) return C6_CO_STATE_DONE;\n    return *(long *)((char *)task + 8);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_detach(void *task)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (!c) return;\n    c->detached = 1;\n    if (c->done || c->poisoned) c6_co2_reapneed = 1;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_co_ownval(void *task)\n{\n    struct C6Co2 *c = c6_co2_find(task);\n    if (c) c->val_mgd = 1;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long c6_io(long fd, long ev)\n{\n    struct pollfd pfd;\n    int n = 0;\n    long r = 0;\n    if (fd < 0) return -1;\n    pfd.fd = (int)fd;\n    pfd.events = 0;\n    if (ev & 1) pfd.events |= POLLIN;\n    if (ev & 2) pfd.events |= POLLOUT;\n    pfd.revents = 0;\n    n = poll(&pfd, 1, 0);\n    if (n <= 0) return n;\n    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 3;\n    if ((ev & 1) && (pfd.revents & POLLIN)) r |= 1;\n    if ((ev & 2) && (pfd.revents & POLLOUT)) r |= 2;\n    return r;\n}\n");
+    em_ch(self, '\n');
+}
+
 static void em_runtime_inline(EmitC *self)
 {
     int any = 0;
@@ -12232,6 +12751,25 @@ static void em_runtime_inline(EmitC *self)
     em_str(self, "#include <string.h>\n");
     em_str(self, "#include <stdint.h>\n");
     em_str(self, "/* c6 runtime (inline) */\n");
+    if (self->need_async && self->need_err) {
+        em_rt_err_impl(self, 1);
+        em_rt_async_header(self, 1);
+        em_rt_async_impl(self, 1);
+        any = 1;
+        if (self->need_slice_rt) {
+            em_rt_slice_impl(self, 1);
+            any = 1;
+        }
+        if (self->need_fstr) {
+            em_rt_fstr_impl(self, 1);
+            any = 1;
+        }
+    } else {
+    if (self->need_async) {
+        em_rt_async_header(self, 1);
+        em_rt_async_impl(self, 1);
+        any = 1;
+    }
     if (self->need_slice_rt) {
         em_rt_slice_impl(self, 1);
         any = 1;
@@ -12244,6 +12782,7 @@ static void em_runtime_inline(EmitC *self)
         em_rt_fstr_impl(self, 1);
         any = 1;
     }
+    }
     if (any)
         em_ch(self, '\n');
 }
@@ -12254,12 +12793,15 @@ static void em_rt_header(EmitC *self)
     int sl = self->need_slice_rt;
     int er = self->need_err;
     int fs = self->need_fstr;
+    int as = self->need_async;
 
-    if (!sl && !er && !fs)
+    if (!sl && !er && !fs && !as)
         sl = 1;
     em_str(self, "/* c6rt.h -- c6 shared runtime (generated) */\n");
     em_str(self, "#ifndef C6RT_H\n#define C6RT_H\n");
     em_str(self, "#include <stddef.h>\n\n");
+    if (as)
+        em_rt_async_header(self, 0);
     if (er) {
         em_str(self, "/* [rt-alias:err] */\n");
         em_str(self, "struct c6_err_info { int id; const char *msg; };\n");
@@ -12300,8 +12842,9 @@ static void em_rt_source(EmitC *self)
     int sl = self->need_slice_rt;
     int er = self->need_err;
     int fs = self->need_fstr;
+    int as = self->need_async;
 
-    if (!sl && !er && !fs)
+    if (!sl && !er && !fs && !as)
         sl = 1;
     em_str(self, "/* c6rt.c -- c6 shared runtime (generated) */\n");
     em_str(self, "#include \"c6rt.h\"\n");
@@ -12315,6 +12858,8 @@ static void em_rt_source(EmitC *self)
         em_rt_err_impl(self, 0);
     if (fs)
         em_rt_fstr_impl(self, 0);
+    if (as)
+        em_rt_async_impl(self, 0);
 }
 
 /* ---- 接口 vtable / 闭包 env、thunk 的类型与函数定义 ---- */
@@ -13145,7 +13690,7 @@ static void em_preamble(EmitC *self)
     /* 按需可见性：语料用到的 POSIX 类型/函数（符号->头/feature 宏表见
      * em_vis_tab）。size_t 由上面的 <stddef.h> 提供，故本块必须在其后。 */
     em_vis_emit(self);
-    if (self->need_closure)
+    if (self->need_closure || self->need_async)
         em_str(self, "#include <stdlib.h>\n#include <string.h>\n");
     if (self->need_runtime && self->rt_mode == EMIT_RT_SHARED)
         em_str(self, "#include \"c6rt.h\"\n");
@@ -13353,11 +13898,10 @@ static int em_type_dup_program(AstProgram *p, AstUnit *cu, AstDecl *cd)
 static void em_proto_decl(EmitC *self, AstDecl *d)
 {
     em_decl_marker(self, d);
-    if (!d->body) {
-        if (d->flags & AST_DF_ASYNC) {
-            em_todo(self, "async function", d->line, d->col);
-            em_ch(self, '\n');
-        }
+    if (d->flags & AST_DF_ASYNC) {
+        em_async_proto_decl(self, d);
+        em_ch(self, '\n');
+        return;
     }
     if ((d->flags & AST_DF_FALLIBLE)
         || (d->type && (d->type->flags & AST_TF_FALLIBLE)))
@@ -13559,6 +14103,7 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     em_type_defs_unit(self, u, 0, 1);
     em_iface_vt_types(self);
     em_clos_types(self);
+    em_async_task_defs(self);
     em_protos_unit(self, u);
     em_import_protos(self);
     em_iface_funcs(self);
@@ -13619,6 +14164,7 @@ static void em_program_all(EmitC *self, AstProgram *p)
     }
     em_iface_vt_types(self);
     em_clos_types(self);
+    em_async_task_defs(self);
     em_protos_program(self, p);
     em_iface_funcs(self);
     em_clos_funcs(self);
@@ -13631,7 +14177,2275 @@ static void em_program_all(EmitC *self, AstProgram *p)
     em_test_runner(self);
 }
 
-/* 两趟发射时重置每趟的扫描/发射状态（数组内容按计数覆盖，不用清） */
+/* ---- async / await / co / task 状态机发射 ---- */
+
+static int em_async_numname(char *buf, char pre, int idx)
+{
+    char dg[16];
+    int dn = 0;
+    int n = 0;
+    int i = 0;
+
+    if (!buf)
+        return 0;
+    buf[n++] = pre;
+    if (idx < 0)
+        idx = 0;
+    if (idx == 0) {
+        buf[n++] = '0';
+        return n;
+    }
+    while (idx > 0 && dn < 16) {
+        dg[dn++] = (char)('0' + idx % 10);
+        idx /= 10;
+    }
+    for (i = dn - 1; i >= 0; i--)
+        buf[n++] = dg[i];
+    return n;
+}
+
+static int em_af_new(EmitC *self, AstType *t, int kind)
+{
+    int idx = 0;
+
+    if (!self)
+        return 0;
+    if (self->n_afield >= EMITC_MAX_AFIELD) {
+        em_todo(self, "async frame field table full", 0, 0);
+        return 0;
+    }
+    idx = self->n_afield;
+    self->afield[idx].type = t;
+    self->afield[idx].kind = kind;
+    self->n_afield++;
+    return idx;
+}
+
+static void em_fexp(EmitC *self, int field)
+{
+    em_str(self, "c6_f->f");
+    em_i64(self, field);
+}
+
+static int em_aw_find(EmitC *self, AstExpr *e)
+{
+    int i = 0;
+
+    if (!self || !e)
+        return -1;
+    for (i = 0; i < self->n_awmap; i++)
+        if (self->awmap[i].node == e)
+            return i;
+    return -1;
+}
+
+static int em_async_managed_type(EmitC *self, AstType *t)
+{
+    t = em_resolve_td(self, t);
+    if (!t)
+        return 0;
+    if (t->kind == AT_MANAGED || t->kind == AT_WEAK || t->kind == AT_OWN
+        || t->kind == AT_SHARED)
+        return 1;
+    return 0;
+}
+
+static AstUnit *em_async_decl_unit(EmitC *self, AstDecl *d)
+{
+    int i = 0;
+
+    if (!self)
+        return 0;
+    for (i = 0; i < self->n_su; i++)
+        if (self->su_decl[i] == d)
+            return self->su_owner[i];
+    return self->cur_unit;
+}
+
+static int em_async_fn_add(EmitC *self, AstDecl *d)
+{
+    int i = 0;
+    int nmgd = 0;
+    int fallible = 0;
+    AstParam *p = 0;
+
+    if (!self || !d || !(d->flags & AST_DF_ASYNC))
+        return -1;
+    for (p = d->params; p; p = p->next) {
+        if (!p->type || em_str_is(p->name, "..."))
+            continue;
+        if (em_async_managed_type(self, p->type))
+            nmgd++;
+    }
+    fallible = ((d->flags & AST_DF_FALLIBLE) != 0)
+        || (d->type && (d->type->flags & AST_TF_FALLIBLE) != 0);
+    for (i = 0; i < self->n_afn; i++) {
+        if (self->afn[i].decl == d) {
+            self->afn[i].nmgd = nmgd;
+            self->afn[i].fallible = fallible;
+            self->need_async = 1;
+            if (fallible)
+                self->need_err = 1;
+            if (nmgd > 0 || em_async_managed_type(self, d->type))
+                self->need_gc_hooks = 1;
+            return i;
+        }
+    }
+    if (self->n_afn >= EMITC_MAX_AFN) {
+        em_todo(self, "async function table full", d->line, d->line > 0 ? d->col : 0);
+        return -1;
+    }
+    i = self->n_afn++;
+    self->afn[i].decl = d;
+    self->afn[i].unit = em_async_decl_unit(self, d);
+    self->afn[i].name = d->name;
+    self->afn[i].nmgd = nmgd;
+    self->afn[i].fallible = fallible;
+    self->afn[i].cname_done = 0;
+    self->afn[i].cname_len = 0;
+    self->need_async = 1;
+    if (fallible)
+        self->need_err = 1;
+    if (nmgd > 0 || em_async_managed_type(self, d->type))
+        self->need_gc_hooks = 1;
+    return i;
+}
+
+static Str em_async_cname(EmitC *self, int idx)
+{
+    Str out = em_empty();
+    EmAsyncFn *fn = 0;
+    char cb[EMITC_ACNAME_MAX + 1];
+    EmitC t = { 0 };
+    int i = 0;
+
+    if (!self || idx < 0 || idx >= self->n_afn)
+        return out;
+    fn = &self->afn[idx];
+    if (!fn->cname_done) {
+        fn->cname_done = 1;
+        fn->cname_len = 0;
+        if (fn->decl) {
+            int ok = 1;
+
+            t = *self;
+            t.buf = cb;
+            t.cap = EMITC_ACNAME_MAX;
+            t.len = 0;
+            t.last = 0;
+            t.overflow = 0;
+            t.nerr = 0;
+            em_func_name(&t, fn->decl);
+            if (t.overflow || t.nerr > 0 || t.pool_of)
+                ok = 0;
+            if (ok && t.len <= EMITC_ACNAME_MAX) {
+                for (i = 0; i < t.len; i++)
+                    fn->cname[i] = cb[i];
+                fn->cname_len = t.len;
+            } else {
+                if (t.nerr > 0)
+                    self->nerr += t.nerr;
+                t = *self;
+                t.buf = cb;
+                t.cap = EMITC_ACNAME_MAX;
+                t.len = 0;
+                t.last = 0;
+                t.overflow = 0;
+                t.nerr = 0;
+                em_ident(&t, fn->name);
+                for (i = 0; i < t.len && i < EMITC_ACNAME_MAX; i++)
+                    fn->cname[i] = cb[i];
+                fn->cname_len = t.len > EMITC_ACNAME_MAX ? EMITC_ACNAME_MAX : t.len;
+                if (t.overflow)
+                    self->nerr += 1;
+            }
+        }
+    }
+    if (fn->cname_len > 0)
+        out.s = LXS(fn->cname, fn->cname_len);
+    return out;
+}
+
+static int em_async_tag_matches(Str tag, Str fnname, const char *suf)
+{
+    int sl = 0;
+    int i = 0;
+
+    if (!suf || !tag.s.data)
+        return 0;
+    sl = (int)strlen(suf);
+    if (tag.s.len != fnname.s.len + sl)
+        return 0;
+    for (i = 0; i < fnname.s.len; i++)
+        if (tag.s.data[i] != fnname.s.data[i])
+            return 0;
+    for (i = 0; i < sl; i++)
+        if (tag.s.data[fnname.s.len + i] != suf[i])
+            return 0;
+    return 1;
+}
+
+static int em_async_fn_by_tag(EmitC *self, Str tag)
+{
+    int i = 0;
+    int best = -1;
+
+    if (!self || tag.s.len <= 0)
+        return -1;
+    for (i = 0; i < self->n_afn; i++) {
+        int m = em_async_tag_matches(tag, self->afn[i].name, "_task");
+        Str cn = em_empty();
+
+        if (!m) {
+            cn = em_async_cname(self, i);
+            if (cn.s.len > 0)
+                m = em_async_tag_matches(tag, cn, "_task");
+        }
+        if (!m)
+            continue;
+        if (self->afn[i].unit
+            && (self->afn[i].unit == self->cur_unit
+                || self->afn[i].unit == self->ctx_unit))
+            return i;
+        if (best < 0)
+            best = i;
+    }
+    return best;
+}
+
+static int em_async_tag_ref(EmitC *self, Str tag)
+{
+    int idx = em_async_fn_by_tag(self, tag);
+    Str cn = em_empty();
+
+    if (idx < 0)
+        return 0;
+    cn = em_async_cname(self, idx);
+    em_sv(self, cn);
+    em_str(self, "_task");
+    return 1;
+}
+
+static int em_async_fn_by_name(EmitC *self, Str name)
+{
+    int i = 0;
+    int si = 0;
+
+    if (!self || name.s.len <= 0)
+        return -1;
+    si = em_sym_find(self, name, 1 << EM_SYM_FUNC);
+    if (si >= 0) {
+        for (i = 0; i < self->n_afn; i++)
+            if (self->afn[i].decl == self->su_decl[si])
+                return i;
+    }
+    for (i = 0; i < self->n_afn; i++)
+        if (em_str_eq(self->afn[i].name, name))
+            return i;
+    return -1;
+}
+
+static AstType *em_async_struct_field(EmitC *self, Str tagname, Str field)
+{
+    int idx = em_async_fn_by_tag(self, tagname);
+    AstType *rt = 0;
+
+    if (idx < 0)
+        return 0;
+    if (em_str_is(field, "kind") || em_str_is(field, "state")
+        || em_str_is(field, "nmgd"))
+        return &self->syn_task_long;
+    if (em_str_is(field, "val")) {
+        rt = self->afn[idx].decl ? self->afn[idx].decl->type : 0;
+        if (rt && rt->kind != AT_VOID)
+            return rt;
+    }
+    return 0;
+}
+
+static void em_async_add_aloc(EmitC *self, Str name, int kind, int field)
+{
+    int scope = 0;
+
+    if (!self || name.s.len <= 0 || name.s.data[0] == '_' && name.s.len == 1)
+        return;
+    if (self->n_aloc >= EMITC_MAX_ALOC)
+        return;
+    scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+    self->aloc[self->n_aloc].name = name;
+    self->aloc[self->n_aloc].kind = kind;
+    self->aloc[self->n_aloc].field = field;
+    self->aloc[self->n_aloc].scope = scope;
+    self->n_aloc++;
+}
+
+static void em_async_add_tas(EmitC *self, Str name)
+{
+    int scope = 0;
+
+    if (!self || name.s.len <= 0 || (name.s.len == 1 && name.s.data[0] == '_'))
+        return;
+    if (self->n_tas >= EMITC_MAX_ATAS)
+        return;
+    scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+    self->tas_name[self->n_tas] = name;
+    self->tas_scope[self->n_tas] = scope;
+    self->n_tas++;
+}
+
+static void em_async_push_task_cleanup(EmitC *self, Str name, int field)
+{
+    if (!self || !self->in_function || name.s.len <= 0
+        || self->n_cl >= EMITC_MAX_CLEANUPS)
+        return;
+    self->cl[self->n_cl].body = 0;
+    self->cl[self->n_cl].is_err = 0;
+    self->cl[self->n_cl].scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+    self->cl[self->n_cl].kind = EM_CL_TASK;
+    self->cl[self->n_cl].field = field;
+    self->cl[self->n_cl].fn = em_empty();
+    self->cl[self->n_cl].var = name;
+    self->n_cl++;
+}
+
+static int em_async_is_generic_task(EmitC *self, AstExpr *e)
+{
+    int i = 0;
+
+    if (!self || !e || e->kind != AE_IDENT)
+        return 0;
+    for (i = self->n_tas - 1; i >= 0; i--)
+        if (em_str_eq(self->tas_name[i], e->name))
+            return 1;
+    return 0;
+}
+
+static int em_async_expr_task_idx(EmitC *self, AstExpr *e)
+{
+    AstType *t = 0;
+
+    if (!self || !e)
+        return -1;
+    if (e->kind == AE_CALL && e->a && e->a->kind == AE_IDENT) {
+        int fi = em_async_fn_by_name(self, e->a->name);
+        if (fi >= 0)
+            return fi;
+    }
+    if (e->kind == AE_IDENT)
+        t = em_name_lookup(self, e->name);
+    else
+        t = em_expr_type(self, e);
+    t = em_resolve_td(self, t);
+    if (!t)
+        return -1;
+    if (t->kind == AT_PTR) {
+        t = em_resolve_td(self, t->elem);
+        if (t && t->kind == AT_NAMED)
+            return em_async_fn_by_tag(self, t->name);
+    }
+    return -1;
+}
+
+static int em_async_is_task_any(EmitC *self, AstExpr *e)
+{
+    if (!self || !e)
+        return 0;
+    if (em_async_is_generic_task(self, e))
+        return 1;
+    if (em_async_expr_task_idx(self, e) >= 0)
+        return 1;
+    return 0;
+}
+
+static int em_async_is_task_type(EmitC *self, AstType *t)
+{
+    if (!self || !t)
+        return 0;
+    t = em_resolve_td(self, t);
+    if (!t)
+        return 0;
+    if (t->kind == AT_PTR) {
+        t = em_resolve_td(self, t->elem);
+        if (t && t->kind == AT_NAMED && em_async_fn_by_tag(self, t->name) >= 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int em_async_task_member(EmitC *self, AstExpr *e)
+{
+    if (!self || !e || e->kind != AE_MEMBER || e->op != AST_OP_ARROW
+        || !em_str_is(e->name, "val") || !em_async_is_generic_task(self, e->a))
+        return 0;
+    em_str(self, "(*(long *)((char *)(");
+    em_expr(self, e->a);
+    em_str(self, ") + 32 + 8 * (*(long *)((char *)(");
+    em_expr(self, e->a);
+    em_str(self, ") + 16))))");
+    return 1;
+}
+
+static int em_async_task_method_call(EmitC *self, AstExpr *e)
+{
+    AstExpr *cf = 0;
+
+    if (!self || !e || e->kind != AE_CALL || !e->a)
+        return 0;
+    cf = e->a;
+    if (cf->kind != AE_MEMBER || cf->op != AST_OP_ARROW || !cf->a
+        || !em_async_is_task_any(self, cf->a))
+        return 0;
+    if (em_str_is(cf->name, "wait")) {
+        em_str(self, "c6_co_wait(");
+        em_expr(self, cf->a);
+        em_ch(self, ')');
+        return 1;
+    }
+    if (em_str_is(cf->name, "done")) {
+        em_str(self, "(c6_co_state(");
+        em_expr(self, cf->a);
+        em_str(self, ") == -1L)");
+        return 1;
+    }
+    if (em_str_is(cf->name, "kind")) {
+        em_str(self, "c6_co_kind(");
+        em_expr(self, cf->a);
+        em_ch(self, ')');
+        return 1;
+    }
+    if (em_str_is(cf->name, "start")) {
+        em_str(self, "c6_co_start(");
+        em_expr(self, cf->a);
+        em_ch(self, ')');
+        return 1;
+    }
+    if (em_str_is(cf->name, "cancel")) {
+        em_str(self, "(c6_co_destroy(");
+        em_expr(self, cf->a);
+        em_str(self, "), 0L)");
+        return 1;
+    }
+    return 0;
+}
+
+static int em_async_name_out(EmitC *self, AstExpr *e)
+{
+    int i = 0;
+
+    if (!self || !e || e->kind != AE_IDENT || self->n_aloc <= 0)
+        return 0;
+    for (i = self->n_aloc - 1; i >= 0; i--) {
+        if (!em_str_eq(self->aloc[i].name, e->name))
+            continue;
+        if (self->aloc[i].kind == 1 || self->aloc[i].kind == 2) {
+            em_fexp(self, self->aloc[i].field);
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static void em_async_var_out(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (self && self->n_aloc > 0) {
+        for (i = self->n_aloc - 1; i >= 0; i--) {
+            if (!em_str_eq(self->aloc[i].name, name))
+                continue;
+            if (self->aloc[i].kind == 1 || self->aloc[i].kind == 2) {
+                em_fexp(self, self->aloc[i].field);
+                return;
+            }
+            break;
+        }
+    }
+    em_ident(self, name);
+}
+
+static int em_async_aw_temp_out(EmitC *self, AstExpr *e)
+{
+    int i = em_aw_find(self, e);
+
+    if (i < 0)
+        return 0;
+    if (self->awmap[i].mode == 3) {
+        em_str(self, "((void)0)");
+        return 1;
+    }
+    em_fexp(self, self->awmap[i].off);
+    return 1;
+}
+
+static int em_async_await_out(EmitC *self, AstExpr *e)
+{
+    return em_async_aw_temp_out(self, e);
+}
+
+static int em_async_ret_is_agg(EmitC *self, AstType *rt)
+{
+    AstDecl *d = 0;
+
+    if (!self || !rt)
+        return 0;
+    if (rt->kind == AT_ARRAY || rt->kind == AT_TUPLE || rt->kind == AT_STRUCT
+        || rt->kind == AT_UNION || rt->kind == AT_SLICE)
+        return 1;
+    if (rt->kind == AT_NAMED) {
+        if (rt->tag_kind == AST_TAG_STRUCT || rt->tag_kind == AST_TAG_UNION)
+            return 1;
+        if (rt->tag_kind == AST_TAG_NONE) {
+            d = em_struct_find(self, rt->name);
+            if (d && (d->kind == AD_STRUCT || d->kind == AD_UNION))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static AstType *em_async_await_type(EmitC *self, AstExpr *e)
+{
+    AstExpr *op = 0;
+    int fi = -1;
+    int ti = -1;
+
+    if (!self || !e)
+        return 0;
+    op = e->a;
+    if (!op)
+        return 0;
+    if (op->kind == AE_CALL && op->a && op->a->kind == AE_IDENT) {
+        if (em_str_is(op->a->name, "c6_io"))
+            return &self->syn_task_long;
+        fi = em_async_fn_by_name(self, op->a->name);
+        if (fi >= 0)
+            return self->afn[fi].decl ? self->afn[fi].decl->type : 0;
+    }
+    ti = em_async_expr_task_idx(self, op);
+    if (ti >= 0)
+        return self->afn[ti].decl ? self->afn[ti].decl->type : 0;
+    if (em_async_is_generic_task(self, op))
+        return &self->syn_task_long;
+    if (op->kind == AE_AWAIT)
+        return 0;
+    return em_expr_type(self, op);
+}
+
+static AstType *em_async_param_storage(EmitC *self, AstType *t)
+{
+    (void)self;
+    return t;
+}
+
+static void em_async_emit_field_decl(EmitC *self, AstType *t, Str name,
+                                     int is_param_array)
+{
+    if (!self)
+        return;
+    if (!t) {
+        em_str(self, "void");
+        if (name.s.len > 0) {
+            em_ch(self, ' ');
+            em_sv(self, name);
+        }
+        return;
+    }
+    if (is_param_array && t->kind == AT_ARRAY) {
+        em_type_decl(self, t->elem, em_empty());
+        em_ch(self, ' ');
+        em_str(self, "*");
+        em_sv(self, name);
+        return;
+    }
+    em_type_decl(self, t, name);
+}
+
+static void em_async_site_guard(EmitC *self, int fresh_off)
+{
+    int keep = 0;
+
+    if (!self)
+        return;
+    keep = self->flow_dead;
+    em_indent(self);
+    em_str(self, "if (c6_co_unwind_flag) {\n");
+    self->indent++;
+    em_async_emit_unwind(self, fresh_off);
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+    self->flow_dead = keep;
+}
+
+static void em_async_seal(EmitC *self)
+{
+    if (!self)
+        return;
+    em_indent(self);
+    if (self->async_fallible) {
+        em_str(self, "c6_co_finish(c6_task, ");
+        em_str(self, "(c6_err_flag_get() != (int)c6_f->f1) ? 1L : 0L);\n");
+        em_indent(self);
+        em_str(self, "c6_err_clear();\n");
+    } else {
+        em_str(self, "c6_co_finish(c6_task, 0L);\n");
+    }
+}
+
+static void em_async_emit_unwind(EmitC *self, int fresh_off)
+{
+    if (!self)
+        return;
+    if (fresh_off >= 0) {
+        em_indent(self);
+        em_str(self, "c6_co_destroy(");
+        em_fexp(self, fresh_off);
+        em_str(self, ");\n");
+    }
+    em_run_cleanups_all(self, 1, 1);
+    em_async_seal(self);
+    em_indent(self);
+    em_str(self, "return 0;\n");
+}
+
+static void em_async_cleanup_one(EmitC *self, int idx, int fold_err)
+{
+    if (!self || idx < 0 || idx >= self->n_cl)
+        return;
+    if (self->cl[idx].kind == EM_CL_TASK) {
+        em_indent(self);
+        em_str(self, "c6_co_destroy(");
+        if (self->async_active && self->cl[idx].field >= 0)
+            em_fexp(self, self->cl[idx].field);
+        else
+            em_ident(self, self->cl[idx].var);
+        em_str(self, ");\n");
+        return;
+    }
+    if (self->cl[idx].body) {
+        em_emit_cleanup_body(self, self->cl[idx].body, fold_err);
+        return;
+    }
+    if (self->async_active && self->cl[idx].field >= 0) {
+        em_indent(self);
+        em_ident(self, self->cl[idx].fn);
+        em_str(self, "(&");
+        em_fexp(self, self->cl[idx].field);
+        em_str(self, ");\n");
+        return;
+    }
+    em_cleanup_call(self, self->cl[idx].fn, self->cl[idx].var);
+}
+
+static int em_async_site_new(EmitC *self)
+{
+    if (!self)
+        return 1;
+    self->async_nsites++;
+    return self->async_nsites;
+}
+
+static void em_async_task_defs(EmitC *self)
+{
+    int i = 0;
+
+    if (!self || self->n_afn <= 0)
+        return;
+    for (i = 0; i < self->n_afn; i++) {
+        EmAsyncFn *fn = &self->afn[i];
+        Str cn = em_async_cname(self, i);
+        AstParam *p = 0;
+        int pi = 0;
+        long valoff = 0;
+
+        if (cn.s.len <= 0)
+            continue;
+        p = fn->decl ? fn->decl->params : 0;
+        for (; p; p = p->next) {
+            if (!p->type || em_str_is(p->name, "..."))
+                continue;
+            pi++;
+        }
+        if (pi > 0) {
+            em_str(self, "struct ");
+            em_sv(self, cn);
+            em_str(self, "_env {\n");
+            p = fn->decl ? fn->decl->params : 0;
+            pi = 0;
+            for (; p; p = p->next) {
+                char nb[24];
+                int nl = 0;
+                Str nm;
+
+                if (em_str_is(p->name, "..."))
+                    continue;
+                nl = em_async_numname(nb, 'p', pi);
+                nm.s = LXS(nb, nl);
+                em_str(self, "    ");
+                em_async_emit_field_decl(self, p->type, nm,
+                                         p->type && p->type->kind == AT_ARRAY);
+                em_str(self, ";\n");
+                pi++;
+            }
+            em_str(self, "};\n");
+        }
+        em_str(self, "struct ");
+        em_sv(self, cn);
+        em_str(self, "_task {\n");
+        em_str(self, "    long kind;\n    long state;\n    long nmgd;\n    void *__co;\n");
+        valoff = 32L + 8L * fn->nmgd;
+        for (pi = 0; pi < fn->nmgd; pi++) {
+            em_str(self, "    void *m");
+            em_i64(self, pi);
+            em_str(self, ";\n");
+        }
+        if (fn->decl && fn->decl->type && fn->decl->type->kind != AT_VOID) {
+            em_str(self, "    ");
+            em_type_decl(self, fn->decl->type, S("val"));
+            em_str(self, ";\n");
+        }
+        em_str(self, "};\n");
+        em_str(self, "typedef struct ");
+        em_sv(self, cn);
+        em_str(self, "_task ");
+        em_sv(self, cn);
+        em_str(self, "_task;\n");
+    }
+}
+
+static void em_async_proto_decl(EmitC *self, AstDecl *d)
+{
+    int afi = em_async_fn_add(self, d);
+    Str cn = em_empty();
+    AstParam *p = 0;
+    int first = 1;
+
+    if (afi < 0) {
+        em_todo(self, "async function", d->line, d->col);
+        em_str(self, "int");
+        return;
+    }
+    cn = em_async_cname(self, afi);
+    if ((d->flags & AST_DF_FALLIBLE)
+        || (d->type && (d->type->flags & AST_TF_FALLIBLE)))
+        em_str(self, "/* fallible */ ");
+    if (d->flags & AST_DF_STATIC)
+        em_str(self, "static ");
+    else if (d->flags & AST_DF_EXTERN)
+        em_str(self, "extern ");
+    if (d->flags & AST_DF_INLINE)
+        em_str(self, "inline ");
+    em_str(self, "struct ");
+    em_sv(self, cn);
+    em_str(self, "_task *");
+    em_sv(self, cn);
+    em_ch(self, '(');
+    for (p = d->params; p; p = p->next) {
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        if (em_str_is(p->name, "...")) {
+            em_todo(self, "variadic async function", d->line, d->col);
+            em_str(self, "int");
+            continue;
+        }
+        em_type_decl(self, p->type, p->name);
+    }
+    if (!first)
+        em_str(self, ", ");
+    em_str(self, "long c6_run");
+    em_ch(self, ')');
+    em_ch(self, ';');
+}
+
+
+static void em_aw_add(EmitC *self, AstExpr *e, int mode, int off,
+                      int child_off, int fn_idx, int fresh)
+{
+    int i = 0;
+
+    if (!self || !e)
+        return;
+    if (self->n_awmap >= EMITC_MAX_AWAIT) {
+        em_todo(self, "async await table full", e->line, e->col);
+        return;
+    }
+    i = self->n_awmap++;
+    self->awmap[i].node = e;
+    self->awmap[i].mode = mode;
+    self->awmap[i].off = off;
+    self->awmap[i].child_off = child_off;
+    self->awmap[i].fn_idx = fn_idx;
+    self->awmap[i].fresh = fresh;
+}
+
+static int em_async_has_await(AstExpr *e)
+{
+    AstExpr *a = 0;
+
+    if (!e)
+        return 0;
+    if (e->kind == AE_AWAIT)
+        return 1;
+    if (e->kind == AE_FN_LIT || e->kind == AE_SIZEOF
+        || e->kind == AE_ALIGNOF)
+        return 0;
+    if (e->a && em_async_has_await(e->a))
+        return 1;
+    if (e->b && em_async_has_await(e->b))
+        return 1;
+    if (e->c && em_async_has_await(e->c))
+        return 1;
+    for (a = e->args; a; a = a->next)
+        if (em_async_has_await(a))
+            return 1;
+    return 0;
+}
+
+static void em_async_call_emit(EmitC *self, AstExpr *e, int runval)
+{
+    int fi = -1;
+    EmAsyncFn *fn = 0;
+    AstExpr *arg = 0;
+    AstParam *p = 0;
+    int first = 1;
+
+    if (!self || !e || e->kind != AE_CALL || !e->a || e->a->kind != AE_IDENT)
+        return;
+    fi = em_async_fn_by_name(self, e->a->name);
+    if (fi < 0) {
+        em_todo(self, "async call target", e->line, e->col);
+        em_str(self, " 0");
+        return;
+    }
+    fn = &self->afn[fi];
+    em_func_name(self, fn->decl);
+    em_ch(self, '(');
+    p = fn->decl ? fn->decl->params : 0;
+    for (arg = e->args; arg; arg = arg->next) {
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        em_call_arg(self, arg, p);
+        if (p)
+            p = p->next;
+    }
+    if (!first)
+        em_str(self, ", ");
+    em_i64(self, runval);
+    em_str(self, "L)");
+}
+
+static void em_async_load_ret(EmitC *self, int fn_idx, int child_off,
+                              int res_off, AstType *rt)
+{
+    EmAsyncFn *fn = 0;
+    Str cn = em_empty();
+
+    if (!self || fn_idx < 0 || fn_idx >= self->n_afn)
+        return;
+    fn = &self->afn[fn_idx];
+    cn = em_async_cname(self, fn_idx);
+    em_indent(self);
+    if (rt && rt->kind == AT_ARRAY) {
+        em_str(self, "memcpy((void *)(");
+        em_fexp(self, res_off);
+        em_str(self, "), (const void *)&((struct ");
+        em_sv(self, cn);
+        em_str(self, "_task *)");
+        em_fexp(self, child_off);
+        em_str(self, ")->val, sizeof(");
+        em_fexp(self, res_off);
+        em_str(self, "));\n");
+        return;
+    }
+    em_fexp(self, res_off);
+    em_str(self, " = ((struct ");
+    em_sv(self, cn);
+    em_str(self, "_task *)");
+    em_fexp(self, child_off);
+    em_str(self, ")->val;\n");
+}
+
+static void em_async_prep_await(EmitC *self, AstExpr *e)
+{
+    AstExpr *op = 0;
+    int site = 0;
+    int child_off = -1;
+    int res_off = -1;
+    int mode = 3;
+    int fi = -1;
+    int ti = -1;
+    int fresh = 0;
+    int isvoid = 0;
+    int isagg = 0;
+    AstType *rt = 0;
+
+    if (!self || !e || e->kind != AE_AWAIT)
+        return;
+    if (em_aw_find(self, e) >= 0)
+        return;
+    op = e->a;
+    if (!op) {
+        em_todo(self, "AE_AWAIT without operand", e->line, e->col);
+        em_aw_add(self, e, 3, -1, -1, -1, 0);
+        return;
+    }
+    /* await c6_io(fd, ev) */
+    if (op->kind == AE_CALL && op->a && op->a->kind == AE_IDENT
+        && em_str_is(op->a->name, "c6_io")) {
+        AstExpr *fd = op->args;
+        AstExpr *ev = fd ? fd->next : 0;
+
+        site = em_async_site_new(self);
+        em_indent(self);
+        em_str(self, "c6_co_io_wait(c6_task, (long)(");
+        if (fd)
+            em_expr(self, fd);
+        else
+            em_str(self, "0");
+        em_str(self, "), (long)(");
+        if (ev)
+            em_expr(self, ev);
+        else
+            em_str(self, "0");
+        em_str(self, "), ");
+        em_i64(self, site);
+        em_str(self, "L);\n");
+        em_indent(self);
+        em_str(self, "return 0;\n");
+        em_indent(self);
+        em_str(self, "c6_site_");
+        em_i64(self, site);
+        em_str(self, ": ;\n");
+        em_async_site_guard(self, -1);
+        em_aw_add(self, e, 4, 0, -1, -1, 0);
+        return;
+    }
+    /* await f(...) 直接调用 async 包装器 */
+    if (op->kind == AE_CALL && op->a && op->a->kind == AE_IDENT) {
+        fi = em_async_fn_by_name(self, op->a->name);
+        if (fi >= 0) {
+            fresh = 1;
+            rt = self->afn[fi].decl ? self->afn[fi].decl->type : 0;
+            isvoid = !rt || rt->kind == AT_VOID;
+            isagg = em_async_ret_is_agg(self, rt);
+            child_off = em_af_new(self, 0, 1);
+            if (!isvoid) {
+                res_off = em_af_new(self, rt, isagg ? 2 : 0);
+                mode = isagg ? 2 : 1;
+            } else {
+                mode = 3;
+            }
+            em_indent(self);
+            em_fexp(self, child_off);
+            em_str(self, " = (void *)(");
+            em_async_call_emit(self, op, 0);
+            em_str(self, ");\n");
+            site = em_async_site_new(self);
+            em_indent(self);
+            em_str(self, "if (c6_co_await2(");
+            em_fexp(self, child_off);
+            em_str(self, ", c6_task)) {\n");
+            self->indent++;
+            em_indent(self);
+            em_str(self, "c6_co_suspend(c6_task, 2L, ");
+            em_i64(self, site);
+            em_str(self, "L);\n");
+            em_indent(self);
+            em_str(self, "return 0;\n");
+            self->indent--;
+            em_indent(self);
+            em_str(self, "}\n");
+            em_indent(self);
+            em_str(self, "c6_site_");
+            em_i64(self, site);
+            em_str(self, ": ;\n");
+            em_async_site_guard(self, fresh && !isagg ? child_off : -1);
+            if (!isvoid)
+                em_async_load_ret(self, fi, child_off, res_off, rt);
+            if (fresh && !isagg) {
+                em_indent(self);
+                em_str(self, "c6_co_destroy(");
+                em_fexp(self, child_off);
+                em_str(self, ");\n");
+            }
+            em_aw_add(self, e, mode, res_off, child_off, fi, fresh);
+            return;
+        }
+    }
+    /* await t：已有 task 句柄（具体 struct <fn>_task * 或泛型 task） */
+    ti = em_async_expr_task_idx(self, op);
+    if (ti >= 0 || em_async_is_generic_task(self, op)) {
+        if (ti >= 0)
+            rt = self->afn[ti].decl ? self->afn[ti].decl->type : 0;
+        else
+            rt = &self->syn_task_long;
+        isvoid = !rt || rt->kind == AT_VOID;
+        isagg = em_async_ret_is_agg(self, rt);
+        child_off = em_af_new(self, 0, 1);
+        if (!isvoid) {
+            res_off = em_af_new(self, rt, isagg ? 2 : 0);
+            mode = isagg ? 2 : 1;
+        } else {
+            mode = 3;
+        }
+        em_indent(self);
+        em_fexp(self, child_off);
+        em_str(self, " = (void *)(");
+        em_expr(self, op);
+        em_str(self, ");\n");
+        site = em_async_site_new(self);
+        em_indent(self);
+        em_str(self, "if (c6_co_await2(");
+        em_fexp(self, child_off);
+        em_str(self, ", c6_task)) {\n");
+        self->indent++;
+        em_indent(self);
+        em_str(self, "c6_co_suspend(c6_task, 2L, ");
+        em_i64(self, site);
+        em_str(self, "L);\n");
+        em_indent(self);
+        em_str(self, "return 0;\n");
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+        em_indent(self);
+        em_str(self, "c6_site_");
+        em_i64(self, site);
+        em_str(self, ": ;\n");
+        em_async_site_guard(self, -1);
+        if (!isvoid) {
+            if (ti >= 0) {
+                em_async_load_ret(self, ti, child_off, res_off, rt);
+            } else {
+                em_indent(self);
+                em_fexp(self, res_off);
+                em_str(self, " = (*(long *)((char *)(");
+                em_fexp(self, child_off);
+                em_str(self, ") + 32 + 8 * (*(long *)((char *)(");
+                em_fexp(self, child_off);
+                em_str(self, ") + 16))));\n");
+            }
+        }
+        em_aw_add(self, e, mode, res_off, child_off, ti, 0);
+        return;
+    }
+    em_todo(self, "AE_AWAIT unsupported operand", e->line, e->col);
+    em_aw_add(self, e, 3, -1, -1, -1, 0);
+}
+
+static void em_async_prep_walk(EmitC *self, AstExpr *e)
+{
+    AstExpr *a = 0;
+
+    if (!self || !e)
+        return;
+    if (e->kind == AE_AWAIT) {
+        em_async_prep_walk(self, e->a);
+        em_async_prep_await(self, e);
+        return;
+    }
+    if (e->kind == AE_FN_LIT || e->kind == AE_SIZEOF
+        || e->kind == AE_ALIGNOF)
+        return;
+    if (e->kind == AE_CALL) {
+        if (e->a) {
+            if (e->a->kind == AE_MEMBER)
+                em_async_prep_walk(self, e->a->a);
+            else if (e->a->kind != AE_IDENT)
+                em_async_prep_walk(self, e->a);
+        }
+        for (a = e->args; a; a = a->next)
+            em_async_prep_walk(self, a);
+        return;
+    }
+    if (e->a)
+        em_async_prep_walk(self, e->a);
+    if (e->b)
+        em_async_prep_walk(self, e->b);
+    if (e->c)
+        em_async_prep_walk(self, e->c);
+    for (a = e->args; a; a = a->next)
+        em_async_prep_walk(self, a);
+}
+
+static void em_async_prepare_expr(EmitC *self, AstExpr *e)
+{
+    if (!self || !self->async_active || !self->async_alloc || !e)
+        return;
+    em_async_prep_walk(self, e);
+}
+
+static int em_async_tmp(char *buf, const char *pre, int id, int seq)
+{
+    char dg[16];
+    int dn = 0;
+    int n = 0;
+    int i = 0;
+
+    (void)id;
+    if (!buf)
+        return 0;
+    if (pre) {
+        for (i = 0; pre[i] && n < 20; i++)
+            buf[n++] = pre[i];
+    }
+    if (seq == 0) {
+        buf[n++] = '0';
+        return n;
+    }
+    while (seq > 0 && dn < 16) {
+        dg[dn++] = (char)('0' + seq % 10);
+        seq /= 10;
+    }
+    for (i = dn - 1; i >= 0; i--)
+        buf[n++] = dg[i];
+    return n;
+}
+
+static int em_async_decl_needs_temp(EmitC *self, AstDecl *d)
+{
+    AstType *t = 0;
+
+    if (!self || !d)
+        return 0;
+    t = d->type;
+    if (!t)
+        return 0;
+    if (t->kind == AT_ARRAY)
+        return 1;
+    if (d->init && (d->init->kind == AE_INIT_LIST
+                    || d->init->kind == AE_TUPLE_LIT
+                    || d->init->kind == AE_COMPOUND_LIT
+                    || d->init->kind == AE_DESIGNATED))
+        return 1;
+    return 0;
+}
+
+static void em_async_func_def(EmitC *self, AstDecl *d)
+{
+    int afi = -1;
+    EmAsyncFn *fn = 0;
+    Str cn = em_empty();
+    char bbuf[EMITC_ASYNC_CAP + 1];
+    char *old_buf = 0;
+    int old_cap = 0;
+    int old_len = 0;
+    int old_last = 0;
+    int old_overflow = 0;
+    int old_indent = 0;
+    int old_nerr = 0;
+    int old_cur_fall = 0;
+    AstType *old_cur_ret = 0;
+    AstStmt *old_cur_body = 0;
+    int old_in_function = 0;
+    int old_n_cl = 0;
+    int old_n_sc = 0;
+    int old_lex = 0;
+    int old_nloop = 0;
+    int old_nbrk = 0;
+    int old_ntry = 0;
+    int old_flow = 0;
+    int old_sdirect = 0;
+    int old_pfx_name = 0;
+    int old_pfx_tag = 0;
+    int old_async_active = 0;
+    int old_async_alloc = 0;
+    int old_async_fi = 0;
+    int old_async_fall = 0;
+    int old_async_mgd = 0;
+    int old_async_hasret = 0;
+    int old_async_nsites = 0;
+    int old_async_scratch = 0;
+    int old_async_cont = 0;
+    AstType *old_async_ret = 0;
+    int old_n_afield = 0;
+    int old_n_aloc = 0;
+    int old_n_awmap = 0;
+    int old_n_tas = 0;
+    int param_base = 0;
+    int nparams = 0;
+    int nfields = 0;
+    int pi = 0;
+    int slot = 0;
+    int idx = 0;
+    int clen = 0;
+    int cnerr = 0;
+    int cover = 0;
+    int outer_nerr = 0;
+    AstParam *p = 0;
+    AstStmt *st = 0;
+
+    if (!self || !d)
+        return;
+    afi = em_async_fn_add(self, d);
+    if (afi < 0) {
+        em_str(self, "int");
+        return;
+    }
+    fn = &self->afn[afi];
+    cn = em_async_cname(self, afi);
+    if (cn.s.len <= 0) {
+        em_todo(self, "async function name", d->line, d->col);
+        em_str(self, "int");
+        return;
+    }
+    old_buf = self->buf;
+    old_cap = self->cap;
+    old_len = self->len;
+    old_last = self->last;
+    old_overflow = self->overflow;
+    old_indent = self->indent;
+    old_nerr = self->nerr;
+    old_cur_fall = self->cur_fallible;
+    old_cur_ret = self->cur_ret;
+    old_cur_body = self->cur_body;
+    old_in_function = self->in_function;
+    old_n_cl = self->n_cl;
+    old_n_sc = self->n_sc;
+    old_lex = self->lex_depth;
+    old_nloop = self->n_loop;
+    old_nbrk = self->n_brk;
+    old_ntry = self->n_try;
+    old_flow = self->flow_dead;
+    old_sdirect = self->stmt_direct;
+    old_pfx_name = self->pfx_name;
+    old_pfx_tag = self->pfx_tag;
+    old_async_active = self->async_active;
+    old_async_alloc = self->async_alloc;
+    old_async_fi = self->async_fn_idx;
+    old_async_fall = self->async_fallible;
+    old_async_mgd = self->async_mgd_n;
+    old_async_hasret = self->async_has_ret;
+    old_async_nsites = self->async_nsites;
+    old_async_scratch = self->async_scratch;
+    old_async_cont = self->n_async_cont;
+    old_async_ret = self->async_ret;
+    old_n_afield = self->n_afield;
+    old_n_aloc = self->n_aloc;
+    old_n_awmap = self->n_awmap;
+    old_n_tas = self->n_tas;
+
+    self->buf = bbuf;
+    self->cap = EMITC_ASYNC_CAP;
+    self->len = 0;
+    self->last = 0;
+    self->overflow = 0;
+    self->indent = 1;
+    self->nerr = 0;
+    self->async_active = 1;
+    self->async_alloc = 1;
+    self->async_fn_idx = afi;
+    self->async_fallible = fn->fallible ? 1 : 0;
+    self->async_mgd_n = fn->nmgd;
+    self->async_has_ret = (d->type && d->type->kind != AT_VOID) ? 1 : 0;
+    self->async_ret = d->type;
+    self->async_nsites = 0;
+    self->async_scratch = 0;
+    self->n_async_cont = 0;
+    self->cur_ret = d->type;
+    self->cur_fallible = fn->fallible ? 1 : 0;
+    self->cur_body = d->body;
+    self->n_cl = 0;
+    self->n_sc = 0;
+    self->lex_depth = 0;
+    self->n_loop = 0;
+    self->n_brk = 0;
+    self->n_try = 0;
+    self->flow_dead = 0;
+    self->stmt_direct = 0;
+    self->pfx_name = 0;
+    self->pfx_tag = 0;
+    em_func_scope_push(self, d->params);
+
+    em_af_new(self, &self->syn_task_long, 0);
+    if (fn->fallible)
+        em_af_new(self, &self->syn_task_long, 0);
+    param_base = self->n_afield;
+    for (p = d->params; p; p = p->next) {
+        int kind = 0;
+
+        if (em_str_is(p->name, "..."))
+            break;
+        kind = (p->type && p->type->kind == AT_ARRAY) ? 2 : 0;
+        idx = em_af_new(self, p->type, kind);
+        if (p->name.s.len > 0)
+            em_async_add_aloc(self, p->name, 1, idx);
+        nparams++;
+    }
+
+    em_indent(self);
+    em_str(self, "struct ");
+    em_sv(self, cn);
+    em_str(self, "_frame *c6_f = (struct ");
+    em_sv(self, cn);
+    em_str(self, "_frame *)((char *)c6_frame - ((((long)sizeof(struct ");
+    em_sv(self, cn);
+    em_str(self, "_frame)) + 15L) & ~15L));\n");
+    em_indent(self);
+    em_str(self, "if (c6_resume != 0L) goto c6_dispatch;\n");
+    if (fn->fallible) {
+        em_indent(self);
+        em_str(self, "c6_f->f1 = (long)c6_err_flag_get();\n");
+    }
+    if (nparams > 0) {
+        em_indent(self);
+        em_str(self, "{\n");
+        self->indent++;
+        em_indent(self);
+        em_str(self, "struct ");
+        em_sv(self, cn);
+        em_str(self, "_env *c6_e = (struct ");
+        em_sv(self, cn);
+        em_str(self, "_env *)c6_co_arg2(c6_task);\n");
+        idx = param_base;
+        pi = 0;
+        for (p = d->params; p; p = p->next) {
+            if (em_str_is(p->name, "..."))
+                break;
+            em_indent(self);
+            em_fexp(self, idx);
+            em_str(self, " = c6_e->p");
+            em_i64(self, pi);
+            em_str(self, ";\n");
+            idx++;
+            pi++;
+        }
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+    }
+    if (fn->nmgd > 0) {
+        em_indent(self);
+        em_str(self, "*(long *)((char *)c6_task + 16) = ");
+        em_i64(self, fn->nmgd);
+        em_str(self, "L;\n");
+        idx = param_base;
+        slot = 0;
+        for (p = d->params; p; p = p->next) {
+            if (em_str_is(p->name, "..."))
+                break;
+            if (em_async_managed_type(self, p->type)) {
+                em_indent(self);
+                em_str(self, "c6_gc_retain((void *)");
+                em_fexp(self, idx);
+                em_str(self, ");\n");
+                em_indent(self);
+                em_str(self, "*(void **)((char *)c6_task + 32 + 8L * ");
+                em_i64(self, slot);
+                em_str(self, ") = (void *)");
+                em_fexp(self, idx);
+                em_str(self, ";\n");
+                slot++;
+            }
+            idx++;
+        }
+    }
+    em_indent(self);
+    em_str(self, "if (c6_co_gate2(c6_task, 1L)) return 0;\n");
+    em_indent(self);
+    em_str(self, "c6_site_1: ;\n");
+    self->async_nsites = 1;
+    em_async_site_guard(self, -1);
+
+    em_push_scope(self);
+    if (d->body) {
+        if (d->body->kind == AS_BLOCK) {
+            for (st = d->body->body; st; st = st->next) {
+                self->stmt_direct = 1;
+                em_stmt(self, st);
+                self->stmt_direct = 0;
+            }
+        } else {
+            self->stmt_direct = 1;
+            em_stmt(self, d->body);
+            self->stmt_direct = 0;
+        }
+    }
+    em_pop_scope(self);
+    if (!self->flow_dead) {
+        em_async_seal(self);
+        em_indent(self);
+        em_str(self, "return 0;\n");
+    }
+    em_indent(self);
+    em_str(self, "c6_dispatch: ;\n");
+    em_indent(self);
+    em_str(self, "c6_f->f0 = c6_co_restore(c6_task);\n");
+    for (idx = 1; idx <= self->async_nsites; idx++) {
+        em_indent(self);
+        em_str(self, "if (c6_resume == ");
+        em_i64(self, idx);
+        em_str(self, "L) goto c6_site_");
+        em_i64(self, idx);
+        em_str(self, ";\n");
+    }
+    em_indent(self);
+    em_str(self, "c6_co_finish(c6_task, 4L);\n");
+    em_indent(self);
+    em_str(self, "return 0;\n");
+
+    nfields = self->n_afield;
+    clen = self->len;
+    cnerr = self->nerr;
+    cover = self->overflow;
+    if (clen > EMITC_ASYNC_CAP)
+        cover = 1;
+    bbuf[clen] = 0;
+
+    /* 恢复外层输出上下文，开始发帧/体/包装器 */
+    self->buf = old_buf;
+    self->cap = old_cap;
+    self->len = old_len;
+    self->last = old_last;
+    self->overflow = old_overflow;
+    self->indent = old_indent;
+    self->nerr = old_nerr;
+
+    em_str(self, "struct ");
+    em_sv(self, cn);
+    em_str(self, "_frame {\n");
+    for (idx = 0; idx < nfields; idx++) {
+        em_str(self, "    ");
+        if (self->afield[idx].kind == 1) {
+            em_str(self, "void *f");
+            em_i64(self, idx);
+            em_str(self, ";\n");
+        } else {
+            char nb[24];
+            int nl = em_async_numname(nb, 'f', idx);
+            Str nm;
+
+            nm.s = LXS(nb, nl);
+            em_async_emit_field_decl(self, self->afield[idx].type, nm,
+                                     self->afield[idx].kind == 2);
+            em_str(self, ";\n");
+        }
+    }
+    em_str(self, "};\n");
+    em_str(self, "static long c6_body_");
+    em_sv(self, cn);
+    em_str(self, "(void *c6_task, void *c6_frame, long c6_resume)\n{\n");
+    {
+        Str bt;
+
+        bt.s = LXS(bbuf, clen);
+        em_sv(self, bt);
+    }
+    em_str(self, "}\n");
+    if (d->flags & AST_DF_STATIC)
+        em_str(self, "static ");
+    if (d->flags & AST_DF_EXTERN)
+        em_str(self, "extern ");
+    if (d->flags & AST_DF_INLINE)
+        em_str(self, "inline ");
+    em_str(self, "struct ");
+    em_sv(self, cn);
+    em_str(self, "_task *");
+    em_sv(self, cn);
+    em_ch(self, '(');
+    {
+        int first = 1;
+
+        for (p = d->params; p; p = p->next) {
+            if (!first)
+                em_str(self, ", ");
+            first = 0;
+            if (em_str_is(p->name, "...")) {
+                em_todo(self, "variadic async function", d->line, d->col);
+                em_str(self, "int");
+                continue;
+            }
+            em_type_decl(self, p->type, p->name);
+        }
+        if (!first)
+            em_str(self, ", ");
+        em_str(self, "long c6_run)\n{\n");
+    }
+    if (nparams > 0) {
+        em_str(self, "    struct ");
+        em_sv(self, cn);
+        em_str(self, "_env *c6_env = (struct ");
+        em_sv(self, cn);
+        em_str(self, "_env *)malloc(sizeof(struct ");
+        em_sv(self, cn);
+        em_str(self, "_env));\n");
+        pi = 0;
+        for (p = d->params; p; p = p->next) {
+            if (em_str_is(p->name, "..."))
+                break;
+            if (p->name.s.len > 0) {
+                em_str(self, "    c6_env->p");
+                em_i64(self, pi);
+                em_str(self, " = ");
+                em_ident(self, p->name);
+                em_str(self, ";\n");
+            }
+            pi++;
+        }
+        em_str(self, "    return (struct ");
+        em_sv(self, cn);
+        em_str(self, "_task *)c6_co_launch2(c6_co_new2(c6_body_");
+        em_sv(self, cn);
+        em_str(self, ", (long)sizeof(struct ");
+        em_sv(self, cn);
+        em_str(self, "_task), ((((long)sizeof(struct ");
+        em_sv(self, cn);
+        em_str(self, "_frame)) + 15L) & ~15L), (void *)c6_env, c6_run, ");
+        em_i64(self, 32L + 8L * fn->nmgd);
+        em_str(self, "L));\n");
+    } else {
+        em_str(self, "    return (struct ");
+        em_sv(self, cn);
+        em_str(self, "_task *)c6_co_launch2(c6_co_new2(c6_body_");
+        em_sv(self, cn);
+        em_str(self, ", (long)sizeof(struct ");
+        em_sv(self, cn);
+        em_str(self, "_task), ((((long)sizeof(struct ");
+        em_sv(self, cn);
+        em_str(self, "_frame)) + 15L) & ~15L), (void *)0, c6_run, ");
+        em_i64(self, 32L + 8L * fn->nmgd);
+        em_str(self, "L));\n");
+    }
+    em_str(self, "}\n");
+    outer_nerr = self->nerr;
+
+    em_func_scope_pop(self);
+    self->cur_ret = old_cur_ret;
+    self->cur_fallible = old_cur_fall;
+    self->cur_body = old_cur_body;
+    self->in_function = old_in_function;
+    self->n_cl = old_n_cl;
+    self->n_sc = old_n_sc;
+    self->lex_depth = old_lex;
+    self->n_loop = old_nloop;
+    self->n_brk = old_nbrk;
+    self->n_try = old_ntry;
+    self->flow_dead = old_flow;
+    self->stmt_direct = old_sdirect;
+    self->pfx_name = old_pfx_name;
+    self->pfx_tag = old_pfx_tag;
+    self->async_active = old_async_active;
+    self->async_alloc = old_async_alloc;
+    self->async_fn_idx = old_async_fi;
+    self->async_fallible = old_async_fall;
+    self->async_mgd_n = old_async_mgd;
+    self->async_has_ret = old_async_hasret;
+    self->async_ret = old_async_ret;
+    self->async_nsites = old_async_nsites;
+    self->async_scratch = old_async_scratch;
+    self->n_async_cont = old_async_cont;
+    self->n_afield = old_n_afield;
+    self->n_aloc = old_n_aloc;
+    self->n_awmap = old_n_awmap;
+    self->n_tas = old_n_tas;
+    self->nerr = outer_nerr + cnerr;
+    if (cover)
+        em_todo(self, "async body exceeds buffer", d->line, d->col);
+}
+
+static void em_async_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
+{
+    AstDecl *d = 0;
+
+    (void)is_direct;
+    if (!self || !s)
+        return;
+    if (!s->decls) {
+        em_indent(self);
+        em_todo(self, "AS_DECL without declarators", s->line, s->col);
+        em_str(self, ";\n");
+        return;
+    }
+    for (d = s->decls; d; d = d->next) {
+        AstType *dt = d->type;
+        int fi = -1;
+        int need_temp = 0;
+
+        if (d->kind != AD_VAR) {
+            em_indent(self);
+            em_todo(self, ast_decl_kind_name(d->kind), d->line, d->col);
+            em_str(self, ";\n");
+            continue;
+        }
+        if (!self->async_alloc) {
+            /* 同步上下文（defer 体）：照普通局部发 C，但登记 blocker 让
+             * 外层的同名帧字段不再劫持这个名字。 */
+            if (d->init)
+                em_hoist_expr(self, d->init);
+            em_indent(self);
+            em_var_decl(self, d, 1);
+            em_str(self, ";\n");
+            if (self->async_active && d->name.s.len > 0)
+                em_async_add_aloc(self, d->name, 3, -1);
+            if (d->cleanup.s.len > 0)
+                em_cleanup_var(self, d, 0, self->stmt_direct);
+            continue;
+        }
+        if (d->flags & (AST_DF_STATIC | AST_DF_EXTERN
+                        | AST_DF_THREAD_LOCAL)) {
+            em_indent(self);
+            em_todo(self, "async local with static storage", d->line, d->col);
+            em_str(self, ";\n");
+            continue;
+        }
+        if (d->init)
+            em_async_prepare_expr(self, d->init);
+        if (!dt)
+            fi = em_af_new(self, 0, 1);
+        else
+            fi = em_af_new(self, dt, 0);
+        em_async_add_aloc(self, d->name, 1, fi);
+        if (dt && self->in_function && d->name.s.len > 0
+            && !(d->name.s.len == 1 && d->name.s.data[0] == '_')) {
+            em_name_add(self, d->name, dt);
+            if (em_async_is_task_type(self, dt))
+                em_async_push_task_cleanup(self, d->name, fi);
+        }
+        if (d->cleanup.s.len > 0) {
+            int si = em_sym_find(self, d->cleanup, 1 << EM_SYM_FUNC);
+            Str cfn = si >= 0 ? em_sym_cname(self, si) : d->cleanup;
+
+            if (self->n_cl < EMITC_MAX_CLEANUPS) {
+                self->cl[self->n_cl].body = 0;
+                self->cl[self->n_cl].is_err = 0;
+                self->cl[self->n_cl].scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+                self->cl[self->n_cl].kind = EM_CL_VAR;
+                self->cl[self->n_cl].field = fi;
+                self->cl[self->n_cl].fn = cfn;
+                self->cl[self->n_cl].var = d->name;
+                self->n_cl++;
+            }
+        }
+        if (!d->init)
+            continue;
+        need_temp = em_async_decl_needs_temp(self, d);
+        if (need_temp) {
+            char tb[32];
+            int tl = em_async_tmp(tb, "c6_ai", 0, self->seq++);
+            Str tn;
+            AstDecl tmp;
+            int sn = self->n_names;
+
+            tn.s = LXS(tb, tl);
+            tmp = *d;
+            tmp.next = 0;
+            tmp.flags = 0;
+            tmp.cleanup = em_empty();
+            tmp.name = tn;
+            tmp.kind = AD_VAR;
+            em_indent(self);
+            em_str(self, "{\n");
+            self->indent++;
+            em_indent(self);
+            em_var_decl(self, &tmp, 1);
+            em_str(self, ";\n");
+            self->n_names = sn;
+            em_indent(self);
+            if (dt && dt->kind == AT_ARRAY) {
+                em_str(self, "memcpy((void *)(");
+                em_fexp(self, fi);
+                em_str(self, "), (const void *)");
+                em_ident(self, tn);
+                em_str(self, ", sizeof(");
+                em_fexp(self, fi);
+                em_str(self, "));\n");
+            } else {
+                em_fexp(self, fi);
+                em_str(self, " = ");
+                em_ident(self, tn);
+                em_str(self, ";\n");
+            }
+            self->indent--;
+            em_indent(self);
+            em_str(self, "}\n");
+        } else {
+            em_indent(self);
+            em_fexp(self, fi);
+            em_str(self, " = ");
+            em_expr(self, d->init);
+            em_str(self, ";\n");
+        }
+    }
+}
+
+static void em_async_task_stmt(EmitC *self, AstStmt *s)
+{
+    AstDecl *d = 0;
+
+    if (!self || !s)
+        return;
+    for (d = s->decls; d; d = d->next) {
+        int fi = -1;
+        int narrow = (d->name.s.len > 0
+                      && !(d->name.s.len == 1 && d->name.s.data[0] == '_'));
+
+        if (d->kind != AD_VAR)
+            continue;
+        if (self->async_active && self->async_alloc) {
+            if (d->init)
+                em_async_prepare_expr(self, d->init);
+            fi = em_af_new(self, 0, 1);
+            em_indent(self);
+            em_fexp(self, fi);
+            em_str(self, " = (void *)(");
+            if (d->init)
+                em_expr(self, d->init);
+            else
+                em_str(self, "0");
+            em_str(self, ");\n");
+            em_async_add_aloc(self, d->name, 2, fi);
+            em_async_add_tas(self, d->name);
+            if (d->name.s.len > 0)
+                em_name_add(self, d->name, 0);
+            em_async_push_task_cleanup(self, d->name, fi);
+        } else {
+            if (d->init && self->async_active)
+                em_hoist_expr(self, d->init);
+            em_indent(self);
+            if (narrow) {
+                em_str(self, "void *");
+                em_ident(self, d->name);
+                em_str(self, " = (void *)(");
+                if (d->init)
+                    em_expr(self, d->init);
+                else
+                    em_str(self, "0");
+                em_str(self, ");\n");
+            } else {
+                em_str(self, "(void)(");
+                if (d->init)
+                    em_expr(self, d->init);
+                else
+                    em_str(self, "0");
+                em_str(self, ");\n");
+            }
+            if (self->async_active)
+                em_async_add_aloc(self, d->name, 3, -1);
+            em_async_add_tas(self, d->name);
+            if (d->name.s.len > 0)
+                em_name_add(self, d->name, 0);
+            if (narrow)
+                em_async_push_task_cleanup(self, d->name, -1);
+        }
+    }
+}
+
+static void em_async_co_stmt(EmitC *self, AstStmt *s)
+{
+    AstExpr *e = s ? s->expr : 0;
+
+    if (!self || !s)
+        return;
+    if (e && self->async_active && self->async_alloc)
+        em_async_prepare_expr(self, e);
+    if (e && e->kind == AE_CALL && e->a && e->a->kind == AE_IDENT
+        && em_async_fn_by_name(self, e->a->name) >= 0) {
+        em_indent(self);
+        em_str(self, "c6_co_detach((void *)(");
+        em_async_call_emit(self, e, 1);
+        em_str(self, "));\n");
+        return;
+    }
+    em_indent(self);
+    em_todo(self, "AS_CO unsupported shape", s->line, s->col);
+    em_str(self, ";\n");
+}
+
+static void em_async_return_stmt(EmitC *self, AstStmt *s)
+{
+    AstExpr *e = s ? s->expr : 0;
+    int retvoid = self->async_ret && self->async_ret->kind == AT_VOID;
+    Str cn = em_empty();
+
+    if (!self)
+        return;
+    if (self->async_active && self->async_alloc && e)
+        em_async_prepare_expr(self, e);
+    cn = em_async_cname(self, self->async_fn_idx);
+    if (e && e->kind == AE_ERR && e->args) {
+        em_indent(self);
+        em_err_set_call(self, e);
+        em_str(self, ";\n");
+        em_async_seal(self);
+        em_run_cleanups_all(self, 1, 1);
+        em_indent(self);
+        em_str(self, "return 0;\n");
+        return;
+    }
+    if (!e || retvoid) {
+        if (e && !(e->kind == AE_TRY || e->kind == AE_CATCH)
+            && !em_cexpr_const(e)) {
+            em_indent(self);
+            em_expr(self, e);
+            em_str(self, ";\n");
+        }
+        em_async_seal(self);
+        em_run_cleanups_all(self, 0, 0);
+        em_indent(self);
+        em_str(self, "return 0;\n");
+        return;
+    }
+    em_indent(self);
+    em_str(self, "((struct ");
+    em_sv(self, cn);
+    em_str(self, "_task *)c6_task)->val = ");
+    em_return_value(self, self->async_ret, e);
+    em_str(self, ";\n");
+    if (em_async_managed_type(self, self->async_ret)
+        && e->kind == AE_AWAIT) {
+        em_indent(self);
+        em_str(self, "c6_co_ownval(c6_task);\n");
+    }
+    em_async_seal(self);
+    em_run_cleanups_all(self, 0, 0);
+    em_indent(self);
+    em_str(self, "return 0;\n");
+}
+
+static void em_async_destruct_stmt(EmitC *self, AstStmt *s)
+{
+    AstExpr *rhs = 0;
+    AstType *tt = 0;
+    AstDecl *d = 0;
+    AstExpr *lv = 0;
+    int idx = 0;
+    int tf = -1;
+
+    if (!self || !s)
+        return;
+    rhs = s->expr;
+    if (!rhs && s->decls)
+        rhs = s->decls->init;
+    if (rhs && self->async_active && self->async_alloc)
+        em_async_prepare_expr(self, rhs);
+    if (rhs)
+        tt = em_expr_type(self, rhs);
+    if (!tt || tt->kind != AT_TUPLE) {
+        em_indent(self);
+        em_todo(self, "AS_DESTRUCT (rhs is not tuple)", s->line, s->col);
+        em_str(self, ";\n");
+        return;
+    }
+    em_collect_tuple(self, tt);
+    tf = em_af_new(self, tt, 0);
+    em_indent(self);
+    em_fexp(self, tf);
+    em_str(self, " = ");
+    if (rhs->kind == AE_INIT_LIST)
+        em_tuple_compound(self, tt, rhs->args, rhs->line, rhs->col);
+    else
+        em_expr(self, rhs);
+    em_str(self, ";\n");
+    if (s->decls) {
+        for (d = s->decls; d; d = d->next, idx++) {
+            AstType *bt = d->type ? d->type : em_tuple_elem(tt, idx);
+
+            if (!bt) {
+                em_indent(self);
+                em_todo(self, "AS_DESTRUCT (tuple arity mismatch)", d->line, d->col);
+                em_str(self, ";\n");
+                continue;
+            }
+            if (d->name.s.len <= 0 || em_str_is(d->name, "_"))
+                continue;
+            if (!d->type) {
+                em_indent(self);
+                em_async_var_out(self, d->name);
+                em_str(self, " = ");
+                em_fexp(self, tf);
+                em_str(self, ".__c6_t");
+                em_i64(self, idx);
+                em_str(self, ";\n");
+            } else {
+                int fi = em_af_new(self, bt, 0);
+
+                em_async_add_aloc(self, d->name, 1, fi);
+                if (self->in_function)
+                    em_name_add(self, d->name, bt);
+                em_indent(self);
+                em_fexp(self, fi);
+                em_str(self, " = ");
+                em_fexp(self, tf);
+                em_str(self, ".__c6_t");
+                em_i64(self, idx);
+                em_str(self, ";\n");
+                if (em_async_is_task_type(self, bt))
+                    em_async_push_task_cleanup(self, d->name, fi);
+            }
+        }
+    } else if (s->exprs) {
+        for (lv = s->exprs; lv; lv = lv->next, idx++) {
+            if (!em_tuple_elem(tt, idx)) {
+                em_indent(self);
+                em_todo(self, "AS_DESTRUCT (tuple arity mismatch)", lv->line, lv->col);
+                em_str(self, ";\n");
+                continue;
+            }
+            em_indent(self);
+            em_expr(self, lv);
+            em_str(self, " = ");
+            em_fexp(self, tf);
+            em_str(self, ".__c6_t");
+            em_i64(self, idx);
+            em_str(self, ";\n");
+        }
+    }
+}
+
+static void em_async_try_stmt(EmitC *self, AstStmt *s)
+{
+    AstExpr *e = s ? s->expr : 0;
+    AstType *t = 0;
+
+    if (!self || !s)
+        return;
+    if (!e) {
+        em_indent(self);
+        em_str(self, ";\n");
+        return;
+    }
+    if (self->async_active && self->async_alloc)
+        em_async_prepare_expr(self, e);
+    if (!self->async_fallible) {
+        em_indent(self);
+        em_todo(self, "try statement in non-fallible async function", s->line, s->col);
+        em_ch(self, '\n');
+    }
+    em_indent(self);
+    em_str(self, "c6_err_clear();\n");
+    t = em_expr_type(self, e);
+    if (t && t->kind == AT_VOID) {
+        em_indent(self);
+        em_expr(self, e);
+        em_str(self, ";\n");
+    } else {
+        em_indent(self);
+        em_str(self, "(void)(");
+        em_expr(self, e);
+        em_str(self, ");\n");
+    }
+    em_indent(self);
+    em_str(self, "if (c6_err_iserr()) {\n");
+    self->indent++;
+    em_async_seal(self);
+    em_run_cleanups_all(self, 1, 1);
+    em_indent(self);
+    em_str(self, "return 0;\n");
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+}
+
+static void em_async_while_stmt(EmitC *self, AstStmt *s)
+{
+    if (!self || !s)
+        return;
+    em_indent(self);
+    em_str(self, "for (;;) {\n");
+    self->indent++;
+    em_async_prepare_expr(self, s->expr);
+    if (s->expr) {
+        em_indent(self);
+        em_str(self, "if (!(");
+        em_expr(self, s->expr);
+        em_str(self, ")) break;\n");
+    }
+    if (self->n_loop < EMITC_MAX_SCOPES)
+        self->loop_mark[self->n_loop++] = self->n_sc;
+    em_push_break_barrier(self);
+    if (s->body)
+        em_stmt(self, s->body);
+    em_pop_break_barrier(self);
+    if (self->n_loop > 0)
+        self->n_loop--;
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+}
+
+static void em_async_do_stmt(EmitC *self, AstStmt *s)
+{
+    if (!self || !s)
+        return;
+    em_indent(self);
+    em_str(self, "for (;;) {\n");
+    self->indent++;
+    if (self->n_loop < EMITC_MAX_SCOPES)
+        self->loop_mark[self->n_loop++] = self->n_sc;
+    em_push_break_barrier(self);
+    if (s->body)
+        em_stmt(self, s->body);
+    em_pop_break_barrier(self);
+    if (self->n_loop > 0)
+        self->n_loop--;
+    em_async_prepare_expr(self, s->expr);
+    if (s->expr) {
+        em_indent(self);
+        em_str(self, "if (!(");
+        em_expr(self, s->expr);
+        em_str(self, ")) break;\n");
+    }
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+}
+
+static void em_async_for_stmt(EmitC *self, AstStmt *s)
+{
+    int has_cond_await = 0;
+    int has_step_await = 0;
+    int init_empty = 0;
+    int wrap_block = 0;
+
+    if (!self || !s)
+        return;
+    has_cond_await = s->expr ? em_async_has_await(s->expr) : 0;
+    if (s->step && s->step->kind == AS_EXPR)
+        has_step_await = em_async_has_await(s->step->expr);
+    if (s->init && s->init->kind == AS_DECL) {
+        em_indent(self);
+        em_str(self, "{\n");
+        self->indent++;
+        em_push_scope(self);
+        em_async_decl_stmt(self, s->init, 1);
+        init_empty = 1;
+        wrap_block = 1;
+    } else if (s->init && s->init->kind == AS_EXPR) {
+        em_async_prepare_expr(self, s->init->expr);
+        em_indent(self);
+        em_expr(self, s->init->expr);
+        em_str(self, ";\n");
+        init_empty = 1;
+    }
+    if (has_cond_await || has_step_await) {
+        em_indent(self);
+        em_str(self, "for (;;) {\n");
+        self->indent++;
+        if (s->expr) {
+            em_async_prepare_expr(self, s->expr);
+            em_indent(self);
+            em_str(self, "if (!(");
+            em_expr(self, s->expr);
+            em_str(self, ")) break;\n");
+        }
+        if (self->n_loop < EMITC_MAX_SCOPES)
+            self->loop_mark[self->n_loop++] = self->n_sc;
+        em_push_break_barrier(self);
+        if (s->body)
+            em_stmt(self, s->body);
+        em_pop_break_barrier(self);
+        if (self->n_loop > 0)
+            self->n_loop--;
+        if (s->step) {
+            if (s->step->kind == AS_EXPR) {
+                em_async_prepare_expr(self, s->step->expr);
+                em_indent(self);
+                em_expr(self, s->step->expr);
+                em_str(self, ";\n");
+            } else if (s->step->kind != AS_EMPTY) {
+                em_indent(self);
+                em_todo(self, "async for step shape", s->step->line, s->step->col);
+                em_str(self, ";\n");
+            }
+        }
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+    } else {
+        em_indent(self);
+        em_str(self, "for (");
+        if (!init_empty)
+            em_for_part(self, s->init);
+        em_str(self, "; ");
+        if (s->expr)
+            em_expr(self, s->expr);
+        em_str(self, "; ");
+        em_for_part(self, s->step);
+        em_ch(self, ')');
+        em_stmt_body(self, s->body);
+    }
+    self->flow_dead = 0;
+    if (wrap_block) {
+        em_pop_scope(self);
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+    }
+}
+
+static void em_async_foreach_stmt(EmitC *self, AstStmt *s)
+{
+    AstDecl *bd = 0;
+
+    if (!self || !s)
+        return;
+    if (!(s->flags & AST_SF_RANGE)) {
+        AstType *cel = em_slice_elem(self, s->expr);
+        i64 an = -1;
+        int arr = 0;
+        AstDecl *b0 = s->decls;
+        AstDecl *b1 = b0 ? b0->next : 0;
+        AstDecl *vbind = b1 ? b1 : b0;
+        AstDecl *ibind = b1 ? b0 : 0;
+        int cf = -1;
+        int vf = -1;
+        int ifi = -1;
+
+        if (!cel) {
+            cel = em_array_elem(self, s->expr, &an);
+            arr = cel != 0;
+        }
+        if (!cel || !em_simple(s->expr)) {
+            em_indent(self);
+            em_todo(self, "async AS_FOREACH (needs simple array/slice)",
+                    s->line, s->col);
+            em_str(self, ";\n");
+            return;
+        }
+        em_async_prepare_expr(self, s->expr);
+        em_indent(self);
+        em_str(self, "{\n");
+        self->indent++;
+        em_push_scope(self);
+        cf = em_af_new(self, &self->syn_task_long, 0);
+        if (ibind && ibind->name.s.len > 0
+            && !em_str_is(ibind->name, "_") && ibind->type) {
+            ifi = em_af_new(self, ibind->type, 0);
+            em_async_add_aloc(self, ibind->name, 1, ifi);
+            em_name_add(self, ibind->name, ibind->type);
+            if (em_async_is_task_type(self, ibind->type))
+                em_async_push_task_cleanup(self, ibind->name, ifi);
+        }
+        if (vbind && vbind->name.s.len > 0
+            && !em_str_is(vbind->name, "_")) {
+            AstType *ve = vbind->type ? vbind->type : cel;
+
+            vf = em_af_new(self, ve, 0);
+            em_async_add_aloc(self, vbind->name, 1, vf);
+            em_name_add(self, vbind->name, ve);
+            if (em_async_is_task_type(self, ve))
+                em_async_push_task_cleanup(self, vbind->name, vf);
+        }
+        em_indent(self);
+        em_fexp(self, cf);
+        em_str(self, " = 0L;\n");
+        em_indent(self);
+        em_str(self, "for (; ");
+        em_fexp(self, cf);
+        em_str(self, " < ");
+        if (arr) {
+            em_i64(self, an);
+        } else {
+            em_sub(self, s->expr, EP_POSTFIX);
+            em_str(self, ".len");
+        }
+        em_str(self, "; ");
+        em_fexp(self, cf);
+        em_str(self, "++) {\n");
+        self->indent++;
+        if (ifi >= 0) {
+            em_indent(self);
+            em_fexp(self, ifi);
+            em_str(self, " = ");
+            em_fexp(self, cf);
+            em_str(self, ";\n");
+        }
+        if (vf >= 0) {
+            em_indent(self);
+            em_fexp(self, vf);
+            em_str(self, " = ");
+            em_sub(self, s->expr, EP_POSTFIX);
+            if (!arr)
+                em_str(self, ".data");
+            em_ch(self, '[');
+            em_fexp(self, cf);
+            em_str(self, "];\n");
+        }
+        if (self->n_loop < EMITC_MAX_SCOPES)
+            self->loop_mark[self->n_loop++] = self->n_sc;
+        em_push_break_barrier(self);
+        if (s->body)
+            em_stmt(self, s->body);
+        em_pop_break_barrier(self);
+        if (self->n_loop > 0)
+            self->n_loop--;
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+        em_pop_scope(self);
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+        return;
+    }
+    bd = s->decls;
+    if (!bd || bd->name.s.len <= 0) {
+        em_indent(self);
+        em_todo(self, "async AS_FOREACH range without binding", s->line, s->col);
+        em_str(self, ";\n");
+        return;
+    }
+    em_async_prepare_expr(self, s->expr);
+    em_async_prepare_expr(self, s->expr2);
+    {
+        AstType *bt = bd->type ? bd->type : &self->syn_task_long;
+        int cf = -1;
+        int bf = -1;
+
+        em_indent(self);
+        em_str(self, "{\n");
+        self->indent++;
+        em_push_scope(self);
+        cf = em_af_new(self, bt, 0);
+        if (!em_str_is(bd->name, "_")) {
+            bf = em_af_new(self, bt, 0);
+            em_async_add_aloc(self, bd->name, 1, bf);
+            em_name_add(self, bd->name, bt);
+            if (em_async_is_task_type(self, bt))
+                em_async_push_task_cleanup(self, bd->name, bf);
+        }
+        em_indent(self);
+        em_fexp(self, cf);
+        em_str(self, " = ");
+        em_expr(self, s->expr);
+        em_str(self, ";\n");
+        em_indent(self);
+        em_str(self, "for (; ");
+        em_fexp(self, cf);
+        em_str(self, " < ");
+        em_expr(self, s->expr2);
+        em_str(self, "; ");
+        em_fexp(self, cf);
+        em_str(self, "++) {\n");
+        self->indent++;
+        if (bf >= 0) {
+            em_indent(self);
+            em_fexp(self, bf);
+            em_str(self, " = ");
+            em_fexp(self, cf);
+            em_str(self, ";\n");
+        }
+        if (self->n_loop < EMITC_MAX_SCOPES)
+            self->loop_mark[self->n_loop++] = self->n_sc;
+        em_push_break_barrier(self);
+        if (s->body)
+            em_stmt(self, s->body);
+        em_pop_break_barrier(self);
+        if (self->n_loop > 0)
+            self->n_loop--;
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+        em_pop_scope(self);
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+    }
+}
+
 static void em_pass_reset_extra(EmitC *x)
 {
     if (!x)
@@ -13647,6 +16461,8 @@ static void em_pass_reset_extra(EmitC *x)
     x->need_slice_rt = 0;
     x->need_err = 0;
     x->need_fstr = 0;
+    x->need_async = 0;
+    x->need_gc_hooks = 0;
     x->need_bf16 = 0;
     x->n_vis = 0;
     x->in_ice = 0;
@@ -13705,6 +16521,21 @@ static void em_pass_reset_extra(EmitC *x)
     x->in_closure = 0;
     x->clos_active = 0;
     x->bk_n = 0;
+    x->n_afn = 0;
+    x->n_afield = 0;
+    x->n_aloc = 0;
+    x->n_awmap = 0;
+    x->async_active = 0;
+    x->async_alloc = 0;
+    x->async_fn_idx = -1;
+    x->async_scratch = 0;
+    x->async_nsites = 0;
+    x->async_fallible = 0;
+    x->async_mgd_n = 0;
+    x->async_has_ret = 0;
+    x->async_ret = 0;
+    x->n_async_cont = 0;
+    x->n_tas = 0;
 }
 
 /* ---- 公共 API ---- */
@@ -13746,6 +16577,10 @@ void emitc_open(EmitC *self, char *buf, int cap, EmitOpts opts)
     self->syn_bf16_float.flags = 0;
     self->syn_bf16_float.size = 4;
     self->syn_bf16_float.bits = 32;
+    self->syn_task_long.kind = AT_INT;
+    self->syn_task_long.flags = 0;
+    self->syn_task_long.size = 8;
+    self->syn_task_long.bits = 64;
     self->opts = opts;
     if (self->opts.indent_width <= 0)
         self->opts.indent_width = 4;
@@ -13804,6 +16639,8 @@ int emitc_unit(EmitC *self, AstUnit *u)
     self->need_slice_rt = m.need_slice_rt;
     self->need_err = m.need_err;
     self->need_fstr = m.need_fstr;
+    self->need_async = m.need_async;
+    self->need_gc_hooks = m.need_gc_hooks;
     self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
@@ -13855,6 +16692,8 @@ int emitc_unit(EmitC *self, AstUnit *u)
     self->need_slice_rt = w.need_slice_rt;
     self->need_err = w.need_err;
     self->need_fstr = w.need_fstr;
+    self->need_async = w.need_async;
+    self->need_gc_hooks = w.need_gc_hooks;
     return n;
 }
 
@@ -13900,6 +16739,8 @@ int emitc_program(EmitC *self, AstProgram *p)
     self->need_slice_rt = m.need_slice_rt;
     self->need_err = m.need_err;
     self->need_fstr = m.need_fstr;
+    self->need_async = m.need_async;
+    self->need_gc_hooks = m.need_gc_hooks;
     self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
@@ -13953,6 +16794,8 @@ int emitc_program(EmitC *self, AstProgram *p)
     self->need_slice_rt = w.need_slice_rt;
     self->need_err = w.need_err;
     self->need_fstr = w.need_fstr;
+    self->need_async = w.need_async;
+    self->need_gc_hooks = w.need_gc_hooks;
     return n;
 }
 
@@ -14000,6 +16843,10 @@ int emitc_runtime_flags(EmitC *self)
         f |= 2;
     if (self->need_fstr)
         f |= 4;
+    if (self->need_async)
+        f |= 32;
+    if (self->need_gc_hooks)
+        f |= 64;
     return f;
 }
 
