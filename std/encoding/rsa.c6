@@ -1,0 +1,1333 @@
+/*
+ * std.encoding.rsa — RSA 公钥签名验证（RFC 8017）
+ *
+ * 支持：
+ *   - RSASSA-PKCS1-v1_5：SHA-256 / SHA-384 / SHA-512 的 DigestInfo DER 前缀
+ *     与 EMSA-PKCS1-v1_5 填充（00 01 08 个以上 FF 00 DigestInfo）。
+ *   - RSASSA-PSS：MGF1 与摘要使用同一哈希（SHA-256 / SHA-384 / SHA-512），
+ *     调用方给出 saltLen；按 RFC 8017 令 emBits = modBits - 1，
+ *     emLen = ceil(emBits / 8)，校验 0xbc 尾字节、maskedDB 前导位清零、
+ *     DB 的 00..00 01 结构与最终摘要。
+ *
+ * 公钥输入：
+ *   - 模数 n 为大端字节切片 u8[:]，允许 DER INTEGER 的前导 00；去掉前导 00 后
+ *     至多 512 字节（4096 位），且必须为奇数、至少能容纳指数。
+ *   - 指数 e 为大端字节切片 u8[:]，允许前导 00，必须为奇数且 3 <= e < n。
+ *     常见 65537（01 00 01）与任意合理大指数均支持。
+ *   - 签名切片长度必须恰好等于 k = ceil(modBits / 8)，大端表示，且 0 <= s < n。
+ *
+ * 用法：
+ *     import std.encoding.rsa;
+ *     RsaPub pk = { 0 };
+ *     pk.init(n_slice, e_slice) catch e { ...; return ...; };
+ *     pk.verify_pkcs1_v15(RSA_HASH_SHA256, msg_slice, sig_slice)
+ *         catch e { ...; return ...; };
+ *     pk.verify_pss(RSA_HASH_SHA256, 32, msg_slice, sig_slice)
+ *         catch e { ...; return ...; };
+ *     int n = rsa_hash_len(RSA_HASH_SHA256);   // 32；未知返回 0
+ *
+ * 返回值与错误（enum Error）：
+ *     OK=0      保留，不用于成功返回（成功返回 1）
+ *     INVAL=1   公钥未初始化、参数/切片非法、n/e 非法、签名长度不等于 k
+ *     RANGE=2   模数超过 4096 位、签名整数 >= n、编码或 PSS salt 超出模数容量、
+ *               解出的 PSS EM 超出 emLen 字节
+ *     PADDING=3 PKCS#1 v1.5 填充非法，或 PSS 尾字节/前导位/DB 结构非法
+ *     DIGEST=4  DigestInfo 或 PSS 最终摘要不匹配
+ *     UNSUPP=5  不支持的哈希编号
+ *
+ * 范围与限制：
+ *   - 纯验签，不含密钥生成、签名、加密/解密；不支持 SHA-1 / MD5 DigestInfo。
+ *   - PSS 只支持 MGF1 哈希与摘要哈希相同；saltLen 由调用方显式传入，
+ *     可为 0、hashLen 或任意满足 emLen >= hLen + saltLen + 2 的值。
+ *   - 模数支持 1024/2048/3072/4096 以及任意奇数位长（含非 8 倍数位长，
+ *     如 1025 位时 emLen = k - 1）；最大 4096 位（128 个 32 位 limb）。
+ *   - 零 malloc、无静态可变状态、无全局状态、无模块循环；全部中间缓冲在栈上。
+ *   - 模幂使用模块私有 32 位 limb 的 Montgomery CIOS 乘法（u64 累加），
+ *     不依赖 std.core.bignum 的 1024 位上限。验签输入为公开数据，
+ *     不要求完整常数时间；摘要比较与填充扫描仍使用无提前退出的累积 XOR/OR。
+ */
+
+#include <string.h>
+
+module std.encoding.rsa;
+
+import std.core.types;
+import std.encoding.sha256;
+import std.encoding.sha512;
+
+enum Error {
+    OK = 0,
+    INVAL = 1,
+    RANGE = 2,
+    PADDING = 3,
+    DIGEST = 4,
+    UNSUPP = 5,
+};
+
+enum RsaHash {
+    RSA_HASH_SHA256 = 1,
+    RSA_HASH_SHA384 = 2,
+    RSA_HASH_SHA512 = 3,
+};
+
+enum RsaConst {
+    RSA_BITS_PER_BYTE = 8,
+    RSA_LIMB_BITS = 32,
+    RSA_MAX_BITS = 4096,
+    RSA_MAX_LIMBS = 128,
+    RSA_MAX_BYTES = 512,
+    RSA_MAX_HASH = 64,
+    RSA_SHA256_BYTES = 32,
+    RSA_SHA384_BYTES = 48,
+    RSA_SHA512_BYTES = 64,
+    RSA_DI_PREFIX_LEN = 19,
+    RSA_DI_MAX_LEN = 83,
+    RSA_PKCS1_MIN_PS = 8,
+    RSA_PKCS1_MIN_OVERHEAD = 11,
+    RSA_PSS_ZERO_BYTES = 8,
+    RSA_MGF_COUNTER_LEN = 4,
+    RSA_PS_BYTE = 0xff,
+    RSA_EM_ZERO = 0x00,
+    RSA_EM_ONE = 0x01,
+    RSA_PSS_DB_SEP = 0x01,
+    RSA_PSS_TRAILER = 0xbc,
+};
+
+struct RsaPub {
+    u32 n[RSA_MAX_LIMBS];
+    u32 r2[RSA_MAX_LIMBS];
+    u32 e[RSA_MAX_LIMBS];
+    u32 n0inv;
+    int limbs;
+    int modbits;
+    int k;
+    int ebits;
+    int valid;
+};
+
+/* SHA-256 / SHA-384 / SHA-512 的 DigestInfo DER 前缀（19 字节，后接摘要）。 */
+static const u8 rsa_di_sha256[RSA_DI_PREFIX_LEN] = {
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+    0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+};
+
+static const u8 rsa_di_sha384[RSA_DI_PREFIX_LEN] = {
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+    0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30,
+};
+
+static const u8 rsa_di_sha512[RSA_DI_PREFIX_LEN] = {
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+    0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
+};
+
+int rsa_hash_len(int hash)
+{
+    if (hash == RSA_HASH_SHA256)
+        return RSA_SHA256_BYTES;
+    if (hash == RSA_HASH_SHA384)
+        return RSA_SHA384_BYTES;
+    if (hash == RSA_HASH_SHA512)
+        return RSA_SHA512_BYTES;
+    return 0;
+}
+
+static int rsa_bitlen32(u32 v)
+{
+    int bits = 0;
+
+    while (v != 0u) {
+        bits++;
+        v >>= 1;
+    }
+    return bits;
+}
+
+/* 大端字节（nbytes <= 4 * L）装入 L 个 32 位 limb；out[0..L-1] 先清零。 */
+static void rsa_from_bytes(u32 *out, int L, const u8 *p, int nbytes)
+{
+    int i = 0;
+    int byte = 0;
+    int limb = 0;
+    int shift = 0;
+
+    for (i = 0; i < L; i++)
+        out[i] = 0u;
+    byte = nbytes - 1;
+    while (byte >= 0) {
+        out[limb] |= ((u32)p[byte]) << shift;
+        shift += RSA_BITS_PER_BYTE;
+        byte--;
+        if (shift == RSA_LIMB_BITS) {
+            shift = 0;
+            limb++;
+        }
+    }
+}
+
+/* L 个 limb 转 big-endian nbytes 字节（nbytes <= 4 * L，高位补零）。 */
+static void rsa_to_bytes(u8 *out, const u32 *a, int nbytes)
+{
+    int byte = nbytes - 1;
+    int limb = 0;
+    int shift = 0;
+
+    while (byte >= 0) {
+        out[byte] = (u8)((a[limb] >> shift) & 0xffu);
+        byte--;
+        shift += RSA_BITS_PER_BYTE;
+        if (shift == RSA_LIMB_BITS) {
+            shift = 0;
+            limb++;
+        }
+    }
+}
+
+/* 大端 limb 比较：a < b 返回 1。 */
+static int rsa_lt(const u32 *a, const u32 *b, int L)
+{
+    int i = 0;
+
+    for (i = L - 1; i >= 0; i--) {
+        if (a[i] < b[i])
+            return 1;
+        if (a[i] > b[i])
+            return 0;
+    }
+    return 0;
+}
+
+static int rsa_is_one(const u32 *a, int L)
+{
+    int i = 0;
+
+    if (a[0] != 1u)
+        return 0;
+    for (i = 1; i < L; i++) {
+        if (a[i] != 0u)
+            return 0;
+    }
+    return 1;
+}
+
+/* a < 2^(8 * nbytes) 检查：用于 PSS 的 I2OSP(m, emLen)。 */
+static int rsa_fits_bytes(const u32 *a, int L, int nbytes)
+{
+    int full = 0;
+    int rem_bits = 0;
+    int used = 0;
+    int i = 0;
+
+    full = nbytes / 4;
+    rem_bits = (nbytes % 4) * RSA_BITS_PER_BYTE;
+    if (rem_bits != 0) {
+        if (full >= L)
+            return 0;
+        if ((a[full] >> rem_bits) != 0u)
+            return 0;
+        used = full + 1;
+    } else {
+        used = full;
+    }
+    if (used > L)
+        return 0;
+    for (i = used; i < L; i++) {
+        if (a[i] != 0u)
+            return 0;
+    }
+    return 1;
+}
+
+/* n0inv = -n0^{-1} mod 2^32；n0 为奇数。牛顿迭代 5 次从 1 收敛到 32 位。 */
+static u32 rsa_n0inv(u32 n0)
+{
+    u32 inv = 1u;
+    int i = 0;
+
+    for (i = 0; i < 5; i++)
+        inv = inv * (2u - n0 * inv);
+    return (u32)(0u - inv);
+}
+
+/* a[0..L-1] -= n[0..L-1]（模 2^(32L)，借位丢弃；调用方保证需减且结果 < 2^(32L)）。 */
+static void rsa_sub_n(u32 *a, const u32 *n, int L)
+{
+    u64 borrow = 0ull;
+    u64 av = 0ull;
+    u64 nv = 0ull;
+    int i = 0;
+
+    for (i = 0; i < L; i++) {
+        av = (u64)a[i];
+        nv = (u64)n[i] + borrow;
+        if (av >= nv) {
+            a[i] = (u32)(av - nv);
+            borrow = 0ull;
+        } else {
+            a[i] = (u32)((1ull << RSA_LIMB_BITS) + av - nv);
+            borrow = 1ull;
+        }
+    }
+}
+
+/* a = 2*a mod n；输入 a < n。 */
+static void rsa_double_mod(u32 *a, const u32 *n, int L)
+{
+    u64 carry = 0ull;
+    u64 v = 0ull;
+    int i = 0;
+
+    for (i = 0; i < L; i++) {
+        v = ((u64)a[i] << 1) | carry;
+        a[i] = (u32)v;
+        carry = v >> RSA_LIMB_BITS;
+    }
+    if (carry != 0ull || !rsa_lt(a, n, L))
+        rsa_sub_n(a, n, L);
+}
+
+/*
+ * Montgomery 乘法（CIOS）：r = a*b*R^{-1} mod n，R = 2^(32L)。
+ * 输入 a,b < n；输出 r < n。r 可与 a/b 别名（结果先写入局部 t，再拷贝）。
+ */
+static void rsa_mont_mul(u32 *r, const u32 *a, const u32 *b,
+                         const u32 *n, int L, u32 n0inv)
+{
+    u32 t[RSA_MAX_LIMBS + 2] = { 0 };
+    u64 c = 0ull;
+    u64 s = 0ull;
+    u32 bi = 0u;
+    u32 m = 0u;
+    int i = 0;
+    int j = 0;
+
+    memset(t, 0, sizeof t);
+    for (i = 0; i < L; i++) {
+        bi = b[i];
+        c = 0ull;
+        for (j = 0; j < L; j++) {
+            s = (u64)t[j] + (u64)bi * (u64)a[j] + c;
+            t[j] = (u32)s;
+            c = s >> RSA_LIMB_BITS;
+        }
+        s = (u64)t[L] + c;
+        t[L] = (u32)s;
+        t[L + 1] = (u32)(s >> RSA_LIMB_BITS);
+
+        m = (u32)((u64)t[0] * (u64)n0inv);
+        s = (u64)t[0] + (u64)m * (u64)n[0];
+        c = s >> RSA_LIMB_BITS;
+        for (j = 1; j < L; j++) {
+            s = (u64)t[j] + (u64)m * (u64)n[j] + c;
+            t[j - 1] = (u32)s;
+            c = s >> RSA_LIMB_BITS;
+        }
+        s = (u64)t[L] + c;
+        t[L - 1] = (u32)s;
+        t[L] = (u32)((s >> RSA_LIMB_BITS) + (u64)t[L + 1]);
+    }
+    if (t[L] != 0u || !rsa_lt(t, n, L))
+        rsa_sub_n(t, n, L);
+    for (i = 0; i < L; i++)
+        r[i] = t[i];
+}
+
+/*
+ * 模幂 out = base^e mod n，按指数从最高位到最低位二进制平方乘。
+ * 使用 Montgomery 形式：acc = R mod n，xm = base*R mod n；
+ * 结束时 acc * 1 * R^{-1} = base^e mod n。base < n。
+ */
+static void rsa_modpow(RsaPub *self, const u32 *base, u32 *out)
+{
+    u32 acc[RSA_MAX_LIMBS] = { 0 };
+    u32 xm[RSA_MAX_LIMBS] = { 0 };
+    u32 one[RSA_MAX_LIMBS] = { 0 };
+    int L = self->limbs;
+    int i = 0;
+
+    memset(acc, 0, sizeof acc);
+    memset(xm, 0, sizeof xm);
+    memset(one, 0, sizeof one);
+    memset(out, 0, (usize)RSA_MAX_LIMBS * sizeof(u32));
+    one[0] = 1u;
+    rsa_mont_mul(acc, one, self->r2, self->n, L, self->n0inv);
+    rsa_mont_mul(xm, base, self->r2, self->n, L, self->n0inv);
+    for (i = self->ebits - 1; i >= 0; i--) {
+        rsa_mont_mul(acc, acc, acc, self->n, L, self->n0inv);
+        if (((self->e[i / RSA_LIMB_BITS] >> (i % RSA_LIMB_BITS)) & 1u) != 0u)
+            rsa_mont_mul(acc, acc, xm, self->n, L, self->n0inv);
+    }
+    rsa_mont_mul(out, acc, one, self->n, L, self->n0inv);
+}
+
+static void rsa_hash(int hash, const u8 *p, int len, u8 *out)
+{
+    if (hash == RSA_HASH_SHA256) {
+        sha256((const void *)p, (usize)len, out);
+        return;
+    }
+    if (hash == RSA_HASH_SHA384) {
+        sha384((const void *)p, (usize)len, out);
+        return;
+    }
+    sha512((const void *)p, (usize)len, out);
+}
+
+/* 生成 DigestInfo = 前缀 || Hash(msg)，返回总长度（19 + hashLen）。 */
+static int rsa_digest_info(int hash, const u8 *msg, int msglen, u8 *out)
+{
+    const u8 *pref = 0;
+    int hlen = 0;
+
+    if (hash == RSA_HASH_SHA256) {
+        pref = rsa_di_sha256;
+        hlen = RSA_SHA256_BYTES;
+    } else if (hash == RSA_HASH_SHA384) {
+        pref = rsa_di_sha384;
+        hlen = RSA_SHA384_BYTES;
+    } else if (hash == RSA_HASH_SHA512) {
+        pref = rsa_di_sha512;
+        hlen = RSA_SHA512_BYTES;
+    } else {
+        return 0;
+    }
+    memcpy(out, pref, RSA_DI_PREFIX_LEN);
+    rsa_hash(hash, msg, msglen, out + RSA_DI_PREFIX_LEN);
+    return RSA_DI_PREFIX_LEN + hlen;
+}
+
+/* MGF1(seed(hlen) || counter32be) 输出 mask_len 字节；out 由调用方提供。 */
+static void rsa_mgf1(int hash, const u8 *seed, int hlen, u8 *out, int mask_len)
+{
+    u8 block[RSA_MAX_HASH + RSA_MGF_COUNTER_LEN] = { 0 };
+    u8 digest[RSA_MAX_HASH] = { 0 };
+    u32 counter = 0u;
+    int pos = 0;
+    int take = 0;
+
+    while (pos < mask_len) {
+        block[hlen] = (u8)((counter >> 24) & 0xffu);
+        block[hlen + 1] = (u8)((counter >> 16) & 0xffu);
+        block[hlen + 2] = (u8)((counter >> 8) & 0xffu);
+        block[hlen + 3] = (u8)(counter & 0xffu);
+        memcpy(block, seed, hlen);
+        rsa_hash(hash, block, hlen + RSA_MGF_COUNTER_LEN, digest);
+        take = hlen;
+        if (take > mask_len - pos)
+            take = mask_len - pos;
+        memcpy(out + pos, digest, take);
+        pos += take;
+        counter++;
+    }
+}
+
+/* 初始化公钥：解析大端 n/e，校验范围，预计算 n0inv 与 R^2 mod n。 */
+int init(RsaPub *self, u8[:] n, u8[:] e)
+{
+    int n0 = 0;
+    int nlen = 0;
+    int e0 = 0;
+    int elen = 0;
+    int L = 0;
+    int i = 0;
+    int topbits = 0;
+
+    memset(self, 0, sizeof *self);
+    if (n.data == 0 || n.len <= 0)
+        return err(std.encoding.rsa.INVAL, "模数切片为空");
+    while (n0 < n.len && n.data[n0] == 0u)
+        n0++;
+    nlen = n.len - n0;
+    if (nlen <= 0)
+        return err(std.encoding.rsa.INVAL, "模数为 0");
+    if (nlen > RSA_MAX_BYTES)
+        return err(std.encoding.rsa.RANGE, "模数超过 4096 位");
+    if ((n.data[n.len - 1] & 1u) == 0u)
+        return err(std.encoding.rsa.INVAL, "模数必须为奇数");
+
+    if (e.data == 0 || e.len <= 0)
+        return err(std.encoding.rsa.INVAL, "指数切片为空");
+    while (e0 < e.len && e.data[e0] == 0u)
+        e0++;
+    elen = e.len - e0;
+    if (elen <= 0)
+        return err(std.encoding.rsa.INVAL, "指数为 0");
+    if (elen > RSA_MAX_BYTES)
+        return err(std.encoding.rsa.RANGE, "指数超过 4096 位");
+    if ((e.data[e.len - 1] & 1u) == 0u)
+        return err(std.encoding.rsa.INVAL, "指数必须为奇数");
+    if (elen > nlen)
+        return err(std.encoding.rsa.INVAL, "指数必须小于模数");
+
+    L = (nlen + 3) / 4;
+    rsa_from_bytes(self->n, L, n.data + n0, nlen);
+    rsa_from_bytes(self->e, L, e.data + e0, elen);
+    if (!rsa_lt(self->e, self->n, L))
+        return err(std.encoding.rsa.INVAL, "指数必须小于模数");
+    if (rsa_is_one(self->e, L))
+        return err(std.encoding.rsa.INVAL, "指数必须至少为 3");
+
+    topbits = rsa_bitlen32(self->n[L - 1]);
+    self->modbits = (L - 1) * RSA_LIMB_BITS + topbits;
+    if (self->modbits <= 0 || self->modbits > RSA_MAX_BITS)
+        return err(std.encoding.rsa.RANGE, "模数位长超出范围");
+    self->limbs = L;
+    self->k = (self->modbits + RSA_BITS_PER_BYTE - 1) / RSA_BITS_PER_BYTE;
+    self->n0inv = rsa_n0inv(self->n[0]);
+    self->ebits = 0;
+    for (i = L - 1; i >= 0; i--) {
+        if (self->e[i] != 0u) {
+            self->ebits = i * RSA_LIMB_BITS + rsa_bitlen32(self->e[i]);
+            break;
+        }
+    }
+    if (self->ebits <= 0)
+        return err(std.encoding.rsa.INVAL, "指数为 0");
+    /* R^2 mod n = 2^(64L) mod n：从 1 做 64L 次模倍增。 */
+    memset(self->r2, 0, sizeof self->r2);
+    self->r2[0] = 1u;
+    for (i = 0; i < 2 * RSA_LIMB_BITS * L; i++)
+        rsa_double_mod(self->r2, self->n, L);
+    self->valid = 1;
+    return 1;
+}
+
+/* RSASSA-PKCS1-v1_5 验签。成功返回 1，失败返回 Error。 */
+int verify_pkcs1_v15(RsaPub *self, int hash, u8[:] msg, u8[:] sig)
+{
+    u8 em[RSA_MAX_BYTES] = { 0 };
+    u8 t[RSA_DI_MAX_LEN] = { 0 };
+    u32 mlimbs[RSA_MAX_LIMBS] = { 0 };
+    u32 slimb[RSA_MAX_LIMBS] = { 0 };
+    int L = 0;
+    int k = 0;
+    int tlen = 0;
+    int pslen = 0;
+    int padbad = 0;
+    int dif = 0;
+    int i = 0;
+
+    if (self->valid == 0)
+        return err(std.encoding.rsa.INVAL, "公钥未初始化");
+    if (rsa_hash_len(hash) == 0)
+        return err(std.encoding.rsa.UNSUPP, "不支持的哈希算法");
+    if (msg.len < 0 || sig.len < 0)
+        return err(std.encoding.rsa.INVAL, "消息或签名长度为负");
+    if (msg.len > 0 && msg.data == 0)
+        return err(std.encoding.rsa.INVAL, "消息缓冲区为空");
+    k = self->k;
+    L = self->limbs;
+    if (k > RSA_MAX_BYTES || sig.len != k)
+        return err(std.encoding.rsa.INVAL, "签名长度与模数不匹配");
+    if (sig.data == 0)
+        return err(std.encoding.rsa.INVAL, "签名缓冲区为空");
+    tlen = rsa_digest_info(hash, msg.data, msg.len, t);
+    if (tlen <= 0)
+        return err(std.encoding.rsa.UNSUPP, "不支持的哈希算法");
+    if (k < tlen + RSA_PKCS1_MIN_OVERHEAD)
+        return err(std.encoding.rsa.RANGE, "模数过小，无法容纳 PKCS#1 v1.5 编码");
+
+    memset(slimb, 0, sizeof slimb);
+    rsa_from_bytes(slimb, L, sig.data, k);
+    if (!rsa_lt(slimb, self->n, L))
+        return err(std.encoding.rsa.RANGE, "签名整数不小于模数");
+    rsa_modpow(self, slimb, mlimbs);
+    memset(em, 0, sizeof em);
+    rsa_to_bytes(em, mlimbs, k);
+
+    pslen = k - tlen - 3;
+    padbad = 0;
+    if (em[0] != RSA_EM_ZERO || em[1] != RSA_EM_ONE)
+        padbad = 1;
+    for (i = 0; i < pslen; i++) {
+        if (em[2 + i] != RSA_PS_BYTE)
+            padbad = 1;
+    }
+    if (em[2 + pslen] != RSA_EM_ZERO)
+        padbad = 1;
+    if (padbad != 0)
+        return err(std.encoding.rsa.PADDING, "PKCS#1 v1.5 填充非法");
+
+    dif = 0;
+    for (i = 0; i < tlen; i++)
+        dif |= (int)(em[3 + pslen + i] ^ t[i]);
+    if (dif != 0)
+        return err(std.encoding.rsa.DIGEST, "PKCS#1 v1.5 摘要不匹配");
+    return 1;
+}
+
+/* RSASSA-PSS 验签（MGF1 哈希 = 摘要哈希）。salt_len 由调用方给出。 */
+int verify_pss(RsaPub *self, int hash, int salt_len, u8[:] msg, u8[:] sig)
+{
+    u8 em[RSA_MAX_BYTES] = { 0 };
+    u8 dbmask[RSA_MAX_BYTES] = { 0 };
+    u8 db[RSA_MAX_BYTES] = { 0 };
+    u8 mhash[RSA_MAX_HASH] = { 0 };
+    u8 hcalc[RSA_MAX_HASH] = { 0 };
+    u8 hbuf[RSA_PSS_ZERO_BYTES + RSA_MAX_HASH + RSA_MAX_BYTES] = { 0 };
+    u32 mlimbs[RSA_MAX_LIMBS] = { 0 };
+    u32 slimb[RSA_MAX_LIMBS] = { 0 };
+    int L = 0;
+    int k = 0;
+    int hlen = 0;
+    int embits = 0;
+    int emlen = 0;
+    int db_len = 0;
+    int unused = 0;
+    int pslen = 0;
+    int dif = 0;
+    int topmask = 0;
+    int i = 0;
+
+    if (self->valid == 0)
+        return err(std.encoding.rsa.INVAL, "公钥未初始化");
+    hlen = rsa_hash_len(hash);
+    if (hlen == 0)
+        return err(std.encoding.rsa.UNSUPP, "不支持的哈希算法");
+    if (salt_len < 0)
+        return err(std.encoding.rsa.INVAL, "PSS salt 长度不能为负");
+    if (salt_len > RSA_MAX_BYTES)
+        return err(std.encoding.rsa.RANGE, "PSS salt 长度过大");
+    if (msg.len < 0 || sig.len < 0)
+        return err(std.encoding.rsa.INVAL, "消息或签名长度为负");
+    if (msg.len > 0 && msg.data == 0)
+        return err(std.encoding.rsa.INVAL, "消息缓冲区为空");
+    k = self->k;
+    L = self->limbs;
+    if (k > RSA_MAX_BYTES || sig.len != k)
+        return err(std.encoding.rsa.INVAL, "签名长度与模数不匹配");
+    if (sig.data == 0)
+        return err(std.encoding.rsa.INVAL, "签名缓冲区为空");
+
+    embits = self->modbits - 1;
+    emlen = (embits + RSA_BITS_PER_BYTE - 1) / RSA_BITS_PER_BYTE;
+    if (emlen < hlen + salt_len + 2)
+        return err(std.encoding.rsa.RANGE, "PSS 参数超出模数容量");
+    if (emlen > k || emlen > RSA_MAX_BYTES)
+        return err(std.encoding.rsa.RANGE, "PSS emLen 超出范围");
+
+    memset(slimb, 0, sizeof slimb);
+    rsa_from_bytes(slimb, L, sig.data, k);
+    if (!rsa_lt(slimb, self->n, L))
+        return err(std.encoding.rsa.RANGE, "签名整数不小于模数");
+    rsa_modpow(self, slimb, mlimbs);
+    if (!rsa_fits_bytes(mlimbs, L, emlen))
+        return err(std.encoding.rsa.RANGE, "PSS 编码超出 emLen");
+    memset(em, 0, sizeof em);
+    rsa_to_bytes(em, mlimbs, emlen);
+
+    if (em[emlen - 1] != RSA_PSS_TRAILER)
+        return err(std.encoding.rsa.PADDING, "PSS 尾部字节非法");
+
+    db_len = emlen - hlen - 1;
+    unused = RSA_BITS_PER_BYTE * emlen - embits;
+    if (unused > 0) {
+        topmask = (int)((0xffu << (RSA_BITS_PER_BYTE - unused)) & 0xffu);
+        if ((em[0] & topmask) != 0)
+            return err(std.encoding.rsa.PADDING, "PSS maskedDB 前导位非零");
+    }
+    rsa_mgf1(hash, em + db_len, hlen, dbmask, db_len);
+    for (i = 0; i < db_len; i++)
+        db[i] = (u8)(em[i] ^ dbmask[i]);
+    if (unused > 0)
+        db[0] = (u8)(db[0] & (0xffu >> unused));
+
+    pslen = emlen - hlen - salt_len - 2;
+    dif = 0;
+    for (i = 0; i < pslen; i++)
+        dif |= (int)db[i];
+    if (db[pslen] != RSA_PSS_DB_SEP)
+        dif |= 1;
+    if (dif != 0)
+        return err(std.encoding.rsa.PADDING, "PSS 填充结构非法");
+
+    memset(hbuf, 0, RSA_PSS_ZERO_BYTES);
+    rsa_hash(hash, msg.data, msg.len, mhash);
+    memcpy(hbuf + RSA_PSS_ZERO_BYTES, mhash, hlen);
+    if (salt_len > 0)
+        memcpy(hbuf + RSA_PSS_ZERO_BYTES + hlen, db + pslen + 1, salt_len);
+    rsa_hash(hash, hbuf, RSA_PSS_ZERO_BYTES + hlen + salt_len, hcalc);
+
+    dif = 0;
+    for (i = 0; i < hlen; i++)
+        dif |= (int)(em[db_len + i] ^ hcalc[i]);
+    if (dif != 0)
+        return err(std.encoding.rsa.DIGEST, "PSS 摘要不匹配");
+    return 1;
+}
+
+/* ---------------------------------------------------------------------- */
+/* 固定测试夹具：openssl 3.2.4 现场生成的 RSA 密钥/签名（十六进制常量）      */
+/* 2048 位密钥签名 SHA-256/384/512 v1.5、空消息 v1.5；PSS salt=32/48/64/   */
+/* 16/0；4096 位密钥 v1.5 SHA-512 与 PSS SHA-384 salt=48；1024 位与 1025  */
+/* 位（非 8 倍数位长，emLen = k - 1）各含 v1.5 SHA-256 与 PSS SHA-256 32。 */
+/* ---------------------------------------------------------------------- */
+
+static const char rsa_t_n1024[] =
+    "00d3f3dbf908ea4cabc10c3d69392eead12deee7e163fd0a9e726f5d62d5037a"
+    "a1704a897ed7022353dcc74056f1bab3fb39546ca8ac1f81a24c1ef32c62041b"
+    "5fb03d42b45e381a979facbbe49603fb0f0ae71862745d71fb13d5a9d3d72d02"
+    "15c3a38bf7f2699478f8b6a7b5dd35482ac7f82486f86f310a0b10fd3285852c"
+    "5d";
+
+static const char rsa_t_n1025[] =
+    "015f18d570047cef379046e564d6c245e3f5cfd006e160761f5bde055b344027"
+    "ab4b103eb77cfc7c2142e874f0d2729cd881daba626fa078f12e3faa4dc0749c"
+    "65a64f9eff1f0c5b89ebc51cc554307bcbccf3ea7d99d1caa4c5a218c45e2f00"
+    "c3a5f72e1712588779e86876fcad796bac66da5ac3602acd46458e4a40edf2c5"
+    "9b";
+
+static const char rsa_t_n2048[] =
+    "00be651f4c5f8ba82506375e85f84beb15e5eaa2af6539c9241476ae3c7c39b9"
+    "35938da2abc7f67db8c9db3098d91275ab98e3455c1a22d6ea5c2fcaf6ca9249"
+    "bd8acb924eaf3395e45f6387f868a7245af708875107c94b622f3e7419fc9c70"
+    "35e67b04a2bb27a595f1bbf4efc88f0840ce1dfdc046525b5bc463b5ed632326"
+    "8f95ac872f144b8e078d1978937388cf8a25407ea6d43c810cec49bb064a307b"
+    "a943d19e7d1cc0f0283359e2d84ddf977c85ffe5bc00735c89468f17febeee01"
+    "f2d8e87df715132f2081c8775235ec646c4a499cd4f90a8ab2aeb8557c9f65d1"
+    "3d9e8847f6fcb0246527aa5727688d286fadfe20a8065488fe0776d4a22ecfad"
+    "65";
+
+static const char rsa_t_n4096[] =
+    "009b3627c580b31795ce2a9cbd7b30b63108ee7de5735e761b080d090e78f534"
+    "41675691071cb73745933f38a701e7dc916ea6847e1b8cac474da42970f6efba"
+    "44a467b251b8115d76ee078adb93ec7d92639287729d5f0990baf11652e9c207"
+    "7de1ad2dbfd6edf02474a18d7dedd67d6debeeec5372b3c874ee7fa40c678e0d"
+    "c8707ae0b5b3db3fdbde46bf1f8277e2a2c133b60f656baef5e31f9c477fa993"
+    "3b02777e403fdade459d353c3df27fb5ed173556881c6c436687a0573ee1cf02"
+    "3099f032bc2b6c70c2e188a55d2c09ea1e08e4cb705ecc70db19f35e7eb1033d"
+    "05494cc0a918886b913d02eb9cb942d63ddb7493c8c41786a0b7d1aee2093eea"
+    "0c57720dec12afeaa188ad0aafacc94939480ba62eb2faec6eab614ade9cd052"
+    "ac7bd5ec5155609d35451ffd8d5450bd11b95d23bc3f4b5739bb3fed84c01beb"
+    "fab0e1fc63b7ac456cfe8445b176c0c51c993b9325172c29a0f613e91a00d3e5"
+    "905c1f85fc76e0ce6f8b4812e87104ff43d97b38b8728ec7668972cc7bdd75a4"
+    "f9323fa0124c3ec29097e3fe093f77b30ef86ccf3849e24c412974805c33a197"
+    "a52a37de54fb7d896cc40ea83b1ad402d717be6002a4942fc5237b3809b3ebff"
+    "d260cf5cf280aa14e8b730c45218037c215e62db2cecd6db20d0a2d2fd24a00f"
+    "f84b6594a7ac729232cccd4c2b71e457fcb0f6fbe142732269c56239b9615805"
+    "25";
+
+static const char rsa_t_e[] =
+    "010001";
+
+static const char rsa_t_s1024_v15_256[] =
+    "6af9ecd4d515a63b252dfa3125d5c3c260a3f3e58fd0e9fd9df276309416f4dc"
+    "25d2cd5d594261efdb4485b4cf3b1c26c6f262694424a85704e16a422fd16c32"
+    "3030237c5ac3e364e7dd1de7d32627f843fe677785319f50fd8e100ffd9175ee"
+    "9d6ca1a4d7512a9053594c28b3418a5df7c983a43831a895618ac651c3b30f1f";
+
+static const char rsa_t_s1024_pss_256_32[] =
+    "cc91960af723ac6b47cda7b201636970b3ff95ac1462c44d2cb369ae7f910500"
+    "6b2929c8935788e3aa0317993217aefc093d55ad07843ee635043f14f36d9aff"
+    "47c4827abdf98a0c9420fc137550402033882f4c75e4321eb12a9e76527f7817"
+    "109b8017b8a7db9eeb5d31b1a926fff5972e87d0c5fec03beef9d3f6b3ba32d9";
+
+static const char rsa_t_s1025_v15_256[] =
+    "011c96ba4f4865e73d095f3627361d2cb308bdd217ad4ba51b16ac8ca9b69aa4"
+    "e602fd8f238a3f38f3439315560daa45f4422322f9eb2c398335e2c8c56b705b"
+    "acb2bcb357b800d502e17cc3aab011e4f1cc889b7368a3023253825453c3e4c4"
+    "c5dc1e69d15611dd8dd18e4f43b51cbf9920c27a7e5cfd744970593e0cce8985"
+    "47";
+
+static const char rsa_t_s1025_pss_256_32[] =
+    "006191a36c496aa26464fd7e1335d1837e8fa34c4cac96b11b383487abb97337"
+    "d114c60a77cae1208d959fed011457f87bd469afa0face7323775c07b230dac0"
+    "cc3ef0942b8175326ab9b35bad61c6281155eedb48a08463235f802ad9a34a40"
+    "b64c4e7056ea79adff08e7feef10bad54c045369787f986a3a7c5eb878451b00"
+    "1f";
+
+static const char rsa_t_s2048_v15_256[] =
+    "73b54a92740652756babd5337ffcb1c30d819216c73015fe71a0f57c85315e82"
+    "8de6ef21803026e1e56f738638443aad78dd5ecd5a858a1e65c6382436b8fa44"
+    "e4ab23c96e3b8ef47f82a35579b862940603a775532b4d0bb7b1faf03102ce6a"
+    "5313c8d92e5a1b108d0ea6b04dfff4cd8ab1510d1077a7e527099a8defb3bbdf"
+    "32eb5ba0f5a17511f720bd635961a963e323d62c0c7740c46bee5f89e4e95253"
+    "b683406952b77ef068a24fdb9dbbdb4a1a3a5026c65c08ca9612853a63d9e7ae"
+    "3d9dced8dedc8443ac64552689269eb120cc39db742fb6b71b7b45147c7deb9f"
+    "b831abf99a38ef2504022f9c8f935e934693ee7801c8d2c306bf5d657b3af488";
+
+static const char rsa_t_s2048_v15_384[] =
+    "74b85e93d05a4ffec7f3ccd890a254fe6104f4de5069759a74d6bb4a9a48eee6"
+    "0fb3430a53879eda6952e104f0bb4d6580d84533d31838b751beaba0c75fe9f8"
+    "0ee6bab6b3df36976f2e76205d448210d031120ffe98da56b24c84e9dff70f73"
+    "1811a25a23447df2af549a55850e5419f0c9f36b8433065ca984dc8a152eb07a"
+    "bd051bcf4593c249640671bcdd1e974647b376c2d640019775619acec9e65e9d"
+    "32bfd1320afd51a91a7985e59910a57e468e85887115855ac8929bdad6772f2a"
+    "4aa2a9b850cfb0b53d2ba8f0aa00ce80a5b50914c871449b562e5e58c5bc8769"
+    "21d2003823f936a2b9e00272b9b1bf9a17aa0c42a26ed90c70f39714ca9cb43b";
+
+static const char rsa_t_s2048_v15_512[] =
+    "5989ceacb547b1059905b64d5a2732fd3367e8ede4f78de7cca8df17a772c86e"
+    "6744a567b0c8724023defdd97d091b082728213a6358c5dc978273fb041c96f8"
+    "0dec28e52416a8df7c3c3f2d036a86ece796caf332cea6f62ca4551f90b08102"
+    "eca6d2e12a257fe36696f4b23443026571630cf6a2783eb4765491837b0ba5c7"
+    "7ebc3ef259513e73eb2ba7d1c8f04c8d1336c99ab4f3fd1f9f94819c5a8f8654"
+    "6a7c06d3ac7af41e10c4a361b12270995383583850ab6ffa40d5797d488d4c48"
+    "d3354cefd6ad9fd1dbe97e0beff977d038ebb0f5b86fcb0a9e9ca23af41612f8"
+    "26c890cf8973e3b16846296f11d1bd3e8f8a3c8b5068c7dc75192cd6ecdcbbe2";
+
+static const char rsa_t_s2048_v15_256_e[] =
+    "781c5613a1199b67f83076c91184bed762bbd4bd456a88413be58f0c10acdbfc"
+    "46752934ccf68f40492cb261dec2e2223ba49d3e2476362b06d9944284145b68"
+    "83551bcc2aea9104ccf1d07f2af7b741fbbf8bebdcced160014b0ec8a3ac9718"
+    "954b70352aca527339acf79a4f417e99f5c98b044fd42eb1851b0296fa8ccb61"
+    "1f87e51e6e8d44b052caa19adc3609a848385a7de81cff76a2b9336b6a4fa5f1"
+    "8538edacb649f23f5ad50e8177f763648a11e5130716fd003e94031b24136cf1"
+    "f3df28a405cd02de73660808608196144ba402aae98bc3261255333b0c1455d4"
+    "5ff90f0a8cc403e938ade012e73cea59cb9739294164e6d3cb2c5ed48ce816fe";
+
+static const char rsa_t_s2048_pss_256_32[] =
+    "b1cc955924d1cfdccf1f018be0a80b5c0bed4a117ddfa6ae5f9e965b3fdedd8f"
+    "2da0e14cb08572c306eb3bfe75a3b67d7242248757991d4491ff950a2aaac5c3"
+    "415a36cfd5489d7d1a5a3b71387a09dc339837d4168726db7c3759d8d2cbf568"
+    "279f84b1b97caf86d1ef926051059a3f5c007677b46bd47a80fea2d8874e9f5f"
+    "bb5610f01a62117106143c075e79be941a64c862edcae71afbb7b3a90b079674"
+    "aea49d71cb497b1eab1d1cb9bf18c9d0c76c01570e85f643b47918113eb44537"
+    "b1abd11ecea3d5a3fc2d65a107d57756e577e824c40001e65a69131db3e4f191"
+    "a14cac0be15a188dfa2ee56fcd45c320760ce8fdc5400bb3e721e62c1ef216eb";
+
+static const char rsa_t_s2048_pss_384_48[] =
+    "8c111cfe08e4e19327ca87d16e13e1d8e3bd715fbaf2617578d6c036a188f923"
+    "8a1433821051a2e8dd7243bbeb0219a2fac7cce949eefbdbcc699780e19aae94"
+    "3ebaab144dfc641c2af6e8990e3867d38b699043f56466cddb37d07c35c6d634"
+    "2bd25a1ee8c9ed73e7be958f351b4ade1d09a91f1063b1ad1f13590f5a876821"
+    "6e570f27b38b3462eb5a0ad5f6918f6a663d3605524969362efaa778d454b643"
+    "43864936f4df9b8cbc4f626fe8e87aa864255f3e8aa26a20afb6a5fc299a1ea6"
+    "2326d52f2131980f159403007f0b37929191b5f6162efff56b33a2bd98fdcd11"
+    "d589c0c28b2a4a0869e09dfc1f049665fe8c722747c79b1af3be977eb79dca91";
+
+static const char rsa_t_s2048_pss_512_64[] =
+    "2f9ad86f6703837d5610a2fdd29e01d0fac9dc730bf2b2817b72513b6f8e3588"
+    "ce60c807ed329976f4a461bf6c0ecaf2f9adb4bc6c0426d50b18d7819920ce74"
+    "a78c7750fa18fca092e477fa44fef44d6e87eb2530f7f6ce4b8be8f43654dbbf"
+    "7306279c91ea72842b874e55aa83e77d57132bf35b287f5ade2b3c466ed7de43"
+    "4ef1cbfd4ed5d1fef9e66f70989239daeffb586f195dc77d088351b2d500ca13"
+    "3749dc35b1b5d552114b6496ace79124d970d5b8184ca30fa1551517020c9986"
+    "2854996efec9ba43e2aee66dde0f8a61722566c9508cf20ee09a861e907a00c3"
+    "65d04e29f746b6cd6bccc8ced3df376e32c9c3d32c7202786de8cdadb26dcb4e";
+
+static const char rsa_t_s2048_pss_256_16[] =
+    "8eb61e410c56535c4fcfd775d87b4d4748c17cbe0a8c7d5a85f6f39ae5136b99"
+    "db04e0e3724c611329881c03f40a519bf5711b77e1e69bd3ba890711765ecb9c"
+    "a3a50ac8d5c5b199423b5739cbb051cd0a102be1e679d8f6691b63f4c77b3864"
+    "6485746f7c30529999df75e496fb2d6aa7eef4692be7ebba3abd401ba263113f"
+    "9aa5e8702a1e4893ded2c6f5c035469b918e251bc21dec47769f4a8e46bf504f"
+    "875e1b037f38dccf1a86453fe11ed6f35f5a2dbf6d61a77a4250f415085a7793"
+    "ebcdaf339933f1ccf701cf5e4048e780bef4673be5d88ad0f5b5895a318bdeba"
+    "535037ade7879a9f249e4e9c92c814a5191971177d21bc1b1ea45e5445941b1f";
+
+static const char rsa_t_s2048_pss_256_0[] =
+    "63583f3cca8940dca91dd545ce0bf2c248f6df2282ec3083bbc815fbde045145"
+    "e6f09d4a4d7a842788f6231b7b53c29e8ffe80536e94664da2989a2ee2c792bc"
+    "62c67f1a6d5803b14208ac93b60aa611396f3a17c2631311c4eb99b5be24b0ee"
+    "dc7d748ca70a40550836af0e89e4ef77d17ffbcea88a6d8f0d55b8ebdeaa8314"
+    "ecbccc4dfd5bdb530f9fd3332f6f5bfcb30cab97e5211912629e61e32e35bd57"
+    "d45d6750032b856a6863896b9f8293ca711553f777d105b9b7f1587bad9896b7"
+    "f081974b1ee986dff065e7b5237d5eec7c44b21ab9e447903b931a885de07cc7"
+    "a7aebcbe662d27789f71e2cda9547c82a44675eb8ea5487ff25e73b088de9382";
+
+static const char rsa_t_s4096_v15_512[] =
+    "65abb80e4e58839278fe60dfad414bee65368c96834435e9899286def9125fb1"
+    "1d889029650ad0de7b2a48f372d3cdc232d4b96392bf518221844b8b6a61385c"
+    "000a0cef77b03baf6c2b392636474bebffc8a0d14007f5fe313ae9432ed85a8f"
+    "3e6919afd7c04f5374fce3f70702bcad110569d6b6e006fd3948d819c9c6bf08"
+    "fafd199d860cf23e708e622d394e858676812945f6ec55079a30146817dd3606"
+    "0185beb93ca0d7980eec98ff18a19c8ec2cf453c8747d69147434c17b0b93bd4"
+    "42d35f1dd06d6dc20ba6cc8c77581bfebb70b06925c5dff0d41daa9c7dc4fe0e"
+    "086a44567ca09fe7d89020ccae51db94b969ec8ae1b5a6cf95c26a61918c2865"
+    "3f43d531079f3d99f78370261ff895304fe279e9495c41cfab1ff0a2860f9605"
+    "e31ac186de78b38e38aae442d27a1e0532401197ede6dc0b5a1a2a1cb3616d25"
+    "a4eecb8130bd801ec650ad220bdbe6fedd580786577b927e06c67f71fe8f5abb"
+    "99f3b56f9e42b9f26d036d81650fe52c6ef73c288a359494b01ae40bf54fa381"
+    "1b5cae46cd761e79031b6ae733828721f1b6986c3203d6263ae47663cda56989"
+    "fec87641fdef0ff387bed05e4ea39efd70023220fd0d399d5f99699d792d1595"
+    "a8b458cd97102e71807f4d769d56b961e90925ecb66f6d6e268b859d1255bbae"
+    "8a499e662f4f37a7d50b61853edffed903ef8b8fba474598afff9857af6b0caa";
+
+static const char rsa_t_s4096_pss_384_48[] =
+    "94f737816fb443eb0e8c37851684fa8673077c476949209b1d6b95dbd9f6088a"
+    "f99f7636d48c2f2a715fae65bb257b80696b325d8d59425ba07c682d3c8f0ca4"
+    "4333de1a2cc96fd1cc3f253ba0d836587075a1b6370549c8475eb08b9931cba2"
+    "1666e4896cc04675c3e0f167f19c58438a443eb3628471633fd16af0cc22c4f0"
+    "2a4bc08462fb956de663688543f37cd548fd805d0eaa6b8248d7f4d453f46fa0"
+    "2ebc856725ed618997699253b072351133f8f29a7e41c4dbd5f112c7dd0e0530"
+    "1dcd2ea395c0078f3c261053dbf29fa174b5fecc159a1b02cf0e26b5c99531db"
+    "bf49d2814687089df713c2d652ef5087646acbd22bf8438c2133011438a152cb"
+    "a1bd4f598cb2eea50b424cd4e9037968658c9a8670ade61cddba9829ac421fbf"
+    "482bb099aa9c3dd31e3d09bd510f40730c18550e5edf5a0d9d5557f5d42bcfe6"
+    "3848b260a11ea248f4bb8a4d4fbb710d9513589e23c83cff2c00ecb572bf91cb"
+    "d1c395581c57d1411563ff10b31adda423ca52ffe0eee3a8d6bf09cd7588b940"
+    "e1851595f355f72ebce17da6c4b375b0b5fafc39610120ca1c1085fb7230a258"
+    "104f17df9c74d9c1925c45e076b110e6f2a7e731e4361b3cf0b99d45e1551198"
+    "8da5f10fc372b45baa62079ad5ef46ee915c809503eb62b390af8f2035077398"
+    "9197b9d1c046c1600446610028d82989cbaf59c26796cf07ebfcbdface324263";
+
+static int rsa_t_nib(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static int rsa_t_hex(u8 *out, int cap, const char *hex)
+{
+    int n = 0;
+    int i = 0;
+    int hi = 0;
+    int lo = 0;
+
+    if (out == 0 || hex == 0)
+        return -1;
+    while (hex[i] != 0) {
+        if (hex[i + 1] == 0 || n >= cap)
+            return -1;
+        hi = rsa_t_nib(hex[i]);
+        lo = rsa_t_nib(hex[i + 1]);
+        if (hi < 0 || lo < 0)
+            return -1;
+        out[n] = (u8)((hi << 4) | lo);
+        n++;
+        i += 2;
+    }
+    return n;
+}
+
+static int rsa_t_setup(RsaPub *pk, const char *n_hex, int expect_n)
+{
+    u8 setup_nb[RSA_MAX_BYTES + 2] = { 0 };
+    u8 setup_eb[8] = { 0 };
+    int setup_nl = 0;
+    int setup_el = 0;
+    u8[:] setup_nv = (u8[:]){ setup_nb, 0 };
+    u8[:] setup_ev = (u8[:]){ setup_eb, 0 };
+
+    if (pk == 0 || n_hex == 0)
+        return 0;
+    setup_nl = rsa_t_hex(setup_nb, RSA_MAX_BYTES + 2, n_hex);
+    setup_el = rsa_t_hex(setup_eb, 8, rsa_t_e);
+    if (setup_nl != expect_n || setup_el != 3)
+        return 0;
+    setup_nv = (u8[:]){ setup_nb, setup_nl };
+    setup_ev = (u8[:]){ setup_eb, setup_el };
+    pk->init(setup_nv, setup_ev) catch e {
+        return 0;
+    };
+    return 1;
+}
+
+static int rsa_t_v15_ok(RsaPub *pk, int hash, u8[:] msg, u8[:] sig)
+{
+    int v15_rc = 0;
+
+    v15_rc = pk->verify_pkcs1_v15(hash, msg, sig) catch e {
+        return 0;
+    };
+    return v15_rc == 1 ? 1 : 0;
+}
+
+static int rsa_t_v15_code(RsaPub *pk, int hash, u8[:] msg, u8[:] sig)
+{
+    int v15_code = 0;
+
+    pk->verify_pkcs1_v15(hash, msg, sig) catch e {
+        v15_code = (int)e.id;
+        goto v15_done;
+    };
+    v15_done:;
+    return v15_code;
+}
+
+static int rsa_t_pss_ok(RsaPub *pk, int hash, int salt_len, u8[:] msg, u8[:] sig)
+{
+    int pss_rc = 0;
+
+    pss_rc = pk->verify_pss(hash, salt_len, msg, sig) catch e {
+        return 0;
+    };
+    return pss_rc == 1 ? 1 : 0;
+}
+
+static int rsa_t_pss_code(RsaPub *pk, int hash, int salt_len, u8[:] msg, u8[:] sig)
+{
+    int pss_code = 0;
+
+    pk->verify_pss(hash, salt_len, msg, sig) catch e {
+        pss_code = (int)e.id;
+        goto pss_done;
+    };
+    pss_done:;
+    return pss_code;
+}
+
+static int rsa_t_init_code(RsaPub *pk, u8[:] n_in, u8[:] e_in)
+{
+    int init_code = 0;
+
+    pk->init(n_in, e_in) catch e {
+        init_code = (int)e.id;
+        goto init_done;
+    };
+    init_done:;
+    return init_code;
+}
+
+test "rsa：PKCS#1 v1.5 正例" {
+    char p1_m1[] = "rsa-std-verify-v1";
+    char p1_m2[] = "rsa-std-verify-4096";
+    u8 p1_zero = 0;
+    u8 p1_sb[RSA_MAX_BYTES] = { 0 };
+    RsaPub p1_k1 = { 0 };
+    RsaPub p1_k5 = { 0 };
+    RsaPub p1_k2 = { 0 };
+    RsaPub p1_k4 = { 0 };
+    u8[:] p1_msg1 = (u8[:]){ (u8 *)p1_m1, 0 };
+    u8[:] p1_msg2 = (u8[:]){ (u8 *)p1_m2, 0 };
+    u8[:] p1_empty = (u8[:]){ &p1_zero, 0 };
+    u8[:] p1_sig = (u8[:]){ p1_sb, 0 };
+    int p1_sl = 0;
+
+    p1_msg1 = (u8[:]){ (u8 *)p1_m1, (int)sizeof p1_m1 - 1 };
+    p1_msg2 = (u8[:]){ (u8 *)p1_m2, (int)sizeof p1_m2 - 1 };
+    if (!rsa_t_setup(&p1_k1, rsa_t_n1024, RSA_MAX_BYTES / 4 + 1))
+        return err(1, "1024 位公钥初始化失败");
+    if (!rsa_t_setup(&p1_k5, rsa_t_n1025, RSA_MAX_BYTES / 4 + 1))
+        return err(2, "1025 位公钥初始化失败");
+    if (!rsa_t_setup(&p1_k2, rsa_t_n2048, RSA_MAX_BYTES / 2 + 1))
+        return err(3, "2048 位公钥初始化失败");
+    if (!rsa_t_setup(&p1_k4, rsa_t_n4096, RSA_MAX_BYTES + 1))
+        return err(4, "4096 位公钥初始化失败");
+
+    p1_sl = rsa_t_hex(p1_sb, RSA_MAX_BYTES, rsa_t_s1024_v15_256);
+    if (p1_sl != RSA_MAX_BYTES / 4)
+        return err(5, "1024 位 v1.5 SHA-256 签名夹具长度不对");
+    p1_sig = (u8[:]){ p1_sb, p1_sl };
+    if (!rsa_t_v15_ok(&p1_k1, RSA_HASH_SHA256, p1_msg1, p1_sig))
+        return err(6, "1024 位 v1.5 SHA-256 验签失败");
+
+    p1_sl = rsa_t_hex(p1_sb, RSA_MAX_BYTES, rsa_t_s1025_v15_256);
+    if (p1_sl != RSA_MAX_BYTES / 4 + 1)
+        return err(7, "1025 位 v1.5 SHA-256 签名夹具长度不对");
+    p1_sig = (u8[:]){ p1_sb, p1_sl };
+    if (!rsa_t_v15_ok(&p1_k5, RSA_HASH_SHA256, p1_msg1, p1_sig))
+        return err(8, "1025 位 v1.5 SHA-256 验签失败");
+
+    p1_sl = rsa_t_hex(p1_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_256);
+    if (p1_sl != RSA_MAX_BYTES / 2)
+        return err(9, "2048 位 v1.5 SHA-256 签名夹具长度不对");
+    p1_sig = (u8[:]){ p1_sb, p1_sl };
+    if (!rsa_t_v15_ok(&p1_k2, RSA_HASH_SHA256, p1_msg1, p1_sig))
+        return err(10, "2048 位 v1.5 SHA-256 验签失败");
+
+    p1_sl = rsa_t_hex(p1_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_384);
+    if (p1_sl != RSA_MAX_BYTES / 2)
+        return err(11, "2048 位 v1.5 SHA-384 签名夹具长度不对");
+    p1_sig = (u8[:]){ p1_sb, p1_sl };
+    if (!rsa_t_v15_ok(&p1_k2, RSA_HASH_SHA384, p1_msg1, p1_sig))
+        return err(12, "2048 位 v1.5 SHA-384 验签失败");
+
+    p1_sl = rsa_t_hex(p1_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_512);
+    if (p1_sl != RSA_MAX_BYTES / 2)
+        return err(13, "2048 位 v1.5 SHA-512 签名夹具长度不对");
+    p1_sig = (u8[:]){ p1_sb, p1_sl };
+    if (!rsa_t_v15_ok(&p1_k2, RSA_HASH_SHA512, p1_msg1, p1_sig))
+        return err(14, "2048 位 v1.5 SHA-512 验签失败");
+
+    p1_sl = rsa_t_hex(p1_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_256_e);
+    if (p1_sl != RSA_MAX_BYTES / 2)
+        return err(15, "2048 位空消息 v1.5 签名夹具长度不对");
+    p1_sig = (u8[:]){ p1_sb, p1_sl };
+    if (!rsa_t_v15_ok(&p1_k2, RSA_HASH_SHA256, p1_empty, p1_sig))
+        return err(16, "2048 位空消息 v1.5 SHA-256 验签失败");
+
+    p1_sl = rsa_t_hex(p1_sb, RSA_MAX_BYTES, rsa_t_s4096_v15_512);
+    if (p1_sl != RSA_MAX_BYTES)
+        return err(17, "4096 位 v1.5 SHA-512 签名夹具长度不对");
+    p1_sig = (u8[:]){ p1_sb, p1_sl };
+    if (!rsa_t_v15_ok(&p1_k4, RSA_HASH_SHA512, p1_msg2, p1_sig))
+        return err(18, "4096 位 v1.5 SHA-512 验签失败");
+
+    if (rsa_hash_len(RSA_HASH_SHA256) != RSA_SHA256_BYTES
+        || rsa_hash_len(RSA_HASH_SHA384) != RSA_SHA384_BYTES
+        || rsa_hash_len(RSA_HASH_SHA512) != RSA_SHA512_BYTES)
+        return err(19, "rsa_hash_len 返回长度不对");
+    if (rsa_hash_len(99) != 0)
+        return err(20, "rsa_hash_len 未知哈希应返回 0");
+}
+
+test "rsa：PSS 正例" {
+    char p2_m1[] = "rsa-std-verify-v1";
+    char p2_m2[] = "rsa-std-verify-4096";
+    u8 p2_sb[RSA_MAX_BYTES] = { 0 };
+    RsaPub p2_k1 = { 0 };
+    RsaPub p2_k5 = { 0 };
+    RsaPub p2_k2 = { 0 };
+    RsaPub p2_k4 = { 0 };
+    u8[:] p2_msg1 = (u8[:]){ (u8 *)p2_m1, 0 };
+    u8[:] p2_msg2 = (u8[:]){ (u8 *)p2_m2, 0 };
+    u8[:] p2_sig = (u8[:]){ p2_sb, 0 };
+    int p2_sl = 0;
+
+    p2_msg1 = (u8[:]){ (u8 *)p2_m1, (int)sizeof p2_m1 - 1 };
+    p2_msg2 = (u8[:]){ (u8 *)p2_m2, (int)sizeof p2_m2 - 1 };
+    if (!rsa_t_setup(&p2_k1, rsa_t_n1024, RSA_MAX_BYTES / 4 + 1))
+        return err(21, "1024 位 PSS 公钥初始化失败");
+    if (!rsa_t_setup(&p2_k5, rsa_t_n1025, RSA_MAX_BYTES / 4 + 1))
+        return err(22, "1025 位 PSS 公钥初始化失败");
+    if (!rsa_t_setup(&p2_k2, rsa_t_n2048, RSA_MAX_BYTES / 2 + 1))
+        return err(23, "2048 位 PSS 公钥初始化失败");
+    if (!rsa_t_setup(&p2_k4, rsa_t_n4096, RSA_MAX_BYTES + 1))
+        return err(24, "4096 位 PSS 公钥初始化失败");
+
+    p2_sl = rsa_t_hex(p2_sb, RSA_MAX_BYTES, rsa_t_s1024_pss_256_32);
+    if (p2_sl != RSA_MAX_BYTES / 4)
+        return err(25, "1024 位 PSS 签名夹具长度不对");
+    p2_sig = (u8[:]){ p2_sb, p2_sl };
+    if (!rsa_t_pss_ok(&p2_k1, RSA_HASH_SHA256, RSA_SHA256_BYTES, p2_msg1, p2_sig))
+        return err(26, "1024 位 PSS SHA-256 salt=32 验签失败");
+
+    p2_sl = rsa_t_hex(p2_sb, RSA_MAX_BYTES, rsa_t_s1025_pss_256_32);
+    if (p2_sl != RSA_MAX_BYTES / 4 + 1)
+        return err(27, "1025 位 PSS 签名夹具长度不对");
+    p2_sig = (u8[:]){ p2_sb, p2_sl };
+    if (!rsa_t_pss_ok(&p2_k5, RSA_HASH_SHA256, RSA_SHA256_BYTES, p2_msg1, p2_sig))
+        return err(28, "1025 位 PSS SHA-256 salt=32 验签失败");
+
+    p2_sl = rsa_t_hex(p2_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_256_32);
+    if (p2_sl != RSA_MAX_BYTES / 2)
+        return err(29, "2048 位 PSS SHA-256 salt=32 签名夹具长度不对");
+    p2_sig = (u8[:]){ p2_sb, p2_sl };
+    if (!rsa_t_pss_ok(&p2_k2, RSA_HASH_SHA256, RSA_SHA256_BYTES, p2_msg1, p2_sig))
+        return err(30, "2048 位 PSS SHA-256 salt=32 验签失败");
+
+    p2_sl = rsa_t_hex(p2_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_384_48);
+    if (p2_sl != RSA_MAX_BYTES / 2)
+        return err(31, "2048 位 PSS SHA-384 salt=48 签名夹具长度不对");
+    p2_sig = (u8[:]){ p2_sb, p2_sl };
+    if (!rsa_t_pss_ok(&p2_k2, RSA_HASH_SHA384, RSA_SHA384_BYTES, p2_msg1, p2_sig))
+        return err(32, "2048 位 PSS SHA-384 salt=48 验签失败");
+
+    p2_sl = rsa_t_hex(p2_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_512_64);
+    if (p2_sl != RSA_MAX_BYTES / 2)
+        return err(33, "2048 位 PSS SHA-512 salt=64 签名夹具长度不对");
+    p2_sig = (u8[:]){ p2_sb, p2_sl };
+    if (!rsa_t_pss_ok(&p2_k2, RSA_HASH_SHA512, RSA_SHA512_BYTES, p2_msg1, p2_sig))
+        return err(34, "2048 位 PSS SHA-512 salt=64 验签失败");
+
+    p2_sl = rsa_t_hex(p2_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_256_16);
+    if (p2_sl != RSA_MAX_BYTES / 2)
+        return err(35, "2048 位 PSS SHA-256 salt=16 签名夹具长度不对");
+    p2_sig = (u8[:]){ p2_sb, p2_sl };
+    if (!rsa_t_pss_ok(&p2_k2, RSA_HASH_SHA256, RSA_SHA256_BYTES / 2, p2_msg1, p2_sig))
+        return err(36, "2048 位 PSS SHA-256 salt=16 验签失败");
+
+    p2_sl = rsa_t_hex(p2_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_256_0);
+    if (p2_sl != RSA_MAX_BYTES / 2)
+        return err(37, "2048 位 PSS SHA-256 salt=0 签名夹具长度不对");
+    p2_sig = (u8[:]){ p2_sb, p2_sl };
+    if (!rsa_t_pss_ok(&p2_k2, RSA_HASH_SHA256, 0, p2_msg1, p2_sig))
+        return err(38, "2048 位 PSS SHA-256 salt=0 验签失败");
+
+    p2_sl = rsa_t_hex(p2_sb, RSA_MAX_BYTES, rsa_t_s4096_pss_384_48);
+    if (p2_sl != RSA_MAX_BYTES)
+        return err(39, "4096 位 PSS SHA-384 salt=48 签名夹具长度不对");
+    p2_sig = (u8[:]){ p2_sb, p2_sl };
+    if (!rsa_t_pss_ok(&p2_k4, RSA_HASH_SHA384, RSA_SHA384_BYTES, p2_msg2, p2_sig))
+        return err(40, "4096 位 PSS SHA-384 salt=48 验签失败");
+}
+
+test "rsa：PKCS#1 v1.5 负例" {
+    char p3_m1[] = "rsa-std-verify-v1";
+    char p3_m2[] = "rsa-std-verify-v2";
+    u8 p3_nb[RSA_MAX_BYTES + 2] = { 0 };
+    u8 p3_eb[8] = { 0 };
+    u8 p3_sb[RSA_MAX_BYTES + 1] = { 0 };
+    u8 p3_nzero[4] = { 0 };
+    u8 p3_ez[3] = { 0 };
+    u8 p3_e1[3] = { 0 };
+    u8 p3_e2[3] = { 0 };
+    u8 p3_big[RSA_MAX_BYTES + 2] = { 0 };
+    u8 p3_zero_sig[RSA_MAX_BYTES] = { 0 };
+    RsaPub p3_pk = { 0 };
+    u8[:] p3_msg1 = (u8[:]){ (u8 *)p3_m1, 0 };
+    u8[:] p3_msg2 = (u8[:]){ (u8 *)p3_m2, 0 };
+    u8[:] p3_nv = (u8[:]){ p3_nb, 0 };
+    u8[:] p3_ev = (u8[:]){ p3_eb, 0 };
+    u8[:] p3_nbytes = (u8[:]){ p3_nb + 1, 0 };
+    u8[:] p3_sig = (u8[:]){ p3_sb, 0 };
+    u8[:] p3_trunc = (u8[:]){ p3_sb, 0 };
+    u8[:] p3_long = (u8[:]){ p3_sb, 0 };
+    u8[:] p3_nzv = (u8[:]){ p3_nzero, 4 };
+    u8[:] p3_emptyn = (u8[:]){ p3_nb, 0 };
+    u8[:] p3_ezv = (u8[:]){ p3_ez, 3 };
+    u8[:] p3_e1v = (u8[:]){ p3_e1, 3 };
+    u8[:] p3_e2v = (u8[:]){ p3_e2, 3 };
+    u8[:] p3_bigv = (u8[:]){ p3_big, RSA_MAX_BYTES + 2 };
+    u8[:] p3_szero = (u8[:]){ p3_zero_sig, 0 };
+    int p3_nl = 0;
+    int p3_el = 0;
+    int p3_sl = 0;
+
+    p3_msg1 = (u8[:]){ (u8 *)p3_m1, (int)sizeof p3_m1 - 1 };
+    p3_msg2 = (u8[:]){ (u8 *)p3_m2, (int)sizeof p3_m2 - 1 };
+    p3_nl = rsa_t_hex(p3_nb, RSA_MAX_BYTES + 2, rsa_t_n2048);
+    if (p3_nl != RSA_MAX_BYTES / 2 + 1)
+        return err(41, "2048 位模数夹具长度不对");
+    p3_el = rsa_t_hex(p3_eb, 8, rsa_t_e);
+    if (p3_el != 3)
+        return err(42, "指数夹具长度不对");
+    p3_nv = (u8[:]){ p3_nb, p3_nl };
+    p3_ev = (u8[:]){ p3_eb, p3_el };
+    p3_nbytes = (u8[:]){ p3_nb + 1, p3_nl - 1 };
+    p3_pk.init(p3_nv, p3_ev) catch e {
+        return err(43, "2048 位公钥初始化失败");
+    };
+    p3_sl = rsa_t_hex(p3_sb, RSA_MAX_BYTES, rsa_t_s2048_v15_256);
+    if (p3_sl != RSA_MAX_BYTES / 2)
+        return err(44, "2048 位 v1.5 SHA-256 签名夹具长度不对");
+    p3_sig = (u8[:]){ p3_sb, p3_sl };
+    p3_trunc = (u8[:]){ p3_sb, p3_sl - 1 };
+    p3_long = (u8[:]){ p3_sb, p3_sl + 1 };
+
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA256, p3_msg2, p3_sig) != std.encoding.rsa.DIGEST)
+        return err(45, "篡改消息应报 DIGEST");
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA384, p3_msg1, p3_sig) == 0)
+        return err(46, "错误哈希算法（SHA-384）应被拒绝");
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA512, p3_msg1, p3_sig) == 0)
+        return err(47, "错误哈希算法（SHA-512）应被拒绝");
+    if (rsa_t_v15_code(&p3_pk, 99, p3_msg1, p3_sig) != std.encoding.rsa.UNSUPP)
+        return err(48, "未知哈希编号应报 UNSUPP");
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA256, p3_msg1, p3_trunc) != std.encoding.rsa.INVAL)
+        return err(49, "截断签名应报 INVAL");
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA256, p3_msg1, p3_long) != std.encoding.rsa.INVAL)
+        return err(50, "超长签名应报 INVAL");
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA256, p3_msg1, p3_nbytes) != std.encoding.rsa.RANGE)
+        return err(51, "sig == n 应报 RANGE");
+
+    p3_szero = (u8[:]){ p3_zero_sig, RSA_MAX_BYTES / 2 };
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA256, p3_msg1, p3_szero) != std.encoding.rsa.PADDING)
+        return err(52, "s=0 应报 PADDING");
+    p3_zero_sig[RSA_MAX_BYTES / 2 - 1] = 1;
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA256, p3_msg1, p3_szero) != std.encoding.rsa.PADDING)
+        return err(53, "s=1 应报 PADDING");
+
+    p3_sb[p3_sl - 1] = (u8)(p3_sb[p3_sl - 1] ^ 1);
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA256, p3_msg1, p3_sig) == 0)
+        return err(54, "篡改签名应被拒绝");
+    p3_sb[p3_sl - 1] = (u8)(p3_sb[p3_sl - 1] ^ 1);
+
+    if (rsa_t_init_code(&p3_pk, p3_nzv, p3_ev) != std.encoding.rsa.INVAL)
+        return err(55, "n=0 应被 init 拒绝");
+    if (rsa_t_init_code(&p3_pk, p3_emptyn, p3_ev) != std.encoding.rsa.INVAL)
+        return err(56, "空模数切片应被 init 拒绝");
+    if (rsa_t_init_code(&p3_pk, p3_nv, p3_ezv) != std.encoding.rsa.INVAL)
+        return err(57, "e=0 应被 init 拒绝");
+    p3_e1[2] = 1;
+    if (rsa_t_init_code(&p3_pk, p3_nv, p3_e1v) != std.encoding.rsa.INVAL)
+        return err(58, "e=1 应被 init 拒绝");
+    p3_e2[2] = 2;
+    if (rsa_t_init_code(&p3_pk, p3_nv, p3_e2v) != std.encoding.rsa.INVAL)
+        return err(59, "e=2（偶数）应被 init 拒绝");
+    p3_nb[p3_nl - 1] = (u8)(p3_nb[p3_nl - 1] & 0xfe);
+    if (rsa_t_init_code(&p3_pk, p3_nv, p3_ev) != std.encoding.rsa.INVAL)
+        return err(60, "偶数模数应被 init 拒绝");
+    p3_nb[p3_nl - 1] = (u8)(p3_nb[p3_nl - 1] | 1);
+    p3_big[1] = 1;
+    p3_big[RSA_MAX_BYTES + 1] = 1;
+    if (rsa_t_init_code(&p3_pk, p3_bigv, p3_ev) != std.encoding.rsa.RANGE)
+        return err(61, "超过 4096 位的模数应报 RANGE");
+    if (rsa_t_init_code(&p3_pk, p3_nv, p3_nbytes) != std.encoding.rsa.INVAL)
+        return err(62, "e == n 应被 init 拒绝");
+    p3_pk.init(p3_nv, p3_ev) catch e {
+        return err(63, "重新初始化有效公钥失败");
+    };
+    if (rsa_t_init_code(&p3_pk, p3_nzv, p3_ev) != std.encoding.rsa.INVAL)
+        return err(64, "n=0 复核应报 INVAL");
+    if (rsa_t_v15_code(&p3_pk, RSA_HASH_SHA256, p3_msg1, p3_sig) != std.encoding.rsa.INVAL)
+        return err(65, "init 失败后必须清除原公钥状态");
+}
+
+test "rsa：PSS 负例" {
+    char p4_m1[] = "rsa-std-verify-v1";
+    char p4_m2[] = "rsa-std-verify-v2";
+    u8 p4_nb[RSA_MAX_BYTES + 2] = { 0 };
+    u8 p4_eb[8] = { 0 };
+    u8 p4_sb[RSA_MAX_BYTES + 1] = { 0 };
+    u8 p4_zero_sig[RSA_MAX_BYTES] = { 0 };
+    RsaPub p4_pk = { 0 };
+    u8[:] p4_msg1 = (u8[:]){ (u8 *)p4_m1, 0 };
+    u8[:] p4_msg2 = (u8[:]){ (u8 *)p4_m2, 0 };
+    u8[:] p4_nv = (u8[:]){ p4_nb, 0 };
+    u8[:] p4_ev = (u8[:]){ p4_eb, 0 };
+    u8[:] p4_nbytes = (u8[:]){ p4_nb + 1, 0 };
+    u8[:] p4_sig = (u8[:]){ p4_sb, 0 };
+    u8[:] p4_trunc = (u8[:]){ p4_sb, 0 };
+    u8[:] p4_long = (u8[:]){ p4_sb, 0 };
+    u8[:] p4_szero = (u8[:]){ p4_zero_sig, 0 };
+    int p4_nl = 0;
+    int p4_el = 0;
+    int p4_sl = 0;
+
+    p4_msg1 = (u8[:]){ (u8 *)p4_m1, (int)sizeof p4_m1 - 1 };
+    p4_msg2 = (u8[:]){ (u8 *)p4_m2, (int)sizeof p4_m2 - 1 };
+    p4_nl = rsa_t_hex(p4_nb, RSA_MAX_BYTES + 2, rsa_t_n2048);
+    if (p4_nl != RSA_MAX_BYTES / 2 + 1)
+        return err(71, "2048 位模数夹具长度不对");
+    p4_el = rsa_t_hex(p4_eb, 8, rsa_t_e);
+    if (p4_el != 3)
+        return err(72, "指数夹具长度不对");
+    p4_nv = (u8[:]){ p4_nb, p4_nl };
+    p4_ev = (u8[:]){ p4_eb, p4_el };
+    p4_nbytes = (u8[:]){ p4_nb + 1, p4_nl - 1 };
+    p4_pk.init(p4_nv, p4_ev) catch e {
+        return err(73, "2048 位公钥初始化失败");
+    };
+    p4_sl = rsa_t_hex(p4_sb, RSA_MAX_BYTES, rsa_t_s2048_pss_256_32);
+    if (p4_sl != RSA_MAX_BYTES / 2)
+        return err(74, "2048 位 PSS SHA-256 签名夹具长度不对");
+    p4_sig = (u8[:]){ p4_sb, p4_sl };
+    p4_trunc = (u8[:]){ p4_sb, p4_sl - 1 };
+    p4_long = (u8[:]){ p4_sb, p4_sl + 1 };
+
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES, p4_msg2, p4_sig) != std.encoding.rsa.DIGEST)
+        return err(75, "PSS 篡改消息应报 DIGEST");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA384, RSA_SHA384_BYTES, p4_msg1, p4_sig) == 0)
+        return err(76, "PSS 错误哈希算法应被拒绝");
+    if (rsa_t_pss_code(&p4_pk, 99, RSA_SHA256_BYTES, p4_msg1, p4_sig) != std.encoding.rsa.UNSUPP)
+        return err(77, "PSS 未知哈希编号应报 UNSUPP");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES, p4_msg1, p4_trunc) != std.encoding.rsa.INVAL)
+        return err(78, "PSS 截断签名应报 INVAL");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES, p4_msg1, p4_long) != std.encoding.rsa.INVAL)
+        return err(79, "PSS 超长签名应报 INVAL");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES, p4_msg1, p4_nbytes) != std.encoding.rsa.RANGE)
+        return err(80, "PSS sig == n 应报 RANGE");
+
+    p4_szero = (u8[:]){ p4_zero_sig, RSA_MAX_BYTES / 2 };
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES, p4_msg1, p4_szero) != std.encoding.rsa.PADDING)
+        return err(81, "PSS s=0 应报 PADDING");
+    p4_zero_sig[RSA_MAX_BYTES / 2 - 1] = 1;
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES, p4_msg1, p4_szero) != std.encoding.rsa.PADDING)
+        return err(82, "PSS s=1 应报 PADDING");
+
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES / 2, p4_msg1, p4_sig) != std.encoding.rsa.PADDING)
+        return err(83, "PSS 错误 salt=16 应报 PADDING");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES - 1, p4_msg1, p4_sig) != std.encoding.rsa.PADDING)
+        return err(84, "PSS 错误 salt=31 应报 PADDING");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES + 1, p4_msg1, p4_sig) != std.encoding.rsa.PADDING)
+        return err(85, "PSS 错误 salt=33 应报 PADDING");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA512_BYTES, p4_msg1, p4_sig) != std.encoding.rsa.PADDING)
+        return err(86, "PSS 错误 salt=64 应报 PADDING");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, -1, p4_msg1, p4_sig) != std.encoding.rsa.INVAL)
+        return err(87, "PSS 负 salt 应报 INVAL");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_MAX_BYTES, p4_msg1, p4_sig) != std.encoding.rsa.RANGE)
+        return err(88, "PSS salt 超出 emLen 容量应报 RANGE");
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_MAX_BYTES + 1, p4_msg1, p4_sig) != std.encoding.rsa.RANGE)
+        return err(89, "PSS 过大 salt 应报 RANGE");
+
+    p4_sb[p4_sl - 1] = (u8)(p4_sb[p4_sl - 1] ^ 1);
+    if (rsa_t_pss_code(&p4_pk, RSA_HASH_SHA256, RSA_SHA256_BYTES, p4_msg1, p4_sig) == 0)
+        return err(90, "PSS 篡改签名应被拒绝");
+}
