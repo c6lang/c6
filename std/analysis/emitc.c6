@@ -154,7 +154,7 @@
  * 之前定义、整组 include 完再 #undef（配方与坑都写在 c6c/src/stdlex.c6 顶部）。
  * 本模块的顶层名（函数全带 em_ / emitc_ / cl_ 前缀，tag 全带 Em / Emit）与
  * c6c/src/** 的定义名实测**零撞名**，一个 alias 都不需要；需要的只有裸 tag 的
- * typedef（14 个）与 i64 / u64 / f64 的同型替身，全在那座桥上。
+ * typedef（15 个）与 i64 / u64 / f64 的同型替身，全在那座桥上。
  */
 #ifdef C6C_STD_C
 /* C 口径：module/import、Str / LXS 替身、i64 / u64 / f64 对齐、Em* / Emit* 那 14
@@ -200,6 +200,7 @@ enum EmitCLimits {
     /* 批次 15：GNU 区间 case `case lo ... hi:` 的发射约束。 */
     EMITC_CASE_MAX_SPAN = 256, /* 跨度上限：hi-lo+1 超过它就不展开，显式 TODO（防产出行数爆炸的 C） */
     EMITC_CASE_MAX = 128,      /* 单 switch 内为重叠检测而登记的 case 分支上限 */
+    EMITC_MAX_SPAWN = 128,     /* 线程跳板/参数块登记上限（每个 spawn/thread 语句一条） */
 };
 
 /* 模块符号表条目的种类；em_sym_find 的 kinds 是 (1 << 本枚举值) 的掩码 */
@@ -243,6 +244,20 @@ struct EmClosSig {
     int fallible;
 };
 
+/* spawn / thread 跳板登记：扫描期按 stmt 出现顺序收集，发射期据此发参数块与跳板。 */
+struct EmSpawn {
+    AstStmt *stmt;
+    AstExpr *call;           /* AE_CALL 节点 */
+    AstExpr *callee;         /* 被调函数的 AE_IDENT */
+    AstParam *params;        /* 函数形参表（空参已归一） */
+    AstType *ret;            /* 返回类型 */
+    AstUnit *unit;           /* spawn 语句所属 unit（跨 TU 取符号名用） */
+    int nargs;
+    int bad;                 /* 签名不支持 -> 发射时报未支持构造 */
+    int has_managed;         /* 有受管/shared 形参，实参块要 retain/release */
+    int scalar_ret;          /* 返回指针/整数，可经句柄 value() 带出 */
+};
+
 /* 运行时模式（--c99-runtime=shared|inline|none 的发射层位）：
  * - EMIT_RT_AUTO：CLI 自己解析成下面三种之一（emitc 内部按 shared 处理）；
  * - EMIT_RT_SHARED：生成 .c 里 `#include "c6rt.h"`，c6rt.h/c6rt.c 由 CLI 落盘；
@@ -282,7 +297,8 @@ struct EmitOpts {
 enum EmCleanKind {
     EM_CL_DEFER = 0,         /* defer / errdefer（body != 0） */
     EM_CL_VAR,               /* 块内声明的 `__attribute__((cleanup(fn)))` */
-    EM_CL_FOR_INIT           /* 同上，但挂在为这条 for 现搭的合成块里 */
+    EM_CL_FOR_INIT,          /* 同上，但挂在为这条 for 现搭的合成块里 */
+    EM_CL_THREAD             /* `thread h = spawn ...`：退出时 c6_th_release(h) */
 };
 
 /* defer/errdefer/cleanup 清理项：按源码顺序登记，退出时逆序展开。 */
@@ -553,6 +569,15 @@ struct EmitC {
      * 「this statement may fall through」（cleanup_attr.c 的红正是这条）。
      * 标号/分支汇合/循环出口这些「新入口」把它清回 0。 */
     int flow_dead;
+    /* 线程：spawn/thread 句柄按需运行时状态（扫描期定，两趟一致） */
+    AstType syn_thread;           /* 线程句柄占位类型 */
+    AstType syn_th_i32;           /* thread join()/done() 返回类型 */
+    AstType syn_th_i64;           /* thread value() 返回类型 */
+    int need_thread;
+    int cur_is_main;              /* 1=当前发射函数是用户 main */
+    int unemit_test;              /* 1=扫描未发射的 test 体（不采集跳板） */
+    EmSpawn sp[EMITC_MAX_SPAWN];
+    int n_sp;
 };
 
 /* 批次 9 用到的内部接口先声明（定义在文件后面的「批次 9」段里）：
@@ -592,6 +617,8 @@ static Str em_sym_cname(EmitC *self, int i);
 static void em_test_register(EmitC *self, AstDecl *d);
 static void em_test_func(EmitC *self, int n, AstDecl *d);
 static void em_ref_method_name(EmitC *self, Str sname, Str mname);
+static void em_spawn_defs(EmitC *self);
+static void em_main_join_emit(EmitC *self);
 
 /* ---- 小工具：视图比较 ---- */
 
@@ -909,6 +936,30 @@ static const char *em_err_alias(Str name)
     return 0;
 }
 
+/* 线程相关运行时入口名（源码里显式声明/调用 `__c6_th_join_all` 等）映射到
+ * 本发射器自己的 c6_th_ 与 c6_thread_ 系列 helper。与 em_err_alias 同样只列
+ * 显式名单，其它 `c6_`/`__c6_`/`__tcc_` 名仍加 c6u_ 前缀。 */
+static const char *em_th_alias(Str name)
+{
+    if (em_str_is(name, "__c6_th_join_all"))
+        return "c6_th_join_all";
+    if (em_str_is(name, "__c6_th_release"))
+        return "c6_th_release";
+    if (em_str_is(name, "__c6_thread_join"))
+        return "c6_thread_join";
+    if (em_str_is(name, "__c6_thread_done"))
+        return "c6_thread_done";
+    if (em_str_is(name, "__c6_thread_value"))
+        return "c6_thread_value";
+    if (em_str_is(name, "__tcc_th_start"))
+        return "c6_th_start";
+    if (em_str_is(name, "__tcc_th_spawn"))
+        return "c6_th_spawn";
+    if (em_str_is(name, "__tcc_sp_args"))
+        return "c6_th_args";
+    return 0;
+}
+
 static void em_ident(EmitC *self, Str name)
 {
     const char *al = 0;
@@ -920,6 +971,11 @@ static void em_ident(EmitC *self, Str name)
         return;
     }
     al = em_err_alias(name);
+    if (al) {
+        em_str(self, al);
+        return;
+    }
+    al = em_th_alias(name);
     if (al) {
         em_str(self, al);
         return;
@@ -2268,8 +2324,17 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
     if (e->kind == AE_CALL) {
         if (e->a && e->a->kind == AE_MEMBER) {
             AstType *rt = em_expr_type(self, e->a->a);
-            AstDecl *ifc = em_iface_of_type(self, rt);
+            AstDecl *ifc = 0;
 
+            if (rt == &self->syn_thread) {
+                if (em_str_is(e->a->name, "join")
+                    || em_str_is(e->a->name, "done"))
+                    return &self->syn_th_i32;
+                if (em_str_is(e->a->name, "value"))
+                    return &self->syn_th_i64;
+                return 0;
+            }
+            ifc = em_iface_of_type(self, rt);
             if (ifc) {
                 AstDecl *mb = em_iface_member_find(ifc, e->a->name);
                 return mb ? mb->type : 0;
@@ -3408,6 +3473,8 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
         em_vis_note(self, e->name);
         /* 批次 9：命中别的 unit 的顶层符号 -> 本 TU 要补声明 */
         em_scan_ref(self, e->name);
+        if (!self->unemit_test && em_th_alias(e->name))
+            self->need_thread = 1;
     }
     if (e->kind == AE_MEMBER)
         em_scan_qual_ref(self, e);
@@ -3445,6 +3512,167 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
     }
 }
 
+static int em_th_type_mgd(AstType *t)
+{
+    if (!t)
+        return 0;
+    if (t->kind == AT_MANAGED || t->kind == AT_SHARED
+        || t->kind == AT_WEAK || t->kind == AT_OWN)
+        return 1;
+    return 0;
+}
+
+static int em_th_ret_scalar(AstType *t)
+{
+    if (!t)
+        return 0;
+    if (t->kind == AT_PTR || t->kind == AT_INT || t->kind == AT_BOOL
+        || t->kind == AT_CHAR || t->kind == AT_ENUM)
+        return 1;
+    return 0;
+}
+
+/* 扫描期登记一条 spawn / thread 语句，解析被调函数签名并校验可搬迁性。
+ * 不支持的签名仍登记一条 bad 记录，发射期报 `未支持构造: AS_SPAWN/AS_THREAD`。 */
+static AstDecl *em_sp_find_fn(EmitC *self, Str name)
+{
+    AstDecl *d = 0;
+    AstUnit *u = 0;
+
+    if (!self || name.s.len <= 0)
+        return 0;
+    if (self->cur_unit) {
+        for (d = self->cur_unit->decls; d; d = d->next)
+            if (d->kind == AD_FUNC && em_str_eq(d->name, name))
+                return d;
+    }
+    if (self->opts.peers) {
+        AstUnit *best = 0;
+        int br = 99;
+
+        for (u = self->opts.peers->units; u; u = u->next) {
+            int r = 0;
+
+            if (u == self->cur_unit || !em_sym_visible(self, u))
+                continue;
+            r = em_sym_rank(self, u);
+            if (r < br) {
+                br = r;
+                best = u;
+            }
+        }
+        if (best)
+            for (d = best->decls; d; d = d->next)
+                if (d->kind == AD_FUNC && em_str_eq(d->name, name))
+                    return d;
+    }
+    return em_func_decl_of(self, name);
+}
+
+static void em_spawn_add(EmitC *self, AstStmt *s)
+{
+    AstExpr *call = 0;
+    AstExpr *ce = 0;
+    AstDecl *fd = 0;
+    AstParam *p = 0;
+    AstParam *params = 0;
+    AstType *ret = 0;
+    AstExpr *a = 0;
+    EmSpawn *sp = 0;
+    int nargs = 0;
+    int np = 0;
+    int bad = 0;
+    int mgd = 0;
+
+    if (!self || !s)
+        return;
+    if (self->unemit_test)
+        return;
+    self->need_thread = 1;
+    if (self->n_sp >= EMITC_MAX_SPAWN)
+        return;
+    sp = &self->sp[self->n_sp];
+    sp->stmt = s;
+    sp->call = 0;
+    sp->callee = 0;
+    sp->params = 0;
+    sp->ret = 0;
+    sp->unit = self->cur_unit;
+    sp->nargs = 0;
+    sp->bad = 1;
+    sp->has_managed = 0;
+    sp->scalar_ret = 0;
+    if (s->kind == AS_THREAD) {
+        bad = 0;
+        if (!s->decls || s->decls->name.s.len <= 0)
+            bad = 1;
+        if (s->expr && s->expr->kind == AE_UNARY
+            && em_str_is(s->expr->name, "spawn"))
+            call = s->expr->a;
+        else if (s->expr && s->expr->kind == AE_CALL)
+            call = s->expr;
+        else
+            bad = 1;
+    } else {
+        call = s->expr;
+        bad = 0;
+    }
+    if (call && call->kind == AE_CALL && call->a
+        && call->a->kind == AE_IDENT) {
+        ce = call->a;
+        fd = em_sp_find_fn(self, ce->name);
+        if (!fd) {
+            bad = 1;
+        } else {
+            if ((fd->flags & AST_DF_ASYNC)
+                || (fd->flags & AST_DF_FALLIBLE)
+                || (fd->type && (fd->type->flags & AST_TF_FALLIBLE)))
+                bad = 1;
+            ret = fd->type;
+            params = fd->params;
+            if (params && !params->next && params->type
+                && params->type->kind == AT_VOID
+                && params->name.s.len <= 0)
+                params = 0;
+        }
+    } else {
+        bad = 1;
+    }
+    if (params) {
+        for (p = params; p; p = p->next) {
+            if (em_str_is(p->name, "...")) {
+                bad = 1;
+                break;
+            }
+            if (!p->type || p->type->kind == AT_VOID
+                || p->type->kind == AT_ARRAY || p->type->kind == AT_FUNC
+                || p->type->kind == AT_CLOSURE) {
+                bad = 1;
+                break;
+            }
+            np++;
+            if (em_th_type_mgd(p->type))
+                mgd = 1;
+            em_scan_type(self, p->type);
+        }
+    }
+    if (ret)
+        em_scan_type(self, ret);
+    for (a = call ? call->args : 0; a; a = a->next)
+        nargs++;
+    if (nargs != np)
+        bad = 1;
+    sp->call = call;
+    sp->callee = ce;
+    sp->params = params;
+    sp->ret = ret;
+    sp->nargs = nargs;
+    sp->bad = bad;
+    sp->has_managed = mgd;
+    sp->scalar_ret = em_th_ret_scalar(ret);
+    self->n_sp++;
+}
+
 static void em_scan_stmt(EmitC *self, AstStmt *s)
 {
     AstDecl *d = 0;
@@ -3455,6 +3683,8 @@ static void em_scan_stmt(EmitC *self, AstStmt *s)
         self->need_err = 1;
     if (s->kind == AS_DEFER || s->kind == AS_ERRDEFER)
         self->need_err = 1;
+    if (s->kind == AS_SPAWN || s->kind == AS_THREAD)
+        em_spawn_add(self, s);
     em_scan_type(self, s->type);
     em_scan_expr(self, s->expr);
     em_scan_expr(self, s->expr2);
@@ -3495,7 +3725,12 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
         em_scan_stmt(self, d->body);
         em_bd_fn_add(self, d->body, lo, self->n_bd);
     } else {
+        int old_ut = self->unemit_test;
+
+        if (d->kind == AD_TEST && !self->opts.test_mode)
+            self->unemit_test = 1;
         em_scan_stmt(self, d->body);
+        self->unemit_test = old_ut;
     }
     em_scan_params(self, d->params);
     em_scan_fields(self, d->fields);
@@ -4321,6 +4556,15 @@ static void em_collect_stmt(EmitC *self, AstStmt *s)
             em_collect_decls_locals(self, s->decls);
             continue;
         }
+        if (s->kind == AS_THREAD) {
+            em_collect_expr(self, s->expr);
+            em_ps_none(self);
+            for (d = s->decls; d; d = d->next)
+                if (d->name.s.len > 0)
+                    em_sn_add(self, d->name, d->type);
+            em_collect_stmt(self, s->body);
+            continue;
+        }
         if (s->kind == AS_FOREACH || s->kind == AS_DESTRUCT) {
             em_collect_expr(self, s->expr);
             em_collect_expr(self, s->exprs);
@@ -4532,7 +4776,8 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     self->rt_mode = self->opts.runtime_mode;
     self->need_slice_rt = (self->n_slices > 0);
     if (self->rt_mode == EMIT_RT_AUTO) {
-        if (self->n_slices <= 0 && !self->need_err && !self->need_fstr)
+        if (self->n_slices <= 0 && !self->need_err && !self->need_fstr
+            && !self->need_thread)
             self->rt_mode = EMIT_RT_NONE;
         else
             self->rt_mode = self->opts.single_file ? EMIT_RT_INLINE : EMIT_RT_SHARED;
@@ -4540,7 +4785,8 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     self->rt_bounds = (self->rt_mode == EMIT_RT_SHARED || self->rt_mode == EMIT_RT_INLINE)
                       && !self->opts.no_bounds;
     self->need_slice_rt = self->rt_bounds && self->n_slices > 0;
-    self->need_runtime = (self->need_slice_rt || self->need_err || self->need_fstr)
+    self->need_runtime = (self->need_slice_rt || self->need_err || self->need_fstr
+                          || self->need_thread)
                          && (self->rt_mode == EMIT_RT_SHARED
                              || self->rt_mode == EMIT_RT_INLINE);
 }
@@ -8184,8 +8430,25 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         /* 接口方法调用 s.m(...)：降级为 s.vt->m(s.obj, ...) */
         if (cf && cf->kind == AE_MEMBER && cf->name.s.len > 0) {
             AstType *rt = em_expr_type(self, cf->a);
-            AstDecl *iface = em_iface_of_type(self, rt);
+            AstDecl *iface = 0;
 
+            if (rt == &self->syn_thread) {
+                if (em_str_is(cf->name, "join"))
+                    em_str(self, "c6_thread_join(");
+                else if (em_str_is(cf->name, "done"))
+                    em_str(self, "c6_thread_done(");
+                else if (em_str_is(cf->name, "value"))
+                    em_str(self, "c6_thread_value(");
+                else {
+                    em_todo(self, "thread handle method", e->line, e->col);
+                    em_str(self, " 0");
+                    return;
+                }
+                em_sub(self, cf->a, EP_POSTFIX);
+                em_ch(self, ')');
+                return;
+            }
+            iface = em_iface_of_type(self, rt);
             if (iface) {
                 AstDecl *mb = em_iface_member_find(iface, cf->name);
 
@@ -8865,6 +9128,36 @@ static void em_cleanup_call(EmitC *self, Str fn, Str var)
     em_str(self, ");\n");
 }
 
+/* 执行一个清理项：defer/cleanup 走原逻辑，thread 句柄退出时归还它的引用。 */
+static void em_cleanup_emit_entry(EmitC *self, int i, int fold_err)
+{
+    EmClean *c = 0;
+
+    if (!self || i < 0 || i >= self->n_cl)
+        return;
+    c = &self->cl[i];
+    if (c->kind == EM_CL_THREAD) {
+        em_indent(self);
+        em_str(self, "c6_th_release(");
+        em_ident(self, c->var);
+        em_str(self, ");\n");
+        return;
+    }
+    if (c->body)
+        em_emit_cleanup_body(self, c->body, fold_err);
+    else
+        em_cleanup_call(self, c->fn, c->var);
+}
+
+/* 主线程返回/落出末尾前等所有它启动的线程收完；其它函数 no-op。 */
+static void em_main_join_emit(EmitC *self)
+{
+    if (!self || !self->cur_is_main || !self->need_thread)
+        return;
+    em_indent(self);
+    em_str(self, "c6_th_join_all();\n");
+}
+
 /* 展开 [0, from) 中 scope >= min_scope 的清理项（逆序）。
  * include_err=1 时包含 errdefer；fold_err 是清理体里 iserr() 的折叠值。
  * skip_forinit=1 用于 break/continue：for 的 init 声明属于 for 自己的作用域，
@@ -8891,10 +9184,7 @@ static void em_run_cleanups_range(EmitC *self, int from, int min_scope,
             continue;
         if (skip_forinit && self->cl[i].kind == EM_CL_FOR_INIT)
             continue;
-        if (self->cl[i].body)
-            em_emit_cleanup_body(self, self->cl[i].body, fold_err);
-        else
-            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+        em_cleanup_emit_entry(self, i, fold_err);
     }
     self->flow_dead = dead_keep;
 }
@@ -8936,10 +9226,7 @@ static void em_run_cleanups_break(EmitC *self)
             continue;
         if (self->cl[i].kind == EM_CL_FOR_INIT)
             continue;
-        if (self->cl[i].body)
-            em_emit_cleanup_body(self, self->cl[i].body, 0);
-        else
-            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+        em_cleanup_emit_entry(self, i, 0);
     }
     self->flow_dead = dead_keep;
 }
@@ -8957,10 +9244,7 @@ static void em_run_cleanups_goto(EmitC *self, int target_depth)
             continue;
         if (self->sc_depth[self->cl[i].scope] <= target_depth)
             continue;
-        if (self->cl[i].body)
-            em_emit_cleanup_body(self, self->cl[i].body, 0);
-        else
-            em_cleanup_call(self, self->cl[i].fn, self->cl[i].var);
+        em_cleanup_emit_entry(self, i, 0);
     }
     self->flow_dead = dead_keep;
 }
@@ -9786,6 +10070,8 @@ static void em_func_block_braces(EmitC *self, AstStmt *blk, AstParam *params)
         }
     }
     em_pop_scope(self);
+    if (!self->flow_dead)
+        em_main_join_emit(self);
     self->indent--;
     self->pfx_name = pfx_keep;
     self->pfx_tag = pfx_keep;
@@ -9861,8 +10147,10 @@ static void em_test_func(EmitC *self, int n, AstDecl *d)
     int old_loop = self->n_loop;
     int old_brk = self->n_brk;
     int old_try = self->n_try;
+    int old_main = self->cur_is_main;
 
     vt.kind = AT_VOID;
+    self->cur_is_main = 0;
     em_decl_marker(self, d);
     em_str(self, "void c6test_");
     em_i64(self, n);
@@ -9894,6 +10182,7 @@ static void em_test_func(EmitC *self, int n, AstDecl *d)
     self->n_loop = old_loop;
     self->n_brk = old_brk;
     self->n_try = old_try;
+    self->cur_is_main = old_main;
 }
 
 /* 合成 runner：用户 main 已在 em_top_decl 里被跳过，这里发真正的入口 */
@@ -10009,6 +10298,10 @@ static void em_test_runner(EmitC *self)
             em_str(self, "}\n");
         }
     }
+    if (self->need_thread) {
+        em_indent(self);
+        em_str(self, "c6_th_join_all();\n");
+    }
     em_ch(self, '\n');
     em_indent(self);
     em_str(self, "printf(\"%d test(s), %d failure(s)\\n\", (int)c6_nrun, (int)c6_acc);\n");
@@ -10035,7 +10328,10 @@ static void em_top_decl(EmitC *self, AstDecl *d)
             AstType *old_ret = self->cur_ret;
             int old_fall = self->cur_fallible;
             AstStmt *old_body = self->cur_body;
+            int old_main = self->cur_is_main;
 
+            self->cur_is_main = (!self->opts.test_mode
+                                 && em_str_is(d->name, "main")) ? 1 : 0;
             self->cur_ret = d->type;
             self->cur_fallible = ((d->flags & AST_DF_FALLIBLE) != 0)
                 || (d->type && (d->type->flags & AST_TF_FALLIBLE) != 0);
@@ -10054,6 +10350,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
             self->cur_ret = old_ret;
             self->cur_fallible = old_fall;
             self->cur_body = old_body;
+            self->cur_is_main = old_main;
         } else {
             em_str(self, ";\n");
         }
@@ -10604,6 +10901,7 @@ static void em_return_stmt(EmitC *self, AstStmt *s)
         em_err_set_call(self, e);
         em_str(self, ";\n");
         em_run_cleanups_all(self, 1, 1);
+        em_main_join_emit(self);
         em_return_sentinel(self);
         return;
     }
@@ -10617,11 +10915,12 @@ static void em_return_stmt(EmitC *self, AstStmt *s)
             em_str(self, ";\n");
         }
         em_run_cleanups_all(self, 0, 0);
+        em_main_join_emit(self);
         em_indent(self);
         em_str(self, "return;\n");
         return;
     }
-    if (self->n_cl > 0) {
+    if (self->n_cl > 0 || (self->cur_is_main && self->need_thread)) {
         int tid = self->seq++;
 
         em_indent(self);
@@ -10631,7 +10930,9 @@ static void em_return_stmt(EmitC *self, AstStmt *s)
         em_str(self, " = ");
         em_return_value(self, self->cur_ret, e);
         em_str(self, ";\n");
-        em_run_cleanups_all(self, 0, 0);
+        if (self->n_cl > 0)
+            em_run_cleanups_all(self, 0, 0);
+        em_main_join_emit(self);
         em_indent(self);
         em_str(self, "return c6_ret");
         em_i64(self, tid);
@@ -11409,6 +11710,176 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
     }
 }
 
+static int em_spawn_find(EmitC *self, AstStmt *s)
+{
+    int i = 0;
+
+    if (!self || !s)
+        return -1;
+    for (i = 0; i < self->n_sp; i++)
+        if (self->sp[i].stmt == s)
+            return i;
+    return -1;
+}
+
+/* 受管/shared 实参：堆上分配参数块、逐字段赋值、对受管字段 retain。 */
+static void em_spawn_pack_args(EmitC *self, int idx, AstExpr *args,
+                               AstParam *params)
+{
+    AstExpr *a = 0;
+    AstParam *p = 0;
+    int k = 0;
+
+    em_indent(self);
+    em_str(self, "struct c6_sp_blk_");
+    em_i64(self, idx);
+    em_str(self, " *c6_spb");
+    em_i64(self, idx);
+    em_str(self, " = (struct c6_sp_blk_");
+    em_i64(self, idx);
+    em_str(self, " *)c6_th_args(sizeof(struct c6_sp_blk_");
+    em_i64(self, idx);
+    em_str(self, "));\n");
+    for (a = args, p = params, k = 0; a && p; a = a->next, p = p->next, k++) {
+        em_indent(self);
+        em_str(self, "c6_spb");
+        em_i64(self, idx);
+        em_str(self, "->c6_a");
+        em_i64(self, k);
+        em_str(self, " = ");
+        em_call_arg(self, a, p);
+        em_str(self, ";\n");
+    }
+    for (p = params, k = 0; p; p = p->next, k++) {
+        if (!em_th_type_mgd(p->type))
+            continue;
+        em_indent(self);
+        em_str(self, "c6_gc_retain((void *)c6_spb");
+        em_i64(self, idx);
+        em_str(self, "->c6_a");
+        em_i64(self, k);
+        em_str(self, ");\n");
+    }
+}
+
+static void em_spawn_stmt(EmitC *self, AstStmt *s, int is_direct)
+{
+    int si = 0;
+    EmSpawn *sp = 0;
+    AstExpr *call = 0;
+    AstExpr *a = 0;
+    AstDecl *d = 0;
+    AstParam *params = 0;
+    EmClean *c = 0;
+    int nargs = 0;
+
+    if (!self || !s)
+        return;
+    si = em_spawn_find(self, s);
+    if (si < 0 || self->sp[si].bad || !self->sp[si].call) {
+        em_indent(self);
+        em_todo(self, s->kind == AS_THREAD ? "AS_THREAD" : "AS_SPAWN",
+                s->line, s->col);
+        em_str(self, ";\n");
+        return;
+    }
+    sp = &self->sp[si];
+    call = sp->call;
+    params = sp->params;
+    nargs = sp->nargs;
+    if (s->kind == AS_THREAD) {
+        d = s->decls;
+        if (!d || d->name.s.len <= 0 || !self->in_function
+            || !is_direct || self->n_cl >= EMITC_MAX_CLEANUPS) {
+            em_indent(self);
+            em_todo(self, "AS_THREAD (needs block scope)", s->line, s->col);
+            em_str(self, ";\n");
+            return;
+        }
+    }
+    for (a = call->args; a; a = a->next)
+        em_hoist_expr(self, a);
+    if (s->kind == AS_SPAWN) {
+        if (nargs == 0) {
+            em_indent(self);
+            em_str(self, "c6_th_start(&c6_sp_");
+            em_i64(self, si);
+            em_str(self, ", 0);\n");
+            return;
+        }
+        if (!sp->has_managed) {
+            em_indent(self);
+            em_str(self, "c6_th_start_copy(&c6_sp_");
+            em_i64(self, si);
+            em_str(self, ", &((struct c6_sp_blk_");
+            em_i64(self, si);
+            em_str(self, "){ ");
+            em_args_typed(self, call->args, params);
+            em_str(self, " }), sizeof(struct c6_sp_blk_");
+            em_i64(self, si);
+            em_str(self, "));\n");
+            return;
+        }
+        em_indent(self);
+        em_str(self, "{\n");
+        self->indent++;
+        em_spawn_pack_args(self, si, call->args, params);
+        em_indent(self);
+        em_str(self, "c6_th_start(&c6_sp_");
+        em_i64(self, si);
+        em_str(self, ", c6_spb");
+        em_i64(self, si);
+        em_str(self, ");\n");
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+        return;
+    }
+    em_indent(self);
+    em_str(self, "void *");
+    em_ident(self, d->name);
+    if (nargs == 0) {
+        em_str(self, " = c6_th_spawn(&c6_sp_");
+        em_i64(self, si);
+        em_str(self, ", 0);\n");
+    } else if (!sp->has_managed) {
+        em_str(self, " = c6_th_spawn_copy(&c6_sp_");
+        em_i64(self, si);
+        em_str(self, ", &((struct c6_sp_blk_");
+        em_i64(self, si);
+        em_str(self, "){ ");
+        em_args_typed(self, call->args, params);
+        em_str(self, " }), sizeof(struct c6_sp_blk_");
+        em_i64(self, si);
+        em_str(self, "));\n");
+    } else {
+        em_str(self, " = 0;\n");
+        em_indent(self);
+        em_str(self, "{\n");
+        self->indent++;
+        em_spawn_pack_args(self, si, call->args, params);
+        em_indent(self);
+        em_ident(self, d->name);
+        em_str(self, " = c6_th_spawn(&c6_sp_");
+        em_i64(self, si);
+        em_str(self, ", c6_spb");
+        em_i64(self, si);
+        em_str(self, ");\n");
+        self->indent--;
+        em_indent(self);
+        em_str(self, "}\n");
+    }
+    em_name_add(self, d->name, &self->syn_thread);
+    c = &self->cl[self->n_cl];
+    c->body = 0;
+    c->is_err = 0;
+    c->scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+    c->kind = EM_CL_THREAD;
+    c->fn = em_empty();
+    c->var = d->name;
+    self->n_cl++;
+}
+
 static void em_stmt_core(EmitC *self, AstStmt *s)
 {
     AstStmt *b = 0;
@@ -11895,9 +12366,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_str(self, ";\n");
         return;
     case AS_SPAWN:
-        em_indent(self);
-        em_todo(self, "AS_SPAWN", s->line, s->col);
-        em_str(self, ";\n");
+        em_spawn_stmt(self, s, is_direct);
         return;
     case AS_TASK:
         em_indent(self);
@@ -11905,9 +12374,7 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
         em_str(self, ";\n");
         return;
     case AS_THREAD:
-        em_indent(self);
-        em_todo(self, "AS_THREAD", s->line, s->col);
-        em_str(self, ";\n");
+        em_spawn_stmt(self, s, is_direct);
         return;
     case AS_DESTRUCT:
         em_destruct_stmt(self, s);
@@ -12223,6 +12690,128 @@ static void em_rt_fstr_impl(EmitC *self, int inl)
     em_str(self, "    c6_fmt_put(c6_fmt_cur(), tmp, strlen(tmp));\n}\n");
 }
 
+static void em_rt_thread_impl(EmitC *self, int inl)
+{
+    em_str(self, "struct c6_th_rec {\n");
+    em_str(self, "    struct c6_th_rec *next;\n");
+    em_str(self, "    pthread_t tid;\n");
+    em_str(self, "    volatile int state;\n");
+    em_str(self, "    volatile int done;\n");
+    em_str(self, "    volatile int refs;\n");
+    em_str(self, "    void *ret;\n");
+    em_str(self, "};\n");
+    em_str(self, "struct c6_th_start_info {\n");
+    em_str(self, "    void *(*fn)(void *);\n");
+    em_str(self, "    void *arg;\n");
+    em_str(self, "    struct c6_th_rec *rec;\n");
+    em_str(self, "};\n");
+    em_str(self, "static __thread struct c6_th_rec *c6_th_children;\n");
+    em_rt_int(self, inl);
+    em_str(self, "void c6_th_rec_unref(struct c6_th_rec *r)\n{\n");
+    em_str(self, "    if (!r) return;\n");
+    em_str(self, "    if (r->refs > 0) r->refs--;\n");
+    em_str(self, "    if (r->refs == 0) {\n");
+    em_str(self, "        if (!r->state) pthread_join(r->tid, (void **)0);\n");
+    em_str(self, "        free(r);\n");
+    em_str(self, "    }\n}\n");
+    em_str(self, "/* [rt-alias:th] */\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_th_release(void *h)\n{\n");
+    em_str(self, "    c6_th_rec_unref((struct c6_th_rec *)h);\n}\n");
+    em_str(self, "/* [rt-alias:th] */\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void c6_th_join_all(void)\n{\n");
+    em_str(self, "    struct c6_th_rec *r = 0;\n\n");
+    em_str(self, "    while (c6_th_children) {\n");
+    em_str(self, "        r = c6_th_children;\n");
+    em_str(self, "        c6_th_children = r->next;\n");
+    em_str(self, "        r->next = 0;\n");
+    em_str(self, "        if (!r->state) {\n");
+    em_str(self, "            pthread_join(r->tid, (void **)0);\n");
+    em_str(self, "            r->state = 1;\n");
+    em_str(self, "        }\n");
+    em_str(self, "        c6_th_rec_unref(r);\n");
+    em_str(self, "    }\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "void *c6_th_tramp(void *p)\n{\n");
+    em_str(self, "    struct c6_th_start_info st;\n");
+    em_str(self, "    void *ret = 0;\n\n");
+    em_str(self, "    st = *(struct c6_th_start_info *)p;\n");
+    em_str(self, "    free(p);\n");
+    em_str(self, "    if (st.fn) ret = st.fn(st.arg);\n");
+    em_str(self, "    free(st.arg);\n");
+    em_str(self, "    c6_th_join_all();\n");
+    em_str(self, "    st.rec->ret = ret;\n");
+    em_str(self, "    st.rec->done = 1;\n");
+    em_str(self, "    return ret;\n}\n");
+    em_rt_int(self, inl);
+    em_str(self, "struct c6_th_rec *c6_th_spawn_raw(void *(*fn)(void *), void *arg)\n{\n");
+    em_str(self, "    struct c6_th_rec *r = 0;\n");
+    em_str(self, "    struct c6_th_start_info *st = 0;\n\n");
+    em_str(self, "    r = (struct c6_th_rec *)calloc(1, sizeof *r);\n");
+    em_str(self, "    st = (struct c6_th_start_info *)calloc(1, sizeof *st);\n");
+    em_str(self, "    if (!r || !st) {\n");
+    em_str(self, "        free(st);\n        free(r);\n        free(arg);\n        abort();\n    }\n");
+    em_str(self, "    r->refs = 2;\n");
+    em_str(self, "    st->fn = fn;\n");
+    em_str(self, "    st->arg = arg;\n");
+    em_str(self, "    st->rec = r;\n");
+    em_str(self, "    if (pthread_create(&r->tid, (const pthread_attr_t *)0,\n");
+    em_str(self, "                       c6_th_tramp, st) != 0) {\n");
+    em_str(self, "        free(st);\n        free(arg);\n        free(r);\n        return 0;\n    }\n");
+    em_str(self, "    r->next = c6_th_children;\n");
+    em_str(self, "    c6_th_children = r;\n");
+    em_str(self, "    return r;\n}\n");
+    em_str(self, "/* [rt-alias:th] */\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void *c6_th_args(size_t size)\n{\n");
+    em_str(self, "    void *p = calloc(1, size ? size : 1);\n");
+    em_str(self, "    if (!p) abort();\n");
+    em_str(self, "    return p;\n}\n");
+    em_str(self, "/* [rt-alias:th] */\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void *c6_th_spawn(void *(*fn)(void *), void *arg)\n{\n");
+    em_str(self, "    return c6_th_spawn_raw(fn, arg);\n}\n");
+    em_str(self, "/* [rt-alias:th] */\n");
+    em_rt_pub(self, inl);
+    em_str(self, "int c6_th_start(void *(*fn)(void *), void *arg)\n{\n");
+    em_str(self, "    struct c6_th_rec *r = c6_th_spawn_raw(fn, arg);\n\n");
+    em_str(self, "    if (!r) return -1;\n");
+    em_str(self, "    c6_th_rec_unref(r);\n");
+    em_str(self, "    return 0;\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "void *c6_th_spawn_copy(void *(*fn)(void *), const void *src, size_t size)\n{\n");
+    em_str(self, "    void *arg = c6_th_args(size);\n\n");
+    em_str(self, "    if (size > 0 && src) memcpy(arg, src, size);\n");
+    em_str(self, "    return c6_th_spawn(fn, arg);\n}\n");
+    em_rt_pub(self, inl);
+    em_str(self, "int c6_th_start_copy(void *(*fn)(void *), const void *src, size_t size)\n{\n");
+    em_str(self, "    void *arg = c6_th_args(size);\n\n");
+    em_str(self, "    if (size > 0 && src) memcpy(arg, src, size);\n");
+    em_str(self, "    return c6_th_start(fn, arg);\n}\n");
+    em_str(self, "/* [rt-alias:th] */\n");
+    em_rt_pub(self, inl);
+    em_str(self, "int c6_thread_join(void *h)\n{\n");
+    em_str(self, "    struct c6_th_rec *r = (struct c6_th_rec *)h;\n\n");
+    em_str(self, "    if (!r) return -1;\n");
+    em_str(self, "    if (pthread_equal(r->tid, pthread_self())) return -1;\n");
+    em_str(self, "    if (!r->state) {\n");
+    em_str(self, "        if (pthread_join(r->tid, (void **)0) != 0) return -1;\n");
+    em_str(self, "        r->state = 1;\n");
+    em_str(self, "    }\n");
+    em_str(self, "    return 0;\n}\n");
+    em_str(self, "/* [rt-alias:th] */\n");
+    em_rt_pub(self, inl);
+    em_str(self, "int c6_thread_done(void *h)\n{\n");
+    em_str(self, "    struct c6_th_rec *r = (struct c6_th_rec *)h;\n");
+    em_str(self, "    return r ? r->done : 0;\n}\n");
+    em_str(self, "/* [rt-alias:th] */\n");
+    em_rt_pub(self, inl);
+    em_str(self, "long long c6_thread_value(void *h)\n{\n");
+    em_str(self, "    struct c6_th_rec *r = (struct c6_th_rec *)h;\n");
+    em_str(self, "    return r ? (long long)(intptr_t)r->ret : 0;\n}\n");
+}
+
 static void em_runtime_inline(EmitC *self)
 {
     int any = 0;
@@ -12231,6 +12820,8 @@ static void em_runtime_inline(EmitC *self)
     em_str(self, "#include <stdlib.h>\n");
     em_str(self, "#include <string.h>\n");
     em_str(self, "#include <stdint.h>\n");
+    if (self->need_thread)
+        em_str(self, "#include <pthread.h>\n");
     em_str(self, "/* c6 runtime (inline) */\n");
     if (self->need_slice_rt) {
         em_rt_slice_impl(self, 1);
@@ -12244,6 +12835,10 @@ static void em_runtime_inline(EmitC *self)
         em_rt_fstr_impl(self, 1);
         any = 1;
     }
+    if (self->need_thread) {
+        em_rt_thread_impl(self, 1);
+        any = 1;
+    }
     if (any)
         em_ch(self, '\n');
 }
@@ -12254,8 +12849,9 @@ static void em_rt_header(EmitC *self)
     int sl = self->need_slice_rt;
     int er = self->need_err;
     int fs = self->need_fstr;
+    int th = self->need_thread;
 
-    if (!sl && !er && !fs)
+    if (!sl && !er && !fs && !th)
         sl = 1;
     em_str(self, "/* c6rt.h -- c6 shared runtime (generated) */\n");
     em_str(self, "#ifndef C6RT_H\n#define C6RT_H\n");
@@ -12291,6 +12887,19 @@ static void em_rt_header(EmitC *self)
         em_str(self, "void c6_fmt_ptr(const void *p, const char *spec);\n");
         em_str(self, "void c6_fmt_dbl(double v, const char *spec);\n\n");
     }
+    if (th) {
+        em_str(self, "/* [rt-alias:th] */\n");
+        em_str(self, "void *c6_th_args(size_t size);\n");
+        em_str(self, "void *c6_th_spawn(void *(*fn)(void *), void *arg);\n");
+        em_str(self, "int c6_th_start(void *(*fn)(void *), void *arg);\n");
+        em_str(self, "void *c6_th_spawn_copy(void *(*fn)(void *), const void *src, size_t size);\n");
+        em_str(self, "int c6_th_start_copy(void *(*fn)(void *), const void *src, size_t size);\n");
+        em_str(self, "void c6_th_release(void *h);\n");
+        em_str(self, "int c6_thread_join(void *h);\n");
+        em_str(self, "int c6_thread_done(void *h);\n");
+        em_str(self, "long long c6_thread_value(void *h);\n");
+        em_str(self, "void c6_th_join_all(void);\n\n");
+    }
     em_str(self, "#endif /* C6RT_H */\n");
 }
 
@@ -12300,21 +12909,27 @@ static void em_rt_source(EmitC *self)
     int sl = self->need_slice_rt;
     int er = self->need_err;
     int fs = self->need_fstr;
+    int th = self->need_thread;
 
-    if (!sl && !er && !fs)
+    if (!sl && !er && !fs && !th)
         sl = 1;
     em_str(self, "/* c6rt.c -- c6 shared runtime (generated) */\n");
     em_str(self, "#include \"c6rt.h\"\n");
     em_str(self, "#include <stdio.h>\n");
     em_str(self, "#include <stdlib.h>\n");
     em_str(self, "#include <string.h>\n");
-    em_str(self, "#include <stdint.h>\n\n");
+    em_str(self, "#include <stdint.h>\n");
+    if (th)
+        em_str(self, "#include <pthread.h>\n");
+    em_str(self, "\n");
     if (sl)
         em_rt_slice_impl(self, 0);
     if (er)
         em_rt_err_impl(self, 0);
     if (fs)
         em_rt_fstr_impl(self, 0);
+    if (th)
+        em_rt_thread_impl(self, 0);
 }
 
 /* ---- 接口 vtable / 闭包 env、thunk 的类型与函数定义 ---- */
@@ -13136,6 +13751,99 @@ static void em_clos_funcs(EmitC *self)
         em_ch(self, '\n');
 }
 
+static void em_spawn_defs(EmitC *self)
+{
+    int i = 0;
+
+    if (!self || self->n_sp <= 0)
+        return;
+    for (i = 0; i < self->n_sp; i++) {
+        EmSpawn *sp = 0;
+        AstParam *p = 0;
+        AstExpr *a = 0;
+        AstUnit *old_unit = 0;
+        AstUnit *old_ctx = 0;
+        int k = 0;
+
+        sp = &self->sp[i];
+        if (!sp || sp->bad || !sp->call || !sp->callee)
+            continue;
+        old_unit = self->cur_unit;
+        old_ctx = self->ctx_unit;
+        self->cur_unit = sp->unit;
+        self->ctx_unit = 0;
+        if (sp->nargs > 0) {
+            em_str(self, "struct c6_sp_blk_");
+            em_i64(self, i);
+            em_str(self, " {\n");
+            self->indent++;
+            for (p = sp->params, k = 0; p && k < sp->nargs;
+                 p = p->next, k++) {
+                em_indent(self);
+                em_type_decl(self, p->type, em_empty());
+                if (self->last != '*')
+                    em_ch(self, ' ');
+                em_str(self, "c6_a");
+                em_i64(self, k);
+                em_str(self, ";\n");
+            }
+            self->indent--;
+            em_str(self, "};\n");
+        }
+        em_str(self, "static void *c6_sp_");
+        em_i64(self, i);
+        em_str(self, "(void *c6_arg)\n{\n");
+        self->indent++;
+        em_indent(self);
+        em_str(self, "(void)c6_arg;\n");
+        if (sp->nargs > 0) {
+            em_indent(self);
+            em_str(self, "struct c6_sp_blk_");
+            em_i64(self, i);
+            em_str(self, " *c6_b = (struct c6_sp_blk_");
+            em_i64(self, i);
+            em_str(self, " *)c6_arg;\n");
+        }
+        em_indent(self);
+        if (sp->scalar_ret)
+            em_str(self, "long long c6_r = (long long)(intptr_t)(");
+        else
+            em_str(self, "(void)");
+        em_ref_sym(self, sp->callee->name, 1 << EM_SYM_FUNC);
+        em_ch(self, '(');
+        for (a = sp->call->args, p = sp->params, k = 0; a;
+             a = a->next, p = p ? p->next : 0, k++) {
+            if (k > 0)
+                em_str(self, ", ");
+            em_str(self, "c6_b->c6_a");
+            em_i64(self, k);
+        }
+        if (sp->scalar_ret)
+            em_str(self, "));\n");
+        else
+            em_str(self, ");\n");
+        for (p = sp->params, k = 0; p; p = p->next, k++) {
+            if (!em_th_type_mgd(p->type))
+                continue;
+            em_indent(self);
+            em_str(self, "c6_gc_release((void *)");
+            if (sp->nargs > 0)
+                em_str(self, "c6_b->c6_a");
+            em_i64(self, k);
+            em_str(self, ");\n");
+        }
+        em_indent(self);
+        if (sp->scalar_ret)
+            em_str(self, "return (void *)(intptr_t)c6_r;\n");
+        else
+            em_str(self, "return 0;\n");
+        self->indent--;
+        em_str(self, "}\n\n");
+        self->cur_unit = old_unit;
+        self->ctx_unit = old_ctx;
+    }
+}
+
 static void em_preamble(EmitC *self)
 {
     em_str(self, "/* generated by std.analysis.emitc (readable C99) */\n");
@@ -13563,6 +14271,7 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     em_import_protos(self);
     em_iface_funcs(self);
     em_clos_funcs(self);
+    em_spawn_defs(self);
     em_unit_body(self, u, 0, 0);
     em_test_runner(self);
 }
@@ -13622,6 +14331,7 @@ static void em_program_all(EmitC *self, AstProgram *p)
     em_protos_program(self, p);
     em_iface_funcs(self);
     em_clos_funcs(self);
+    em_spawn_defs(self);
     for (u = p->units; u; u = u->next) {
         if (!first)
             em_ch(self, '\n');
@@ -13648,6 +14358,10 @@ static void em_pass_reset_extra(EmitC *x)
     x->need_err = 0;
     x->need_fstr = 0;
     x->need_bf16 = 0;
+    x->need_thread = 0;
+    x->n_sp = 0;
+    x->cur_is_main = 0;
+    x->unemit_test = 0;
     x->n_vis = 0;
     x->in_ice = 0;
     x->n_cl = 0;
@@ -13746,6 +14460,17 @@ void emitc_open(EmitC *self, char *buf, int cap, EmitOpts opts)
     self->syn_bf16_float.flags = 0;
     self->syn_bf16_float.size = 4;
     self->syn_bf16_float.bits = 32;
+    self->syn_thread.kind = AT_PTR;
+    self->syn_thread.flags = 0;
+    self->syn_thread.size = 8;
+    self->syn_th_i32.kind = AT_INT;
+    self->syn_th_i32.flags = 0;
+    self->syn_th_i32.size = 4;
+    self->syn_th_i32.bits = 32;
+    self->syn_th_i64.kind = AT_INT;
+    self->syn_th_i64.flags = 0;
+    self->syn_th_i64.size = 8;
+    self->syn_th_i64.bits = 64;
     self->opts = opts;
     if (self->opts.indent_width <= 0)
         self->opts.indent_width = 4;
@@ -13804,6 +14529,8 @@ int emitc_unit(EmitC *self, AstUnit *u)
     self->need_slice_rt = m.need_slice_rt;
     self->need_err = m.need_err;
     self->need_fstr = m.need_fstr;
+    self->need_thread = m.need_thread;
+    self->n_sp = m.n_sp;
     self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
@@ -13855,6 +14582,8 @@ int emitc_unit(EmitC *self, AstUnit *u)
     self->need_slice_rt = w.need_slice_rt;
     self->need_err = w.need_err;
     self->need_fstr = w.need_fstr;
+    self->need_thread = w.need_thread;
+    self->n_sp = w.n_sp;
     return n;
 }
 
@@ -13900,6 +14629,8 @@ int emitc_program(EmitC *self, AstProgram *p)
     self->need_slice_rt = m.need_slice_rt;
     self->need_err = m.need_err;
     self->need_fstr = m.need_fstr;
+    self->need_thread = m.need_thread;
+    self->n_sp = m.n_sp;
     self->n_slices = m.n_slices;
     if (!self->buf) {
         self->len += m.len;
@@ -13953,6 +14684,8 @@ int emitc_program(EmitC *self, AstProgram *p)
     self->need_slice_rt = w.need_slice_rt;
     self->need_err = w.need_err;
     self->need_fstr = w.need_fstr;
+    self->need_thread = w.need_thread;
+    self->n_sp = w.n_sp;
     return n;
 }
 
@@ -13987,7 +14720,7 @@ int emitc_runtime_needed(EmitC *self)
     return self->need_runtime && self->rt_mode == EMIT_RT_SHARED;
 }
 
-/* runtime helper 分组位掩码：1=slice、2=err、4=fstr（供 CLI 写共享 runtime）。 */
+/* runtime helper 分组位掩码：1=slice、2=err、4=fstr、8=thread（供 CLI 写共享 runtime）。 */
 int emitc_runtime_flags(EmitC *self)
 {
     int f = 0;
@@ -14000,6 +14733,8 @@ int emitc_runtime_flags(EmitC *self)
         f |= 2;
     if (self->need_fstr)
         f |= 4;
+    if (self->need_thread)
+        f |= 8;
     return f;
 }
 

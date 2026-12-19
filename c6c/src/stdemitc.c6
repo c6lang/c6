@@ -35,15 +35,16 @@ typedef double StdEmF64;
  * emitc.c6 从头到尾大量 `EmitC *self`、`EmitOpts opts`、`EmClean *c` 都靠这些名字。
  * 先 typedef 再定义结构体是标准 C，两套口径的字段布局与顺序一模一样（本批不许动
  * 任何字段顺序，产物体逐字节不变这条红线依赖它）。
- * 七个 struct tag 按源码出现序（EmitOpts 必须排在 EmitC 之前定义，因为 EmitC 里是
- * **按值**嵌的 EmitOpts）；七个 enum tag 只为「名字即类型名」这一条补齐，emitc.c6
- * 内部没有把它们当类型用。 */
+ * 八个 struct tag 按源码出现序（EmitOpts 必须排在 EmitC 之前定义，因为 EmitC 里是
+ * **按值**嵌的 EmitOpts；EmSpawn 同类）；七个 enum tag 只为「名字即类型名」这一条补齐，
+ * emitc.c6 内部没有把它们当类型用。 */
 typedef struct EmitOpts EmitOpts;
 typedef struct EmClean EmClean;
 typedef struct EmVis EmVis;
 typedef struct EmClosCap EmClosCap;
 typedef struct EmClosLit EmClosLit;
 typedef struct EmClosSig EmClosSig;
+typedef struct EmSpawn EmSpawn;
 typedef struct EmitC EmitC;
 typedef enum EmitCLimits EmitCLimits;
 typedef enum EmSymKind EmSymKind;
@@ -1167,6 +1168,7 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_thread = (flags & 8) ? 1 : 0;
     n = emitc_runtime_header(&e);
     if (n <= 0 || std_em_write(hp, buf, n) != 0)
         return -1;
@@ -1175,6 +1177,7 @@ static int std_em_write_runtime(const char *root, int flags)
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_thread = (flags & 8) ? 1 : 0;
     n = emitc_runtime_source(&e);
     if (n <= 0 || std_em_write(cp, buf, n) != 0)
         return -1;
