@@ -18,7 +18,7 @@
 #   cmake --build build --target c6c          只编 c6c（`c6c/build/c6c`）
 #   cmake --build build --target c6c-lib      只编嵌入库 libc6c.a / .so
 #   cmake --build build --target fast         c6c 快速门禁（≈40 s，日常改一行）
-#   cmake --build build --target check-all-c6c  全量验收（≈4 min，提交/发布前）
+#   cmake --build build --target check-all-c6c  全量验收（≈7 min，含 c6c99selfhost ≈3.5 min）
 #   cmake --build build --target help         CMake 自己会列出全部 target
 #   ctest -L c6c                              CTest 视角的同一套验收
 #

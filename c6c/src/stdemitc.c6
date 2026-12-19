@@ -73,7 +73,7 @@ typedef enum EmitPrec EmitPrec;
 
 #define STD_EM_MAX_IN       256    /* = 原独立实现 MAX_IN */
 #define STD_EM_MAX_INCDIRS  32     /* = 原独立实现 MAX_INCDIRS */
-#define STD_EM_MAX_PP_FILES 48     /* = 原独立实现 MAX_PP_FILES */
+#define STD_EM_MAX_PP_FILES 256    /* 自举闭包 61 个 include + 主文件，留足 #line 新名字余量 */
 #define STD_EM_PATH_CAP     1024   /* = 原独立实现 PATH_CAP */
 #define STD_EM_MAX_IMP      256    /* = 原独立实现 MAX_IMP */
 #define STD_EM_IMP_NAME_CAP 256    /* = 原独立实现 IMP_NAME_CAP */
@@ -107,6 +107,7 @@ typedef struct StdEmIncSet {
 /* 命令行（= 原独立实现 的 Opts 去掉 dump_ast/check/single_c/outdir 那些分支开关）。 */
 typedef struct StdEmOpts {
     int single_c;
+    int split_c;
     int dump_ast;
     int check;
     int line_markers;
@@ -143,6 +144,7 @@ static void std_em_usage(FILE *out)
             "  -test               发 test 块并合成 runner main\n"
             "  -test-filter[=子串] 只跑描述含该子串的 test 块\n"
             "  --single-c          合并输入与 import 闭包（内部入口默认如此）\n"
+            "  --split-c           单输入 + -o 目录：按原始 .c6 源文件拆共享头 + 多 .c\n"
             "  --dump-ast          输出 std AST 的真实 S 表达式，不写 C\n"
             "  --check             std parser 只查错，不写 C\n"
             "  -h, --help          这份说明\n"
@@ -664,6 +666,24 @@ static void std_em_scan_includes(StdEmIncSet *set, const char *file_name,
     }
 }
 
+/* 估算一个输入连同其引号 include 闭包的总原始字节数：public 单 TU 自举时
+ * 主文件只有几千字节、闭包却有数 MB 源码，预处理输出上限与 AST 池都必须
+ * 按闭包总量（而不是命令行主文件长度）来定。 */
+static long std_em_closure_bytes(const char *path, const char *src, int len,
+                                 const char *const *incdirs, int ninc)
+{
+    StdEmIncSet set = { { 0 }, { 0 }, { 0 }, 0 };
+    long total = (long)len;
+    int i = 0;
+
+    std_em_scan_includes(&set, path, src, len, incdirs, ninc, 0);
+    for (i = 0; i < set.n; i++)
+        total += (long)set.lens[i];
+    std_em_inc_free(&set);
+    return total;
+}
+
+
 static int std_em_preprocess(Arena *a, const char *path, const char *src,
                              int len, const char *const *incdirs, int ninc,
                              PpResult **out_pp, char **out_text, int *out_len,
@@ -695,9 +715,25 @@ static int std_em_preprocess(Arena *a, const char *path, const char *src,
     o.keep_line = 1;
     o.missing_include_opaque = 0;
     o.expand_system = 0;
-    if (o.max_output < len * 8 + 4096)
-        o.max_output = len * 8 + 4096;
     std_em_scan_includes(&set, path, src, len, incdirs, ninc, 0);
+    {
+        long raw_total = (long)len + (long)seed_src.s.len;
+        long cap_out = 0;
+        long base = 0;
+
+        for (i = 0; i < set.n; i++)
+            raw_total += (long)set.lens[i];
+        /* 预处理输出 = 闭包源码去掉注释 + 宏展开 + 规范空白，按闭包总字节
+         * 8 倍留余量；上限 1 GiB，避免大文件把 int 算溢。 */
+        cap_out = raw_total * 8 + (1L << 20);
+        if (cap_out > (1L << 30))
+            cap_out = 1L << 30;
+        base = (long)len * 8 + 4096;
+        if (base > cap_out)
+            cap_out = base;
+        if ((long)o.max_output < cap_out)
+            o.max_output = (int)cap_out;
+    }
     pp_files_init(&files, pf, STD_EM_MAX_PP_FILES);
     for (i = 0; i < set.n; i++) {
         Str nm = { LXS(set.names[i], (int)strlen(set.names[i])) };
@@ -719,9 +755,10 @@ static int std_em_preprocess(Arena *a, const char *path, const char *src,
 
         if (show > 32)
             show = 32;
-        for (k = 0; k < show; k++)
+        for (k = 0; k < show; k++) {
             fprintf(stderr, "%s:%d:%d: error: 预处理失败\n", path,
                     r->errl[k], r->errc[k]);
+        }
         if (r->nerr > show)
             fprintf(stderr, "c6c: --emit-c-ast: %s: 共 %d 处预处理错误\n",
                     path, r->nerr);
@@ -1257,6 +1294,113 @@ static long std_em_imp_inc_cap(long cli_text_total)
     return n;
 }
 
+/* --split-c：共享头文件名 = 输入 basename 去扩展 + "_split.h"（c6c.c6 -> c6c_split.h）。 */
+static int std_em_split_header_name(const char *input, char *out, int cap)
+{
+    const char *base = strrchr(input, '/');
+    const char *dot = 0;
+    int n = 0;
+
+    base = base ? base + 1 : input;
+    dot = strrchr(base, '.');
+    n = dot && dot > base ? (int)(dot - base) : (int)strlen(base);
+    if (n <= 0) {
+        if (12 > cap)
+            return -1;
+        memcpy(out, "out_split.h", 12);
+        return 0;
+    }
+    if (n + 9 > cap)
+        return -1;
+    memcpy(out, base, (size_t)n);
+    memcpy(out + n, "_split.h", 9);
+    return 0;
+}
+
+/* --split-c 分片文件名：把完整源路径去掉 .c6 后缀、非字母数字下划线拍平成 '_'，
+ * 再补 .c。保留完整相对路径信息（c6c/src/c6c.c6 -> c6c_src_c6c.c），
+ * 避免不同目录下同名源文件（如 c6c/src/lex.c6 与 std/analysis/lex.c6）撞车。 */
+static int std_em_split_shard_name(const char *src, int srclen, char *out, int cap)
+{
+    int n = srclen;
+    int o = 0;
+    int i = 0;
+
+    if (!src || srclen <= 0)
+        return -1;
+    if (n > 3 && src[n - 3] == '.' && src[n - 2] == 'c' && src[n - 1] == '6')
+        n -= 3;
+    for (i = 0; i < n; i++) {
+        char c = src[i];
+        int keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                   || (c >= '0' && c <= '9') || c == '_';
+
+        if (o + 3 >= cap)
+            return -1;
+        out[o++] = keep ? c : '_';
+    }
+    if (o == 0) {
+        if (o + 3 >= cap)
+            return -1;
+        out[o++] = '_';
+    }
+    out[o++] = '.';
+    out[o++] = 'c';
+    out[o] = 0;
+    return 0;
+}
+
+/* 单文件与拆分共享头共用的顶部 #include 收集：命令行输入按序 + 非 CLI 的
+ * 已进 ap import 闭包按登记序，只收真正进了 ap 的那些。调用方 free 返回缓冲。 */
+static char *std_em_collect_all_includes(const StdEmOpts *o, long total_text,
+                                         int *out_len)
+{
+    char *inc = 0;
+    int inclen = 0;
+    int i = 0;
+
+    *out_len = 0;
+    inc = (char *)malloc((size_t)std_em_imp_inc_cap(total_text) + 1);
+    if (!inc)
+        return 0;
+    for (i = 0; i < o->nfiles; i++) {
+        int ilen = 0;
+        char *one = std_em_collect_includes(std_em_items[i].text,
+                                            std_em_items[i].text_len, &ilen);
+
+        if (!one) {
+            free(inc);
+            return 0;
+        }
+        if (ilen > 0) {
+            memcpy(inc + inclen, one, (size_t)ilen);
+            inclen += ilen;
+        }
+        free(one);
+    }
+    for (i = 0; i < std_em_imp_n; i++) {
+        int ilen = 0;
+        char *one = 0;
+
+        if (std_em_imp_cli[i] || std_em_imp_state[i] != 2 || !std_em_imp_text[i])
+            continue;
+        one = std_em_collect_includes(std_em_imp_text[i],
+                                      std_em_imp_tlen[i], &ilen);
+        if (!one) {
+            free(inc);
+            return 0;
+        }
+        if (ilen > 0) {
+            memcpy(inc + inclen, one, (size_t)ilen);
+            inclen += ilen;
+        }
+        free(one);
+    }
+    inc[inclen] = 0;
+    *out_len = inclen;
+    return inc;
+}
+
 /* module a.b.c -> 相对源路径 a/b/c.c6 */
 static int std_em_imp_mod_rel(const char *name, char *out, int cap)
 {
@@ -1671,6 +1815,10 @@ static int std_emitc_dump(int argc, char **argv, int at)
             o.single_c = 1;
             continue;
         }
+        if (strcmp(z, "--split-c") == 0) {
+            o.split_c = 1;
+            continue;
+        }
         if (strcmp(z, "--dump-ast") == 0) {
             o.dump_ast = 1;
             continue;
@@ -1809,6 +1957,30 @@ static int std_emitc_dump(int argc, char **argv, int at)
     }
     {
         int outdir = o.out ? (std_em_ends_slash(o.out) || std_em_is_dir(o.out)) : 0;
+        if (o.split_c) {
+            if (o.single_c) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 不能与 --single-c 同用\n");
+                return 2;
+            }
+            if (o.dump_ast || o.check) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 不支持 --dump-ast/--check\n");
+                return 2;
+            }
+            if (o.test_mode) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 不支持 -test（test runner 需单文件）\n");
+                return 2;
+            }
+            if (o.nfiles != 1) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 需要恰好一个源文件"
+                                "（其 include/import 闭包按原始 .c6 来源分片）\n");
+                return 2;
+            }
+            if (!o.out || !outdir) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 需要 -o <目录>"
+                                "（共享头与多个 .c 写到该目录）\n");
+                return 2;
+            }
+        }
         if (o.single_c && outdir) {
             fprintf(stderr, "c6c: --emit-c-ast: --single-c 不能配 -o 目录"
                             "（请给 .c 文件路径）\n");
@@ -1829,7 +2001,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
             return 2;
         }
         /* 在任何读盘/发射之前预检全部路径，冲突连已有输出也不碰。 */
-        if (!o.single_c) {
+        if (!o.single_c && !o.split_c) {
             for (i = 0; i < o.nfiles; i++) {
                 char buf[STD_EM_PATH_CAP] = { 0 };
                 char base[STD_EM_PATH_CAP] = { 0 };
@@ -1879,12 +2051,27 @@ static int std_emitc_dump(int argc, char **argv, int at)
         total += len;
     }
 
-    /* 3) 一次分配池：AST + 预处理中间结果都从它出（与 原独立实现 同式同上限） */
-    cap_l = total * 512 + (1 << 23);
-    if (cap_l > (1 << 29))
-        cap_l = 1 << 29;
-    if (cap_l < (1 << 23))
-        cap_l = 1 << 23;
+    /* 3) 一次分配池：AST + 预处理中间结果都从它出。单 TU 自举时命令行
+     *    主文件很小、引号 include 闭包很大（c6c 自身 5 MB），必须按闭包
+     *    总字节（而不是主文件长度）估容量，否则预处理输出的 token/映射
+     *    与 AST 立刻把池吃光。上限 1 GiB，仍按 int 容量给 Arena。 */
+    {
+        long closure_total = total;
+
+        for (i = 0; i < o.nfiles; i++)
+            closure_total = closure_total - (long)std_em_items[i].src_len
+                            + std_em_closure_bytes(o.files[i],
+                                                   std_em_items[i].src,
+                                                   std_em_items[i].src_len,
+                                                   o.incdirs, o.nincdirs);
+        cap_l = closure_total * 256 + (1L << 24);
+        if (cap_l < total * 512 + (1L << 23))
+            cap_l = total * 512 + (1L << 23);
+        if (cap_l > (1L << 30))
+            cap_l = 1L << 30;
+        if (cap_l < (1L << 23))
+            cap_l = 1L << 23;
+    }
     arena_buf = (u8 *)malloc((size_t)cap_l);
     if (!arena_buf) {
         fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
@@ -1914,7 +2101,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
         int di = 0;
         Str parts[STD_EM_MAX_RAW_IMPORTS] = { { LXS(0, 0) } };
 
-        if (!o.single_c || o.dump_ast || o.check) {
+        if ((!o.single_c && !o.split_c) || o.dump_ast || o.check) {
             seed = cmd_seed;
         } else {
             names = (char *)malloc((size_t)(STD_EM_MAX_RAW_IMPORTS
@@ -2015,7 +2202,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
         for (i = 0; i < o.nfiles; i++) {
             int k = std_em_imp_find_unit(std_em_items[i].unit);
 
-            if (!o.single_c) {
+            if (!o.single_c && !o.split_c) {
                 if (std_em_items[i].unit)
                     program_add_unit(ap, std_em_items[i].unit);
                 continue;
@@ -2033,7 +2220,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
     }
 
     /* 6) 合并模式所有输入文件中至多一个 main；per-file 各 TU 自带 main 合法。 */
-    if (o.single_c) {
+    if (o.single_c || o.split_c) {
         int nmain = 0;
 
         for (i = 0; i < o.nfiles; i++) {
@@ -2065,6 +2252,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
 
     /* 7) 发射选项：与 原独立实现 单文件模式那一组赋值逐项对齐 */
     eo.single_file = o.single_c ? 1 : 0;
+    eo.split_c = o.split_c ? 1 : 0;
     eo.line_markers = o.line_markers ? 1 : 0;
     eo.indent_width = 4;
     eo.emit_runtime = 0;
@@ -2203,6 +2391,216 @@ static int std_emitc_dump(int argc, char **argv, int at)
         }
         free(final);
         return 0;
+    }
+
+    /* --split-c：单输入按其原始 .c6 include 来源拆共享头 + 多个 .c 分片。
+     * 发射器用 locator 把展开后的 AST 行号映射回源文件路径并规划分片；共享头
+     * （stream 0）承接 preamble/类型/原型/extern 全局，各分片（stream 1..）
+     * 只承接自己源文件里的真实函数/全局定义。这里把 feature 前缀与原始
+     * #include 段拼到共享头前面，每个 .c 只写一行 #include 共享头，再以
+     * 共享 runtime sidecar（c6rt.h/c6rt.c）承接切片等 helper。 */
+    if (o.split_c) {
+        EmitC e = { 0 };
+        int ns = 0;
+        int need = 0;
+        int total = 0;
+        char *parts[EMITC_MAX_SPLIT] = { 0 };
+        int caps[EMITC_MAX_SPLIT] = { 0 };
+        int lens[EMITC_MAX_SPLIT] = { 0 };
+        char *outs[EMITC_MAX_SPLIT] = { 0 };
+        int outlens[EMITC_MAX_SPLIT] = { 0 };
+        char *opaths[EMITC_MAX_SPLIT] = { 0 };
+        char hdrname[STD_EM_PATH_CAP] = { 0 };
+        char hdrpath[STD_EM_PATH_CAP] = { 0 };
+        char pre[256] = { 0 };
+        char *inc = 0;
+        int prelen = 0;
+        int inclen = 0;
+        int feat = 0;
+        int rc = 0;
+        int k = 0;
+        int j = 0;
+        const char *outdir = o.out;
+
+        memset(&e, 0, sizeof e);
+        emitc_open(&e, 0, 0, eo);
+        emitc_set_locator(&e, std_em_locate, 0);
+        emitc_set_warner(&e, std_em_warn, 0);
+        ns = emitc_split_plan(&e, ap);
+        if (ns < 0) {
+            fprintf(stderr, "c6c: --emit-c-ast: --split-c 无法按源文件位置规划分片\n");
+            return 1;
+        }
+        if (ns < 2 || ns > EMITC_MAX_SPLIT) {
+            fprintf(stderr, "c6c: --emit-c-ast: --split-c 需要共享头之外至少一个"
+                            "有真实定义的分片\n");
+            return 1;
+        }
+        for (k = 1; k < ns; k++) {
+            if (emitc_split_decls(&e, k) <= 0
+                || emitc_split_path(&e, k).s.len <= 0) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 拒绝空分片"
+                                "（每个分片必须有真实函数/全局定义）\n");
+                return 1;
+            }
+        }
+        need = emitc_split_program(&e, ap, 0, 0);
+        if (need < 0 || emitc_errors(&e) > 0) {
+            fprintf(stderr, "%s: error: 发射失败：有 %d 处未支持构造\n",
+                    o.files[0], emitc_errors(&e));
+            return 1;
+        }
+        total = 0;
+        for (k = 0; k < ns; k++) {
+            lens[k] = emitc_split_len(&e, k);
+            if (lens[k] < 0 || (k > 0 && lens[k] <= 0)) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 分片长度异常\n");
+                rc = 1;
+                goto split_cleanup;
+            }
+            caps[k] = lens[k] + 1;
+            parts[k] = (char *)malloc((size_t)caps[k]);
+            if (!parts[k]) {
+                fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+                rc = 1;
+                goto split_cleanup;
+            }
+            total += lens[k];
+        }
+        if (need != total) {
+            fprintf(stderr, "c6c: --emit-c-ast: --split-c 量长不一致\n");
+            rc = 1;
+            goto split_cleanup;
+        }
+        total = emitc_split_program(&e, ap, parts, caps);
+        if (total < 0 || total != need || emitc_errors(&e) > 0) {
+            fprintf(stderr, "c6c: --emit-c-ast: error: --split-c 写趟失败"
+                            "或分片长度与量长不一致\n");
+            rc = 1;
+            goto split_cleanup;
+        }
+        for (k = 0; k < ns; k++)
+            parts[k][lens[k]] = 0;
+        feat = emitc_feature_flags(&e);
+        prelen = std_em_feat_write(pre, feat);
+        inc = std_em_collect_all_includes(&o, total_text, &inclen);
+        if (!inc) {
+            fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+            rc = 1;
+            goto split_cleanup;
+        }
+        if (std_em_split_header_name(o.files[0], hdrname, sizeof hdrname) != 0
+            || std_em_join_path(outdir, hdrname, hdrpath, sizeof hdrpath) != 0) {
+            fprintf(stderr, "c6c: --emit-c-ast: --split-c 共享头路径太长\n");
+            rc = 1;
+            goto split_cleanup;
+        }
+        opaths[0] = std_em_dup_cstr(hdrpath);
+        if (!opaths[0]) {
+            fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+            rc = 1;
+            goto split_cleanup;
+        }
+        outlens[0] = prelen + inclen + lens[0];
+        outs[0] = (char *)malloc((size_t)outlens[0] + 1);
+        if (!outs[0]) {
+            fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+            rc = 1;
+            goto split_cleanup;
+        }
+        if (prelen > 0)
+            memcpy(outs[0], pre, (size_t)prelen);
+        if (inclen > 0)
+            memcpy(outs[0] + prelen, inc, (size_t)inclen);
+        if (lens[0] > 0)
+            memcpy(outs[0] + prelen + inclen, parts[0], (size_t)lens[0]);
+        outs[0][outlens[0]] = 0;
+        for (k = 1; k < ns; k++) {
+            Str sp = emitc_split_path(&e, k);
+            char snm[STD_EM_PATH_CAP] = { 0 };
+            char spath[STD_EM_PATH_CAP] = { 0 };
+            char prefix[STD_EM_PATH_CAP] = { 0 };
+            int plen = 0;
+
+            if (sp.s.len <= 0 || sp.s.len >= STD_EM_PATH_CAP) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 分片源路径太长\n");
+                rc = 1;
+                goto split_cleanup;
+            }
+            if (std_em_split_shard_name(sp.s.data, sp.s.len, snm,
+                                        (int)sizeof snm) != 0
+                || strcmp(snm, hdrname) == 0) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 分片文件名非法或撞上共享头\n");
+                rc = 1;
+                goto split_cleanup;
+            }
+            for (j = 1; j < k; j++) {
+                Str sp2 = emitc_split_path(&e, j);
+                char snm2[STD_EM_PATH_CAP] = { 0 };
+
+                if (std_em_split_shard_name(sp2.s.data, sp2.s.len, snm2,
+                                            (int)sizeof snm2) == 0
+                    && strcmp(snm, snm2) == 0) {
+                    fprintf(stderr, "c6c: --emit-c-ast: --split-c 输出文件名冲突：%s\n",
+                            snm);
+                    rc = 1;
+                    goto split_cleanup;
+                }
+            }
+            if (std_em_join_path(outdir, snm, spath, (int)sizeof spath) != 0) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 分片路径太长\n");
+                rc = 1;
+                goto split_cleanup;
+            }
+            opaths[k] = std_em_dup_cstr(spath);
+            if (!opaths[k]) {
+                fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+                rc = 1;
+                goto split_cleanup;
+            }
+            plen = snprintf(prefix, sizeof prefix, "#include \"%s\"\n\n", hdrname);
+            if (plen < 0 || plen >= (int)sizeof prefix) {
+                fprintf(stderr, "c6c: --emit-c-ast: --split-c 共享头名太长\n");
+                rc = 1;
+                goto split_cleanup;
+            }
+            outlens[k] = plen + lens[k];
+            outs[k] = (char *)malloc((size_t)outlens[k] + 1);
+            if (!outs[k]) {
+                fprintf(stderr, "c6c: --emit-c-ast: 内存不够\n");
+                rc = 1;
+                goto split_cleanup;
+            }
+            memcpy(outs[k], prefix, (size_t)plen);
+            memcpy(outs[k] + plen, parts[k], (size_t)lens[k]);
+            outs[k][outlens[k]] = 0;
+        }
+        if (emitc_runtime_needed(&e)) {
+            int rf = emitc_runtime_flags(&e);
+
+            if (std_em_write_runtime(outdir, rf) != 0) {
+                fprintf(stderr, "c6c: 写不了共享 runtime（%s/c6rt.h|.c）\n",
+                        outdir);
+                rc = 1;
+                goto split_cleanup;
+            }
+        }
+        for (k = 0; k < ns; k++) {
+            if (std_em_write_atomic(opaths[k], outs[k], outlens[k]) != 0) {
+                fprintf(stderr, "c6c: --emit-c-ast: 写不了 %s\n", opaths[k]);
+                rc = 1;
+                goto split_cleanup;
+            }
+        }
+        rc = 0;
+split_cleanup:
+        free(inc);
+        for (k = 0; k < ns; k++) {
+            free(parts[k]);
+            free(outs[k]);
+            free(opaths[k]);
+        }
+        return rc;
     }
 
     /* 真正逐文件：同一份 ap 作为 peers，emitc_unit 只发本 TU 的函数体。

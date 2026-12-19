@@ -3,14 +3,16 @@
 # 由 cmake/C6C.cmake 在 C6CCheck.cmake 之后 include（依赖那里定义的全部
 # 验收 target 名字）。
 #
-#   fast            ≈40 s：日常改一行跑这条（外部语料也是它的一部分，不是可选）
-#   check-all-c6c   ≈4 min：提交/发布前，再加自举 fixpoint / std / 诊断 / 嵌出 tcc
+#   fast            ≈40 s（空闲口径）：日常改一行跑这条（外部语料也是它的一部分，不是可选）
+#   check-all-c6c   ≈7 min（含新增 c6c99selfhost 多文件自举 ≈3.5 min）：提交/发布前，
+#                   再加自举 fixpoint / c99test / std / 诊断 / 嵌出 tcc
 #                   （Linux 内核链接 + 启动拆成独立用例 c6c-kernelvmlinux，CI 单独跑）
 #   check-all-perf  再加验收 (4) 的跑分与内存门槛
 #
 # fast 挪出去的都是"要重跑一整遍全量编译"的：selfhost + selftest（两遍 ~12 MB
 # 全量编译）、stdtest（401 个模块）、test + diagtest（120+ 用例与 316 条诊断）、
-# c99test（51 条 gcc 差分，165 s）、build-tcc（编 tcc + 第三代 selfhost）。
+# c99test（51 条 gcc 差分，165 s）、build-tcc（编 tcc + 第三代 selfhost）、
+# c6c99selfhost（--split-c 多文件 c6c 自举，≈3.5 min；本轮 check-all-c6c 全量 410.5 s）。
 
 add_custom_target(fast
   DEPENDS lint unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
@@ -20,7 +22,7 @@ add_custom_target(fast
 
 add_custom_target(check-all-c6c
   DEPENDS unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
-          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext c99import c99c6 ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
+          objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck bcheck c99cli c99ext c99import c99c6 c6c99selfhost ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
           embedcheck pkgcheck ctutest selfhost selfhost-opt selftest stdtest diagtest c99test
           c99suite ${C6C_LLVM_TARGETS} test-c6c build-tcc tests1-check tests2-check regression-c6c kernelvmlinux
   COMMENT "c6c: check-all-c6c（全量验收：fixpoint / 全部后端 / wasm32 直出 / 语料 / 编出 tcc + 第三代 selfhost + c6c .o 链接 vmlinux 启动）")
@@ -90,6 +92,15 @@ if(BUILD_TESTING)
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target c99c6)
   set_tests_properties(c6c-c99c6 PROPERTIES LABELS "c6c" TIMEOUT 900
+                       RESOURCE_LOCK "c6c-builddir")
+
+  # public C99 后端 c6c 自举（--split-c 多文件 + 并行 -c 编 stage2/stage3 +
+  # 逐字节 fixpoint + native 样例）。与 tcc 形态的 regression `c99selfhost`
+  # 不同；产物全在脚本 mktemp，不写 build，仍挂 c6c-builddir 锁与 C99 家族串行。
+  add_test(NAME c6c-c99selfhost
+           COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+                   --target c6c99selfhost)
+  set_tests_properties(c6c-c99selfhost PROPERTIES LABELS "c6c" TIMEOUT 1800
                        RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-pm

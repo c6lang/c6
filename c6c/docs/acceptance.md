@@ -8,8 +8,8 @@ c6c 没有自己的 Makefile 了——它的每个目标都是 CMake target（`c
 ```sh
 # CMake 入口（仓库根，CI 走这条）
 cmake -S . -B build -DBUILD_TESTING=ON && cmake --build build --parallel
-cmake --build build --target fast              # 快速门禁（本机实测 118 s ≈2 min，含 c99c6 12 s；改一行先跑这条）
-cmake --build build --target check-all-c6c     # 全量门禁（本机实测 90 s ≈1.5 min；本次 KERNEL_NO_DOWNLOAD=1 下 kernelvmlinux SKIP）
+cmake --build build --target fast              # 快速门禁（空闲历史 118 s ≈2 min；本轮共享机负载实测 361 s，含 c99c6 11 s；改一行先跑这条）
+cmake --build build --target check-all-c6c     # 全量门禁（本轮实测 410.5 s ≈6.8 min，含新增 c6c99selfhost ≈3.5 min；本次 KERNEL_NO_DOWNLOAD=1 下 kernelvmlinux SKIP）
 cmake --build build --target check-c6c         # 验收 (1)(2)(3)，走 ctest（历史实测 132 s，本轮新增 c99c6 未重跑）
 cmake --build build --target check-c6c-perf    # 再加验收 (4)
 
@@ -25,8 +25,8 @@ make check-c6c/feat                       # 默认 BUILD=out，可用 BUILD=<dir
 # 仍然可用，但根目录这条才是固定入口：它不读构建目录里的 Makefile/GNUmakefile。
 
 # 同一条链的细分 target（都是 CMake target，等价于以前 c6c/Makefile 里的同名目标）
-cmake --build build --target fast              # 快速门禁（本机实测 118 s ≈2 min）
-cmake --build build --target check-all-c6c     # 验收 (1)(2)(3)
+cmake --build build --target fast              # 快速门禁（本轮共享机负载实测 361 s）
+cmake --build build --target check-all-c6c     # 验收 (1)(2)(3)（本轮实测 410.5 s）
 cmake --build build --target check-all-perf    # 上面 + 验收 (4)
 cmake --build build --target tests2-check      # 只跑 tcc 上游 tests2 闸门
 ```
@@ -86,7 +86,7 @@ G2c 的夹具：判的是"c6c 编出的 tcc 能不能工作"，就得有一个�
 `fast` 与 `check-all` 是同一套闸门、同一个被测编译器（c6c 自己），区别只在
 是否跑那几条全量编译：
 
-| | `cmake --build build --target fast`（本机 118 s ≈2 min） | `check-all-c6c`（本机 90 s ≈1.5 min） |
+| | `cmake --build build --target fast`（空闲历史 118 s；本轮负载 361 s） | `check-all-c6c`（本轮 410.5 s ≈6.8 min，含新门禁） |
 |---|---|---|
 | 前端 / IR / ELF 骨架 | `lint` `unit` `irtest` `hello` | 同左 |
 | 运行器与选项 | `ctest` `runflag` `testflag` | 同左 |
@@ -98,6 +98,7 @@ G2c 的夹具：判的是"c6c 编出的 tcc 能不能工作"，就得有一个�
 | c6c 编出的 tcc 跑上游 tests2 + 第三代 selfhost | ❌ | ✅ `build-tcc` |
 | LLVM 后端对齐 | ✅ `llvmtest` | ✅ |
 | public C99 门禁（c99cli/c99ext/c99import/c99c6） | ✅ 136/62/38/114（`c99inproc` 经 `ctest-c6c` 132+0+4+stdasync5） | ✅ 同左 + `c99test` |
+| public C99 多文件自举（`c6c99selfhost`：`--split-c` 59 文件 + 并行编 stage2/stage3 + 逐字节 fixpoint + native 样例） | ❌ | ✅ `c6c99selfhost` 12/0（≈3.5 min 增量；不进 `fast`） |
 
 ## (1) `check-all`：自举 + 三后端 + 语料
 
@@ -372,3 +373,17 @@ linearity 20k->80k  3.92x（4x 输入；每行成本 0.98x）
 - **自测与标准库**：`emitc.c6` 40 处未初始化局部补 `= { 0 }`，emitc 模块 test **46/0**；`stdtest` **401/0**；`diagtest` **327/0**（43 文件）；`unitcheck` **87/0/0**；`selftest` rc0（类型 `20026`、桶 `32768`、arena `2.25 MB`；IR `55 op` / `24 B`；`c6c-self` `5174774 B / 17725 symbols`）。`c6c/c6c.lock` 重生成 **62 条**（emitc `957613/58abd482`、pp `129463/edc69245`、main `125163/13a0ca38`、stdemitc `78293/1e3e8164`），`build --locked` rc0、镜像漂移反例 rc2。
 - **聚合门禁**：`fast` rc0（本机 118 s，含 c99c6 12 s；c99suite 149/超出口径 1、tests2 117/10/8/9/0、tests1 3/0/0/缺外部符号 1/跳过 7、ctest-c6c 前端回归 121/0/0、wasm32 15/0、llvm 107/0/跳过 1、pmtest 88/0、unitcheck 87/0/0）；`check-all-c6c` rc0（本机 90 s；selfhost fixpoint `c6c2 == c6c3`、selfhost-opt O1/O2/O3 各自 fixpoint、c99test public 差分 112/0/跳过 1、test-c6c 前端 162/0、跑通 96/仅编译 7/0（第二 TU 17）、build-tcc tcc 跑 tests2 118/8/18（144）+ 第三代 selfhost 坏 0、regression-c6c 92/0、c99suite 149/超出口径 1、c99cli/ext/import/c99c6 全绿）。本次因缺 `/tmp/linux-7.4-rc3` 且默认内核下载极慢，按脚本 `KERNEL_NO_DOWNLOAD=1` 重跑，`kernelvmlinux` 输出 SKIP(0)，C99/其余门禁不受影响。`c99perf` rc0 **12/12 PASS**（single + per-file，断言通过，约 19 s）。
 - **文档**：`c99-backend.md`（现行 `c99test` 口径=public ast vs native；`AD_TEST`、闭包五形状、未支持边沿、全语料门禁账）、`c6-ast-c99-design.md`、`c99-emitc-parity.md`、`c99-legacy-removal.md`、`c99-in-c6c-port-plan.md`、`c6c-async-state-machine-design.md`、`c99-switch-surface.md`、`cli.md` 与本文更新；历史日期段保留原样。
+
+
+## (7) 2026-12-20 public C99 后端 c6c 自身多文件自举（sub-014）
+
+- **链路与命令**：`./c6c/build/c6c --emit-c --split-c -o "$OUT/" -I c6c/src -I . c6c/src/c6c.c6` → 共享头 `c6c_split.h` + 58 个 `.c` 分片（共 **59 文件**；首行均 `#include "c6c_split.h"`、非空，每个 `.o` 用 `nm -g --defined-only` 断言有外部定义符号）→ 宿主 `cc -std=c99 -O2 -Wall -Wextra` 以 `xargs -P $(nproc)`（本机 44）并行 `-c` 58 片 → `cc -o stage2 ... -lm -ldl -lpthread` → stage2 同命令再发射，59/59 与 stage1 逐字节相同 → stage2 分片并行编 stage3（二进制与 stage2 逐字节相同，`--version`/`-h` 与再发射均过）→ stage2 native 后端 `C6C_RT=c6c/lib/rt.c6 -I c6c/include -test tests/foreach.c6` 15/0 + 带 `main` 小程序运行 stdout/退出码 7。`--single-c` 仅作中间对照/其它门禁，最终自举门禁用多文件 + 并行编译。
+- **实测（2026-12-20 本机 44 核）**：发射 stage1 **57,765 ms** / stage2 **59,880 ms** / stage3 **59,566 ms**（check-all-c6c 复验；独立首跑 59,578/57,261/57,854 ms；均 rc0、stderr 空）；59 文件字节 = 共享头 **347,742 B** + 58 分片 **3,710,048 B**，总 **4,057,790 B**；三阶段 manifest sha256 **702d3c92ca8d80a2572ba9cc9d31d39441967e1ce3eb0d93f4c77fbdb9a92ff5**（59/59 一致）；并行编 stage2 **14,238 ms** / stage3 **14,362 ms**（58/58 对象，`xargs -P 44`）；链接 74/68 ms；stage2/stage3 二进制 **2,056,912 B**，sha256 均 `0162fe8a9d04a88cc37ff37753aff1d131878fc6f9e2c5538b611a4bc0ee5a35`；门禁单跑总耗时 **206,910 ms**（≈3.5 min），`check-all-c6c` 全量 **410,510 ms**（≈6.8 min）。
+- **宿主告警账**：58 片 `-std=c99 -O2 -Wall -Wextra`（不加 `-w`/`-Werror`）全 rc0，**61 条 warning / 0 error**（`-Wmissing-field-initializers` 26、`-Wstrict-aliasing` 10、`-Wsign-compare` 9、`-Wstringop-truncation` 4、`-Wrestrict` 3、`-Wpointer-sign` 2、`-Waddress` 2，余为 format-extra-args/parentheses/int-in-bool-context 等零散项）；来源是 c6c 源码既有 C 初始化/别名/比较/字符串写法，不是发射器语法错误；两阶段均记账 61/61。
+- **根因与修复**：
+  - public `pp`：放大 `PP_MAX_FILES`/stdemitc pp 容量（`STD_EM_MAX_PP_FILES=256` + 闭包字节估算）；按 C99 6.10.3p2 相同宏重定义静默、不同记 `nerr`；宏展开 rep token `seq` 取调用 token，修宏体坐标错位。
+  - `emitc`：bf16 类型递归加 visited 防栈爆；指针限定符链顺序修正；`--split-c` 顶层 `static`/`inline` 提升外部链接；共享头未定长数组 extern 从定义初值计元素补上界（`ASMBLOBS[13]` 等）；同名 tentative 顶层变量（`NLOOP`/`DEF_DEPTH`）去重到带定义那条，修链接多重定义；`em_split_supported` 对闭包/async/GC/spawn/接口/泛型实例/test 显式拒绝；`emitc_split_plan`/`emitc_split_program` 两趟发射。
+  - 驱动/接入：`c6c/src/stdemitc.c6` + `c6c/src/main.c6` 接 `--split-c` 解析/校验/usage/原子落盘；脚本 `c6c/tests/c99-selfhost.sh`（mktemp + cleanup + 超时 + 环境问题 rc2）；CMake target `c6c99selfhost`（注入 `C6C`/`CC`）与 CTest `c6c-c99selfhost`（label `c6c`、`RESOURCE_LOCK c6c-builddir`、TIMEOUT 1800），只进 `check-all-c6c` 不进 `fast`；与 tcc 形态 `c99selfhost`/`c99selfhost-tcc` 明确区分。
+  - `c6c/c6c.lock` 重生成 62 源：`std/analysis/emitc.c6` 977,127 B/`f8349116`、`std/analysis/pp.c6` 131,358 B/`caa09ded`、`c6c/src/main.c6` 126,157 B/`7ef79b53`、`c6c/src/stdemitc.c6` 93,504 B/`beb7e6a6`；临时镜像 `c6c build --locked` rc0（2.4 s 编出），pmtest 锁正/反门禁（漂移 rc2）通过。
+- **回归**：`fast` rc0（本轮 360,974 ms；c99c6 114/0、c99cli 136/0、c99ext 62/0、c99import 38/0、c99suite 149/0 语言层 + 超出口径 1（00046）、ctest-c6c public 132 成功/0 指定失败/4 路由钉/stdasync5 + 前端回归 121/0、wasm32 15/0、llvm 107/0/跳过 1、pmtest 含 `--locked` 正/反）；`check-all-c6c` rc0（本轮 410,510 ms，`KERNEL_NO_DOWNLOAD=1` → kernelvmlinux SKIP(0)；c99test 112/0/跳过 1、selfhost `c6c2==c6c3` fixpoint、selfhost-opt O1/O2/O3 各自 fixpoint、c6c99selfhost 12/0、build-tcc 第三代 selfhost 坏 0、c99cli/ext/import/c99c6 全绿）；`c99perf` rc0 **12/12 PASS**（约 18.6 s，single + per-file 均真跑，断言通过）。
+- **文档**：`docs/reference/c99-backend.md`（新增「public C99 后端自举」节、`--split-c` 形态/约束/指标，区分 tcc 形态）、`docs/reference/cli.md`（`--split-c` 选项、分片规则、目标表 `c6c99selfhost`）、`cmake/C6CCheck.cmake`/`cmake/C6CGate.cmake`/`cmake/C6C.cmake`（target/CTest/注释与耗时账）、本文件第 (7) 节；历史日期段 (6) 及以前保持原样。
