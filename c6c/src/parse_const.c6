@@ -1595,6 +1595,26 @@ static i64 const_unary(void)
     if (pa_cur()->kind == TK_IDENT) {
         Sym *s = sym_find(tok_data(pa_cur()), pa_cur()->len);
 
+        /* 静态初始化器里的 err(...) / f-string：都不是常量表达式
+         * （tests/errors err_usage.c6 的 global、fstr.c6 的 global_*）。 */
+        if (PA_COMPAT_DIAG && pa_cur()->len == 3
+            && memcmp(tok_data(pa_cur()), "err", 3) == 0
+            && pa_peek(1) && pa_peek(1)->kind == TK_PUNCT
+            && tok_eq(pa_peek(1), "(")) {
+            pa_error("'err' can only be used as 'return err(id, msg)'");
+            pa_advance();
+            skip_paren_group();
+            return 0;
+        }
+        if (PA_COMPAT_DIAG && pa_cur()->len == 1
+            && tok_data(pa_cur())[0] == 'f'
+            && pa_peek(1) && pa_peek(1)->kind == TK_STR) {
+            pa_error("an f-string is not a constant expression");
+            pa_advance();
+            pa_advance();
+            return 0;
+        }
+
         /* 宽松模式（三元未选中支）里碰到"名字 + (" 就是函数调用：整组实参
          * 跳过，值给 0。必须放在下面按符号表判断**之前**——已声明的函数是
          * SC_GLOBAL，那条分支只吃名字不吃实参，会把 `(n)` 留在原地，
@@ -2096,6 +2116,25 @@ static i64 const_cond(void)
 }
 static i64 const_expr(void)
 {
+    if (PA_COMPAT_DIAG) {
+        int off = 0;
+        Tok *t0 = NULL;
+        Tok *t1 = NULL;
+
+        if (pa_is_ch('@'))
+            off = 1;
+        t0 = pa_peek(off);
+        t1 = pa_peek(off + 1);
+        if (t0 && t0->kind == TK_IDENT && t0->len == 1
+            && tok_data(t0)[0] == 'f' && t1 && t1->kind == TK_STR) {
+            pa_error("an f-string is not a constant expression");
+            if (off)
+                pa_advance();
+            pa_advance();
+            pa_advance();
+            return 0;
+        }
+    }
     return const_cond();
 }
 

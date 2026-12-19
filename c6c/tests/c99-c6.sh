@@ -19,14 +19,21 @@
 #      且 stderr 为空、严格 cc、跑 rc0；3 个 EXPECT-C99 片段（共 4 行：
 #      foreach:test_vla、slice:test_vla_source、module_import:test_unknown_member_call）
 #      按 -D<frag> 发射/编译并核对诊断文本（emit 失败或 cc 失败都算“报错”）。
-#      普通 `// EXPECT` 的 native 诊断文案不逐条在 C99 侧复核，输出里单独记账。
+#   7) tests/errors/*.c6 普通 `// EXPECT`（未覆写部分）阻塞逐条复核：普通 EXPECT
+#      共 321 行/40 文件，其中 4 行/3 片段被 EXPECT-C99 覆写，未覆写 317 行/316
+#      片段；其中 `gc_cycle_cross_tu:cycle_cross` 是 NATIVE-ONLY 1 行/1 片段
+#      （显式记 skip），其余 316 行/315 片段逐片段 -D<frag> 发射，要求 rc!=0、
+#      无产物、该片段全部 EXPECT 英文诊断全文命中。
 #
 # 口径：
 #   * 严格 cc：-std=c99 -pedantic -Wall -Wextra -Werror -pthread（与 run-tests
 #     的 C99FLAGS 一致；-Werror 下编过即零告警）；
 #   * 发射/严格编译单条上限 TMO=120s，运行上限 RUN_TMO=60s，一律 timeout -k 5；
-#   * 语料集合计数写死（51/3/4/7/6/40，EXPECT-C99 3 片段/4 行），缩账直接红；
-#   * 不静默跳过：每份语料 + 每个 EXPECT-C99 片段各有一个 ok/FAIL 条目；
+#   * 语料集合计数写死（51/3/4/7/6/40，EXPECT-C99 3 片段/4 行，普通 EXPECT
+#     321 行/40 文件 = 覆写 4 行/3 片段 + 未覆写 317 行/316 片段，其中
+#     NATIVE-ONLY 1 行/1 片段），缩账直接红；
+#   * 不静默跳过：每份语料 + 每个 EXPECT-C99 片段 + 每个普通未覆写片段各有一个
+#     ok/FAIL 条目（NATIVE-ONLY 1 片段显式记 skip，不伪装 PASS）；
 #   * 退出码：0 = 全绿；1 = 有红；2 = 环境/语料集合不对。
 #
 # 跑法（工作目录随意；CMake target c99c6 注入 C6C/CC）：
@@ -483,38 +490,137 @@ if [ "$exp_frags" -ne 3 ]; then
     exit 2
 fi
 
-# 普通 EXPECT 缺口动态记账（不挡闸门）：321 条普通 EXPECT 中，被 EXPECT-C99
-# 覆写的 4 条由上面核对；其余属 native 诊断文案口径，不在 C99 门禁逐条复核。
-gap_lines=0
-gap_files=0
+# 普通 EXPECT 逐条复核（阻塞）：321 行普通 EXPECT 中，4 行/3 片段被
+# EXPECT-C99 覆写（上面已核对）；剩余 317 行/316 片段中 1 行/1 片段是
+# NATIVE-ONLY（C99 不链接，显式记 skip），其余 316 行/315 片段逐条核对。
+# 先把最终事实钉死，任何缩账/漂移直接 exit 2。
+ord_total=0
+ord_files=0
 over_lines=0
+over_frags=0
+ord_unover_lines=0
+ord_unover_frags=0
+nat_lines=0
+nat_frags=0
 for src in "$ROOT"/tests/errors/*.c6; do
     name=$(basename "$src" .c6)
     sed -n 's,^// *EXPECT-C99 *\([A-Za-z0-9_]*\):.*$,\1,p' "$src" \
         >"$W/expc99-frags-$name"
-    counts=$(awk -v tf="$W/expc99-frags-$name" '
-        BEGIN { while ((getline l < tf) > 0) c99[l] = 1 }
-        /^\/\/ *EXPECT / {
-            line = $0
-            sub(/^\/\/ *EXPECT */, "", line)
-            sub(/:.*/, "", line)
-            if (line in c99) ov++
-            else un++
+    sed -n 's,^// *NATIVE-ONLY *\([A-Za-z0-9_]*\).*$,\1,p' "$src" \
+        >"$W/nativeonly-$name"
+    sed -n 's,^// *EXPECT *\([A-Za-z0-9_]*\): *\(.*\)$,\1\t\2,p' "$src" \
+        >"$W/expall-$name.tsv"
+    counts=$(awk -F'\t' -v tf="$W/expc99-frags-$name" -v nf="$W/nativeonly-$name" '
+        BEGIN {
+            while ((getline l < tf) > 0) if (l != "") c99[l] = 1
+            while ((getline l < nf) > 0) if (l != "") nat[l] = 1
         }
-        END { printf "%d %d\n", ov + 0, un + 0 }
-    ' "$src")
-    ov=${counts%% *}
-    un=${counts##* }
-    over_lines=$((over_lines + ov))
-    gap_lines=$((gap_lines + un))
-    [ "$un" -gt 0 ] && gap_files=$((gap_files + 1))
+        {
+            total++
+            f = $1
+            if (f in c99) { ov++; ovf[f] = 1 }
+            else {
+                un++; unf[f] = 1
+                if (f in nat) { nl++; natf[f] = 1 }
+            }
+        }
+        END {
+            for (f in ovf) no++
+            for (f in unf) nu++
+            for (f in natf) nn++
+            printf "%d %d %d %d %d %d %d\n", total + 0, ov + 0, no + 0,
+                   un + 0, nu + 0, nl + 0, nn + 0
+        }
+    ' "$W/expall-$name.tsv")
+    set -- $counts
+    [ "$1" -gt 0 ] && ord_files=$((ord_files + 1))
+    ord_total=$((ord_total + $1))
+    over_lines=$((over_lines + $2))
+    over_frags=$((over_frags + $3))
+    ord_unover_lines=$((ord_unover_lines + $4))
+    ord_unover_frags=$((ord_unover_frags + $5))
+    nat_lines=$((nat_lines + $6))
+    nat_frags=$((nat_frags + $7))
 done
+if [ "$ord_total" -ne 321 ] || [ "$ord_files" -ne 40 ] \
+    || [ "$over_lines" -ne 4 ] || [ "$over_frags" -ne 3 ] \
+    || [ "$ord_unover_lines" -ne 317 ] || [ "$ord_unover_frags" -ne 316 ] \
+    || [ "$nat_lines" -ne 1 ] || [ "$nat_frags" -ne 1 ]; then
+    echo "c99-c6: 普通 EXPECT 账与钉死事实不符（total=$ord_total files=$ord_files over=$over_lines/$over_frags un=$ord_unover_lines/$ord_unover_frags nat=$nat_lines/$nat_frags），退出 2" >&2
+    exit 2
+fi
+
+ord_ok=0
+ord_bad=0
+ord_skip=0
+for src in "$ROOT"/tests/errors/*.c6; do
+    name=$(basename "$src" .c6)
+    awk -F'\t' -v tf="$W/expc99-frags-$name" '
+        BEGIN { while ((getline l < tf) > 0) if (l != "") c99[l] = 1 }
+        !($1 in c99) { print }
+    ' "$W/expall-$name.tsv" >"$W/ordexp-$name.tsv"
+    cut -f1 "$W/ordexp-$name.tsv" | awk '!seen[$0]++' >"$W/ordexp-$name.frags"
+    eflags=$(sed -n 's,^// *FLAGS *\(.*\)$,\1,p' "$src")
+    set -- "$src"
+    tu="$ROOT/tests/tu/$name.c6"
+    [ -e "$tu" ] && set -- "$src" "$tu"
+    while IFS= read -r frag; do
+        [ -z "$frag" ] && continue
+        if grep -qxF -- "$frag" "$W/nativeonly-$name"; then
+            ord_skip=$((ord_skip + 1))
+            echo "skip errors/$name:$frag: NATIVE-ONLY（C99 不链接，显式记账跳过）"
+            continue
+        fi
+        c="$W/ord-$name-$frag.c"
+        log="$W/ord-$name-$frag.log"
+        rm -f "$c" "$log"
+        timeout -k 5 "$TMO" "$C6C" --emit-c --single-c \
+            -I "$ROOT/tests" -I "$ROOT" $eflags -D"$frag" \
+            -o "$c" "$@" >"$log" 2>&1
+        erc=$?
+        detail=""
+        if [ "$erc" -eq 0 ]; then
+            detail="-D$frag：emit rc=0（期望普通 EXPECT 诊断失败非零退出）"
+        elif [ -e "$c" ]; then
+            detail="-D$frag：emit rc=$erc 但仍落产物（期望无产物）"
+        else
+            awk -F'\t' -v f="$frag" \
+                '$1 == f { print substr($0, length($1) + 2) }' \
+                "$W/ordexp-$name.tsv" >"$W/ord-$name-$frag.exp"
+            : >"$W/ord-$name-$frag.missing"
+            while IFS= read -r wantline; do
+                [ -z "$wantline" ] && continue
+                if ! grep -qF -- "$wantline" "$log"; then
+                    printf '缺诊断: %s\n' "$wantline" \
+                        >>"$W/ord-$name-$frag.missing"
+                fi
+            done <"$W/ord-$name-$frag.exp"
+            if [ -s "$W/ord-$name-$frag.missing" ]; then
+                detail="$(cat "$W/ord-$name-$frag.missing" | tr '\n' ';') 日志=[$(head -4 "$log" | tr '\n' '|')]"
+            fi
+        fi
+        if [ -z "$detail" ]; then
+            ord_ok=$((ord_ok + 1))
+            ok "errors/$name:$frag: 普通 EXPECT 报错+无产物+诊断全文命中"
+        else
+            ord_bad=$((ord_bad + 1))
+            bad "errors/$name:$frag" "$detail"
+        fi
+    done <"$W/ordexp-$name.frags"
+done
+ord_ran=$((ord_ok + ord_bad))
+ord_want_ran=$((ord_unover_frags - nat_frags))
+ord_want_skip=$nat_frags
+if [ "$ord_ran" -ne "$ord_want_ran" ] || [ "$ord_skip" -ne "$ord_want_skip" ]; then
+    echo "c99-c6: 普通 EXPECT 已核对片段数不符（ran=$ord_ran/$ord_want_ran skip=$ord_skip/$ord_want_skip），退出 2" >&2
+    exit 2
+fi
 
 total=$((pass + fail))
 elapsed=$(( $(date +%s) - start ))
 echo
 echo "c99-c6: tests 全语料 111 份：tests $top_ok/$top_bad 失败 · c6ext $ext_ok/$ext_bad · exit $exit_ok/$exit_bad · abi $abi_ok/$abi_bad · c99 $c99_ok/$c99_bad（陈旧 OUTPUT 14 记账 $c99_known_drift 条）· errors 正常 $err_ok/$err_bad"
 echo "c99-c6: EXPECT-C99 片段 $exp_ok/$exp_bad 失败：foreach:test_vla · slice:test_vla_source · module_import:test_unknown_member_call"
-echo "c99-c6: 普通 EXPECT 未覆盖账：$gap_lines 条/$gap_files 文件（普通 EXPECT 共 $((gap_lines + over_lines)) 条，其中 $over_lines 条被 EXPECT-C99 覆写；native 诊断文案口径不逐条复核，不伪绿）"
+echo "c99-c6: 普通 EXPECT 逐条复核 $ord_ok/$ord_bad 失败（钉死账：普通 EXPECT $ord_total 行/$ord_files 文件 = EXPECT-C99 覆写 $over_lines 行/$over_frags 片段 + 未覆写 $ord_unover_lines 行/$ord_unover_frags 片段；其中 NATIVE-ONLY $nat_lines 行/$nat_frags 片段显式 skip $ord_skip 片段；本轮核对 $((ord_unover_lines - nat_lines)) 行/$ord_ran 片段）"
 echo "c99-c6: 通过 $total / 失败 $fail（耗时 ${elapsed}s）"
 [ "$fail" -eq 0 ] && [ "$pass" -gt 0 ]

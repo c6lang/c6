@@ -38,7 +38,9 @@ cmake --build build --target c99selfhost-tcc                        # tcc 形态
 `BACKEND=c99 tests/run-tests.sh` 仍用 `tcc/c6 -o *.c` 生成 C、再由系统 cc 严格编译，
 覆盖顶层 `tests/*.c6` 等语料（`C99FLAGS` 默认
 `-std=c99 -pedantic -Wall -Wextra -Werror -pthread`）；仅因 C 输出后端而不同的诊断在
-`tests/errors/*.c6` 里用 `// EXPECT-C99` 单独声明，其余断言共享。本轮新增的 public
+`tests/errors/*.c6` 里用 `// EXPECT-C99` 单独声明，其余断言共享。public `--emit-c` 在
+`-D<片段>` 聚焦模式下做 native 兼容诊断预检（英文口径、失败非零且不落产物），无 `-D`
+的常规发射保留 C99 后端既有扩展语义。public
 `c99c6` 门禁（`c6c/tests/c99-c6.sh`，CMake target `c99c6`）把同一套顶层 tests/ 口径
 改走 public `c6c --emit-c --single-c`，其中 c6ext 其余断言按 `-test` + 同名 tu 复刻
 run-tests 口径（见下文「语料与 CLI 约定」）。`tests/c99/c99test.c6` 另外用一个程序同时
@@ -231,19 +233,25 @@ runner main）；有 main 且未开 `-test` 只留 `test:` 注释；开 `-test` 
 `expr f(...) { ... }` **同理被预处理消化**，`AD_MACRO` 出口因此不可达）；
 不生成每模块 `.h`。
 
-全语料 C99 门禁（2026-12-19 收官）：`cmake --build build --target c99c6`
+全语料 C99 门禁（2026-12-19 收官；2026-12-20 诊断兼容补齐）：`cmake --build build --target c99c6`
 （`c6c/tests/c99-c6.sh`，接入 `fast` / `check-all-c6c` / CTest `c6c-c99c6`）用 public
 `c6c --emit-c --single-c` 覆盖 tests/ 111 份语料（tests 51 / c6ext 3 / exit 4 /
-abi 7 / c99 6 / errors 正常 40）加 3 个 `EXPECT-C99` 片段（4 行），严格
+abi 7 / c99 6 / errors 正常 40）加 3 个 `EXPECT-C99` 片段（4 行）加 315 个普通
+`EXPECT` 片段（316 行），严格
 `-std=c99 -pedantic -Wall -Wextra -Werror -pthread`，正常路径发射通道要求无诊断输出；
-当前 **114 通过 / 0 失败**（实测 11–12 s）。口径注记：
+当前 **429 通过 / 0 失败**（本机实测 22–23 s）。普通 EXPECT 的 public `--emit-c`
+兼容预检查在 `-D<片段>` 模式启用：用 native 前端预检并把英文诊断按
+`path:line: error: <文案>` 对齐，失败必须 rc!=0 且不落产物；无 `-D` 的常规发射保留
+C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源告警与环处理等）。
+口径注记：
 
 - `tests/c99/generic.c6` 的 `// OUTPUT 14` 是已知陈旧测试注释：C99 与 native 实测末行
   都是 `7`；门禁不改语料，按 native 整段 stdout 对齐 + 实测末行 `7` 核对并单记 1 条；
-- `tests/errors/*.c6` 普通 `// EXPECT` 共 **321 条 / 40 文件**；其中 4 条被
-  `// EXPECT-C99` 覆写并由门禁核对（3 片段/4 行），其余 **317 条 / 40 文件**属 native
-  诊断文案口径，不在 C99 门禁逐条复核（输出里明账，不伪绿；`NATIVE-ONLY` 的
-  `cycle_cross` 1 条只在 native 侧）；
+- `tests/errors/*.c6` 普通 `// EXPECT` 共 **321 行 / 40 文件**；其中 4 行/3 片段被
+  `// EXPECT-C99` 覆写并由 EXPECT-C99 段核对，未覆写 317 行/316 片段；其中 `NATIVE-ONLY`
+  的 `cycle_cross` 1 行/1 片段显式 skip，余下 **316 行/315 片段逐片段 `-D<frag>` 发射、
+  要求 rc!=0 + 无产物 + stderr 命中 EXPECT 全文**，实核 **315/0 失败**（不再有未核对的
+  blind 账；残余仅上述覆写 3 片段与 NATIVE-ONLY 1 片段）；
 - c6ext 按 run-tests 的 `build_test_exe` 口径走 `-test` + 同名 tu（只有 `c6mod` 有 tu）；
   `tests/errors/gc_cycle_cross_tu.c6` 正常路径必须带 `tests/tu/gc_cycle_cross_tu.c6`。
 
@@ -372,8 +380,8 @@ ctest --test-dir build -LE perf                 # 常规回归排除性能门禁
 只进 `check-all-perf` 与 CTest `perf` 标签；CMake target `c99perf` 依赖 `c6c`，
 与 native 基线共用同一个 public 二进制。CLI 回归是
 `cmake --build build --target c99cli`（`c6c/tests/c99-cli.sh`，**136 项**），
-另有 `c99ext` **62 项**、`c99import` **38 项**、`c99c6` **114 项**（tests/ 111 份
-语料 + 3 个 EXPECT-C99 片段）、`c99inproc` **132 成功 + 0 指定失败 + 4 路由钉 +
+另有 `c99ext` **62 项**、`c99import` **38 项**、`c99c6` **429 项**（tests/ 111 份
+语料 + 3 个 EXPECT-C99 片段 + 315 个普通 EXPECT 片段）、`c99inproc` **132 成功 + 0 指定失败 + 4 路由钉 +
 stdasync5**；上列现役 C99 门禁均被 `fast` / `check-all-c6c` 覆盖（`c99c6` 另有 CTest
 `c6c-c99c6`；`c99inproc` 经 `ctest-c6c` 的 `tests/run.sh` 实际执行），性能门禁
 `c99perf` 实测 **12/12 PASS**（single + per-file，rc0）。

@@ -1058,8 +1058,12 @@ static int cm_try_define(void)
     t2 = pa_peek(2);
     if (!t1 || t1->kind != TK_IDENT)
         return 0;
-    if (!t2 || t2->kind != TK_PUNCT || !tok_eq(t2, "("))
+    if (!t2 || t2->kind != TK_PUNCT || !tok_eq(t2, "(")) {
+        if (PA_COMPAT_DIAG)
+            pa_error("'(' expected after the macro name '%.*s'", (int)t1->len,
+                     tok_data(t1));
         return 0;
+    }
     if (cm_find(tok_data(t1), t1->len))
         return 0;
     pa_advance();                                /* 角色词 */
@@ -1100,12 +1104,28 @@ static int cm_try_define(void)
             pa_advance();
             if (pa_accept_ch(','))
                 continue;
+            if (pa_cur()->kind != TK_PUNCT || !tok_eq(pa_cur(), ")")) {
+                if (PA_COMPAT_DIAG) {
+                    pa_error("',' or ')' expected in a macro parameter list");
+                    while (pa_cur()->kind != TK_EOF && !pa_is_ch(')'))
+                        pa_advance();
+                }
+            }
             break;
         }
         pa_expect_ch(')');
     }
-    if (!pa_is_ch('{'))
+    if (!pa_is_ch('{')) {
+        if (PA_COMPAT_DIAG) {
+            pa_error("'{' expected: the body of macro '%.*s'", (int)m->nlen,
+                     m->name);
+            while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                pa_advance();
+            if (pa_is_ch(';'))
+                pa_advance();
+        }
         return 1;
+    }
     ntok = tmpl_capture_body();
     if (ntok >= 2) {
         m->nbody = ntok - 2;
@@ -1152,11 +1172,25 @@ static int cm_try_define(void)
     {
         u32 j3 = 0;
 
-        for (j3 = 0; j3 + 1 < m->nbody; j3++) {
+        for (j3 = 0; j3 < m->nbody; j3++) {
             if (m->body[j3].kind != TK_PUNCT)
                 continue;
             if (!TOK_EQ(&m->body[j3], "#") && !TOK_EQ(&m->body[j3], "##"))
                 continue;
+            if (PA_COMPAT_DIAG && TOK_EQ(&m->body[j3], "##")
+                && (j3 == 0 || j3 + 1 >= m->nbody)) {
+                pa_error("'##' cannot appear at either end of a macro body");
+                continue;
+            }
+            if (PA_COMPAT_DIAG
+                && ((j3 > 0 && m->body[j3 - 1].kind == TK_IDENT
+                     && TOK_EQ(&m->body[j3 - 1], "__local"))
+                    || (j3 + 1 < m->nbody
+                        && m->body[j3 + 1].kind == TK_IDENT
+                        && TOK_EQ(&m->body[j3 + 1], "__local")))) {
+                pa_error("cannot apply '#' or '##' to a '__local' name");
+                continue;
+            }
             /* 运算符**两边**都查：`a ## b` 里 a 是左边那个 */
             if (j3 > 0 && m->body[j3 - 1].kind == TK_IDENT) {
                 u32 k3 = 0;
@@ -1176,7 +1210,7 @@ static int cm_try_define(void)
                         break;
                     }
             }
-            if (m->body[j3 + 1].kind == TK_IDENT) {
+            if (j3 + 1 < m->nbody && m->body[j3 + 1].kind == TK_IDENT) {
                 u32 k3 = 0;
 
                 for (k3 = 0; k3 < m->np; k3++)
@@ -1195,6 +1229,13 @@ static int cm_try_define(void)
                     }
             }
         }
+    }
+    /* `__local` 必须跟一个标识符；`#`/`##` 不能作用在 `__local` 上 */
+    if (PA_COMPAT_DIAG) {
+        for (i = 0; i < m->nbody; i++)
+            if (m->body[i].kind == TK_IDENT && TOK_EQ(&m->body[i], "__local")
+                && (i + 1 >= m->nbody || m->body[i + 1].kind != TK_IDENT))
+                pa_error("'__local' must be followed by an identifier");
     }
     /* 找体内自己声明的局部变量：`typename 名字` / `typeof(…) 名字` */
     for (i = 0; i + 1 < m->nbody; i++) {

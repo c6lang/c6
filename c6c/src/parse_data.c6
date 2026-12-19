@@ -1210,10 +1210,12 @@ static void gen_one_global(u32 ty, Declarator *d)
 }
 
 static u32 CYC_PATH[CYC_STACK];
+static const char *CYC_ELAB[CYC_STACK];
+static u32 CYC_ELAB_LEN[CYC_STACK];
 static int CYC_N;
 static int CYC_ERR_SEEN;
 
-static int cyc_edges(u32 ty, u32 *out, int cap)
+static int cyc_edges(u32 ty, u32 *out, const char **lab, u32 *lablen, int cap)
 {
     u32 k = mgdst_find(ty);
     int n = 0;
@@ -1225,19 +1227,26 @@ static int cyc_edges(u32 ty, u32 *out, int cap)
         u32 idx = (u32)MGDST_IDX[k][j];
         u8 kind = MGDST_KIND[k][j];
         u32 mty = 0;
+        u32 mlen = 0;
+        const char *mname = NULL;
 
         if (kind == 2 || kind == 4)
             continue;                   /* 弱引用 / own 都不是强边 */
         if (idx >= ty_member_n(ty))
             continue;
         mty = ty_member(ty, idx);
+        mname = agg_member_name(ty, idx, &mlen);
         /* `@T[]` 字段：先看元素类型 */
         if (ty_is_array(mty))
             mty = ty_target(mty);
         if (ty_is_ptr(mty))
             mty = ty_target(mty);
-        if (ty_is_agg(mty))
-            out[n++] = mty;
+        if (ty_is_agg(mty)) {
+            out[n] = mty;
+            lab[n] = mname;
+            lablen[n] = mlen;
+            n++;
+        }
     }
     return n;
 }
@@ -1251,15 +1260,31 @@ static u32 cyc_put(char *buf, u32 cap, u32 o, const char *fmt, const char *s)
     return o < cap ? o : cap - 1;
 }
 
+static u32 cyc_add(char *buf, u32 cap, u32 o, const char *s)
+{
+    if (o + 1 < cap && s) {
+        size_t l = strlen(s);
+
+        if (o + l >= cap)
+            l = cap - o - 1;
+        memcpy(buf + o, s, l);
+        buf[o + l] = 0;
+        return o + (u32)l;
+    }
+    return o < cap ? o : cap - 1;
+}
+
 static void cyc_dfs(u32 start, u32 ty, int depth)
 {
     u32 nxt[16] = {0};
+    const char *nlab[16] = {0};
+    u32 nlablen[16] = {0};
     int n = 0;
     int i = 0;
 
     if (depth > CYC_STACK - 2 || CYC_ERR_SEEN)
         return;
-    n = cyc_edges(ty, nxt, 16);
+    n = cyc_edges(ty, nxt, nlab, nlablen, 16);
     for (i = 0; i < n; i++) {
         if (nxt[i] == start) {
             char chain[512] = {0};
@@ -1294,6 +1319,44 @@ static void cyc_dfs(u32 start, u32 ty, int depth)
                 CYC_ERR_SEEN = 1;
                 return;
             }
+            if (PA_COMPAT_DIAG) {
+                char seg[300] = {0};
+                const char *tn = sym_tag_name(start);
+
+                snprintf(seg, sizeof(seg), "%s", tn ? tn : ty_disp(start));
+                o = cyc_add(chain, (u32)sizeof(chain), o, seg);
+                for (q = 0; q < (u32)CYC_N; q++) {
+                    char lb[64] = {0};
+                    const char *tq = sym_tag_name(CYC_PATH[q]);
+                    char seg2[360] = {0};
+
+                    if (CYC_ELAB[q] && CYC_ELAB_LEN[q] < 40)
+                        snprintf(lb, sizeof(lb), "-%.*s->",
+                                 (int)CYC_ELAB_LEN[q], CYC_ELAB[q]);
+                    else
+                        snprintf(lb, sizeof(lb), "->");
+                    snprintf(seg2, sizeof(seg2), " %s %s", lb,
+                             tq ? tq : ty_disp(CYC_PATH[q]));
+                    o = cyc_add(chain, (u32)sizeof(chain), o, seg2);
+                }
+                {
+                    char lb2[64] = {0};
+                    char seg3[360] = {0};
+                    const char *cl = nlab[i];
+                    u32 cll = nlablen[i];
+
+                    if (cl && cll < 40)
+                        snprintf(lb2, sizeof(lb2), "-%.*s->", (int)cll, cl);
+                    else
+                        snprintf(lb2, sizeof(lb2), "->");
+                    snprintf(seg3, sizeof(seg3), " %s %s", lb2,
+                             tn ? tn : ty_disp(start));
+                    o = cyc_add(chain, (u32)sizeof(chain), o, seg3);
+                }
+                pa_error("reference cycle: %s; break it with 'weak' or 'own'", chain);
+                CYC_ERR_SEEN = 1;
+                return;
+            }
             o = cyc_put(chain, (u32)sizeof(chain), o, "%s", ty_disp(start));
             for (q = 0; q < (u32)CYC_N; q++)
                 o = cyc_put(chain, (u32)sizeof(chain), o, " -> %s",
@@ -1313,7 +1376,12 @@ static void cyc_dfs(u32 start, u32 ty, int depth)
                     seen = 1;
             if (seen || nxt[i] == start)
                 continue;
-            CYC_PATH[CYC_N++] = nxt[i];
+            CYC_PATH[CYC_N] = nxt[i];
+            if (CYC_N < CYC_STACK) {
+                CYC_ELAB[CYC_N] = nlab[i];
+                CYC_ELAB_LEN[CYC_N] = nlablen[i];
+            }
+            CYC_N++;
             cyc_dfs(start, nxt[i], d2 + 1);
             CYC_N--;
         }
@@ -1354,6 +1422,119 @@ static void pa_parse_tu(void)
             continue;
         if (PA_IS_IDENT("foreach") && c6_kw())
             pa_error("'foreach' can only be used inside a function");
+        if (PA_COMPAT_DIAG && PA_IS_IDENT("package")
+            && pa_peek(1) && pa_peek(1)->kind == TK_IDENT) {
+            int pd = 0;
+
+            pa_error("'package' was removed");
+            pa_advance();
+            pa_advance();
+            while (pa_cur()->kind != TK_EOF) {
+                if (pa_is_ch('{')) {
+                    pd++;
+                    pa_advance();
+                    continue;
+                }
+                if (pa_is_ch('}')) {
+                    pd--;
+                    pa_advance();
+                    if (pd <= 0)
+                        break;
+                    continue;
+                }
+                pa_advance();
+            }
+            continue;
+        }
+        if (PA_COMPAT_DIAG && c6_kw() && PA_IS_IDENT("enum")
+            && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+            && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT
+            && TOK_EQ(pa_peek(2), "@")) {
+            int ed = 0;
+
+            pa_error("enums cannot have type parameters");
+            pa_advance();
+            pa_advance();
+            pa_advance();
+            while (pa_cur()->kind != TK_EOF) {
+                if (pa_is_ch('{')) {
+                    ed++;
+                    pa_advance();
+                    continue;
+                }
+                if (pa_is_ch('}')) {
+                    ed--;
+                    pa_advance();
+                    if (ed <= 0) {
+                        if (pa_is_ch(';'))
+                            pa_advance();
+                        break;
+                    }
+                    continue;
+                }
+                pa_advance();
+            }
+            continue;
+        }
+        if (PA_COMPAT_DIAG && c6_kw() && PA_IS_IDENT("spawn")
+            && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+            && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT
+            && tok_eq(pa_peek(2), "(")) {
+            pa_error("'spawn' can only be used inside a function");
+            while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                pa_advance();
+            if (pa_is_ch(';'))
+                pa_advance();
+            continue;
+        }
+        if (PA_COMPAT_DIAG && c6_kw() && PA_IS_IDENT("go")
+            && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+            && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT
+            && tok_eq(pa_peek(2), "(")) {
+            pa_error("'go' was renamed to 'spawn'");
+            while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                pa_advance();
+            if (pa_is_ch(';'))
+                pa_advance();
+            continue;
+        }
+        if (PA_COMPAT_DIAG && pa_cur()->kind == TK_IDENT
+            && !is_typename_tok(pa_cur())
+            && !sym_find(tok_data(pa_cur()), pa_cur()->len)
+            && !sym_find_tag(tok_data(pa_cur()), pa_cur()->len)
+            && !tmpl_find(tok_data(pa_cur()), pa_cur()->len)
+            && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+            && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT
+            && tok_eq(pa_peek(2), "(")) {
+            int qi = 3;
+            int hits_tp = 0;
+
+            for (; qi + 1 < PA_LOOK; qi++) {
+                Tok *qt = pa_peek(qi);
+                Tok *qn = pa_peek(qi + 1);
+
+                if (qt && qt->kind == TK_PUNCT && TOK_EQ(qt, "@")
+                    && qn && qn->kind == TK_IDENT && qn->len == pa_cur()->len
+                    && memcmp(tok_data(qn), tok_data(pa_cur()), qn->len) == 0) {
+                    hits_tp = 1;
+                    break;
+                }
+            }
+            if (hits_tp) {
+                u32 tl = pa_cur()->len;
+                Tok *pt = pa_peek(1);
+
+                pa_error("type parameter '%.*s' is used before it is declared: "
+                         "write '|%.*s| %.*s %.*s(...)'",
+                         (int)tl, tok_data(pa_cur()), (int)tl, tok_data(pa_cur()),
+                         (int)tl, tok_data(pa_cur()), (int)pt->len, tok_data(pt));
+                while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                    pa_advance();
+                if (pa_is_ch(';'))
+                    pa_advance();
+                continue;
+            }
+        }
         /* 模块声明（改写阶段把 `module a.b;` 换成了这条）：
          *   - 必须是本文件里的第一个声明；
          *   - 同一个文件不许写两次；
@@ -1385,6 +1566,8 @@ static void pa_parse_tu(void)
             }
             pa_expect_ch(')');
             (void)pa_accept_ch(';');
+            if (ml && PA_COMPAT_DIAG)
+                pa_imp_add(mnm, ml);
             if (ml) {
                 u32 prev = mod_of_file((u32)mfile);
 
@@ -1507,6 +1690,12 @@ static void pa_parse_tu(void)
                 }
                 pa_func_def(s, &td);
             }
+            /* test 块也是顶层函数定义：它体里排队的函数字面量必须在这里
+             * 排空，不能等下一个顶层声明。native 路径的 pa_func_def 已自行
+             * 排空；C99 发射/语法预检路径会提前 return，如果积攒到十几、
+             * 二十个字面量再一次排空，会超过 SRC_MAX（16）帧栈上限，
+             * tests/fn_lit.c6 的嵌套字面量之前就是这样被丢掉报 EOF 错。 */
+            tmpl_drain();
             continue;
         }
         /* c6 的模块头：`module a.b.c;` / `import a.b.c;`（可能带 `as x`）。
@@ -1515,7 +1704,9 @@ static void pa_parse_tu(void)
         if (c6_kw() && (PA_IS_IDENT("module") || PA_IS_IDENT("import"))) {
             int is_mod = PA_IS_IDENT("module");
             char path[256] = {0};
+            char modname[200] = {0};
             int pn = 0;
+            int mn = 0;
 
             pa_advance();
             /* `import a.b.c;` → 模块文件 a/b/c.c6。单 TU 口径：把模块源码
@@ -1524,8 +1715,12 @@ static void pa_parse_tu(void)
                 if (pa_cur()->kind == TK_IDENT && pn < 240) {
                     u32 k = 0;
 
+                    if (mn > 0 && mn < 190)
+                        modname[mn++] = '.';
                     for (k = 0; k < pa_cur()->len && pn < 240; k++)
                         path[pn++] = tok_data(pa_cur())[k];
+                    for (k = 0; k < pa_cur()->len && mn < 190; k++)
+                        modname[mn++] = tok_data(pa_cur())[k];
                 } else if (pa_is_ch('.') && pn < 240) {
                     path[pn++] = '/';
                 } else if (pa_is_ch('{')) {
@@ -1542,6 +1737,18 @@ static void pa_parse_tu(void)
                 path[pn + 1] = 'c';
                 path[pn + 2] = '6';
                 path[pn + 3] = 0;
+                if (PA_COMPAT_DIAG && !is_mod && mn > 0) {
+                    int di = 0;
+
+                    modname[mn] = 0;
+                    if (!find_include(path, 1, 0, &di)) {
+                        pa_error("cannot find module '%s': expected a file at '%s'",
+                                 modname, path);
+                    } else {
+                        pa_imp_add(modname, (u32)mn);
+                    }
+                    continue;
+                }
                 /* TODO(modules)：这里应该把模块源码内联进来。先把语法吃掉，
                  * 真导入等 pp 栈与解析器当前 token 的同步理清（见 todo P6-1b）。 */
                 (void)is_mod;
@@ -2233,8 +2440,16 @@ static void gen_decl_from_spec(u32 base)
                                 pa_error("'drop' 必须返回 void：它在对象释放时跑，返回值没处去");
                             if (s->fallible)
                                 pa_error("'drop' 不能失败（'!error'）：它在释放时跑，错误没处去");
-                            if (drop_of(st))
-                                pa_error("重复定义了析构函数");
+                            if (drop_of(st)) {
+                                if (PA_COMPAT_DIAG) {
+                                    const char *dtn = sym_tag_name(st);
+
+                                    pa_error("redefinition of '%s_drop'",
+                                             dtn ? dtn : ty_disp(st));
+                                } else {
+                                    pa_error("重复定义了析构函数");
+                                }
+                            }
                             if (CUR_ASYNC_DEF || PA_ASYNC)
                                 pa_error("'async' 函数不能做方法：'drop'");
                             /* 体还没解析，先把"这是析构函数体"记下来 */
@@ -2258,7 +2473,12 @@ static void gen_decl_from_spec(u32 base)
              * 参数表里只有名字（类型默认 int），真正的类型写在 `{` 前面的
              * 声明列表里。这里把声明里的类型回填到参数上。 */
             while (d.knr && !pa_is_ch('{') && pa_cur()->kind != TK_EOF) {
-                u32 b2 = parse_typespec();
+                u32 b2 = 0;
+                int save_ptm_k = PA_IN_PARAM_TYPE;
+
+                PA_IN_PARAM_TYPE = 1;
+                b2 = parse_typespec();
+                PA_IN_PARAM_TYPE = save_ptm_k;
 
                 for (;;) {
                     Declarator dd = {0};

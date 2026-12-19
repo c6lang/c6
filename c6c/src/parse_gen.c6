@@ -20,6 +20,72 @@ static void gen_stmt(void)
         (void)pa_accept_ch(';');
         return;
     }
+    /* 嵌套在函数体里的 async 函数定义：c6 的 async 函数必须定义在文件作用域
+     * （tests/errors/async.c6 的 test_nested）。 */
+    if (c6_kw() && PA_COMPAT_DIAG && PA_IS_IDENT("async")
+        && pa_peek(1) && is_typename_tok(pa_peek(1)))
+        pa_error("'async' functions must have file scope");
+    /* 语句开头的裸 `catch e { ... }` 没有操作数（tests/errors/try.c6 的
+     * test_bare_catch）。 */
+    if (c6_kw() && PA_COMPAT_DIAG && PA_IS_IDENT("catch")
+        && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+        && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT && tok_eq(pa_peek(2), "{"))
+        pa_error("'catch' has no operand");
+    /* C124：`error` 不是一等类型，声明对象/局部量都不行。 */
+    if (PA_COMPAT_DIAG && PA_IS_IDENT("error")
+        && pa_peek(1) && pa_peek(1)->kind == TK_IDENT) {
+        pa_error("'error' is the type of 'err()': it can only be returned from a "
+                 "'T!error' function");
+        while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+            pa_advance();
+        if (pa_is_ch(';'))
+            pa_advance();
+        return;
+    }
+    /* `spawn v;`：操作数不是函数调用。 */
+    if (c6_kw() && PA_COMPAT_DIAG && PA_IS_IDENT("spawn")
+        && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+        && !(pa_peek(2) && pa_peek(2)->kind == TK_PUNCT
+             && (tok_eq(pa_peek(2), "(") || TOK_EQ(pa_peek(2), "@")))) {
+        pa_error("the operand of 'spawn' must be a call of a plain function");
+        while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+            pa_advance();
+        if (pa_is_ch(';'))
+            pa_advance();
+        return;
+    }
+    if (PA_COMPAT_DIAG && PA_IS_IDENT("go")
+        && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+        && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT && tok_eq(pa_peek(2), "(")) {
+        pa_error("'go' was renamed to 'spawn'");
+        while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+            pa_advance();
+        if (pa_is_ch(';'))
+            pa_advance();
+        return;
+    }
+    /* 泛型模板名不带 `@`：`Vect v = …`（C103）。 */
+    if (PA_COMPAT_DIAG && pa_cur()->kind == TK_IDENT
+        && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
+        && !sym_find(tok_data(pa_cur()), pa_cur()->len)
+        && !sym_find_tag(tok_data(pa_cur()), pa_cur()->len)) {
+        Tmpl *bt = tmpl_find(tok_data(pa_cur()), pa_cur()->len);
+
+        if (bt && !bt->is_func) {
+            if (bt->nparam == 1 && bt->param[0])
+                pa_error("'%.*s' is generic: write '%.*s@%.*s'",
+                         (int)bt->nlen, bt->name, (int)bt->nlen, bt->name,
+                         (int)bt->plen[0], bt->param[0]);
+            else
+                pa_error("'%.*s' is generic: write '%.*s@(...)'",
+                         (int)bt->nlen, bt->name, (int)bt->nlen, bt->name);
+            while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                pa_advance();
+            if (pa_is_ch(';'))
+                pa_advance();
+            return;
+        }
+    }
     /* -g：语句开头更新当前行，后面每条 IR 记录都会带上它（见 irfn_push）。
      * 放在这一层是因为它是"语句"的唯一入口：表达式里再怎么跨行，行号也只会
      * 前进到语句粒度——调试时按语句停就够了，不必精确到子表达式。 */
@@ -269,7 +335,11 @@ static void gen_stmt(void)
      * 所以这里就是"调一次、丢掉返回值"。软关键字：只有后面跟
      * `标识符 (` 时才算，`co = 1;` / `co(x)` 之类照旧。 */
     if (PA_IS_IDENT("co") && c6_kw() && pa_peek(1) && pa_peek(1)->kind == TK_IDENT
-        && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT && tok_eq(pa_peek(2), "(")) {
+        && pa_peek(2) && pa_peek(2)->kind == TK_PUNCT
+        && (tok_eq(pa_peek(2), "(")
+            || (PA_COMPAT_DIAG && tok_eq(pa_peek(2), ";")))) {
+        Sym *cop = sym_find(tok_data(pa_peek(1)), pa_peek(1)->len);
+
         pa_advance();
         {
             u32 cv = 0;
@@ -278,8 +348,14 @@ static void gen_stmt(void)
             PA_CO_STMT = 1;
             cv = value_of(gen_expr());
             PA_CO_STMT = 0;
-            if (GEN_TY != ty_thread() && !ty_is_task_ptr(GEN_TY))
-                pa_error("'co' 的操作数必须是一次 async 调用");
+            if (GEN_TY != ty_thread() && !ty_is_task_ptr(GEN_TY)) {
+                if (PA_COMPAT_DIAG && cop && cop->is_func && cop->type
+                    && !ty_is_task_ptr(ty_func_ret(cop->type)))
+                    pa_error("'co' requires an 'async' function: '%s' is a plain "
+                             "function (use 'spawn')", cop->name);
+                else
+                    pa_error("'co' 的操作数必须是一次 async 调用");
+            }
             (void)cv;
             /* `co` 没有句柄：跑完由调度侧（__c6_co_run）自动回收并计失败 */
             irfn_push(&FN, IR_ARG, IRT_U64, 0, cv, 0, 0, 0);
@@ -447,8 +523,12 @@ static void gen_stmt(void)
     if (pa_accept_ch(';'))
         return;
     if (PA_ACCEPT_IDENT("return")) {
-        if (PA_IN_DEFER)
+        if (PA_IN_DEFER) {
             pa_error("'return' is not allowed in a defer body");
+            if (PA_COMPAT_DIAG && PA_IS_IDENT("err") && pa_peek(1)
+                && pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "("))
+                pa_error("'err' is not allowed in a defer body");
+        }
         PA_RET_EXPR = 1;
         PA_LAST_TERM = 1;
         u32 v = 0;
@@ -470,6 +550,16 @@ static void gen_stmt(void)
                 return;
             }
             defer_run_ret(on_err, 0, IRT_VOID);
+            return;
+        }
+        /* `return {…}` 只对聚合/元组返回类型成立（tests/errors/tuple.c6）。 */
+        if (PA_COMPAT_DIAG && pa_is_ch('{')
+            && !ty_is_agg(CUR_TASK_TY ? CUR_TASK_VAL : CUR_RET_TY)) {
+            pa_error("'return {…}' requires a struct, union or tuple return type");
+            while (pa_cur()->kind != TK_EOF && !pa_is_ch(';'))
+                pa_advance();
+            if (pa_is_ch(';'))
+                pa_advance();
             return;
         }
         /* `return {a, b};`：按返回类型就地初始化一个临时聚合，返回它的地址
@@ -747,6 +837,8 @@ static void gen_stmt(void)
      * 语法：foreach ( ['('] T1 n1 [, T2 n2] [')'] = expr ) stmt
      * 展开成"快照 ptr/len + 普通循环"。 */
     if (c6_kw() && PA_ACCEPT_IDENT("foreach")) {
+        if (PA_COMPAT_DIAG && !pa_is_ch('('))
+            pa_error("'foreach' needs a parenthesised head now");
         u32 bty[2] = {0};
         u32 bsl[2] = {0};
         int bnamed[2] = {0};
@@ -856,11 +948,18 @@ static void gen_stmt(void)
             u32 ivty = 0;
             u32 base = 0;
             int lit_n = 0;           /* 被遍历的是字符串字面量时，它的元素个数 */
+            int vla_src = 0;         /* 被遍历的是 VLA（tests/errors/foreach.c6） */
 
             /* `foreach (char c = "abc")`：字面量在表达式里是 `char *`，长度
              * 只有解析时才知道（含结尾 NUL，所以是 token 长度 - 1 再 +1）。 */
             if (pa_cur()->kind == TK_STR && pa_cur()->len >= 2)
                 lit_n = (int)pa_cur()->len - 1;
+            if (pa_cur()->kind == TK_IDENT) {
+                Sym *vsy0 = sym_find(tok_data(pa_cur()), pa_cur()->len);
+
+                if (vsy0 && vsy0->vla_cnt)
+                    vla_src = 1;
+            }
             iv = gen_assign();
             ivty = PEND_LVAL ? PEND_TY : GEN_TY;
             {
@@ -882,13 +981,19 @@ static void gen_stmt(void)
              * 关系；下界是变量时 `iv` 拿到的是它的地址，当循环下界用就一次都
              * 不转（`foreach (int i = lo:hi)`）。 */
             if (two && pa_is_ch(':'))
-                pa_error("a range yields only an index");
+                pa_error("a range yields only an index: write "
+                         "'foreach (size_t i = lo:hi) { ... }'");
             if (!two && nb >= 1 && pa_is_ch(':')) {
                 u32 rloty = ivty;
                 u32 rhity = 0;
 
-                if (!ty_is_int(bty[0]))
-                    pa_error("the index of a 'foreach' must have an integer type");
+                if (!ty_is_int(bty[0])) {
+                    if (PA_COMPAT_DIAG)
+                        pa_error("the index of a 'foreach' must have an integer type, not '%s'",
+                                 ty_disp(bty[0]));
+                    else
+                        pa_error("the index of a 'foreach' must have an integer type");
+                }
                 rlo = iv_lval ? load_lval(base, ivty) : value_of(iv);
                 pa_advance();
                 rhi = value_of(gen_assign());
@@ -903,7 +1008,14 @@ static void gen_stmt(void)
             }
             pslot = irfn_vreg(&FN);
             nslot = irfn_vreg(&FN);
-            if (ty_is_slice(ivty)) {
+            if (vla_src) {
+                if (PA_COMPAT_DIAG)
+                    pa_error("cannot iterate over a variable length array");
+                else
+                    pa_error("foreach 只能遍历数组或切片");
+                irfn_push(&FN, IR_MOV, IRT_PTR, pslot, base, 0, 0, 0);
+                irfn_push(&FN, IR_CONST, IRT_U64, nslot, 0, 0, 0, 0);
+            } else if (ty_is_slice(ivty)) {
                 u32 dv = irfn_vreg(&FN);
                 u32 a8 = irfn_vreg(&FN);
 
@@ -975,6 +1087,14 @@ static void gen_stmt(void)
                         sh = sym_find_fn("has", 3, 1, ipty);
                     if (!shadowed && !sn)
                         sn = sym_find_fn("next", 4, 1, ipty);
+                    if (!shadowed && sh && ipty
+                        && (ty_func_nparams(sh->type) < 1
+                            || ty_func_param(sh->type, 0) != ipty))
+                        sh = NULL;
+                    if (!shadowed && sn && ipty
+                        && (ty_func_nparams(sn->type) < 1
+                            || ty_func_param(sn->type, 0) != ipty))
+                        sn = NULL;
                     /* 签名口径和参考实现一致：两个都只收接收者，has 返回整数 */
                     if (sh && ty_func_nparams(sh->type) != 1)
                         pa_error("iterator method 'has' must take only the receiver");
@@ -1006,9 +1126,20 @@ static void gen_stmt(void)
                                      "it in '@%s'", ty_disp(nret), ty_disp(nret));
                     }
                 }
-                if (!iter_ifx && (!sh || !sh->is_func || !sn || !sn->is_func))
-                    pa_error("cannot iterate over '%s' (no 'has'/'next' iterator: use a "
-                             "slice parameter 'T[:]', or '(T[:]){p, n}')", ty_disp(ivty));
+                if (!iter_ifx && (!sh || !sh->is_func || !sn || !sn->is_func)) {
+                    if (PA_COMPAT_DIAG) {
+                        if (ty_is_agg(ivty))
+                            pa_error("cannot iterate over '%s' (no 'has'/'next' iterator: "
+                                     "expose a slice member 'T[:] items', or define "
+                                     "'int has(T *); E next(T *);')", ty_disp(ivty));
+                        else
+                            pa_error("cannot iterate over '%s' (no 'has'/'next' iterator: "
+                                     "use a slice parameter 'T[:]', or '(T[:]){p, n}')",
+                                     ty_disp(ivty));
+                    } else
+                        pa_error("cannot iterate over '%s' (no 'has'/'next' iterator: use a "
+                                 "slice parameter 'T[:]', or '(T[:]){p, n}')", ty_disp(ivty));
+                }
                 if (ty_is_ptr(ivty)) {
                     /* 已经是指针：迭代器地址就是它的**值**。注意别用 base
                      * ——`foreach (int v = p)` 的 p 是左值，base 是它的地址，
@@ -1053,7 +1184,16 @@ static void gen_stmt(void)
                 irfn_push(&FN, IR_CONST, IRT_U64, cnt, 0, 0, 0, (u32)lit_n);
                 irfn_push(&FN, IR_MOV, IRT_U64, nslot, cnt, 0, 0, 0);
             } else {
-                pa_error("foreach 只能遍历数组或切片");
+                if (PA_COMPAT_DIAG) {
+                    if (ty_is_int(ivty))
+                        pa_error("cannot iterate over '%s' (write a range: "
+                                 "'foreach (size_t i = lo:hi) { ... }')", ty_disp(ivty));
+                    else
+                        pa_error("cannot iterate over '%s' (no 'has'/'next' iterator: "
+                                 "use a slice parameter 'T[:]', or '(T[:]){p, n}')",
+                                 ty_disp(ivty));
+                } else
+                    pa_error("foreach 只能遍历数组或切片");
                 irfn_push(&FN, IR_MOV, IRT_PTR, pslot, base, 0, 0, 0);
                 irfn_push(&FN, IR_CONST, IRT_U64, nslot, 0, 0, 0, 0);
             }

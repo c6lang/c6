@@ -1076,6 +1076,20 @@ static void do_include(int is_next)
         start = PP_TOP->dir_index + 1;
     f = find_include(name, quoted, start, &dir_index);
     if (!f) {
+        if (C6C_COMPAT_MODE && name) {
+            u32 nl = (u32)strlen(name);
+            if (nl > 3 && strcmp(name + nl - 3, ".c6") == 0) {
+                char mn[160] = {0};
+                u32 k = 0;
+                for (; k + 3 < nl && k + 1 < sizeof(mn); k++)
+                    mn[k] = name[k] == '/' ? '.' : name[k];
+                mn[k] = 0;
+                diag_error(PP_TOP->f, line[0].off,
+                           "cannot find module '%s': expected a file at '%s'",
+                           mn, name);
+                return;
+            }
+        }
         diag_error(PP_TOP->f, line[0].off, "找不到头文件 '%s'", name);
         return;
     }
@@ -1449,8 +1463,14 @@ static void handle_directive(void)
         if (pp_active())
             diag_warn(PP_TOP->f, t.off, "#warning %s", n > 0 ? tok_data(&line[0]) : "");
     } else {
-        if (pp_active())
-            diag_warn(PP_TOP->f, t.off, "忽略未知的预处理指令 '#%s'", d);
+        if (pp_active()) {
+            if (DIR_IS("macro"))
+                diag_error(PP_TOP->f, t.off, "'#macro' is gone: write 'stmt name(expr a, "
+                           "ident n) { ... }' instead (the leading role says how the "
+                           "expansion is used)");
+            else
+                diag_warn(PP_TOP->f, t.off, "忽略未知的预处理指令 '#%s'", d);
+        }
         skip_line();
     }
 #undef DIR_IS

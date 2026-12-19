@@ -365,10 +365,11 @@ static int pa_at_typename(void)
 
         return !(tq && tq->is_func);
     }
-    /* `async (int, int) f()` / `async T f()`：async 是说明符，后面跟类型 */
+    /* `async (int, int) f()` / `async T f()` / `async @T f()`：async 是说明符 */
     if (pa_cur()->kind == TK_IDENT && TOK_EQ(pa_cur(), "async") && pa_peek(1)
         && (pa_peek(1)->kind == TK_IDENT
-            || (pa_peek(1)->kind == TK_PUNCT && tok_eq(pa_peek(1), "("))))
+            || (pa_peek(1)->kind == TK_PUNCT
+                && (tok_eq(pa_peek(1), "(") || tok_eq(pa_peek(1), "@")))))
         return 1;
     /* 模块限定的类型名 `tu.module.Point p;`：单 TU 文本导入下前缀只是命名空间
      * 装饰，看最后一段是不是类型即可。 */
@@ -403,8 +404,18 @@ static int pa_at_typename(void)
             if ((ls && ls->kind == SC_TYPEDEF)
                 || sym_find_tag(tok_data(lt), lt->len))
                 return 1;
+            /* compat：哪怕最后一段还不是类型，只要点号链后面跟标识符，
+             * 就是声明位置（`tu.imp.Nope x = …`），交给类型解析报未声明。 */
+            if (PA_COMPAT_DIAG && pa_peek(kq)
+                && pa_peek(kq)->kind == TK_IDENT)
+                return 1;
         }
     }
+    if (PA_COMPAT_DIAG && pa_cur()->kind == TK_IDENT
+        && !sym_find(tok_data(pa_cur()), pa_cur()->len)
+        && sym_find_tag(tok_data(pa_cur()), pa_cur()->len)
+        && pa_peek(1) && pa_peek(1)->kind == TK_IDENT)
+        return 1;
     /* 托管类型开头的类型位置：`@int` / `weak @Node` / `shared @T` / `own @T`。
      * 函数字面量的返回类型就可能是 `@int`（`tests/fn_lit.c6`）。 */
     if (pa_is_ch('@'))

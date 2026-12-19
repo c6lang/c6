@@ -1062,6 +1062,32 @@ static void std_em_warn(void *ctx, AstUnit *u, int line, int col,
                 path.s.len, path.s.data, ol, oc, msg ? msg : "");
     else
         fprintf(stderr, "c6c: warning: %s\n", msg ? msg : "");
+    /* 模块未知成员的隐式调用：C99 侧 cc 最终会报 undefined reference；
+     * --emit-c 失败不落产物/不跑 cc 时也要把那个符号名按同一口径打出来
+     * （module_import:test_unknown_member_call 的 EXPECT/EXPECT-C99）。 */
+    if (msg) {
+        const char *q = strstr(msg, "implicit declaration of function '");
+
+        if (q) {
+            const char *p = q + strlen("implicit declaration of function '");
+            const char *e = strchr(p, '\'');
+            char mang[256] = {0};
+            int k = 0;
+
+            if (e) {
+                for (; p < e && k < (int)sizeof(mang) - 3; p++) {
+                    if (*p == '.') {
+                        mang[k++] = '_';
+                        mang[k++] = '_';
+                    } else
+                        mang[k++] = *p;
+                }
+                mang[k] = 0;
+                if (k > 0)
+                    fprintf(stderr, "error: unresolved reference to '%s'\n", mang);
+            }
+        }
+    }
 }
 
 /* 发射失败时把产物缓冲里的 TODO 注释摘出来打 stderr（纯诊断路径）。
@@ -2196,6 +2222,11 @@ static int std_emitc_dump(int argc, char **argv, int at)
         final[finallen] = 0;
         free(inc);
         free(body);
+        if (C6C_EMIT_PREFAIL) {
+            fprintf(stderr, "c6c: --emit-c-ast: error: 有错误，未写任何输出\n");
+            free(final);
+            return 1;
+        }
         if (std_em_write_atomic(outpath, final, finallen) != 0) {
             fprintf(stderr, "c6c: --emit-c-ast: 写不了 %s\n", outpath);
             free(final);
@@ -2286,6 +2317,10 @@ static int std_emitc_dump(int argc, char **argv, int at)
                 any_rt = 1;
                 rt_flags |= emitc_runtime_flags(&e);
             }
+        }
+        if (C6C_EMIT_PREFAIL) {
+            fprintf(stderr, "c6c: --emit-c-ast: error: 有错误，未写任何输出\n");
+            return 1;
         }
         if (any_rt) {
             const char *root = outdir ? o.out : ".";

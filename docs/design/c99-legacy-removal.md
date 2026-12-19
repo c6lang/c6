@@ -9,7 +9,7 @@
 > 自举链（`selfhost`）与 tcc 形态那条 C99 路都**不依赖**它，仓库里也**没有**任何
 > 提交进版本库的 `--emit-c` 期望产物，删除的阻力全在五条消费脚本与文档口径上。
 >
-> **2026-12-19 现状提示**：本页是 2026-12-15 删除面调研/迁移历史快照；旧后端与 `c6c99` 已按 §6 计划删除（完成账见 [c99-switch-surface.md](c99-switch-surface.md) §8c/§11）。现行 C99 门禁：`c99cli` 136、`c99ext` 62、`c99import` 38、新增 `c99c6` 114（tests/ 全语料 111 份 + 3 EXPECT-C99 片段），见 [c99-backend.md](../reference/c99-backend.md)。
+> **2026-12-19 现状提示**：本页是 2026-12-15 删除面调研/迁移历史快照；旧后端与 `c6c99` 已按 §6 计划删除（完成账见 [c99-switch-surface.md](c99-switch-surface.md) §8c/§11）。现行 C99 门禁：`c99cli` 136、`c99ext` 62、`c99import` 38、新增 `c99c6` 429（tests/ 全语料 111 份 + 3 EXPECT-C99 片段 + 315 条普通 EXPECT 片段），见 [c99-backend.md](../reference/c99-backend.md)。
 
 ## 0. 七节结论速览
 

@@ -293,3 +293,10 @@ int handle(const char *s)
 ```
 
 语法规范（EBNF）见 [docs/reference/grammar.md](../reference/grammar.md)。
+
+## 编译期诊断文本
+
+`tests/errors/*.c6` 的普通 `// EXPECT` 英文诊断在 native `-fsyntax-only` 与 public
+`c6c --emit-c -D<片段>` 两条路径上都逐条核对；public 发射失败时 rc!=0 且不落产物
+（无 `-D` 常规发射保留 C99 后端既有扩展语义）。完整 C1–C138 诊断文案与门禁账见
+[diagnostics.md](../reference/diagnostics.md) 与 [c99-backend.md](../reference/c99-backend.md)。

@@ -10,6 +10,10 @@ typedef struct Diag {
 } Diag;
 
 static Diag DG;
+/* public --emit-c 的诊断兼容模式标记：pp.c6 在 parse_gc.c6 之前展开，
+ * 需要提前知道当前是不是 compat 预检，才能把缺模块等预处理诊断也切成
+ * 上游英文口径。 */
+static int C6C_COMPAT_MODE = 0;
 
 /* 一行已经拼好的诊断打到 stderr。解析器（parse.c6 的 pa_error /
  * pa_warn_tcc）也走这里；计数留在各自的调用方（diag_vreport 数 DG，

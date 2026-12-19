@@ -858,6 +858,13 @@ static TmplSaved tmpl_sv;
 static void tmpl_save_state(TmplSaved *sv);
 static void tmpl_restore_state(TmplSaved *sv);
 
+/* compat：正在实例化的模板链（检测模板体里直接/间接实例化自己）。 */
+#define TMPL_ACTIVE_MAX 80
+static Tmpl *TMPL_ACTIVE[TMPL_ACTIVE_MAX];
+static u32 TMPL_ACTIVE_RES[TMPL_ACTIVE_MAX];
+static int NTMPL_ACTIVE;
+static int PA_TMPL_FWD_DECL = 0;
+
 static u32 tmpl_inst(Tmpl *t, const u32 *args)
 {
     u32 i = 0;
@@ -879,6 +886,16 @@ static u32 tmpl_inst(Tmpl *t, const u32 *args)
                 same = 0;
         if (same)
             return t->inst_res[i];
+    }
+    if (PA_COMPAT_DIAG) {
+        int ai = 0;
+
+        for (ai = 0; ai < NTMPL_ACTIVE; ai++)
+            if (TMPL_ACTIVE[ai] == t) {
+                pa_error("cannot instantiate '%.*s' inside its own definition",
+                         (int)t->nlen, t->name);
+                return TMPL_ACTIVE_RES[ai];
+            }
     }
     m[0] = 0;
     for (k = 0; k < t->nparam; k++) {
@@ -931,7 +948,15 @@ static u32 tmpl_inst(Tmpl *t, const u32 *args)
     }
     if (t->n == 0) {
         /* 前置声明的模板（`struct Fwd@T;`）：没有体，实例化出一个不完整类型 */
+        if (PA_COMPAT_DIAG && !PA_TMPL_FWD_DECL)
+            pa_error("instantiation of undefined template '%.*s'", (int)t->nlen,
+                     t->name);
         return cid;
+    }
+    if (PA_COMPAT_DIAG && NTMPL_ACTIVE < TMPL_ACTIVE_MAX) {
+        TMPL_ACTIVE[NTMPL_ACTIVE] = t;
+        TMPL_ACTIVE_RES[NTMPL_ACTIVE] = cid;
+        NTMPL_ACTIVE++;
     }
     scope_enter();
     for (k = 0; k < t->nparam; k++) {
@@ -993,6 +1018,8 @@ static u32 tmpl_inst(Tmpl *t, const u32 *args)
         for (i = 0; i < t->ninst; i++)
             if (t->inst_res[i] == cid)
                 t->inst_res[i] = ty;
+        if (PA_COMPAT_DIAG && NTMPL_ACTIVE > 0)
+            NTMPL_ACTIVE--;
         return ty;
     }
     /* 模板体里可能带**方法**。方法是真函数，`pa_func_def` 会 irfn_reset +
@@ -1066,6 +1093,8 @@ static u32 tmpl_inst(Tmpl *t, const u32 *args)
     for (i = 0; i < t->ninst; i++)
         if (t->inst_res[i] == cid)
             t->inst_res[i] = ty;
+    if (PA_COMPAT_DIAG && NTMPL_ACTIVE > 0)
+        NTMPL_ACTIVE--;
     return ty;
 }
 
@@ -1143,7 +1172,18 @@ static u32 tmpl_arg_ty(int allow_ptr)
 {
     u32 t = 0;
     int save = PA_TYPE_ATOM;
+    Tok *st = pa_cur();
 
+    if (PA_COMPAT_DIAG && !PA_TMPL_FWD_DECL && st
+        && st->kind == TK_IDENT && !is_typename_tok(st)
+        && !sym_find(tok_data(st), st->len)
+        && !sym_find_tag(tok_data(st), st->len)
+        && !tmpl_find(tok_data(st), st->len)) {
+        pa_error("'%.*s' undeclared (a type parameter is only visible inside "
+                 "its template)", (int)st->len, tok_data(st));
+        pa_advance();
+        return ty_int();
+    }
     PA_TYPE_ATOM = 1;
     t = parse_typespec();
     PA_TYPE_ATOM = save;
@@ -1197,9 +1237,17 @@ static void tmpl_def_check(const char *nm, u32 len, int kind)
 }
 
 /* 按模板声明的形参种类解析实参表：类型形参吃类型，值形参吃常量表达式。 */
+static int PA_TMPL_ARGS_DEPTH;
+
 static u32 tmpl_parse_args(Tmpl *t, u32 *args, int paren)
 {
     u32 na = 0;
+
+    PA_TMPL_ARGS_DEPTH++;
+    if (PA_COMPAT_DIAG && PA_GEN_DEPTH_WARN && PA_TMPL_ARGS_DEPTH == 3)
+        pa_compat_warn("generic instantiation nested 3 deep");
+    if (PA_COMPAT_DIAG && PA_TMPL_ARGS_DEPTH == 65)
+        pa_error("generic instantiation nested too deeply (max 64)");
 
     /* 值形参必须用括号形式实例化：`Arr@4` 里的 4 到底是类型还是值看不出来
      * （tests/errors/generic.c6 的 test_value_arg_parens）。 */
@@ -1209,10 +1257,11 @@ static u32 tmpl_parse_args(Tmpl *t, u32 *args, int paren)
                  (int)t->nlen, t->name, (int)t->nlen, t->name);
     if (paren)
         pa_expect_ch('(');
-    while (na < TMPL_NPARAM && na < t->nparam && pa_cur()->kind != TK_EOF) {
+    while (pa_cur()->kind != TK_EOF
+           && (paren ? !pa_is_ch(')') : (na < t->nparam))) {
         if (paren && pa_is_ch(')'))
             break;
-        if (t->pkind[na]) {
+        if (t && na < t->nparam && t->pkind[na]) {
             i64 v4 = (i64)const_expr();
             u32 vty4 = t->pvty[na];
 
@@ -1236,12 +1285,22 @@ static u32 tmpl_parse_args(Tmpl *t, u32 *args, int paren)
                                  ty_disp(vty4));
                 }
             }
-            args[na] = (u32)v4;
+            if (na < TMPL_NPARAM)
+                args[na] = (u32)v4;
+        } else if (t && na >= t->nparam) {
+            int save_ta = PA_TMPL_ARG;
+
+            PA_TMPL_ARG = 1;
+            (void)tmpl_arg_ty(paren);
+            PA_TMPL_ARG = save_ta;
         } else {
             int save_ta = PA_TMPL_ARG;
 
             PA_TMPL_ARG = 1;
-            args[na] = tmpl_arg_ty(paren);
+            if (na < TMPL_NPARAM)
+                args[na] = tmpl_arg_ty(paren);
+            else
+                (void)tmpl_arg_ty(paren);
             PA_TMPL_ARG = save_ta;
         }
         na++;
@@ -1253,9 +1312,16 @@ static u32 tmpl_parse_args(Tmpl *t, u32 *args, int paren)
     if (paren)
         pa_expect_ch(')');
     /* 实参个数必须和形参个数对上（tests/errors/generic.c6 的 zero_arg 等） */
-    if (t && t->name && na < t->nparam)
-        pa_error("'%.*s' needs %u type argument(s) (got %u)",
-                 (int)t->nlen, t->name, (unsigned)t->nparam, (unsigned)na);
+    if (t && t->name && na != t->nparam) {
+        if (PA_COMPAT_DIAG)
+            pa_error("'%.*s' needs %u type argument%s (got %u)",
+                     (int)t->nlen, t->name, (unsigned)t->nparam,
+                     t->nparam == 1 ? "" : "s", (unsigned)na);
+        else
+            pa_error("'%.*s' needs %u type argument(s) (got %u)",
+                     (int)t->nlen, t->name, (unsigned)t->nparam, (unsigned)na);
+    }
+    PA_TMPL_ARGS_DEPTH--;
     return na;
 }
 
@@ -1531,6 +1597,12 @@ static Sym *fnlit_parse_sym(void)
     PA_TYPE_ATOM = 1;
     ret = parse_typespec();
     PA_TYPE_ATOM = save_at;
+    if (PA_COMPAT_DIAG && pa_cur()->kind == TK_IDENT && pa_peek(1)
+        && pa_peek(1)->kind == TK_PUNCT && TOK_EQ(pa_peek(1), "(")) {
+        pa_error("a function literal has no name: '%.*s'", (int)pa_cur()->len,
+                 tok_data(pa_cur()));
+        pa_advance();
+    }
     snprintf(nm, sizeof(nm), "__fnlit_%u", (unsigned)NFNLIT++);
     d.name = arena_strdup(&A_main, nm);
     d.nlen = (u32)strlen(nm);
@@ -1580,9 +1652,35 @@ static Sym *fnlit_parse_sym(void)
                     if (t->kind == TK_IDENT
                         && (TOK_EQ(t, "struct") || TOK_EQ(t, "union")
                             || TOK_EQ(t, "enum"))) {
+                        if (PA_COMPAT_DIAG && ti + 1 < ntok
+                            && CAP_TOK[ti + 1].kind == TK_IDENT) {
+                            Tok *tt = &CAP_TOK[ti + 1];
+                            Sym *tg = sym_find_tag(tok_data(tt), tt->len);
+
+                            if (tg && tg->val
+                                && (is_local_agg((u32)tg->val)
+                                    || sym_in_cur_scope(tg)))
+                                pa_error("a function literal cannot capture '%.*s': "
+                                         "without captures it is a plain function "
+                                         "pointer, so its body sees only its "
+                                         "parameters and the file scope (pass the "
+                                         "value in as a parameter)",
+                                         (int)tt->len, tok_data(tt));
+                        }
                         ti++;
                         decl = 1;
                         continue;
+                    }
+                    if (PA_COMPAT_DIAG && is_typename_tok(t)) {
+                        Sym *ts = sym_find(tok_data(t), t->len);
+
+                        if (ts && ts->kind == SC_TYPEDEF && sym_in_cur_scope(ts))
+                            pa_error("a function literal cannot capture '%.*s': "
+                                     "without captures it is a plain function "
+                                     "pointer, so its body sees only its "
+                                     "parameters and the file scope (pass the "
+                                     "value in as a parameter)",
+                                     (int)t->len, tok_data(t));
                     }
                     if (is_typename_tok(t)) {
                         decl = 1;
@@ -1675,9 +1773,20 @@ static Sym *fnlit_parse_sym(void)
                 }
                 {
                     Sym *cs = sym_find(tok_data(t), t->len);
+                    Scope *rq = SCOPE;
                     u32 k = 0;
                     int dup = 0;
 
+                    while (rq && rq->up)
+                        rq = rq->up;
+                    if (PA_COMPAT_DIAG && cs && cs->kind == SC_GLOBAL
+                        && cs->is_static && cs->sid
+                        && (!rq || cs->sid != rq->id)) {
+                        pa_error("a closure cannot capture the block-scope "
+                                 "'static' '%.*s': move it to file scope",
+                                 (int)t->len, tok_data(t));
+                        continue;
+                    }
                     if (!cs || (cs->kind != SC_LOCAL && cs->kind != SC_PARAM))
                         continue;
                     /* 能被拷进环境对象的只有"普通的值/托管引用"：
@@ -1879,6 +1988,7 @@ static u32 parse_agg_spec(int is_union)
         {
             int paren = 0;
             int is_def = 0;
+            int closed = 0;
 
             pa_advance();                 /* 吃掉 '@' */
             if (pa_is_ch('(')) {
@@ -1899,11 +2009,17 @@ static u32 parse_agg_spec(int is_union)
                         if (depth == 0) {
                             Tok *nx = pa_peek(k + 1);
 
+                            closed = 1;
                             is_def = (nx->kind == TK_PUNCT && TOK_EQ(nx, "{"));
                             break;
                         }
                     }
                 }
+                /* 前瞻窗口只有 16 个 token：参数表太长时看不到配对的 `)`。
+                 * 这里只按“括号没闭合”当定义处理，交给参数收集循环去报
+                 * `too many type parameters`（tests/errors/generic.c6）。 */
+                if (PA_COMPAT_DIAG && !closed)
+                    is_def = 1;
             } else {
                 Tok *p1 = pa_peek(0);
                 Tok *p2 = pa_peek(1);
@@ -1973,9 +2089,13 @@ static u32 parse_agg_spec(int is_union)
                     pa_advance();
                     return ty_agg(NULL, NULL, 0, is_union, 0);
                 }
+                if (was_fwd)
+                    PA_TMPL_FWD_DECL = 1;
                 PA_NO_NAME = 1;
                 na = tmpl_parse_args(t0, args, paren);
                 PA_NO_NAME = save_nn;
+                if (was_fwd)
+                    PA_TMPL_FWD_DECL = 0;
                 /* 前置声明的形参只是那串标识符：它们不是真正的类型名，
                  * 类型解析认不出来，会把 token 留在原地（`struct Fwd@T;`
                  * 的 `T` 于是被外面当成变量名，报一堆莫名其妙的错）。
@@ -1986,6 +2106,10 @@ static u32 parse_agg_spec(int is_union)
                         if (!pa_accept_ch(','))
                             break;
                     }
+                    /* 声明本身不产生类型、也不能在这里调 tmpl_inst：那会用
+                     * 假实参（未解析的 T 落成 int）占住实例缓存，后面真写
+                     * `Fwd@int` 时短路返回，漏掉 undefined template 诊断。 */
+                    return ty_int();
                 }
                 return tmpl_inst(t0, args);
             }
@@ -2029,6 +2153,12 @@ static u32 parse_agg_spec(int is_union)
                     }
                     if (!pa_accept_ch(','))
                         break;
+                }
+                if (PA_COMPAT_DIAG && npar >= TMPL_NPARAM && !pa_is_ch(')')) {
+                    pa_error("too many type parameters");
+                    while (pa_cur()->kind != TK_EOF && !pa_is_ch(')')
+                           && !pa_is_ch('{') && !pa_is_ch(';'))
+                        pa_advance();
                 }
                 pa_expect_ch(')');
             }
@@ -2113,6 +2243,10 @@ static u32 parse_agg_spec(int is_union)
             c6_auto_typedef(nm, k, (u32)s->val);
         }
         ty = parse_struct_body(cid, tag, is_union);
+        if (PA_COMPAT_DIAG) {
+            pa_incomplete_done(cid);
+            pa_incomplete_done(ty);
+        }
         if (NPACK_SAVE > 0) {
             NPACK_SAVE--;
             TY_PACK = PACK_SAVE[NPACK_SAVE & 31];
@@ -2165,6 +2299,7 @@ static u32 parse_agg_spec(int is_union)
         ty = ty_agg(NULL, NULL, 0, is_union, 1u + (u32)(hv & 0x7FFFFFFFu));
         s = sym_add_tag(nm, k, ty);
         s->val = (i64)ty;
+        pa_incomplete_add(ty);
     }
     return ty;
 }
@@ -2235,6 +2370,8 @@ static u32 parse_enum_spec(void)
             etaglen = pa_cur()->len;
             has_tag = 1;
         }
+        if (has_tag)
+            pa_etag_add(etag, etaglen);
         pa_advance();
     }
     if (has_tag && etaglen == 5 && memcmp(etag, "Error", 5) == 0 && CUR_FILE)
@@ -2265,6 +2402,23 @@ static u32 parse_enum_spec(void)
         k = t->len < 200 ? t->len : 200;
         memcpy(nm, tok_data(t), k);
         pa_advance();
+        /* `Color.` 后面没写成员名（tests/errors/enum_scope.c6 的
+         * test_no_name / test_qualifier_only）。 */
+        if (pa_is_ch('.')
+            && !(pa_peek(1) && pa_peek(1)->kind == TK_IDENT)) {
+            if (PA_COMPAT_DIAG)
+                pa_error("enumerator name expected after '.'");
+            else
+                pa_error("枚举常量名缺失");
+            pa_advance();
+            if (pa_accept_ch('='))
+                val = (u32)(i32)const_expr();
+            while (!pa_is_ch('}') && !pa_is_ch(',') && pa_cur()->kind != TK_EOF)
+                pa_advance();
+            if (!pa_accept_ch(','))
+                break;
+            continue;
+        }
         /* c6 的限定成员名 `Color.RED`：常量同时按 "Color.RED" 登记，
          * 这样两个枚举可以有同名的成员（C 的裸名会撞车）。 */
         if (pa_is_ch('.') && pa_peek(1) && pa_peek(1)->kind == TK_IDENT

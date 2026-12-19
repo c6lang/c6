@@ -918,10 +918,19 @@ static u32 gen_assign(void)
                         mv_clear(lsym->slot);
                     /* 托管形参是**借**来的：它不拥有对象，改写它等于让调用方
                      * 的那份引用无处安放（tests/errors/gc_borrow.c6）。 */
-                    if (lmgd == 1 && lsym && lsym->kind == SC_PARAM && in_c6_tu())
-                        pa_error("'%s@%s' is a borrow: it owns nothing, so it cannot "
-                                 "be reassigned", lsym->is_shared ? "shared " : "",
-                                 ty_disp(lsym->type));
+                    if (lmgd == 1 && lsym && lsym->kind == SC_PARAM && in_c6_tu()) {
+                        if (PA_COMPAT_DIAG)
+                            pa_error("'%s@%s' is a borrow: it owns nothing, so it "
+                                     "cannot be reassigned",
+                                     lsym->is_shared ? "shared " : "",
+                                     ty_disp(ty_is_ptr(lsym->type)
+                                             ? ty_target(lsym->type) : lsym->type));
+                        else
+                            pa_error("'%s@%s' is a borrow: it owns nothing, so it "
+                                     "cannot be reassigned",
+                                     lsym->is_shared ? "shared " : "",
+                                     ty_disp(lsym->type));
+                    }
 
                     if (rmgd) {
                         if (!mgd_tmp_take(r))

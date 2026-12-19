@@ -83,7 +83,8 @@ if(BUILD_TESTING)
   set_tests_properties(c6c-c99import PROPERTIES LABELS "c6c" TIMEOUT 900
                        RESOURCE_LOCK "c6c-builddir")
 
-  # tests/ 全语料 C99 门禁（111 份语料 + 3 EXPECT-C99 片段 = 114 项检查）。脚本只读
+  # tests/ 全语料 C99 门禁（111 份语料 + 3 EXPECT-C99 片段 + 315 条普通 EXPECT
+  # 片段 = 429 项检查；普通 EXPECT 逐片段 -D 兼容预检，失败非零且不落产物）。脚本只读
   # 语料、产物全在 mktemp，不写 c6c/build/，仍挂同一把 RESOURCE_LOCK 与 public
   # C99 家族一起串行，避免和写 builddir 的用例并发抢资源。
   add_test(NAME c6c-c99c6
