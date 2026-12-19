@@ -4086,6 +4086,8 @@ static void ps_struct_body(Parser *self, AstDecl *d, AstType *at, int is_union,
                     m->line = dl;
                     m->col = dc;
                     m->flags = mflags | (ffall ? AST_DF_FALLIBLE : 0);
+                    m->gparams = gps;
+                    m->gparams_tail = ps_gparam_last(gps);
                 }
                 if (ps_at(self, "{"))
                     m->body = ps_block(self);
@@ -4317,6 +4319,8 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
         at->name = tag;
         at->line = l;
         at->col = c;
+        at->gparams = gps;
+        at->gparams_tail = ps_gparam_last(gps);
     }
     if (tag.s.len) {
         sem = ty_new(self->prog, is_union ? TY_UNION : TY_STRUCT, -1);
@@ -4332,6 +4336,10 @@ static AstType *ps_struct_spec(Parser *self, int is_union)
             tmp = d_union(&self->b, tag, 0);
         else
             tmp = d_struct(&self->b, tag, 0);
+        if (tmp) {
+            tmp->gparams = gps;
+            tmp->gparams_tail = ps_gparam_last(gps);
+        }
         ps_struct_body(self, tmp, at, is_union, gps);
         ap = 0;
         aa = 0;
@@ -7734,7 +7742,9 @@ static int ps_is_decl(Parser *self)
      * 块作用域 typedef 自己仍是类型名，不按变量遮蔽处理。 */
     if (self->curfunc) {
         ls = parse_local_find(self->prog, self->curfunc, self->tok.text);
-        if (ls && ls->kind != SYM_TYPEDEF)
+        /* 局部 struct/enum tag 不按变量遮蔽类型名（struct Local@U 之后写
+         * Local@short 仍必须走类型解析）。 */
+        if (ls && ls->kind != SYM_TYPEDEF && ls->kind != SYM_TAG)
             return 0;
     }
     if (ps_is_ident(self, "typeof") || ps_is_ident(self, "__typeof__"))
@@ -7936,6 +7946,8 @@ static AstStmt *ps_decl_stmt(Parser *self)
         if (ad) {
             ad->line = base->line ? base->line : sl;
             ad->col = base->col ? base->col : sc;
+            ad->gparams = base->gparams;
+            ad->gparams_tail = base->gparams_tail;
             if (base->flags & AST_TF_PACKED)
                 ad->flags |= AST_DF_PACKED;
             ad->align = base->align;

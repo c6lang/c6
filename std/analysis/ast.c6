@@ -389,6 +389,8 @@ struct AstType {
     AstType *of_type;        /* AT_TYPEOF 的类型 */
     AstGenArg *args;         /* AT_GENERIC 的实参链 */
     AstGenArg *args_tail;
+    AstGenParam *gparams;    /* 本地 struct 模板形参链（仅定义节点） */
+    AstGenParam *gparams_tail;
 };
 
 /* ---- 表达式 ---- */

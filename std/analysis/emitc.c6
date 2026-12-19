@@ -172,8 +172,8 @@ import std.analysis.ast;
 #endif
 
 enum EmitCLimits {
-    EMITC_MAX_SLICES = 32,
-    EMITC_MAX_TUPLES = 32,
+    EMITC_MAX_SLICES = 64,
+    EMITC_MAX_TUPLES = 64,
     EMITC_INDENT_MAX = 16,
     EMITC_FLOAT_DIGITS = 6,
     /* 简易名字->类型表（作用域/函数原型/全局变量的推断用）
@@ -183,8 +183,12 @@ enum EmitCLimits {
     EMITC_MAX_CLEANUPS = 64,
     EMITC_MAX_SCOPES = 64,
     EMITC_MAX_TRY = 16,
-    EMITC_MAX_GEN = 32,
-    EMITC_MAX_GENARGS = 4,
+    EMITC_MAX_GEN = 160,
+    EMITC_MAX_GENARGS = 8,
+    /* 泛型实参规范化/合成节点池（两趟同序分配） */
+    EMITC_MAX_GENSUB = 1024,
+    EMITC_MAX_GENSUB_ARGS = 2560,
+    EMITC_MAX_GENSUB_EXPR = 512,
     EMITC_MAX_IFACE = 32,
     EMITC_MAX_CSIG = 32,
     EMITC_MAX_TYPEOF = 32,   /* typeof 解析缓存 / 合成类型槽（两趟同序分配） */
@@ -279,6 +283,9 @@ struct EmSpawn {
     int bad;                 /* 签名不支持 -> 发射时报未支持构造 */
     int has_managed;         /* 有受管/shared 形参，实参块要 retain/release */
     int scalar_ret;          /* 返回指针/整数，可经句柄 value() 带出 */
+    int gen_fi;              /* 泛型函数应用（@app）实例下标；非泛型 = -1 */
+    AstGenParam *gparams;    /* 泛型实例的形参表（发射期类型替换） */
+    AstGenArg *gargs;        /* 泛型实例的实参链 */
 };
 
 /* 运行时模式（--c99-runtime=shared|inline|none 的发射层位）：
@@ -596,6 +603,7 @@ struct EmitC {
     AstType *cur_ret;
     int cur_fallible;
     AstStmt *cur_body;
+    AstDecl *cur_fn_decl;   /* 当前源码函数（__func__ 取源码名，不是 mangle 名） */
     /* 清理体发射上下文：iserr()/err() 按当前出口折叠 */
     int in_cleanup;
     int cleanup_err;
@@ -610,18 +618,48 @@ struct EmitC {
     /* 推断的普通函数指针变量类型（AT_PTR->AT_FUNC 合成槽，两趟同序分配） */
     AstType syn_fnp[EMITC_MAX_FNLIT * 2];
     int n_syn_fnp;
-    /* 简单 struct 泛型单态化：模板表与实例表（Vec@T -> struct Vec_int） */
+    /* 泛型单态化：模板表（struct/union/typedef/函数模板）与实例表 */
     AstDecl *gt_decl[EMITC_MAX_GEN];
+    Str gt_mod[EMITC_MAX_GEN];
     int n_gt;
     AstDecl *gi_decl[EMITC_MAX_GEN];
     AstType *gi_type[EMITC_MAX_GEN];
     AstType *gi_a[EMITC_MAX_GEN * EMITC_MAX_GENARGS];
+    int gi_isval[EMITC_MAX_GEN * EMITC_MAX_GENARGS];
+    i64 gi_vval[EMITC_MAX_GEN * EMITC_MAX_GENARGS];
+    AstGenArg *gi_args[EMITC_MAX_GEN];
+    AstType *gi_target[EMITC_MAX_GEN];
     int gi_nargs[EMITC_MAX_GEN];
     int gi_suffix[EMITC_MAX_GEN];
+    int gi_scanned[EMITC_MAX_GEN];
     int n_gi;
+    /* 函数模板实例表 */
+    AstDecl *fi_decl[EMITC_MAX_GEN];
+    AstType *fi_type[EMITC_MAX_GEN];
+    AstType *fi_a[EMITC_MAX_GEN * EMITC_MAX_GENARGS];
+    int fi_isval[EMITC_MAX_GEN * EMITC_MAX_GENARGS];
+    i64 fi_vval[EMITC_MAX_GEN * EMITC_MAX_GENARGS];
+    AstGenArg *fi_args[EMITC_MAX_GEN];
+    int fi_nargs[EMITC_MAX_GEN];
+    int fi_scanned[EMITC_MAX_GEN];
+    AstDecl *fi_body[EMITC_MAX_GEN];
+    int n_fi;
+    /* 泛型合成节点池：类型克隆 / 实参链 / 常量表达式 */
+    AstType gs_type[EMITC_MAX_GENSUB];
+    int n_gs_type;
+    AstGenArg gs_arg[EMITC_MAX_GENSUB_ARGS];
+    int n_gs_arg;
+    AstExpr gs_expr[EMITC_MAX_GENSUB_EXPR];
+    int n_gs_expr;
     /* 当前正在实例化的模板形参/实参（类型替换用；其他时候为空） */
     AstGenParam *gen_params;
     AstGenArg *gen_args;
+    /* 当前正在发射的体内方法上下文：所属模板/实例/方法 */
+    AstDecl *mctx_tmpl;
+    int mctx_inst;
+    AstDecl *mctx_method;
+    int scan_in_body;       /* 扫描函数/测试体时把局部名登记进名字表供接收者推断 */
+    int suppress_self;      /* 生成体内方法时自动补 (void)self; 抑制未用告警 */
     /* ---- 批次 9：模块前缀 + 跨 TU 原型表 + test 块 ----
      * 符号表按「定义它的 unit + 源码引用名」索引，值是该名字落到产物时的
      * 源名（方法可能已被 mangle 成 `<结构>_<名>`）与所属 unit；最终 C 名 =
@@ -1320,7 +1358,16 @@ static void em_ident(EmitC *self, Str name)
         em_str(self, al);
         return;
     }
-    if (em_str_has_prefix(name, "c6_") || em_str_has_prefix(name, "__c6_")
+    if ((em_str_has_prefix(name, "c6_")
+         && (em_str_has_prefix(name, "c6_err_")
+             || em_str_has_prefix(name, "c6_slice_")
+             || em_str_has_prefix(name, "c6_fmt_")
+             || em_str_has_prefix(name, "c6_bf16_")
+             || em_str_has_prefix(name, "c6_clos_")
+             || em_str_has_prefix(name, "c6_vt_")
+             || em_str_has_prefix(name, "c6_cwrap_")
+             || em_str_is(name, "c6_gc_refcount")))
+        || em_str_has_prefix(name, "__c6_")
         || em_str_has_prefix(name, "__tcc_"))
         em_str(self, "c6u_");
     em_sv(self, name);
@@ -1334,6 +1381,14 @@ static int em_gen_find(EmitC *self, AstType *t);
 static void em_gen_emit_name(EmitC *self, int idx);
 static void em_gen_request(EmitC *self, AstType *t);
 static void em_gen_tmpl_add(EmitC *self, AstDecl *d);
+static AstType *em_gen_resolve_type(EmitC *self, AstType *t);
+static int em_gen_inst_for(EmitC *self, AstType *t, int create);
+static int em_gen_fn_for(EmitC *self, AstType *t, int create);
+static void em_gen_fn_request(EmitC *self, AstType *t);
+static int em_gvalue_find(EmitC *self, Str name, i64 *out);
+static void em_gen_fn_name(EmitC *self, int idx);
+static AstDecl *em_gen_tmpl_find(EmitC *self, Str name, int want_kind);
+static int em_gen_base_name_buf(EmitC *self, int idx, char *buf, int cap);
 
 /* 当前泛型实例化上下文里，把模板类型形参 T 替换成实参类型。 */
 static AstType *em_gparam_subst(EmitC *self, AstType *t)
@@ -1364,13 +1419,10 @@ static void em_type_tag(EmitC *self, AstType *t)
         em_str(self, "unknown");
         return;
     }
-    if (t->kind == AT_NAMED) {
-        AstType *st = em_gparam_subst(self, t);
-
-        if (st && st != t) {
-            em_type_tag(self, st);
-            return;
-        }
+    t = em_gen_resolve_type(self, t);
+    if (!t) {
+        em_str(self, "unknown");
+        return;
     }
     switch (t->kind) {
     case AT_VOID: em_str(self, "void"); return;
@@ -1512,7 +1564,14 @@ static int em_type_same(AstType *a, AstType *b)
     }
 }
 
-/* ---- 简单 struct 泛型单态化辅助 ---- */
+/* ---- 泛型单态化辅助：类型实参 + 值实参 + 规范化/mangle ---- */
+
+static void em_scan_params(EmitC *self, AstParam *p);
+static void em_scan_fields(EmitC *self, AstField *f);
+static int em_gen_name_exists(EmitC *self, const char *buf, int n);
+static int em_const_val(EmitC *self, AstExpr *e, i64 *out);
+static int em_gen_name_buf(EmitC *self, int idx, char *buf, int cap);
+static AstType *em_gen_resolve_type(EmitC *self, AstType *t);
 
 static void em_gen_buf_ch(char *buf, int cap, int *n, char c)
 {
@@ -1531,40 +1590,310 @@ static void em_gen_buf_str(char *buf, int cap, int *n, const char *s)
         em_gen_buf_ch(buf, cap, n, *s++);
 }
 
-static void em_gen_buf_num(char *buf, int cap, int *n, int v)
+static void em_gen_buf_sv(char *buf, int cap, int *n, Str s)
 {
-    char tmp[16] = { 0 };
+    int i = 0;
+
+    for (i = 0; i < s.s.len; i++)
+        em_gen_buf_ch(buf, cap, n, s.s.data[i]);
+}
+
+static void em_gen_buf_num(char *buf, int cap, int *n, i64 v)
+{
+    char tmp[24] = { 0 };
     int k = 0;
 
-    if (v <= 0) {
+    if (v < 0) {
+        em_gen_buf_ch(buf, cap, n, 'm');
+        v = -v;
+    }
+    if (v == 0) {
         em_gen_buf_ch(buf, cap, n, '0');
         return;
     }
-    while (v > 0 && k < 16) {
-        tmp[k++] = (char)('0' + v % 10);
+    while (v > 0 && k < 24) {
+        tmp[k++] = (char)('0' + (int)(v % 10));
         v /= 10;
     }
     while (k > 0)
         em_gen_buf_ch(buf, cap, n, tmp[--k]);
 }
 
-/* 泛型实例名后缀：int/uint/char/double/ptr_...；不支持复杂类型返回 0 */
-static int em_gen_arg_tag(AstType *t, char *buf, int cap, int *n)
+static int em_gen_buf_eq(const char *a, int na, const char *b, int nb)
 {
     int i = 0;
 
+    if (na != nb)
+        return 0;
+    for (i = 0; i < na; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
+
+static Str em_gen_tmpl_mod(EmitC *self, AstDecl *d)
+{
+    int i = 0;
+
+    if (!self || !d)
+        return em_empty();
+    for (i = 0; i < self->n_gt; i++)
+        if (self->gt_decl[i] == d)
+            return self->gt_mod[i];
+    for (i = 0; i < self->n_gt; i++) {
+        if (em_str_eq(self->gt_decl[i]->name, d->name))
+            return self->gt_mod[i];
+    }
+    return em_empty();
+}
+
+static void em_gen_buf_mod(char *buf, int cap, int *n, Str mod)
+{
+    int i = 0;
+
+    for (i = 0; i < mod.s.len; i++) {
+        if (mod.s.data[i] == '.') {
+            em_gen_buf_ch(buf, cap, n, '_');
+            em_gen_buf_ch(buf, cap, n, '_');
+        } else {
+            em_gen_buf_ch(buf, cap, n, mod.s.data[i]);
+        }
+    }
+    if (mod.s.len > 0 && mod.s.data) {
+        em_gen_buf_ch(buf, cap, n, '_');
+        em_gen_buf_ch(buf, cap, n, '_');
+    }
+}
+
+static void em_gen_buf_full_tmpl(EmitC *self, AstDecl *d, char *buf, int cap,
+                                 int *n)
+{
+    em_gen_buf_mod(buf, cap, n, em_gen_tmpl_mod(self, d));
+    if (d)
+        em_gen_buf_sv(buf, cap, n, d->name);
+}
+
+static int em_gen_name_buf_full(EmitC *self, int idx, char *buf, int cap,
+                                int with_mod);
+
+static AstType *em_gen_tslot(EmitC *self)
+{
+    AstType *t = 0;
+
+    if (!self || self->n_gs_type >= EMITC_MAX_GENSUB)
+        return 0;
+    t = &self->gs_type[self->n_gs_type++];
+    memset(t, 0, sizeof(AstType));
+    t->size = -1;
+    t->n_elem = -1;
+    return t;
+}
+
+static AstExpr *em_gen_eslot(EmitC *self)
+{
+    AstExpr *e = 0;
+
+    if (!self || self->n_gs_expr >= EMITC_MAX_GENSUB_EXPR)
+        return 0;
+    e = &self->gs_expr[self->n_gs_expr++];
+    memset(e, 0, sizeof(AstExpr));
+    return e;
+}
+
+static AstGenArg *em_gen_aslot(EmitC *self)
+{
+    AstGenArg *g = 0;
+
+    if (!self || self->n_gs_arg >= EMITC_MAX_GENSUB_ARGS)
+        return 0;
+    g = &self->gs_arg[self->n_gs_arg++];
+    memset(g, 0, sizeof(AstGenArg));
+    return g;
+}
+
+static AstExpr *em_gen_synth_int(EmitC *self, i64 v)
+{
+    AstExpr *e = em_gen_eslot(self);
+
+    if (!e)
+        return 0;
+    e->kind = AE_INT;
+    e->ival = v;
+    e->bits = 64;
+    return e;
+}
+
+/* 整数常量表达式求值（类型实参/值形参代入用）。支持字面量、值形参、
+ * 一元/二元整数运算、比较、逻辑、三目、整数强转。 */
+static int em_const_val(EmitC *self, AstExpr *e, i64 *out)
+{
+    i64 a = 0;
+    i64 b = 0;
+    i64 c = 0;
+
+    if (!self || !e || !out)
+        return 0;
+    switch (e->kind) {
+    case AE_INT:
+    case AE_CHAR:
+    case AE_BOOL:
+        *out = e->ival;
+        return 1;
+    case AE_IDENT:
+        return em_gvalue_find(self, e->name, out);
+    case AE_CAST:
+        if (em_const_val(self, e->a, &a)) {
+            *out = a;
+            return 1;
+        }
+        return 0;
+    case AE_UNARY:
+        if (!em_const_val(self, e->a, &a))
+            return 0;
+        if (e->op == AST_OP_POS) { *out = a; return 1; }
+        if (e->op == AST_OP_NEG) { *out = -a; return 1; }
+        if (e->op == AST_OP_BNOT) { *out = ~a; return 1; }
+        if (e->op == AST_OP_NOT) { *out = (a == 0); return 1; }
+        return 0;
+    case AE_BINARY:
+        if (!em_const_val(self, e->a, &a) || !em_const_val(self, e->b, &b))
+            return 0;
+        switch (e->op) {
+        case AST_OP_ADD: *out = a + b; return 1;
+        case AST_OP_SUB: *out = a - b; return 1;
+        case AST_OP_MUL: *out = a * b; return 1;
+        case AST_OP_DIV:
+            if (b == 0) return 0;
+            *out = a / b; return 1;
+        case AST_OP_MOD:
+            if (b == 0) return 0;
+            *out = a % b; return 1;
+        case AST_OP_SHL:
+            if (b < 0 || b >= 63) return 0;
+            *out = a << b; return 1;
+        case AST_OP_SHR:
+            if (b < 0 || b >= 63) return 0;
+            *out = a >> b; return 1;
+        case AST_OP_BAND: *out = a & b; return 1;
+        case AST_OP_BOR: *out = a | b; return 1;
+        case AST_OP_BXOR: *out = a ^ b; return 1;
+        case AST_OP_LT: *out = (a < b); return 1;
+        case AST_OP_GT: *out = (a > b); return 1;
+        case AST_OP_LE: *out = (a <= b); return 1;
+        case AST_OP_GE: *out = (a >= b); return 1;
+        case AST_OP_EQ: *out = (a == b); return 1;
+        case AST_OP_NE: *out = (a != b); return 1;
+        case AST_OP_ANDAND: *out = (a != 0 && b != 0); return 1;
+        case AST_OP_OROR: *out = (a != 0 || b != 0); return 1;
+        default: return 0;
+        }
+    case AE_COND:
+        if (!em_const_val(self, e->a, &a) || !em_const_val(self, e->b, &b)
+            || !em_const_val(self, e->c, &c))
+            return 0;
+        *out = a ? b : c;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* 当前值形参表里按名字找值：gp->is_value 与 gen_args 对齐，返回真值。 */
+static int em_gvalue_find(EmitC *self, Str name, i64 *out)
+{
+    AstGenParam *gp = 0;
+    AstGenArg *ga = 0;
+
+    if (!self || !out || name.s.len <= 0)
+        return 0;
+    if (!self->gen_params || !self->gen_args)
+        return 0;
+    gp = self->gen_params;
+    ga = self->gen_args;
+    while (gp && ga) {
+        if (gp->is_value && em_str_eq(gp->name, name)) {
+            if (ga->is_type || !ga->expr)
+                return 0;
+            return em_const_val(self, ga->expr, out);
+        }
+        gp = gp->next;
+        ga = ga->next;
+    }
+    return 0;
+}
+
+static int em_expr_has_gvalue(EmitC *self, AstExpr *e)
+{
+    AstExpr *x = 0;
+    i64 dummy = 0;
+
+    if (!self || !e)
+        return 0;
+    if (e->kind == AE_IDENT)
+        return em_gvalue_find(self, e->name, &dummy);
+    if (em_expr_has_gvalue(self, e->a) || em_expr_has_gvalue(self, e->b)
+        || em_expr_has_gvalue(self, e->c))
+        return 1;
+    for (x = e->args; x; x = x->next)
+        if (em_expr_has_gvalue(self, x))
+            return 1;
+    return 0;
+}
+
+/* 建一棵新的 AstGenArg 链（值实参把常量写成合成 AE_INT）。 */
+static AstGenArg *em_gen_make_chain(EmitC *self, int *isv, i64 *vals,
+                                    AstType **tys, int nargs)
+{
+    AstGenArg *head = 0;
+    AstGenArg **tail = &head;
+    int i = 0;
+
+    for (i = 0; i < nargs; i++) {
+        AstGenArg *g = em_gen_aslot(self);
+
+        if (!g)
+            return 0;
+        if (isv && isv[i]) {
+            g->is_type = 0;
+            g->expr = em_gen_synth_int(self, vals ? vals[i] : 0);
+            if (!g->expr)
+                return 0;
+        } else {
+            g->is_type = 1;
+            g->type = tys ? tys[i] : 0;
+        }
+        *tail = g;
+        tail = &g->next;
+    }
+    return head;
+}
+
+/* 模板类型实参 mangle 写入：标量拼写、指针后缀 _p、slice_/tuple_/m_ 前缀、
+ * 值实参十进制（负数用 m 前缀）、嵌套实例递归拼成 <模板>_<实参...>。 */
+static int em_gen_type_mangle(EmitC *self, AstType *t, char *buf, int cap, int *n)
+{
+    if (!self || !t)
+        return 0;
+    t = em_gen_resolve_type(self, t);
     if (!t)
         return 0;
     switch (t->kind) {
     case AT_VOID: em_gen_buf_str(buf, cap, n, "void"); return 1;
     case AT_BOOL: em_gen_buf_str(buf, cap, n, "bool"); return 1;
-    case AT_CHAR: em_gen_buf_str(buf, cap, n, "char"); return 1;
+    case AT_CHAR:
+        em_gen_buf_str(buf, cap, n,
+                       (t->flags & AST_TF_UNSIGNED) ? "uchar" : "char");
+        return 1;
     case AT_INT:
         if (t->bits == 32) {
-            if (t->flags & AST_TF_UNSIGNED)
-                em_gen_buf_str(buf, cap, n, "uint");
-            else
-                em_gen_buf_str(buf, cap, n, "int");
+            em_gen_buf_str(buf, cap, n,
+                           (t->flags & AST_TF_UNSIGNED) ? "uint" : "int");
+        } else if (t->bits == 64) {
+            em_gen_buf_str(buf, cap, n,
+                           (t->flags & AST_TF_UNSIGNED) ? "ulong" : "long");
+        } else if (t->bits == 16) {
+            em_gen_buf_str(buf, cap, n,
+                           (t->flags & AST_TF_UNSIGNED) ? "ushort" : "short");
         } else {
             em_gen_buf_ch(buf, cap, n,
                           (t->flags & AST_TF_UNSIGNED) ? 'u' : 'i');
@@ -1572,72 +1901,319 @@ static int em_gen_arg_tag(AstType *t, char *buf, int cap, int *n)
         }
         return 1;
     case AT_FLOAT:
-        if (t->bits == 64)
-            em_gen_buf_str(buf, cap, n, "double");
-        else if (t->bits == 32)
-            em_gen_buf_str(buf, cap, n, "float");
-        else {
-            em_gen_buf_ch(buf, cap, n, 'f');
-            em_gen_buf_num(buf, cap, n, t->bits);
-        }
+        if (t->bits == 64) em_gen_buf_str(buf, cap, n, "double");
+        else if (t->bits == 32) em_gen_buf_str(buf, cap, n, "float");
+        else em_gen_buf_str(buf, cap, n, "bf16");
         return 1;
     case AT_NAMED:
         if (t->name.s.len <= 0)
             return 0;
-        if (t->tag_kind == AST_TAG_STRUCT)
-            em_gen_buf_str(buf, cap, n, "struct_");
-        else if (t->tag_kind == AST_TAG_UNION)
-            em_gen_buf_str(buf, cap, n, "union_");
-        else if (t->tag_kind == AST_TAG_ENUM)
-            em_gen_buf_str(buf, cap, n, "enum_");
-        for (i = 0; i < t->name.s.len; i++)
-            em_gen_buf_ch(buf, cap, n, t->name.s.data[i]);
+        em_gen_buf_sv(buf, cap, n, t->name);
         return 1;
     case AT_PTR:
-        em_gen_buf_str(buf, cap, n, "ptr_");
-        return em_gen_arg_tag(t->elem, buf, cap, n);
-    case AT_ARRAY:
-        em_gen_buf_str(buf, cap, n, "arr_");
-        if (t->has_len && t->n_elem >= 0)
-            em_gen_buf_num(buf, cap, n, (int)t->n_elem);
-        em_gen_buf_ch(buf, cap, n, '_');
-        return em_gen_arg_tag(t->elem, buf, cap, n);
+        if (!em_gen_type_mangle(self, t->elem, buf, cap, n))
+            return 0;
+        em_gen_buf_str(buf, cap, n, "_p");
+        return 1;
+    case AT_MANAGED:
+        em_gen_buf_str(buf, cap, n, "m_");
+        return em_gen_type_mangle(self, t->elem, buf, cap, n);
+    case AT_WEAK:
+        em_gen_buf_str(buf, cap, n, "w_");
+        return em_gen_type_mangle(self, t->elem, buf, cap, n);
+    case AT_OWN:
+        em_gen_buf_str(buf, cap, n, "o_");
+        return em_gen_type_mangle(self, t->elem, buf, cap, n);
+    case AT_SHARED:
+        em_gen_buf_str(buf, cap, n, "s_");
+        return em_gen_type_mangle(self, t->elem, buf, cap, n);
     case AT_SLICE:
         em_gen_buf_str(buf, cap, n, "slice_");
-        return em_gen_arg_tag(t->elem, buf, cap, n);
+        return em_gen_type_mangle(self, t->elem, buf, cap, n);
+    case AT_ARRAY:
+        em_gen_buf_str(buf, cap, n, "arr_");
+        if (t->len_expr) {
+            i64 v = 0;
+            if (em_const_val(self, t->len_expr, &v))
+                em_gen_buf_num(buf, cap, n, v);
+            else if (t->has_len && t->n_elem >= 0)
+                em_gen_buf_num(buf, cap, n, t->n_elem);
+            else
+                em_gen_buf_str(buf, cap, n, "n");
+        } else if (t->has_len && t->n_elem >= 0) {
+            em_gen_buf_num(buf, cap, n, t->n_elem);
+        } else {
+            em_gen_buf_str(buf, cap, n, "n");
+        }
+        em_gen_buf_ch(buf, cap, n, '_');
+        return em_gen_type_mangle(self, t->elem, buf, cap, n);
     case AT_TUPLE: {
         AstType *e = t->elems;
+        int first = 1;
 
         em_gen_buf_str(buf, cap, n, "tuple");
         for (; e; e = e->next) {
             em_gen_buf_ch(buf, cap, n, '_');
-            if (!em_gen_arg_tag(e, buf, cap, n))
+            if (!em_gen_type_mangle(self, e, buf, cap, n))
                 return 0;
+            first = 0;
+        }
+        (void)first;
+        return 1;
+    }
+    case AT_GENERIC: {
+        AstGenArg *g = t->args;
+
+        if (t->name.s.len <= 0)
+            return 0;
+        {
+            AstDecl *td = em_gen_tmpl_find(self, t->name, 0);
+
+            if (td)
+                em_gen_buf_full_tmpl(self, td, buf, cap, n);
+            else
+                em_gen_buf_sv(buf, cap, n, t->name);
+        }
+        for (; g; g = g->next) {
+            em_gen_buf_ch(buf, cap, n, '_');
+            if (g->is_type && g->type) {
+                if (!em_gen_type_mangle(self, g->type, buf, cap, n))
+                    return 0;
+            } else if (g->expr) {
+                i64 v = 0;
+                if (!em_const_val(self, g->expr, &v))
+                    return 0;
+                em_gen_buf_num(buf, cap, n, v);
+            } else {
+                return 0;
+            }
         }
         return 1;
     }
     default:
-        return 0;
+        em_gen_buf_str(buf, cap, n, "t");
+        em_gen_buf_num(buf, cap, n, t->kind);
+        return 1;
     }
 }
 
-static int em_gen_name_buf(EmitC *self, int idx, char *buf, int cap)
+/* 当前实例化上下文里，把类型里的形参/嵌套应用全部换成具体类型。 */
+static AstType *em_gen_resolve_type(EmitC *self, AstType *t)
+{
+    AstType *nt = 0;
+    AstType *el = 0;
+
+    if (!self || !t)
+        return t;
+    if (t->kind == AT_NAMED) {
+        AstGenParam *gp = 0;
+        AstGenArg *ga = 0;
+
+        if (!self->gen_params || !self->gen_args)
+            return t;
+        gp = self->gen_params;
+        ga = self->gen_args;
+        while (gp && ga) {
+            if (!gp->is_value && em_str_eq(gp->name, t->name)
+                && ga->is_type && ga->type)
+                return ga->type;
+            gp = gp->next;
+            ga = ga->next;
+        }
+        return t;
+    }
+    if (t->kind == AT_PTR || t->kind == AT_SLICE || t->kind == AT_MANAGED
+        || t->kind == AT_WEAK || t->kind == AT_OWN || t->kind == AT_SHARED) {
+        el = em_gen_resolve_type(self, t->elem);
+        if (el == t->elem)
+            return t;
+        nt = em_gen_tslot(self);
+        if (!nt)
+            return t;
+        *nt = *t;
+        nt->next = 0;
+        nt->elem = el;
+        return nt;
+    }
+    if (t->kind == AT_ARRAY) {
+        AstExpr *le = t->len_expr;
+        int ch = 0;
+
+        el = em_gen_resolve_type(self, t->elem);
+        if (el != t->elem)
+            ch = 1;
+        if (le && em_expr_has_gvalue(self, le)) {
+            i64 v = 0;
+
+            if (em_const_val(self, le, &v)) {
+                AstExpr *ne = em_gen_synth_int(self, v);
+
+                if (ne) {
+                    le = ne;
+                    ch = 1;
+                }
+            }
+        }
+        if (!ch)
+            return t;
+        nt = em_gen_tslot(self);
+        if (!nt)
+            return t;
+        *nt = *t;
+        nt->next = 0;
+        nt->elem = el;
+        nt->len_expr = le;
+        return nt;
+    }
+    if (t->kind == AT_TUPLE) {
+        AstType *e = t->elems;
+        AstType *head = 0;
+        AstType **tail = &head;
+        int ch = 0;
+
+        for (; e; e = e->next) {
+            AstType *re = em_gen_resolve_type(self, e);
+
+            if (re != e)
+                ch = 1;
+        }
+        if (!ch)
+            return t;
+        for (e = t->elems; e; e = e->next) {
+            AstType *re = em_gen_resolve_type(self, e);
+            AstType *ne = em_gen_tslot(self);
+
+            if (!ne)
+                return t;
+            *ne = *re;
+            ne->next = 0;
+            *tail = ne;
+            tail = &ne->next;
+        }
+        nt = em_gen_tslot(self);
+        if (!nt)
+            return t;
+        *nt = *t;
+        nt->next = 0;
+        nt->elems = head;
+        nt->elems_tail = 0;
+        return nt;
+    }
+    if (t->kind == AT_GENERIC) {
+        AstGenArg *g = t->args;
+        int isv[EMITC_MAX_GENARGS];
+        i64 vals[EMITC_MAX_GENARGS];
+        AstType *tys[EMITC_MAX_GENARGS];
+        int nargs = 0;
+        int ch = 0;
+        int ok = 1;
+
+        for (; g; g = g->next) {
+            if (nargs >= EMITC_MAX_GENARGS)
+                return t;
+            if (g->is_type && g->type) {
+                AstType *rt = em_gen_resolve_type(self, g->type);
+
+                isv[nargs] = 0;
+                vals[nargs] = 0;
+                tys[nargs] = rt;
+                if (rt != g->type)
+                    ch = 1;
+            } else if (g->expr) {
+                i64 v = 0;
+
+                if (!em_const_val(self, g->expr, &v)) {
+                    ok = 0;
+                    break;
+                }
+                isv[nargs] = 1;
+                vals[nargs] = v;
+                tys[nargs] = 0;
+                if (em_expr_has_gvalue(self, g->expr)
+                    || g->expr->kind != AE_INT || g->expr->ival != v)
+                    ch = 1;
+            } else {
+                ok = 0;
+                break;
+            }
+            nargs++;
+        }
+        if (!ok || !ch || nargs <= 0)
+            return t;
+        nt = em_gen_tslot(self);
+        if (!nt)
+            return t;
+        *nt = *t;
+        nt->next = 0;
+        nt->gparams = 0;
+        nt->gparams_tail = 0;
+        nt->args = em_gen_make_chain(self, isv, vals, tys, nargs);
+        nt->args_tail = 0;
+        if (!nt->args)
+            return t;
+        return nt;
+    }
+    if (t->kind == AT_FUNC) {
+        AstType *rr = em_gen_resolve_type(self, t->ret);
+
+        if (rr == t->ret)
+            return t;
+        nt = em_gen_tslot(self);
+        if (!nt)
+            return t;
+        *nt = *t;
+        nt->next = 0;
+        nt->ret = rr;
+        return nt;
+    }
+    return t;
+}
+
+/* 当前模板环境里第一个形参的接收者实例标签（<实例>_<方法> 命名）。 */
+static int em_gen_fn_recv_tag(EmitC *self, AstDecl *d, char *buf, int cap)
+{
+    AstType *pt = 0;
+    AstType *r = 0;
+    int n = 0;
+    int gi = -1;
+
+    if (!self || !d || !d->params || !d->params->type)
+        return 0;
+    pt = em_gen_resolve_type(self, d->params->type);
+    r = pt;
+    while (r && (r->kind == AT_PTR || r->kind == AT_MANAGED
+                 || r->kind == AT_WEAK || r->kind == AT_SHARED
+                 || r->kind == AT_OWN))
+        r = r->elem;
+    if (!r || r->kind != AT_GENERIC)
+        return 0;
+    gi = em_gen_inst_for(self, r, 1);
+    if (gi < 0)
+        return 0;
+    buf[0] = 0;
+    return em_gen_base_name_buf(self, gi, buf, cap);
+}
+
+/* 实例/函数实例的完整 mangle 名：模板名_实参标签[_gN]。 */
+static int em_gen_name_buf_full(EmitC *self, int idx, char *buf, int cap,
+                                int with_mod)
 {
     int n = 0;
-    int i = 0;
     int k = 0;
 
     if (!self || idx < 0 || idx >= self->n_gi)
         return 0;
     buf[0] = 0;
-    for (i = 0; i < self->gi_decl[idx]->name.s.len; i++)
-        em_gen_buf_ch(buf, cap, &n, self->gi_decl[idx]->name.s.data[i]);
-    em_gen_buf_ch(buf, cap, &n, '_');
+    if (with_mod)
+        em_gen_buf_mod(buf, cap, &n, em_gen_tmpl_mod(self, self->gi_decl[idx]));
+    em_gen_buf_sv(buf, cap, &n, self->gi_decl[idx]->name);
     for (k = 0; k < self->gi_nargs[idx]; k++) {
-        if (k > 0)
-            em_gen_buf_ch(buf, cap, &n, '_');
-        if (!em_gen_arg_tag(self->gi_a[idx * EMITC_MAX_GENARGS + k],
-                            buf, cap, &n))
+        em_gen_buf_ch(buf, cap, &n, '_');
+        if (self->gi_isval[idx * EMITC_MAX_GENARGS + k])
+            em_gen_buf_num(buf, cap, &n,
+                           self->gi_vval[idx * EMITC_MAX_GENARGS + k]);
+        else if (!em_gen_type_mangle(self,
+                    self->gi_a[idx * EMITC_MAX_GENARGS + k], buf, cap, &n))
             return 0;
     }
     if (self->gi_suffix[idx] > 0) {
@@ -1647,74 +2223,19 @@ static int em_gen_name_buf(EmitC *self, int idx, char *buf, int cap)
     return n;
 }
 
-static void em_gen_tmpl_add(EmitC *self, AstDecl *d)
+static int em_gen_name_buf(EmitC *self, int idx, char *buf, int cap)
 {
-    int i = 0;
-
-    if (!self || !d || !d->gparams)
-        return;
-    if (d->kind != AD_STRUCT && d->kind != AD_UNION)
-        return;
-    for (i = 0; i < self->n_gt; i++)
-        if (self->gt_decl[i] == d)
-            return;
-    if (self->n_gt < EMITC_MAX_GEN)
-        self->gt_decl[self->n_gt++] = d;
+    return em_gen_name_buf_full(self, idx, buf, cap, 1);
 }
 
-static AstDecl *em_gen_tmpl_find(EmitC *self, Str name)
+static int em_gen_base_name_buf(EmitC *self, int idx, char *buf, int cap)
 {
-    int i = 0;
-
-    if (!self)
-        return 0;
-    for (i = 0; i < self->n_gt; i++) {
-        if (em_str_eq(self->gt_decl[i]->name, name))
-            return self->gt_decl[i];
-    }
-    return 0;
-}
-
-static int em_gen_find(EmitC *self, AstType *t)
-{
-    AstDecl *tmpl = 0;
-    AstGenArg *g = 0;
-    int nargs = 0;
-    int i = 0;
-    int k = 0;
-
-    if (!self || !t || t->kind != AT_GENERIC)
-        return -1;
-    tmpl = em_gen_tmpl_find(self, t->name);
-    if (!tmpl)
-        return -1;
-    for (g = t->args; g; g = g->next) {
-        if (!g->is_type || !g->type)
-            return -1;
-        nargs++;
-    }
-    if (nargs <= 0 || nargs > EMITC_MAX_GENARGS)
-        return -1;
-    for (i = 0; i < self->n_gi; i++) {
-        if (self->gi_decl[i] != tmpl || self->gi_nargs[i] != nargs)
-            continue;
-        g = t->args;
-        k = 0;
-        while (g && k < nargs) {
-            if (!em_type_same(self->gi_a[i * EMITC_MAX_GENARGS + k], g->type))
-                break;
-            g = g->next;
-            k++;
-        }
-        if (k == nargs && !g)
-            return i;
-    }
-    return -1;
+    return em_gen_name_buf_full(self, idx, buf, cap, 0);
 }
 
 static void em_gen_emit_name(EmitC *self, int idx)
 {
-    char buf[192] = { 0 };
+    char buf[256] = { 0 };
     int n = em_gen_name_buf(self, idx, buf, (int)sizeof buf);
 
     if (n > 0)
@@ -1723,12 +2244,402 @@ static void em_gen_emit_name(EmitC *self, int idx)
         em_str(self, "c6_generic");
 }
 
+static void em_gen_tmpl_add(EmitC *self, AstDecl *d)
+{
+    int i = 0;
+
+    if (!self || !d || !d->gparams)
+        return;
+    if (d->kind != AD_STRUCT && d->kind != AD_UNION && d->kind != AD_TYPEDEF
+        && d->kind != AD_FUNC)
+        return;
+    for (i = 0; i < self->n_gt; i++)
+        if (self->gt_decl[i] == d)
+            return;
+    if (self->n_gt < EMITC_MAX_GEN) {
+        self->gt_mod[self->n_gt] = self->cur_unit ? self->cur_unit->module
+                                                  : em_empty();
+        self->gt_decl[self->n_gt] = d;
+        self->n_gt++;
+    }
+}
+
+static AstDecl *em_gen_tmpl_find(EmitC *self, Str name, int want_kind)
+{
+    int i = 0;
+
+    if (!self)
+        return 0;
+    for (i = 0; i < self->n_gt; i++) {
+        AstDecl *d = self->gt_decl[i];
+
+        if (!em_str_eq(d->name, name))
+            continue;
+        if (want_kind == 0
+            && (d->kind == AD_STRUCT || d->kind == AD_UNION
+                || d->kind == AD_TYPEDEF))
+            return d;
+        if (want_kind == 1 && d->kind == AD_FUNC)
+            return d;
+        if (want_kind == 2 && d->kind == AD_TYPEDEF)
+            return d;
+    }
+    return 0;
+}
+
+static int em_gparam_count(AstGenParam *p)
+{
+    int n = 0;
+
+    for (; p; p = p->next)
+        n++;
+    return n;
+}
+
+static AstDecl *em_gen_fn_best(EmitC *self, Str name, int np)
+{
+    AstDecl *best = 0;
+    int i = 0;
+
+    for (i = 0; i < self->n_gt; i++) {
+        AstDecl *d = self->gt_decl[i];
+
+        if (d->kind != AD_FUNC || !em_str_eq(d->name, name))
+            continue;
+        if (em_gparam_count(d->gparams) != np)
+            continue;
+        if (d->body)
+            return d;
+        if (!best)
+            best = d;
+    }
+    return best;
+}
+
+/* 把 AT_GENERIC 应用规范化成实参表并查/建实例。create=1 时不存在就建
+ * （但字段/方法体扫描由 em_gen_request 单独做，避免低层 mangle 递归扫描）。 */
+static int em_gen_inst_for(EmitC *self, AstType *t, int create)
+{
+    AstDecl *tmpl = 0;
+    AstGenArg *g = 0;
+    int isv[EMITC_MAX_GENARGS];
+    i64 vals[EMITC_MAX_GENARGS];
+    AstType *tys[EMITC_MAX_GENARGS];
+    int nargs = 0;
+    int i = 0;
+    int k = 0;
+    int n = 0;
+    char key[512] = { 0 };
+    int kn = 0;
+    char k2[512] = { 0 };
+    int k2n = 0;
+    int idx = -1;
+
+    if (!self || !t || t->kind != AT_GENERIC)
+        return -1;
+    tmpl = em_gen_tmpl_find(self, t->name, 0);
+    if (!tmpl)
+        return -1;
+    for (g = t->args; g; g = g->next) {
+        if (nargs >= EMITC_MAX_GENARGS)
+            return -1;
+        isv[nargs] = 0;
+        vals[nargs] = 0;
+        tys[nargs] = 0;
+        if (g->is_type && g->type) {
+            tys[nargs] = em_gen_resolve_type(self, g->type);
+            if (!tys[nargs])
+                return -1;
+        } else if (g->expr) {
+            if (!em_const_val(self, g->expr, &vals[nargs]))
+                return -1;
+            isv[nargs] = 1;
+        } else {
+            return -1;
+        }
+        nargs++;
+    }
+    if (nargs <= 0)
+        return -1;
+    em_gen_buf_full_tmpl(self, tmpl, key, (int)sizeof key, &kn);
+    for (i = 0; i < nargs; i++) {
+        em_gen_buf_ch(key, (int)sizeof key, &kn, '_');
+        if (isv[i])
+            em_gen_buf_num(key, (int)sizeof key, &kn, vals[i]);
+        else if (!em_gen_type_mangle(self, tys[i], key, (int)sizeof key, &kn))
+            return -1;
+    }
+    for (i = 0; i < self->n_gi; i++) {
+        if (!em_str_eq(self->gi_decl[i]->name, tmpl->name)
+            || self->gi_nargs[i] != nargs)
+            continue;
+        k2n = 0;
+        em_gen_buf_full_tmpl(self, self->gi_decl[i], k2, (int)sizeof k2,
+                             &k2n);
+        for (k = 0; k < nargs; k++) {
+            em_gen_buf_ch(k2, (int)sizeof k2, &k2n, '_');
+            if (self->gi_isval[i * EMITC_MAX_GENARGS + k])
+                em_gen_buf_num(k2, (int)sizeof k2, &k2n,
+                               self->gi_vval[i * EMITC_MAX_GENARGS + k]);
+            else if (!em_gen_type_mangle(self,
+                         self->gi_a[i * EMITC_MAX_GENARGS + k],
+                         k2, (int)sizeof k2, &k2n))
+                break;
+        }
+        if (k == nargs && em_gen_buf_eq(key, kn, k2, k2n))
+            return i;
+    }
+    if (!create || self->n_gi >= EMITC_MAX_GEN)
+        return -1;
+    idx = self->n_gi;
+    self->gi_decl[idx] = tmpl;
+    self->gi_type[idx] = t;
+    self->gi_nargs[idx] = nargs;
+    self->gi_suffix[idx] = 0;
+    self->gi_scanned[idx] = 0;
+    self->gi_target[idx] = 0;
+    for (i = 0; i < nargs; i++) {
+        self->gi_isval[idx * EMITC_MAX_GENARGS + i] = isv[i];
+        self->gi_vval[idx * EMITC_MAX_GENARGS + i] = vals[i];
+        self->gi_a[idx * EMITC_MAX_GENARGS + i] = tys[i];
+    }
+    self->gi_args[idx] = em_gen_make_chain(self, isv, vals, tys, nargs);
+    if (!self->gi_args[idx])
+        return -1;
+    if (tmpl->kind == AD_TYPEDEF) {
+        AstGenParam *oldp = self->gen_params;
+        AstGenArg *olda = self->gen_args;
+
+        self->gen_params = tmpl->gparams;
+        self->gen_args = self->gi_args[idx];
+        self->gi_target[idx] = em_gen_resolve_type(self, tmpl->type);
+        self->gen_params = oldp;
+        self->gen_args = olda;
+    }
+    self->n_gi++;
+    n = em_gen_name_buf(self, idx, key, (int)sizeof key);
+    while (n > 0 && em_gen_name_exists(self, key, n)
+           && self->gi_suffix[idx] < 100) {
+        self->gi_suffix[idx]++;
+        n = em_gen_name_buf(self, idx, key, (int)sizeof key);
+    }
+    for (i = 0; i < idx; i++) {
+        char ob[256] = { 0 };
+        int on = em_gen_name_buf(self, i, ob, (int)sizeof ob);
+
+        while (n > 0 && em_gen_buf_eq(key, n, ob, on)
+               && self->gi_suffix[idx] < 100) {
+            self->gi_suffix[idx]++;
+            n = em_gen_name_buf(self, idx, key, (int)sizeof key);
+        }
+    }
+    return idx;
+}
+
+static int em_gen_find(EmitC *self, AstType *t)
+{
+    int idx = -1;
+
+    if (!self || !t || t->kind != AT_GENERIC)
+        return -1;
+    idx = em_gen_inst_for(self, t, 0);
+    if (idx >= 0)
+        return idx;
+    /* 若当前在模板环境里，先把形参代进去再查 */
+    if (self->gen_params && self->gen_args) {
+        AstType *r = em_gen_resolve_type(self, t);
+
+        if (r && r != t)
+            return em_gen_inst_for(self, r, 0);
+    }
+    return -1;
+}
+
+/* 函数模板实例：应用节点指函数模板名，实参列表规范化后查/建。 */
+static int em_gen_fn_for(EmitC *self, AstType *t, int create)
+{
+    AstDecl *any = 0;
+    AstDecl *best = 0;
+    AstGenArg *g = 0;
+    int isv[EMITC_MAX_GENARGS];
+    i64 vals[EMITC_MAX_GENARGS];
+    AstType *tys[EMITC_MAX_GENARGS];
+    int nargs = 0;
+    int i = 0;
+    int k = 0;
+    int np = 0;
+    char key[512] = { 0 };
+    int kn = 0;
+    char k2[512] = { 0 };
+    int k2n = 0;
+    int idx = -1;
+
+    if (!self || !t || t->kind != AT_GENERIC)
+        return -1;
+    any = em_gen_tmpl_find(self, t->name, 1);
+    if (!any)
+        return -1;
+    np = em_gparam_count(any->gparams);
+    for (g = t->args; g; g = g->next) {
+        if (nargs >= EMITC_MAX_GENARGS)
+            return -1;
+        isv[nargs] = 0;
+        vals[nargs] = 0;
+        tys[nargs] = 0;
+        if (g->is_type && g->type) {
+            tys[nargs] = em_gen_resolve_type(self, g->type);
+            if (!tys[nargs])
+                return -1;
+        } else if (g->expr) {
+            if (!em_const_val(self, g->expr, &vals[nargs]))
+                return -1;
+            isv[nargs] = 1;
+        } else {
+            return -1;
+        }
+        nargs++;
+    }
+    if (nargs <= 0 || nargs != np)
+        return -1;
+    {
+        AstDecl *fd = em_gen_fn_best(self, t->name, np);
+
+        if (!fd)
+            fd = any;
+        em_gen_buf_full_tmpl(self, fd, key, (int)sizeof key, &kn);
+    }
+    for (i = 0; i < nargs; i++) {
+        em_gen_buf_ch(key, (int)sizeof key, &kn, '_');
+        if (isv[i])
+            em_gen_buf_num(key, (int)sizeof key, &kn, vals[i]);
+        else if (!em_gen_type_mangle(self, tys[i], key, (int)sizeof key, &kn))
+            return -1;
+    }
+    for (i = 0; i < self->n_fi; i++) {
+        if (!em_str_eq(self->fi_decl[i]->name, t->name)
+            || self->fi_nargs[i] != nargs)
+            continue;
+        k2n = 0;
+        em_gen_buf_full_tmpl(self, self->fi_decl[i], k2, (int)sizeof k2,
+                             &k2n);
+        for (k = 0; k < nargs; k++) {
+            em_gen_buf_ch(k2, (int)sizeof k2, &k2n, '_');
+            if (self->fi_isval[i * EMITC_MAX_GENARGS + k])
+                em_gen_buf_num(k2, (int)sizeof k2, &k2n,
+                               self->fi_vval[i * EMITC_MAX_GENARGS + k]);
+            else if (!em_gen_type_mangle(self,
+                         self->fi_a[i * EMITC_MAX_GENARGS + k],
+                         k2, (int)sizeof k2, &k2n))
+                break;
+        }
+        if (k == nargs && em_gen_buf_eq(key, kn, k2, k2n))
+            return i;
+    }
+    if (!create || self->n_fi >= EMITC_MAX_GEN)
+        return -1;
+    best = em_gen_fn_best(self, t->name, np);
+    idx = self->n_fi;
+    self->fi_decl[idx] = best ? best : any;
+    self->fi_type[idx] = t;
+    self->fi_nargs[idx] = nargs;
+    self->fi_scanned[idx] = 0;
+    self->fi_body[idx] = best;
+    for (i = 0; i < nargs; i++) {
+        self->fi_isval[idx * EMITC_MAX_GENARGS + i] = isv[i];
+        self->fi_vval[idx * EMITC_MAX_GENARGS + i] = vals[i];
+        self->fi_a[idx * EMITC_MAX_GENARGS + i] = tys[i];
+    }
+    self->fi_args[idx] = em_gen_make_chain(self, isv, vals, tys, nargs);
+    if (!self->fi_args[idx])
+        return -1;
+    self->n_fi++;
+    return idx;
+}
+
+/* 函数实例子符号名：首参是具名模板实例接收者时 <实例标签>_<函数名>，
+ * 否则 <函数名>_<实参标签>（接收者形式与显式 @ 应用同一个符号）。 */
+static int em_gen_fn_name_buf(EmitC *self, int idx, char *buf, int cap)
+{
+    AstDecl *d = 0;
+    char rtag[256] = { 0 };
+    int rn = 0;
+    int n = 0;
+    int k = 0;
+
+    if (!self || idx < 0 || idx >= self->n_fi)
+        return 0;
+    d = self->fi_body[idx] ? self->fi_body[idx] : self->fi_decl[idx];
+    if (!d)
+        return 0;
+    buf[0] = 0;
+    {
+        AstGenParam *oldp = self->gen_params;
+        AstGenArg *olda = self->gen_args;
+
+        self->gen_params = d->gparams;
+        self->gen_args = self->fi_args[idx];
+        rn = em_gen_fn_recv_tag(self, d, rtag, (int)sizeof rtag);
+        self->gen_params = oldp;
+        self->gen_args = olda;
+    }
+    if (rn > 0) {
+        em_gen_buf_mod(buf, cap, &n, em_gen_tmpl_mod(self, d));
+        em_gen_buf_str(buf, cap, &n, rtag);
+        em_gen_buf_ch(buf, cap, &n, '_');
+        em_gen_buf_sv(buf, cap, &n, d->name);
+        return n;
+    }
+    em_gen_buf_full_tmpl(self, d, buf, cap, &n);
+    for (k = 0; k < self->fi_nargs[idx]; k++) {
+        em_gen_buf_ch(buf, cap, &n, '_');
+        if (self->fi_isval[idx * EMITC_MAX_GENARGS + k])
+            em_gen_buf_num(buf, cap, &n,
+                           self->fi_vval[idx * EMITC_MAX_GENARGS + k]);
+        else if (!em_gen_type_mangle(self,
+                    self->fi_a[idx * EMITC_MAX_GENARGS + k], buf, cap, &n))
+            return 0;
+    }
+    return n;
+}
+
+static void em_gen_fn_name(EmitC *self, int idx)
+{
+    char buf[256] = { 0 };
+    int n = em_gen_fn_name_buf(self, idx, buf, (int)sizeof buf);
+
+    if (n > 0)
+        em_str(self, buf);
+    else
+        em_str(self, "c6_generic_fn");
+}
+
+/* 实例对外是弱符号（跨 TU 合并同名实例），但同一 TU 内的直接调用走
+ * 内部强定义副本 `c6_gi_<实例名>`，宿主编译器才能内联；弱符号仍留给
+ * 函数指针、跨 TU 引用与 ABI。 */
+static int em_gen_fn_helper_buf(EmitC *self, int idx, char *buf, int cap)
+{
+    char nb[256] = { 0 };
+    int nn = 0;
+    int n = 0;
+
+    if (!self || !buf || cap <= 0)
+        return 0;
+    buf[0] = 0;
+    nn = em_gen_fn_name_buf(self, idx, nb, (int)sizeof nb);
+    if (nn <= 0 || nn + 8 >= cap)
+        return 0;
+    em_gen_buf_str(buf, cap, &n, "c6_gi_");
+    em_gen_buf_str(buf, cap, &n, nb);
+    return n;
+}
+
 static void em_collect_slice(EmitC *self, AstType *elem)
 {
     int i = 0;
 
     if (!self || !elem)
         return;
+    elem = em_gen_resolve_type(self, elem);
     for (i = 0; i < self->n_slices; i++)
         if (em_type_same(self->slices[i], elem))
             return;
@@ -1742,6 +2653,9 @@ static void em_collect_tuple(EmitC *self, AstType *t)
     AstType *e = 0;
 
     if (!self || !t || t->kind != AT_TUPLE)
+        return;
+    t = em_gen_resolve_type(self, t);
+    if (!t || t->kind != AT_TUPLE)
         return;
     for (e = t->elems; e; e = e->next)
         if (e->kind == AT_TUPLE)
@@ -2114,6 +3028,502 @@ static AstType *em_typedef_find(EmitC *self, Str name)
             return self->td_type[i];
     return 0;
 }
+
+/* ---- 泛型接收者/方法模板/体内方法解析 ---- */
+static void em_gen_fn_scan_idx(EmitC *self, int idx);
+static int em_gen_fn_from_recv(EmitC *self, AstType *recv, Str method);
+
+static AstField *em_field_find(AstField *f, Str name)
+{
+    for (; f; f = f->next)
+        if (em_str_eq(f->name, name))
+            return f;
+    return 0;
+}
+
+static AstType *em_gen_strip_ptr_type(AstType *t)
+{
+    int guard = 0;
+
+    while (t && guard < 16
+           && (t->kind == AT_PTR || t->kind == AT_MANAGED
+               || t->kind == AT_WEAK || t->kind == AT_SHARED
+               || t->kind == AT_OWN)) {
+        t = t->elem;
+        guard++;
+    }
+    return t;
+}
+
+static AstType *em_gen_resolve_alias(EmitC *self, AstType *t)
+{
+    int guard = 0;
+
+    if (!self || !t)
+        return t;
+    while (t && guard < 16) {
+        if (t->kind == AT_NAMED && t->tag_kind == AST_TAG_NONE) {
+            AstType *u = em_typedef_find(self, t->name);
+
+            if (!u || u == t)
+                break;
+            t = u;
+            guard++;
+            continue;
+        }
+        if (t->kind == AT_GENERIC) {
+            AstDecl *d = em_gen_tmpl_find(self, t->name, 0);
+
+            if (d && d->kind == AD_TYPEDEF) {
+                int gi = em_gen_inst_for(self, t, 1);
+
+                if (gi >= 0) {
+                    AstType *tg = self->gi_target[gi];
+
+                    if (tg && tg != t) {
+                        t = tg;
+                        guard++;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        break;
+    }
+    return t;
+}
+
+static Str em_pool_buf(EmitC *self, const char *buf, int n)
+{
+    Str out = em_empty();
+    int start = 0;
+    int i = 0;
+
+    if (!self || !buf || n <= 0)
+        return out;
+    if (self->pool_n + n + 1 > EMITC_POOL) {
+        self->pool_of = 1;
+        return out;
+    }
+    start = self->pool_n;
+    for (i = 0; i < n; i++)
+        self->pool[self->pool_n++] = buf[i];
+    self->pool[self->pool_n] = 0;
+    out.s = LXS(self->pool + start, n);
+    return out;
+}
+
+/* 非模板顶层函数/方法的第一形参若是泛型实例（或它别名/指针），返回实例
+ * mangle 标签（Vect_int）并置指针性；不是泛型接收者返回空。 */
+static Str em_gen_recv_tag_str(EmitC *self, AstType *t, int *is_ptr)
+{
+    AstType *r = 0;
+    char buf[256] = { 0 };
+    int n = 0;
+    int ptr = 0;
+    int gi = -1;
+
+    if (is_ptr)
+        *is_ptr = 0;
+    if (!self || !t)
+        return em_empty();
+    if (t->kind == AT_PTR) {
+        ptr = 1;
+        t = t->elem;
+    }
+    r = em_gen_resolve_type(self, t);
+    r = em_gen_resolve_alias(self, r);
+    r = em_gen_strip_ptr_type(r);
+    if (!r || r->kind != AT_GENERIC)
+        return em_empty();
+    {
+        AstDecl *d = em_gen_tmpl_find(self, r->name, 0);
+
+        if (!d || (d->kind != AD_STRUCT && d->kind != AD_UNION))
+            return em_empty();
+    }
+    gi = em_gen_inst_for(self, r, 1);
+    if (gi < 0)
+        return em_empty();
+    n = em_gen_name_buf(self, gi, buf, (int)sizeof buf);
+    if (n <= 0)
+        return em_empty();
+    if (is_ptr)
+        *is_ptr = ptr;
+    return em_pool_buf(self, buf, n);
+}
+
+/* 接收者具体类型：先代模板形参、再穿透 typedef 别名、去掉指针/托管包装，
+ * 只剩 struct/union 模板实例的 AT_GENERIC 节点时返回它。 */
+static AstType *em_gen_receiver_type(EmitC *self, AstType *rt)
+{
+    if (!self || !rt)
+        return 0;
+    rt = em_gen_resolve_type(self, rt);
+    rt = em_gen_resolve_alias(self, rt);
+    rt = em_gen_strip_ptr_type(rt);
+    if (rt && rt->kind == AT_GENERIC) {
+        AstDecl *d = em_gen_tmpl_find(self, rt->name, 0);
+
+        if (d && (d->kind == AD_STRUCT || d->kind == AD_UNION))
+            return rt;
+    }
+    return 0;
+}
+
+static int em_gen_receiver_inst(EmitC *self, AstType *rt)
+{
+    AstType *r = em_gen_receiver_type(self, rt);
+
+    if (!r)
+        return -1;
+    return em_gen_inst_for(self, r, 1);
+}
+
+static int em_local_name_visible(EmitC *self, Str name)
+{
+    int i = 0;
+
+    if (!self || !self->in_function)
+        return 0;
+    for (i = self->scope_mark; i < self->n_names; i++)
+        if (em_str_eq(self->nm_name[i], name))
+            return 1;
+    return 0;
+}
+
+static int em_gen_method_name_buf(EmitC *self, int gi, AstDecl *m,
+                                  char *buf, int cap)
+{
+    int n = em_gen_name_buf(self, gi, buf, cap);
+
+    if (n <= 0)
+        return 0;
+    em_gen_buf_ch(buf, cap, &n, '_');
+    em_gen_buf_sv(buf, cap, &n, m->name);
+    return n;
+}
+
+static int em_gen_method_helper_buf(EmitC *self, int gi, AstDecl *m,
+                                    char *buf, int cap)
+{
+    char nb[256] = { 0 };
+    int nn = 0;
+    int n = 0;
+
+    if (!self || !m || !buf || cap <= 0)
+        return 0;
+    buf[0] = 0;
+    nn = em_gen_method_name_buf(self, gi, m, nb, (int)sizeof nb);
+    if (nn <= 0 || nn + 8 >= cap)
+        return 0;
+    em_gen_buf_str(buf, cap, &n, "c6_gi_");
+    em_gen_buf_str(buf, cap, &n, nb);
+    return n;
+}
+
+/* 在接收者实例（或 typedef 模板指向的底层实例）里找体内方法。 */
+static AstDecl *em_gen_inline_method(EmitC *self, int gi, Str name, int *owner)
+{
+    int guard = 0;
+
+    if (owner)
+        *owner = gi;
+    while (self && gi >= 0 && guard < 16) {
+        AstDecl *d = self->gi_decl[gi];
+        AstDecl *m = 0;
+
+        guard++;
+        if (!d)
+            return 0;
+        if (d->kind == AD_STRUCT || d->kind == AD_UNION) {
+            int np = em_gparam_count(d->gparams);
+            int ti = 0;
+
+            for (m = d->members; m; m = m->next)
+                if (m->kind == AD_FUNC && em_str_eq(m->name, name))
+                    return m;
+            for (ti = 0; ti < self->n_gt; ti++) {
+                AstDecl *td = self->gt_decl[ti];
+
+                if (td == d || (td->kind != AD_STRUCT && td->kind != AD_UNION)
+                    || !em_str_eq(td->name, d->name)
+                    || em_gparam_count(td->gparams) != np)
+                    continue;
+                for (m = td->members; m; m = m->next)
+                    if (m->kind == AD_FUNC && em_str_eq(m->name, name))
+                        return m;
+            }
+            return 0;
+        }
+        if (d->kind == AD_TYPEDEF) {
+            AstType *tg = self->gi_target[gi];
+            int g2 = -1;
+
+            if (!tg)
+                return 0;
+            g2 = em_gen_receiver_inst(self, tg);
+            if (g2 < 0 || g2 == gi)
+                return 0;
+            gi = g2;
+            if (owner)
+                *owner = gi;
+            continue;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static AstType *em_gen_method_ret_type(EmitC *self, int gi, AstDecl *m)
+{
+    AstDecl *d = self->gi_decl[gi];
+    AstGenParam *oldp = 0;
+    AstGenArg *olda = 0;
+    AstType *r = 0;
+
+    if (!d || !m)
+        return 0;
+    oldp = self->gen_params;
+    olda = self->gen_args;
+    self->gen_params = d->gparams;
+    self->gen_args = self->gi_args[gi];
+    r = em_gen_resolve_type(self, m->type);
+    self->gen_params = oldp;
+    self->gen_args = olda;
+    return r;
+}
+
+static AstType *em_gen_fn_ret_type(EmitC *self, int fi)
+{
+    AstDecl *d = 0;
+    AstGenParam *oldp = 0;
+    AstGenArg *olda = 0;
+    AstType *r = 0;
+
+    if (!self || fi < 0 || fi >= self->n_fi)
+        return 0;
+    d = self->fi_body[fi] ? self->fi_body[fi] : self->fi_decl[fi];
+    if (!d)
+        return 0;
+    oldp = self->gen_params;
+    olda = self->gen_args;
+    self->gen_params = d->gparams;
+    self->gen_args = self->fi_args[fi];
+    r = em_gen_resolve_type(self, d->type);
+    self->gen_params = oldp;
+    self->gen_args = olda;
+    return r;
+}
+
+static int em_gen_param_pos(AstGenParam *gps, Str name, int *isval)
+{
+    int i = 0;
+
+    for (; gps; gps = gps->next, i++) {
+        if (em_str_eq(gps->name, name)) {
+            if (isval)
+                *isval = gps->is_value;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int em_gen_type_key_eq(EmitC *self, AstType *a, AstType *b)
+{
+    char ka[512] = { 0 };
+    char kb[512] = { 0 };
+    int na = 0;
+    int nb = 0;
+
+    if (!a || !b)
+        return 0;
+    if (!em_gen_type_mangle(self, a, ka, (int)sizeof ka, &na))
+        return 0;
+    if (!em_gen_type_mangle(self, b, kb, (int)sizeof kb, &nb))
+        return 0;
+    return em_gen_buf_eq(ka, na, kb, nb);
+}
+
+/* 把模板首参模式与接收者具体类型结构匹配，回填类型/值形参。 */
+static int em_gen_bind_type(EmitC *self, AstGenParam *gps, int *bt, int *bv,
+                            AstType **tv, i64 *vv, AstType *pat, AstType *act)
+{
+    int idx = -1;
+    int isv = 0;
+
+    if (!pat || !act)
+        return 0;
+    if (pat->kind == AT_NAMED) {
+        idx = em_gen_param_pos(gps, pat->name, &isv);
+        if (idx >= 0 && !isv) {
+            if (bt[idx])
+                return em_gen_type_key_eq(self, tv[idx], act);
+            tv[idx] = act;
+            bt[idx] = 1;
+            return 1;
+        }
+    }
+    if (pat->kind == AT_PTR || pat->kind == AT_SLICE || pat->kind == AT_MANAGED
+        || pat->kind == AT_WEAK || pat->kind == AT_OWN || pat->kind == AT_SHARED) {
+        if (act->kind != pat->kind)
+            return 0;
+        return em_gen_bind_type(self, gps, bt, bv, tv, vv, pat->elem, act->elem);
+    }
+    if (pat->kind == AT_TUPLE) {
+        AstType *pe = pat->elems;
+        AstType *ae = act->elems;
+
+        if (act->kind != AT_TUPLE)
+            return 0;
+        while (pe && ae) {
+            if (!em_gen_bind_type(self, gps, bt, bv, tv, vv, pe, ae))
+                return 0;
+            pe = pe->next;
+            ae = ae->next;
+        }
+        return pe == 0 && ae == 0;
+    }
+    if (pat->kind == AT_GENERIC) {
+        AstGenArg *pg = 0;
+        AstGenArg *ag = 0;
+
+        if (act->kind != AT_GENERIC || !em_str_eq(pat->name, act->name))
+            return 0;
+        pg = pat->args;
+        ag = act->args;
+        while (pg && ag) {
+            if (pg->is_type) {
+                if (!ag->is_type || !ag->type
+                    || !em_gen_bind_type(self, gps, bt, bv, tv, vv,
+                                         pg->type, ag->type))
+                    return 0;
+            } else {
+                i64 av = 0;
+                i64 pv = 0;
+                int pidx = -1;
+                int pisv = 0;
+
+                if (ag->is_type || !ag->expr
+                    || !em_const_val(self, ag->expr, &av))
+                    return 0;
+                if (pg->expr && pg->expr->kind == AE_IDENT) {
+                    pidx = em_gen_param_pos(gps, pg->expr->name, &pisv);
+                }
+                if (pidx >= 0 && pisv) {
+                    if (bv[pidx]) {
+                        if (vv[pidx] != av)
+                            return 0;
+                    } else {
+                        bv[pidx] = 1;
+                        vv[pidx] = av;
+                    }
+                } else {
+                    if (!pg->expr || !em_const_val(self, pg->expr, &pv)
+                        || pv != av)
+                        return 0;
+                }
+            }
+            pg = pg->next;
+            ag = ag->next;
+        }
+        return pg == 0 && ag == 0;
+    }
+    return em_gen_type_key_eq(self, pat, act);
+}
+
+/* 由接收者类型 + 方法名找匹配的 |...| 函数模板并实例化，返回实例下标。 */
+static int em_gen_fn_from_recv(EmitC *self, AstType *recv, Str method)
+{
+    AstType *rc = 0;
+    int ti = 0;
+
+    if (!self || !recv || method.s.len <= 0)
+        return -1;
+    rc = em_gen_strip_ptr_type(recv);
+    if (!rc || rc->kind != AT_GENERIC)
+        return -1;
+    for (ti = 0; ti < self->n_gt; ti++) {
+        AstDecl *d = self->gt_decl[ti];
+        AstType *pc = 0;
+        int np = 0;
+        int bt[EMITC_MAX_GENARGS];
+        int bv[EMITC_MAX_GENARGS];
+        AstType *tv[EMITC_MAX_GENARGS];
+        i64 vv[EMITC_MAX_GENARGS];
+        int isv[EMITC_MAX_GENARGS];
+        i64 vals[EMITC_MAX_GENARGS];
+        AstType *tys[EMITC_MAX_GENARGS];
+        AstGenParam *gp = 0;
+        int i = 0;
+        int ok = 1;
+        int idx = -1;
+        AstGenParam *oldp = 0;
+        AstGenArg *olda = 0;
+        AstType app;
+
+        if (d->kind != AD_FUNC || !d->gparams || !em_str_eq(d->name, method))
+            continue;
+        if (!d->params || !d->params->type)
+            continue;
+        pc = em_gen_strip_ptr_type(d->params->type);
+        if (!pc || pc->kind != AT_GENERIC || !em_str_eq(pc->name, rc->name))
+            continue;
+        np = em_gparam_count(d->gparams);
+        if (np <= 0 || np > EMITC_MAX_GENARGS)
+            continue;
+        for (i = 0; i < np; i++) {
+            bt[i] = 0;
+            bv[i] = 0;
+            tv[i] = 0;
+            vv[i] = 0;
+        }
+        oldp = self->gen_params;
+        olda = self->gen_args;
+        self->gen_params = 0;
+        self->gen_args = 0;
+        ok = em_gen_bind_type(self, d->gparams, bt, bv, tv, vv, pc, rc);
+        self->gen_params = oldp;
+        self->gen_args = olda;
+        if (!ok)
+            continue;
+        gp = d->gparams;
+        for (i = 0; i < np && gp; i++, gp = gp->next) {
+            if (gp->is_value) {
+                if (!bv[i]) {
+                    ok = 0;
+                    break;
+                }
+                isv[i] = 1;
+                vals[i] = vv[i];
+                tys[i] = 0;
+            } else {
+                if (!bt[i]) {
+                    ok = 0;
+                    break;
+                }
+                isv[i] = 0;
+                vals[i] = 0;
+                tys[i] = tv[i];
+            }
+        }
+        if (!ok)
+            continue;
+        memset(&app, 0, sizeof(AstType));
+        app.kind = AT_GENERIC;
+        app.name = d->name;
+        app.args = em_gen_make_chain(self, isv, vals, tys, np);
+        if (!app.args)
+            continue;
+        idx = em_gen_fn_for(self, &app, 1);
+        if (idx >= 0)
+            return idx;
+    }
+    return -1;
+}
+
 
 /* ---- c6 裸 tag 名 -> 自动 typedef（grammar.md §3.7：struct/union/enum 皆可）---- */
 
@@ -2643,9 +4053,43 @@ static Str em_recv_struct_ex(EmitC *self, AstType *t, int *is_ptr,
             return em_empty();
         }
         if (t->kind == AT_GENERIC) {
+            AstType *rt = em_gen_resolve_type(self, t);
+            AstDecl *td = (rt && rt->kind == AT_GENERIC)
+                ? em_gen_tmpl_find(self, rt->name, 0) : 0;
+
             if (gen)
-                *gen = t;
-            return t->name;
+                *gen = rt;
+            if (td && td->kind == AD_TYPEDEF) {
+                AstType *tg = em_gen_resolve_alias(self, rt);
+
+                if (tg && tg != rt) {
+                    t = tg;
+                    continue;
+                }
+            }
+            if (rt && rt->kind == AT_GENERIC && td
+                && (td->kind == AD_STRUCT || td->kind == AD_UNION)) {
+                int gi = em_gen_inst_for(self, rt, 1);
+
+                if (gi >= 0) {
+                    char gb[256] = { 0 };
+                    int gn = em_gen_name_buf(self, gi, gb, (int)sizeof gb);
+
+                    if (gn > 0)
+                        return em_pool_buf(self, gb, gn);
+                }
+            }
+            if (rt && rt->kind == AT_GENERIC)
+                return rt->name;
+            if (rt && (rt->kind == AT_NAMED || rt->kind == AT_PTR
+                       || rt->kind == AT_MANAGED || rt->kind == AT_WEAK
+                       || rt->kind == AT_OWN || rt->kind == AT_SHARED)) {
+                t = rt;
+                continue;
+            }
+            if (rt && (rt->kind == AT_STRUCT || rt->kind == AT_UNION))
+                return rt->name;
+            return em_empty();
         }
         if (t->kind == AT_PTR || t->kind == AT_MANAGED || t->kind == AT_WEAK
             || t->kind == AT_OWN || t->kind == AT_SHARED) {
@@ -2763,7 +4207,7 @@ static AstDecl *em_find_method_decl(EmitC *self, Str rs, Str mname,
         return 0;
     d = em_struct_find(self, rs);
     if (!d)
-        d = em_gen_tmpl_find(self, rs);
+        d = em_gen_tmpl_find(self, rs, 0);
     if (d) {
         m = em_find_member_method(d, mname);
         if (m) {
@@ -2939,6 +4383,37 @@ static AstDecl *em_find_call_func_decl(EmitC *self, Str name, AstExpr *args)
     return best;
 }
 
+/* 普通调用是否真的对应某个可见顶层函数声明（按元数匹配）。libc 的
+ * `getpid()` 与源码方法 `getpid(struct Pid *)` 元数不同，不能把两个形态
+ * 混成 plain 集合，否则方法会被误判成普通函数而顶掉 libc 的名字。 */
+static int em_plain_call_has_decl(EmitC *self, AstExpr *e)
+{
+    AstDecl *d = 0;
+    AstUnit *u = 0;
+    int nargs = 0;
+
+    if (!self || !e || !e->a || e->a->kind != AE_IDENT)
+        return 0;
+    nargs = em_call_args_count(e->args);
+    if (self->cur_unit) {
+        for (d = self->cur_unit->decls; d; d = d->next) {
+            if (d->kind == AD_FUNC && em_str_eq(d->name, e->a->name)
+                && em_call_arity_match(d, nargs))
+                return 1;
+        }
+    }
+    if (self->opts.peers) {
+        for (u = self->opts.peers->units; u; u = u->next) {
+            for (d = u->decls; d; d = d->next) {
+                if (d->kind == AD_FUNC && em_str_eq(d->name, e->a->name)
+                    && em_call_arity_match(d, nargs))
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static AstType *em_expr_type(EmitC *self, AstExpr *e);
 
 /* 表达式若求值为结构体（值或指针），返回其结构名并置 *is_ptr；否则空名。
@@ -2963,6 +4438,12 @@ static Str em_expr_struct(EmitC *self, AstExpr *e, int *is_ptr)
     t = em_expr_type(self, e);
     if (!t)
         return em_empty();
+    {
+        Str gs = em_gen_recv_tag_str(self, t, is_ptr);
+
+        if (gs.s.len > 0)
+            return gs;
+    }
     return em_recv_struct_ex(self, t, is_ptr, 0);
 }
 
@@ -3119,6 +4600,39 @@ static AstType *em_struct_field_type(EmitC *self, AstType *t, Str name, int *is_
     }
     if (!t)
         return 0;
+    if (t->kind == AT_GENERIC) {
+        int gi = em_gen_find(self, t);
+        AstGenParam *oldp = 0;
+        AstGenArg *olda = 0;
+        AstType *ft = 0;
+
+        if (gi < 0)
+            return 0;
+        d = self->gi_decl[gi];
+        oldp = self->gen_params;
+        olda = self->gen_args;
+        self->gen_params = d->gparams;
+        self->gen_args = self->gi_args[gi];
+        if (d->kind == AD_TYPEDEF) {
+            AstType *tg = self->gi_target[gi];
+
+            if (tg && (tg->kind == AT_STRUCT || tg->kind == AT_UNION))
+                ft = em_fields_type(tg->fields, name);
+            else if (tg)
+                ft = em_struct_field_type(self, tg, name, is_ptr);
+            if (ft)
+                ft = em_gen_resolve_type(self, ft);
+            self->gen_params = oldp;
+            self->gen_args = olda;
+            return ft;
+        }
+        ft = em_fields_type(d->fields, name);
+        if (ft)
+            ft = em_gen_resolve_type(self, ft);
+        self->gen_params = oldp;
+        self->gen_args = olda;
+        return ft;
+    }
     if (t->kind == AT_STRUCT || t->kind == AT_UNION) {
         for (f = t->fields; f; f = f->next)
             if (em_str_eq(f->name, name))
@@ -3137,15 +4651,6 @@ static AstType *em_struct_field_type(EmitC *self, AstType *t, Str name, int *is_
                     return f->type;
         }
         return 0;
-    }
-    if (t->kind == AT_GENERIC) {
-        d = em_gen_tmpl_find(self, t->name);
-        if (!d)
-            return 0;
-        for (f = d->fields; f; f = f->next) {
-            if (em_str_eq(f->name, name))
-                return em_subst_type(self, f->type, d->gparams, t->args, 0);
-        }
     }
     return 0;
 }
@@ -3270,9 +4775,13 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
         }
         if (em_str_is(e->name, "@"))
             return em_expr_type(self, e->a);
-        /* [GC 批次] `new T` / `new T[n]` 的类型由 parse 存在节点上 */
-        if (em_str_is(e->name, "new"))
-            return e->type ? e->type : 0;
+        if (e->op == AST_OP_NONE && em_str_is(e->name, "@app")) {
+            int fi = em_gen_fn_for(self, e->type, 1);
+
+            if (fi >= 0)
+                return em_gen_fn_ret_type(self, fi);
+            return 0;
+        }
         t = em_expr_type(self, e->a);
         if (t && (t->kind == AT_PTR || t->kind == AT_MANAGED || t->kind == AT_WEAK
                   || t->kind == AT_OWN || t->kind == AT_SHARED)
@@ -3303,6 +4812,16 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
         return 0;
     }
     if (e->kind == AE_IDENT) {
+        i64 gv = 0;
+
+        if (em_gvalue_find(self, e->name, &gv))
+            return &self->syn_enum_int;
+        if (self->mctx_tmpl) {
+            AstField *ff = em_field_find(self->mctx_tmpl->fields, e->name);
+
+            if (ff && !em_local_name_visible(self, e->name))
+                return ff->type ? em_gen_resolve_type(self, ff->type) : 0;
+        }
         t = em_name_lookup(self, e->name);
         if (t && t->kind == AT_TYPEOF)
             t = em_type_real(self, t);
@@ -3366,6 +4885,43 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
                 || em_str_is(e->a->name, "start"))
             && em_async_is_task_any(self, e->a->a))
             return &self->syn_enum_int;
+        if (e->a && e->a->kind == AE_UNARY && e->a->op == AST_OP_NONE
+            && em_str_is(e->a->name, "@app")) {
+            int fi = em_gen_fn_for(self, e->a->type, 1);
+
+            if (fi >= 0)
+                return em_gen_fn_ret_type(self, fi);
+            return 0;
+        }
+        if (e->a && e->a->kind == AE_MEMBER && e->a->name.s.len > 0) {
+            AstType *rt0 = em_expr_type(self, e->a->a);
+            AstType *recv = em_gen_receiver_type(self, rt0);
+
+            if (recv) {
+                int gi = em_gen_inst_for(self, recv, 1);
+                int owner = -1;
+                AstDecl *im = gi >= 0
+                    ? em_gen_inline_method(self, gi, e->a->name, &owner) : 0;
+
+                if (im && owner >= 0)
+                    return em_gen_method_ret_type(self, owner, im);
+                {
+                    int fi = em_gen_fn_from_recv(self, recv, e->a->name);
+
+                    if (fi >= 0)
+                        return em_gen_fn_ret_type(self, fi);
+                }
+            }
+        }
+        if (e->a && e->a->kind == AE_IDENT && self->mctx_tmpl
+            && self->mctx_inst >= 0) {
+            int owner = -1;
+            AstDecl *im = em_gen_inline_method(self, self->mctx_inst,
+                                               e->a->name, &owner);
+
+            if (im && owner >= 0)
+                return em_gen_method_ret_type(self, owner, im);
+        }
         if (e->a && e->a->kind == AE_MEMBER) {
             AstType *rt = em_expr_type(self, e->a->a);
             AstDecl *ifc = 0;
@@ -4406,7 +5962,13 @@ static void em_func_reg(EmitC *self, AstDecl *d)
     em_name_add(self, d->name, d->type);   /* 调用返回类型推断 */
     if (self->n_fr >= EMITC_MAX_NAMES)
         return;
-    sname = em_decl_recv_name(self, d, &sp, 0);
+    if (d->params) {
+        sname = em_gen_recv_tag_str(self, d->params->type, &sp);
+        if (sname.s.len <= 0)
+            sname = em_decl_recv_name(self, d, &sp, 0);
+    } else {
+        sname = em_empty();
+    }
     self->fr_decl[self->n_fr] = d;
     self->fr_name[self->n_fr] = d->name;
     self->fr_ret[self->n_fr] = d->type;
@@ -4468,18 +6030,17 @@ static void em_scan_items(EmitC *self, AstEnumItem *it)
 
 static void em_scan_type(EmitC *self, AstType *t)
 {
+    AstType *rt = 0;
+
     if (!self || !t)
         return;
+    rt = em_gen_resolve_type(self, t);
+    if (rt && rt != t)
+        t = rt;
     if ((t->kind == AT_FLOAT && t->bits == 16)
         || (t->kind == AT_NAMED && em_str_is(t->name, "bf16")))
         self->need_bf16 = 1;
     if (t->kind == AT_NAMED) {
-        AstType *st = em_gparam_subst(self, t);
-
-        if (st && st != t) {
-            em_scan_type(self, st);
-            return;
-        }
         /* 语料直接用的 POSIX 类型名（ssize_t 等）：记一行按需可见性 */
         em_vis_note(self, t->name);
         /* 无关键字的 AT_NAMED：源码里把 tag 名当类型名裸用（§3.7），
@@ -4571,70 +6132,128 @@ static int em_gen_name_exists(EmitC *self, const char *buf, int n)
     return 0;
 }
 
+static void em_gen_scan_members(EmitC *self, AstDecl *m)
+{
+    for (; m; m = m->next) {
+        if (m->kind == AD_FUNC) {
+            em_scan_type(self, m->type);
+            em_scan_params(self, m->params);
+            if (m->body) {
+                int save_n = self->n_names;
+                int save_b = self->scan_in_body;
+
+                self->scan_in_body = 1;
+                em_scan_stmt(self, m->body);
+                self->scan_in_body = save_b;
+                self->n_names = save_n;
+            }
+        }
+    }
+}
+
+/* 按需实例化类型模板（struct/union/typedef），并扫描字段/体内方法的依赖。 */
 static void em_gen_request(EmitC *self, AstType *t)
 {
     AstDecl *tmpl = 0;
-    AstGenArg *g = 0;
     AstField *f = 0;
     AstGenParam *oldp = 0;
     AstGenArg *olda = 0;
-    int nargs = 0;
-    int i = 0;
     int idx = 0;
-    int n = 0;
-    char buf[192] = { 0 };
 
     if (!self || !t || t->kind != AT_GENERIC)
         return;
-    tmpl = em_gen_tmpl_find(self, t->name);
-    if (!tmpl)
+    idx = em_gen_inst_for(self, t, 1);
+    if (idx < 0)
         return;
-    if (tmpl->kind != AD_STRUCT && tmpl->kind != AD_UNION)
+    if (self->gi_scanned[idx])
         return;
-    if (em_gen_find(self, t) >= 0)
-        return;
-    for (g = t->args; g; g = g->next) {
-        if (!g->is_type || !g->type)
-            return;
-        nargs++;
-    }
-    if (nargs <= 0 || nargs > EMITC_MAX_GENARGS)
-        return;
-    if (self->n_gi >= EMITC_MAX_GEN)
-        return;
-    g = t->args;
-    for (i = 0; i < nargs; i++, g = g->next) {
-        int dummy = 0;
-
-        if (!em_gen_arg_tag(g->type, buf, (int)sizeof buf, &dummy))
-            return;
-    }
-    idx = self->n_gi;
-    self->gi_decl[idx] = tmpl;
-    self->gi_type[idx] = t;
-    self->gi_nargs[idx] = nargs;
-    self->gi_suffix[idx] = 0;
-    g = t->args;
-    for (i = 0; i < nargs; i++, g = g->next)
-        self->gi_a[idx * EMITC_MAX_GENARGS + i] = g->type;
-    self->n_gi++;
-    n = em_gen_name_buf(self, idx, buf, (int)sizeof buf);
-    while (n > 0 && em_gen_name_exists(self, buf, n)
-           && self->gi_suffix[idx] < 100) {
-        self->gi_suffix[idx]++;
-        n = em_gen_name_buf(self, idx, buf, (int)sizeof buf);
-    }
-    /* 模板字段里的 slice/tuple/嵌套泛型也要扫描到 */
+    self->gi_scanned[idx] = 1;
+    tmpl = self->gi_decl[idx];
     oldp = self->gen_params;
     olda = self->gen_args;
     self->gen_params = tmpl->gparams;
-    self->gen_args = t->args;
-    for (f = tmpl->fields; f; f = f->next) {
-        em_scan_type(self, f->type);
-        em_scan_expr(self, f->width);
+    self->gen_args = self->gi_args[idx];
+    if (tmpl->kind == AD_STRUCT || tmpl->kind == AD_UNION) {
+        int ti = 0;
+        int np = em_gparam_count(tmpl->gparams);
+
+        for (f = tmpl->fields; f; f = f->next) {
+            em_scan_type(self, f->type);
+            em_scan_expr(self, f->width);
+        }
+        em_gen_scan_members(self, tmpl->members);
+        for (ti = 0; ti < self->n_gt; ti++) {
+            AstDecl *td = self->gt_decl[ti];
+
+            if (td == tmpl || (td->kind != AD_STRUCT && td->kind != AD_UNION)
+                || !em_str_eq(td->name, tmpl->name)
+                || em_gparam_count(td->gparams) != np)
+                continue;
+            em_gen_scan_members(self, td->members);
+        }
+    } else if (tmpl->kind == AD_TYPEDEF) {
+        if (self->gi_target[idx])
+            em_scan_type(self, self->gi_target[idx]);
     }
     self->gen_params = oldp;
     self->gen_args = olda;
+}
+
+/* 按需实例化函数模板（含方法模板），扫描签名与函数体；递归模板先登记
+ * scanned 再扫体，避免无限递归。 */
+static void em_gen_fn_scan_idx(EmitC *self, int idx)
+{
+    AstDecl *d = 0;
+    AstGenParam *oldp = 0;
+    AstGenArg *olda = 0;
+    int np = 0;
+
+    if (!self || idx < 0 || idx >= self->n_fi)
+        return;
+    if (self->fi_scanned[idx])
+        return;
+    self->fi_scanned[idx] = 1;
+    np = self->fi_nargs[idx];
+    d = self->fi_decl[idx];
+    if (d) {
+        AstDecl *best = em_gen_fn_best(self, d->name, np);
+
+        if (best) {
+            d = best;
+            self->fi_decl[idx] = d;
+            self->fi_body[idx] = d;
+        }
+    }
+    if (!d)
+        return;
+    oldp = self->gen_params;
+    olda = self->gen_args;
+    self->gen_params = d->gparams;
+    self->gen_args = self->fi_args[idx];
+    em_scan_type(self, d->type);
+    em_scan_params(self, d->params);
+    if (d->body) {
+        int save_n = self->n_names;
+        int save_b = self->scan_in_body;
+
+        self->scan_in_body = 1;
+        em_scan_stmt(self, d->body);
+        self->scan_in_body = save_b;
+        self->n_names = save_n;
+    }
+    self->gen_params = oldp;
+    self->gen_args = olda;
+}
+
+static void em_gen_fn_request(EmitC *self, AstType *t)
+{
+    int idx = -1;
+
+    if (!self || !t || t->kind != AT_GENERIC)
+        return;
+    idx = em_gen_fn_for(self, t, 1);
+    if (idx >= 0)
+        em_gen_fn_scan_idx(self, idx);
 }
 
 /* 收集一条表达式里出现的所有标识符名（给 EmitC.ge_dead 用）。
@@ -4775,10 +6394,26 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
     } else if (e->kind == AE_AWAIT) {
         self->need_async = 1;
     } else if (e->kind == AE_CALL && e->a) {
-        if (e->a->kind == AE_MEMBER)
+        if (e->a->kind == AE_MEMBER) {
             em_name_set_add(self->meth, &self->n_meth, e->a->name);
-        else if (e->a->kind == AE_IDENT) {
-            em_name_set_add(self->plain, &self->n_plain, e->a->name);
+            if (!(self->mctx_tmpl && self->mctx_inst >= 0)) {
+                AstType *rt0 = em_expr_type(self, e->a->a);
+                AstType *recv = em_gen_receiver_type(self, rt0);
+
+                if (recv) {
+                    int gi = em_gen_inst_for(self, recv, 1);
+                    int fi = -1;
+
+                    if (gi >= 0 && !self->gi_scanned[gi])
+                        em_gen_request(self, recv);
+                    fi = em_gen_fn_from_recv(self, recv, e->a->name);
+                    if (fi >= 0)
+                        em_gen_fn_scan_idx(self, fi);
+                }
+            }
+        } else if (e->a->kind == AE_IDENT) {
+            if (em_plain_call_has_decl(self, e))
+                em_name_set_add(self->plain, &self->n_plain, e->a->name);
             /* 被调名字命中按需表（strnlen 之类）时记一行 */
             em_vis_note(self, e->a->name);
         }
@@ -4828,6 +6463,9 @@ static void em_scan_expr(EmitC *self, AstExpr *e)
         self->need_closure = 1;
         em_csig_add(self, e->type, e->params, e->flags);
     }
+    if (e->kind == AE_UNARY && e->op == AST_OP_NONE
+        && em_str_is(e->name, "@app"))
+        em_gen_fn_request(self, e->type);
     em_scan_type(self, e->type);
     em_scan_expr(self, e->a);
     em_scan_expr(self, e->b);
@@ -4925,10 +6563,13 @@ static void em_spawn_add(EmitC *self, AstStmt *s)
     AstType *ret = 0;
     AstExpr *a = 0;
     EmSpawn *sp = 0;
+    AstGenParam *oldp = 0;
+    AstGenArg *olda = 0;
     int nargs = 0;
     int np = 0;
     int bad = 0;
     int mgd = 0;
+    int gen_fi = -1;
 
     if (!self || !s)
         return;
@@ -4948,6 +6589,9 @@ static void em_spawn_add(EmitC *self, AstStmt *s)
     sp->bad = 1;
     sp->has_managed = 0;
     sp->scalar_ret = 0;
+    sp->gen_fi = -1;
+    sp->gparams = 0;
+    sp->gargs = 0;
     if (s->kind == AS_THREAD) {
         bad = 0;
         if (!s->decls || s->decls->name.s.len <= 0)
@@ -4963,18 +6607,40 @@ static void em_spawn_add(EmitC *self, AstStmt *s)
         call = s->expr;
         bad = 0;
     }
-    if (call && call->kind == AE_CALL && call->a
-        && call->a->kind == AE_IDENT) {
-        ce = call->a;
-        fd = em_sp_find_fn(self, ce->name);
-        if (!fd) {
-            bad = 1;
+    if (call && call->kind == AE_CALL && call->a) {
+        if (call->a->kind == AE_IDENT) {
+            ce = call->a;
+            fd = em_sp_find_fn(self, ce->name);
+            if (!fd)
+                bad = 1;
+        } else if (call->a->kind == AE_UNARY
+                   && call->a->op == AST_OP_NONE
+                   && em_str_is(call->a->name, "@app")) {
+            /* 泛型函数模板应用作 spawn/thread 的目标：先按实参实例化，
+             * 取实例化后的普通函数签名，跳板调用按实例名落地。 */
+            gen_fi = em_gen_fn_for(self, call->a->type, 1);
+            if (gen_fi >= 0) {
+                em_gen_fn_scan_idx(self, gen_fi);
+                fd = self->fi_body[gen_fi] ? self->fi_body[gen_fi]
+                                           : self->fi_decl[gen_fi];
+            }
+            if (gen_fi < 0 || !fd)
+                bad = 1;
         } else {
+            bad = 1;
+        }
+        if (fd) {
+            oldp = self->gen_params;
+            olda = self->gen_args;
+            if (gen_fi >= 0) {
+                self->gen_params = fd->gparams;
+                self->gen_args = self->fi_args[gen_fi];
+            }
             if ((fd->flags & AST_DF_ASYNC)
                 || (fd->flags & AST_DF_FALLIBLE)
                 || (fd->type && (fd->type->flags & AST_TF_FALLIBLE)))
                 bad = 1;
-            ret = fd->type;
+            ret = em_gen_resolve_type(self, fd->type);
             params = fd->params;
             if (params && !params->next && params->type
                 && params->type->kind == AT_VOID
@@ -4986,24 +6652,30 @@ static void em_spawn_add(EmitC *self, AstStmt *s)
     }
     if (params) {
         for (p = params; p; p = p->next) {
+            AstType *pt = p->type ? em_gen_resolve_type(self, p->type) : 0;
+
             if (em_str_is(p->name, "...")) {
                 bad = 1;
                 break;
             }
-            if (!p->type || p->type->kind == AT_VOID
-                || p->type->kind == AT_ARRAY || p->type->kind == AT_FUNC
-                || p->type->kind == AT_CLOSURE) {
+            if (!pt || pt->kind == AT_VOID
+                || pt->kind == AT_ARRAY || pt->kind == AT_FUNC
+                || pt->kind == AT_CLOSURE) {
                 bad = 1;
                 break;
             }
             np++;
-            if (em_th_type_mgd(p->type))
+            if (em_th_type_mgd(pt))
                 mgd = 1;
             em_scan_type(self, p->type);
         }
     }
     if (ret)
         em_scan_type(self, ret);
+    if (gen_fi >= 0) {
+        self->gen_params = oldp;
+        self->gen_args = olda;
+    }
     for (a = call ? call->args : 0; a; a = a->next)
         nargs++;
     if (nargs != np)
@@ -5016,6 +6688,11 @@ static void em_spawn_add(EmitC *self, AstStmt *s)
     sp->bad = bad;
     sp->has_managed = mgd;
     sp->scalar_ret = em_th_ret_scalar(ret);
+    if (gen_fi >= 0 && fd) {
+        sp->gen_fi = gen_fi;
+        sp->gparams = fd->gparams;
+        sp->gargs = self->fi_args[gen_fi];
+    }
     self->n_sp++;
 }
 
@@ -5033,23 +6710,40 @@ static void em_scan_stmt(EmitC *self, AstStmt *s)
         em_spawn_add(self, s);
     if (s->kind == AS_CO || s->kind == AS_TASK)
         self->need_async = 1;
+    for (d = s->decls; d; d = d->next)
+        if (d->gparams)
+            em_gen_tmpl_add(self, d);
     em_scan_type(self, s->type);
     em_scan_expr(self, s->expr);
     em_scan_expr(self, s->expr2);
     em_scan_expr(self, s->exprs);
+    /* 声明先于后续语句扫描：局部模板/局部变量类型要让下一条语句里
+     * `(&v)->m()` 的接收者推断能看见（块内语句链是 s->next）。 */
+    for (d = s->decls; d; d = d->next)
+        em_scan_decl(self, d);
     em_scan_stmt(self, s->body);
     em_scan_stmt(self, s->els);
     em_scan_stmt(self, s->init);
     em_scan_stmt(self, s->step);
     em_scan_stmt(self, s->next);
-    for (d = s->decls; d; d = d->next)
-        em_scan_decl(self, d);
 }
 
 static void em_scan_decl(EmitC *self, AstDecl *d)
 {
+    AstParam *p = 0;
+    int restore_names = -1;
+    int save_body_scan = 0;
+
     if (!self || !d)
         return;
+    if (d->gparams
+        && (d->kind == AD_STRUCT || d->kind == AD_UNION
+            || d->kind == AD_TYPEDEF || d->kind == AD_FUNC)) {
+        em_gen_tmpl_add(self, d);
+        /* 模板本体不在这趟整体扫描：实例化点按实参展开时再扫。 */
+        em_scan_decl(self, d->next);
+        return;
+    }
     if ((d->kind == AD_STRUCT || d->kind == AD_UNION || d->kind == AD_ENUM)
         && d->name.s.len > 0)
         em_struct_add(self, d->name, d);
@@ -5067,6 +6761,18 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
     }
     if (d->kind == AD_TYPEDEF && d->name.s.len > 0)
         em_typedef_add(self, d->name, d->type);
+    if ((d->kind == AD_FUNC || d->kind == AD_TEST) && d->body) {
+        restore_names = self->n_names;
+        save_body_scan = self->scan_in_body;
+        self->scan_in_body = 1;
+        if (d->kind == AD_FUNC) {
+            for (p = d->params; p; p = p->next)
+                if (p->name.s.len > 0)
+                    em_name_add(self, p->name, p->type);
+        }
+    }
+    if (d->kind == AD_VAR && d->name.s.len > 0 && self->scan_in_body)
+        em_name_add(self, d->name, d->type);
     em_scan_type(self, d->type);
     em_scan_expr(self, d->init);
     if (d->kind == AD_FUNC && d->body) {
@@ -5086,6 +6792,10 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
     em_scan_fields(self, d->fields);
     em_scan_items(self, d->items);
     em_scan_decl(self, d->members);
+    if (restore_names >= 0) {
+        self->n_names = restore_names;
+        self->scan_in_body = save_body_scan;
+    }
     em_scan_decl(self, d->next);
 }
 
@@ -6132,20 +7842,23 @@ static void em_pre_register(EmitC *self, AstUnit *cur, AstProgram *peers)
                 continue;
             if (d->kind == AD_INTERFACE)
                 em_iface_add(self, d->name, d);
-            else if (d->kind == AD_TYPEDEF && d->type)
-                em_typedef_add(self, d->name, d->type);
-            else if (d->kind == AD_FUNC) {
-                em_func_reg(self, d);
-                if (d->flags & AST_DF_ASYNC) {
-                    int sa = self->need_async;
-                    int se = self->need_err;
-                    int sg = self->need_gc_hooks;
-                    int sgc = self->need_gc;
-                    (void)em_async_fn_add(self, d);
-                    self->need_async = sa;
-                    self->need_err = se;
-                    self->need_gc_hooks = sg;
-                    self->need_gc = sgc;
+            else if (d->kind == AD_TYPEDEF && d->type) {
+                if (!d->gparams)
+                    em_typedef_add(self, d->name, d->type);
+            } else if (d->kind == AD_FUNC) {
+                if (!d->gparams) {
+                    em_func_reg(self, d);
+                    if (d->flags & AST_DF_ASYNC) {
+                        int sa = self->need_async;
+                        int se = self->need_err;
+                        int sg = self->need_gc_hooks;
+                        int sgc = self->need_gc;
+                        (void)em_async_fn_add(self, d);
+                        self->need_async = sa;
+                        self->need_err = se;
+                        self->need_gc_hooks = sg;
+                        self->need_gc = sgc;
+                    }
                 }
             }
         }
@@ -6163,6 +7876,12 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
     em_pre_register(self, u, self->opts.peers);
     for (d = u->decls; d; d = d->next)
         em_gen_tmpl_add(self, d);
+    /* 顶层 typedef 先入表：em_func_reg 判接收者标签时要用到别名目标
+     * （`int iv_first(IntVect *v)` 里的 IntVect 要穿透到 Vect_int）。 */
+    for (d = u->decls; d; d = d->next)
+        if (d->kind == AD_TYPEDEF && !d->gparams && d->type
+            && d->name.s.len > 0)
+            em_typedef_add(self, d->name, d->type);
     for (d = u->decls; d; d = d->next) {
         int seen = 0;
         int ei = 0;
@@ -6181,9 +7900,10 @@ static void em_scan_unit(EmitC *self, AstUnit *u)
         }
     }
     for (d = u->decls; d; d = d->next) {
-        if (d->kind == AD_FUNC)
-            em_func_reg(self, d);
-        else if (d->kind == AD_VAR) {
+        if (d->kind == AD_FUNC) {
+            if (!d->gparams)
+                em_func_reg(self, d);
+        } else if (d->kind == AD_VAR) {
             em_name_add(self, d->name, d->type);
             /* 批次 F-0b（止血①）：登记文件作用域 `__thread` 变量名（含 static，
              * su 表装不下它们），给 em_var_decl 的 TLS 非常量初值判定用 */
@@ -6489,7 +8209,9 @@ static int em_sym_find_method(EmitC *self, Str sname, Str mname)
         }
         if (!em_str_eq(d->name, mname) || !d->params)
             continue;
-        recv = em_decl_recv_name(self, d, &sp, &gen);
+        recv = em_gen_recv_tag_str(self, d->params->type, &sp);
+        if (recv.s.len <= 0)
+            recv = em_decl_recv_name(self, d, &sp, &gen);
         if (recv.s.len <= 0 || !em_str_eq(recv, sname))
             continue;
         r = em_sym_rank(self, self->su_owner[i]);
@@ -6716,7 +8438,9 @@ static int em_sym_fn_mangled(EmitC *self, AstUnit *u, AstDecl *fd)
 
     if (!self || !u || !fd || !fd->params)
         return 0;
-    s0 = em_recv_struct(fd->params->type, &sp);
+    s0 = em_gen_recv_tag_str(self, fd->params->type, &sp);
+    if (s0.s.len <= 0)
+        s0 = em_recv_struct(fd->params->type, &sp);
     if (s0.s.len <= 0)
         return 0;
     t = *self;
@@ -6743,7 +8467,7 @@ static void em_sym_scan_decls(EmitC *self, AstUnit *u, AstDecl *ds)
     for (d = ds; d; d = d->next) {
         switch (d->kind) {
         case AD_FUNC:
-            if (!em_sym_external(d) || em_str_is(d->name, "main"))
+            if (d->gparams || !em_sym_external(d) || em_str_is(d->name, "main"))
                 continue;
             /* 只登记短名；是否 mangle 成 `<结构>_<名>` 由 em_sym_src_name
              * 懒算（那时 meth/plain 才长齐） */
@@ -6776,7 +8500,7 @@ static void em_sym_scan_decls(EmitC *self, AstUnit *u, AstDecl *ds)
             }
             continue;
         case AD_TYPEDEF:
-            if (d->name.s.len > 0)
+            if (d->name.s.len > 0 && !d->gparams)
                 em_sym_add(self, u, d->name, EM_SYM_TDEF, d);
             continue;
         case AD_INTERFACE:
@@ -6885,8 +8609,10 @@ static void em_usage_expr(EmitC *self, AstExpr *e)
     if (e->kind == AE_CALL && e->a) {
         if (e->a->kind == AE_MEMBER)
             em_name_set_add(self->meth, &self->n_meth, e->a->name);
-        else if (e->a->kind == AE_IDENT)
-            em_name_set_add(self->plain, &self->n_plain, e->a->name);
+        else if (e->a->kind == AE_IDENT) {
+            if (em_plain_call_has_decl(self, e))
+                em_name_set_add(self->plain, &self->n_plain, e->a->name);
+        }
     }
     em_usage_type(self, e->type, 0);
     em_usage_expr(self, e->a);
@@ -8434,6 +10160,11 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         if (rt)
             t = rt;
     }
+    t = em_gen_resolve_type(self, t);
+    if (!t) {
+        em_str(self, "int");
+        return;
+    }
     if (t->kind == AT_NAMED) {
         AstType *st = em_gparam_subst(self, t);
 
@@ -8685,6 +10416,11 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         int gi = em_gen_find(self, t);
 
         if (gi >= 0) {
+            if (self->gi_decl[gi]->kind == AD_TYPEDEF) {
+                em_gen_emit_name(self, gi);
+                em_name_tail(self, name);
+                return;
+            }
             em_quals(self, t->flags);
             if (self->gi_decl[gi]->kind == AD_UNION)
                 em_str(self, "union ");
@@ -10296,7 +12032,36 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
     case AE_BOOL:
         em_str(self, e->ival ? "true" : "false");
         return;
-    case AE_IDENT:
+    case AE_IDENT: {
+        i64 gv = 0;
+
+        if (em_gvalue_find(self, e->name, &gv)) {
+            if (gv < 0) {
+                em_ch(self, '(');
+                em_i64(self, gv);
+                em_ch(self, ')');
+            } else {
+                em_i64(self, gv);
+            }
+            return;
+        }
+        if (self->mctx_tmpl && !em_local_name_visible(self, e->name)) {
+            AstField *ff = em_field_find(self->mctx_tmpl->fields, e->name);
+
+            if (ff) {
+                em_str(self, "self->");
+                em_ident(self, e->name);
+                return;
+            }
+        }
+        if (em_str_is(e->name, "__func__") && self->cur_fn_decl
+            && self->cur_fn_decl->name.s.len > 0) {
+            em_ch(self, '"');
+            em_esc_str(self, self->cur_fn_decl->name);
+            em_ch(self, '"');
+            return;
+        }
+    }
         if (self->in_closure && self->clos_active >= 0
             && self->clos_active < self->n_fl) {
             EmClosLit *l = &self->fl[self->clos_active];
@@ -10424,6 +12189,176 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
                 em_str(self, " 0");
             }
             return;
+        }
+        if (cf && cf->kind == AE_UNARY && cf->op == AST_OP_NONE
+            && em_str_is(cf->name, "@app")) {
+            int fi = em_gen_fn_for(self, cf->type, 1);
+
+            if (fi >= 0) {
+                AstDecl *fd = self->fi_body[fi] ? self->fi_body[fi]
+                                                : self->fi_decl[fi];
+                AstGenParam *oldp = self->gen_params;
+                AstGenArg *olda = self->gen_args;
+                char hb[320] = { 0 };
+
+                if (fd && !em_params_is_variadic(fd->params)
+                    && em_gen_fn_helper_buf(self, fi, hb,
+                                            (int)sizeof hb) > 0)
+                    em_str(self, hb);
+                else
+                    em_gen_fn_name(self, fi);
+                em_ch(self, '(');
+                if (fd) {
+                    self->gen_params = fd->gparams;
+                    self->gen_args = self->fi_args[fi];
+                    if (e->args)
+                        em_args_typed(self, e->args, fd->params);
+                    self->gen_params = oldp;
+                    self->gen_args = olda;
+                } else if (e->args) {
+                    em_args(self, e->args);
+                }
+                em_ch(self, ')');
+                return;
+            }
+            em_todo(self, "generic function application", e->line, e->col);
+            em_str(self, " 0");
+            return;
+        }
+        if (cf && cf->kind == AE_IDENT && self->mctx_tmpl
+            && self->mctx_inst >= 0) {
+            int owner = -1;
+            AstDecl *im = em_gen_inline_method(self, self->mctx_inst,
+                                               cf->name, &owner);
+
+            if (im && owner >= 0) {
+                char mb[256] = { 0 };
+                char hb[320] = { 0 };
+                int mn = em_gen_method_name_buf(self, owner, im, mb,
+                                                (int)sizeof mb);
+                int hn = 0;
+
+                if (!em_params_is_variadic(im->params))
+                    hn = em_gen_method_helper_buf(self, owner, im, hb,
+                                                  (int)sizeof hb);
+                if (hn > 0)
+                    em_str(self, hb);
+                else if (mn > 0)
+                    em_str(self, mb);
+                em_ch(self, '(');
+                em_str(self, "self");
+                if (e->args) {
+                    em_str(self, ", ");
+                    em_args_typed(self, e->args, im->params);
+                }
+                em_ch(self, ')');
+                return;
+            }
+        }
+        if (cf && cf->kind == AE_MEMBER && cf->name.s.len > 0) {
+            AstType *rt0 = em_expr_type(self, cf->a);
+            AstType *recv = em_gen_receiver_type(self, rt0);
+
+            if (recv) {
+                int gi = em_gen_inst_for(self, recv, 1);
+                int owner = -1;
+                AstDecl *im = gi >= 0
+                    ? em_gen_inline_method(self, gi, cf->name, &owner) : 0;
+
+                if (im && owner >= 0) {
+                    char mb[256] = { 0 };
+                    char hb[320] = { 0 };
+                    int mn = em_gen_method_name_buf(self, owner, im, mb,
+                                                    (int)sizeof mb);
+                    int hn = 0;
+                    int is_ptr_expr = (cf->op == AST_OP_ARROW)
+                        || (cf->a && cf->a->kind == AE_UNARY
+                            && cf->a->op == AST_OP_ADDR);
+                    AstDecl *od = self->gi_decl[owner];
+                    AstGenParam *oldp = self->gen_params;
+                    AstGenArg *olda = self->gen_args;
+
+                    if (!em_params_is_variadic(im->params))
+                        hn = em_gen_method_helper_buf(self, owner, im, hb,
+                                                      (int)sizeof hb);
+                    if (hn > 0)
+                        em_str(self, hb);
+                    else if (mn > 0)
+                        em_str(self, mb);
+                    em_ch(self, '(');
+                    if (!is_ptr_expr)
+                        em_ch(self, '&');
+                    em_sub(self, cf->a, EP_POSTFIX);
+                    if (e->args) {
+                        em_str(self, ", ");
+                        self->gen_params = od ? od->gparams : 0;
+                        self->gen_args = self->gi_args[owner];
+                        em_args_typed(self, e->args, im->params);
+                        self->gen_params = oldp;
+                        self->gen_args = olda;
+                    }
+                    em_ch(self, ')');
+                    return;
+                }
+                {
+                    int fi = em_gen_fn_from_recv(self, recv, cf->name);
+
+                    if (fi >= 0) {
+                        AstDecl *fd = self->fi_body[fi] ? self->fi_body[fi]
+                                                        : self->fi_decl[fi];
+                        AstGenParam *oldp = self->gen_params;
+                        AstGenArg *olda = self->gen_args;
+                        AstType *pt = 0;
+                        int want_ptr = 0;
+                        int recv_is_ptr = (cf->op == AST_OP_ARROW)
+                            || (cf->a && cf->a->kind == AE_UNARY
+                                && cf->a->op == AST_OP_ADDR)
+                            || (rt0 && rt0->kind == AT_PTR);
+
+                        if (fd) {
+                            self->gen_params = fd->gparams;
+                            self->gen_args = self->fi_args[fi];
+                            pt = fd->params
+                                ? em_gen_resolve_type(self, fd->params->type) : 0;
+                            self->gen_params = oldp;
+                            self->gen_args = olda;
+                        }
+                        if (pt && pt->kind == AT_PTR)
+                            want_ptr = 1;
+                        {
+                            char hb[320] = { 0 };
+
+                            if (fd && !em_params_is_variadic(fd->params)
+                                && em_gen_fn_helper_buf(self, fi, hb,
+                                                        (int)sizeof hb) > 0)
+                                em_str(self, hb);
+                            else
+                                em_gen_fn_name(self, fi);
+                        }
+                        em_ch(self, '(');
+                        if (want_ptr && !recv_is_ptr)
+                            em_ch(self, '&');
+                        else if (!want_ptr && recv_is_ptr)
+                            em_ch(self, '*');
+                        em_sub(self, cf->a, EP_POSTFIX);
+                        if (e->args) {
+                            em_str(self, ", ");
+                            if (fd) {
+                                self->gen_params = fd->gparams;
+                                self->gen_args = self->fi_args[fi];
+                                em_args_typed(self, e->args,
+                                              fd->params ? fd->params->next : 0);
+                                self->gen_params = oldp;
+                                self->gen_args = olda;
+                            } else {
+                                em_args(self, e->args);
+                            }
+                        }
+                        em_ch(self, ')');
+                        return;
+                    }
+                }
+            }
         }
         /* `__builtin_constant_p(x)` 在发射期定值，不交给宿主编译器判：
          * gcc -O1 看见 `int v = 8;` 就把 `__builtin_constant_p(v)` 折成 1，
@@ -10614,8 +12549,51 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
                     return;
                 }
             }
+            /* 系统头里的 libc 声明（如 FILE *f 的 f->fflush()）没有 AST
+             * 声明：方法写法等价于普通调用 m(receiver, ...)（docs/manual/
+             * methods.md）。接收者是指向未知具名类型的指针时按此发。 */
+            {
+                AstType *rt = em_expr_type(self, cf->a);
+                AstType *bt = rt;
+                int isp = 0;
+
+                while (bt && (bt->kind == AT_PTR || bt->kind == AT_MANAGED
+                              || bt->kind == AT_WEAK || bt->kind == AT_OWN
+                              || bt->kind == AT_SHARED)) {
+                    bt = bt->elem;
+                    isp = 1;
+                }
+                if (isp && bt && bt->kind == AT_NAMED
+                    && bt->tag_kind == AST_TAG_NONE
+                    && !em_typedef_find(self, bt->name)
+                    && !em_struct_find(self, bt->name)
+                    && !em_gen_tmpl_find(self, bt->name, 0)) {
+                    em_ident(self, cf->name);
+                    em_ch(self, '(');
+                    em_sub(self, cf->a, EP_POSTFIX);
+                    if (e->args)
+                        em_str(self, ", ");
+                    em_args(self, e->args);
+                    em_ch(self, ')');
+                    return;
+                }
+            }
         }
-        em_sub(self, e->a, EP_POSTFIX);
+        if (e->a && e->a->kind == AE_IDENT) {
+            int si = em_sym_find(self, e->a->name, (1 << EM_SYM_FUNC)
+                                                    | (1 << EM_SYM_VAR)
+                                                    | (1 << EM_SYM_ITEM));
+
+            if (si < 0 || self->su_kind[si] == EM_SYM_FUNC) {
+                /* 没匹配到声明（libc/宏/局部函数指针等）：普通调用按源码名
+                 * 原样发，不能借同名方法的 mangled 符号名（getpid()）。 */
+                em_ident(self, e->a->name);
+            } else {
+                em_sub(self, e->a, EP_POSTFIX);
+            }
+        } else {
+            em_sub(self, e->a, EP_POSTFIX);
+        }
         em_ch(self, '(');
         if (e->a && e->a->kind == AE_IDENT
             && em_args_printable(self, e->a, e->args)) {
@@ -10651,6 +12629,17 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
                     em_ch(self, ' ');
                 em_expr_inner(self, e->a);
             }
+            return;
+        }
+        if (e->op == AST_OP_NONE && em_str_is(e->name, "@app")) {
+            int fi = em_gen_fn_for(self, e->type, 1);
+
+            if (fi >= 0) {
+                em_gen_fn_name(self, fi);
+                return;
+            }
+            em_todo(self, "generic function application", e->line, e->col);
+            em_str(self, " 0");
             return;
         }
         if (e->op == AST_OP_NONE && em_str_is(e->name, "@")) {
@@ -10843,6 +12832,24 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         }
         if (!e->type)
             em_todo(self, "AE_CAST without type", e->line, e->col);
+        /* ISO C 禁止函数指针与对象指针直接强转（gcc -pedantic 报
+         * -Wpedantic）；用联合体成员转换保住值比较语义。 */
+        if (e->type && e->a && e->type->kind == AT_PTR
+            && !em_rval_is_fnlit(e->a)) {
+            AstType *ft = em_resolve_td(self, em_expr_type(self, e->a));
+
+            if (ft && ft->kind == AT_PTR && ft->elem
+                && ft->elem->kind == AT_FUNC) {
+                em_str(self, "((union { ");
+                em_type_decl(self, ft, S("__f"));
+                em_str(self, "; ");
+                em_type_decl(self, e->type, S("__p"));
+                em_str(self, "; }){ .__f = ");
+                em_expr(self, e->a);
+                em_str(self, " }).__p");
+                return;
+            }
+        }
         if (e->type && e->a) {
             AstDecl *ifc = em_iface_of_type(self, e->type);
 
@@ -12424,7 +14431,9 @@ static Str em_func_mangle_struct(EmitC *self, AstDecl *d)
 
     if (!self || !d || !d->params || d->name.s.len <= 0)
         return em_empty();
-    sname = em_decl_recv_name(self, d, &sp, 0);
+    sname = em_gen_recv_tag_str(self, d->params->type, &sp);
+    if (sname.s.len <= 0)
+        sname = em_decl_recv_name(self, d, &sp, 0);
     if (sname.s.len <= 0)
         return em_empty();
     /* 与 em_top_method_mangle 同口径：只有被点调用过（且没被普通调用过）的
@@ -12587,6 +14596,10 @@ static void em_func_block_braces(EmitC *self, AstStmt *blk, AstParam *params)
     self->indent++;
     em_push_scope(self);
     em_param_suppress(self, params);
+    if (self->suppress_self) {
+        em_indent(self);
+        em_str(self, "(void)self;\n");
+    }
     if (blk) {
         if (blk->kind == AS_BLOCK) {
             for (s = blk->body; s; s = s->next) {
@@ -12849,6 +14862,9 @@ static void em_top_decl(EmitC *self, AstDecl *d)
 {
     if (!self || !d)
         return;
+    if (d->gparams && (d->kind == AD_FUNC || d->kind == AD_TYPEDEF
+                       || d->kind == AD_STRUCT || d->kind == AD_UNION))
+        return;
     switch (d->kind) {
     case AD_MODULE:
     case AD_IMPORT:
@@ -12866,6 +14882,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
             AstType *old_ret = self->cur_ret;
             int old_fall = self->cur_fallible;
             AstStmt *old_body = self->cur_body;
+            AstDecl *old_fn = self->cur_fn_decl;
             int old_main = self->cur_is_main;
 
             self->cur_is_main = (!self->opts.test_mode
@@ -12874,6 +14891,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
             self->cur_fallible = ((d->flags & AST_DF_FALLIBLE) != 0)
                 || (d->type && (d->type->flags & AST_TF_FALLIBLE) != 0);
             self->cur_body = d->body;
+            self->cur_fn_decl = d;
             self->n_cl = 0;
             self->n_sc = 0;
             self->lex_depth = 0;
@@ -12888,6 +14906,7 @@ static void em_top_decl(EmitC *self, AstDecl *d)
             self->cur_ret = old_ret;
             self->cur_fallible = old_fall;
             self->cur_body = old_body;
+            self->cur_fn_decl = old_fn;
             self->cur_is_main = old_main;
         } else {
             em_str(self, ";\n");
@@ -12899,6 +14918,8 @@ static void em_top_decl(EmitC *self, AstDecl *d)
         em_str(self, ";\n");
         return;
     case AD_TYPEDEF:
+        if (d->gparams)
+            return;
         em_typedef_decl(self, d, 1);
         return;
     case AD_STRUCT:
@@ -12975,6 +14996,9 @@ static void em_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
         return;
     }
     for (d = s->decls; d; d = d->next) {
+        if (d->gparams && (d->kind == AD_STRUCT || d->kind == AD_UNION
+                           || d->kind == AD_TYPEDEF || d->kind == AD_FUNC))
+            continue;
         if (d->kind == AD_VAR && d->init)
             em_hoist_expr(self, d->init);
         em_indent(self);
@@ -14536,7 +16560,9 @@ static void em_spawn_pack_args(EmitC *self, int idx, AstExpr *args,
         em_str(self, ";\n");
     }
     for (p = params, k = 0; p; p = p->next, k++) {
-        if (!em_th_type_mgd(p->type))
+        AstType *pt = p->type ? em_gen_resolve_type(self, p->type) : 0;
+
+        if (!em_th_type_mgd(pt))
             continue;
         em_indent(self);
         em_str(self, "c6_gc_retain((void *)c6_spb");
@@ -14545,6 +16571,23 @@ static void em_spawn_pack_args(EmitC *self, int idx, AstExpr *args,
         em_i64(self, k);
         em_str(self, ");\n");
     }
+}
+
+static void em_spawn_gen_enter(EmitC *self, EmSpawn *sp,
+                               AstGenParam **op, AstGenArg **oa)
+{
+    *op = self->gen_params;
+    *oa = self->gen_args;
+    if (sp && sp->gen_fi >= 0) {
+        self->gen_params = sp->gparams;
+        self->gen_args = sp->gargs;
+    }
+}
+
+static void em_spawn_gen_leave(EmitC *self, AstGenParam *op, AstGenArg *oa)
+{
+    self->gen_params = op;
+    self->gen_args = oa;
 }
 
 static void em_spawn_stmt(EmitC *self, AstStmt *s, int is_direct)
@@ -14556,6 +16599,8 @@ static void em_spawn_stmt(EmitC *self, AstStmt *s, int is_direct)
     AstDecl *d = 0;
     AstParam *params = 0;
     EmClean *c = 0;
+    AstGenParam *oldp = 0;
+    AstGenArg *olda = 0;
     int nargs = 0;
 
     if (!self || !s)
@@ -14584,12 +16629,14 @@ static void em_spawn_stmt(EmitC *self, AstStmt *s, int is_direct)
     }
     for (a = call->args; a; a = a->next)
         em_hoist_expr(self, a);
+    em_spawn_gen_enter(self, sp, &oldp, &olda);
     if (s->kind == AS_SPAWN) {
         if (nargs == 0) {
             em_indent(self);
             em_str(self, "c6_th_start(&c6_sp_");
             em_i64(self, si);
             em_str(self, ", 0);\n");
+            em_spawn_gen_leave(self, oldp, olda);
             return;
         }
         if (!sp->has_managed) {
@@ -14603,6 +16650,7 @@ static void em_spawn_stmt(EmitC *self, AstStmt *s, int is_direct)
             em_str(self, " }), sizeof(struct c6_sp_blk_");
             em_i64(self, si);
             em_str(self, "));\n");
+            em_spawn_gen_leave(self, oldp, olda);
             return;
         }
         em_indent(self);
@@ -14618,6 +16666,7 @@ static void em_spawn_stmt(EmitC *self, AstStmt *s, int is_direct)
         self->indent--;
         em_indent(self);
         em_str(self, "}\n");
+        em_spawn_gen_leave(self, oldp, olda);
         return;
     }
     em_indent(self);
@@ -14663,6 +16712,7 @@ static void em_spawn_stmt(EmitC *self, AstStmt *s, int is_direct)
     c->fn = em_empty();
     c->var = d->name;
     self->n_cl++;
+    em_spawn_gen_leave(self, oldp, olda);
 }
 
 static void em_stmt_core(EmitC *self, AstStmt *s)
@@ -17159,6 +19209,8 @@ static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p, int phase)
         if (d->kind != AD_TYPEDEF && d->kind != AD_STRUCT
             && d->kind != AD_UNION && d->kind != AD_ENUM)
             continue;
+        if (d->gparams)
+            continue;
         if (phase == 0 && d->kind != AD_TYPEDEF)
             continue;
         if (phase == 1 && d->kind == AD_TYPEDEF)
@@ -17634,15 +19686,24 @@ static void em_spawn_defs(EmitC *self)
         AstExpr *a = 0;
         AstUnit *old_unit = 0;
         AstUnit *old_ctx = 0;
+        AstGenParam *oldp = 0;
+        AstGenArg *olda = 0;
         int k = 0;
 
         sp = &self->sp[i];
-        if (!sp || sp->bad || !sp->call || !sp->callee)
+        if (!sp || sp->bad || !sp->call
+            || (!sp->callee && sp->gen_fi < 0))
             continue;
         old_unit = self->cur_unit;
         old_ctx = self->ctx_unit;
+        oldp = self->gen_params;
+        olda = self->gen_args;
         self->cur_unit = sp->unit;
         self->ctx_unit = 0;
+        if (sp->gen_fi >= 0) {
+            self->gen_params = sp->gparams;
+            self->gen_args = sp->gargs;
+        }
         if (sp->nargs > 0) {
             em_str(self, "struct c6_sp_blk_");
             em_i64(self, i);
@@ -17680,7 +19741,10 @@ static void em_spawn_defs(EmitC *self)
             em_str(self, "long long c6_r = (long long)(intptr_t)(");
         else
             em_str(self, "(void)");
-        em_ref_sym(self, sp->callee->name, 1 << EM_SYM_FUNC);
+        if (sp->gen_fi >= 0)
+            em_gen_fn_name(self, sp->gen_fi);
+        else
+            em_ref_sym(self, sp->callee->name, 1 << EM_SYM_FUNC);
         em_ch(self, '(');
         for (a = sp->call->args, p = sp->params, k = 0; a;
              a = a->next, p = p ? p->next : 0, k++) {
@@ -17694,7 +19758,9 @@ static void em_spawn_defs(EmitC *self)
         else
             em_str(self, ");\n");
         for (p = sp->params, k = 0; p; p = p->next, k++) {
-            if (!em_th_type_mgd(p->type))
+            AstType *pt = p->type ? em_gen_resolve_type(self, p->type) : 0;
+
+            if (!em_th_type_mgd(pt))
                 continue;
             em_indent(self);
             em_str(self, "c6_gc_release((void *)");
@@ -17712,6 +19778,8 @@ static void em_spawn_defs(EmitC *self)
         em_str(self, "}\n\n");
         self->cur_unit = old_unit;
         self->ctx_unit = old_ctx;
+        self->gen_params = oldp;
+        self->gen_args = olda;
     }
 }
 
@@ -17831,25 +19899,78 @@ static void em_tuple_defs(EmitC *self)
     em_ch(self, '\n');
 }
 
-/* 按需发出已实例化的泛型 struct/union 定义（Vec@int -> struct Vec_int）。 */
-static void em_gen_defs(EmitC *self)
+/* 按需发出已实例化的泛型类型定义：
+ *   struct/union 模板 -> struct Vec_int { ... };
+ *   typedef 模板     -> typedef <具体目标> MyVec_int;
+ *   |T| typedef struct { ... } Box -> typedef struct { 具体字段 } Box_char; */
+static void em_gen_def_struct(EmitC *self, int gi, int *state);
+static void em_gen_def_deps(EmitC *self, AstType *t, int *state);
+
+static void em_gen_def_deps(EmitC *self, AstType *t, int *state)
 {
-    int i = 0;
+    AstType *e = 0;
 
-    if (!self || self->n_gi <= 0)
+    if (!self || !t)
         return;
-    for (i = 0; i < self->n_gi; i++) {
-        AstDecl *d = self->gi_decl[i];
-        AstField *f = 0;
-        AstGenParam *oldp = self->gen_params;
-        AstGenArg *olda = self->gen_args;
+    t = em_gen_resolve_type(self, t);
+    t = em_gen_resolve_alias(self, t);
+    if (!t)
+        return;
+    if (t->kind == AT_GENERIC) {
+        int gi = em_gen_inst_for(self, t, 0);
 
-        em_str(self, d->kind == AD_UNION ? "union " : "struct ");
-        em_gen_emit_name(self, i);
-        em_str(self, " {\n");
-        self->indent++;
-        self->gen_params = d->gparams;
-        self->gen_args = self->gi_type[i]->args;
+        if (gi >= 0 && gi < self->n_gi) {
+            AstDecl *d = self->gi_decl[gi];
+
+            if (d && (d->kind == AD_STRUCT || d->kind == AD_UNION))
+                em_gen_def_struct(self, gi, state);
+        }
+        return;
+    }
+    if (t->kind == AT_ARRAY) {
+        em_gen_def_deps(self, t->elem, state);
+        return;
+    }
+    if (t->kind == AT_TUPLE) {
+        for (e = t->elems; e; e = e->next)
+            em_gen_def_deps(self, e, state);
+    }
+}
+
+/* 按值字段里嵌的生成实例先定义（Holder@char 里按值放 Vect@char）。 */
+static void em_gen_def_struct(EmitC *self, int gi, int *state)
+{
+    AstDecl *d = 0;
+    AstField *f = 0;
+    AstGenParam *oldp = 0;
+    AstGenArg *olda = 0;
+
+    if (!self || gi < 0 || gi >= self->n_gi || !state)
+        return;
+    if (state[gi] == 2 || state[gi] == 1)
+        return;
+    d = self->gi_decl[gi];
+    if (!d || (d->kind != AD_STRUCT && d->kind != AD_UNION)) {
+        state[gi] = 2;
+        return;
+    }
+    state[gi] = 1;
+    oldp = self->gen_params;
+    olda = self->gen_args;
+    self->gen_params = d->gparams;
+    self->gen_args = self->gi_args[gi];
+    for (f = d->fields; f; f = f->next)
+        em_gen_def_deps(self, f->type, state);
+    em_str(self, d->kind == AD_UNION ? "union " : "struct ");
+    em_gen_emit_name(self, gi);
+    em_str(self, " {\n");
+    self->indent++;
+    {
+        int kp = self->pfx_name;
+        int kt = self->pfx_tag;
+
+        self->pfx_name = 0;
+        self->pfx_tag = 0;
         for (f = d->fields; f; f = f->next) {
             em_indent(self);
             if (f->type)
@@ -17858,17 +19979,623 @@ static void em_gen_defs(EmitC *self)
                 em_ident(self, f->name);
             if (f->width) {
                 em_str(self, " : ");
-                em_expr(self, f->width);
+                em_ice_expr(self, f->width);
             }
+            em_str(self, ";\n");
+        }
+        self->pfx_name = kp;
+        self->pfx_tag = kt;
+    }
+    self->indent--;
+    em_indent(self);
+    em_str(self, "};\n");
+    self->gen_params = oldp;
+    self->gen_args = olda;
+    state[gi] = 2;
+}
+
+/* 按需发出已实例化的泛型类型定义：
+ *   struct/union 模板 -> struct Vec_int { ... };
+ *   typedef 模板     -> typedef <具体目标> MyVec_int;
+ *   |T| typedef struct { ... } Box -> typedef struct { 具体字段 } Box_char; */
+static void em_gen_defs(EmitC *self)
+{
+    int i = 0;
+    int state[EMITC_MAX_GEN];
+
+    if (!self || self->n_gi <= 0)
+        return;
+    for (i = 0; i < EMITC_MAX_GEN; i++)
+        state[i] = 0;
+    for (i = 0; i < self->n_gi; i++) {
+        AstDecl *d = self->gi_decl[i];
+
+        if (d->kind == AD_STRUCT || d->kind == AD_UNION)
+            em_gen_def_struct(self, i, state);
+    }
+    for (i = 0; i < self->n_gi; i++) {
+        AstDecl *d = self->gi_decl[i];
+        AstType *tg = self->gi_target[i];
+        AstField *f = 0;
+        AstGenParam *oldp = self->gen_params;
+        AstGenArg *olda = self->gen_args;
+        char nb[256] = { 0 };
+        int nn = 0;
+        Str ns;
+
+        if (d->kind != AD_TYPEDEF || !tg)
+            continue;
+        nn = em_gen_name_buf(self, i, nb, (int)sizeof nb);
+        if (nn <= 0)
+            continue;
+        ns.s.data = nb;
+        ns.s.len = nn;
+        self->gen_params = d->gparams;
+        self->gen_args = self->gi_args[i];
+        if (tg->kind == AT_STRUCT || tg->kind == AT_UNION) {
+            int kp = self->pfx_name;
+            int kt = self->pfx_tag;
+
+            self->pfx_name = 0;
+            self->pfx_tag = 0;
+            em_str(self, "typedef ");
+            em_str(self, tg->kind == AT_UNION ? "union {\n" : "struct {\n");
+            self->indent++;
+            for (f = tg->fields; f; f = f->next) {
+                em_indent(self);
+                if (f->type)
+                    em_type_decl(self, f->type, f->name);
+                else
+                    em_ident(self, f->name);
+                if (f->width) {
+                    em_str(self, " : ");
+                    em_ice_expr(self, f->width);
+                }
+                em_str(self, ";\n");
+            }
+            self->pfx_name = kp;
+            self->pfx_tag = kt;
+            self->indent--;
+            em_indent(self);
+            em_str(self, "} ");
+            em_str(self, nb);
+            em_str(self, ";\n");
+        } else {
+            em_str(self, "typedef ");
+            em_type_decl(self, tg, ns);
             em_str(self, ";\n");
         }
         self->gen_params = oldp;
         self->gen_args = olda;
-        self->indent--;
-        em_indent(self);
-        em_str(self, "};\n");
     }
+    if (self->n_gi > 0)
+        em_ch(self, '\n');
+}
+
+/* 生成实例的方法/函数签名（proto=1 只发原型，proto=0 发定义头部；
+ * helper=1 发同一 TU 内的内部副本 `c6_gi_<实例名>`，helper=0 发对外弱符号）。 */
+static void em_gen_method_sig(EmitC *self, int gi, AstDecl *m, int proto,
+                              int helper)
+{
+    AstDecl *d = self->gi_decl[gi];
+    AstGenParam *oldp = self->gen_params;
+    AstGenArg *olda = self->gen_args;
+    AstParam *p = 0;
+    char nb[256] = { 0 };
+    int nn = 0;
+    char hb[320] = { 0 };
+    int hn = 0;
+    char tb[256] = { 0 };
+    int tn = 0;
+    int pk = 0;
+
+    if (!d || !m)
+        return;
+    self->gen_params = m->gparams ? m->gparams : d->gparams;
+    self->gen_args = self->gi_args[gi];
+    nn = em_gen_method_name_buf(self, gi, m, nb, (int)sizeof nb);
+    hn = em_gen_method_helper_buf(self, gi, m, hb, (int)sizeof hb);
+    tn = em_gen_name_buf(self, gi, tb, (int)sizeof tb);
+    if (helper) {
+        em_str(self, "static inline ");
+    } else {
+        if ((m->flags & AST_DF_FALLIBLE)
+            || (m->type && (m->type->flags & AST_TF_FALLIBLE)))
+            em_str(self, "/* fallible */ ");
+        if (!proto)
+            em_str(self, "__attribute__((weak)) ");
+    }
+    em_type_decl(self, m->type, em_empty());
+    if (self->last != '*')
+        em_ch(self, ' ');
+    if (helper && hn > 0)
+        em_str(self, hb);
+    else if (nn > 0)
+        em_str(self, nb);
+    em_ch(self, '(');
+    em_str(self, d->kind == AD_UNION ? "union " : "struct ");
+    em_str(self, tb);
+    em_str(self, " *self");
+    {
+        int kp = self->pfx_name;
+        int kt = self->pfx_tag;
+
+        self->pfx_name = 0;
+        self->pfx_tag = 0;
+        for (p = m->params; p; p = p->next) {
+            if (em_str_is(p->name, "...")) {
+                em_str(self, ", ...");
+                break;
+            }
+            em_str(self, ", ");
+            if ((helper || !proto) && p->name.s.len <= 0) {
+                char pnb[32] = { 0 };
+                int pnn = 0;
+                Str pn;
+
+                em_gen_buf_str(pnb, (int)sizeof pnb, &pnn, "c6_p");
+                em_gen_buf_num(pnb, (int)sizeof pnb, &pnn, pk);
+                pn.s.data = pnb;
+                pn.s.len = pnn;
+                em_type_decl(self, p->type, pn);
+            } else if (p->name.s.len > 0)
+                em_type_decl(self, p->type, p->name);
+            else
+                em_type_decl(self, p->type, em_empty());
+            pk++;
+        }
+        self->pfx_name = kp;
+        self->pfx_tag = kt;
+    }
+    em_ch(self, ')');
+    self->gen_params = oldp;
+    self->gen_args = olda;
+}
+
+static void em_gen_fn_sig(EmitC *self, int fi, int proto, int helper)
+{
+    AstDecl *d = self->fi_body[fi] ? self->fi_body[fi] : self->fi_decl[fi];
+    AstGenParam *oldp = self->gen_params;
+    AstGenArg *olda = self->gen_args;
+    AstDecl *pd = 0;
+    AstParam *p = 0;
+    char hb[320] = { 0 };
+    int hn = 0;
+    int n = 0;
+    int pk = 0;
+
+    if (!d)
+        return;
+    self->gen_params = d->gparams;
+    self->gen_args = self->fi_args[fi];
+    hn = em_gen_fn_helper_buf(self, fi, hb, (int)sizeof hb);
+    if (helper) {
+        em_str(self, "static inline ");
+    } else {
+        if ((d->flags & AST_DF_FALLIBLE)
+            || (d->type && (d->type->flags & AST_TF_FALLIBLE)))
+            em_str(self, "/* fallible */ ");
+        if (!proto)
+            em_str(self, "__attribute__((weak)) ");
+    }
+    em_type_decl(self, d->type, em_empty());
+    if (self->last != '*')
+        em_ch(self, ' ');
+    if (helper && hn > 0)
+        em_str(self, hb);
+    else
+        em_gen_fn_name(self, fi);
+    em_ch(self, '(');
+    pd = d;
+    {
+        int kp = self->pfx_name;
+        int kt = self->pfx_tag;
+
+        self->pfx_name = 0;
+        self->pfx_tag = 0;
+        for (p = pd->params; p; p = p->next) {
+            if (em_str_is(p->name, "...")) {
+                if (n > 0)
+                    em_str(self, ", ");
+                em_str(self, "...");
+                n++;
+                break;
+            }
+            if (n > 0)
+                em_str(self, ", ");
+            if ((helper || !proto) && p->name.s.len <= 0) {
+                char pnb[32] = { 0 };
+                int pnn = 0;
+                Str pn;
+
+                em_gen_buf_str(pnb, (int)sizeof pnb, &pnn, "c6_p");
+                em_gen_buf_num(pnb, (int)sizeof pnb, &pnn, pk);
+                pn.s.data = pnb;
+                pn.s.len = pnn;
+                em_type_decl(self, p->type, pn);
+            } else if (p->name.s.len > 0)
+                em_type_decl(self, p->type, p->name);
+            else
+                em_type_decl(self, p->type, em_empty());
+            n++;
+            pk++;
+        }
+        self->pfx_name = kp;
+        self->pfx_tag = kt;
+    }
+    if (n == 0)
+        em_str(self, "void");
+    em_ch(self, ')');
+    self->gen_params = oldp;
+    self->gen_args = olda;
+}
+
+/* 收集一个实例要发的全部体内方法：同名模板若在多 TU 各自声明（如
+ * tests/tu/generic.c6 的 Vect@T 多出 at 方法），方法集合并成该实例一份，
+ * 同名方法只发一次。 */
+static int em_gen_collect_methods(EmitC *self, int gi, AstDecl **out,
+                                  int max)
+{
+    AstDecl *d = self->gi_decl[gi];
+    int n = 0;
+    int ti = 0;
+
+    if (!d || (d->kind != AD_STRUCT && d->kind != AD_UNION))
+        return 0;
+    {
+        int np = em_gparam_count(d->gparams);
+        AstDecl *m = 0;
+
+        for (m = d->members; m; m = m->next) {
+            int seen = 0;
+            int k = 0;
+
+            if (m->kind != AD_FUNC)
+                continue;
+            for (k = 0; k < n; k++)
+                if (em_str_eq(out[k]->name, m->name))
+                    seen = 1;
+            if (!seen && n < max)
+                out[n++] = m;
+        }
+        for (ti = 0; ti < self->n_gt; ti++) {
+            AstDecl *td = self->gt_decl[ti];
+
+            if (td == d || (td->kind != AD_STRUCT && td->kind != AD_UNION)
+                || !em_str_eq(td->name, d->name)
+                || em_gparam_count(td->gparams) != np)
+                continue;
+            for (m = td->members; m; m = m->next) {
+                int seen = 0;
+                int k = 0;
+
+                if (m->kind != AD_FUNC)
+                    continue;
+                for (k = 0; k < n; k++)
+                    if (em_str_eq(out[k]->name, m->name))
+                        seen = 1;
+                if (!seen && n < max)
+                    out[n++] = m;
+            }
+        }
+    }
+    return n;
+}
+
+static void em_gen_protos(EmitC *self)
+{
+    int i = 0;
+    int n = 0;
+
+    if (!self)
+        return;
+    for (i = 0; i < self->n_fi; i++) {
+        AstDecl *fd = self->fi_body[i] ? self->fi_body[i]
+                                       : self->fi_decl[i];
+
+        em_gen_fn_sig(self, i, 1, 0);
+        em_str(self, ";\n");
+        n++;
+        if (fd && !em_params_is_variadic(fd->params)) {
+            em_gen_fn_sig(self, i, 1, 1);
+            em_str(self, ";\n");
+            n++;
+        }
+    }
+    for (i = 0; i < self->n_gi; i++) {
+        AstDecl *ms[64];
+        int nm = em_gen_collect_methods(self, i, ms, 64);
+        int k = 0;
+
+        for (k = 0; k < nm; k++) {
+            em_gen_method_sig(self, i, ms[k], 1, 0);
+            em_str(self, ";\n");
+            n++;
+            if (!em_params_is_variadic(ms[k]->params)) {
+                em_gen_method_sig(self, i, ms[k], 1, 1);
+                em_str(self, ";\n");
+                n++;
+            }
+        }
+    }
+    if (n > 0)
+        em_ch(self, '\n');
+}
+
+static void em_gen_call_body(EmitC *self, AstType *rt, const char *callnm,
+                             AstParam *params, int with_self)
+{
+    AstParam *p = 0;
+    int k = 0;
+    int first = 1;
+
+    em_str(self, "\n{\n");
+    self->indent++;
+    em_indent(self);
+    if (!(rt && rt->kind == AT_VOID))
+        em_str(self, "return ");
+    em_str(self, callnm);
+    em_ch(self, '(');
+    if (with_self) {
+        em_str(self, "self");
+        first = 0;
+    }
+    for (p = params; p; p = p->next, k++) {
+        if (em_str_is(p->name, "..."))
+            break;
+        if (!first)
+            em_str(self, ", ");
+        first = 0;
+        if (p->name.s.len > 0)
+            em_ident(self, p->name);
+        else {
+            em_str(self, "c6_p");
+            em_i64(self, k);
+        }
+    }
+    em_str(self, ");\n");
+    self->indent--;
+    em_ch(self, '}');
+}
+
+static void em_gen_method_body_block(EmitC *self, int gi, AstDecl *m,
+                                     AstType *rt)
+{
+    AstDecl *d = self->gi_decl[gi];
+    AstDecl *oldmctx_t = self->mctx_tmpl;
+    int oldmctx_i = self->mctx_inst;
+    AstDecl *oldmctx_m = self->mctx_method;
+    AstType *old_ret = self->cur_ret;
+    int old_fall = self->cur_fallible;
+    AstStmt *old_body = self->cur_body;
+    AstDecl *old_fn = self->cur_fn_decl;
+    int old_cl = self->n_cl;
+    int old_sc = self->n_sc;
+    int old_lex = self->lex_depth;
+    int old_loop = self->n_loop;
+    int old_brk = self->n_brk;
+    int old_try = self->n_try;
+    int old_sup = self->suppress_self;
+
+    if (!d || !m || !m->body)
+        return;
+    self->cur_ret = rt;
+    self->cur_fallible = ((m->flags & AST_DF_FALLIBLE) != 0)
+        || (m->type && (m->type->flags & AST_TF_FALLIBLE) != 0);
+    self->cur_body = m->body;
+    self->cur_fn_decl = m;
+    self->n_cl = 0;
+    self->n_sc = 0;
+    self->lex_depth = 0;
+    self->n_loop = 0;
+    self->n_brk = 0;
+    self->n_try = 0;
+    self->mctx_tmpl = d;
+    self->mctx_inst = gi;
+    self->mctx_method = m;
+    self->suppress_self = 1;
+    em_func_scope_push(self, m->params);
+    em_func_block_braces(self, m->body, m->params);
     em_ch(self, '\n');
+    em_func_scope_pop(self);
+    em_ch(self, '\n');
+    self->mctx_tmpl = oldmctx_t;
+    self->mctx_inst = oldmctx_i;
+    self->mctx_method = oldmctx_m;
+    self->cur_ret = old_ret;
+    self->cur_fallible = old_fall;
+    self->cur_body = old_body;
+    self->cur_fn_decl = old_fn;
+    self->n_cl = old_cl;
+    self->n_sc = old_sc;
+    self->lex_depth = old_lex;
+    self->n_loop = old_loop;
+    self->n_brk = old_brk;
+    self->n_try = old_try;
+    self->suppress_self = old_sup;
+}
+
+static void em_gen_fn_body_block(EmitC *self, AstDecl *d, AstType *rt)
+{
+    AstDecl *oldmctx_t = self->mctx_tmpl;
+    int oldmctx_i = self->mctx_inst;
+    AstDecl *oldmctx_m = self->mctx_method;
+    AstType *old_ret = self->cur_ret;
+    int old_fall = self->cur_fallible;
+    AstStmt *old_body = self->cur_body;
+    AstDecl *old_fn = self->cur_fn_decl;
+    int old_cl = self->n_cl;
+    int old_sc = self->n_sc;
+    int old_lex = self->lex_depth;
+    int old_loop = self->n_loop;
+    int old_brk = self->n_brk;
+    int old_try = self->n_try;
+
+    if (!d || !d->body)
+        return;
+    self->cur_ret = rt;
+    self->cur_fallible = ((d->flags & AST_DF_FALLIBLE) != 0)
+        || (d->type && (d->type->flags & AST_TF_FALLIBLE) != 0);
+    self->cur_body = d->body;
+    self->cur_fn_decl = d;
+    self->n_cl = 0;
+    self->n_sc = 0;
+    self->lex_depth = 0;
+    self->n_loop = 0;
+    self->n_brk = 0;
+    self->n_try = 0;
+    self->mctx_tmpl = 0;
+    self->mctx_inst = -1;
+    self->mctx_method = 0;
+    em_func_scope_push(self, d->params);
+    em_ch(self, '\n');
+    em_func_block_braces(self, d->body, d->params);
+    em_ch(self, '\n');
+    em_func_scope_pop(self);
+    em_ch(self, '\n');
+    self->mctx_tmpl = oldmctx_t;
+    self->mctx_inst = oldmctx_i;
+    self->mctx_method = oldmctx_m;
+    self->cur_ret = old_ret;
+    self->cur_fallible = old_fall;
+    self->cur_body = old_body;
+    self->cur_fn_decl = old_fn;
+    self->n_cl = old_cl;
+    self->n_sc = old_sc;
+    self->lex_depth = old_lex;
+    self->n_loop = old_loop;
+    self->n_brk = old_brk;
+    self->n_try = old_try;
+}
+
+static void em_gen_method_body(EmitC *self, int gi, AstDecl *m)
+{
+    AstDecl *d = self->gi_decl[gi];
+    AstGenParam *oldp = self->gen_params;
+    AstGenArg *olda = self->gen_args;
+    AstType *rt = 0;
+    char hb[320] = { 0 };
+    char nb[256] = { 0 };
+    int hn = 0;
+    int nn = 0;
+
+    if (!self || !d || !m)
+        return;
+    self->gen_params = m->gparams ? m->gparams : d->gparams;
+    self->gen_args = self->gi_args[gi];
+    rt = em_gen_resolve_type(self, m->type);
+    if (em_params_is_variadic(m->params)) {
+        if (m->body) {
+            em_gen_method_sig(self, gi, m, 0, 0);
+            em_ch(self, '\n');
+            em_gen_method_body_block(self, gi, m, rt);
+        }
+        self->gen_params = oldp;
+        self->gen_args = olda;
+        return;
+    }
+    hn = em_gen_method_helper_buf(self, gi, m, hb, (int)sizeof hb);
+    nn = em_gen_method_name_buf(self, gi, m, nb, (int)sizeof nb);
+    if (hn <= 0 || nn <= 0) {
+        if (m->body) {
+            em_gen_method_sig(self, gi, m, 0, 0);
+            em_ch(self, '\n');
+            em_gen_method_body_block(self, gi, m, rt);
+        }
+        self->gen_params = oldp;
+        self->gen_args = olda;
+        return;
+    }
+    if (m->body) {
+        em_gen_method_sig(self, gi, m, 0, 1);
+        em_ch(self, '\n');
+        em_gen_method_body_block(self, gi, m, rt);
+        em_gen_method_sig(self, gi, m, 0, 0);
+        em_ch(self, '\n');
+        em_gen_call_body(self, rt, hb, m->params, 1);
+        em_ch(self, '\n');
+    } else {
+        em_gen_method_sig(self, gi, m, 0, 1);
+        em_ch(self, '\n');
+        em_gen_call_body(self, rt, nb, m->params, 1);
+        em_ch(self, '\n');
+    }
+    self->gen_params = oldp;
+    self->gen_args = olda;
+}
+
+static void em_gen_fn_body(EmitC *self, int fi)
+{
+    AstDecl *d = self->fi_body[fi] ? self->fi_body[fi] : self->fi_decl[fi];
+    AstGenParam *oldp = self->gen_params;
+    AstGenArg *olda = self->gen_args;
+    AstType *rt = 0;
+    char hb[320] = { 0 };
+    char nb[256] = { 0 };
+    int hn = 0;
+    int nn = 0;
+
+    if (!self || !d)
+        return;
+    self->gen_params = d->gparams;
+    self->gen_args = self->fi_args[fi];
+    rt = em_gen_resolve_type(self, d->type);
+    if (em_params_is_variadic(d->params)) {
+        if (d->body) {
+            em_gen_fn_sig(self, fi, 0, 0);
+            em_ch(self, '\n');
+            em_gen_fn_body_block(self, d, rt);
+        }
+        self->gen_params = oldp;
+        self->gen_args = olda;
+        return;
+    }
+    hn = em_gen_fn_helper_buf(self, fi, hb, (int)sizeof hb);
+    nn = em_gen_fn_name_buf(self, fi, nb, (int)sizeof nb);
+    if (hn <= 0 || nn <= 0) {
+        if (d->body) {
+            em_gen_fn_sig(self, fi, 0, 0);
+            em_ch(self, '\n');
+            em_gen_fn_body_block(self, d, rt);
+        }
+        self->gen_params = oldp;
+        self->gen_args = olda;
+        return;
+    }
+    if (d->body) {
+        em_gen_fn_sig(self, fi, 0, 1);
+        em_ch(self, '\n');
+        em_gen_fn_body_block(self, d, rt);
+        em_gen_fn_sig(self, fi, 0, 0);
+        em_ch(self, '\n');
+        em_gen_call_body(self, rt, hb, d->params, 0);
+        em_ch(self, '\n');
+    } else {
+        em_gen_fn_sig(self, fi, 0, 1);
+        em_ch(self, '\n');
+        em_gen_call_body(self, rt, nb, d->params, 0);
+        em_ch(self, '\n');
+    }
+    self->gen_params = oldp;
+    self->gen_args = olda;
+}
+
+static void em_gen_bodies(EmitC *self)
+{
+    int i = 0;
+
+    if (!self)
+        return;
+    for (i = 0; i < self->n_gi; i++) {
+        AstDecl *ms[64];
+        int nm = em_gen_collect_methods(self, i, ms, 64);
+        int k = 0;
+
+        for (k = 0; k < nm; k++)
+            em_gen_method_body(self, i, ms[k]);
+    }
+    for (i = 0; i < self->n_fi; i++)
+        em_gen_fn_body(self, i);
 }
 
 static int em_same_emitted_func(EmitC *self, AstDecl *a, AstDecl *b)
@@ -18007,7 +20734,7 @@ static void em_protos_unit(EmitC *self, AstUnit *u)
 
     em_fwd_tags(self, u->decls);
     for (d = u->decls; d; d = d->next) {
-        if (d->kind != AD_FUNC || d->name.s.len <= 0)
+        if (d->kind != AD_FUNC || d->name.s.len <= 0 || d->gparams)
             continue;
         if (em_proto_seen_unit(self, u, d))
             continue;
@@ -18031,7 +20758,7 @@ static void em_protos_program(EmitC *self, AstProgram *p)
             self->file = u->path;
         em_fwd_tags(self, u->decls);
         for (d = u->decls; d; d = d->next) {
-            if (d->kind != AD_FUNC || d->name.s.len <= 0)
+            if (d->kind != AD_FUNC || d->name.s.len <= 0 || d->gparams)
                 continue;
             if (em_proto_seen_program(self, p, u, d))
                 continue;
@@ -18485,7 +21212,7 @@ static void em_unit_body(EmitC *self, AstUnit *u, AstProgram *p, int banner)
             continue;
         if (p && em_type_dup_program(p, u, d))
             continue;
-        if (d->kind == AD_FUNC && !d->body)
+        if (d->kind == AD_FUNC && (d->gparams || !d->body))
             continue;
         if (!first_real || had)
             em_ch(self, '\n');
@@ -18513,19 +21240,21 @@ static void em_unit_all(EmitC *self, AstUnit *u, int program)
     em_tag_typedefs(self, u->decls);
     em_type_defs_unit(self, u, 0, 0);
     em_slice_defs(self);
-    em_tuple_defs(self);
     em_gen_defs(self);
+    em_tuple_defs(self);
     em_type_defs_unit(self, u, 0, 1);
     em_iface_vt_types(self);
     em_clos_types(self);
     em_async_task_defs(self);
     em_protos_unit(self, u);
     em_import_protos(self);
+    em_gen_protos(self);
     em_gc_aux_unit(self, u, 0);   /* [GC 批次] 描述符/全局根/spawn 跳板 */
     em_iface_funcs(self);
     em_clos_protos(self);
     em_spawn_defs(self);
     em_unit_body(self, u, 0, 0);
+    em_gen_bodies(self);
     em_clos_defs(self);
     em_gc_roots_unit(self, u, 0);   /* [GC 批次] 全局变量定义之后再发根构造/析构 */
     em_test_runner(self);
@@ -18536,9 +21265,12 @@ static void em_scan_program(EmitC *self, AstProgram *p)
     AstUnit *u = 0;
     AstDecl *d = 0;
 
-    for (u = p->units; u; u = u->next)
+    for (u = p->units; u; u = u->next) {
+        self->cur_unit = u;
+        self->ctx_unit = 0;
         for (d = u->decls; d; d = d->next)
             em_gen_tmpl_add(self, d);
+    }
     for (u = p->units; u; u = u->next)
         em_scan_unit(self, u);
 }
@@ -18575,8 +21307,8 @@ static void em_program_all(EmitC *self, AstProgram *p)
         em_type_defs_unit(self, u, p, 0);
     }
     em_slice_defs(self);
-    em_tuple_defs(self);
     em_gen_defs(self);
+    em_tuple_defs(self);
     for (u = p->units; u; u = u->next) {
         self->cur_unit = u;
         self->ctx_unit = 0;
@@ -18586,6 +21318,7 @@ static void em_program_all(EmitC *self, AstProgram *p)
     em_clos_types(self);
     em_async_task_defs(self);
     em_protos_program(self, p);
+    em_gen_protos(self);
     {
         int ui = 0;
 
@@ -18601,6 +21334,7 @@ static void em_program_all(EmitC *self, AstProgram *p)
         first = 0;
         em_unit_body(self, u, p, 1);
     }
+    em_gen_bodies(self);
     em_clos_defs(self);
     {
         int ui = 0;
@@ -21541,6 +24275,7 @@ static void em_pass_reset_extra(EmitC *x)
     x->n_syn_c2_type = 0;
     x->n_syn_c2_arg = 0;
     x->cur_body = 0;
+    x->cur_fn_decl = 0;
     x->in_cleanup = 0;
     x->cleanup_err = 0;
     x->n_try = 0;
@@ -21549,8 +24284,17 @@ static void em_pass_reset_extra(EmitC *x)
     x->flow_dead = 0;   /* 批次 F-0b（止血③）：两段式/临时实例同样从「活着」起步 */
     x->n_gt = 0;
     x->n_gi = 0;
+    x->n_fi = 0;
+    x->n_gs_type = 0;
+    x->n_gs_arg = 0;
+    x->n_gs_expr = 0;
     x->gen_params = 0;
     x->gen_args = 0;
+    x->mctx_tmpl = 0;
+    x->mctx_inst = -1;
+    x->mctx_method = 0;
+    x->scan_in_body = 0;
+    x->suppress_self = 0;
     x->n_if = 0;
     x->n_csig = 0;
     x->n_fl = 0;
