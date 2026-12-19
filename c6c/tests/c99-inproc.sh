@@ -2,14 +2,17 @@
 # c99-inproc.sh —— public c6c --emit-c 的单侧自证，不再以独立 c6c99 为 oracle。
 #
 # 固定覆盖：
-#   1) tests/c/*.c 恰好 113 份 + 写死名单 examples/*.c6 恰好 17 份：逐份 rc=0
-#      且产物非空，普通语料不接受「同败」或静默跳过；
-#   2) async_demo / fn_lit_demo 恰好 2 份指定失败：rc 非零、诊断匹配、无半截产物；
+#   1) tests/c/*.c 恰好 113 份 + 写死名单 examples/*.c6 恰好 19 份（原 17 份 +
+#      已转正的 async_demo / fn_lit_demo）：逐份 rc=0 且产物非空，普通语料不接受
+#      「同败」或静默跳过；
+#   2) 指定失败清单已清零：原先预期失败的 async_demo / fn_lit_demo 现已成功发射，
+#      并入上面的固定 19 份 examples（若再退回失败，普通成功数会直接变红）；
 #   3) 现役路由钉 4/4：public 进程内成功、旧旗子与旧别名拒绝（rc2/未知选项，
 #      含 public/内层 --emit-c99-single 与内层 --emit-c99）、public single == --emit-c-ast、
 #      内部目录拒绝；
-#   4) stdasync5 import 闭包的 20 条未支持构造坐标，ROOT 规范化并排序后与
-#      golden 多重集合逐条相等；显式反钉 (buf)、临时缓冲路径与失败产物。
+#   4) stdasync5 import 闭包现已全链路成功发射：--emit-c-ast 与 public --emit-c
+#      --single-c 均 rc=0、产物非空、0 条未支持构造（旧 20 条 golden 坐标已清零），
+#      显式反钉 (buf) / 临时缓冲路径。
 #
 # 跑法（工作目录随意；c6c/tests/run.sh 末尾也调用本脚本）：
 #   sh c6c/tests/c99-inproc.sh
@@ -38,8 +41,6 @@ trap 'rm -rf "$W"' EXIT
 
 success_ok=0
 success_bad=0
-expected_ok=0
-expected_bad=0
 pin=0
 pin_bad=0
 coord_bad=0
@@ -75,49 +76,24 @@ for f in "$CORPUS"/*.c; do
     emit_success "c-$n" "$f" "$CORPUS"
 done
 
-# 固定 17 份 examples：写死名单，新增不能静默发射的示例不会让旧覆盖消失。
-for n in err_demo foreach_demo foreach_iter_demo fstr_demo slice_demo \
-         try_demo tuple_demo typename_demo stdtext stdstruct stdhash \
+# 固定 19 份 examples：写死名单，新增不能静默发射的示例不会让旧覆盖消失。
+# async_demo / fn_lit_demo 原为指定失败，async/await 与闭包降形接通后已转正，归入本名单。
+for n in async_demo err_demo fn_lit_demo foreach_demo foreach_iter_demo fstr_demo \
+         slice_demo try_demo tuple_demo typename_demo stdtext stdstruct stdhash \
          stdalgo stdnum stdops stdclean stdsys stdtime; do
     f="$ROOT/examples/$n.c6"
     if [ ! -f "$f" ]; then
         success_bad=$((success_bad + 1))
-        bad "examples/$n.c6 不存在（固定 17 份语料缺一份就是红）"
+        bad "examples/$n.c6 不存在（固定 19 份语料缺一份就是红）"
         continue
     fi
     emit_success "ex-$n" "$f" "$ROOT"
 done
-echo "c6c: public 单侧自证：$success_ok 成功/$success_bad 失败（固定 tests/c 113 + examples 17 = 130；逐份 rc0 + 产物非空）"
+echo "c6c: public 单侧自证：$success_ok 成功/$success_bad 失败（固定 tests/c 113 + examples 19 = 132；逐份 rc0 + 产物非空）"
 
-# 两份指定失败各自钉 rc、诊断与原子失败，绝不计入普通语料成功数。
-for n in async_demo fn_lit_demo; do
-    f="$ROOT/examples/$n.c6"
-    out="$W/fail-$n.c"
-    log="$W/fail-$n.log"
-    rm -f "$out"
-    timeout -k 5 "$TMO" "$C6C" --emit-c --single-c -I "$ROOT" \
-        --c99-runtime=inline -o "$out" "$f" >"$log" 2>&1
-    rc=$?
-    case "$n" in
-    async_demo)
-        diag_ok=0
-        grep -q '未支持构造: async function' "$log" \
-            && grep -q '未支持构造: AE_AWAIT' "$log" && diag_ok=1
-        ;;
-    fn_lit_demo)
-        diag_ok=0
-        grep -q '未支持构造: closure assigned to plain function pointer (ABI not wired)' \
-            "$log" && diag_ok=1
-        ;;
-    esac
-    if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ "$diag_ok" -eq 1 ] && [ ! -e "$out" ]; then
-        expected_ok=$((expected_ok + 1))
-    else
-        expected_bad=$((expected_bad + 1))
-        bad "$n：指定失败应 rc 非零、诊断匹配且无半截产物（rc=$rc diag=$diag_ok artifact=$([ -e "$out" ] && echo yes || echo no)）"
-    fi
-done
-echo "c6c: 指定失败：$expected_ok/2（async_demo / fn_lit_demo；rc 非零 + 预期诊断 + 无半截产物）"
+# 原「指定失败」清单（async_demo / fn_lit_demo）已清零并转正为上面的成功语料：
+# 不再有预期失败条目；两者若退回失败会在普通语料成功数/失败数里直接红。
+echo "c6c: 指定失败：0（原 async_demo / fn_lit_demo 已转正并入 19 份 examples）"
 
 # 路由钉 a：public 单文件入口在进程内成功并写出非空产物。
 bogus="$W/probe.c"
@@ -179,67 +155,42 @@ else
 fi
 echo "c6c: 默认路由钉（public 成功 / 旧旗子与旧别名双层拒绝 / public == 内部 / 内部目录拒）：$pin/4"
 
-# 20 条真实 golden 坐标（sub-097 的 std/async 四文件多重集合，已按 LC_ALL=C 排序）。
-cat >"$W/coord.golden" <<'EOF'
-std/async/abench.c6:242:9
-std/async/abench.c6:51:11
-std/async/abench.c6:57:11
-std/async/abench.c6:63:22
-std/async/abudget.c6:45:11
-std/async/abudget.c6:50:11
-std/async/abudget.c6:57:21
-std/async/acancel.c6:123:11
-std/async/aio.c6:107:11
-std/async/aio.c6:118:20
-std/async/aio.c6:141:11
-std/async/aio.c6:145:33
-std/async/aio.c6:46:11
-std/async/aio.c6:52:22
-std/async/aio.c6:56:11
-std/async/aio.c6:63:22
-std/async/aio.c6:70:11
-std/async/aio.c6:78:20
-std/async/aio.c6:89:11
-std/async/aio.c6:97:20
-EOF
+# stdasync5（std/async 四文件 import 闭包）现已全链路成功发射：旧 sub-097 的 20 条
+# 未支持坐标（aio/abench/abudget/acancel）全部清零。这里仍钉成功发射、0 条未支持
+# 构造、无缓冲坐标/临时路径，并分别验证 --emit-c-ast 与 public --emit-c --single-c。
 coord_src="$ROOT/examples/stdasync5.c6"
-rm -f "$W/coord.c"
+rm -f "$W/coord.c" "$W/coord_single.c"
 "$C6C" --emit-c-ast -I "$ROOT" -o "$W/coord.c" "$coord_src" \
     >"$W/coord.log" 2>&1
 coord_rc=$?
-sed '/未支持构造/s/^c6c: --emit-c-ast: //' "$W/coord.log" |
-    sed -n 's/^\(.*:[0-9][0-9]*:[0-9][0-9]*\): error:.*/\1/p' |
-    awk -v root="$ROOT" '{ if (index($0, root "/") == 1) $0=substr($0, length(root) + 2); print }' |
-    LC_ALL=C sort >"$W/coord.actual"
-coord_n=$(wc -l <"$W/coord.actual")
-if [ "$coord_rc" -eq 0 ] || [ "$coord_rc" -eq 124 ]; then
-    coord_bad=$((coord_bad + 1)); bad "坐标钉：stdasync5 应响亮失败（rc=$coord_rc）"
+coord_n=$(grep -c '未支持构造' "$W/coord.log")
+if [ "$coord_rc" -ne 0 ] || [ ! -s "$W/coord.c" ]; then
+    coord_bad=$((coord_bad + 1)); bad "stdasync5 --emit-c-ast 应成功发射（rc=$coord_rc）"
 fi
-if [ -e "$W/coord.c" ]; then
-    coord_bad=$((coord_bad + 1)); bad "坐标钉：失败却写了 coord.c"
-fi
-if [ "$coord_n" -ne 20 ]; then
-    coord_bad=$((coord_bad + 1)); bad "坐标钉：抽到 $coord_n 条，固定应为 20"
+if [ "$coord_n" -ne 0 ]; then
+    coord_bad=$((coord_bad + 1)); bad "stdasync5 应 0 条未支持构造（实际 $coord_n 条）"
 fi
 if grep '未支持构造' "$W/coord.log" | grep -E '\(buf\)|<buffer>|\(buffer\)' >/dev/null \
     || grep '未支持构造' "$W/coord.log" | grep -F "$W" >/dev/null; then
     coord_bad=$((coord_bad + 1)); bad "坐标钉：诊断漏出 (buf) 或临时缓冲路径"
 fi
-if ! cmp -s "$W/coord.golden" "$W/coord.actual"; then
-    coord_bad=$((coord_bad + 1)); bad "坐标钉：ROOT 规范化后的 20 条多重集合与 golden 不同"
-    diff -u "$W/coord.golden" "$W/coord.actual" || :
+"$C6C" --emit-c --single-c -I "$ROOT" --c99-runtime=inline \
+    -o "$W/coord_single.c" "$coord_src" >"$W/coord_single.log" 2>&1
+coord_single_rc=$?
+if [ "$coord_single_rc" -ne 0 ] || [ ! -s "$W/coord_single.c" ] \
+    || [ "$(grep -c '未支持构造' "$W/coord_single.log")" -ne 0 ]; then
+    coord_bad=$((coord_bad + 1)); bad "stdasync5 public --emit-c --single-c 应成功发射（rc=$coord_single_rc，$(sed -n '1p' "$W/coord_single.log")）"
 fi
 if [ "$coord_bad" -eq 0 ]; then
-    echo "c6c: golden 坐标多重集合：20/20（ROOT 规范化；aio/abench/abudget/acancel；无 (buf)/缓冲坐标/失败产物）"
+    echo "c6c: stdasync5 成功发射：--emit-c-ast + --emit-c --single-c rc=0、产物非空、0 条未支持坐标、无 (buf)/缓冲坐标"
 else
-    echo "c6c: golden 坐标多重集合：FAIL（实际 $coord_n 条，错误 $coord_bad 项）"
+    echo "c6c: stdasync5 成功发射：FAIL（错误 $coord_bad 项）"
 fi
 
-if [ "$success_bad" -ne 0 ] || [ "$expected_bad" -ne 0 ] \
-    || [ "$pin_bad" -ne 0 ] || [ "$coord_bad" -ne 0 ] \
-    || [ "$success_ok" -ne 130 ] || [ "$expected_ok" -ne 2 ] || [ "$pin" -ne 4 ]; then
-    echo "c6c: 单侧自证有红：普通失败 $success_bad / 指定失败错误 $expected_bad / 路由错误 $pin_bad / 坐标错误 $coord_bad"
+if [ "$success_bad" -ne 0 ] || [ "$pin_bad" -ne 0 ] || [ "$coord_bad" -ne 0 ] \
+    || [ "$success_ok" -ne 132 ] || [ "$pin" -ne 4 ]; then
+    echo "c6c: 单侧自证有红：普通失败 $success_bad / 路由错误 $pin_bad / stdasync5 坐标错误 $coord_bad"
     exit 1
 fi
-echo "c6c: --emit-c 单侧自证全绿：130 成功 + 2 指定失败 + 4 路由钉 + 20 golden 坐标"
+echo "c6c: --emit-c 单侧自证全绿：132 成功 + 0 指定失败 + 4 路由钉 + stdasync5 成功发射（0 未支持坐标）"
 exit 0

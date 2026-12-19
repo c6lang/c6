@@ -2009,13 +2009,17 @@ if value_case u_foreach_iter "$UNIT/foreach_iter.c6" 0 -1 1 'iter=6 3 3'; then
         'while (has(&c6it0))' 'while (has(c6it1))'
 fi
 
-# ---- 23. 批次 F-1：捕获族/签名不符族的**响亮失败**反证 ----
+# ---- 23. 批次 F-1：捕获族/签名不符族的**响亮失败**反证 + 已接通闭包形状的正控 ----
 # 口径：新后端对「字面量当普通函数指针用、但降不成普通函数」的形状必须
 # **rc=1 且不落盘**（宁可拒发，不许静默发错 ABI 的产物——那是阶段 F 最危险的一类）。
 # 与工单前提的实测偏差（必须记着，别当笔误抄回去）：工单说反证形状「native 能跑出
 # 值」——**只有签名不符族**（s12/s15/s20/s22/s5b 五族，native 静默跑出值、旧后端也
 # 照样发）成立；「捕获赋普通函数指针」本身**三个前端都拒**（c6c native 报
 # `use 'closure RET (parameters)'`），所以那几条断言 native rc=1 + 新后端 rc=1。
+# 本批闭包连通后，原 neg_nested_lit（嵌套字面量）与 neg_braced_array（花括号数组
+# 字面量）已不再是负例：两者 emit rc=0，转为 value_case 正控（严格 cc + 运行
+# stdout 与 native/写死期望逐字一致）；仍降不成普通函数的签名/限定符不符族
+# （neg_sig_wide / neg_param_const / neg_target_const）继续钉 rc=1 不落盘。
 neg_case() { # $1=标签 $2=源 $3=期望 public C99 stderr 片段 $4=期望 native rc(0/1)
     nc_label=$1; nc_src=$2; nc_pat=$3; nc_natrc=$4
     rm -f "$W/$nc_label.neg.c"
@@ -2125,7 +2129,7 @@ int main(void)
 EOF
 neg_case neg_sig_wide "$W/neg_sig_wide.c6" "$NC" 0
 
-cat >"$W/neg_nested_lit.c6" <<'EOF'
+cat >"$W/pos_nested_lit.c6" <<'EOF'
 #include <stdio.h>
 int main(void)
 {
@@ -2134,7 +2138,7 @@ int main(void)
     return 0;
 }
 EOF
-neg_case neg_nested_lit "$W/neg_nested_lit.c6" "$NC" 0
+value_case lit_nested "$W/pos_nested_lit.c6" 0 -1 1 'n=42'
 
 cat >"$W/neg_param_const.c6" <<'EOF'
 #include <stdio.h>
@@ -2160,7 +2164,7 @@ int main(void)
 EOF
 neg_case neg_target_const "$W/neg_target_const.c6" "$NC" 0
 
-cat >"$W/neg_braced_array.c6" <<'EOF'
+cat >"$W/pos_braced_array.c6" <<'EOF'
 #include <stdio.h>
 int main(void)
 {
@@ -2169,7 +2173,7 @@ int main(void)
     return 0;
 }
 EOF
-neg_case neg_braced_array "$W/neg_braced_array.c6" "$NC" 0
+value_case lit_braced "$W/pos_braced_array.c6" 0 -1 1 'ba=9 8'
 
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1

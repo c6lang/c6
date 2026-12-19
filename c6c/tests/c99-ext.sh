@@ -535,7 +535,10 @@ else
         "rc=$turc $(head -1 "$W/cc.err" 2>/dev/null)"
 fi
 
-# 未支持构造必须显式报错（退出非 0、不落错误语义 C）
+# 闭包五形状（可失败/变参/嵌套/数组捕获/托管捕获）现已接通：原先「未支持构造必须
+# 显式报错」的五行覆盖改为正控——同一份夹具源码，断言 emit rc=0 且产物非空、
+# 严格 cc（补 -pthread，闭包/GC 运行时用得到）编得过、运行 rc=0；除 array 捕获
+# 外同时编 native 对照退出码（array 捕获 native 仍拒，本后端已支持真实数组捕获）。
 for u in fallible variadic nested array managed; do
     case "$u" in
     fallible)
@@ -599,16 +602,45 @@ int main(void)
 EOF
         ;;
     esac
-    rm -f "$W/u.c" "$W/u.emit"
+    rm -f "$W/u.c" "$W/u.out" "$W/u.err" "$W/u.bin" "$W/u.nat"
     "$C6C" --emit-c --single-c -o "$W/u.c" "$W/u.c6" \
         >"$W/u.out" 2>"$W/u.err"
     urc=$?
-    if [ "$urc" != 0 ] && [ ! -e "$W/u.c" ] \
-        && grep -q '未支持构造' "$W/u.err"; then
-        ok "闭包未支持构造显式报错（$u）"
+    uok=1
+    udetail=
+    if [ "$urc" != 0 ] || [ ! -s "$W/u.c" ]; then
+        uok=0
+        udetail="emit rc=$urc out=$([ -s "$W/u.c" ] && echo yes || echo no) $(head -1 "$W/u.err")"
+    elif ! strict_cc "$W/u.bin" -pthread "$W/u.c"; then
+        uok=0
+        udetail="严格 cc -pthread 编不过：$(head -2 "$W/cc.err")"
     else
-        bad "闭包未支持构造应报错（$u）" \
-            "rc=$urc out=$([ -e "$W/u.c" ] && echo yes || echo no)"
+        "$W/u.bin" >/dev/null 2>&1
+        urun=$?
+        if [ "$urun" != 0 ]; then
+            uok=0
+            udetail="C99 运行 rc=$urun（期望 0）"
+        elif [ "$u" != array ]; then
+            if "$C6C" -o "$W/u.nat" "$W/u.c6" >"$W/u.nlog" 2>&1; then
+                "$W/u.nat" >/dev/null 2>&1
+                unat=$?
+            else
+                unat=99
+            fi
+            if [ "$unat" != "$urun" ]; then
+                uok=0
+                udetail="native=$unat C99=$urun"
+            fi
+        fi
+    fi
+    if [ "$uok" = 1 ]; then
+        if [ "$u" = array ]; then
+            ok "闭包形状已支持（$u）：emit rc=0 + 严格 cc -pthread + 运行 rc=0（array 捕获 native 仍拒，本后端已支持）"
+        else
+            ok "闭包形状已支持（$u）：emit rc=0 + 严格 cc -pthread + 运行 rc=0 与 native 一致"
+        fi
+    else
+        bad "闭包形状已支持（$u）" "$udetail"
     fi
 done
 
@@ -1119,12 +1151,12 @@ else
     run99 lost 0 'dupwarn 3'
 fi
 
-# ---- 9. N1 批次：发射期 TODO 必须经 pp_locate 反查回**真源文件**坐标 ----
-# 这条夹具是「真会漂」的回归：spawn 构造写在源文件第 5 行，但 `#include` +
-# 宏 `ND_FIRE(...)` 展开后，它在 pp 缓冲里落在更靠后的行——改前的诊断只会
-# 打缓冲坐标（c6c/tests 里同款样本实测打的是缓冲行）。行号恒等的单文件
-# 测不出反查，所以必须带 include + 宏。断言 stderr 诊断前缀是
-# `file:line:col: error: `（与 report_parse_errors 同款），且指回 5:5。
+# ---- 9. N1：spawn 已接通转正控；发射期 TODO 仍须经 pp_locate 反查回真源文件坐标 ----
+# spawn 此前是 em_todo，本批接通后旧漂移夹具（第 5 行宏展开出 spawn）改为正控：
+# emit rc=0 + 严格 cc -pthread + 运行 rc=0 与 native 一致。
+# pp_locate 反查覆盖用一个**仍然** em_todo 的构造保留：`typeof(1 + 2)` 走 AT_TYPEOF，
+# 同样写在源文件第 5 行、经 `#include` + 宏 ND_FIRE(...) 展开后落在 pp 缓冲更靠后的
+# 行——行号恒等的单文件测不出反查，所以断言仍必须带 include + 宏。
 mkdir -p "$W/n1loc"
 cat > "$W/n1loc/helpers.h" <<'EOFN1'
 #ifndef ND_H
@@ -1142,19 +1174,52 @@ int main(void) {
 }
 EOFN1
 emit8 n1loc "$W/n1loc" "$W/n1loc/drift.c6"
-if [ "$EMITRC8" = 0 ]; then
-    bad "N1 漂移夹具应发射失败（spawn 未接通）" "rc=0"
-elif grep -F "$W/n1loc/drift.c6:5:5: error: 未支持构造: AS_SPAWN" \
-        "$W/n1loc.emiterr" >/dev/null; then
+if [ "$EMITRC8" != 0 ] || [ ! -s "$W/n1loc.c" ]; then
+    bad "N1 spawn 漂移夹具现已接通应 emit rc=0 且产物非空" \
+        "rc=$EMITRC8 $(head -1 "$W/n1loc.emiterr")"
+elif ! strict_cc "$W/n1loc.bin" -pthread -I "$W/n1loc" "$W/n1loc.c"; then
+    bad "N1 spawn 产物严格 cc -pthread 编不过" "$(head -2 "$W/cc.err")"
+else
+    "$W/n1loc.bin" >/dev/null 2>&1
+    n1c_rc=$?
+    if "$C6C" -I "$W/n1loc" -o "$W/n1loc.nat" "$W/n1loc/drift.c6" \
+            >"$W/n1loc.natlog" 2>&1; then
+        "$W/n1loc.nat" >/dev/null 2>&1
+        n1n_rc=$?
+    else
+        n1n_rc=99
+    fi
+    if [ "$n1c_rc" = 0 ] && [ "$n1c_rc" = "$n1n_rc" ]; then
+        ok "N1 spawn 现已接通（真线程）：emit rc=0 + 严格 cc -pthread + 运行 rc=0 与 native 一致"
+    else
+        bad "N1 spawn C99 运行 rc 与 native 不一致" "c99=$n1c_rc native=$n1n_rc"
+    fi
+fi
+
+cat > "$W/n1loc/drift_todo.c6" <<'EOFN1'
+#include "helpers.h"
+#define ND_FIRE(expr) typeof(expr)
+
+int main(void) {
+    ND_FIRE(1 + 2) v = 0;
+    return nd_add(v, 0) + 1;
+}
+EOFN1
+emit8 n1todo "$W/n1loc" "$W/n1loc/drift_todo.c6"
+if [ "$EMITRC8" = 0 ] || [ -e "$W/n1todo.c" ]; then
+    bad "N1 TODO 反查夹具（typeof 算术表达式）应发射失败且不落产物" \
+        "rc=$EMITRC8 artifact=$([ -e "$W/n1todo.c" ] && echo yes || echo no)"
+elif grep -F "$W/n1loc/drift_todo.c6:5:5: error: 未支持构造: AT_TYPEOF" \
+        "$W/n1todo.emiterr" >/dev/null; then
     ok "N1 发射 TODO 经 pp_locate 反查指回真源文件 5:5（宏展开后缓冲行更靠后）"
 else
-    bad "N1 发射 TODO 应报真源文件第 5 行（形如 <path>:5:5: error: 未支持构造）" \
-        "$(grep '未支持构造' "$W/n1loc.emiterr" | head -1)"
+    bad "N1 发射 TODO 应报真源文件第 5 行（形如 <path>:5:5: error: 未支持构造: AT_TYPEOF）" \
+        "$(grep '未支持构造' "$W/n1todo.emiterr" | head -1)"
 fi
-if grep -E 'drift\.c6:[6-9][0-9]*:[0-9]+: error: 未支持构造|\(buf\)' \
-        "$W/n1loc.emiterr" >/dev/null; then
+if grep -E 'drift_todo\.c6:[6-9][0-9]*:[0-9]+: error: 未支持构造|\(buf\)' \
+        "$W/n1todo.emiterr" >/dev/null; then
     bad "N1 发射 TODO 漏出缓冲坐标（(buf) 标注或 >=6 的行号 = 反查没生效）" \
-        "$(grep -E '未支持构造' "$W/n1loc.emiterr" | head -1)"
+        "$(grep -E '未支持构造' "$W/n1todo.emiterr" | head -1)"
 else
     ok "N1 发射 TODO 没有 (buf) 标注、没有缓冲行号（反查链真在跑）"
 fi

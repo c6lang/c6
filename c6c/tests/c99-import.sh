@@ -6,9 +6,10 @@
 # 为什么拿它当尺子（而不是「总 error 数」）：跨模块类型只要定义与引用**分了家**
 # （定义按引用方前缀发、或干脆没把被导入模块的定义带进产物），报的就是
 # `unknown type name 'std__text__str__Str'` 这一类 —— 它恰好是 import 的账。
-# 而总 error 数里还混着被依赖模块**自身**的缺陷（`std/text/str.c6` 单发就有 43 条
+# 而总 error 数里曾混着被依赖模块**自身**的缺陷（`std/text/str.c6` 单发曾有 43 条
 # `subscripted value ...`，与 import 无关），拿总数当判据会把两笔账算成一笔，
 # 既会假红（补好 import 后总数仍 >0）也会假绿（总数降了但 unknown 没归零）。
+# C2 修复后这条残余已清零；判据仍保留「按分节归节、与单发逐条比」的分账口径。
 #
 # 所以这里的判据是三条，缺一不可：
 #   1) unknown type name == 0（import 尺子，硬门）；
@@ -24,8 +25,8 @@
 #   C6C=/abs/c6c CC=cc sh c6c/tests/c99-import.sh
 # 退出码：0 = 全绿；1 = 有红；2 = 环境不对（缺 c6c / 缺 cc / 缺语料）。
 #
-# 默认**不进 CI**：注册 ctest target 要改 cmake/C6CCheck.cmake，本轮不动 cmake。
-# 手工跑这一条就够（几分钟以内）。
+# 已注册为 ctest target（cmake/C6CCheck.cmake 的 c99import，进 fast / check-all-c6c）；
+# 也可手工直接跑这一条（几分钟以内）。
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -353,15 +354,15 @@ for r in $STD_ROOTS; do
     fi
     gate "std_$(basename "$r" .c6)" "$ROOT" "$ROOT/$r" "$ROOT/" ""
 done
-# bag 的账要单独钉清楚：它的残余**全部**落在被依赖模块 std/text/str.c6 的分节里，
-# 本体那一节一条 error 都没有 —— 这才敢说「43 条是 str 的账，不是 import 的账」。
+# bag 的账要单独钉清楚：C2 修复后残余已清零——本体那一节与 `std/text/str.c6`
+# 分节都是 0 条，合包里没有任何 error 落在 import 头上，也不再是被依赖模块的账。
 bag_own=$(errkeys "$W/std_bag.c" "$W/std_bag.c.cc" "$ROOT/" | awk -F'\t' '$1 == "std/container/bag.c6"' | grep -c .)
 bag_str=$(errkeys "$W/std_bag.c" "$W/std_bag.c.cc" "$ROOT/" | awk -F'\t' '$1 == "std/text/str.c6"' | grep -c .)
 bag_tot=$(grep -c ': error:' "$W/std_bag.c.cc")
-if [ "$bag_own" = 0 ] && [ "$bag_str" = "$bag_tot" ] && [ "$bag_tot" -gt 0 ]; then
-    ok "std_bag 残余 $bag_tot 条 100% 落在 std/text/str.c6 分节、本体分节 0 条（与 import 无关）"
+if [ "$bag_own" = 0 ] && [ "$bag_str" = 0 ] && [ "$bag_tot" = 0 ]; then
+    ok "std_bag 残余 0 条（bag 本体 0 / str 分节 0 / 总数 0；import 闭包无新增 error）"
 else
-    bad "std_bag 的残余不该记在 import 头上" \
+    bad "std_bag 的残余应为 0（C2 后已清零，不许回潮）" \
         "总数 $bag_tot / bag 本体 $bag_own / str 分节 $bag_str"
 fi
 

@@ -1,0 +1,520 @@
+#!/bin/sh
+# c99-c6.sh —— tests/ 全语料走 public C99 单文件后端（c6c --emit-c --single-c）门禁。
+#
+# 覆盖（与 tests/run-tests.sh 的 C99 分支同口径，被测编译器换成本仓库 public c6c）：
+#   1) tests/*.c6 51 份：-test + 同名 tests/tu/<name>.c6（存在才带）→ emit rc0
+#      → 严格 cc → 跑 → 末行必须是 `, 0 failure(s)$`；
+#   2) tests/c6ext/*.c6 3 份：后缀自测（.c6 自己开启扩展，不加语言旗子）；run-tests
+#      的 build_test_exe 同样走 -test（test 块靠它跑出 PASS/计数），带同名 tu
+#      （c6mod 有；basic/pick 没有）与 -I tests -I .；
+#   3) tests/exit/*.c6 4 份：按 // EXIT n 比退出码；go_join 另钉 stderr 的
+#      `defer ran` / `worker ran` 两行；
+#   4) tests/abi/*.c6 7 份：c6 侧生成 C + 同名 _plain.c 各自严格编译成 .o 后链接，
+#      比对 // EXIT n；
+#   5) tests/c99/*.c6 6 份：emit rc0 且 stderr 为空（同 run-tests：合法源码不许带
+#      诊断噪声）、严格 cc、比 // EXIT（默认 0）与 // OUTPUT 子串；generic.c6 的
+#      `// OUTPUT 14` 是已知陈旧测试注释（C99 与 native 实测都是 7），门禁显式
+#      记账：按 native 实测核对整段 stdout 与末行 7，不改 tests 源码；
+#   6) tests/errors/*.c6 40 份：正常路径（无 -D，带同名 tu 与 // FLAGS）emit rc0
+#      且 stderr 为空、严格 cc、跑 rc0；3 个 EXPECT-C99 片段（共 4 行：
+#      foreach:test_vla、slice:test_vla_source、module_import:test_unknown_member_call）
+#      按 -D<frag> 发射/编译并核对诊断文本（emit 失败或 cc 失败都算“报错”）。
+#      普通 `// EXPECT` 的 native 诊断文案不逐条在 C99 侧复核，输出里单独记账。
+#
+# 口径：
+#   * 严格 cc：-std=c99 -pedantic -Wall -Wextra -Werror -pthread（与 run-tests
+#     的 C99FLAGS 一致；-Werror 下编过即零告警）；
+#   * 发射/严格编译单条上限 TMO=120s，运行上限 RUN_TMO=60s，一律 timeout -k 5；
+#   * 语料集合计数写死（51/3/4/7/6/40，EXPECT-C99 3 片段/4 行），缩账直接红；
+#   * 不静默跳过：每份语料 + 每个 EXPECT-C99 片段各有一个 ok/FAIL 条目；
+#   * 退出码：0 = 全绿；1 = 有红；2 = 环境/语料集合不对。
+#
+# 跑法（工作目录随意；CMake target c99c6 注入 C6C/CC）：
+#   C6C=$PWD/c6c/build/c6c CC=gcc sh c6c/tests/c99-c6.sh
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=${ROOT:-$HERE/../..}
+C6C=${C6C:-$ROOT/c6c/build/c6c}
+CC=${CC:-cc}
+TMO=${TMO:-120}
+RUN_TMO=${RUN_TMO:-60}
+SCC="-std=c99 -pedantic -Wall -Wextra -Werror -pthread"
+
+if [ ! -x "$C6C" ]; then
+    echo "c99-c6: 找不到可执行的 c6c：$C6C" >&2
+    exit 2
+fi
+if ! command -v "$CC" >/dev/null 2>&1; then
+    echo "c99-c6: 找不到系统 C 编译器 $CC" >&2
+    exit 2
+fi
+if [ ! -d "$ROOT/tests" ] || [ ! -d "$ROOT/tests/c6ext" ] || [ ! -d "$ROOT/tests/errors" ]; then
+    echo "c99-c6: 语料目录不齐（ROOT=$ROOT）" >&2
+    exit 2
+fi
+if ! "$C6C" --help 2>&1 | grep -q -- '--emit-c'; then
+    echo "c99-c6: $C6C 不支持 --emit-c（先重建 c6c）" >&2
+    exit 2
+fi
+
+# 语料集合计数写死，避免通配缩账后「全绿」变假。
+count_bad=0
+check_glob() {
+    cg_label=$1
+    cg_want=$2
+    shift 2
+    cg_n=$#
+    if [ "$cg_n" -eq 1 ] && [ ! -e "$1" ]; then
+        cg_n=0
+    fi
+    if [ "$cg_n" -ne "$cg_want" ]; then
+        echo "c99-c6: $cg_label 应为 $cg_want 份，实际 $cg_n 份" >&2
+        count_bad=$((count_bad + 1))
+    fi
+}
+check_glob "tests/*.c6" 51 "$ROOT"/tests/*.c6
+check_glob "tests/c6ext/*.c6" 3 "$ROOT"/tests/c6ext/*.c6
+check_glob "tests/exit/*.c6" 4 "$ROOT"/tests/exit/*.c6
+check_glob "tests/abi/*.c6" 7 "$ROOT"/tests/abi/*.c6
+check_glob "tests/c99/*.c6" 6 "$ROOT"/tests/c99/*.c6
+check_glob "tests/errors/*.c6" 40 "$ROOT"/tests/errors/*.c6
+if [ "$count_bad" -ne 0 ]; then
+    echo "c99-c6: 语料集合计数不对（$count_bad 项），退出 2" >&2
+    exit 2
+fi
+
+W=$(mktemp -d "${TMPDIR:-/tmp}/c6c-c99c6.XXXXXX") || exit 2
+trap 'rm -rf "$W"' EXIT INT TERM
+start=$(date +%s)
+
+pass=0
+fail=0
+ok() { pass=$((pass + 1)); echo "ok   $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1${2:+：$2}"; }
+
+# ---- 1. tests/*.c6：-test 跑 test 块（同名 tu 一并编译）----
+top_ok=0
+top_bad=0
+for src in "$ROOT"/tests/*.c6; do
+    name=$(basename "$src" .c6)
+    set -- "$src"
+    tu="$ROOT/tests/tu/$name.c6"
+    [ -e "$tu" ] && set -- "$src" "$tu"
+    c="$W/top-$name.c"
+    elog="$W/top-$name.elog"
+    rm -f "$c" "$elog"
+    timeout -k 5 "$TMO" "$C6C" --emit-c --single-c -test \
+        -I "$ROOT/tests" -I "$ROOT" -o "$c" "$@" >"$elog" 2>&1
+    erc=$?
+    detail=""
+    if [ "$erc" -ne 0 ] || [ ! -s "$c" ]; then
+        detail="emit rc=$erc artifact=$([ -s "$c" ] && echo yes || echo no) $(head -1 "$elog")"
+    elif [ -s "$elog" ]; then
+        detail="发射诊断非空：$(head -1 "$elog")"
+    elif ! timeout -k 5 "$TMO" "$CC" $SCC -I "$ROOT/tests" -I "$ROOT" \
+            -o "$W/top-$name.bin" "$c" >"$W/top-$name.cc" 2>&1; then
+        detail="严格 cc 编不过：$(head -1 "$W/top-$name.cc")"
+    else
+        timeout -k 5 "$RUN_TMO" "$W/top-$name.bin" \
+            >"$W/top-$name.out" 2>"$W/top-$name.err"
+        rrc=$?
+        tail=$(tail -n 1 "$W/top-$name.out")
+        if [ "$rrc" -ne 0 ]; then
+            detail="运行 rc=$rrc；$(head -1 "$W/top-$name.err")"
+        elif ! printf '%s\n' "$tail" | grep -q ', 0 failure(s)$'; then
+            detail="末行不是 ', 0 failure(s)$'：[$tail]"
+        fi
+    fi
+    if [ -z "$detail" ]; then
+        top_ok=$((top_ok + 1))
+        ok "tests/$name: $tail"
+    else
+        top_bad=$((top_bad + 1))
+        bad "tests/$name" "$detail"
+    fi
+done
+
+# ---- 2. tests/c6ext/*.c6：后缀自测（-test 同 run-tests 的 build_test_exe）----
+ext_ok=0
+ext_bad=0
+for src in "$ROOT"/tests/c6ext/*.c6; do
+    name=$(basename "$src" .c6)
+    set -- "$src"
+    tu="$ROOT/tests/tu/$name.c6"
+    [ -e "$tu" ] && set -- "$src" "$tu"
+    c="$W/ext-$name.c"
+    elog="$W/ext-$name.elog"
+    rm -f "$c" "$elog"
+    timeout -k 5 "$TMO" "$C6C" --emit-c --single-c -test \
+        -I "$ROOT/tests" -I "$ROOT" -o "$c" "$@" >"$elog" 2>&1
+    erc=$?
+    detail=""
+    if [ "$erc" -ne 0 ] || [ ! -s "$c" ]; then
+        detail="emit rc=$erc artifact=$([ -s "$c" ] && echo yes || echo no) $(head -1 "$elog")"
+    elif [ -s "$elog" ]; then
+        detail="发射诊断非空：$(head -1 "$elog")"
+    elif ! timeout -k 5 "$TMO" "$CC" $SCC -I "$ROOT/tests" -I "$ROOT" \
+            -o "$W/ext-$name.bin" "$c" >"$W/ext-$name.cc" 2>&1; then
+        detail="严格 cc 编不过：$(head -1 "$W/ext-$name.cc")"
+    else
+        timeout -k 5 "$RUN_TMO" "$W/ext-$name.bin" \
+            >"$W/ext-$name.out" 2>"$W/ext-$name.err"
+        rrc=$?
+        tail=$(tail -n 1 "$W/ext-$name.out")
+        if [ "$rrc" -ne 0 ]; then
+            detail="运行 rc=$rrc；$(head -1 "$W/ext-$name.err")"
+        elif ! printf '%s\n' "$tail" | grep -q ', 0 failure(s)$'; then
+            detail="末行不是 ', 0 failure(s)$'：[$tail]"
+        fi
+    fi
+    if [ -z "$detail" ]; then
+        ext_ok=$((ext_ok + 1))
+        ok "c6ext/$name: $tail"
+    else
+        ext_bad=$((ext_bad + 1))
+        bad "c6ext/$name" "$detail"
+    fi
+done
+
+# ---- 3. tests/exit/*.c6：退出码 ----
+exit_ok=0
+exit_bad=0
+for src in "$ROOT"/tests/exit/*.c6; do
+    name=$(basename "$src" .c6)
+    want=$(sed -n 's,^// *EXIT *\([0-9][0-9]*\)$,\1,p' "$src" | head -n 1)
+    if [ -z "$want" ]; then
+        exit_bad=$((exit_bad + 1))
+        bad "exit/$name" "缺少 '// EXIT <n>' 注释"
+        continue
+    fi
+    c="$W/exit-$name.c"
+    elog="$W/exit-$name.elog"
+    rm -f "$c" "$elog"
+    timeout -k 5 "$TMO" "$C6C" --emit-c --single-c \
+        -I "$ROOT/tests" -I "$ROOT" -o "$c" "$src" >"$elog" 2>&1
+    erc=$?
+    detail=""
+    if [ "$erc" -ne 0 ] || [ ! -s "$c" ]; then
+        detail="emit rc=$erc artifact=$([ -s "$c" ] && echo yes || echo no) $(head -1 "$elog")"
+    elif [ -s "$elog" ]; then
+        detail="发射诊断非空：$(head -1 "$elog")"
+    elif ! timeout -k 5 "$TMO" "$CC" $SCC -I "$ROOT/tests" -I "$ROOT" \
+            -o "$W/exit-$name.bin" "$c" >"$W/exit-$name.cc" 2>&1; then
+        detail="严格 cc 编不过：$(head -1 "$W/exit-$name.cc")"
+    else
+        timeout -k 5 "$RUN_TMO" "$W/exit-$name.bin" \
+            >"$W/exit-$name.out" 2>"$W/exit-$name.err"
+        got=$?
+        if [ "$got" != "$want" ]; then
+            detail="退出码 $got，期望 $want"
+        elif [ "$name" = go_join ]; then
+            if ! grep -qF 'defer ran' "$W/exit-$name.err" \
+                || ! grep -qF 'worker ran' "$W/exit-$name.err"; then
+                detail="go_join stderr 缺 defer ran / worker ran：$(head -2 "$W/exit-$name.err" | tr '\n' '|')"
+            fi
+        fi
+    fi
+    if [ -z "$detail" ]; then
+        exit_ok=$((exit_ok + 1))
+        if [ "$name" = go_join ]; then
+            ok "exit/$name: 退出码 $got + stderr defer ran/worker ran"
+        else
+            ok "exit/$name: 退出码 $got"
+        fi
+    else
+        exit_bad=$((exit_bad + 1))
+        bad "exit/$name" "$detail"
+    fi
+done
+
+# ---- 4. tests/abi/*.c6：c6 侧 + _plain.c 分别严格编译再链接 ----
+abi_ok=0
+abi_bad=0
+for src in "$ROOT"/tests/abi/*.c6; do
+    name=$(basename "$src" .c6)
+    plain="${src%.c6}_plain.c"
+    if [ ! -f "$plain" ]; then
+        abi_bad=$((abi_bad + 1))
+        bad "abi/$name" "缺少纯 C 对侧 $(basename "$plain")"
+        continue
+    fi
+    want=$(sed -n 's,^// *EXIT *\([0-9][0-9]*\)$,\1,p' "$src" | head -n 1)
+    if [ -z "$want" ]; then
+        abi_bad=$((abi_bad + 1))
+        bad "abi/$name" "缺少 '// EXIT <n>' 注释"
+        continue
+    fi
+    c="$W/abi-$name.c"
+    elog="$W/abi-$name.elog"
+    rm -f "$c" "$elog"
+    timeout -k 5 "$TMO" "$C6C" --emit-c --single-c \
+        -I "$ROOT/tests" -I "$ROOT" -o "$c" "$src" >"$elog" 2>&1
+    erc=$?
+    detail=""
+    if [ "$erc" -ne 0 ] || [ ! -s "$c" ]; then
+        detail="emit rc=$erc artifact=$([ -s "$c" ] && echo yes || echo no) $(head -1 "$elog")"
+    elif [ -s "$elog" ]; then
+        detail="发射诊断非空：$(head -1 "$elog")"
+    elif ! timeout -k 5 "$TMO" "$CC" $SCC -I "$ROOT/tests" -I "$ROOT" \
+            -c -o "$W/abi-$name.o" "$c" >"$W/abi-$name.cc" 2>&1; then
+        detail="c6 侧严格 cc 编不过：$(head -1 "$W/abi-$name.cc")"
+    elif ! timeout -k 5 "$TMO" "$CC" $SCC \
+            -c -o "$W/abi-$name-plain.o" "$plain" >"$W/abi-$name.pcc" 2>&1; then
+        detail="纯 C 侧严格 cc 编不过：$(head -1 "$W/abi-$name.pcc")"
+    elif ! timeout -k 5 "$TMO" "$CC" $SCC \
+            -o "$W/abi-$name.bin" "$W/abi-$name.o" "$W/abi-$name-plain.o" \
+            >"$W/abi-$name.link" 2>&1; then
+        detail="链接失败：$(head -1 "$W/abi-$name.link")"
+    else
+        timeout -k 5 "$RUN_TMO" "$W/abi-$name.bin" \
+            >"$W/abi-$name.out" 2>"$W/abi-$name.err"
+        got=$?
+        if [ "$got" != "$want" ]; then
+            detail="退出码 $got，期望 $want"
+        fi
+    fi
+    if [ -z "$detail" ]; then
+        abi_ok=$((abi_ok + 1))
+        ok "abi/$name: 退出码 $got（c6 C + _plain.c 各自严格编译后链接）"
+    else
+        abi_bad=$((abi_bad + 1))
+        bad "abi/$name" "$detail"
+    fi
+done
+
+# ---- 5. tests/c99/*.c6：EXIT + OUTPUT（generic 陈旧注释显式记账）----
+c99_ok=0
+c99_bad=0
+c99_known_drift=0
+for src in "$ROOT"/tests/c99/*.c6; do
+    name=$(basename "$src" .c6)
+    want=$(sed -n 's,^// *EXIT *\([0-9][0-9]*\)$,\1,p' "$src" | head -n 1)
+    [ -n "$want" ] || want=0
+    c="$W/c99-$name.c"
+    elog="$W/c99-$name.elog"
+    rm -f "$c" "$elog"
+    timeout -k 5 "$TMO" "$C6C" --emit-c --single-c \
+        -I "$ROOT/tests" -I "$ROOT" -o "$c" "$src" >"$elog" 2>&1
+    erc=$?
+    detail=""
+    if [ "$erc" -ne 0 ] || [ ! -s "$c" ]; then
+        detail="emit rc=$erc artifact=$([ -s "$c" ] && echo yes || echo no) $(head -1 "$elog")"
+    elif [ -s "$elog" ]; then
+        detail="生成 C 时有诊断输出：$(head -1 "$elog")"
+    elif ! timeout -k 5 "$TMO" "$CC" $SCC -I "$ROOT/tests" -I "$ROOT" \
+            -o "$W/c99-$name.bin" "$c" >"$W/c99-$name.cc" 2>&1; then
+        detail="严格 cc 编不过：$(head -1 "$W/c99-$name.cc")"
+    else
+        timeout -k 5 "$RUN_TMO" "$W/c99-$name.bin" \
+            >"$W/c99-$name.out" 2>"$W/c99-$name.err"
+        got=$?
+        miss=""
+        if [ "$got" != "$want" ]; then
+            miss="rc=$got want=$want"
+        fi
+        grep '^// *OUTPUT' "$src" >"$W/c99-$name.outl"
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            val=$(printf '%s\n' "$line" | sed 's,^// *OUTPUT *,,')
+            [ -z "$val" ] && continue
+            if [ "$name" = generic ] && [ "$val" = 14 ]; then
+                # 已知陈旧注释：tests/c99/generic.c6 写 OUTPUT 14，实际与 native
+                # 都是末行 7；不改 tests 源码，按实测 7 + native 整段 stdout 对齐核对。
+                c99_known_drift=$((c99_known_drift + 1))
+                if ! printf '%s\n' "$(cat "$W/c99-$name.out")" \
+                        | grep -qxF '7'; then
+                    miss="$miss 已知 OUTPUT 14 的实测末行 7 缺失"
+                fi
+                continue
+            fi
+            if ! printf '%s\n' "$(cat "$W/c99-$name.out")" \
+                    | grep -qF -- "$val"; then
+                miss="$miss 缺输出[$val]"
+            fi
+        done <"$W/c99-$name.outl"
+        if [ "$name" = generic ]; then
+            if timeout -k 5 "$TMO" "$C6C" -I "$ROOT/tests" -I "$ROOT" \
+                    -o "$W/c99-$name.nat" "$src" >"$W/c99-$name.nlog" 2>&1 \
+                && timeout -k 5 "$RUN_TMO" "$W/c99-$name.nat" \
+                    >"$W/c99-$name.natout" 2>"$W/c99-$name.naterr"; then
+                nrc=$?
+                if [ "$nrc" != "$got" ]; then
+                    miss="$miss native rc=$nrc != C99 rc=$got"
+                elif ! cmp -s "$W/c99-$name.out" "$W/c99-$name.natout"; then
+                    miss="$miss native stdout 与 C99 不一致"
+                fi
+            else
+                miss="$miss native 对照编不过/跑不了"
+            fi
+        fi
+        if [ -n "$miss" ]; then
+            detail="$miss；stdout=[$(cat "$W/c99-$name.out" | tr '\n' '|')]"
+        fi
+    fi
+    if [ -z "$detail" ]; then
+        c99_ok=$((c99_ok + 1))
+        if [ "$name" = generic ]; then
+            ok "tests/c99/$name: 退出码 $got（已知注释 OUTPUT 14 陈旧，实测 7 与 native 逐字一致）"
+        else
+            ok "tests/c99/$name: 退出码 $got + OUTPUT 全部命中"
+        fi
+    else
+        c99_bad=$((c99_bad + 1))
+        bad "tests/c99/$name" "$detail"
+    fi
+done
+
+# ---- 6. tests/errors/*.c6 正常路径 + EXPECT-C99 片段 ----
+err_ok=0
+err_bad=0
+for src in "$ROOT"/tests/errors/*.c6; do
+    name=$(basename "$src" .c6)
+    eflags=$(sed -n 's,^// *FLAGS *\(.*\)$,\1,p' "$src")
+    set -- "$src"
+    tu="$ROOT/tests/tu/$name.c6"
+    [ -e "$tu" ] && set -- "$src" "$tu"
+    c="$W/err-$name.c"
+    elog="$W/err-$name.elog"
+    rm -f "$c" "$elog"
+    timeout -k 5 "$TMO" "$C6C" --emit-c --single-c \
+        -I "$ROOT/tests" -I "$ROOT" $eflags -o "$c" "$@" >"$elog" 2>&1
+    erc=$?
+    detail=""
+    if [ "$erc" -ne 0 ] || [ ! -s "$c" ]; then
+        detail="emit rc=$erc artifact=$([ -s "$c" ] && echo yes || echo no) $(head -1 "$elog")"
+    elif [ -s "$elog" ]; then
+        detail="正常路径发射诊断非空：$(head -1 "$elog")"
+    elif ! timeout -k 5 "$TMO" "$CC" $SCC -I "$ROOT/tests" -I "$ROOT" \
+            -o "$W/err-$name.bin" "$c" >"$W/err-$name.cc" 2>&1; then
+        detail="正常路径严格 cc 编不过：$(head -1 "$W/err-$name.cc")"
+    else
+        timeout -k 5 "$RUN_TMO" "$W/err-$name.bin" \
+            >"$W/err-$name.out" 2>"$W/err-$name.err"
+        rrc=$?
+        if [ "$rrc" -ne 0 ]; then
+            detail="正常路径运行 rc=$rrc；$(head -1 "$W/err-$name.err")"
+        fi
+    fi
+    if [ -z "$detail" ]; then
+        err_ok=$((err_ok + 1))
+        ok "errors/$name: 正常路径 emit+严格cc+运行 rc=0"
+    else
+        err_bad=$((err_bad + 1))
+        bad "errors/$name" "$detail"
+    fi
+done
+
+# EXPECT-C99 片段计数先钉死：3 片段 / 4 行。
+expc99_lines=0
+for src in "$ROOT"/tests/errors/*.c6; do
+    nl=$(grep -c '^// *EXPECT-C99 ' "$src" || true)
+    expc99_lines=$((expc99_lines + nl))
+done
+if [ "$expc99_lines" -ne 4 ]; then
+    echo "c99-c6: EXPECT-C99 行数应为 4，实际 $expc99_lines，退出 2" >&2
+    exit 2
+fi
+
+exp_ok=0
+exp_bad=0
+exp_frags=0
+for src in "$ROOT"/tests/errors/*.c6; do
+    name=$(basename "$src" .c6)
+    grep -q '^// *EXPECT-C99 ' "$src" || continue
+    sed -n 's,^// *EXPECT-C99 *\([A-Za-z0-9_]*\): *\(.*\)$,\1\t\2,p' "$src" \
+        >"$W/c99exp-$name.tsv"
+    cut -f1 "$W/c99exp-$name.tsv" | awk '!seen[$0]++' \
+        >"$W/c99exp-$name.frags"
+    eflags=$(sed -n 's,^// *FLAGS *\(.*\)$,\1,p' "$src")
+    set -- "$src"
+    tu="$ROOT/tests/tu/$name.c6"
+    [ -e "$tu" ] && set -- "$src" "$tu"
+    while IFS= read -r frag; do
+        [ -z "$frag" ] && continue
+        exp_frags=$((exp_frags + 1))
+        c="$W/diag-$name-$frag.c"
+        log="$W/diag-$name-$frag.log"
+        rm -f "$c" "$log"
+        timeout -k 5 "$TMO" "$C6C" --emit-c --single-c \
+            -I "$ROOT/tests" -I "$ROOT" $eflags -D"$frag" \
+            -o "$c" "$@" >"$log" 2>&1
+        erc=$?
+        detail=""
+        if [ "$erc" -eq 0 ]; then
+            if [ -s "$c" ]; then
+                timeout -k 5 "$TMO" "$CC" $SCC -I "$ROOT/tests" -I "$ROOT" \
+                    -o "$W/diag-$name-$frag.bin" "$c" >>"$log" 2>&1
+                crc=$?
+                if [ "$crc" -eq 0 ]; then
+                    detail="-D$frag：emit rc=0 且 cc rc=0（没有报错）"
+                fi
+            else
+                detail="-D$frag：emit rc=0 但未落产物"
+            fi
+        fi
+        if [ -z "$detail" ]; then
+            awk -F'\t' -v f="$frag" \
+                '$1 == f { print substr($0, length($1) + 2) }' \
+                "$W/c99exp-$name.tsv" >"$W/diag-$name-$frag.exp"
+            : >"$W/diag-$name-$frag.missing"
+            while IFS= read -r wantline; do
+                [ -z "$wantline" ] && continue
+                if ! grep -qF -- "$wantline" "$log"; then
+                    printf '缺诊断: %s\n' "$wantline" \
+                        >>"$W/diag-$name-$frag.missing"
+                fi
+            done <"$W/diag-$name-$frag.exp"
+            if [ -s "$W/diag-$name-$frag.missing" ]; then
+                detail="$(cat "$W/diag-$name-$frag.missing" | tr '\n' ';') 日志=[$(head -4 "$log" | tr '\n' '|')]"
+            fi
+        fi
+        if [ -z "$detail" ]; then
+            exp_ok=$((exp_ok + 1))
+            ok "errors/$name:$frag: EXPECT-C99 报错且诊断全文命中"
+        else
+            exp_bad=$((exp_bad + 1))
+            bad "errors/$name:$frag" "$detail"
+        fi
+    done <"$W/c99exp-$name.frags"
+done
+if [ "$exp_frags" -ne 3 ]; then
+    echo "c99-c6: EXPECT-C99 片段数应为 3，实际 $exp_frags，退出 2" >&2
+    exit 2
+fi
+
+# 普通 EXPECT 缺口动态记账（不挡闸门）：321 条普通 EXPECT 中，被 EXPECT-C99
+# 覆写的 4 条由上面核对；其余属 native 诊断文案口径，不在 C99 门禁逐条复核。
+gap_lines=0
+gap_files=0
+over_lines=0
+for src in "$ROOT"/tests/errors/*.c6; do
+    name=$(basename "$src" .c6)
+    sed -n 's,^// *EXPECT-C99 *\([A-Za-z0-9_]*\):.*$,\1,p' "$src" \
+        >"$W/expc99-frags-$name"
+    counts=$(awk -v tf="$W/expc99-frags-$name" '
+        BEGIN { while ((getline l < tf) > 0) c99[l] = 1 }
+        /^\/\/ *EXPECT / {
+            line = $0
+            sub(/^\/\/ *EXPECT */, "", line)
+            sub(/:.*/, "", line)
+            if (line in c99) ov++
+            else un++
+        }
+        END { printf "%d %d\n", ov + 0, un + 0 }
+    ' "$src")
+    ov=${counts%% *}
+    un=${counts##* }
+    over_lines=$((over_lines + ov))
+    gap_lines=$((gap_lines + un))
+    [ "$un" -gt 0 ] && gap_files=$((gap_files + 1))
+done
+
+total=$((pass + fail))
+elapsed=$(( $(date +%s) - start ))
+echo
+echo "c99-c6: tests 全语料 111 份：tests $top_ok/$top_bad 失败 · c6ext $ext_ok/$ext_bad · exit $exit_ok/$exit_bad · abi $abi_ok/$abi_bad · c99 $c99_ok/$c99_bad（陈旧 OUTPUT 14 记账 $c99_known_drift 条）· errors 正常 $err_ok/$err_bad"
+echo "c99-c6: EXPECT-C99 片段 $exp_ok/$exp_bad 失败：foreach:test_vla · slice:test_vla_source · module_import:test_unknown_member_call"
+echo "c99-c6: 普通 EXPECT 未覆盖账：$gap_lines 条/$gap_files 文件（普通 EXPECT 共 $((gap_lines + over_lines)) 条，其中 $over_lines 条被 EXPECT-C99 覆写；native 诊断文案口径不逐条复核，不伪绿）"
+echo "c99-c6: 通过 $total / 失败 $fail（耗时 ${elapsed}s）"
+[ "$fail" -eq 0 ] && [ "$pass" -gt 0 ]
