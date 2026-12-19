@@ -1,0 +1,540 @@
+/* stdwebpki：第九十五批（RSA / ECDSA / X.509 / WebPKI）的拼装示例。
+ *
+ * 五节正好是从底层验签到上层链校验的五层：
+ *   - rsa：1024 位 RSA 公钥验 PKCS#1 v1.5 与 PSS（SHA-256），篡改消息被拒；
+ *   - ecdsa：P-256 公钥 + DER 签名验 SHA-256 摘要，篡改摘要被拒；
+ *   - x509：同一组测试证书（R1 -> I1 -> L1）的 v3 解析与单级 verify_ws；
+ *   - webpki：R1 作锚校验 L1 -> I1 链，主机名与有效期负例给 reason slug；
+ *   - cv：TLS 1.3 CertificateVerify（RSA-PSS 0x0804）的 parsed/DER 入口与拒绝。
+ *
+ * 证书与签名夹具都是自包含的十六进制常量，不读外部文件、不联外网。
+ *
+ * 编译（import 只带来声明，模块正文要单独列出来）：
+ *     ./tcc/c6 -B tcc -I . -o build/stdwebpki examples/stdwebpki.c6 \
+ *         std/core/types.c6 std/encoding/rsa.c6 std/encoding/ecdsa.c6 \
+ *         std/encoding/x509.c6 std/encoding/webpki.c6 std/encoding/asn1.c6 \
+ *         std/encoding/punycode.c6 std/encoding/sha256.c6 std/encoding/sha512.c6 \
+ *         std/core/bits.c6 std/text/str.c6 std/text/utf8.c6
+ *     c6c 可直接用 -I . -I std 自动解析 import。
+ */
+#include <stdio.h>
+#include <string.h>
+
+import std.core.types;
+import std.encoding.rsa;
+import std.encoding.ecdsa;
+import std.encoding.x509;
+import std.encoding.webpki;
+
+static int checks = 0;
+static int nfail = 0;
+
+static void check(int cond, const char *what)
+{
+    checks++;
+    if (!cond) {
+        nfail++;
+        printf("   FAIL %s\n", what);
+    }
+}
+
+static int wp_nib(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static int wp_hex(u8 *out, int cap, const char *hx)
+{
+    int n = 0;
+    int i = 0;
+
+    if (out == 0 || hx == 0)
+        return -1;
+    while (hx[i] != 0) {
+        int hi = wp_nib((u8)hx[i]);
+        int lo = wp_nib((u8)hx[i + 1]);
+        if (hi < 0 || lo < 0 || n >= cap)
+            return -1;
+        out[n++] = (u8)((hi << 4) | lo);
+        i += 2;
+    }
+    return n;
+}
+
+static char[:] wp_s(const char *s)
+{
+    if (s == 0)
+        return (char[:]){ (char *)0, 0 };
+    return (char[:]){ (char *)s, (int)strlen(s) };
+}
+
+static int wp_slice_eq(char[:] s, const char *lit)
+{
+    int n = (int)strlen(lit);
+    int i = 0;
+
+    if (s.len != n || s.data == 0)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (s.data[i] != lit[i])
+            return 0;
+    return 1;
+}
+
+static int wp_rsa_init(RsaPub *pk, u8[:] n, u8[:] e)
+{
+    int rc = 0;
+
+    pk->init(n, e) catch e { rc = (int)e.id; goto done; };
+done:;
+    return rc;
+}
+
+static int wp_rsa_v15(RsaPub *pk, int hash, u8[:] msg, u8[:] sig)
+{
+    int rc = 0;
+
+    pk->verify_pkcs1_v15(hash, msg, sig) catch e { rc = (int)e.id; goto done; };
+done:;
+    return rc;
+}
+
+static int wp_rsa_pss(RsaPub *pk, int hash, int salt, u8[:] msg, u8[:] sig)
+{
+    int rc = 0;
+
+    pk->verify_pss(hash, salt, msg, sig) catch e { rc = (int)e.id; goto done; };
+done:;
+    return rc;
+}
+
+static int wp_ec_init(EcdsaPub *k, int curve, u8[:] pub)
+{
+    int rc = 0;
+
+    k->init(curve, pub) catch e { rc = (int)e.id; goto done; };
+done:;
+    return rc;
+}
+
+static int wp_ec_decode(EcdsaSig *s, int curve, u8[:] der)
+{
+    int rc = 0;
+
+    s->decode_der(curve, der) catch e { rc = (int)e.id; goto done; };
+done:;
+    return rc;
+}
+
+static int wp_ec_verify(EcdsaPub *k, EcdsaSig *s, u8[:] dig)
+{
+    int rc = 0;
+
+    k->verify(s, dig) catch e { rc = (int)e.id; goto done; };
+done:;
+    return rc;
+}
+
+static int wp_parse(X509ParsedCert *c, u8[:] der)
+{
+    int rc = 0;
+
+    c->parse(der) catch e { rc = (int)e.id; goto done; };
+done:;
+    return rc;
+}
+
+static int wp_xverify(X509ParsedCert *c, X509Spki *k, X509Work *w)
+{
+    int rc = 0;
+
+    c->verify_ws(k, w) catch e { rc = (int)e.id; goto done; };
+done:;
+    return rc;
+}
+
+static int wp_work_init(WebpkiWork *w)
+{
+    int rc = 0;
+
+    webpki_work_init(w) catch e { rc = (int)e.id; goto done; };
+done:;
+    return rc;
+}
+
+static int wp_chain(WebpkiCertList *ch, WebpkiCertList *an, char[:] host,
+                    i64 now, WebpkiWork *w, int *lvl)
+{
+    int rc = 0;
+
+    webpki_verify_chain(ch, an, host, now, w, lvl) catch e {
+        rc = (int)e.id;
+        goto done;
+    };
+done:;
+    return rc;
+}
+
+static int wp_cv(X509ParsedCert *leaf, u16 scheme, u8[:] sig, u8[:] msg,
+                 WebpkiWork *w)
+{
+    int rc = 0;
+
+    webpki_verify_cv(leaf, scheme, sig, msg, w) catch e {
+        rc = (int)e.id;
+        goto done;
+    };
+done:;
+    return rc;
+}
+
+static int wp_cv_der(u8[:] leaf_der, u16 scheme, u8[:] sig, u8[:] msg,
+                     WebpkiWork *w)
+{
+    int rc = 0;
+
+    webpki_verify_cv_der(leaf_der, scheme, sig, msg, w) catch e {
+        rc = (int)e.id;
+        goto done;
+    };
+done:;
+    return rc;
+}
+
+static const char wp_r1_hex[] =
+    "308203573082023fa00302010202140d114a7db887c53c19849270628ae694dd"
+    "fa1387300d06092a864886f70d01010b05003033310b30090603550406130255"
+    "53310f300d060355040a0c06444e204f72673113301106035504030c0a444e20"
+    "526f6f74204341301e170d3230303130313030303030305a170d343030313031"
+    "3030303030305a3033310b3009060355040613025553310f300d060355040a0c"
+    "06444e204f72673113301106035504030c0a444e20526f6f7420434130820122"
+    "300d06092a864886f70d01010105000382010f003082010a0282010100c13978"
+    "e1591645e3c7c60356872b6b70ce21db1cb38ca5f69345854f1510b4e6421c63"
+    "7f47548827cf1638e393cf161ef1bf3e6a14772e731e5a2d41be87a3cecad353"
+    "e81dfe8ca5f08459a74321a94ef44d1ddfce2ec306f376af5c209b935a73f4cb"
+    "65bec5b871f36a2dbdd1bd8612cc63c8dcd78a1a6e9d704dc359ea0cbc6a7de9"
+    "6ac3e92ff28742868ec8c06794a0190e0de3ef9a0c9b7c05104a243135f32bd4"
+    "533c44b341b0f62dbf71e8957c6511a9486c159623e32609ba65ed732632dec9"
+    "b661336dff7384c26c5cd0e8aa3002b20b57707e3d90e757fb38b79f405d7792"
+    "22240ac5135e0868ff6e72d66ac0d7a1c8e02e2cedb196cb757e183ad1020301"
+    "0001a3633061300f0603551d130101ff040530030101ff300e0603551d0f0101"
+    "ff040403020106301d0603551d0e0416041420a46fae83d58365c24318ada05c"
+    "ea04f6e0251b301f0603551d2304183016801420a46fae83d58365c24318ada0"
+    "5cea04f6e0251b300d06092a864886f70d01010b050003820101007b5db28264"
+    "b1d2a5164989997cda49c96c047f26077c77442f7a95087061b77473e0542a7d"
+    "b25d10da2dc7a28cb459932b76b82687e09af147dfb8dcc953cff80cd01ac317"
+    "dfaf9603f2517fd31b3b3c49da013894a0edfc4f2a3ff38bafa10367dc4b5297"
+    "0aeeacf92ba2811442527ba6b2de98aa5523b0520b06d15833d4ee7cf50d0c15"
+    "8fcf511edf86c0483fe95a56515ae67097ae704832060cdb46228edcd68ef8c8"
+    "71a9f5f0c7ae1bac670806319da04b3696aef5cf1a29d6964acb5f9288e303e3"
+    "02f624dd3782792df6b8c8641ee2a31cc9a1d06dee2444b3340f66d66b013283"
+    "380ea3243744838603ecf33142ce0d55dd1d93d7306cba30774602";
+static const char wp_i1_hex[] =
+    "3082036130820249a00302010202142ff66902d396e3abfdbee66c43009c1d07"
+    "04faa9300d06092a864886f70d01010b05003033310b30090603550406130255"
+    "53310f300d060355040a0c06444e204f72673113301106035504030c0a444e20"
+    "526f6f74204341301e170d3230303130313030303030305a170d343030313031"
+    "3030303030305a303a310b30090603550406130255533110300e060355040a0c"
+    "07575020546573743119301706035504030c1052534120496e7465726d656469"
+    "61746530820122300d06092a864886f70d01010105000382010f003082010a02"
+    "8201010085d7d57cbe5dcdd3aed667fce5ab1cc6c158e46bad889724e8c2c77a"
+    "674a672101ebeb2b81032f8140059a97ed7d1a06e91cf365f2ee434e824b5669"
+    "ef61f2068eb2742eb5e8b1a2788f7a34db7ebd22d3c4db1df40c836245f855c3"
+    "72b1787ff6ef7765c108ce942546e7fcdbbdfb1126663e5fb01601013659161b"
+    "10cdb1389f059c287ee768936b874121e8573f717718a051949dc973ac2f9ac8"
+    "11bbf3397bebbadde93fb55b9d4a32b40a0ecffe73cfbe4da61f27416beed970"
+    "f0cf811ede4f00cf8531f0da305b1ba9439ac3c6b19a85adac8ea469b4500903"
+    "f67a6139b0de9078374e0655d4812512740e0620a4d094133ba8303ec81333df"
+    "24a0613b0203010001a366306430120603551d130101ff040830060101ff0201"
+    "00300e0603551d0f0101ff040403020204301d0603551d0e04160414dafcf885"
+    "7ee3b668b341007d566ae03fbd28d24e301f0603551d2304183016801420a46f"
+    "ae83d58365c24318ada05cea04f6e0251b300d06092a864886f70d01010b0500"
+    "038201010056d7e8e9566fb0d4fb29bde887802664e1e5adb4886c4a694f4aed"
+    "51dceebfa76fa8d87497d41c79af494cfd05b703817fb2b9ed7d4ef07b5bf2cc"
+    "638f73b851b33befa15047ce06eeab5bb6b698d14f884f5bf62efd9af69a5ab9"
+    "41709937a38585a647965c8ff4612ac49a3325e808a6958219edd8c618318340"
+    "bdc6cfcb7192aa64c7f82b54c41ffbb6a57f1121c723c1782ca9889ac779efe2"
+    "b8aae8dc0004bc7d985a80a66ca6c7ec0d2939ef6dbacd3f0566cad06fac6799"
+    "b101981fdfb935052a386ffefefe5e1880afc033b85a6d7555d896bd69f26033"
+    "b4a9d11d9eba3c3b44ffaa14142951bcae1d900cc5811b7c068b9b9827e70df4"
+    "c578efadc5";
+static const char wp_l1_hex[] =
+    "308203a130820289a00302010202143fa62eb8cc66e45794f38573eca94fb636"
+    "7835a4300d06092a864886f70d01010b0500303a310b30090603550406130255"
+    "533110300e060355040a0c07575020546573743119301706035504030c105253"
+    "4120496e7465726d656469617465301e170d3230303130313030303030305a17"
+    "0d3430303130313030303030305a301a3118301606035504030c0f7273612e77"
+    "6562706b692e7465737430820122300d06092a864886f70d0101010500038201"
+    "0f003082010a0282010100b50b51ad7de8c3ddf47a00eef591bfc741ff84dbba"
+    "4046ec6d277dd74f8ad832d85a188200a35bb463a6d9b92adc8a9a886211f555"
+    "0a12d8b289a4c43bb81b56ebd773fb1d26e4003a7e72c0780afa54329a264020"
+    "7c3397409c870c76c50dd32664efa454635f2eb9e3e0b30cfddc22435a27a0db"
+    "5facfb4e22e13a05c64205b4da8e990b05f26a5818bc3c79809d7491a7162573"
+    "c92b98a1c4d8de28538702a944a605dcb793a8b260cb208b59734f5cb34e0e48"
+    "9b8f9c85a54ba388f4776d4067ce76d5a57df6e418c8897c3655b88800c9a4f9"
+    "88cca87007bfb6b02e13399a7609411aa0452cf629180e42a377a019cbcd7d9f"
+    "9228ea8b0fed946aaebd910203010001a381be3081bb300c0603551d130101ff"
+    "04023000300e0603551d0f0101ff0404030205a030160603551d250101ff040c"
+    "300a06082b0601050507030130430603551d11043c303a820f7273612e776562"
+    "706b692e74657374820f616c742e776562706b692e746573748704c000020a87"
+    "1020010db8000000000000000000000001301d0603551d0e0416041401657ddf"
+    "2141b290c6c2c851407d1b9f3ad0443c301f0603551d23041830168014dafcf8"
+    "857ee3b668b341007d566ae03fbd28d24e300d06092a864886f70d01010b0500"
+    "03820101005bc7147a835d63bd44b5da51a3c37e3d44b4d200c88b83273dad66"
+    "8b9cceea295eb72469bb6c4b66655deeea496e6bda7a59a994ec3193570e56de"
+    "aab5f86f620d9baa2b571c87eaed124ab2864feea8550d268db162d28f40be69"
+    "ebdf4bea34a1886ae58752922a60dd558b3d3be6494a5045376618cbc9dcbda5"
+    "1238ad659b891b4347fa76ce3b8c374af08f1efa9a9e744891f05c1e6974d626"
+    "2659175def109092fcb8db0f051550ebf851118064b098f4fa423604acefee87"
+    "9226d636b4199e452ae60938337ef2c5c9c6bc56fa5082abebd340f3e664b071"
+    "cf5de7445c13487af3c6d656c9d00b896b7b5ef74233a3e4eff28604b177075b"
+    "33eeec144e";
+static const char wp_rsa_n_hex[] =
+    "00d3f3dbf908ea4cabc10c3d69392eead12deee7e163fd0a9e726f5d62d5037a"
+    "a1704a897ed7022353dcc74056f1bab3fb39546ca8ac1f81a24c1ef32c62041b"
+    "5fb03d42b45e381a979facbbe49603fb0f0ae71862745d71fb13d5a9d3d72d02"
+    "15c3a38bf7f2699478f8b6a7b5dd35482ac7f82486f86f310a0b10fd3285852c"
+    "5d";
+static const char wp_rsa_e_hex[] = "010001";
+static const char wp_rsa_sig_v15_hex[] =
+    "6af9ecd4d515a63b252dfa3125d5c3c260a3f3e58fd0e9fd9df276309416f4dc"
+    "25d2cd5d594261efdb4485b4cf3b1c26c6f262694424a85704e16a422fd16c32"
+    "3030237c5ac3e364e7dd1de7d32627f843fe677785319f50fd8e100ffd9175ee"
+    "9d6ca1a4d7512a9053594c28b3418a5df7c983a43831a895618ac651c3b30f1f";
+static const char wp_rsa_sig_pss_hex[] =
+    "cc91960af723ac6b47cda7b201636970b3ff95ac1462c44d2cb369ae7f910500"
+    "6b2929c8935788e3aa0317993217aefc093d55ad07843ee635043f14f36d9aff"
+    "47c4827abdf98a0c9420fc137550402033882f4c75e4321eb12a9e76527f7817"
+    "109b8017b8a7db9eeb5d31b1a926fff5972e87d0c5fec03beef9d3f6b3ba32d9";
+static const char wp_ec_pub_hex[] =
+    "04a92843e67e06d6a9f9f2ec9d5f9cbd7413ed8254a8c509e05011d994ebeef0"
+    "73aeb5d1f7e5fd234f21a278e14f47cc504b734d743347e7ce7207375097d76d"
+    "a1";
+static const char wp_ec_dig_hex[] =
+    "26287332c4c00512bf0aaff99c6f0f4f2dd6cb070949073f33225cb9722a38e4";
+static const char wp_ec_der_hex[] =
+    "304502200a602847dd49bdcc420d20ebacaa3d5c27d96dbbeee320a04c590bae"
+    "cf40c8a3022100b3edf5c9b85614b7ec7a4c0c55513996f457665194cc770936"
+    "242c6c3d078c47";
+static const char wp_cv_sig_hex[] =
+    "601c8b8edf96fa0ba64c6858fa58302c7ce616652a489415a90b4914c2a99d61"
+    "7712440bb53a5ebc908e7a11abc32e37ac2d2caef6d167e5ad2b69baaf43dfc1"
+    "c2b91c93c97704826f7832e506fb9e323f214f8afd7943364d4676213363d481"
+    "86a930cfd74129ab58732970d28d52d6f399dac9336aa1119da0060d2d7cc951"
+    "2d43ca626c45b83ae23bda447e21a23dae65129a5543dccabc609883bc93eb4a"
+    "2d8266083aa8e606eebb728343d6a34f3a15cd77406f3c1cb8521bedbf33e24f"
+    "d040d2fe150da73667e362e5dcbb9672ff1894783a48d0822a881c5a8338354b"
+    "d3d2af9611d03ee556da3546497e1f44db62d7e1a3ecb369bdd830815d663582";
+
+/* 1. RSA：PKCS#1 v1.5 与 PSS（SHA-256） */
+static void sec_rsa(void)
+{
+    u8 n_b[520] = { 0 };
+    u8 e_b[8] = { 0 };
+    u8 v_b[520] = { 0 };
+    u8 p_b[520] = { 0 };
+    int n_n = 0;
+    int e_n = 0;
+    int v_n = 0;
+    int p_n = 0;
+    char m_ok_s[] = "rsa-std-verify-v1";
+    char m_bad_s[] = "rsa-std-verify-v2";
+    u8[:] m_ok = (u8[:]){ (u8 *)0, 0 };
+    u8[:] m_bad = (u8[:]){ (u8 *)0, 0 };
+    RsaPub pk = { 0 };
+    int rc = 0;
+
+    printf("== rsa（PKCS#1 v1.5 / PSS 公钥验签）\n");
+    n_n = wp_hex(n_b, 520, wp_rsa_n_hex);
+    e_n = wp_hex(e_b, 8, wp_rsa_e_hex);
+    v_n = wp_hex(v_b, 520, wp_rsa_sig_v15_hex);
+    p_n = wp_hex(p_b, 520, wp_rsa_sig_pss_hex);
+    m_ok = (u8[:]){ (u8 *)m_ok_s, (int)sizeof m_ok_s - 1 };
+    m_bad = (u8[:]){ (u8 *)m_bad_s, (int)sizeof m_bad_s - 1 };
+    check(n_n == 129 && e_n == 3 && v_n == 128 && p_n == 128,
+          "1024 位公钥与 PKCS#1/PSS 签名夹具长度");
+    rc = wp_rsa_init(&pk, (u8[:]){ n_b, n_n }, (u8[:]){ e_b, e_n });
+    check(rc == 0, "RsaPub.init 成功");
+    rc = wp_rsa_v15(&pk, RSA_HASH_SHA256, m_ok, (u8[:]){ v_b, v_n });
+    check(rc == 0, "PKCS#1 v1.5 SHA-256 正例验签");
+    rc = wp_rsa_pss(&pk, RSA_HASH_SHA256, 32, m_ok, (u8[:]){ p_b, p_n });
+    check(rc == 0, "PSS SHA-256 salt=32 正例验签");
+    rc = wp_rsa_v15(&pk, RSA_HASH_SHA256, m_bad, (u8[:]){ v_b, v_n });
+    check(rc == std.encoding.rsa.DIGEST, "PKCS#1 篡改消息应得 DIGEST");
+    rc = wp_rsa_pss(&pk, RSA_HASH_SHA256, 32, m_bad, (u8[:]){ p_b, p_n });
+    check(rc == std.encoding.rsa.DIGEST, "PSS 篡改消息应得 DIGEST");
+    check(rsa_hash_len(RSA_HASH_SHA256) == 32 && rsa_hash_len(99) == 0,
+          "rsa_hash_len 已知/未知哈希");
+}
+
+/* 2. ECDSA：P-256 公钥 + DER 签名 + 摘要 */
+static void sec_ecdsa(void)
+{
+    u8 pub_b[100] = { 0 };
+    u8 dig_b[64] = { 0 };
+    u8 der_b[160] = { 0 };
+    u8 bad_b[64] = { 0 };
+    int pub_n = 0;
+    int dig_n = 0;
+    int der_n = 0;
+    EcdsaPub pk = { 0 };
+    EcdsaSig sig = { 0 };
+    int rc = 0;
+
+    printf("== ecdsa（P-256 公钥验签）\n");
+    pub_n = wp_hex(pub_b, 100, wp_ec_pub_hex);
+    dig_n = wp_hex(dig_b, 64, wp_ec_dig_hex);
+    der_n = wp_hex(der_b, 160, wp_ec_der_hex);
+    check(pub_n == 65 && dig_n == 32 && der_n == 71,
+          "P-256 公钥/摘要/DER 签名夹具长度");
+    rc = wp_ec_init(&pk, ECDSA_P256, (u8[:]){ pub_b, pub_n });
+    check(rc == 0, "EcdsaPub.init 成功");
+    rc = wp_ec_decode(&sig, ECDSA_P256, (u8[:]){ der_b, der_n });
+    check(rc == 0, "EcdsaSig.decode_der 成功");
+    rc = wp_ec_verify(&pk, &sig, (u8[:]){ dig_b, dig_n });
+    check(rc == 0, "P-256/SHA-256 正例验签");
+    memcpy(bad_b, dig_b, (size_t)dig_n);
+    bad_b[0] = (u8)(bad_b[0] ^ 1);
+    rc = wp_ec_verify(&pk, &sig, (u8[:]){ bad_b, dig_n });
+    check(rc == std.encoding.ecdsa.MISMATCH, "篡改摘要应得 MISMATCH");
+}
+
+/* 3. X.509：解析 + 单级 verify_ws（R1 -> I1 -> L1） */
+static void sec_x509(u8[:] r1_der, u8[:] i1_der, u8[:] l1_der)
+{
+    X509ParsedCert r1 = { 0 };
+    X509ParsedCert i1 = { 0 };
+    X509ParsedCert l1 = { 0 };
+    X509Work xw = { 0 };
+    int pr = 0;
+    int pi = 0;
+    int pl = 0;
+
+    printf("== x509（X.509 v3 解析 + 单级验签）\n");
+    pr = wp_parse(&r1, r1_der);
+    pi = wp_parse(&i1, i1_der);
+    pl = wp_parse(&l1, l1_der);
+    check(pr == 0 && pi == 0 && pl == 0, "R1/I1/L1 三张证书解析成功");
+    check(r1.version == 3 && i1.version == 3 && l1.version == 3,
+          "三张证书都是 v3");
+    check(l1.issuer_matches(&i1) == 1 && i1.issuer_matches(&r1) == 1
+          && r1.issuer_matches(&r1) == 1, "issuer_matches 链关系");
+    check(x509_dn_equal(l1.issuer, i1.subject) == 1
+          && x509_dn_equal(l1.issuer, r1.subject) == 0,
+          "x509_dn_equal 正例/非签发者负例");
+    check(l1.valid_at(1577836800LL) == 1
+          && l1.valid_at(2208988800LL) == 1
+          && l1.valid_at(1577836799LL) == 0
+          && l1.valid_at(2208988801LL) == 0,
+          "valid_at 闭区间两端与区间外 1 秒");
+    check(wp_xverify(&l1, &i1.spki, &xw) == 0, "L1 用 I1.spki verify_ws");
+    check(wp_xverify(&i1, &r1.spki, &xw) == 0, "I1 用 R1.spki verify_ws");
+    check(wp_xverify(&r1, &r1.spki, &xw) == 0, "R1 自签 verify_ws");
+}
+
+/* 4. WebPKI：离线链校验与原因 slug */
+static void sec_webpki(u8[:] r1_der, u8[:] i1_der, u8[:] l1_der,
+                       WebpkiWork *w)
+{
+    u8[:] chain_items[8] = { { (u8 *)0, 0 } };
+    u8[:] anchor_items[256] = { { (u8 *)0, 0 } };
+    WebpkiCertList chain = { chain_items, 0 };
+    WebpkiCertList anchors = { anchor_items, 0 };
+    int lvl = -1;
+    int rc = 0;
+
+    printf("== webpki（离线 WebPKI 链校验）\n");
+    chain_items[0] = l1_der;
+    chain_items[1] = i1_der;
+    chain.items = chain_items;
+    chain.count = 2;
+    anchor_items[0] = r1_der;
+    anchors.items = anchor_items;
+    anchors.count = 1;
+    rc = wp_chain(&chain, &anchors, wp_s("rsa.webpki.test"),
+                  1798732800000LL, w, &lvl);
+    check(rc == 0 && lvl == -1, "R1 锚 + L1->I1 链正例");
+    rc = wp_chain(&chain, &anchors, wp_s("bad.example"),
+                  1798732800000LL, w, &lvl);
+    check(rc != 0 && wp_slice_eq(webpki_reason_text(rc), "host"),
+          "主机名不匹配应得 host");
+    rc = wp_chain(&chain, &anchors, wp_s("rsa.webpki.test"),
+                  1577836799999LL, w, &lvl);
+    check(rc != 0 && wp_slice_eq(webpki_reason_text(rc), "not_yet_valid"),
+          "早于 notBefore 1ms 应得 not_yet_valid");
+}
+
+/* 5. WebPKI：TLS 1.3 CertificateVerify */
+static void sec_cv(u8[:] l1_der, WebpkiWork *w)
+{
+    X509ParsedCert leaf = { 0 };
+    u8 sig_b[520] = { 0 };
+    u8 bad_b[520] = { 0 };
+    int sig_n = 0;
+    u8 msg[130] = { 0 };
+    const char *ctx = "TLS 1.3, server CertificateVerify";
+    int pr = 0;
+    int rc = 0;
+    int i = 0;
+
+    printf("== webpki（TLS 1.3 CertificateVerify）\n");
+    pr = wp_parse(&leaf, l1_der);
+    sig_n = wp_hex(sig_b, 520, wp_cv_sig_hex);
+    check(pr == 0 && sig_n == 256, "L1 解析与 CV 签名夹具长度");
+    for (i = 0; i < 64; i++)
+        msg[i] = 0x20;
+    for (i = 0; i < 33; i++)
+        msg[64 + i] = (u8)ctx[i];
+    msg[97] = 0;
+    for (i = 0; i < 32; i++)
+        msg[98 + i] = (u8)i;
+    rc = wp_cv(&leaf, WEBPKI_CV_RSA_PSS_SHA256, (u8[:]){ sig_b, sig_n },
+               (u8[:]){ msg, 130 }, w);
+    check(rc == 0, "parsed 叶 + 0x0804 RSA-PSS SHA-256 正例");
+    rc = wp_cv_der(l1_der, WEBPKI_CV_RSA_PSS_SHA256,
+                   (u8[:]){ sig_b, sig_n }, (u8[:]){ msg, 130 }, w);
+    check(rc == 0, "DER 入口 + 0x0804 正例");
+    rc = wp_cv(&leaf, WEBPKI_CV_ECDSA_P256_SHA256, (u8[:]){ sig_b, sig_n },
+               (u8[:]){ msg, 130 }, w);
+    check(rc != 0 && wp_slice_eq(webpki_reason_text(rc), "cv_spki"),
+          "RSA 叶配 ECDSA scheme 应得 cv_spki");
+    memcpy(bad_b, sig_b, (size_t)sig_n);
+    bad_b[sig_n - 1] = (u8)(bad_b[sig_n - 1] ^ 1);
+    rc = wp_cv(&leaf, WEBPKI_CV_RSA_PSS_SHA256, (u8[:]){ bad_b, sig_n },
+               (u8[:]){ msg, 130 }, w);
+    check(rc != 0 && wp_slice_eq(webpki_reason_text(rc), "cv_sig"),
+          "篡改 CV 签名应得 cv_sig");
+}
+
+int main(void)
+{
+    u8 r1_b[4096] = { 0 };
+    u8 i1_b[4096] = { 0 };
+    u8 l1_b[4096] = { 0 };
+    int r1_n = 0;
+    int i1_n = 0;
+    int l1_n = 0;
+    WebpkiWork w = { 0 };
+
+    r1_n = wp_hex(r1_b, 4096, wp_r1_hex);
+    i1_n = wp_hex(i1_b, 4096, wp_i1_hex);
+    l1_n = wp_hex(l1_b, 4096, wp_l1_hex);
+    check(r1_n == 859 && i1_n == 869 && l1_n == 933,
+          "R1/I1/L1 测试证书 DER 长度");
+    sec_rsa();
+    sec_ecdsa();
+    sec_x509((u8[:]){ r1_b, r1_n }, (u8[:]){ i1_b, i1_n },
+             (u8[:]){ l1_b, l1_n });
+    check(wp_work_init(&w) == 0, "webpki_work_init 初始化工作区");
+    sec_webpki((u8[:]){ r1_b, r1_n }, (u8[:]){ i1_b, i1_n },
+               (u8[:]){ l1_b, l1_n }, &w);
+    sec_cv((u8[:]){ l1_b, l1_n }, &w);
+    printf("stdwebpki: %d check(s), %d failure(s)\n", checks, nfail);
+    return nfail ? 1 : 0;
+}

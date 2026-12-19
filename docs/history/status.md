@@ -3116,3 +3116,24 @@ text 52 / container 33 / os 32 / async 13 / analysis 3）。
 （QUIC 侧的 HPACK 用法），两者同名不同模块，符号不会撞（方法按接收者取名）。
 `docs/stdlib-coverage.md` 的「不做」清单同步改写：QUIC/HTTP3
 与 TLS 1.3 完整握手两条标为**已做**，剩下的缺口只剩「必须引入外部数据（词典）」一类。
+
+### 11.110 标准库第九十五批（RSA / ECDSA / X.509 / WebPKI）
+
+| 模块 | 内容 | test 块 | 方法入口 |
+|---|---|---:|---|
+| `std/encoding/rsa.c6` | RSA 公钥验签：PKCS#1 v1.5 与 RSASSA-PSS（SHA-256/384/512），模长 ≤4096 位、零分配 | 6 | `RsaPub.init/verify_pkcs1_v15/verify_pss/verify_pkcs1_v15_ws/verify_pss_ws`；`rsa_hash_len`；`RsaWork` |
+| `std/encoding/ecdsa.c6` | ECDSA 验签（P-256/P-384，压缩/未压缩点，DER/原始 r,s，零分配） | 9 | `EcdsaPub.init/init_xy/verify`；`EcdsaSig.decode_der/decode_rs/*_ws`；`EcdsaWork` |
+| `std/encoding/x509.c6` | X.509 v3 DER 解析与单级验签（RSA PKCS#1 v1.5/PSS + ECDSA；不做 PEM/链/CRL/OCSP） | 5 | `X509ParsedCert.parse/verify/verify_ws/verify_issuer/verify_issuer_ws/issuer_matches/valid_at`；`x509_dn_equal`；`X509Work` |
+| `std/encoding/webpki.c6` | 离线 WebPKI 链校验（锚/SAN/主机名/有效期/EKU/KU/BC/路径长度/NameConstraints）与 TLS 1.3 CertificateVerify | 5 | `webpki_work_init`；`webpki_verify_chain`；`webpki_verify_cv`/`webpki_verify_cv_der`；`webpki_reason_text`；`webpki_dn_equal` |
+
+集成示例 `examples/stdwebpki.c6`（用例 `std-webpki`）30 条检查：RSA PKCS#1/PSS、
+ECDSA P-256、X.509 v3 解析与单级验签、WebPKI 离线链（成功/坏主机名/过早时间）、
+TLS 1.3 CertificateVerify（parsed/DER 入口、scheme 不匹配、篡改签名）。`tests/regression.sh`
+的 `stdtest)` 分支补齐四个模块的 `deps` 行，示例用例同时加入 `C6_STD_TARGETS` /
+`C6_TEST_ALL`。错误码用模块内 `enum Error`（不写 `errbase.def`）。
+
+`std/` 现在 **405** 个 `.c6` 文件（core 53 / data 86 / encoding 59 / net 70 /
+text 52 / container 33 / os 32 / async 13 / analysis 7）；四个模块的 test 块逐个跑过
+（6/9/5/5 条，0 failure）。与旧 `std.data.x509` 区分：新 `std.encoding.x509` 是验签专用
+解析，`std.data.x509` 的 `X509Cert` 字段读取仍未删除；`quictls` 仍走旧模块，新
+`std.encoding.webpki` 提供离线证书链与 CertificateVerify，不替代 TLS 握手记录层。

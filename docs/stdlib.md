@@ -16,7 +16,7 @@
 | `std/text/` | 文本：字符串视图与缓冲、格式化、UTF-8、ASCII、浮点、表格与自然排序 |
 | `std/container/` | 容器与算法：向量、跨度、映射、集合、双端队列、优先队列、区间、排序、图、LRU、前缀树 |
 | `std/os/` | 操作系统：流、文件系统与目录树、路径、环境变量、时间、命令行参数、子进程、临时文件、文件锁、内存映射 |
-| `std/encoding/` | 编解码与压缩：Base64/Base85/十六进制/百分号、MD5/SHA-1/SHA-256/SHA-512、HKDF/PBKDF2、AES/ChaCha20/Poly1305、安全随机、DEFLATE/zlib/gzip/tar、位流、UUID、LZ4/RLE、hexdump、DER/ASN.1、HOTP/TOTP、GIF 的 LZW |
+| `std/encoding/` | 编解码与压缩：Base64/Base85/十六进制/百分号、MD5/SHA-1/SHA-256/SHA-512、HKDF/PBKDF2、AES/ChaCha20/Poly1305、安全随机、DEFLATE/zlib/gzip/tar、位流、UUID、LZ4/RLE、hexdump、DER/ASN.1、HOTP/TOTP、GIF 的 LZW、RSA/ECDSA/X.509/WebPKI 验签 |
 | `std/data/` | 数据格式与媒体：JSON、CSV、INI、TOML、XML、查询串/表单、Bencode、MessagePack、CBOR、PEM、WAV、PNG、ELF、ZIP、BMP/TGA/QOI/PNM 图像 |
 | `std/net/` | 网络与 Web：TCP/UDP 套接字、本地套接字、DNS 报文与查询、HTTP 客户端与服务端骨架、路由、静态资源、会话、WebSocket 帧、IP/CIDR、URL、MIME |
 
@@ -129,7 +129,7 @@
 | `std/os/lock.c6` | `std.os.lock` | 文件建议锁（`fcntl` 记录锁）：`lock_open` 工厂 + `FileLock` 的 `ok`/`fd`/`acquire(exclusive, wait_ms)`/`try_acquire`/`release`/`is_held`/`close_file`；`wait_ms < 0` 阻塞、`0` 只试一次、`>0` 按 5ms 重试到超时，返回 1/0/-1；整文件锁，按进程合并（测互斥要开子进程） |
 | `std/os/mmap.c6` | `std.os.mmap` | 文件/匿名映射（`mmap(2)`）：`map_file(path, writable)`（可写用 `O_RDWR`+`MAP_SHARED`，否则 `O_RDONLY`+`MAP_PRIVATE`，空文件是坏映射）/`map_anon(len)`（清零）、`Map` 的 `ok`/`data`/`size`/`can_write`/`is_anon`/`fd`/`sync`/`read_at`/`write_at`/`unmap`；`read_at`/`write_at` 做边界检查，`unmap` 可重复 |
 
-**`std/encoding/`**（编解码与压缩：Base64/十六进制/百分号、MD5/SHA-1/SHA-256/SHA-512、HKDF/PBKDF2、AES/ChaCha20/Poly1305、安全随机、DEFLATE/zlib/gzip/tar、位流、UUID）
+**`std/encoding/`**（编解码与压缩：Base64/十六进制/百分号、MD5/SHA-1/SHA-256/SHA-512、HKDF/PBKDF2、AES/ChaCha20/Poly1305、安全随机、DEFLATE/zlib/gzip/tar、位流、UUID、RSA/ECDSA/X.509/WebPKI 验签）
 
 | 文件 | 模块 | 内容 |
 | --- | --- | --- |
@@ -173,6 +173,10 @@
 | `std/encoding/lzw.c6` | `std.encoding.lzw` | GIF 变体的 LZW（零分配）：`lzw_gif_decode(src, n, out, cap, min_code)`（LSB 先、clear/eoi、码宽 2..12 位、码值越界/截断/放不下返回 -1）与 `lzw_gif_encode`（贪心最长匹配 + 线性扫字典，字典满时发 clear）；不处理 TIFF/Unix compress 的 MSB 变体 |
 | `std/encoding/snappy.c6` | `std.encoding.snappy` | Snappy 块格式（零分配）：`snappy_decode` 认全部四种元素（字面量、三种复制，含重叠复制），严格校验长度前缀/越界/截断；`snappy_encode` 用调用方给的 16 KB 哈希表做贪心匹配（传 0 则退化成整块字面量，仍是合法流）——一次匹配最长 64 字节，够快不追求最好；`snappy_max_encoded` 给 `32 + n + n/6` 上界；不做 framed 分帧与 CRC-32C |
 | `std/encoding/hpack.c6` | `std.encoding.hpack` | HPACK 头压缩（RFC 7541，零分配）：`hpack_init`（动态表区 + arena 都由调用方给）工厂 + `Hpack` 的 `err`/`why`/`size`/`count`/`max`/`set_max`，整数 `hpack_int_put`/`hpack_int_get`（1..8 位前缀），字符串 `hpack_str_put` 与 Huffman `hpack_huff_len`/`hpack_huff_encode`/`hpack_huff_decode`（MSB-first、末尾补 1、拒绝 EOS），表 `hpack_static`/`hpack_index`/`hpack_field_size`，整块 `hpack_put_block`/`hpack_decode_block`；编码策略 `HPACK_AUTO`/`HPACK_NO_INDEX`/`HPACK_NEVER`，编码端**不**往动态表里插（解码端按对端的增量索引插），`authorization`/`cookie`/`set-cookie`/`proxy-authorization` 强制 never-indexed，头名自动转小写 |
+| `std/encoding/rsa.c6` | `std.encoding.rsa` | RSA 公钥验签（PKCS#1 v1.5 / RSASSA-PSS，SHA-256/384/512，零分配）：`RsaPub` 的 `init(n,e)`/`verify_pkcs1_v15(hash,msg,sig)`/`verify_pkcs1_v15_ws(&work,...)`/`verify_pss(hash,salt,msg,sig)`/`verify_pss_ws(&work,...)`、`RsaWork` 复用工作区、`rsa_hash_len(hash)`（SHA-256/384/512 为 32/48/64，未知 0）、`RsaHash`、`Error`；模长 ≤4096 位，只验签不签名 |
+| `std/encoding/ecdsa.c6` | `std.encoding.ecdsa` | ECDSA 公钥验签（P-256/P-384，零分配）：`EcdsaPub` 的 `init(curve,point)`（压缩/未压缩点）/`init_xy`/`verify(&sig,dig)`、`EcdsaSig` 的 `decode_der(curve,der)`/`decode_rs(curve,r,s)`、`EcdsaWork` 复用工作区、`EcdsaCurve`（`ECDSA_P256`/`ECDSA_P384`）、`Error`；只验签，不做签名/ECDH |
+| `std/encoding/x509.c6` | `std.encoding.x509` | X.509 v3 DER 解析与单级验签（零分配，区别于 `std.data.x509` 的证书字段读取）：`X509ParsedCert` 的 `parse(der)`/`verify_ws(&issuer.spki,&work)`/`verify`/`verify_issuer(_ws)`/`issuer_matches(&issuer)`/`valid_at(sec)`、`x509_dn_equal(a,b)`；`X509SigAlg`/`X509Spki`/`X509GeneralName`/`X509NcSubtree`/`X509ParsedCert`/`X509Work`、`Error`；支持 RSA PKCS#1 v1.5/PSS 与 ECDSA，不做 PEM/链/CRL/OCSP |
+| `std/encoding/webpki.c6` | `std.encoding.webpki` | 离线 WebPKI 证书链校验与 TLS 1.3 CertificateVerify（零分配）：`webpki_work_init(&w)`、`WebpkiWork`、`WebpkiCertList`、`webpki_verify_chain(&chain,&anchors,host,now_ms,&w,&fail_level)`（信任锚、SAN 主机名/IP、有效期、EKU/KU、BasicConstraints/路径长度、NameConstraints、弱算法/关键扩展、环与深度上限）、`webpki_verify_cv`/`webpki_verify_cv_der`（`CvScheme`：`WEBPKI_CV_RSA_PSS_SHA256/384/512` 为 0x0804/0x0805/0x0806、`WEBPKI_CV_ECDSA_P256_SHA256` 0x0403、`WEBPKI_CV_ECDSA_P384_SHA384` 0x0503）、`webpki_reason_text(detail)`、`webpki_dn_equal`、`Error`；不做 CRL/OCSP/CT/证书库 |
 
 **`std/data/`**（数据格式与媒体：JSON、CSV、INI、TOML、XML、Bencode、MessagePack、CBOR、PEM、WAV/PNG/ELF/ZIP、X.509 证书与 JWT，以及 BMP/TGA/QOI/PNM/GIF/TIFF/ICO 图像解码、Snappy 压缩）
 
@@ -547,6 +551,7 @@
 | `examples/stdutil.c6` | （无模块） | 第九十一批（网段/字节序/排序键/断词）的拼装示例（`cmake --build build --target std-util`）：四个模块各一节，最后串成「主机清单 → 归组 → 排序 → 折行」（45 条检查） |
 | `examples/stdh2.c6` | （无模块） | 第九十二批（HTTP/2）的拼装示例（`cmake --build build --target std-h2`）：HPACK / 帧层各一节，`fork` 起 h2c 服务端让 h2c 客户端在同一条连接上打三条流，最后验 HTTP/1 报文被 preface 拒绝（49 条检查） |
 | `examples/stdquic.c6` | （无模块） | 第九十四批（QUIC 与 HTTP/3）的拼装示例（`ctest --test-dir build -R '^std-quic$'`）：变长整数与帧、流与流控、一条 1-RTT 连接、一次 HTTP/3 GET、按 CID 分流共五节（72 条检查） |
+| `examples/stdwebpki.c6` | （无模块） | 第九十五批（RSA / ECDSA / X.509 / WebPKI）的拼装示例（`ctest --test-dir build -R '^std-webpki$'`）：RSA PKCS#1/PSS、ECDSA P-256、X.509 v3 解析与单级验签、WebPKI 离线链、TLS 1.3 CertificateVerify 共五节（30 条检查） |
 
 | `std/data/bson.c6` | `std.data.bson` | BSON（MongoDB 的二进制 JSON，零分配）：`bson_open` 校验总长度与结尾 `0x00`，`next` 逐元素给类型/名字/值视图；标量访问器 `bson_string`/`bson_int64`（int32 做符号扩展）/`bson_double`/`bson_bool`/`bson_binary`/`bson_objectid`；`bson_subdoc` 进子文档与数组，`bson_find` 按名字找。unknown/regex/code/decimal128 等未支持类型按坏数据（-1） |
 | `std/data/ubjson.c6` | `std.data.ubjson` | UBJSON（零分配，扁平事件流）：`ubj_open` + `next` 吐标量与 `UBJ_ARRAY`/`UBJ_OBJECT`/`UBJ_KEY`/`UBJ_END`；解 `Z N T F i U I l L d D H C S`，支持 `$`（统一类型）与 `#`（计数）优化容器，计数读满自动闭合；深度上限 16、计数上限 1e6 |
@@ -4886,6 +4891,73 @@ cmake --build build --target std-docs
 五节：单复数与计数短语；mbox 两条消息（头部游标、续行折叠、`>From`）；KDL 嵌套
 节点与参数/属性游标；RTF 抽取（`fonttbl` 跳过、`\u20320` → 「你」）；最后串成
 「KDL 读输出目录 + mbox 取主题 + plural 生成数量 + RTF 抽正文」（48 条检查）。
+
+### 第九十五批：RSA / ECDSA / X.509 / WebPKI（`rsa` / `ecdsa` / `x509` / `webpki`）
+
+四个模块、四层离线验签，全部在 `std/encoding/`，零分配、纯 c6，回到每批 4 个模块的
+节奏。底层只做公钥验签与大整数模运算，上层把证书、信任锚与 TLS 1.3 CertificateVerify
+串起来；全程不碰私钥，不引入外部证书库或系统 CA 包。
+
+**`std/encoding/rsa.c6`**——RSA 公钥验签（PKCS#1 v1.5 与 RSASSA-PSS，SHA-256/384/512）：
+
+- 工厂/方法：`pk.init(n, e)` 建 `RsaPub`；`verify_pkcs1_v15(hash, msg, sig)` 与
+  `verify_pss(hash, salt_len, msg, sig)` 做一次性验签，`*_ws(&work, ...)` 复用调用方给的
+  `RsaWork`（workspace 化后单步栈 ≤4096 字节）；`rsa_hash_len(hash)` 给摘要长度
+  （SHA-256/384/512 = 32/48/64，未知返回 0）。
+- 取值范围与边界：模长 ≤4096 位（`RSA_MAX_BYTES`=512），只验签、不签名、不做私钥运算；
+  `RsaHash` 只收 SHA-256/384/512，`Error` 区分参数/范围/填充/摘要/不支持算法。
+- 测试块 6 个：同一组 1024 位公钥 + 真实 PKCS#1 v1.5/PSS 签名做正例，篡改消息/填充/
+  签名长度/哈希与 workspace 路径逐项拒绝。
+
+**`std/encoding/ecdsa.c6`**——ECDSA 公钥验签（P-256 / P-384）：
+
+- 工厂/方法：`EcdsaPub.init(curve, point)` 收压缩或未压缩点（也支持 `init_xy` 分离坐标）、
+  `EcdsaPub.verify(&sig, digest)`；`EcdsaSig.decode_der(curve, der)` 严格解
+  `SEQUENCE{INTEGER r, INTEGER s}`，`decode_rs(curve, r, s)` 收原始大端字节；带 `*_ws`
+  复用 `EcdsaWork`；`EcdsaCurve` 为 `ECDSA_P256`/`ECDSA_P384`。
+- 只验签，不做签名/ECDH/secp256k1；`Error` 区分参数、曲线、点不在曲线上、DER 格式、
+  签名范围与摘要不匹配（`MISMATCH`）。
+- 测试块 9 个：P-256/P-384 的正例、截断与原始 `r,s` 路径、压缩点、坏点/坏 DER/坏摘要
+  拒绝，以及 workspace 单步栈约束。
+
+**`std/encoding/x509.c6`**——X.509 v3 DER 解析与单级验签：
+
+- `X509ParsedCert.parse(der)` 解出一张证书的 version/serial/issuer/subject/有效期/
+  `spki`/签名算法与扩展；`valid_at(now_sec)` 用**闭区间**比较 notBefore/notAfter；
+  `issuer_matches(&issuer)` 与 `x509_dn_equal(a,b)` 比原始 DER DN 字节；
+  `verify_ws(&issuer.spki, &work)`/`verify` 验签名，`verify_issuer(_ws)` 把 DN 匹配与
+  验签合成一步。
+- 支持 RSA PKCS#1 v1.5/PSS 与 ECDSA，对弱算法/算法不匹配/不支持的扩展/未知关键扩展/
+  超限等给对应 `Error`；不做 PEM 解码、多级链构造、CRL/OCSP。
+- 与旧 `std/data/x509.c6`（`X509Cert` 字段读取）同名不同路径、不冲突；本批只新增
+  `std.encoding.x509`，旧模块与 `quictls` 的既有用法保持不动。
+- 测试块 5 个：R1/I1/L1 与 PSS 叶等夹具覆盖解析、单级 RSA/ECDSA 验签、有效期端点、
+  弱算法/坏扩展/未知关键扩展与坏输入拒绝。
+
+**`std/encoding/webpki.c6`**——离线 WebPKI 链校验与 TLS 1.3 CertificateVerify：
+
+- `webpki_work_init(&w)` 初始化 `WebpkiWork`；`WebpkiCertList` 传叶/中间证书链与信任锚，
+  `webpki_verify_chain(&chain, &anchors, host, now_ms, &w, &fail_level)` 从锚出发校验：
+  信任锚、叶有效期（毫秒闭区间）、SAN 主机名/IP、EKU/KU、BasicConstraints 与路径长度、
+  NameConstraints、弱签名算法、未知关键扩展、环与深度上限；失败给错误码与
+  `fail_level`，`webpki_reason_text(detail)` 给稳定原因串（如 `host`/`not_yet_valid`/
+  `cv_spki`）。
+- `webpki_verify_cv`/`webpki_verify_cv_der` 验 TLS 1.3 CertificateVerify：
+  `CvScheme` 支持 RSA-PSS SHA-256/384/512（0x0804/0x0805/0x0806）与 ECDSA
+  P-256/SHA-256（0x0403）、P-384/SHA-384（0x0503）；签名必须匹配叶证书 SPKI 的算法族，
+  否则报 `cv_spki`；`webpki_dn_equal` 比 DER DN。
+- 规模上限：链 ≤8、锚 ≤256、单证 ≤4096、总输入 ≤16384（`WebpkiConst`）；不做网络访问、
+  可信锚库、CRL/OCSP/CT；输入与临时状态全在调用方。
+- 测试块 5 个：R1/I1/L1 及 PSS/ECDSA/直接叶锚正例，坏主机名/过期/弱算法/未知关键扩展/
+  链环与深度等负例，以及 CertificateVerify 的五种 scheme 与 `_der` 入口。
+
+- 集成示例 `examples/stdwebpki.c6`（`ctest --test-dir build -R '^std-webpki$'`，30 条检查）
+  + `tests/regression.sh` 的 `std-webpki` 用例（同时进 `C6_STD_TARGETS` / `C6_TEST_ALL`）
+  + `stdtest` 的 `deps` 映射（rsa→sha256/sha512/bits；ecdsa 无额外依赖；x509→asn1/
+    str/rsa/ecdsa/sha256/sha512/bits；webpki→asn1/x509/rsa/ecdsa/sha256/sha512/
+    punycode/str/utf8/bits）。
+- 错误码用模块内 `enum Error`（std 号段自动管理，不写 `errbase.def`）；`std/` 到 **405**
+  个模块（encoding 59 / net 70）。
 
 ### 第九十四批：QUIC 与 HTTP/3（`quic` / `aead` / `hpack` / `qpack` / `h3` / `quichp` / `quictls` / `quicrecovery` / `quicstream` / `quicconn` / `h3conn` / `h3c` / `h3d` / `quicd`）
 
