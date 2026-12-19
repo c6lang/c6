@@ -233,13 +233,22 @@ runner main）；有 main 且未开 `-test` 只留 `test:` 注释；开 `-test` 
 `expr f(...) { ... }` **同理被预处理消化**，`AD_MACRO` 出口因此不可达）；
 不生成每模块 `.h`。
 
+无 `main` 但定义 `_start` 的 freestanding 程序（`examples/freestanding_fstr.c6` /
+`freestanding_go.c6` / `freestanding_noos.c6`）走宿主入口适配：发射器把用户
+`_start` 的原型、定义与调用统一改名为 `c6_freestanding_start`，并在末尾合成宿主
+`int32_t main(void)` 包装调用它，生成的 C 因此可直接经宿主 cc 的 crt/libc/TLS/
+pthread 启动，不再与 crt 自带的 `_start` 撞多重定义；`_start` 自己发 `write`/`exit`
+syscall 或 `ud2`/空指针写的运行语义原样保留。这是**宿主 libc 运行口径**，不是
+无 libc/裸机验证（真裸机路径见 `docs/manual/freestanding.md` 的 `fstest*`）。
+
 全语料 C99 门禁（2026-12-19 收官；2026-12-20 诊断兼容补齐）：`cmake --build build --target c99c6`
 （`c6c/tests/c99-c6.sh`，接入 `fast` / `check-all-c6c` / CTest `c6c-c99c6`）用 public
 `c6c --emit-c --single-c` 覆盖 tests/ 111 份语料（tests 51 / c6ext 3 / exit 4 /
 abi 7 / c99 6 / errors 正常 40）加 3 个 `EXPECT-C99` 片段（4 行）加 315 个普通
-`EXPECT` 片段（316 行），严格
+`EXPECT` 片段（316 行）加 `examples/freestanding_{fstr,go,noos}.c6` 3 份宿主运行
+示例，严格
 `-std=c99 -pedantic -Wall -Wextra -Werror -pthread`，正常路径发射通道要求无诊断输出；
-当前 **429 通过 / 0 失败**（本机实测 22–23 s）。普通 EXPECT 的 public `--emit-c`
+当前 **432 通过 / 0 失败**（本机实测 21–23 s）。普通 EXPECT 的 public `--emit-c`
 兼容预检查在 `-D<片段>` 模式启用：用 native 前端预检并把英文诊断按
 `path:line: error: <文案>` 对齐，失败必须 rc!=0 且不落产物；无 `-D` 的常规发射保留
 C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源告警与环处理等）。
@@ -253,7 +262,11 @@ C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源�
   要求 rc!=0 + 无产物 + stderr 命中 EXPECT 全文**，实核 **315/0 失败**（不再有未核对的
   blind 账；残余仅上述覆写 3 片段与 NATIVE-ONLY 1 片段）；
 - c6ext 按 run-tests 的 `build_test_exe` 口径走 `-test` + 同名 tu（只有 `c6mod` 有 tu）；
-  `tests/errors/gc_cycle_cross_tu.c6` 正常路径必须带 `tests/tu/gc_cycle_cross_tu.c6`。
+  `tests/errors/gc_cycle_cross_tu.c6` 正常路径必须带 `tests/tu/gc_cycle_cross_tu.c6`；
+- freestanding 三例按无 main + `_start` 宿主入口适配发射后严格 cc + 运行核对：fstr
+  精确比对 4 行 stdout 且 rc0；go 用宿主 `-pthread` 真并发，spinner/setter 两行齐全、
+  末行 `spawn: ok` 且 rc0；noos 期望 `ud2` 的 SIGILL（rc132）且 stdout 空，rc139
+  （SIGSEGV=失败零地址写）直接红。三例仍是宿主 libc 运行口径，不替代裸机无 libc 验证。
 
 ### 历史结果（2026-12-15/16：切换前出口盘点与三方对拍）
 
@@ -380,8 +393,8 @@ ctest --test-dir build -LE perf                 # 常规回归排除性能门禁
 只进 `check-all-perf` 与 CTest `perf` 标签；CMake target `c99perf` 依赖 `c6c`，
 与 native 基线共用同一个 public 二进制。CLI 回归是
 `cmake --build build --target c99cli`（`c6c/tests/c99-cli.sh`，**136 项**），
-另有 `c99ext` **62 项**、`c99import` **38 项**、`c99c6` **429 项**（tests/ 111 份
-语料 + 3 个 EXPECT-C99 片段 + 315 个普通 EXPECT 片段）、`c99inproc` **132 成功 + 0 指定失败 + 4 路由钉 +
+另有 `c99ext` **62 项**、`c99import` **38 项**、`c99c6` **432 项**（tests/ 111 份
+语料 + 3 个 EXPECT-C99 片段 + 315 个普通 EXPECT 片段 + 3 份 freestanding 宿主运行示例）、`c99inproc` **132 成功 + 0 指定失败 + 4 路由钉 +
 stdasync5**；上列现役 C99 门禁均被 `fast` / `check-all-c6c` 覆盖（`c99c6` 另有 CTest
 `c6c-c99c6`；`c99inproc` 经 `ctest-c6c` 的 `tests/run.sh` 实际执行），性能门禁
 `c99perf` 实测 **12/12 PASS**（single + per-file，rc0）。
