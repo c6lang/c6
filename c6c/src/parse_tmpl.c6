@@ -537,7 +537,9 @@ static u32 parse_struct_body(u32 complete_id, u32 tag, int is_union)
         /* 增量注册已看到的成员（方法体只能看到前面声明的成员） */
         if (n > 0) {
             u32 t2 = complete_id ? ty_agg_complete(complete_id, mem, bits, n, is_union)
-                                 : ty_agg(mem, bits, n, is_union, tag);
+                                 : (tag ? ty_agg(mem, bits, n, is_union, tag)
+                                        : ty_agg_names(mem, bits, names, lens, n,
+                                                       is_union, tag));
 
             agg_names_set(t2, names, lens, n);
         }
@@ -571,7 +573,8 @@ static u32 parse_struct_body(u32 complete_id, u32 tag, int is_union)
             SAW_ALIGN = 0;
         }
         ty = complete_id ? ty_agg_complete(complete_id, mem, bits, n, is_union)
-                         : ty_agg(mem, bits, n, is_union, tag);
+                         : (tag ? ty_agg(mem, bits, n, is_union, tag)
+                                : ty_agg_names(mem, bits, names, lens, n, is_union, tag));
         TY_PACK = save_pk2;
         TY_ALIGN = save_al2;
     }

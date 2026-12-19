@@ -94,7 +94,7 @@
     ["src/parse_init.c6", 126354, "2f6e8298"],
     ["src/parse_postfix.c6", 131739, "f5c073d3"],
     ["src/parse_stmt.c6", 73049, "ebe9849b"],
-    ["src/parse_tmpl.c6", 106313, "78e42348"],
+    ["src/parse_tmpl.c6", 106570, "75e04010"],
     ["src/parse_toplevel.c6", 35368, "723ef2e5"],
     ["src/parse_types.c6", 98510, "fda7cd49"],
     ["src/pm.c6", 126179, "a925319f"],
@@ -106,7 +106,7 @@
     ["src/stdparse.c6", 9364, "45314870"],
     ["src/stdpp.c6", 4265, "c1d709ee"],
     ["src/sym.c6", 23146, "bdffdddb"],
-    ["src/type.c6", 34279, "fc393195"],
+    ["src/type.c6", 37122, "fef9ea9a"],
     ["src/wasm.c6", 132531, "23e29ac4"],
     ["src/x64.c6", 120236, "b722c34c"]
   ]
