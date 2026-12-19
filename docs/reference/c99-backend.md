@@ -241,17 +241,18 @@ pthread 启动，不再与 crt 自带的 `_start` 撞多重定义；`_start` 自
 syscall 或 `ud2`/空指针写的运行语义原样保留。这是**宿主 libc 运行口径**，不是
 无 libc/裸机验证（真裸机路径见 `docs/manual/freestanding.md` 的 `fstest*`）。
 
-全语料 C99 门禁（2026-12-19 收官；2026-12-20 诊断兼容补齐）：`cmake --build build --target c99c6`
+全语料 C99 门禁（2026-12-19 收官；2026-12-20 诊断兼容补齐与 sub-015 整合）：`cmake --build build --target c99c6`
 （`c6c/tests/c99-c6.sh`，接入 `fast` / `check-all-c6c` / CTest `c6c-c99c6`）用 public
 `c6c --emit-c --single-c` 覆盖 tests/ 111 份语料（tests 51 / c6ext 3 / exit 4 /
 abi 7 / c99 6 / errors 正常 40）加 3 个 `EXPECT-C99` 片段（4 行）加 315 个普通
 `EXPECT` 片段（316 行）加 `examples/freestanding_{fstr,go,noos}.c6` 3 份宿主运行
 示例，严格
 `-std=c99 -pedantic -Wall -Wextra -Werror -pthread`，正常路径发射通道要求无诊断输出；
-当前 **432 通过 / 0 失败**（本机实测 21–23 s）。普通 EXPECT 的 public `--emit-c`
+当前 **432 通过 / 0 失败**（整合后实测 23 s）。普通 EXPECT 的 public `--emit-c`
 兼容预检查在 `-D<片段>` 模式启用：用 native 前端预检并把英文诊断按
 `path:line: error: <文案>` 对齐，失败必须 rc!=0 且不落产物；无 `-D` 的常规发射保留
 C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源告警与环处理等）。
+另：sub-012 把匿名聚合成员名/长度纳入 `C6Type` 键（`type.c6`/`parse_tmpl.c6`），补掉同布局异成员名共享 type id 的串扰，`c99suite` 00046 转正至 **150/0（超出口径 0）**。
 口径注记：
 
 - `tests/c99/generic.c6` 的 `// OUTPUT 7` 已对齐实测/native 末行 `7`；该文件与其余
