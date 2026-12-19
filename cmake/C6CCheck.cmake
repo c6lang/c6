@@ -343,6 +343,19 @@ c6c_target(c99c6 ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
   COMMAND ./tests/c99-c6.sh
   COMMENT "c6c: c99c6（tests/ 全语料 C99 单文件门禁：测试块/c6ext/exit/abi/c99/errors + EXPECT-C99 + 普通 EXPECT 诊断 + freestanding 3 例 432 项）")
 
+# public C99 后端自举（与 tcc 形态的 c99selfhost 区分）：c6c --emit-c --split-c
+# 把 c6c 自身源按原始 .c6 来源拆成共享声明头 c6c_split.h (347,742 B) + 58 个
+# 独立 `.c` 分片 (3,710,048 B 合计，共 59 文件，每片非空且有外部定义)；宿主
+# cc -std=c99 -O2 -Wall -Wextra 用 xargs -P $(nproc) 并行逐片 `-c` (61 警告记账，
+# 0 error) 再链接成 stage2 (2,056,912 B)，stage2 同命令再发射 59/59 逐字节
+# fixpoint，再并行编出 stage3 复验运行/再发射；另用 stage2 的 native 后端在
+# C6C_RT=c6c/lib/rt.c6 下跑 tests/foreach.c6 -test (15/0) + 小 main 程序。全链
+# 在脚本 mktemp 内，不写 build；实测单跑约 3.5 min (206.9 s)，放进 check-all-c6c
+# （不进 fast；check-all-c6c 全量本轮 410.5 s）；CTest 名 c6c-c99selfhost(label c6c)。
+c6c_target(c6c99selfhost ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
+  COMMAND ./tests/c99-selfhost.sh
+  COMMENT "c6c: c6c99selfhost（public C99 后端多文件自举：共享头+多分片并行编译 stage2/stage3 + 逐字节 fixpoint + native 样例）")
+
 # public 进程内 C99 后端性能门禁：语料在 c6c/bench/c99/，阈值在
 # c6c/bench/c99-thresholds.json；c99perf 只进 check-all-perf / CTest perf。
 c6c_target(c99perf ENV C6C=${C6C_BIN}

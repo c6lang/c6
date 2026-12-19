@@ -133,7 +133,6 @@
  *   但不做完整拓扑排序）。
  */
 #include <string.h>
-
 /* ================= 两套口径（同一份发射行为） =================
  *
  * 本文件同时被两个世界吃：
@@ -230,7 +229,10 @@ enum EmitCLimits {
     EMITC_MAX_ATAS = 64,       /* 当前函数里泛型 task 句柄变量表 */
     EMITC_ASYNC_CAP = 65536,   /* async 体文本临时捕获缓冲 */
     EMITC_ASYNC_SCRATCH = 32768, /* frame 内临时槽字节数 */
-    EMITC_ACNAME_MAX = 220
+    EMITC_ACNAME_MAX = 220,
+    /* --split-c 多文件发射：stream 0 是共享头，1..split_n-1 是各源文件分片；
+     * 自举 c6c 只有 62 个物理 include 文件，留到 256 足够且显式拒绝溢出。 */
+    EMITC_MAX_SPLIT = 256
 };
 
 /* 模块符号表条目的种类；em_sym_find 的 kinds 是 (1 << 本枚举值) 的掩码 */
@@ -326,6 +328,7 @@ struct EmitOpts {
     int test_mode;        /* 1=-test：发 test 函数并合成 runner main（仅单文件模式） */
     Str test_filter;      /* -test-filter：只跑描述含此子串的 test 块 */
     AstProgram *peers;    /* 逐文件模式：本次一起链接的全部 unit（跨 TU 原型表用） */
+    int split_c;          /* 1=--split-c：按源文件归属拆共享头 + 多分片（要求单 unit 程序） */
 };
 
 /* 清理项种类。defer/errdefer 带 body；cleanup(fn) 的对象声明不带 body，
@@ -437,6 +440,24 @@ struct EmitC {
     int n_tuples;
     int seq;
     char last;
+    /* --split-c 多文件发射状态：stream 0 是共享头，stream 1..split_n-1 是分片。
+     * 普通 emitc_unit/program 不走这里；split_c=0 时全部字段不参与发射。 */
+    int split_c;
+    int split_n;
+    int split_cur;
+    int split_measured;
+    Str split_path[EMITC_MAX_SPLIT];
+    int split_len[EMITC_MAX_SPLIT];
+    int split_decls[EMITC_MAX_SPLIT];
+    char split_last[EMITC_MAX_SPLIT];
+    int split_line[EMITC_MAX_SPLIT];
+    int split_col[EMITC_MAX_SPLIT];
+    char **split_bufs;
+    int *split_caps;
+    /* 计划期算好的重复暂定全局（同一名字的多条 AD_VAR 定义在单 TU 里合并成
+     * 一个；拆成多分片时只让选中的那条发定义，其余跳过，避免链接多重定义）。 */
+    AstDecl *split_skip[EMITC_MAX_NAMES];
+    int split_skip_n;
     /* c6 扩展支持：名字->声明类型表（发射期按作用域维护，供 slice/foreach/method
      * 的下标降级与接收者推断）。只在一次 unit/program 发射期间有效。 */
     Str nm_name[EMITC_MAX_NAMES];
@@ -1034,6 +1055,39 @@ static void em_ch(EmitC *self, char c)
 {
     if (!self || self->overflow)
         return;
+    if (self->split_c) {
+        int k = self->split_cur;
+
+        if (k < 0 || k >= self->split_n) {
+            self->overflow = 1;
+            return;
+        }
+        if (self->split_bufs) {
+            if (!self->split_caps || !self->split_bufs[k]) {
+                self->overflow = 1;
+                return;
+            }
+            if (self->split_caps[k] <= 0
+                || self->split_len[k] + 1 >= self->split_caps[k]) {
+                self->overflow = 1;
+                return;
+            }
+            self->split_bufs[k][self->split_len[k]] = c;
+        }
+        self->split_len[k]++;
+        self->len++;
+        self->last = c;
+        if (c == '\n') {
+            self->line++;
+            self->col = 1;
+        } else {
+            self->col++;
+        }
+        self->split_last[k] = c;
+        self->split_line[k] = self->line;
+        self->split_col[k] = self->col;
+        return;
+    }
     if (self->buf) {
         if (self->len + 1 >= self->cap) {
             self->overflow = 1;
@@ -1049,6 +1103,22 @@ static void em_ch(EmitC *self, char c)
     } else {
         self->col++;
     }
+}
+
+/* 切到 split stream k，恢复该 stream 自己的末尾字符/行列游标（marker/缩进/换行
+ * 判断都读 self->last；共享头与各分片必须互不串味）。 */
+static void em_split_sel(EmitC *self, int k)
+{
+    if (!self || !self->split_c)
+        return;
+    if (k < 0 || k >= self->split_n) {
+        self->overflow = 1;
+        return;
+    }
+    self->split_cur = k;
+    self->last = self->split_last[k];
+    self->line = self->split_line[k];
+    self->col = self->split_col[k];
 }
 
 static void em_str(EmitC *self, const char *z)
@@ -9578,12 +9648,43 @@ static void em_import_typedefs(EmitC *self)
 
 /* 一条文件作用域全局的 `extern` 声明：`extern int32_t tu__module__counter;`。
  * ctx_unit 临时设成宿主 unit，前缀与类型名解析都按「那个 unit 自己的口径」。 */
+/* --split-c：共享头的 extern 声明要让其它分片能对全局数组做 sizeof，必须给出
+ * 完整元素数（C 对 `extern T a[];` 的 sizeof 非法）。源文件里的定义带花括号
+ * 初值列表且类型是真正未定长的 `[]` 时，按列表元素数补出上界；字符串初值/
+ * 指定初始化等不确定形状保持原样（不猜）。 */
+static i64 em_split_array_init_n(EmitC *self, AstDecl *d)
+{
+    AstType *t = 0;
+    AstExpr *e = 0;
+    AstExpr *a = 0;
+    i64 n = 0;
+
+    if (!self || !d)
+        return -1;
+    t = d->type;
+    e = d->init;
+    if (!t || t->kind != AT_ARRAY)
+        return -1;
+    if ((t->has_len && t->n_elem >= 0) || t->len_expr)
+        return -1;
+    if (!e || e->kind != AE_INIT_LIST || !e->args)
+        return -1;
+    for (a = e->args; a; a = a->next) {
+        if (a->kind == AE_DESIGNATED)
+            return -1;
+        n++;
+    }
+    return n > 0 ? n : -1;
+}
+
 static void em_extern_var(EmitC *self, AstUnit *u, AstDecl *d)
 {
     AstUnit *save_unit = self ? self->ctx_unit : 0;
     Str save_file = self ? self->file : em_empty();
     int save_line = self ? self->line : 0;
     int pfx_keep = 0;
+    AstType arr_tmp = { 0 };
+    i64 arr_n = 0;
 
     if (!self || !u || !d)
         return;
@@ -9602,10 +9703,20 @@ static void em_extern_var(EmitC *self, AstUnit *u, AstDecl *d)
      * 类型之前），两边走同一个字面量，别在这一侧写成 `_Thread_local`。 */
     if (d->flags & AST_DF_THREAD_LOCAL)
         em_str(self, "__thread ");
-    if (d->type)
-        em_type_decl(self, d->type, d->name);
-    else
+    if (d->type) {
+        arr_n = self->split_c ? em_split_array_init_n(self, d) : -1;
+        if (arr_n > 0) {
+            arr_tmp = *d->type;
+            arr_tmp.has_len = 1;
+            arr_tmp.n_elem = arr_n;
+            arr_tmp.len_expr = 0;
+            em_type_decl(self, &arr_tmp, d->name);
+        } else {
+            em_type_decl(self, d->type, d->name);
+        }
+    } else {
         em_str(self, "int32_t c6_extern_void");
+    }
     em_str(self, ";\n");
     em_pfx_leave(self, pfx_keep);
     self->ctx_unit = save_unit;
@@ -10143,6 +10254,39 @@ static void em_ptr_quals(EmitC *self, int flags)
         em_str(self, " const");
     if (flags & AST_TF_VOLATILE)
         em_str(self, " volatile");
+}
+
+/* 发指针链的星号与每层限定符：AST 自外向内（第一个 AT_PTR 是最外层
+ * `*`），C 声明符书写顺序是自内向外（最靠近 base 类型的那颗星先写）。
+ * 原来把各层限定符合并到末尾一次打印，`const char *const *p` 会变成
+ * `const char **const p`（外层指针被误标 const，宿主 cc 报赋值只读变量）。
+ * 无 quals 的层保持原来的 `**` 连写形状，只有带限定符的层才补分隔空格。 */
+static void em_ptr_chain_stars(EmitC *self, AstType *t, int nstars)
+{
+    int q[32] = { 0 };
+    int i = 0;
+    int need_space = 0;
+    AstType *cur = t;
+
+    if (!self || nstars <= 0)
+        return;
+    if (nstars > 32)
+        nstars = 32;
+    while (cur && cur->kind == AT_PTR && i < nstars) {
+        q[i++] = cur->flags & (AST_TF_CONST | AST_TF_VOLATILE | AST_TF_RESTRICT);
+        cur = cur->elem;
+    }
+    for (i = nstars - 1; i >= 0; i--) {
+        if (need_space)
+            em_ch(self, ' ');
+        em_ch(self, '*');
+        if (q[i]) {
+            em_ptr_quals(self, q[i]);
+            need_space = 1;
+        } else {
+            need_space = 0;
+        }
+    }
 }
 
 static void em_name_tail(EmitC *self, Str name)
@@ -10848,9 +10992,7 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         if (!cur) {
             em_str(self, "void");
             em_ch(self, ' ');
-            for (i = 0; i < nstars; i++)
-                em_ch(self, '*');
-            em_ptr_quals(self, pq);
+            em_ptr_chain_stars(self, t, nstars);
             if (name.s.len > 0) {
                 if (pq)
                     em_ch(self, ' ');
@@ -10861,9 +11003,7 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         if (cur->kind == AT_FUNC) {
             em_type_decl_ret(self, cur->ret, em_empty());
             em_str(self, " (");
-            for (i = 0; i < nstars; i++)
-                em_ch(self, '*');
-            em_ptr_quals(self, pq);
+            em_ptr_chain_stars(self, t, nstars);
             if (name.s.len > 0) {
                 if (pq)
                     em_ch(self, ' ');
@@ -10876,9 +11016,7 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         if (cur->kind == AT_ARRAY) {
             em_type_decl(self, cur->elem, em_empty());
             em_str(self, " (");
-            for (i = 0; i < nstars; i++)
-                em_ch(self, '*');
-            em_ptr_quals(self, pq);
+            em_ptr_chain_stars(self, t, nstars);
             if (name.s.len > 0) {
                 if (pq)
                     em_ch(self, ' ');
@@ -10893,9 +11031,7 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
         }
         em_type_decl(self, cur, em_empty());
         em_ch(self, ' ');
-        for (i = 0; i < nstars; i++)
-            em_ch(self, '*');
-        em_ptr_quals(self, pq);
+        em_ptr_chain_stars(self, t, nstars);
         if (name.s.len > 0) {
             if (pq)
                 em_ch(self, ' ');
@@ -10934,9 +11070,7 @@ static void em_type_decl(EmitC *self, AstType *t, Str name)
             if (p && (p->kind == AT_FUNC || p->kind == AT_ARRAY)) {
                 em_type_decl(self, p->kind == AT_FUNC ? p->ret : p->elem, em_empty());
                 em_str(self, " (");
-                for (i = 0; i < stars; i++)
-                    em_ch(self, '*');
-                em_ptr_quals(self, pq);
+                em_ptr_chain_stars(self, base, stars);
                 if (name.s.len > 0) {
                     if (pq)
                         em_ch(self, ' ');
@@ -12315,12 +12449,19 @@ static void em_bf16_const_init(EmitC *self, AstExpr *e)
     em_u64(self, u);
 }
 
-static int em_type_has_bf16(EmitC *self, AstType *t, int depth)
+/* 递归聚合类型里是否含 bf16。原实现只靠 depth<=16 截断，但 c6c 自身的
+ * AstType/AstExpr/AstDecl 等结构互相以指针成环且字段很多：每个指针字段都
+ * 递归回同一批结构，分支数随深度指数爆炸（实发自举时卡死在第一个 AstType*
+ * 局部量上）。这里给本趟遍历带一个已访问集合（tag decl 与内联 aggregate
+ * 节点），遇到环直接返回 0，语义仍是「存在性」判断且结果不变。 */
+static int em_type_has_bf16_rec(EmitC *self, AstType *t, int depth,
+                                void **seen, int *nseen, int cap)
 {
     AstField *f = 0;
     AstDecl *d = 0;
+    int i = 0;
 
-    if (depth > 16)
+    if (depth > 16 || !t)
         return 0;
     t = em_resolve_td(self, t);
     if (!t)
@@ -12328,17 +12469,41 @@ static int em_type_has_bf16(EmitC *self, AstType *t, int depth)
     if (em_is_bf16_type(self, t))
         return 1;
     if (t->kind == AT_ARRAY || t->kind == AT_PTR)
-        return em_type_has_bf16(self, t->elem, depth + 1);
+        return em_type_has_bf16_rec(self, t->elem, depth + 1,
+                                    seen, nseen, cap);
     if (t->kind == AT_NAMED)
         d = em_struct_find(self, t->name);
-    if (d)
+    if (d) {
+        for (i = 0; i < *nseen; i++)
+            if (seen[i] == (void *)d)
+                return 0;
+        if (*nseen >= cap)
+            return 0;
+        seen[(*nseen)++] = (void *)d;
         f = d->fields;
-    else if (t->kind == AT_STRUCT || t->kind == AT_UNION)
+    } else if (t->kind == AT_STRUCT || t->kind == AT_UNION) {
+        for (i = 0; i < *nseen; i++)
+            if (seen[i] == (void *)t)
+                return 0;
+        if (*nseen >= cap)
+            return 0;
+        seen[(*nseen)++] = (void *)t;
         f = t->fields;
+    }
     for (; f; f = f->next)
-        if (em_type_has_bf16(self, f->type, depth + 1))
+        if (em_type_has_bf16_rec(self, f->type, depth + 1,
+                                 seen, nseen, cap))
             return 1;
     return 0;
+}
+
+static int em_type_has_bf16(EmitC *self, AstType *t, int depth)
+{
+    void *seen[64] = { 0 };
+    int nseen = 0;
+
+    (void)depth;
+    return em_type_has_bf16_rec(self, t, 0, seen, &nseen, 64);
 }
 
 static void em_bf16_init(EmitC *self, AstExpr *e, AstType *t, int runtime)
@@ -15354,39 +15519,55 @@ static int em_init_list_slice_conv(EmitC *self, AstType *target, AstExpr *list)
 
 static void em_var_init_rhs(EmitC *self, AstDecl *d)
 {
-    AstDecl *ifc = d->type ? em_iface_of_type(self, d->type) : 0;
-    AstType *cct = d->type ? em_closure_resolve(self, d->type) : 0;
+    AstDecl *ifc = 0;
+    AstType *cct = 0;
+    int hasbf = 0;
+    int ifneed = 0;
+    int ccfn = 0;
+    int fnp = 0;
+    int slconv = 0;
 
+    ifc = d->type ? em_iface_of_type(self, d->type) : 0;
+    cct = d->type ? em_closure_resolve(self, d->type) : 0;
     em_str(self, " = ");
-    if (em_type_has_bf16(self, d->type, 0)) {
+    hasbf = d->type ? em_type_has_bf16(self, d->type, 0) : 0;
+    if (hasbf) {
         em_bf16_init(self, d->init, d->type,
                      self->in_function && !(d->flags & (AST_DF_STATIC | AST_DF_EXTERN)));
-    } else if (ifc && em_iface_needed(self, ifc, d->init))
-        em_iface_conv_expr(self, ifc, d->init, d->line, d->col);
-    else if (cct && em_expr_is_fnval(self, d->init))
-        em_closure_wrap_expr(self, d->type, d->init, d->line, d->col);
-    else if (cct) {
-        if (em_expr_is_null(self, d->init) || em_clos_expr_fresh(self, d->init))
-            em_expr(self, d->init);
-        else {
-            em_str(self, "c6_clos_retain(");
-            em_expr(self, d->init);
-            em_ch(self, ')');
+    } else {
+        ifneed = ifc ? em_iface_needed(self, ifc, d->init) : 0;
+        ccfn = cct ? em_expr_is_fnval(self, d->init) : 0;
+        if (ifc && ifneed)
+            em_iface_conv_expr(self, ifc, d->init, d->line, d->col);
+        else if (cct && ccfn)
+            em_closure_wrap_expr(self, d->type, d->init, d->line, d->col);
+        else if (cct) {
+            if (em_expr_is_null(self, d->init) || em_clos_expr_fresh(self, d->init))
+                em_expr(self, d->init);
+            else {
+                em_str(self, "c6_clos_retain(");
+                em_expr(self, d->init);
+                em_ch(self, ')');
+            }
         }
-    }
-    else if (em_fnlit_to_plain_fnptr(self, d->type, d->init, d->line, d->col)) {
-        /* 批次 F-0（止血）：`int (*cb)(int) = int (int x) { ... };` —— 目标
-         * 是普通 C 函数指针，发出去的是 closure env 对象地址，调它必段错误。 */
-    } else if (d->type && d->init
-        && em_init_list_slice_conv(self, d->type, d->init)) {
-        /* 已按嵌套花括号发 { { arr, N } } */
-    } else if (d->type && d->type->kind == AT_TUPLE
-        && d->init->kind == AE_INIT_LIST)
-        em_init_braces_typed(self, d->init->args, d->type);
-    else {
-        /* 花括号里的成员/元素同样查一遍（`struct Box b = { lit };`） */
-        (void)em_scan_fnlit_init(self, d->type, d->init, d->line, d->col);
-        em_expr(self, d->init);
+        else {
+            fnp = em_fnlit_to_plain_fnptr(self, d->type, d->init, d->line, d->col);
+            if (fnp) {
+                /* 批次 F-0（止血）：`int (*cb)(int) = int (int x) { ... };` */
+            } else {
+                slconv = (d->type && d->init)
+                         ? em_init_list_slice_conv(self, d->type, d->init) : 0;
+                if (slconv) {
+                    /* 已按嵌套花括号发 { { arr, N } } */
+                } else if (d->type && d->type->kind == AT_TUPLE
+                    && d->init->kind == AE_INIT_LIST)
+                    em_init_braces_typed(self, d->init->args, d->type);
+                else {
+                    (void)em_scan_fnlit_init(self, d->type, d->init, d->line, d->col);
+                    em_expr(self, d->init);
+                }
+            }
+        }
     }
 }
 
@@ -15469,8 +15650,12 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
      * EXTERN 在位就说明源码写的是 extern，只发它。 */
     if (d->flags & AST_DF_EXTERN)
         em_str(self, "extern ");
-    else if (d->flags & AST_DF_STATIC)
-        em_str(self, "static ");
+    else if (d->flags & AST_DF_STATIC) {
+        /* --split-c：文件作用域 static 定义/原型要跨分片共享，提升为外部链接；
+         * 头里发 extern 原型/声明，定义处去掉 static，链接期由各分片真实定义。 */
+        if (!(self->split_c && !self->in_function))
+            em_str(self, "static ");
+    }
     /* 批次 16（E-1）：函数作用域里没写存储类的 `__thread` —— C 要求线程局部
      * 对象必须 static/extern 之一（宿主实测：`__thread int x = 3;` 在函数里
      * error: function-scope 'x' implicitly auto and declared '__thread'），
@@ -15499,8 +15684,10 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
         em_str(self, "__thread ");
     if (d->flags & AST_DF_REGISTER)
         em_str(self, "register ");
-    if (d->flags & AST_DF_INLINE)
-        em_str(self, "inline ");
+    if (d->flags & AST_DF_INLINE) {
+        if (!(self->split_c && !self->in_function))
+            em_str(self, "inline ");
+    }
     if ((d->flags & AST_DF_CONST) && !type_const)
         em_str(self, "const ");
     /* 声明级布局属性：只读 AstDecl 自己的位。类型节点上的 packed/aligned 由
@@ -15511,7 +15698,7 @@ static void em_var_decl(EmitC *self, AstDecl *d, int stmt)
     em_pfx_leave(self, pfx_keep);
     if (d->name.s.len > 0
         && (em_name_in(self->ge_dead, self->n_ge_dead, d->name)
-            || (self->need_gc && !self->in_function
+            || (self->need_gc && !self->in_function && !self->split_c
                 && (d->flags & AST_DF_STATIC)
                 && !(d->flags & AST_DF_EXTERN))))
         em_str(self, " __attribute__((unused))");
@@ -15807,14 +15994,17 @@ static void em_ref_method_name(EmitC *self, Str sname, Str mname)
 
 static void em_func_head(EmitC *self, AstDecl *d)
 {
-    if (d->flags & AST_DF_STATIC)
+    if ((d->flags & AST_DF_STATIC)
+        && !(self->split_c && !self->in_function))
         em_str(self, "static ");
     if (self->need_gc && (d->flags & AST_DF_STATIC)
-        && !(d->flags & AST_DF_EXTERN))
+        && !(d->flags & AST_DF_EXTERN)
+        && !(self->split_c && !self->in_function))
         em_str(self, "__attribute__((unused)) ");
     if (d->flags & AST_DF_EXTERN)
         em_str(self, "extern ");
-    if (d->flags & AST_DF_INLINE)
+    if ((d->flags & AST_DF_INLINE)
+        && !(self->split_c && !self->in_function))
         em_str(self, "inline ");
     if (d->type && d->type->kind == AT_FUNC) {
         em_type_decl(self, d->type, d->name);
@@ -16355,8 +16545,9 @@ static void em_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
         if (d->gparams && (d->kind == AD_STRUCT || d->kind == AD_UNION
                            || d->kind == AD_TYPEDEF || d->kind == AD_FUNC))
             continue;
-        if (d->kind == AD_VAR && d->init)
+        if (d->kind == AD_VAR && d->init) {
             em_hoist_expr(self, d->init);
+        }
         em_indent(self);
         if (d->kind == AD_VAR) {
             em_var_decl(self, d, 1);
@@ -22376,16 +22567,23 @@ static void em_protos_program(EmitC *self, AstProgram *p)
     }
     /* 多 unit 合并成一个 .c 时，后一个 unit 的文件作用域全局可能先被前一个
      * unit（含 test 体）引用：这里统一先发 extern。单 unit 程序不发，产物
-     * 与原来逐字节一致。 */
-    if (p->units && p->units->next) {
+     * 与原来逐字节一致。
+     * --split-c：跨分片共享所有文件作用域全局（含原 static 定义，定义侧已
+     * 提升为外部链接），共享头里统一发 extern 声明；extern 声明本身也发一份
+     * 无害（C 允许兼容的重复 extern）。 */
+    if (self->split_c || (p->units && p->units->next)) {
         for (u = p->units; u; u = u->next) {
             self->cur_unit = u;
             self->ctx_unit = 0;
             for (d = u->decls; d; d = d->next) {
                 if (d->kind != AD_VAR || d->name.s.len <= 0)
                     continue;
-                if (!em_sym_external(d))
+                if (self->split_c) {
+                    if (em_is_fwd_tag_decl(d))
+                        continue;
+                } else if (!em_sym_external(d)) {
                     continue;
+                }
                 em_extern_var(self, u, d);
                 n++;
             }
@@ -22810,6 +23008,86 @@ static int em_unit_header(EmitC *self, AstUnit *u)
     return emitted;
 }
 
+/* --split-c：声明归属源文件。locator 反查给出预处理展开后 AST 行号对应的原始
+ * #include 文件（pp 的 PpMap.file，即 c6c/src/*.c6 或 std/analysis/*.c6）；
+ * 未接 locator 或反查失败时退回 unit 的根路径。 */
+static int em_split_decl_path(EmitC *self, AstUnit *u, AstDecl *d, Str *out)
+{
+    Str p = em_empty();
+    int ll = 0;
+    int lc = 0;
+    int one = 0;
+
+    if (!self || !d || !out)
+        return 0;
+    if (self->locator && d->line > 0) {
+        if (self->locator(self->locator_ctx, u, d->line,
+                          d->col > 0 ? d->col : 1, &p, &ll, &lc)
+            && p.s.len > 0)
+            one = 1;
+    }
+    if (!one) {
+        if (u && u->path.s.len > 0)
+            p = u->path;
+        else if (self->file.s.len > 0)
+            p = self->file;
+        else
+            return 0;
+    }
+    *out = p;
+    return 1;
+}
+
+static int em_split_decl_stream(EmitC *self, AstUnit *u, AstDecl *d)
+{
+    Str path = em_empty();
+    int i = 0;
+
+    if (!self || !em_split_decl_path(self, u, d, &path))
+        return -1;
+    for (i = 1; i < self->split_n; i++)
+        if (em_str_eq(self->split_path[i], path))
+            return i;
+    return -1;
+}
+
+/* 拆分计划与正文发射共用同一谓词，避免计划-落盘集合漂移：顶层类型定义与
+ * 接口走共享头；这里只挑出要在分片里发真实函数体/全局定义的声明。
+ * AD_VAR 的 extern-only 声明由共享头 extern 承接，不进分片；static 定义在
+ * split 下已提升为外部链接。 */
+static int em_split_var_skipped(EmitC *self, AstDecl *d)
+{
+    int i = 0;
+
+    if (!self || !d)
+        return 0;
+    for (i = 0; i < self->split_skip_n; i++)
+        if (self->split_skip[i] == d)
+            return 1;
+    return 0;
+}
+
+static int em_split_body_decl(EmitC *self, AstUnit *u, AstDecl *d)
+{
+    if (!d)
+        return 0;
+    if (d->kind == AD_MODULE || d->kind == AD_IMPORT || d->kind == AD_EMPTY
+        || d->kind == AD_TYPEDEF || d->kind == AD_STRUCT
+        || d->kind == AD_UNION || d->kind == AD_ENUM
+        || d->kind == AD_INTERFACE)
+        return 0;
+    if (em_is_fwd_tag_decl(d))
+        return 0;
+    if (d->kind == AD_FUNC && (d->gparams || !d->body))
+        return 0;
+    if (d->kind == AD_VAR
+        && ((d->flags & AST_DF_EXTERN) || d->name.s.len <= 0))
+        return 0;
+    (void)self;
+    (void)u;
+    return 1;
+}
+
 static void em_unit_body(EmitC *self, AstUnit *u, AstProgram *p, int banner)
 {
     AstDecl *d = 0;
@@ -22819,13 +23097,39 @@ static void em_unit_body(EmitC *self, AstUnit *u, AstProgram *p, int banner)
     self->cur_unit = u;
     if (u->path.s.len > 0)
         self->file = u->path;
+    if (self->split_c) {
+        int k = 0;
+
+        em_split_sel(self, 0);
+        had = em_unit_header(self, u);
+        if (had)
+            em_ch(self, '\n');
+        for (d = u->decls; d; d = d->next) {
+            if (!em_split_body_decl(self, u, d))
+                continue;
+            if (d->kind == AD_VAR && em_split_var_skipped(self, d))
+                continue;
+            k = em_split_decl_stream(self, u, d);
+            if (k < 0) {
+                em_todo(self, "split-c: declaration has no planned source shard",
+                        d->line, d->col);
+                continue;
+            }
+            em_split_sel(self, k);
+            if (self->split_len[k] > 0)
+                em_ch(self, '\n');
+            em_top_decl(self, d);
+        }
+        return;
+    }
     if (banner) {
         em_str(self, "/* ===== ");
         em_path(self);
         em_str(self, " ===== */\n");
     }
     had = em_unit_header(self, u);
-    for (d = u->decls; d; d = d->next) {
+    { int em_bi = 0;
+    for (d = u->decls; d; d = d->next, em_bi++) {
         if (d->kind == AD_MODULE || d->kind == AD_IMPORT || d->kind == AD_EMPTY)
             continue;
         if (d->kind == AD_TYPEDEF || d->kind == AD_STRUCT
@@ -22843,6 +23147,8 @@ static void em_unit_body(EmitC *self, AstUnit *u, AstProgram *p, int banner)
         em_top_decl(self, d);
         first_real = 0;
         had = 0;
+    }
+    (void)em_bi;
     }
 }
 
@@ -22918,6 +23224,23 @@ static void em_scan_program(EmitC *self, AstProgram *p)
         em_scan_unit(self, u);
 }
 
+/* --split-c 可行性闸：共享头只承接类型/声明，函数体按源文件分片。源程序若
+ * 触发了由发射器合成跨函数 helper 的特性（闭包、async、GC、spawn、接口、
+ * 泛型实例、test runner），这些 helper 的归属不是任何源文件、且彼此跨片
+ * 引用，本拆分路径明确拒绝而不是悄悄退化成单文件。c6c 自身源码只用切片
+ * 运行时（由共享 c6rt 侧车承接），不会触发这里。 */
+static int em_split_supported(EmitC *self)
+{
+    if (!self)
+        return 0;
+    if (self->n_if > 0 || self->n_ifvt > 0 || self->n_csig > 0 || self->n_fl > 0
+        || self->n_sp > 0 || self->n_gc_need > 0 || self->n_gc_roots > 0
+        || self->n_afn > 0 || self->n_gi > 0 || self->n_fi > 0
+        || self->n_ts > 0)
+        return 0;
+    return 1;
+}
+
 static void em_program_all(EmitC *self, AstProgram *p)
 {
     AstUnit *u = 0;
@@ -22926,6 +23249,11 @@ static void em_program_all(EmitC *self, AstProgram *p)
     if (!p || !p->units)
         return;
     em_scan_program(self, p);
+    if (self->split_c && !em_split_supported(self)) {
+        em_todo(self, "split-c: 程序用到闭包/async/GC/spawn/接口/泛型实例/test，暂不支持多文件分片",
+                0, 0);
+        return;
+    }
     em_gc_need_close(self);       /* [GC 批次] 闭合内嵌聚合描述符依赖 */
     em_preamble(self);
     /* 次序同 em_unit_all：helper 结构体夹在「用户 typedef」与「聚合定义」之间
@@ -22977,6 +23305,8 @@ static void em_program_all(EmitC *self, AstProgram *p)
         first = 0;
         em_unit_body(self, u, p, 1);
     }
+    if (self->split_c)
+        em_split_sel(self, 0);
     em_gen_bodies(self);
     em_clos_defs(self);
     {
@@ -26020,6 +26350,8 @@ static int em_fit(EmitC *self, int add)
 
 void emitc_open(EmitC *self, char *buf, int cap, EmitOpts opts)
 {
+    int i = 0;
+
     if (!self)
         return;
     memset(self, 0, sizeof(EmitC));
@@ -26108,6 +26440,12 @@ void emitc_open(EmitC *self, char *buf, int cap, EmitOpts opts)
         self->opts.indent_width = 4;
     if (self->opts.indent_width > EMITC_INDENT_MAX)
         self->opts.indent_width = EMITC_INDENT_MAX;
+    self->split_c = opts.split_c ? 1 : 0;
+    self->split_n = 1;
+    for (i = 0; i < EMITC_MAX_SPLIT; i++) {
+        self->split_line[i] = 1;
+        self->split_col[i] = 1;
+    }
 }
 
 /* 批次 N1-a：把 pp 反查回调挂到发射器。**必须在 emitc_open 之后**调
@@ -26355,6 +26693,265 @@ int emitc_program(EmitC *self, AstProgram *p)
     self->need_gc_hooks = w.need_gc_hooks;
     em_vis_copy(self, w.n_vis, w.vis_row);
     return n;
+}
+
+/* ---- --split-c 多文件发射 API ------------------------------------------
+ * 与单文件 emitc_program 的差别：
+ *  1) emitc_split_plan 先按 locator 反查把需要真实定义的顶层声明按源文件
+ *     分组，stream 0 固定是共享头（自身不承载函数体），stream 1..n-1 是各
+ *     源文件分片；每个分片至少有一条真实函数/全局定义，否则计划失败。
+ *  2) emitc_split_program(self,p,bufs=0,caps=0) 做量长趟并回填每 stream
+ *     长度/runtime 状态；随后 bufs!=0 写趟只跑一次正文发射（共两趟，不用
+ *     单文件 API 的三趟），写后校验每片长度与量长趟一致。
+ *  3) 写趟的每片缓冲由调用方按 emitc_split_len()+1 分配；写趟结束不含 NUL，
+ *     由调用方在 buf[len]=0 收尾。
+ * 约束：仅支持单 unit 程序（locator 归属源文件），且 em_split_supported
+ * 闸拒绝会合成跨函数 helper 的特性；不满足时报 nerr 而不是退化单文件。 */
+
+static void em_split_reset_streams(EmitC *x)
+{
+    int i = 0;
+
+    if (!x)
+        return;
+    for (i = 0; i < x->split_n && i < EMITC_MAX_SPLIT; i++) {
+        x->split_len[i] = 0;
+        x->split_last[i] = 0;
+        x->split_line[i] = 1;
+        x->split_col[i] = 1;
+    }
+    x->len = 0;
+    x->indent = 0;
+    x->nerr = 0;
+    x->overflow = 0;
+    x->buf = 0;
+    x->cap = 0;
+    x->n_slices = 0;
+    x->n_names = 0;
+    x->n_meth = 0;
+    x->n_plain = 0;
+    x->n_fr = 0;
+    x->need_runtime = 0;
+    x->need_foreach = 0;
+    x->rt_mode = 0;
+    x->rt_bounds = 0;
+    x->scope_mark = 0;
+    x->in_function = 0;
+    x->last = 0;
+    x->line = 1;
+    x->col = 1;
+    x->split_cur = 0;
+    em_pass_reset_extra(x);
+}
+
+static void em_split_copy_state(EmitC *dst, EmitC *src)
+{
+    int i = 0;
+
+    if (!dst || !src)
+        return;
+    dst->rt_mode = src->rt_mode;
+    dst->rt_bounds = src->rt_bounds;
+    dst->need_runtime = src->need_runtime;
+    dst->need_slice_rt = src->need_slice_rt;
+    dst->need_err = src->need_err;
+    dst->need_fstr = src->need_fstr;
+    dst->need_thread = src->need_thread;
+    dst->n_sp = src->n_sp;
+    dst->need_gc = src->need_gc;
+    dst->need_async = src->need_async;
+    dst->need_gc_hooks = src->need_gc_hooks;
+    dst->n_slices = src->n_slices;
+    for (i = 0; i < src->split_n && i < EMITC_MAX_SPLIT; i++)
+        dst->split_len[i] = src->split_len[i];
+    em_vis_copy(dst, src->n_vis, src->vis_row);
+}
+
+static AstDecl *em_split_var_selected(EmitC *self, AstProgram *p, AstDecl *d)
+{
+    AstUnit *u = 0;
+    AstDecl *e = 0;
+    AstDecl *sel = 0;
+
+    if (!self || !p || !d)
+        return d;
+    for (u = p->units; u; u = u->next) {
+        for (e = u->decls; e; e = e->next) {
+            if (!em_split_body_decl(self, u, e) || e->kind != AD_VAR)
+                continue;
+            if (!em_str_eq(e->name, d->name))
+                continue;
+            if (!sel)
+                sel = e;
+            else if (!sel->init && e->init)
+                sel = e;
+        }
+    }
+    return sel ? sel : d;
+}
+
+/* 规划分片：返回 stream 总数（>=1；0 是共享头，1.. 是各分片），-1=规划失败。
+ * 必须在 emitc_open/emitc_set_locator 之后、emitc_split_program 之前调用。 */
+int emitc_split_plan(EmitC *self, AstProgram *p)
+{
+    AstUnit *u = 0;
+    AstDecl *d = 0;
+    int i = 0;
+
+    if (!self || !p || !p->units)
+        return -1;
+    self->split_c = 1;
+    self->split_n = 1;
+    self->split_cur = 0;
+    self->split_measured = 0;
+    self->len = 0;
+    self->split_bufs = 0;
+    self->split_caps = 0;
+    self->split_skip_n = 0;
+    for (i = 0; i < EMITC_MAX_NAMES; i++) {
+        self->split_skip[i] = 0;
+    }
+    /* 第一遍：同名顶层 AD_VAR 去重，选出一条定义（优先带初值的那条），其余
+     * 记入 split_skip。单 TU C 的多个 tentative definition 在这里合成一个。 */
+    for (u = p->units; u; u = u->next) {
+        for (d = u->decls; d; d = d->next) {
+            if (!em_split_body_decl(self, u, d) || d->kind != AD_VAR)
+                continue;
+            if (em_split_var_selected(self, p, d) == d)
+                continue;
+            if (self->split_skip_n >= EMITC_MAX_NAMES)
+                return -1;
+            self->split_skip[self->split_skip_n++] = d;
+        }
+    }
+    for (i = 0; i < EMITC_MAX_SPLIT; i++) {
+        self->split_path[i] = em_empty();
+        self->split_len[i] = 0;
+        self->split_decls[i] = 0;
+        self->split_last[i] = 0;
+        self->split_line[i] = 1;
+        self->split_col[i] = 1;
+    }
+    for (u = p->units; u; u = u->next) {
+        for (d = u->decls; d; d = d->next) {
+            Str path = em_empty();
+            int k = 0;
+            int found = 0;
+
+            if (!em_split_body_decl(self, u, d))
+                continue;
+            if (d->kind == AD_VAR && em_split_var_skipped(self, d))
+                continue;
+            if (!em_split_decl_path(self, u, d, &path))
+                return -1;
+            for (k = 1; k < self->split_n; k++)
+                if (em_str_eq(self->split_path[k], path)) {
+                    found = 1;
+                    break;
+                }
+            if (!found) {
+                if (self->split_n >= EMITC_MAX_SPLIT)
+                    return -1;
+                k = self->split_n;
+                self->split_n++;
+                self->split_path[k] = path;
+            }
+            self->split_decls[k]++;
+        }
+    }
+    return self->split_n;
+}
+
+int emitc_split_streams(EmitC *self)
+{
+    if (!self || !self->split_c)
+        return -1;
+    return self->split_n;
+}
+
+int emitc_split_len(EmitC *self, int stream)
+{
+    if (!self || !self->split_c || stream < 0 || stream >= self->split_n)
+        return -1;
+    return self->split_len[stream];
+}
+
+int emitc_split_decls(EmitC *self, int stream)
+{
+    if (!self || !self->split_c || stream < 0 || stream >= self->split_n)
+        return -1;
+    return self->split_decls[stream];
+}
+
+Str emitc_split_path(EmitC *self, int stream)
+{
+    Str z = { LXS(0, 0) };
+
+    if (!self || !self->split_c || stream < 0 || stream >= self->split_n)
+        return z;
+    return self->split_path[stream];
+}
+
+int emitc_split_program(EmitC *self, AstProgram *p, char **bufs, int *caps)
+{
+    EmitC m = { 0 };
+    EmitC w = { 0 };
+    int n = 0;
+    int i = 0;
+
+    if (!self || !p || !self->split_n || self->split_n < 1)
+        return -1;
+    if (self->overflow)
+        return -1;
+    if (!bufs) {
+        m = *self;
+        if (!m.opts.peers)
+            m.opts.peers = p;
+        m.split_c = 1;
+        m.split_bufs = 0;
+        m.split_caps = 0;
+        em_split_reset_streams(&m);
+        em_program_all(&m, p);
+        if (m.overflow)
+            return -1;
+        n = m.len;
+        em_split_copy_state(self, &m);
+        self->len = n;
+        self->nerr += m.nerr;
+        self->split_measured = 1;
+        self->seq = m.seq;
+        return n;
+    }
+    if (!self->split_measured) {
+        int mr = emitc_split_program(self, p, 0, 0);
+
+        if (mr < 0)
+            return -1;
+    }
+    if (!caps)
+        return -1;
+    w = *self;
+    if (!w.opts.peers)
+        w.opts.peers = p;
+    w.split_c = 1;
+    em_split_reset_streams(&w);
+    w.split_bufs = bufs;
+    w.split_caps = caps;
+    em_program_all(&w, p);
+    if (w.overflow)
+        return -1;
+    for (i = 0; i < w.split_n; i++) {
+        if (w.split_len[i] != self->split_len[i]) {
+            self->overflow = 1;
+            return -1;
+        }
+    }
+    self->len = w.len;
+    if (w.nerr > 0)
+        self->nerr += w.nerr;
+    self->seq = w.seq;
+    em_split_copy_state(self, &w);
+    return w.len;
 }
 
 int emitc_finish(EmitC *self)
