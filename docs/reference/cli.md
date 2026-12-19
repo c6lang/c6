@@ -250,7 +250,7 @@ CMake 安装与 `c6c install` 给出同一套落点：
 | `cmake --build build --target check-aux` | 单独跑 4 个 `aux` 用例（`check-tcc` / `ubcheck` / `safegate` / `bench-async`）；`bench-async` 需要 g++/rustc/go |
 | `cmake --build build --target fast` | **c6c 替换 c6 的快速门禁**（空闲历史 118 s ≈2 min；本轮共享机负载实测 360,974 ms，含 c99c6 11 s）：`lint` + `unitcheck`/`hello`/`ctest-c6c` + `runflag`/`testflag`/`outflag`/`pmtest`/`stage1check` + `objcheck`/`ldcheck`/`dyncheck`/`sharedcheck`/`sousecheck`/`printfcheck`/`esccheck`/`tmplcheck`/`bcheck`/`c99cli`/`c99ext`/`c99import`/`c99c6`/`ubcli`/`ubcli-complete`/`ubpp`/`dbgcheck`/`asmcheck`/`asmnativecheck`/`a64check`/`archcheck`/`wasmcheck`/`embedcheck`/`pkgcheck` + 外部语料 `c99suite`（c-testsuite 150 条）+ 上游 `tests1-check`/`tests2-check`/`ctutest` + LLVM 后端差分门禁（`C6C_LLVM_TARGETS`）。就是 CMake target `fast` 本身，不走 ctest |
 | `cmake --build build --target check-all-c6c` | **c6c 替换 c6 的全量门禁**（本轮实测 410,510 ms ≈6.8 min，含新增 `c6c99selfhost` 12/0 ≈3.5 min）：覆盖全量验收（自举 fixpoint O0/O1/O2/O3 / 三后端 / std 401 / tests 162+96 / 诊断 327 / c99test 112/0/跳过 1 / c99suite 149+超出口径 1 / `build-tcc` 编出 tcc 跑上游 tests2 118/8/18 + 第三代 selfhost / public C99 多文件自举 `c6c99selfhost`）再加 `tests1-check`、`tests2-check` 两条上游闸门；`kernelvmlinux` 缺内核树时按脚本输出 SKIP(0)（本次 `KERNEL_NO_DOWNLOAD=1`） |
-| `cmake --build build --target check-c6c` | 同一套 c6c 验收的 ctest 入口（`-L c6c -LE perf`，ON 树 8 条用例；OFF 树另加 92 条回归为 100 条；`check-c6c-perf` 再加性能/内存门槛） |
+| `cmake --build build --target check-c6c` | 同一套 c6c 验收的 ctest 入口（`-L c6c -LE perf`，ON 树 10 条用例；OFF 树另加 92 条回归为 102 条；`check-c6c-perf` 再加性能/内存门槛） |
 
 ### 标准库
 
