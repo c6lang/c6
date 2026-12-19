@@ -78,6 +78,8 @@ typedef enum EmitPrec EmitPrec;
 #define STD_EM_MAX_IMP      256    /* = 原独立实现 MAX_IMP */
 #define STD_EM_IMP_NAME_CAP 256    /* = 原独立实现 IMP_NAME_CAP */
 #define STD_EM_TODO_CAP     (8 * 1024 * 1024)  /* = 原独立实现 失败诊断趟的 dcap */
+#define STD_EM_MAX_RAW_IMPORTS 128             /* 单个源文件 raw import 扫描上限 */
+#define STD_EM_MAX_DEF      128                /* 命令行 -D / -U 上限 */
 
 /* 一个命令行输入；逐文件产物先全部留在内存，成功后才统一提交到磁盘。 */
 typedef struct StdEmItem {
@@ -117,6 +119,10 @@ typedef struct StdEmOpts {
     int nincdirs;
     const char *files[STD_EM_MAX_IN];
     int nfiles;
+    const char *defs[STD_EM_MAX_DEF];
+    int ndefs;
+    const char *undefs[STD_EM_MAX_DEF];
+    int nundefs;
 } StdEmOpts;
 
 static StdEmItem std_em_items[STD_EM_MAX_IN];
@@ -660,7 +666,8 @@ static void std_em_scan_includes(StdEmIncSet *set, const char *file_name,
 
 static int std_em_preprocess(Arena *a, const char *path, const char *src,
                              int len, const char *const *incdirs, int ninc,
-                             PpResult **out_pp, char **out_text, int *out_len)
+                             PpResult **out_pp, char **out_text, int *out_len,
+                             Str seed_src)
 {
     Str incs[STD_EM_MAX_INCDIRS] = { { LXS(0, 0) } };
     PpOpts o = pp_opts_default();
@@ -678,7 +685,8 @@ static int std_em_preprocess(Arena *a, const char *path, const char *src,
     *out_pp = 0;
     *out_text = (char *)src;
     *out_len = len;
-    if (!std_em_has_directive(src, len))
+    if (!std_em_has_directive(src, len)
+        && !(seed_src.s.len > 0 && seed_src.s.data))
         return 0;
     for (i = 0; i < ninc; i++)
         incs[i] = std_em_path(incdirs[i]);
@@ -699,7 +707,7 @@ static int std_em_preprocess(Arena *a, const char *path, const char *src,
     }
     pstr = std_em_path(path);
     sstr = (Str){ LXS((char *)src, len) };
-    r = pp_expand(a, pstr, sstr, &o, &files);
+    r = pp_expand_ext(a, pstr, sstr, &o, &files, seed_src);
     std_em_inc_free(&set);
     if (!r) {
         fprintf(stderr, "c6c: --emit-c-ast: %s: 预处理失败（内存不够？）\n",
@@ -723,6 +731,240 @@ static int std_em_preprocess(Arena *a, const char *path, const char *src,
     *out_text = r->text.s.data;
     *out_len = r->text.s.len;
     return 0;
+}
+
+/* 命令行 -D/-U 合成“种子文本”：只含 #define/#undef 行，不占目标源行号
+ * （pp_expand_ext 会把它静默装进宏表，不写扁平 token 流）。每文件重复拼一次
+ * 代价很小，字节语义与 native 的 <命令行 -D> 合成文件一致（无值 -D 记 1）。 */
+static Str std_em_cmd_seed(Arena *a, const StdEmOpts *o)
+{
+    int cap = 1;
+    int oo = 0;
+    int i = 0;
+    char *buf = 0;
+
+    for (i = 0; i < o->ndefs; i++)
+        cap += (int)strlen(o->defs[i]) + 32;
+    for (i = 0; i < o->nundefs; i++)
+        cap += (int)strlen(o->undefs[i]) + 16;
+    if (cap <= 1)
+        return (Str){ LXS(0, 0) };
+    buf = (char *)ARENA_ALLOC(a, cap, 1);
+    if (!buf)
+        return (Str){ LXS(0, 0) };
+    for (i = 0; i < o->ndefs; i++) {
+        const char *d = o->defs[i];
+        const char *eq = strchr(d, '=');
+        int nl = eq ? (int)(eq - d) : (int)strlen(d);
+
+        if (oo + 8 + nl + 2 < cap) {
+            memcpy(buf + oo, "#define ", (size_t)8);
+            oo += 8;
+            memcpy(buf + oo, d, (size_t)nl);
+            oo += nl;
+            buf[oo++] = ' ';
+            if (eq) {
+                int vl = (int)strlen(eq + 1);
+
+                if (oo + vl + 1 < cap) {
+                    memcpy(buf + oo, eq + 1, (size_t)vl);
+                    oo += vl;
+                }
+            } else {
+                buf[oo++] = '1';
+            }
+            buf[oo++] = '\n';
+        }
+    }
+    for (i = 0; i < o->nundefs; i++) {
+        int nl = (int)strlen(o->undefs[i]);
+
+        if (oo + 7 + nl + 1 < cap) {
+            memcpy(buf + oo, "#undef ", (size_t)7);
+            oo += 7;
+            memcpy(buf + oo, o->undefs[i], (size_t)nl);
+            oo += nl;
+            buf[oo++] = '\n';
+        }
+    }
+    buf[oo] = 0;
+    return (Str){ LXS(buf, oo) };
+}
+
+static Str std_em_seed_join(Arena *a, Str cmd, Str *parts, int nparts)
+{
+    int total = cmd.s.len;
+    int oo = 0;
+    int i = 0;
+    char *buf = 0;
+    Str z = { LXS(0, 0) };
+
+    for (i = 0; i < nparts; i++)
+        total += parts[i].s.len;
+    if (total <= 0)
+        return z;
+    buf = (char *)ARENA_ALLOC(a, total + 1, 1);
+    if (!buf)
+        return z;
+    if (cmd.s.len > 0) {
+        memcpy(buf + oo, cmd.s.data, (size_t)cmd.s.len);
+        oo += cmd.s.len;
+    }
+    for (i = 0; i < nparts; i++) {
+        if (parts[i].s.len > 0) {
+            memcpy(buf + oo, parts[i].s.data, (size_t)parts[i].s.len);
+            oo += parts[i].s.len;
+        }
+    }
+    buf[oo] = 0;
+    return (Str){ LXS(buf, oo) };
+}
+
+static int std_em_ident_start(int c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int std_em_ident_char(int c)
+{
+    return std_em_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+/* 行结束前跳到下一个换行（不消费换行）。 */
+static int std_em_skip_line(const char *src, int len, int i)
+{
+    while (i < len && src[i] != '\n')
+        i++;
+    return i;
+}
+
+/* 跳过空白与注释（不跳字符串；调用点先判字符串）。 */
+static int std_em_skip_ws_comments(const char *src, int len, int i)
+{
+    for (;;) {
+        if (i < len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r'
+                        || src[i] == '\n'))
+            i++;
+        else if (i + 1 < len && src[i] == '/' && src[i + 1] == '/')
+            i = std_em_skip_line(src, len, i + 2);
+        else if (i + 1 < len && src[i] == '/' && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(src[i] == '*' && src[i + 1] == '/'))
+                i++;
+            if (i + 1 < len)
+                i += 2;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+/* 从原始源里粗扫顶层 `import a.b;` 名字（跳过注释/字符串，不改动源）。
+ * 它只用于提前准备依赖模块的宏种子；真正哪些 import 有效仍由解析出的
+ * AST imports 决定。返回名字数，结果写到 out 的固定 stride 槽。 */
+static int std_em_scan_imports(const char *src, int len,
+                               char *out, int cap, int stride)
+{
+    int i = 0;
+    int n = 0;
+
+    if (!src || len <= 0 || !out || cap <= 0 || stride < 2)
+        return 0;
+    while (i < len) {
+        int c = (u8)src[i];
+
+        if (c == '/' && i + 1 < len && src[i + 1] == '/') {
+            i = std_em_skip_line(src, len, i + 2);
+            continue;
+        }
+        if (c == '/' && i + 1 < len && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(src[i] == '*' && src[i + 1] == '/')) {
+                if (src[i] == '\n') {
+                    /* nothing */
+                }
+                i++;
+            }
+            if (i + 1 < len)
+                i += 2;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            int q = c;
+
+            i++;
+            while (i < len && src[i] != q) {
+                if (src[i] == '\\' && i + 1 < len)
+                    i += 2;
+                else if (src[i] == '\n')
+                    break;
+                else
+                    i++;
+            }
+            if (i < len && src[i] == q)
+                i++;
+            continue;
+        }
+        if (std_em_ident_start(c)) {
+            int st = i;
+            int tl = 0;
+            int prev_ok = 0;
+
+            i++;
+            while (i < len && std_em_ident_char((u8)src[i]))
+                i++;
+            tl = i - st;
+            prev_ok = (st == 0 || (!std_em_ident_char((u8)src[st - 1])
+                                   && src[st - 1] != '.'));
+            if (tl != 6 || memcmp(src + st, "import", (size_t)6) != 0
+                || !prev_ok)
+                continue;
+            /* 读模块名：ident ('.' ident)* ';' */
+            {
+                int j = std_em_skip_ws_comments(src, len, i);
+                int dn = 0;
+                int ok = 0;
+                char *dst = out + n * stride;
+
+                for (;;) {
+                    int segs = 0;
+
+                    j = std_em_skip_ws_comments(src, len, j);
+                    if (j >= len || !std_em_ident_start((u8)src[j]))
+                        break;
+                    while (j < len && std_em_ident_char((u8)src[j])) {
+                        if (dn < stride - 1)
+                            dst[dn++] = src[j];
+                        j++;
+                    }
+                    segs = 1;
+                    if (!segs)
+                        break;
+                    j = std_em_skip_ws_comments(src, len, j);
+                    if (j < len && src[j] == '.') {
+                        if (dn < stride - 1)
+                            dst[dn++] = '.';
+                        j++;
+                        continue;
+                    }
+                    if (j < len && src[j] == ';') {
+                        j++;
+                        ok = 1;
+                    }
+                    break;
+                }
+                if (ok && dn > 0 && n < cap) {
+                    dst[dn] = 0;
+                    n++;
+                    i = j;
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+    return n;
 }
 
 /* 解析错误统一按 `文件:行:列: error: ...` 报（诊断面；不改任何判定，
@@ -804,6 +1046,24 @@ static int std_em_locate(void *ctx, AstUnit *u, int line, int col, Str *path,
     return 1;
 }
 
+/* 发射期告警（例如模块未知成员的隐式调用）：只在写产物那趟由 emitter 调，
+ * 坐标经同一个 pp 反查映射回真源；反查失败退回无坐标 c6c 前缀。 */
+static void std_em_warn(void *ctx, AstUnit *u, int line, int col,
+                        const char *msg)
+{
+    Str path = { LXS(0, 0) };
+    int ol = line;
+    int oc = col;
+
+    (void)ctx;
+    if (std_em_locate(0, u, line, col, &path, &ol, &oc)
+        && path.s.len > 0 && path.s.data)
+        fprintf(stderr, "%.*s:%d:%d: warning: %s\n",
+                path.s.len, path.s.data, ol, oc, msg ? msg : "");
+    else
+        fprintf(stderr, "c6c: warning: %s\n", msg ? msg : "");
+}
+
 /* 发射失败时把产物缓冲里的 TODO 注释摘出来打 stderr（纯诊断路径）。
  * 坐标段照 原独立实现 report_todos 拆成 path:line:col；区别只在诊断前缀。 */
 static void std_em_report_todos(char *buf, int need)
@@ -861,7 +1121,14 @@ static void std_em_report_todos(char *buf, int need)
             if (buf[t] < '0' || buf[t] > '9')
                 ok = 0;
         }
-        if (pend - pstart == 7 && memcmp(buf + pstart, "unknown", 7) == 0)
+        if (kend - j >= 11 && memcmp(buf + j, "c99 output:", 11) == 0) {
+            if (ok)
+                fprintf(stderr, "c6c: --emit-c-ast: %.*s: error: %.*s\n",
+                        pend - pstart, buf + pstart, kend - j, buf + j);
+            else
+                fprintf(stderr, "c6c: --emit-c-ast: error: %.*s\n",
+                        kend - j, buf + j);
+        } else if (pend - pstart == 7 && memcmp(buf + pstart, "unknown", 7) == 0)
             fprintf(stderr,
                     "c6c: --emit-c-ast: error: 未支持构造（无源位置）: %.*s\n",
                     kend - j, buf + j);
@@ -888,6 +1155,11 @@ static int std_em_imp_tlen[STD_EM_MAX_IMP];
 static int std_em_imp_state[STD_EM_MAX_IMP];      /* 0=没进 ap 1=递归中 2=已进 */
 static int std_em_imp_cli[STD_EM_MAX_IMP];        /* 1 = 命令行文件本身 */
 static void *std_em_imp_abuf[STD_EM_MAX_IMP];     /* 每个 import 自己的池 */
+static int std_em_imp_acap[STD_EM_MAX_IMP];       /* 池容量（重建 Arena 用） */
+static char *std_em_imp_src[STD_EM_MAX_IMP];      /* import 原始源（构建种子/解析） */
+static int std_em_imp_srclen[STD_EM_MAX_IMP];
+static int std_em_imp_ready[STD_EM_MAX_IMP];      /* 0=未建 1=递归中 2=已解析 */
+static Str std_em_imp_defs[STD_EM_MAX_IMP];       /* 该模块导出给 importer 的宏文本 */
 
 static char *std_em_dup_cstr(const char *s)
 {
@@ -1005,7 +1277,7 @@ static int std_em_imp_mod_rel(const char *name, char *out, int cap)
 
 static AstUnit *std_em_imp_parse_one(Arena *ca, const StdEmOpts *o,
                                      const char *path, char *src, int len,
-                                     int k, int *bad)
+                                     int k, int *bad, Str seed_src)
 {
     PpResult *ppr = 0;
     char *text = 0;
@@ -1015,7 +1287,7 @@ static AstUnit *std_em_imp_parse_one(Arena *ca, const StdEmOpts *o,
     Program *p = 0;
 
     if (std_em_preprocess(ca, path, src, len, o->incdirs, o->nincdirs,
-                          &ppr, &text, &tlen) != 0) {
+                          &ppr, &text, &tlen, seed_src) != 0) {
         *bad = 1;
         return 0;
     }
@@ -1036,11 +1308,13 @@ static AstUnit *std_em_imp_parse_one(Arena *ca, const StdEmOpts *o,
     std_em_imp_pp[k] = ppr;
     std_em_imp_text[k] = text;
     std_em_imp_tlen[k] = tlen;
+    std_em_imp_defs[k] = ppr ? ppr->defs_text : (Str){ LXS(0, 0) };
     return p->unit;
 }
 
-/* 解析一个还没登记的模块：模块名 -> 路径 -> 读盘 -> 解析 -> 记账。 */
-static int std_em_imp_discover(const StdEmOpts *o, const char *nm,
+/* 登记一个还没读过盘的模块：只定位路径、读原始源、建好它自己的池；
+ * 宏种子/解析放到 std_em_imp_build_rec（要先把它的直接依赖先建出来）。 */
+static int std_em_imp_open_raw(const StdEmOpts *o, const char *nm,
                                const char *from, int *bad)
 {
     char rel[STD_EM_PATH_CAP] = { 0 };
@@ -1052,9 +1326,10 @@ static int std_em_imp_discover(const StdEmOpts *o, const char *nm,
     int k = 0;
     long cap_l = 0;
     u8 *ab = 0;
-    Arena ca = { 0, 0, 0 };
-    AstUnit *u = 0;
 
+    k = std_em_imp_find_name(nm);
+    if (k >= 0)
+        return k;
     if (std_em_imp_mod_rel(nm, rel, (int)sizeof rel) != 0) {
         fprintf(stderr, "c6c: --emit-c-ast: import %s：模块名太长\n", nm);
         *bad = 1;
@@ -1076,19 +1351,8 @@ static int std_em_imp_discover(const StdEmOpts *o, const char *nm,
         }
         src = std_em_read(cand, &len);
     }
-    if (!src) {
-        fprintf(stderr,
-                "c6c: --emit-c-ast: 警告：import %s 找不到源文件（试过 -I 目录、"
-                "%s 所在目录与当前目录）——按 import 只带声明处理\n",
-                nm, from);
-        k = std_em_imp_note(0, nm, 0, 0);
-        if (k < 0) {
-            fprintf(stderr, "c6c: --emit-c-ast: import 闭包太大（最多 %d 个模块）\n",
-                    STD_EM_MAX_IMP);
-            *bad = 1;
-        }
-        return k;
-    }
+    if (!src)
+        return -1;                 /* 找不到：留给 AST walk 报原警告/兜底 */
     k = std_em_imp_note(0, nm, cand, 0);
     if (k < 0) {
         fprintf(stderr, "c6c: --emit-c-ast: import 闭包太大（最多 %d 个模块）\n",
@@ -1110,17 +1374,117 @@ static int std_em_imp_discover(const StdEmOpts *o, const char *nm,
         return -1;
     }
     std_em_imp_abuf[k] = ab;
-    ca = arena_make((void *)ab, (int)cap_l);
-    /* 传 std_em_imp_path[k]（dup 出来的稳定串），不能传 cand：cand 是栈缓冲，
-     * 返回就没了，而 unit->path 要活到发射阶段（注释/#line 里打它）。 */
-    u = std_em_imp_parse_one(&ca, o, std_em_imp_path[k], src, len, k, bad);
+    std_em_imp_acap[k] = (int)cap_l;
+    std_em_imp_src[k] = src;
+    std_em_imp_srclen[k] = len;
+    std_em_imp_defs[k] = (Str){ LXS(0, 0) };
+    std_em_imp_ready[k] = 0;
+    return k;
+}
+
+static int std_em_imp_build_rec(const StdEmOpts *o, int k, Str cmd_seed,
+                                int *bad);
+
+/* 先按 raw import 名单递归建好依赖（拿到它们导出的宏种子），再预处理+解析自己。 */
+static int std_em_imp_build_rec(const StdEmOpts *o, int k, Str cmd_seed,
+                                int *bad)
+{
+    char *names = 0;
+    int nscan = 0;
+    int np = 0;
+    int i = 0;
+    Str parts[STD_EM_MAX_RAW_IMPORTS] = { { LXS(0, 0) } };
+    Str seed = { LXS(0, 0) };
+    Arena ca = { 0, 0, 0 };
+    AstUnit *u = 0;
+
+    if (k < 0 || k >= std_em_imp_n)
+        return -1;
+    if (std_em_imp_ready[k] == 2)
+        return k;
+    if (std_em_imp_ready[k] == 1)
+        return k;                  /* 环：另一条递归正在建 */
+    std_em_imp_ready[k] = 1;
+    if (!std_em_imp_src[k] || !std_em_imp_abuf[k]) {
+        std_em_imp_ready[k] = 2;
+        return k;
+    }
+    names = (char *)malloc((size_t)(STD_EM_MAX_RAW_IMPORTS
+                                    * STD_EM_IMP_NAME_CAP));
+    if (!names) {
+        *bad = 1;
+        std_em_imp_ready[k] = 2;
+        return k;
+    }
+    nscan = std_em_scan_imports(std_em_imp_src[k], std_em_imp_srclen[k],
+                                names, STD_EM_MAX_RAW_IMPORTS,
+                                STD_EM_IMP_NAME_CAP);
+    for (i = 0; i < nscan; i++) {
+        const char *nm = names + i * STD_EM_IMP_NAME_CAP;
+        const char *from = std_em_imp_path[k] ? std_em_imp_path[k] : ".";
+        int dk = std_em_imp_find_name(nm);
+
+        if (dk < 0)
+            dk = std_em_imp_open_raw(o, nm, from, bad);
+        if (dk < 0)
+            continue;
+        if (std_em_imp_ready[dk] != 2)
+            std_em_imp_build_rec(o, dk, cmd_seed, bad);
+        if (std_em_imp_ready[dk] == 2 && std_em_imp_defs[dk].s.len > 0
+            && np < STD_EM_MAX_RAW_IMPORTS)
+            parts[np++] = std_em_imp_defs[dk];
+    }
+    free(names);
+    ca = arena_make(std_em_imp_abuf[k], std_em_imp_acap[k]);
+    seed = std_em_seed_join(&ca, cmd_seed, parts, np);
+    u = std_em_imp_parse_one(&ca, o, std_em_imp_path[k],
+                             std_em_imp_src[k], std_em_imp_srclen[k], k, bad,
+                             seed);
     std_em_imp_unit[k] = u;
+    std_em_imp_ready[k] = 2;
+    return k;
+}
+
+/* 解析一个还没登记的模块：模块名 -> 路径 -> 读盘 -> 解析 -> 记账。 */
+static int std_em_imp_discover(const StdEmOpts *o, const char *nm,
+                               const char *from, int *bad, Str cmd_seed)
+{
+    int k = std_em_imp_find_name(nm);
+    int ob = 0;
+
+    if (k >= 0) {
+        if (std_em_imp_ready[k] == 0)
+            std_em_imp_build_rec(o, k, cmd_seed, bad);
+        return k;
+    }
+    k = std_em_imp_open_raw(o, nm, from, &ob);
+    if (ob)
+        *bad = 1;
+    if (k < 0) {
+        if (!ob) {
+            fprintf(stderr,
+                    "c6c: --emit-c-ast: 警告：import %s 找不到源文件（试过 -I 目录、"
+                    "%s 所在目录与当前目录）——按 import 只带声明处理\n",
+                    nm, from);
+            k = std_em_imp_note(0, nm, 0, 0);
+            if (k < 0) {
+                fprintf(stderr,
+                        "c6c: --emit-c-ast: import 闭包太大（最多 %d 个模块）\n",
+                        STD_EM_MAX_IMP);
+                *bad = 1;
+            } else {
+                std_em_imp_ready[k] = 2;
+            }
+        }
+        return k;
+    }
+    std_em_imp_build_rec(o, k, cmd_seed, bad);
     return k;
 }
 
 /* DFS 后序：先把 import 的模块全部递归完，再 program_add_unit 自己。 */
 static int std_em_imp_walk(const StdEmOpts *o, AstProgram *ap, int idx,
-                           int depth, int *bad)
+                           int depth, int *bad, Str cmd_seed)
 {
     AstUnit *u = 0;
     int i = 0;
@@ -1141,16 +1505,14 @@ static int std_em_imp_walk(const StdEmOpts *o, AstProgram *ap, int idx,
 
         if (!nm)
             continue;
-        k = std_em_imp_find_name(nm);
-        if (k < 0)
-            k = std_em_imp_discover(o, nm,
-                                    std_em_imp_path[idx] ? std_em_imp_path[idx]
-                                                          : ".",
-                                    bad);
+        k = std_em_imp_discover(o, nm,
+                                std_em_imp_path[idx] ? std_em_imp_path[idx]
+                                                      : ".",
+                                bad, cmd_seed);
         free(nm);
         if (k < 0)
             continue;
-        if (std_em_imp_walk(o, ap, k, depth + 1, bad) != 0)
+        if (std_em_imp_walk(o, ap, k, depth + 1, bad, cmd_seed) != 0)
             return -1;
     }
     if (u)
@@ -1284,6 +1646,8 @@ static int std_emitc_dump(int argc, char **argv, int at)
     AstProgram *ap = 0;
     EmitOpts eo = { 0 };
     int had_err = 0;
+    int pre_bad = 0;
+    Str cmd_seed = { LXS(0, 0) };
     const char *outpath = "a.c";
 
     memset(&o, 0, sizeof o);
@@ -1385,6 +1749,44 @@ static int std_emitc_dump(int argc, char **argv, int at)
                 return 2;
             }
             o.incdirs[o.nincdirs++] = z + 2;
+            continue;
+        }
+        if (strcmp(z, "-D") == 0 || (z[0] == '-' && z[1] == 'D'
+                                     && z[2] != 0)) {
+            const char *val = z + 2;
+
+            if (*val == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "c6c: --emit-c-ast: -D 需要一个宏名\n");
+                    return 2;
+                }
+                val = argv[++i];
+            }
+            if (o.ndefs >= STD_EM_MAX_DEF) {
+                fprintf(stderr, "c6c: --emit-c-ast: -D 太多（最多 %d 个）\n",
+                        STD_EM_MAX_DEF);
+                return 2;
+            }
+            o.defs[o.ndefs++] = val;
+            continue;
+        }
+        if (strcmp(z, "-U") == 0 || (z[0] == '-' && z[1] == 'U'
+                                     && z[2] != 0)) {
+            const char *val = z + 2;
+
+            if (*val == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "c6c: --emit-c-ast: -U 需要一个宏名\n");
+                    return 2;
+                }
+                val = argv[++i];
+            }
+            if (o.nundefs >= STD_EM_MAX_DEF) {
+                fprintf(stderr, "c6c: --emit-c-ast: -U 太多（最多 %d 个）\n",
+                        STD_EM_MAX_DEF);
+                return 2;
+            }
+            o.undefs[o.nundefs++] = val;
             continue;
         }
         if (strcmp(z, "--") == 0)
@@ -1494,6 +1896,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
         fprintf(stderr, "c6c: --emit-c-ast: 内存不够（AstProgram）\n");
         return 1;
     }
+    cmd_seed = std_em_cmd_seed(&a, &o);
 
     /* 4) 预处理 + 解析全部输入；任何一个失败都不写输出 */
     for (i = 0; i < o.nfiles; i++) {
@@ -1503,10 +1906,47 @@ static int std_emitc_dump(int argc, char **argv, int at)
         int tlen = 0;
         Str pstr = { LXS(0, 0) };
         Str sstr = { LXS(0, 0) };
+        Str seed = { LXS(0, 0) };
         Program *p = 0;
+        char *names = 0;
+        int nscan = 0;
+        int np = 0;
+        int di = 0;
+        Str parts[STD_EM_MAX_RAW_IMPORTS] = { { LXS(0, 0) } };
 
+        if (!o.single_c || o.dump_ast || o.check) {
+            seed = cmd_seed;
+        } else {
+            names = (char *)malloc((size_t)(STD_EM_MAX_RAW_IMPORTS
+                                            * STD_EM_IMP_NAME_CAP));
+            if (!names) {
+                seed = cmd_seed;
+            } else {
+                nscan = std_em_scan_imports(it->src, it->src_len, names,
+                                            STD_EM_MAX_RAW_IMPORTS,
+                                            STD_EM_IMP_NAME_CAP);
+                for (di = 0; di < nscan; di++) {
+                    const char *nm = names + di * STD_EM_IMP_NAME_CAP;
+                    int dk = std_em_imp_find_name(nm);
+
+                    if (dk < 0)
+                        dk = std_em_imp_open_raw(&o, nm, it->input,
+                                                 &pre_bad);
+                    if (dk < 0)
+                        continue;
+                    if (std_em_imp_ready[dk] != 2)
+                        std_em_imp_build_rec(&o, dk, cmd_seed, &pre_bad);
+                    if (std_em_imp_ready[dk] == 2
+                        && std_em_imp_defs[dk].s.len > 0
+                        && np < STD_EM_MAX_RAW_IMPORTS)
+                        parts[np++] = std_em_imp_defs[dk];
+                }
+                free(names);
+                seed = std_em_seed_join(&a, cmd_seed, parts, np);
+            }
+        }
         if (std_em_preprocess(&a, it->input, it->src, it->src_len, o.incdirs,
-                              o.nincdirs, &ppr, &text, &tlen) != 0) {
+                              o.nincdirs, &ppr, &text, &tlen, seed) != 0) {
             had_err = 1;
             continue;
         }
@@ -1532,9 +1972,22 @@ static int std_emitc_dump(int argc, char **argv, int at)
         /* 命令行文件先进模块表（按它自己声明的 module 名），**不**在这里
          * program_add_unit —— ap 交给下面的后序走一遍建起来。 */
         if (it->unit) {
-            int k = std_em_imp_note(it->unit, std_em_mod_name_of(it->unit),
-                                    it->input, 1);
+            const char *mn = std_em_mod_name_of(it->unit);
+            int k = mn ? std_em_imp_find_name(mn) : -1;
 
+            /* 单文件预扫 import 可能先按模块名登记过同一份文件；命令行
+             * 显式给出的 TU 取代那份条目（同 module 只保留一个 unit，避免
+             * 既有 import 闭包又有 CLI 输入时重复定义）。 */
+            if (k < 0)
+                k = std_em_imp_note(it->unit, mn, it->input, 1);
+            else {
+                std_em_imp_unit[k] = it->unit;
+                std_em_imp_path[k] = std_em_dup_cstr(it->input);
+                std_em_imp_cli[k] = 1;
+                std_em_imp_state[k] = 0;
+                std_em_imp_ready[k] = 2;
+                std_em_imp_pp[k] = ppr;
+            }
             if (k < 0) {
                 fprintf(stderr, "c6c: --emit-c-ast: import 闭包太大"
                                 "（最多 %d 个模块）\n", STD_EM_MAX_IMP);
@@ -1543,8 +1996,12 @@ static int std_emitc_dump(int argc, char **argv, int at)
             }
             std_em_imp_text[k] = it->text;
             std_em_imp_tlen[k] = it->text_len;
+            std_em_imp_defs[k] = ppr ? ppr->defs_text : (Str){ LXS(0, 0) };
+            std_em_imp_ready[k] = 2;
         }
     }
+    if (pre_bad)
+        had_err = 1;
     if (had_err) {
         fprintf(stderr, "c6c: --emit-c-ast: 有错误，未写任何输出\n");
         return 1;
@@ -1565,7 +2022,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
             }
             if (k < 0)
                 continue;
-            std_em_imp_walk(&o, ap, k, 0, &ibad);
+            std_em_imp_walk(&o, ap, k, 0, &ibad, cmd_seed);
             if (ibad)
                 break;
         }
@@ -1635,6 +2092,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
         memset(&e, 0, sizeof e);
         emitc_open(&e, 0, 0, eo);
         emitc_set_locator(&e, std_em_locate, 0);
+        emitc_set_warner(&e, std_em_warn, 0);
         r = emitc_program(&e, ap);
         need = emitc_finish(&e);
         if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
@@ -1647,6 +2105,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
                 memset(&d, 0, sizeof d);
                 emitc_open(&d, dbuf, STD_EM_TODO_CAP, eo);
                 emitc_set_locator(&d, std_em_locate, 0);
+                emitc_set_warner(&d, std_em_warn, 0);
                 emitc_program(&d, ap);
                 emitc_finish(&d);
                 std_em_report_todos(dbuf, STD_EM_TODO_CAP - 1);
@@ -1662,6 +2121,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
         memset(&e, 0, sizeof e);
         emitc_open(&e, body, need + 1, eo);
         emitc_set_locator(&e, std_em_locate, 0);
+        emitc_set_warner(&e, std_em_warn, 0);
         r = emitc_program(&e, ap);
         got = emitc_finish(&e);
         if (got != need || r < 0 || emitc_errors(&e) > 0) {
@@ -1767,6 +2227,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
 
             emitc_open(&e, 0, 0, eo);
             emitc_set_locator(&e, std_em_locate, 0);
+        emitc_set_warner(&e, std_em_warn, 0);
             r = emitc_unit(&e, it->unit);
             need = emitc_finish(&e);
             if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
@@ -1777,6 +2238,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
                 if (dbuf) {
                     emitc_open(&d, dbuf, STD_EM_TODO_CAP, eo);
                     emitc_set_locator(&d, std_em_locate, 0);
+                emitc_set_warner(&d, std_em_warn, 0);
                     emitc_unit(&d, it->unit);
                     emitc_finish(&d);
                     std_em_report_todos(dbuf, STD_EM_TODO_CAP - 1);
@@ -1790,6 +2252,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
             memset(&e, 0, sizeof e);
             emitc_open(&e, body, need + 1, eo);
             emitc_set_locator(&e, std_em_locate, 0);
+        emitc_set_warner(&e, std_em_warn, 0);
             r = emitc_unit(&e, it->unit);
             got = emitc_finish(&e);
             if (got != need || r < 0 || emitc_errors(&e) > 0) {

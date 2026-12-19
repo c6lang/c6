@@ -212,6 +212,7 @@ struct PpMacro {
     int nloc;
     Str loc[PP_MAX_LOCALS];
     int defined;                 /* 0=已 #undef 或旧定义 */
+    int is_seed;                 /* 1=外部种子宏（导入/命令行），可被源重定义静默取代 */
 };
 
 struct PpMap {
@@ -246,6 +247,7 @@ struct PpResult {
     int oom;                     /* Arena 分配失败标志 */
     PpFile *reg;                 /* 文件注册表副本（pp_locate 用） */
     int nreg;
+    Str defs_text;               /* 展开后仍生效的源宏（可导入下一 TU 的种子文本） */
 };
 
 struct PpOut {
@@ -302,6 +304,8 @@ struct Pp {
     int out_col;
     int last_kind;
     int last_char;
+    int in_seed;                 /* 1=正在静默安装种子宏 */
+    int host_dirent;             /* 1=源里已包含 <dirent.h>（系统头 opaque，但条件编译宏按宿主已知） */
 };
 
 /* ---- 前向声明 ---- */
@@ -853,12 +857,16 @@ static PpMacro *pp_macro_define(Pp *pp, Str name, int kind, int def_file,
     PpMacro *m = 0;
 
     if (old) {
-        pp_err(pp, def_line, def_col);
+        /* 导入/命令行种子宏可以被源文件重定义静默取代；源内重定义仍按
+         * 原口径记 nerr（pp 自测 e4 钉住这一点）。 */
+        if (!old->is_seed && !pp->in_seed)
+            pp_err(pp, def_line, def_col);
         old->defined = 0;
     }
     m = pp_macro_alloc(pp, name, kind);
     if (!m)
         return 0;
+    m->is_seed = pp->in_seed ? 1 : 0;
     m->def_file = def_file;
     m->def_line = def_line;
     m->def_col = def_col;
@@ -1757,6 +1765,21 @@ static i64 pp_ev_ternary(PpEv *self)
     return c != 0 ? tv : fv;
 }
 
+/* C99 发射路径把系统头当 opaque（输出 C 里仍保留 #include 由 gcc 编译），
+ * 但 #if defined(DT_DIR) 之类的条件仍要按宿主头语义成立：glibc <dirent.h>
+ * 用自引用宏定义 DT_*，native -E 展开系统头时能看到。这里在已包含该头时
+ * 让 defined()/#ifdef 认出这些名字，表达式里的 DT_DIR 标识符原样留给 gcc。 */
+static int pp_host_macro_defined(Pp *pp, Str name)
+{
+    if (!pp || !pp->host_dirent)
+        return 0;
+    return pp_streq_c(name, "DT_UNKNOWN") || pp_streq_c(name, "DT_FIFO")
+           || pp_streq_c(name, "DT_CHR") || pp_streq_c(name, "DT_DIR")
+           || pp_streq_c(name, "DT_BLK") || pp_streq_c(name, "DT_REG")
+           || pp_streq_c(name, "DT_LNK") || pp_streq_c(name, "DT_SOCK")
+           || pp_streq_c(name, "DT_WHT");
+}
+
 /* 求值一条 #if/#elif 表达式（toks 已去掉指令名与换行） */
 static int pp_eval_if(Pp *pp, PpTok *toks, int n, PpTok *at)
 {
@@ -1796,7 +1819,8 @@ static int pp_eval_if(Pp *pp, PpTok *toks, int n, PpTok *at)
                 pp_err(pp, at->line, at->col);
             }
             m = have ? pp_macro_find(pp, name) : 0;
-            val = pp_mk_num_i64(pp, m ? 1 : 0, at);
+            val = pp_mk_num_i64(pp, (m || (have && pp_host_macro_defined(pp, name))) ? 1 : 0,
+                                at);
             pp_tb_push(pp, &defs, val);
             continue;
         }
@@ -3007,6 +3031,23 @@ static void pp_do_define(Pp *pp, PpTok *d, int dn, int mapped_line,
     }
 }
 
+/* glibc <dirent.h> 的 DT_* 既是枚举成员又是自引用宏，且在严格 -std=c99 /
+ * _POSIX_C_SOURCE 下枚举被 feature 宏藏起来。C99 发射路径不展开系统头，
+ * 但源码条件 `#if defined(DT_DIR)` 与表达式 `e->d_type == DT_DIR` 都要有
+ * 正确语义：遇到 opaque 的 <dirent.h> 时直接补上 Linux ABI 常量值。 */
+static void pp_define_host_dirent(Pp *pp)
+{
+    pp_predefine(pp, "DT_UNKNOWN", "0", PT_NUM);
+    pp_predefine(pp, "DT_FIFO", "1", PT_NUM);
+    pp_predefine(pp, "DT_CHR", "2", PT_NUM);
+    pp_predefine(pp, "DT_DIR", "4", PT_NUM);
+    pp_predefine(pp, "DT_BLK", "6", PT_NUM);
+    pp_predefine(pp, "DT_REG", "8", PT_NUM);
+    pp_predefine(pp, "DT_LNK", "10", PT_NUM);
+    pp_predefine(pp, "DT_SOCK", "12", PT_NUM);
+    pp_predefine(pp, "DT_WHT", "14", PT_NUM);
+}
+
 static void pp_do_include(Pp *pp, PpTok *hash_tok, PpTok *d, int dn,
                           int mapped_line, int cur_fid, int line_adj,
                           PpTokBuf *out)
@@ -3057,6 +3098,11 @@ static void pp_do_include(Pp *pp, PpTok *hash_tok, PpTok *d, int dn,
         return;
     }
     if (is_system && !pp->opts.expand_system) {
+        if (pp_streq_c(name, "dirent.h") || pp_streq_c(name, "bits/dirent.h")) {
+            if (!pp->host_dirent)
+                pp_define_host_dirent(pp);
+            pp->host_dirent = 1;
+        }
         pp_emit_opaque(pp, hash_tok, d, dn, out, cur_fid, line_adj);
         return;
     }
@@ -3190,7 +3236,8 @@ static void pp_do_directive(Pp *pp, PpTok *hash_tok, PpTok *d, int dn,
             pp_err(pp, mapped_line, col);
             return;
         }
-        isdef = pp_macro_find(pp, d[1].text) != 0;
+        isdef = pp_macro_find(pp, d[1].text) != 0
+                || pp_host_macro_defined(pp, d[1].text);
         val = pp_streq_c(d[0].text, "ifdef") ? isdef : !isdef;
         conds[*pncond].parent = parent;
         conds[*pncond].active = parent && val;
@@ -3378,6 +3425,152 @@ static Str pp_trigraphs(Pp *pp, Str src)
     return (Str){ LXS(buf, k) };
 }
 
+/* 把当前仍生效的源宏渲染成一段 `#define` 文本（供 importer 预处理种子）。
+ * 只导出对象/函数宏：角色宏是解析层语法，不跨 TU 传播。内建预定义宏
+ * （__STDC__ 等，def_line=0）不导出，目标 TU 会在 pp_expand 里重新预定义。 */
+static void pp_exp_put(char *buf, int cap, int *o, const char *p, int n)
+{
+    int i = 0;
+
+    if (!buf || !o || !p || n <= 0)
+        return;
+    while (i < n && *o < cap - 1) {
+        buf[*o] = p[i];
+        (*o)++;
+        i++;
+    }
+}
+
+static Str pp_export_defines(Pp *pp)
+{
+    PpMacro *m = 0;
+    int cap = 1;
+    int o = 0;
+    int i = 0;
+    char *buf = 0;
+
+    if (!pp)
+        return pp_empty();
+    for (m = pp->macros; m; m = m->next) {
+        if (!m->defined || m->def_line <= 0 || m->kind == PP_M_ROLE)
+            continue;
+        cap += 32 + m->name.s.len + m->vname.s.len;
+        for (i = 0; i < m->nparams && i < PP_MAX_PARAMS; i++)
+            cap += 8 + m->pname[i].s.len;
+        for (i = 0; i < m->nbody; i++)
+            cap += 8 + m->body[i].text.s.len;
+    }
+    if (cap <= 1)
+        return pp_empty();
+    buf = (char *)ARENA_ALLOC(pp->a, cap, 1);
+    if (!buf)
+        return pp_empty();
+    for (m = pp->macros; m; m = m->next) {
+        int prev_kind = 0;
+        int prev_ch = 0;
+
+        if (!m->defined || m->def_line <= 0 || m->kind == PP_M_ROLE)
+            continue;
+        pp_exp_put(buf, cap, &o, "#define ", 8);
+        pp_exp_put(buf, cap, &o, m->name.s.data, m->name.s.len);
+        if (m->kind == PP_M_FUNC) {
+            pp_exp_put(buf, cap, &o, "(", 1);
+            for (i = 0; i < m->nparams && i < PP_MAX_PARAMS; i++) {
+                if (i > 0)
+                    pp_exp_put(buf, cap, &o, ", ", 2);
+                pp_exp_put(buf, cap, &o, m->pname[i].s.data,
+                           m->pname[i].s.len);
+            }
+            if (m->variadic) {
+                if (m->nparams > 0)
+                    pp_exp_put(buf, cap, &o, ", ", 2);
+                if (m->vname.s.len > 0)
+                    pp_exp_put(buf, cap, &o, m->vname.s.data,
+                               m->vname.s.len);
+                pp_exp_put(buf, cap, &o, "...", 3);
+            }
+            pp_exp_put(buf, cap, &o, ")", 1);
+        }
+        if (m->nbody > 0)
+            pp_exp_put(buf, cap, &o, " ", 1);
+        for (i = 0; i < m->nbody; i++) {
+            PpTok *t = &m->body[i];
+
+            if (i > 0) {
+                int need = pp_tok_space(t);
+
+                if (!need && prev_kind != 0
+                    && pp_merge_risk(prev_kind, prev_ch, t))
+                    need = 1;
+                if (need)
+                    pp_exp_put(buf, cap, &o, " ", 1);
+            }
+            pp_exp_put(buf, cap, &o, t->text.s.data, t->text.s.len);
+            prev_kind = t->kind;
+            if (t->text.s.len > 0)
+                prev_ch = (u8)t->text.s.data[t->text.s.len - 1];
+        }
+        pp_exp_put(buf, cap, &o, "\n", 1);
+    }
+    buf[o] = 0;
+    return (Str){ LXS(buf, o) };
+}
+
+/* 静默安装种子文本里的 `#define`/`#undef` 行：不产出/不推扁平流，所以
+ * 目标文件的行号、映射与诊断坐标完全不变。种子宏标 is_seed=1，目标源
+ * 之后自行 `#define` 同名宏时静默覆盖（与 import 文本先于源定义的语义一致）。 */
+static void pp_seed_apply(Pp *pp, Str text)
+{
+    int count = 0;
+    PpTok *toks = 0;
+    int n = 0;
+    int i = 0;
+
+    if (!pp || text.s.len <= 0 || !text.s.data)
+        return;
+    count = pp_lex(text, 0, 0, 0);
+    toks = (PpTok *)ARENA_ALLOC(pp->a, (count + 1) * (int)sizeof(PpTok), 8);
+    if (!toks)
+        return;
+    n = pp_lex(text, 0, toks, count + 1);
+    pp->in_seed = 1;
+    while (i < n) {
+        PpTok *t = &toks[i];
+
+        if (t->kind == PT_NEWLINE) {
+            i++;
+            continue;
+        }
+        if (pp_tok_bol(t) && pp_tok_is(t, "#")) {
+            int j = i + 1;
+            int dn = 0;
+
+            while (j < n && toks[j].kind != PT_NEWLINE)
+                j++;
+            dn = j - (i + 1);
+            if (dn > 0 && toks[i + 1].kind == PT_IDENT) {
+                if (pp_streq_c(toks[i + 1].text, "define")) {
+                    pp_do_define(pp, &toks[i + 1], dn, t->line, 0);
+                } else if (pp_streq_c(toks[i + 1].text, "undef")) {
+                    if (dn >= 2 && toks[i + 2].kind == PT_IDENT) {
+                        PpMacro *m = pp_macro_find(pp, toks[i + 2].text);
+
+                        if (m) {
+                            m->defined = 0;
+                            m->undef_seq = pp->seq + 1;
+                        }
+                    }
+                }
+            }
+            i = j < n ? j + 1 : j;
+            continue;
+        }
+        while (i < n && toks[i].kind != PT_NEWLINE)
+            i++;
+    }
+    pp->in_seed = 0;
+}
+
 static void pp_process_file(Pp *pp, int file_id, PpTokBuf *out)
 {
     Str src = pp_trigraphs(pp, pp->reg[file_id].content);
@@ -3503,7 +3696,8 @@ PpOpts pp_opts_default(void)
     return o;
 }
 
-PpResult *pp_expand(Arena *a, Str path, Str src, PpOpts *opts, PpFiles *files)
+PpResult *pp_expand_ext(Arena *a, Str path, Str src, PpOpts *opts,
+                        PpFiles *files, Str seed_src)
 {
     Pp pp = { 0 };
     PpTokBuf flat = { 0, 0, 0 };
@@ -3541,6 +3735,8 @@ PpResult *pp_expand(Arena *a, Str path, Str src, PpOpts *opts, PpFiles *files)
     pp_predefine(&pp, "__STDC__", "1", PT_NUM);
     pp_predefine(&pp, "__STDC_HOSTED__", "1", PT_NUM);
     pp_predefine(&pp, "__STDC_VERSION__", "199901L", PT_NUM);
+    if (seed_src.s.len > 0 && seed_src.s.data)
+        pp_seed_apply(&pp, seed_src);
     pp_tb_init(&flat);
     pp_process_file(&pp, 0, &flat);
     pp_stk_init(&st);
@@ -3571,7 +3767,15 @@ PpResult *pp_expand(Arena *a, Str path, Str src, PpOpts *opts, PpFiles *files)
     r->oom = pp.oom;
     r->reg = reg;
     r->nreg = pp.nreg;
+    r->defs_text = pp_export_defines(&pp);
     return r;
+}
+
+PpResult *pp_expand(Arena *a, Str path, Str src, PpOpts *opts, PpFiles *files)
+{
+    Str none = pp_empty();
+
+    return pp_expand_ext(a, path, src, opts, files, none);
 }
 
 int pp_locate(PpResult *self, int out_line, int out_col, PpLoc *out)

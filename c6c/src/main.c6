@@ -331,7 +331,7 @@ static int std_emitc_dump(int argc, char **argv, int at);
  * 默认是真实逐文件模式（一次调用、跨 TU peers），只有 --single-c 才合并。 */
 static int c6c_emit_ast(const char *out)
 {
-    int cap = 16 + O.nfiles + O.nincs * 2;
+    int cap = 16 + O.nfiles + O.nincs * 2 + O.ndefs * 2 + O.nundefs * 2;
     char **av = (char **)calloc((size_t)cap, sizeof(*av));
     int n = 0;
     int i = 0;
@@ -366,6 +366,14 @@ static int c6c_emit_ast(const char *out)
     for (i = 0; i < O.nincs; i++) {
         av[n++] = (char *)"-I";
         av[n++] = (char *)O.incs[i];
+    }
+    for (i = 0; i < O.ndefs; i++) {
+        av[n++] = (char *)"-D";
+        av[n++] = (char *)O.defs[i];
+    }
+    for (i = 0; i < O.nundefs; i++) {
+        av[n++] = (char *)"-U";
+        av[n++] = (char *)O.undefs[i];
     }
     if (O.single_c)
         av[n++] = (char *)"--single-c";
