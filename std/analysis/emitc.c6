@@ -3505,11 +3505,22 @@ static int em_gc_call_kind(EmitC *self, AstExpr *e)
     AstType *rt = 0;
     AstType *base = 0;
     int k = 0;
+    int si = 0;
 
     if (!self || !e || e->kind != AE_CALL)
         return 0;
     if (e->a && e->a->kind == AE_IDENT && em_str_is(e->a->name, "move"))
         return 0;
+    /* async 函数调用返回的是 struct <fn>_task * 句柄，不是托管值的所有权；
+     * 即便声明返回类型是 shared/own/@T 也不能把它当 c6_gc_tmp 热值包。 */
+    if (e->a && e->a->kind == AE_IDENT) {
+        si = em_sym_find(self, e->a->name, 1 << EM_SYM_FUNC);
+        if (si >= 0 && self->su_decl[si]
+            && (self->su_decl[si]->flags & AST_DF_ASYNC))
+            return 0;
+        if (em_async_fn_by_name(self, e->a->name) >= 0)
+            return 0;
+    }
     rt = em_expr_type(self, e);
     k = em_gc_kind_of(rt, &base);
     if (k == 1 || k == 3 || k == 4)
@@ -3565,6 +3576,17 @@ static int em_gc_expr_contains_tmp(EmitC *self, AstExpr *e)
         if (e->a && e->a->kind == AE_IDENT && em_str_is(e->a->name, "move"))
             return 1;
         if (em_gc_call_kind(self, e) > 0)
+            return 1;
+    }
+    /* 托管返回值的 await：父任务侧先 retain 成临时热值，消费/语句尾要归还 */
+    if (self->async_active && e->kind == AE_AWAIT) {
+        AstType *wt = em_async_await_type(self, e);
+        AstType *wb = 0;
+        int wk = 0;
+
+        if (wt)
+            wk = em_gc_kind_of(em_resolve_td(self, wt), &wb);
+        if (wk == 1 || wk == 3 || wk == 4)
             return 1;
     }
     if (em_gc_expr_contains_tmp(self, e->a))
@@ -10071,6 +10093,7 @@ static void em_expr(EmitC *self, AstExpr *e)
     int gccall = 0;
     int gcmove = 0;
     int gcat = 0;
+    int gcawait = 0;
     int gckeep = 0;
     int gcwrap = 0;
     AstType *gbase = 0;
@@ -10093,13 +10116,26 @@ static void em_expr(EmitC *self, AstExpr *e)
     if (self && self->need_gc && e && e->kind == AE_UNARY
         && em_str_is(e->name, "@") && e->a && e->a->kind == AE_FSTRING)
         gcat = 1;
-    if (gccall > 0 || gcmove || gcat) {
+    /* [GC+async] 托管返回值的 await 结果在父任务里是独立一份所有权，消费语境
+     * （gc_keep=1）直接转移，否则包成 c6_gc_tmp 临时借用值由语句尾 flush。 */
+    if (self && self->need_gc && self->async_active && e
+        && e->kind == AE_AWAIT) {
+        AstType *wt = em_async_await_type(self, e);
+        int wk = 0;
+
+        if (wt)
+            wk = em_gc_kind_of(em_resolve_td(self, wt), &gbase);
+        if (wk == 1 || wk == 3 || wk == 4)
+            gcawait = 1;
+    }
+    if (gccall > 0 || gcmove || gcat || gcawait) {
         gckeep = self->gc_keep;
         self->gc_keep = 0;
         if (!gckeep) {
             gcwrap = 1;
-            if (gccall > 0) {
-                (void)em_gc_kind_of(em_expr_type(self, e), &gbase);
+            if (gccall > 0 || gcawait) {
+                if (gccall > 0)
+                    (void)em_gc_kind_of(em_expr_type(self, e), &gbase);
                 em_str(self, "((");
                 if (gbase)
                     em_type_name(self, gbase);
@@ -10114,7 +10150,7 @@ static void em_expr(EmitC *self, AstExpr *e)
     em_expr_inner(self, e);
     if (gcwrap) {
         em_ch(self, ')');
-        if (gccall > 0)
+        if (gccall > 0 || gcawait)
             em_ch(self, ')');
     }
 }
@@ -14026,7 +14062,10 @@ static int em_foreach_iter(EmitC *self, AstStmt *s)
     em_ch(self, ' ');
     em_iter_slot(self, k);
     em_str(self, " = ");
+    if (iter_own && em_gc_rhs_fresh(self, s->expr))
+        self->gc_keep = 1;
     em_expr(self, s->expr);
+    self->gc_keep = 0;
     em_str(self, ";\n");
     if (iter_own)
         em_cleanup_gc_rel_add(self, em_empty(), k, outer_scope);
@@ -15020,10 +15059,20 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             int k = self->seq;
             int bind_mgd = 0;
             int iter_scope = 0;
+            int strlit = 0;
+            int iter_tmp = 0;
+            AstType *st = 0;
 
             if (!cel) {
                 cel = em_array_elem(self, s->expr, &an);
                 arr = (cel != 0);
+            }
+            /* 字符串字面量退化成 char 数组（含结尾 NUL）：长度用 sizeof
+             * 字面量，值按 arr 下标取，避免把 AE_STR 当 char * 误当指针。 */
+            if (!cel && s->expr && s->expr->kind == AE_STR) {
+                cel = &self->syn_char;
+                arr = 1;
+                strlit = 1;
             }
             if (!cel) {
                 /* 既不是切片也不是定长数组：试迭代器协议 has()/next() */
@@ -15036,11 +15085,23 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
                 em_str(self, ";\n");
                 return;
             }
-            if (!em_simple(s->expr)) {
-                em_indent(self);
-                em_todo(self, "AS_FOREACH (needs simple iterable)", s->line, s->col);
-                em_str(self, ";\n");
-                return;
+            /* 切片表达式（如 head2(s)）只求值一次：先存进块内临时槽。 */
+            if (!em_simple(s->expr) && !strlit) {
+                AstType *st0 = 0;
+
+                if (!arr) {
+                    st0 = em_resolve_td(self, em_expr_type(self, s->expr));
+                    if (st0 && st0->kind == AT_SLICE) {
+                        st = st0;
+                        iter_tmp = 1;
+                    }
+                }
+                if (!iter_tmp) {
+                    em_indent(self);
+                    em_todo(self, "AS_FOREACH (needs simple iterable)", s->line, s->col);
+                    em_str(self, ";\n");
+                    return;
+                }
             }
             if (b1) {
                 ibind = b0;
@@ -15053,6 +15114,15 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             em_indent(self);
             em_str(self, "{\n");
             self->indent++;
+            if (iter_tmp) {
+                em_indent(self);
+                em_type_decl(self, st, em_empty());
+                em_str(self, " c6fs");
+                em_i64(self, k);
+                em_str(self, " = ");
+                em_expr(self, s->expr);
+                em_str(self, ";\n");
+            }
             em_indent(self);
             em_str(self, "size_t c6fe");
             em_i64(self, k);
@@ -15061,9 +15131,17 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
             em_str(self, "for (; c6fe");
             em_i64(self, k);
             em_str(self, " < ");
-            if (arr)
+            if (strlit) {
+                em_str(self, "sizeof(\"");
+                em_esc_str(self, s->expr->text);
+                em_str(self, "\")");
+            } else if (arr) {
                 em_i64(self, an);
-            else {
+            } else if (iter_tmp) {
+                em_str(self, "c6fs");
+                em_i64(self, k);
+                em_str(self, ".len");
+            } else {
                 em_sub(self, s->expr, EP_POSTFIX);
                 em_str(self, ".len");
             }
@@ -15091,7 +15169,11 @@ static void em_stmt_core(EmitC *self, AstStmt *s)
                 em_indent(self);
                 em_type_decl(self, ve, vbind->name);
                 em_str(self, " = ");
-                if (arr) {
+                if (iter_tmp) {
+                    em_str(self, "c6fs");
+                    em_i64(self, k);
+                    em_str(self, ".data");
+                } else if (arr) {
                     em_sub(self, s->expr, EP_POSTFIX);
                 } else {
                     em_sub(self, s->expr, EP_POSTFIX);
@@ -18602,6 +18684,19 @@ static int em_async_managed_type(EmitC *self, AstType *t)
     return 0;
 }
 
+/* 需要在任务前缀/val 槽持有一份引用计数的类型（weak 不算所有权）。 */
+static int em_async_owned_type(EmitC *self, AstType *t)
+{
+    AstType *base = 0;
+    int k = 0;
+
+    t = em_resolve_td(self, t);
+    if (!t)
+        return 0;
+    k = em_gc_kind_of(t, &base);
+    return k == 1 || k == 3 || k == 4;
+}
+
 static AstUnit *em_async_decl_unit(EmitC *self, AstDecl *d)
 {
     int i = 0;
@@ -18626,7 +18721,7 @@ static int em_async_fn_add(EmitC *self, AstDecl *d)
     for (p = d->params; p; p = p->next) {
         if (!p->type || em_str_is(p->name, "..."))
             continue;
-        if (em_async_managed_type(self, p->type))
+        if (em_async_owned_type(self, p->type))
             nmgd++;
     }
     fallible = ((d->flags & AST_DF_FALLIBLE) != 0)
@@ -18862,6 +18957,59 @@ static void em_async_push_task_cleanup(EmitC *self, Str name, int field)
     self->cl[self->n_cl].fn = em_empty();
     self->cl[self->n_cl].var = name;
     self->n_cl++;
+}
+
+/* [GC+async] 帧字段清理项：和普通清理共用同一清理栈，field>=0 时由
+ * em_async_cleanup_one 按帧字段发射；跨 await 的 site guard/回卷/作用域收尾
+ * 都按登记时点静态展开，因此帧里托管的槽都会被放回。 */
+static void em_async_gc_cleanup_field(EmitC *self, int gc_kind, i64 gc_n,
+                                      int field, Str var)
+{
+    int idx = 0;
+
+    if (!self || field < 0)
+        return;
+    if (self->n_cl >= EMITC_MAX_CLEANUPS) {
+        em_todo(self, "async managed local (cleanup stack full)", 0, 0);
+        return;
+    }
+    idx = self->n_cl++;
+    self->cl[idx].body = 0;
+    self->cl[idx].is_err = 0;
+    self->cl[idx].scope = self->n_sc > 0 ? self->n_sc - 1 : 0;
+    self->cl[idx].kind = gc_kind;
+    self->cl[idx].slot_k = -1;
+    self->cl[idx].field = field;
+    self->cl[idx].fn = em_empty();
+    self->cl[idx].var = var;
+    self->cl[idx].gc_n = gc_n > 0 ? gc_n : 1;
+}
+
+static void em_async_gc_cleanup_add(EmitC *self, AstDecl *d, int field)
+{
+    AstType *base = 0;
+    AstType *el = 0;
+    i64 n = 1;
+    int k = 0;
+    int ak = 0;
+
+    if (!self || !d || field < 0)
+        return;
+    if (d->flags & (AST_DF_STATIC | AST_DF_EXTERN))
+        return;
+    k = em_gc_kind_of(d->type, &base);
+    if (k == 0)
+        ak = em_gc_array_info(d->type, &el, &n);
+    if (k == 0 && ak == 0)
+        return;
+    if (k == 2)
+        em_async_gc_cleanup_field(self, EM_CL_GC_WEAK, 1, field, d->name);
+    else if (k > 0)
+        em_async_gc_cleanup_field(self, EM_CL_GC_VAR, 1, field, d->name);
+    else if (ak == 2)
+        em_async_gc_cleanup_field(self, EM_CL_GC_ARR_WEAK, n, field, d->name);
+    else
+        em_async_gc_cleanup_field(self, EM_CL_GC_ARR, n, field, d->name);
 }
 
 static int em_async_is_generic_task(EmitC *self, AstExpr *e)
@@ -19582,6 +19730,17 @@ static void em_async_prep_await(EmitC *self, AstExpr *e)
             em_async_site_guard(self, fresh && !isagg ? child_off : -1);
             if (!isvoid)
                 em_async_load_ret(self, fi, child_off, res_off, rt);
+            /* 子任务 val 持有一份引用；取回结果时先 retain 成父任务表达式里的
+             * 独立所有权，随后销毁子任务才不会把结果指针一起释放掉。 */
+            if (!isvoid && em_async_owned_type(self, rt)) {
+                self->need_gc = 1;
+                self->need_gc_hooks = 1;
+                em_indent(self);
+                em_fexp(self, res_off);
+                em_str(self, " = c6_gc_retain(");
+                em_fexp(self, res_off);
+                em_str(self, ");\n");
+            }
             if (fresh && !isagg) {
                 em_indent(self);
                 em_str(self, "c6_co_destroy(");
@@ -19645,6 +19804,15 @@ static void em_async_prep_await(EmitC *self, AstExpr *e)
                 em_fexp(self, child_off);
                 em_str(self, ") + 16))));\n");
             }
+        }
+        if (!isvoid && em_async_owned_type(self, rt)) {
+            self->need_gc = 1;
+            self->need_gc_hooks = 1;
+            em_indent(self);
+            em_fexp(self, res_off);
+            em_str(self, " = c6_gc_retain(");
+            em_fexp(self, res_off);
+            em_str(self, ");\n");
         }
         em_aw_add(self, e, mode, res_off, child_off, ti, 0);
         return;
@@ -19944,7 +20112,7 @@ static void em_async_func_def(EmitC *self, AstDecl *d)
         for (p = d->params; p; p = p->next) {
             if (em_str_is(p->name, "..."))
                 break;
-            if (em_async_managed_type(self, p->type)) {
+            if (em_async_owned_type(self, p->type)) {
                 em_indent(self);
                 em_str(self, "c6_gc_retain((void *)");
                 em_fexp(self, idx);
@@ -19959,6 +20127,24 @@ static void em_async_func_def(EmitC *self, AstDecl *d)
             }
             idx++;
         }
+    }
+    /* weak 形参不放进任务前缀的所有权槽；它作为弱槽登记在帧字段上，对象
+     * 释放时弱表会把它清成 NULL，销毁/返回前由清理项注销该槽。 */
+    idx = param_base;
+    for (p = d->params; p; p = p->next) {
+        if (em_str_is(p->name, "..."))
+            break;
+        if (p->type && em_async_managed_type(self, p->type)
+            && !em_async_owned_type(self, p->type)) {
+            em_indent(self);
+            em_str(self, "c6_gc_weak_store((void **)&(");
+            em_fexp(self, idx);
+            em_str(self, "), ");
+            em_fexp(self, idx);
+            em_str(self, ");\n");
+            em_async_gc_cleanup_field(self, EM_CL_GC_WEAK, 1, idx, p->name);
+        }
+        idx++;
     }
     em_indent(self);
     em_str(self, "if (c6_co_gate2(c6_task, 1L)) return 0;\n");
@@ -20163,6 +20349,114 @@ static void em_async_func_def(EmitC *self, AstDecl *d)
         em_todo(self, "async body exceeds buffer", d->line, d->col);
 }
 
+/* [GC+async] 表达式是否直接给出可转移的所有权（含托管返回值 await）。 */
+static int em_async_gc_rhs_fresh(EmitC *self, AstExpr *e)
+{
+    AstType *wt = 0;
+
+    if (em_gc_rhs_fresh(self, e))
+        return 1;
+    if (!self || !e || e->kind != AE_AWAIT)
+        return 0;
+    wt = em_async_await_type(self, e);
+    if (!wt)
+        return 0;
+    return em_async_owned_type(self, wt);
+}
+
+/* [GC+async] 托管帧字段声明初值：与 em_gc_var_init_rhs 同口径，槽地址换成
+ * 帧字段（em_gc_slot_ref 走 em_expr，异步名解析会落到帧字段）。 */
+static void em_async_gc_var_init_rhs(EmitC *self, AstDecl *d, int field,
+                                     int mgk)
+{
+    AstExpr *e = d ? d->init : 0;
+    AstType *rb = 0;
+    int rk = 0;
+
+    if (!self || !d || !e || field < 0)
+        return;
+    if (mgk == 2) {
+        if (em_gc_rhs_null(e)) {
+            em_indent(self);
+            em_fexp(self, field);
+            em_str(self, " = NULL;\n");
+            return;
+        }
+        em_indent(self);
+        em_fexp(self, field);
+        em_str(self, " = c6_gc_weak_store((void **)&(");
+        em_fexp(self, field);
+        em_str(self, "), ");
+        em_expr(self, e);
+        em_str(self, ");\n");
+        return;
+    }
+    if (em_gc_rhs_null(e)) {
+        em_indent(self);
+        em_fexp(self, field);
+        em_str(self, " = NULL;\n");
+        return;
+    }
+    if (em_async_gc_rhs_fresh(self, e)) {
+        self->gc_keep = 1;
+        em_indent(self);
+        em_fexp(self, field);
+        em_str(self, " = ");
+        em_expr(self, e);
+        em_str(self, ";\n");
+        self->gc_keep = 0;
+        return;
+    }
+    rk = em_gc_kind_of(em_expr_type(self, e), &rb);
+    if (rk == 2 && em_gc_is_lvalue(e)) {
+        em_indent(self);
+        em_fexp(self, field);
+        em_str(self, " = c6_gc_weak_upgrade((void **)");
+        em_gc_slot_ref(self, e);
+        em_str(self, ");\n");
+        return;
+    }
+    em_indent(self);
+    em_fexp(self, field);
+    em_str(self, " = c6_gc_retain(");
+    em_expr(self, e);
+    em_str(self, ");\n");
+}
+
+/* weak 托管数组帧字段初值：先清零，再逐元素登记弱槽。 */
+static void em_async_gc_arr_init_weak(EmitC *self, AstDecl *d, int field,
+                                      i64 n)
+{
+    AstExpr *a = d ? d->init : 0;
+    i64 idx = 0;
+
+    if (!self || !d || field < 0)
+        return;
+    em_indent(self);
+    em_str(self, "memset((void *)(");
+    em_fexp(self, field);
+    em_str(self, "), 0, sizeof(");
+    em_fexp(self, field);
+    em_str(self, "));\n");
+    if (!a || a->kind != AE_INIT_LIST)
+        return;
+    for (a = a->args; a; a = a->next, idx++) {
+        if (n > 0 && idx >= n)
+            break;
+        em_indent(self);
+        em_fexp(self, field);
+        em_ch(self, '[');
+        em_i64(self, idx);
+        em_str(self, "] = c6_gc_weak_store((void **)&(");
+        em_fexp(self, field);
+        em_ch(self, '[');
+        em_i64(self, idx);
+        em_str(self, "]), ");
+        em_expr(self, a);
+        em_str(self, ");\n");
+    }
+}
+
 static void em_async_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
 {
     AstDecl *d = 0;
@@ -20180,6 +20474,12 @@ static void em_async_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
         AstType *dt = d->type;
         int fi = -1;
         int need_temp = 0;
+        int gc_mg = 0;
+        int gc_ak = 0;
+        AstType *gc_base = 0;
+        AstType *gc_el = 0;
+        AstType *gc_t = 0;
+        i64 gc_an = 1;
 
         if (d->kind != AD_VAR) {
             em_indent(self);
@@ -20235,6 +20535,86 @@ static void em_async_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
                 self->cl[self->n_cl].var = d->name;
                 self->n_cl++;
             }
+        }
+        gc_t = dt ? em_resolve_td(self, dt) : 0;
+        if (gc_t) {
+            gc_mg = em_gc_kind_of(gc_t, &gc_base);
+            if (gc_mg == 0)
+                gc_ak = em_gc_array_info(gc_t, &gc_el, &gc_an);
+        }
+        if (gc_mg > 0 || gc_ak > 0) {
+            self->need_gc = 1;
+            self->need_gc_hooks = 1;
+            em_async_gc_cleanup_add(self, d, fi);
+        }
+        if (gc_ak > 0) {
+            if (gc_ak == 2) {
+                em_async_gc_arr_init_weak(self, d, fi, gc_an);
+                if (self->need_gc && d->init
+                    && em_gc_expr_contains_tmp(self, d->init)) {
+                    em_indent(self);
+                    em_str(self, "c6_gc_tmp_flush();\n");
+                }
+            } else if (!d->init) {
+                em_indent(self);
+                em_str(self, "memset((void *)(");
+                em_fexp(self, fi);
+                em_str(self, "), 0, sizeof(");
+                em_fexp(self, fi);
+                em_str(self, "));\n");
+            } else {
+                char tb[32];
+                int tl = em_async_tmp(tb, "c6_ai", 0, self->seq++);
+                Str tn;
+                AstDecl tmp;
+                int sn = self->n_names;
+
+                tn.s = LXS(tb, tl);
+                tmp = *d;
+                tmp.next = 0;
+                tmp.flags = 0;
+                tmp.cleanup = em_empty();
+                tmp.name = tn;
+                tmp.kind = AD_VAR;
+                em_indent(self);
+                em_str(self, "{\n");
+                self->indent++;
+                em_indent(self);
+                em_var_decl(self, &tmp, 1);
+                em_str(self, ";\n");
+                self->n_names = sn;
+                if (self->need_gc && d->init
+                    && em_gc_expr_contains_tmp(self, d->init)) {
+                    em_indent(self);
+                    em_str(self, "c6_gc_tmp_flush();\n");
+                }
+                em_indent(self);
+                em_str(self, "memcpy((void *)(");
+                em_fexp(self, fi);
+                em_str(self, "), (const void *)");
+                em_ident(self, tn);
+                em_str(self, ", sizeof(");
+                em_fexp(self, fi);
+                em_str(self, "));\n");
+                self->indent--;
+                em_indent(self);
+                em_str(self, "}\n");
+            }
+            continue;
+        }
+        if (gc_mg > 0) {
+            if (!d->init) {
+                em_indent(self);
+                em_fexp(self, fi);
+                em_str(self, " = NULL;\n");
+            } else {
+                em_async_gc_var_init_rhs(self, d, fi, gc_mg);
+                if (self->need_gc && em_gc_expr_contains_tmp(self, d->init)) {
+                    em_indent(self);
+                    em_str(self, "c6_gc_tmp_flush();\n");
+                }
+            }
+            continue;
         }
         if (!d->init)
             continue;
@@ -20375,10 +20755,14 @@ static void em_async_return_stmt(EmitC *self, AstStmt *s)
 {
     AstExpr *e = s ? s->expr : 0;
     int retvoid = self->async_ret && self->async_ret->kind == AT_VOID;
+    int owned = 0;
+    int fresh = 0;
     Str cn = em_empty();
 
     if (!self)
         return;
+    owned = self->async_ret
+            ? em_async_owned_type(self, self->async_ret) : 0;
     if (self->async_active && self->async_alloc && e)
         em_async_prepare_expr(self, e);
     cn = em_async_cname(self, self->async_fn_idx);
@@ -20388,6 +20772,10 @@ static void em_async_return_stmt(EmitC *self, AstStmt *s)
         em_str(self, ";\n");
         em_async_seal(self);
         em_run_cleanups_all(self, 1, 1);
+        if (self->need_gc && em_gc_expr_contains_tmp(self, e)) {
+            em_indent(self);
+            em_str(self, "c6_gc_tmp_flush();\n");
+        }
         em_indent(self);
         em_str(self, "return 0;\n");
         return;
@@ -20401,23 +20789,43 @@ static void em_async_return_stmt(EmitC *self, AstStmt *s)
         }
         em_async_seal(self);
         em_run_cleanups_all(self, 0, 0);
+        if (self->need_gc && e && em_gc_expr_contains_tmp(self, e)) {
+            em_indent(self);
+            em_str(self, "c6_gc_tmp_flush();\n");
+        }
         em_indent(self);
         em_str(self, "return 0;\n");
         return;
     }
+    fresh = em_async_gc_rhs_fresh(self, e);
     em_indent(self);
     em_str(self, "((struct ");
     em_sv(self, cn);
     em_str(self, "_task *)c6_task)->val = ");
-    em_return_value(self, self->async_ret, e);
+    if (owned && !fresh) {
+        em_str(self, "c6_gc_retain(");
+        em_return_value(self, self->async_ret, e);
+        em_str(self, ")");
+    } else {
+        if (owned && fresh)
+            self->gc_keep = 1;
+        em_return_value(self, self->async_ret, e);
+        if (owned && fresh)
+            self->gc_keep = 0;
+    }
     em_str(self, ";\n");
-    if (em_async_managed_type(self, self->async_ret)
-        && e->kind == AE_AWAIT) {
+    /* 任务 val 槽持有一份自己的引用，回收时由 release 钩子释放；weak 返回值
+     * 只是裸指针，不登记所有权。 */
+    if (owned) {
         em_indent(self);
         em_str(self, "c6_co_ownval(c6_task);\n");
     }
     em_async_seal(self);
     em_run_cleanups_all(self, 0, 0);
+    if (self->need_gc && em_gc_expr_contains_tmp(self, e)) {
+        em_indent(self);
+        em_str(self, "c6_gc_tmp_flush();\n");
+    }
     em_indent(self);
     em_str(self, "return 0;\n");
 }
@@ -20693,6 +21101,178 @@ static void em_async_for_stmt(EmitC *self, AstStmt *s)
     }
 }
 
+static void em_async_iter_call_field(EmitC *self, AstDecl *md,
+                                     AstDecl *iface, int field,
+                                     int sp, int is_ptr)
+{
+    if (iface) {
+        em_str(self, "((");
+        em_fexp(self, field);
+        em_str(self, ").vt->");
+        em_ident(self, md->name);
+        em_str(self, ")((");
+        em_fexp(self, field);
+        em_str(self, ").obj)");
+        return;
+    }
+    em_func_name(self, md);
+    em_ch(self, '(');
+    if (sp && !is_ptr)
+        em_ch(self, '&');
+    else if (!sp && is_ptr)
+        em_str(self, "*");
+    em_fexp(self, field);
+    em_ch(self, ')');
+}
+
+/* 异步 foreach 的迭代器协议路径：隐藏迭代器槽和绑定值都落在协程帧字段，
+ * while 条件/下一轮 next 都按帧字段重新求值，await 挂起恢复后循环继续。 */
+static int em_async_foreach_iter(EmitC *self, AstStmt *s)
+{
+    AstDecl *bd = 0;
+    AstDecl *hd = 0;
+    AstDecl *nd = 0;
+    AstDecl *iface = 0;
+    AstDecl *howner = 0;
+    AstDecl *nowner = 0;
+    AstType *t = 0;
+    AstType *nt = 0;
+    AstType *ve = 0;
+    AstType *gf = 0;
+    AstType *ft = 0;
+    Str rs = em_empty();
+    int is_ptr = 0;
+    int recv_ptr = 0;
+    int star = 0;
+    int hsp = 0;
+    int nsp = 0;
+    int iter_own = 0;
+    int bind_mgd = 0;
+    int itf = -1;
+    int vf = -1;
+
+    if (!self || !s || !s->expr)
+        return 0;
+    bd = s->decls;
+    if (!bd || bd->name.s.len <= 0 || bd->next)
+        return 0;
+    t = em_expr_type(self, s->expr);
+    if (!t)
+        return 0;
+    iface = em_iface_of_type(self, t);
+    if (iface) {
+        hd = em_iter_member(self, iface, "has");
+        nd = em_iter_member(self, iface, "next");
+        is_ptr = 0;
+        star = 0;
+    } else {
+        rs = em_recv_struct_ex(self, t, &recv_ptr, &gf);
+        if (rs.s.len <= 0)
+            return 0;
+        is_ptr = recv_ptr;
+        star = 0;
+        if (s->expr->kind == AE_UNARY && s->expr->op == AST_OP_ADDR) {
+            is_ptr = 1;
+            star = 1;
+        }
+        hd = em_iter_fn(self, S("has"), rs, &hsp, &howner);
+        nd = em_iter_fn(self, S("next"), rs, &nsp, &nowner);
+    }
+    if (!hd || !nd || !nd->type)
+        return 0;
+    nt = nd->type;
+    if (!iface && nowner && nowner->gparams && gf && gf->kind == AT_GENERIC)
+        nt = em_subst_type(self, nt, nowner->gparams, gf->args, 0);
+    if (!nt || nt->kind == AT_VOID)
+        return 0;
+    ve = bd->type ? bd->type : nt;
+    if ((ve && ve->kind == AT_WEAK) || (nt && nt->kind == AT_WEAK))
+        return 0;
+    bind_mgd = em_async_owned_type(self, ve) || em_async_owned_type(self, nt);
+    iter_own = em_async_owned_type(self, t) && !em_expr_is_lvalue(s->expr);
+    ft = t;
+    if (star) {
+        AstType *pt = em_c2_type_slot(self);
+
+        if (pt) {
+            *pt = *t;
+            pt->kind = AT_PTR;
+            pt->elem = t;
+            pt->flags = 0;
+            pt->size = 8;
+            pt->has_len = 0;
+            pt->n_elem = -1;
+            ft = pt;
+        }
+    }
+    em_async_prepare_expr(self, s->expr);
+    em_indent(self);
+    em_str(self, "{\n");
+    self->indent++;
+    em_push_scope(self);
+    itf = em_af_new(self, ft, 0);
+    if (iter_own && em_gc_rhs_fresh(self, s->expr))
+        self->gc_keep = 1;
+    em_indent(self);
+    em_fexp(self, itf);
+    em_str(self, " = ");
+    em_expr(self, s->expr);
+    em_str(self, ";\n");
+    self->gc_keep = 0;
+    if (iter_own)
+        em_async_gc_cleanup_field(self, EM_CL_GC_REL, 1, itf, em_empty());
+    if (!em_str_is(bd->name, "_"))
+        vf = em_af_new(self, ve, 0);
+    if (self->n_loop < EMITC_MAX_SCOPES)
+        self->loop_mark[self->n_loop++] = self->n_sc;
+    em_push_break_barrier(self);
+    em_indent(self);
+    em_str(self, "while (");
+    em_async_iter_call_field(self, hd, iface, itf, hsp, is_ptr);
+    em_str(self, ") {\n");
+    self->indent++;
+    em_push_scope(self);
+    if (!em_str_is(bd->name, "_")) {
+        em_async_add_aloc(self, bd->name, 1, vf);
+        em_name_add(self, bd->name, ve);
+        em_indent(self);
+        em_fexp(self, vf);
+        em_str(self, " = ");
+        em_async_iter_call_field(self, nd, iface, itf, nsp, is_ptr);
+        em_str(self, ";\n");
+        if (em_async_is_task_type(self, ve))
+            em_async_push_task_cleanup(self, bd->name, vf);
+        if (bind_mgd)
+            em_async_gc_cleanup_field(self, EM_CL_GC_REL, 1, vf, bd->name);
+    } else {
+        em_indent(self);
+        if (bind_mgd) {
+            em_str(self, "c6_gc_release(");
+            em_async_iter_call_field(self, nd, iface, itf, nsp, is_ptr);
+            em_str(self, ");\n");
+        } else {
+            em_str(self, "(void)");
+            em_async_iter_call_field(self, nd, iface, itf, nsp, is_ptr);
+            em_str(self, ";\n");
+        }
+    }
+    if (s->body)
+        em_stmt(self, s->body);
+    em_pop_scope(self);
+    em_pop_break_barrier(self);
+    if (self->n_loop > 0)
+        self->n_loop--;
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+    self->flow_dead = 0;
+    em_pop_scope(self);
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+    return 1;
+}
+
 static void em_async_foreach_stmt(EmitC *self, AstStmt *s)
 {
     AstDecl *bd = 0;
@@ -20701,8 +21281,11 @@ static void em_async_foreach_stmt(EmitC *self, AstStmt *s)
         return;
     if (!(s->flags & AST_SF_RANGE)) {
         AstType *cel = em_slice_elem(self, s->expr);
+        AstType *st = 0;
         i64 an = -1;
         int arr = 0;
+        int strlit = 0;
+        int iter_tmp = 0;
         AstDecl *b0 = s->decls;
         AstDecl *b1 = b0 ? b0->next : 0;
         AstDecl *vbind = b1 ? b1 : b0;
@@ -20710,17 +21293,45 @@ static void em_async_foreach_stmt(EmitC *self, AstStmt *s)
         int cf = -1;
         int vf = -1;
         int ifi = -1;
+        int sf = -1;
 
         if (!cel) {
             cel = em_array_elem(self, s->expr, &an);
             arr = cel != 0;
         }
-        if (!cel || !em_simple(s->expr)) {
+        if (!cel && s->expr && s->expr->kind == AE_STR) {
+            cel = &self->syn_char;
+            arr = 1;
+            strlit = 1;
+        }
+        if (!cel) {
+            if (em_async_foreach_iter(self, s)) {
+                self->flow_dead = 0;
+                return;
+            }
             em_indent(self);
             em_todo(self, "async AS_FOREACH (needs simple array/slice)",
                     s->line, s->col);
             em_str(self, ";\n");
             return;
+        }
+        if (!em_simple(s->expr) && !strlit) {
+            AstType *st0 = 0;
+
+            if (!arr) {
+                st0 = em_resolve_td(self, em_expr_type(self, s->expr));
+                if (st0 && st0->kind == AT_SLICE) {
+                    st = st0;
+                    iter_tmp = 1;
+                }
+            }
+            if (!iter_tmp) {
+                em_indent(self);
+                em_todo(self, "async AS_FOREACH (needs simple array/slice)",
+                        s->line, s->col);
+                em_str(self, ";\n");
+                return;
+            }
         }
         em_async_prepare_expr(self, s->expr);
         em_indent(self);
@@ -20728,6 +21339,14 @@ static void em_async_foreach_stmt(EmitC *self, AstStmt *s)
         self->indent++;
         em_push_scope(self);
         cf = em_af_new(self, &self->syn_task_long, 0);
+        if (iter_tmp) {
+            sf = em_af_new(self, st, 0);
+            em_indent(self);
+            em_fexp(self, sf);
+            em_str(self, " = ");
+            em_expr(self, s->expr);
+            em_str(self, ";\n");
+        }
         if (ibind && ibind->name.s.len > 0
             && !em_str_is(ibind->name, "_") && ibind->type) {
             ifi = em_af_new(self, ibind->type, 0);
@@ -20753,9 +21372,18 @@ static void em_async_foreach_stmt(EmitC *self, AstStmt *s)
         em_str(self, "for (; ");
         em_fexp(self, cf);
         em_str(self, " < ");
-        if (arr) {
+        if (strlit) {
+            em_str(self, "sizeof(\"");
+            em_esc_str(self, s->expr->text);
+            em_str(self, "\")");
+        } else if (arr) {
             em_i64(self, an);
+        } else if (iter_tmp) {
+            em_str(self, "(long)");
+            em_fexp(self, sf);
+            em_str(self, ".len");
         } else {
+            em_str(self, "(long)");
             em_sub(self, s->expr, EP_POSTFIX);
             em_str(self, ".len");
         }
@@ -20774,9 +21402,14 @@ static void em_async_foreach_stmt(EmitC *self, AstStmt *s)
             em_indent(self);
             em_fexp(self, vf);
             em_str(self, " = ");
-            em_sub(self, s->expr, EP_POSTFIX);
-            if (!arr)
+            if (iter_tmp) {
+                em_fexp(self, sf);
                 em_str(self, ".data");
+            } else {
+                em_sub(self, s->expr, EP_POSTFIX);
+                if (!arr)
+                    em_str(self, ".data");
+            }
             em_ch(self, '[');
             em_fexp(self, cf);
             em_str(self, "];\n");
