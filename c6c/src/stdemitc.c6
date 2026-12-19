@@ -1157,27 +1157,77 @@ static int std_em_write_runtime(const char *root, int flags)
     char cp[STD_EM_PATH_CAP] = { 0 };
     EmitC e = { 0 };
     EmitOpts z = { 0 };
-    char buf[1 << 14] = { 0 };
+    char *buf = 0;
+    int cap = 0;
     int n = 0;
+    int got = 0;
 
     if (std_em_join_path(root, "c6rt.h", hp, (int)sizeof hp) != 0
         || std_em_join_path(root, "c6rt.c", cp, (int)sizeof cp) != 0)
         return -1;
-    emitc_open(&e, buf, (int)sizeof buf, z);
+    /* 两趟量长后按需堆分配：共享运行期随 GC/fstr/async/thread 持续变大，
+     * 固定小栈缓冲会截断 c6rt.c（写不出或写出半截产物）。量到多大就分多大，
+     * 既不爆栈也不留固定上限。 */
+    emitc_open(&e, 0, 0, z);
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_gc_spawn = (flags & 16) ? 1 : 0;
     n = emitc_runtime_header(&e);
-    if (n <= 0 || std_em_write(hp, buf, n) != 0)
+    if (n <= 0)
+        return -1;
+    cap = n + 1;
+    buf = (char *)malloc((size_t)cap);
+    if (!buf)
         return -1;
     memset(&e, 0, sizeof e);
-    emitc_open(&e, buf, (int)sizeof buf, z);
+    emitc_open(&e, buf, cap, z);
     e.need_slice_rt = (flags & 1) ? 1 : 0;
     e.need_err = (flags & 2) ? 1 : 0;
     e.need_fstr = (flags & 4) ? 1 : 0;
-    n = emitc_runtime_source(&e);
-    if (n <= 0 || std_em_write(cp, buf, n) != 0)
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_gc_spawn = (flags & 16) ? 1 : 0;
+    got = emitc_runtime_header(&e);
+    if (got != n || std_em_write(hp, buf, n) != 0) {
+        free(buf);
         return -1;
+    }
+    memset(&e, 0, sizeof e);
+    emitc_open(&e, 0, 0, z);
+    e.need_slice_rt = (flags & 1) ? 1 : 0;
+    e.need_err = (flags & 2) ? 1 : 0;
+    e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_gc_spawn = (flags & 16) ? 1 : 0;
+    n = emitc_runtime_source(&e);
+    if (n <= 0) {
+        free(buf);
+        return -1;
+    }
+    if (n + 1 > cap) {
+        char *nb = (char *)realloc(buf, (size_t)n + 1);
+
+        if (!nb) {
+            free(buf);
+            return -1;
+        }
+        buf = nb;
+        cap = n + 1;
+    }
+    memset(&e, 0, sizeof e);
+    emitc_open(&e, buf, cap, z);
+    e.need_slice_rt = (flags & 1) ? 1 : 0;
+    e.need_err = (flags & 2) ? 1 : 0;
+    e.need_fstr = (flags & 4) ? 1 : 0;
+    e.need_gc = (flags & 8) ? 1 : 0;
+    e.need_gc_spawn = (flags & 16) ? 1 : 0;
+    got = emitc_runtime_source(&e);
+    if (got != n || std_em_write(cp, buf, n) != 0) {
+        free(buf);
+        return -1;
+    }
+    free(buf);
     return 0;
 }
 
