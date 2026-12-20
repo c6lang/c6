@@ -22,7 +22,8 @@
 #   * qemu-system-x86_64 + pc-bios rom（默认 /usr/share/qemu 缺 rom 会忽略
 #     -kernel 直接走 BIOS；android SDK 那份能用）。CI 会备好 /usr/share/qemu/bios.bin。
 #   * $C6C 是 c6c 可执行文件（默认 ./c6c/build/c6c）。
-#   * QEMU_TIMEOUT 可放宽 qemu 启动等待秒数（CI 设 60，默认 20）。
+#   * QEMU_TIMEOUT 控制 qemu 启动等待秒数（默认 60；CI 也设 60）。正常负载下内核
+#     ~5 s 走到 VFS panic 并由 -no-reboot 自行退出；60 s 给并发/慢机留余量。
 #   * KERNEL_JOBS 控制阶段 A 并行 TU 编译与 kbuild 链接并行度（默认 min(nproc,8)）。
 #   * KERNEL_NO_DOWNLOAD=1 禁用自动下载；KERNEL_TARBALL= 指定缓存/已有 tarball；
 #     KERNEL_SHA256 校验 tarball（6.12 默认带 kernel.org 官方 sha256）；已有 tarball
@@ -42,13 +43,16 @@
 #   可安全替换。阶段 A 只编不链，因此能覆盖全部 x86-64 TU 而不受这些链接期限制；
 #   32 位 compat vdso 用 -m32 构建，c6c 是 x86-64 编译器，不纳入阶段 A 计分。
 
+# 注意：本脚本在 set -e 下运行，且调用方可能导出 SHELLOPTS=pipefail。
+# 所有 grep -c / grep|head / grep -q 判据都要显式兜住"零命中退出 1"或
+# "上游被 SIGPIPE 杀"的退出码，不能让 set -e 把脚本静默终止（那样连 FAIL 行都不打）。
 set -e
 KERNEL_VERSION=${KERNEL_VERSION:-6.12}
 K=${K:-/tmp/linux-${KERNEL_VERSION}}
 C6C=${C6C:-./c6c/build/c6c}
 QEMU=${QEMU:-qemu-system-x86_64}
 QEMU_BIOS=${QEMU_BIOS:-/persistent/home/winger/sdk/android-sdk/emulator/lib/pc-bios}
-QEMU_TIMEOUT=${QEMU_TIMEOUT:-20}
+QEMU_TIMEOUT=${QEMU_TIMEOUT:-60}
 SKIP_ALL_TU=${SKIP_ALL_TU:-1}
 # 自动下载：K 不存在时，从 KERNEL_URL 下载并解压到 $K。
 # 默认用真实存在的 6.12 稳定版（7.4-rc3 是预置版本，kernel.org 无公开 tarball）。
@@ -73,6 +77,13 @@ if [ -z "${KERNEL_JOBS:-}" ]; then
     [ "$KERNEL_JOBS" -gt 8 ] && KERNEL_JOBS=8
 fi
 case "$KERNEL_JOBS" in ''|*[!0-9]*|0) KERNEL_JOBS=8 ;; esac
+
+# 外层 make（cmake --build 的 MAKESILENT=-s / jobserver）会把 -s 等通过 MAKEFLAGS
+# 传进来；不清理时 kbuild 静默，link.log / restore.log 只剩 warning 甚至 0 字节。
+# 这里统一清掉继承的 make flags 再显式传 -j，保证日志可读、不受父 make 影响。
+kbuild_make() {
+    MAKEFLAGS= MFLAGS= MAKELEVEL= make "$@"
+}
 
 skip() { echo "SKIP kernel-vmlinux：$1"; exit 0; }
 
@@ -195,12 +206,12 @@ if [ ! -f "$K/vmlinux" ]; then
         skip "缺 libelf-dev（/usr/include/libelf.h 与 pkg-config libelf 都没有），无法构建基线 vmlinux（objtool）"
     fi
     echo "== 构建基线 vmlinux（$K）"
-    if ! ( cd "$K" && make olddefconfig > "$BACKUP/olddefconfig.log" 2>&1 ); then
+    if ! ( cd "$K" && kbuild_make olddefconfig > "$BACKUP/olddefconfig.log" 2>&1 ); then
         echo "基线 olddefconfig 失败，日志尾部："
         tail -15 "$BACKUP/olddefconfig.log"
         exit 1
     fi
-    if ! ( cd "$K" && make -j"$(nproc 2>/dev/null || echo 4)" vmlinux > "$BACKUP/baseline.log" 2>&1 ); then
+    if ! ( cd "$K" && kbuild_make -j"$(nproc 2>/dev/null || echo 4)" vmlinux > "$BACKUP/baseline.log" 2>&1 ); then
         echo "基线 vmlinux 构建失败（host 工具链齐全，按真实失败处理），日志尾部："
         tail -20 "$BACKUP/baseline.log"
         exit 1
@@ -314,18 +325,68 @@ FLAGS='-c -ffreestanding-kernel -nostdinc -DKBUILD_MODNAME="x" -DKBUILD_MODFILE=
 RESTORE_NEEDED=0
 restore_gcc() {
     [ "$RESTORE_NEEDED" = 1 ] || return 0
+    local had_e=0
+    case "$-" in *e*) had_e=1 ;; esac
+    local rc=0 make_rc=0
     echo "== 恢复 gcc .o 并重链基线"
+    # 恢复阶段不能被 set -e 中途打断：任何一个 cp/make 失败都要继续尝试其余项、
+    # 留下可读日志并返回明确状态（0=完整恢复，1=恢复有问题），由调用方决定退出码。
+    set +e
+    {
+        printf '== restore_gcc: 恢复 gcc .o 并重链基线（backup=%s）\n' "$BACKUP"
+        printf '== restore_gcc: KERNEL_JOBS=%s QEMU_TIMEOUT=%s\n' "$KERNEL_JOBS" "$QEMU_TIMEOUT"
+    } > "$BACKUP/restore.log"
     for f in $SAFE_TUS; do
         o="${f%.c}.o"
-        [ -f "$BACKUP/$o" ] && cp -f "$BACKUP/$o" "$o"
+        if [ -f "$BACKUP/$o" ]; then
+            if cp -f "$BACKUP/$o" "$o"; then
+                printf 'restore: %s <- %s\n' "$o" "$BACKUP/$o" >> "$BACKUP/restore.log"
+            else
+                printf 'FAIL: 无法恢复 %s（备份存在但 cp 到内核树失败）\n' "$o" >> "$BACKUP/restore.log"
+                rc=1
+            fi
+        else
+            printf 'FAIL: 缺少 gcc 备份 %s（无法恢复；备份目录 %s）\n' "$o" "$BACKUP" >> "$BACKUP/restore.log"
+            rc=1
+        fi
     done
     touch lib/built-in.a lib/math/built-in.a 2>/dev/null || true
-    [ -f "$BACKUP/.config" ] && cp -f "$BACKUP/.config" .config
-    make -j"$KERNEL_JOBS" vmlinux bzImage > "$BACKUP/restore.log" 2>&1 || true
+    if [ -f "$BACKUP/.config" ]; then
+        cp -f "$BACKUP/.config" .config || { printf 'FAIL: 无法恢复 .config\n' >> "$BACKUP/restore.log"; rc=1; }
+    else
+        printf 'FAIL: 缺少 .config 备份（%s）\n' "$BACKUP/.config" >> "$BACKUP/restore.log"
+        rc=1
+    fi
+    printf '== restore_gcc: make -j%s vmlinux bzImage（输出续下）\n' "$KERNEL_JOBS" >> "$BACKUP/restore.log"
+    kbuild_make -j"$KERNEL_JOBS" vmlinux bzImage >> "$BACKUP/restore.log" 2>&1
+    make_rc=$?
+    printf '== restore_gcc: make rc=%s\n' "$make_rc" >> "$BACKUP/restore.log"
+    if [ "$make_rc" -ne 0 ]; then
+        echo "FAIL: 恢复 gcc .o 后重链基线失败（make rc=$make_rc），日志尾部（完整日志 $BACKUP/restore.log）："
+        tail -20 "$BACKUP/restore.log"
+        rc=1
+    fi
     RESTORE_NEEDED=0
+    if [ "$rc" -ne 0 ]; then
+        echo "FAIL: gcc 基线恢复不完整（详见 $BACKUP/restore.log）"
+    else
+        echo "== gcc 基线已恢复并重链（日志 $BACKUP/restore.log）"
+    fi
+    [ "$had_e" = 1 ] && set -e
+    return "$rc"
+}
+# EXIT trap 单独保存原退出码：中途失败（含 set -e 触发）也先恢复 gcc 基线、再按
+# 原状态退出；若原本成功而恢复失败则改判 1，不丢诊断、不让退出码被 trap 错乱。
+cleanup_on_exit() {
+    local rc=$?
+    set +e
+    restore_gcc
+    local rr=$?
+    if [ "$rc" -eq 0 ] && [ "$rr" -ne 0 ]; then rc=1; fi
+    exit "$rc"
 }
 # 任何中途退出（链接失败等）都恢复 gcc 基线，避免把内核树留成 c6c .o 的脏状态。
-trap 'restore_gcc || true' EXIT
+trap cleanup_on_exit EXIT
 RESTORE_NEEDED=1
 
 REPLACED=0
@@ -336,7 +397,10 @@ for f in $SAFE_TUS; do
     cp -f "$o" "$BACKUP/$o"
     ( eval "$C6C $FLAGS $f -o $BACKUP/new.o" ) > /dev/null 2> "$BACKUP/replace.err" \
         || { echo "-- 跳过 $f（c6c 编译失败）"; sed -n '1,3p' "$BACKUP/replace.err"; cp -f "$BACKUP/$o" "$o"; continue; }
-    if nm -g --defined-only "$BACKUP/new.o" 2>/dev/null | grep -q ' native_save_fl$'; then
+    # 不用 `nm | grep -q`：pipefail 下 grep -q 命中即退出会让 nm 吃 SIGPIPE(141)，
+    # 把"命中"误判成未命中。先落 nm.txt 再 grep 文件。
+    nm -g --defined-only "$BACKUP/new.o" > "$BACKUP/nm.txt" 2>/dev/null || true
+    if grep -q ' native_save_fl$' "$BACKUP/nm.txt" 2>/dev/null; then
         echo "-- 跳过 $f（泄漏 native_save_fl，会 multiple definition）"
         cp -f "$BACKUP/$o" "$o"
         continue
@@ -351,33 +415,55 @@ echo "== 替换了 $REPLACED 个 TU"
 
 # 3) 只重链接（不换 config，不触发全量重建）
 echo "== 链接 vmlinux / bzImage"
-if ! make -j"$KERNEL_JOBS" vmlinux bzImage > "$BACKUP/link.log" 2>&1; then
+if ! kbuild_make -j"$KERNEL_JOBS" vmlinux bzImage > "$BACKUP/link.log" 2>&1; then
     echo "链接失败，最后 20 行："; tail -20 "$BACKUP/link.log"
     exit 1
 fi
 
 # 4) qemu 启动验证
-echo "== qemu 启动"
+echo "== qemu 启动（QEMU_TIMEOUT=${QEMU_TIMEOUT}s）"
+QEMU_RC=0
 timeout "$QEMU_TIMEOUT" "$QEMU" -L "$QEMU_BIOS" -kernel arch/x86/boot/bzImage \
     -m 512M -nographic -no-reboot -append "console=ttyS0 panic=-1" \
-    > "$BACKUP/qemu.log" 2>&1 || true
-CLEAN=$(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1bc//g' "$BACKUP/qemu.log")
-echo "$CLEAN" | grep -E 'Linux version|Console:|NET: Registered|Kernel panic|VFS: Unable' | head -12
-
-LINUX=$(echo "$CLEAN" | grep -c 'Linux version')
-CONSOLE=$(echo "$CLEAN" | grep -c 'Console:')
-NET=$(echo "$CLEAN" | grep -c 'NET: Registered')
-VFS=$(echo "$CLEAN" | grep -c 'VFS: Unable to mount root fs')
+    > "$BACKUP/qemu.log" 2>&1 || QEMU_RC=$?
+CLEAN=$(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1bc//g' "$BACKUP/qemu.log" 2>/dev/null || true)
+# set -e + 可能继承的 pipefail：grep 零命中是 1、grep|head 提前关管会给上游 141；
+# 这里都显式兜住，保证一定走到下面的计数/FAIL 诊断，而不是静默退出。
+{
+    printf '%s\n' "$CLEAN" | grep -E 'Linux version|Console:|NET: Registered|Kernel panic|VFS: Unable' || true
+} | head -12 || true
+LINUX=$(printf '%s\n' "$CLEAN" | grep -c 'Linux version' || true)
+CONSOLE=$(printf '%s\n' "$CLEAN" | grep -c 'Console:' || true)
+NET=$(printf '%s\n' "$CLEAN" | grep -c 'NET: Registered' || true)
+VFS=$(printf '%s\n' "$CLEAN" | grep -c 'VFS: Unable to mount root fs' || true)
+LINUX=${LINUX:-0}; CONSOLE=${CONSOLE:-0}; NET=${NET:-0}; VFS=${VFS:-0}
+QEMU_BYTES=$(wc -c < "$BACKUP/qemu.log" 2>/dev/null | tr -d ' ' || true)
+QEMU_BYTES=${QEMU_BYTES:-0}
+echo "== qemu 结束：rc=$QEMU_RC qemu.log=$QEMU_BYTES 字节；判据 Linux=$LINUX Console=$CONSOLE NET=$NET VFS=$VFS"
 if [ "$LINUX" -ge 1 ] && [ "$CONSOLE" -ge 1 ] && [ "$NET" -ge 3 ] && [ "$VFS" -ge 1 ]; then
     echo "PASS: $REPLACED 个 c6c .o 链接的 vmlinux 正常启动（Linux version + Console + NET≥3 + 与 gcc 基线相同的 VFS 无根文件系统 panic）"
     RC=0
 else
-    echo "FAIL: 内核未正常启动（Linux=$LINUX Console=$CONSOLE NET=$NET VFS=$VFS）"
+    echo "FAIL: 内核未正常启动（Linux=$LINUX Console=$CONSOLE NET=$NET VFS=$VFS；QEMU_RC=$QEMU_RC qemu.log=$QEMU_BYTES 字节 QEMU_TIMEOUT=${QEMU_TIMEOUT}s）"
+    if [ "$QEMU_RC" -eq 124 ]; then
+        echo "  诊断：qemu 在 ${QEMU_TIMEOUT}s 内被 timeout 终止（启动过慢、被并发负载饿死，或 qemu.log 输出仍在缓冲未落盘）"
+    elif [ "$QEMU_RC" -ne 0 ]; then
+        echo "  诊断：qemu 自身退出码 $QEMU_RC"
+    fi
+    if [ "$QEMU_BYTES" -gt 0 ]; then
+        echo "  qemu.log 尾部（最后 20 行；完整日志 $BACKUP/qemu.log）："
+        tail -20 "$BACKUP/qemu.log" || true
+    else
+        echo "  qemu.log 为空（0 字节，无任何串口输出）：$BACKUP/qemu.log"
+        echo "  提示：调大 QEMU_TIMEOUT（默认 60）或确认没有与 c6c-check-all / c6c-build 并发（CTest 用 RESOURCE_LOCK c6c-builddir 串行）"
+    fi
     RC=1
 fi
 
 # 5) 恢复 gcc 基线（保证内核树干净）
-restore_gcc
-echo "== 验证日志留在 $BACKUP（qemu.log / link.log / baseline.log / tu）"
+if ! restore_gcc; then
+    RC=1
+fi
+echo "== 验证日志留在 $BACKUP（qemu.log / link.log / restore.log / baseline.log / tu）"
 
-exit $RC
+exit "$RC"
