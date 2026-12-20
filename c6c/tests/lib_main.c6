@@ -1,5 +1,10 @@
 /* `-l` 回归的可执行文件 fixture（c6c/tests/lib-check.sh 用）：
- * 和 lib_mod.c6 一起验证 ".o + libfoo.a → 可执行文件 → 跑出 0"。 */
-int lib_add(int a, int b);
+ * 和 lib_mod.c6 一起验证 ".o + libfoo.a → 可执行文件 → 跑出 0"。
+ *
+ * lib_mod.c6 带 `module lib_mod;`，当前模块导出规则（docs/modules.md）把它的
+ * 文件作用域函数发成带前缀的真符号 `lib_mod__lib_add`；这就是纯 C ABI 一侧
+ * 看到的 C 名（同 tests/emit-header.sh 的 C 消费侧），所以这里按带前缀的名字
+ * 声明与调用。 */
+int lib_mod__lib_add(int a, int b);
 
-int main(void) { return lib_add(20, 22) - 42; }
+int main(void) { return lib_mod__lib_add(20, 22) - 42; }

@@ -131,8 +131,10 @@ G2c 的夹具：判的是"c6c 编出的 tcc 能不能工作"，就得有一个�
 | 项 | 命令 | 当前 |
 |---|---|---|
 | c6c 编 tcc.c | `make build-tcc` | ✅ `build/tcc-c6c`（`-DONE_SOURCE=1` 一遍过） |
-| 这个 tcc 跑 tests2 | `make g2c-check` | 通过 **114** / 144；`make build-tcc` 口径 **118 / 144** |
+| 这个 tcc 跑 tests2 | `make g2c-check` | 通过 **127** / 142（上游 tests2/Makefile 的 TESTS 集合；`104+_inline.c`/`120+_alias.c` 是第二文件不算用例）/ expect 旧 **3**（38/71/76，gcc oracle 也断言 expect 旧）/ 架构性 n/a **12**（`c6c/tests/g2c-na.txt` 逐条写明上游 SKIP 或 `-dt -run` 受 `c6c/lib/rt.c6` dlopen 桩限制）/ 仅编译 0 / 输出不符 0 / 编不过 0；`make build-tcc` 自检口径 **118 / 144** |
 | 它自己的 selfhost | `make build-tcc` | ✅ **第三代**：c6c 编出的 tcc 再编一遍 tcc.c 出体，抽查 4 条用例全对（`c6c-built tcc 再编一遍 tcc.c（第三代 selfhost）：编出 OK / 抽查 4 条用例，坏 0`） |
+
+`g2c-tests2.sh` 现在按上游 `tcc/tests/tests2/Makefile` 的 per-test 口径执行：测试集取 `??_*.c` / `???_*.c`（142 条），`104_inline`/`120_alias` 带第二文件、`113_btdll`/`146_tls_extern`/`148_linker_symbols` 按上游多步 recipe、`31_args`/`46_grep` 传 ARGS、`-b`/`-pthread`/`-fdollars-in-identifiers`/地址 FILTER 等；编译期告警按上游 `2>&1 | sed` 归一并并入程序输出。上游 `-run` 路径改为编译成 exe 再跑（c6c 编出的 tcc 的 `dlopen` 来自 `c6c/lib/rt.c6` 的返回 NULL 桩，`-run` 加载 libc 失败）。不在 `g2c-na.txt` 里的失败/编译错仍让 `g2c-check` 退出非 0 并逐条点名。
 
 ## (3) c6c 直接跑上游用例
 
