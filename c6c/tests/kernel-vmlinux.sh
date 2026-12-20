@@ -422,10 +422,14 @@ fi
 
 # 4) qemu 启动验证
 echo "== qemu 启动（QEMU_TIMEOUT=${QEMU_TIMEOUT}s）"
+# 必须把 stdin 重定向到 /dev/null：GNU timeout 会把子进程放进独立进程组；若脚本
+# 从交互终端运行（make check-c6c / ctest 的常见场景），stdin 是 tty，qemu
+# -nographic 的 stdio chardev 会对其 tcsetattr，后台进程组触发 SIGTTOU 被停住，
+# 于是 qemu.log 0 字节、timeout 返回 124 造成假红；非 tty 环境则正常。
 QEMU_RC=0
 timeout "$QEMU_TIMEOUT" "$QEMU" -L "$QEMU_BIOS" -kernel arch/x86/boot/bzImage \
     -m 512M -nographic -no-reboot -append "console=ttyS0 panic=-1" \
-    > "$BACKUP/qemu.log" 2>&1 || QEMU_RC=$?
+    < /dev/null > "$BACKUP/qemu.log" 2>&1 || QEMU_RC=$?
 CLEAN=$(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1bc//g' "$BACKUP/qemu.log" 2>/dev/null || true)
 # set -e + 可能继承的 pipefail：grep 零命中是 1、grep|head 提前关管会给上游 141；
 # 这里都显式兜住，保证一定走到下面的计数/FAIL 诊断，而不是静默退出。
