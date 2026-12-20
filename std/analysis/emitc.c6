@@ -815,6 +815,17 @@ struct EmitC {
     int n_tas;
 };
 
+/* EmitC 本体约 1.7 MiB（多张定长名字/清理/泛型表），默认 8 MiB 栈上同时叠
+ * 两三份临时副本会直接撞栈顶。临时副本统一堆分配：C 口径 calloc/free，模块
+ * 口径用已 import 的 std.core.mem alloc_new/dealloc（两者都清零，语义相同）。 */
+#ifdef C6C_STD_C
+#define EM_SCRATCH_NEW() ((EmitC *)calloc(1, sizeof(EmitC)))
+#define EM_SCRATCH_FREE(p) free(p)
+#else
+#define EM_SCRATCH_NEW() ((EmitC *)alloc_new((int)sizeof(EmitC)))
+#define EM_SCRATCH_FREE(p) dealloc(p)
+#endif
+
 /* 批次 9 用到的内部接口先声明（定义在文件后面的「批次 9」段里）：
  * 名字闸与查表函数被大量早于定义的发射点调用。 */
 /* 前向声明：跨 TU 与 test 相关 */
@@ -8838,10 +8849,11 @@ static int em_sym_fn_mangled(EmitC *self, AstUnit *u, AstDecl *fd)
 {
     Str s0 = em_empty();
     int sp = 0;
-    EmitC t = { 0 };
+    EmitC *t = 0;
     int hit_dot = 0;
     int hit_plain = 0;
     int i = 0;
+    int hit = 0;
 
     if (!self || !u || !fd || !fd->params)
         return 0;
@@ -8850,20 +8862,25 @@ static int em_sym_fn_mangled(EmitC *self, AstUnit *u, AstDecl *fd)
         s0 = em_recv_struct(fd->params->type, &sp);
     if (s0.s.len <= 0)
         return 0;
-    t = *self;
-    t.n_meth = 0;
-    t.n_plain = 0;
-    t.n_bd = 0;
-    t.n_names = 0;
-    t.in_function = 0;
-    em_scan_decl(&t, u->decls);
-    for (i = 0; i < t.n_meth; i++)
-        if (em_str_eq(t.meth[i], fd->name))
+    t = EM_SCRATCH_NEW();
+    if (!t)
+        return 0;
+    *t = *self;
+    t->n_meth = 0;
+    t->n_plain = 0;
+    t->n_bd = 0;
+    t->n_names = 0;
+    t->in_function = 0;
+    em_scan_decl(t, u->decls);
+    for (i = 0; i < t->n_meth; i++)
+        if (em_str_eq(t->meth[i], fd->name))
             hit_dot = 1;
-    for (i = 0; i < t.n_plain; i++)
-        if (em_str_eq(t.plain[i], fd->name))
+    for (i = 0; i < t->n_plain; i++)
+        if (em_str_eq(t->plain[i], fd->name))
             hit_plain = 1;
-    return (hit_dot && !hit_plain) || em_str_is(fd->name, "drop");
+    hit = (hit_dot && !hit_plain) || em_str_is(fd->name, "drop");
+    EM_SCRATCH_FREE(t);
+    return hit;
 }
 
 /* 一个 unit 的文件作用域外部符号全部登记（含 struct 内联方法、枚举成员） */
@@ -23475,7 +23492,7 @@ static Str em_async_cname(EmitC *self, int idx)
     Str out = em_empty();
     EmAsyncFn *fn = 0;
     char cb[EMITC_ACNAME_MAX + 1] = { 0 };
-    EmitC t = { 0 };
+    EmitC *t = 0;
     int i = 0;
 
     if (!self || idx < 0 || idx >= self->n_afn)
@@ -23487,37 +23504,43 @@ static Str em_async_cname(EmitC *self, int idx)
         if (fn->decl) {
             int ok = 1;
 
-            t = *self;
-            t.buf = cb;
-            t.cap = EMITC_ACNAME_MAX;
-            t.len = 0;
-            t.last = 0;
-            t.overflow = 0;
-            t.nerr = 0;
-            em_func_name(&t, fn->decl);
-            if (t.overflow || t.nerr > 0 || t.pool_of)
+            t = EM_SCRATCH_NEW();
+            if (!t) {
+                self->nerr += 1;
+                return out;
+            }
+            *t = *self;
+            t->buf = cb;
+            t->cap = EMITC_ACNAME_MAX;
+            t->len = 0;
+            t->last = 0;
+            t->overflow = 0;
+            t->nerr = 0;
+            em_func_name(t, fn->decl);
+            if (t->overflow || t->nerr > 0 || t->pool_of)
                 ok = 0;
-            if (ok && t.len <= EMITC_ACNAME_MAX) {
-                for (i = 0; i < t.len; i++)
+            if (ok && t->len <= EMITC_ACNAME_MAX) {
+                for (i = 0; i < t->len; i++)
                     fn->cname[i] = cb[i];
-                fn->cname_len = t.len;
+                fn->cname_len = t->len;
             } else {
-                if (t.nerr > 0)
-                    self->nerr += t.nerr;
-                t = *self;
-                t.buf = cb;
-                t.cap = EMITC_ACNAME_MAX;
-                t.len = 0;
-                t.last = 0;
-                t.overflow = 0;
-                t.nerr = 0;
-                em_ident(&t, fn->name);
-                for (i = 0; i < t.len && i < EMITC_ACNAME_MAX; i++)
+                if (t->nerr > 0)
+                    self->nerr += t->nerr;
+                *t = *self;
+                t->buf = cb;
+                t->cap = EMITC_ACNAME_MAX;
+                t->len = 0;
+                t->last = 0;
+                t->overflow = 0;
+                t->nerr = 0;
+                em_ident(t, fn->name);
+                for (i = 0; i < t->len && i < EMITC_ACNAME_MAX; i++)
                     fn->cname[i] = cb[i];
-                fn->cname_len = t.len > EMITC_ACNAME_MAX ? EMITC_ACNAME_MAX : t.len;
-                if (t.overflow)
+                fn->cname_len = t->len > EMITC_ACNAME_MAX ? EMITC_ACNAME_MAX : t->len;
+                if (t->overflow)
                     self->nerr += 1;
             }
+            EM_SCRATCH_FREE(t);
         }
     }
     if (fn->cname_len > 0)
@@ -26481,217 +26504,233 @@ static void em_vis_copy(EmitC *dst, int n, int *rows)
 
 int emitc_unit(EmitC *self, AstUnit *u)
 {
-    EmitC m = { 0 };
-    EmitC w = { 0 };
+    EmitC *t = 0;
     int n = 0;
 
     if (!self || !u)
         return -1;
     if (self->overflow)
         return -1;
-    m = *self;
-    m.buf = 0;
-    m.cap = 0;
-    m.len = 0;
-    m.overflow = 0;
-    m.indent = 0;
-    m.nerr = 0;
-    m.n_slices = 0;
-    m.n_names = 0;
-    m.n_meth = 0;
-    m.n_plain = 0;
-    m.n_fr = 0;
-    m.need_runtime = 0;
-    m.need_foreach = 0;
-    m.rt_mode = 0;
-    m.rt_bounds = 0;
-    m.scope_mark = 0;
-    m.in_function = 0;
-    m.last = 0;
-    em_pass_reset_extra(&m);
-    em_unit_all(&m, u, 0);
-    if (m.overflow)
+    t = EM_SCRATCH_NEW();
+    if (!t)
         return -1;
-    n = m.len;
+    *t = *self;
+    t->buf = 0;
+    t->cap = 0;
+    t->len = 0;
+    t->overflow = 0;
+    t->indent = 0;
+    t->nerr = 0;
+    t->n_slices = 0;
+    t->n_names = 0;
+    t->n_meth = 0;
+    t->n_plain = 0;
+    t->n_fr = 0;
+    t->need_runtime = 0;
+    t->need_foreach = 0;
+    t->rt_mode = 0;
+    t->rt_bounds = 0;
+    t->scope_mark = 0;
+    t->in_function = 0;
+    t->last = 0;
+    em_pass_reset_extra(t);
+    em_unit_all(t, u, 0);
+    if (t->overflow) {
+        EM_SCRATCH_FREE(t);
+        return -1;
+    }
+    n = t->len;
     /* 回填扫描得出的 runtime 状态，供 emitc_runtime_needed/header/source 使用 */
-    self->rt_mode = m.rt_mode;
-    self->rt_bounds = m.rt_bounds;
-    self->need_runtime = m.need_runtime;
-    self->need_slice_rt = m.need_slice_rt;
-    self->need_err = m.need_err;
-    self->need_fstr = m.need_fstr;
-    self->need_thread = m.need_thread;
-    self->n_sp = m.n_sp;
-    self->need_gc = m.need_gc;                 /* [GC 批次] */
-    self->need_async = m.need_async;
-    self->need_gc_hooks = m.need_gc_hooks;
-    self->n_slices = m.n_slices;
-    em_vis_copy(self, m.n_vis, m.vis_row);
+    self->rt_mode = t->rt_mode;
+    self->rt_bounds = t->rt_bounds;
+    self->need_runtime = t->need_runtime;
+    self->need_slice_rt = t->need_slice_rt;
+    self->need_err = t->need_err;
+    self->need_fstr = t->need_fstr;
+    self->need_thread = t->need_thread;
+    self->n_sp = t->n_sp;
+    self->need_gc = t->need_gc;                 /* [GC 批次] */
+    self->need_async = t->need_async;
+    self->need_gc_hooks = t->need_gc_hooks;
+    self->n_slices = t->n_slices;
+    em_vis_copy(self, t->n_vis, t->vis_row);
     if (!self->buf) {
-        self->len += m.len;
-        self->nerr += m.nerr;
-        self->seq = m.seq;
-        self->last = m.last;
-        self->line = m.line;
-        self->col = m.col;
+        self->len += t->len;
+        self->nerr += t->nerr;
+        self->seq = t->seq;
+        self->last = t->last;
+        self->line = t->line;
+        self->col = t->col;
+        EM_SCRATCH_FREE(t);
         return n;
     }
     if (!em_fit(self, n)) {
         self->overflow = 1;
+        EM_SCRATCH_FREE(t);
         return -1;
     }
-    w = *self;
-    w.buf = self->buf + self->len;
-    w.cap = self->cap - self->len;
-    w.len = 0;
-    w.overflow = 0;
-    w.indent = 0;
-    w.nerr = 0;
-    w.n_slices = 0;
-    w.n_names = 0;
-    w.n_meth = 0;
-    w.n_plain = 0;
-    w.n_fr = 0;
-    w.need_runtime = 0;
-    w.need_foreach = 0;
-    w.rt_mode = 0;
-    w.rt_bounds = 0;
-    w.scope_mark = 0;
-    w.in_function = 0;
-    w.last = 0;
-    em_pass_reset_extra(&w);
-    em_unit_all(&w, u, 0);
-    if (w.overflow || w.len != n) {
+    *t = *self;
+    t->buf = self->buf + self->len;
+    t->cap = self->cap - self->len;
+    t->len = 0;
+    t->overflow = 0;
+    t->indent = 0;
+    t->nerr = 0;
+    t->n_slices = 0;
+    t->n_names = 0;
+    t->n_meth = 0;
+    t->n_plain = 0;
+    t->n_fr = 0;
+    t->need_runtime = 0;
+    t->need_foreach = 0;
+    t->rt_mode = 0;
+    t->rt_bounds = 0;
+    t->scope_mark = 0;
+    t->in_function = 0;
+    t->last = 0;
+    em_pass_reset_extra(t);
+    em_unit_all(t, u, 0);
+    if (t->overflow || t->len != n) {
         self->overflow = 1;
+        EM_SCRATCH_FREE(t);
         return -1;
     }
-    self->len += w.len;
-    self->nerr += w.nerr;
-    self->seq = w.seq;
-    self->last = w.last;
-    self->line = w.line;
-    self->col = w.col;
-    self->rt_mode = w.rt_mode;
-    self->rt_bounds = w.rt_bounds;
-    self->need_runtime = w.need_runtime;
-    self->need_slice_rt = w.need_slice_rt;
-    self->need_err = w.need_err;
-    self->need_fstr = w.need_fstr;
-    self->need_thread = w.need_thread;
-    self->n_sp = w.n_sp;
-    self->need_gc = w.need_gc;                 /* [GC 批次] */
-    self->need_async = w.need_async;
-    self->need_gc_hooks = w.need_gc_hooks;
-    em_vis_copy(self, w.n_vis, w.vis_row);
+    self->len += t->len;
+    self->nerr += t->nerr;
+    self->seq = t->seq;
+    self->last = t->last;
+    self->line = t->line;
+    self->col = t->col;
+    self->rt_mode = t->rt_mode;
+    self->rt_bounds = t->rt_bounds;
+    self->need_runtime = t->need_runtime;
+    self->need_slice_rt = t->need_slice_rt;
+    self->need_err = t->need_err;
+    self->need_fstr = t->need_fstr;
+    self->need_thread = t->need_thread;
+    self->n_sp = t->n_sp;
+    self->need_gc = t->need_gc;                 /* [GC 批次] */
+    self->need_async = t->need_async;
+    self->need_gc_hooks = t->need_gc_hooks;
+    em_vis_copy(self, t->n_vis, t->vis_row);
+    EM_SCRATCH_FREE(t);
     return n;
 }
 
 int emitc_program(EmitC *self, AstProgram *p)
 {
-    EmitC m = { 0 };
-    EmitC w = { 0 };
+    EmitC *t = 0;
     int n = 0;
 
     if (!self || !p)
         return -1;
     if (self->overflow)
         return -1;
-    m = *self;
-    if (!m.opts.peers)
-        m.opts.peers = p;         /* 单文件合并：所有 unit 同一个 TU，只需查表 */
-    m.buf = 0;
-    m.cap = 0;
-    m.len = 0;
-    m.overflow = 0;
-    m.indent = 0;
-    m.nerr = 0;
-    m.n_slices = 0;
-    m.n_names = 0;
-    m.n_meth = 0;
-    m.n_plain = 0;
-    m.n_fr = 0;
-    m.need_runtime = 0;
-    m.need_foreach = 0;
-    m.rt_mode = 0;
-    m.rt_bounds = 0;
-    m.scope_mark = 0;
-    m.in_function = 0;
-    m.last = 0;
-    em_pass_reset_extra(&m);
-    em_program_all(&m, p);
-    if (m.overflow)
+    t = EM_SCRATCH_NEW();
+    if (!t)
         return -1;
-    n = m.len;
-    self->rt_mode = m.rt_mode;
-    self->rt_bounds = m.rt_bounds;
-    self->need_runtime = m.need_runtime;
-    self->need_slice_rt = m.need_slice_rt;
-    self->need_err = m.need_err;
-    self->need_fstr = m.need_fstr;
-    self->need_thread = m.need_thread;
-    self->n_sp = m.n_sp;
-    self->need_gc = m.need_gc;                 /* [GC 批次] */
-    self->need_async = m.need_async;
-    self->need_gc_hooks = m.need_gc_hooks;
-    self->n_slices = m.n_slices;
+    *t = *self;
+    if (!t->opts.peers)
+        t->opts.peers = p;         /* 单文件合并：所有 unit 同一个 TU，只需查表 */
+    t->buf = 0;
+    t->cap = 0;
+    t->len = 0;
+    t->overflow = 0;
+    t->indent = 0;
+    t->nerr = 0;
+    t->n_slices = 0;
+    t->n_names = 0;
+    t->n_meth = 0;
+    t->n_plain = 0;
+    t->n_fr = 0;
+    t->need_runtime = 0;
+    t->need_foreach = 0;
+    t->rt_mode = 0;
+    t->rt_bounds = 0;
+    t->scope_mark = 0;
+    t->in_function = 0;
+    t->last = 0;
+    em_pass_reset_extra(t);
+    em_program_all(t, p);
+    if (t->overflow) {
+        EM_SCRATCH_FREE(t);
+        return -1;
+    }
+    n = t->len;
+    self->rt_mode = t->rt_mode;
+    self->rt_bounds = t->rt_bounds;
+    self->need_runtime = t->need_runtime;
+    self->need_slice_rt = t->need_slice_rt;
+    self->need_err = t->need_err;
+    self->need_fstr = t->need_fstr;
+    self->need_thread = t->need_thread;
+    self->n_sp = t->n_sp;
+    self->need_gc = t->need_gc;                 /* [GC 批次] */
+    self->need_async = t->need_async;
+    self->need_gc_hooks = t->need_gc_hooks;
+    self->n_slices = t->n_slices;
     if (!self->buf) {
-        self->len += m.len;
-        self->nerr += m.nerr;
-        self->seq = m.seq;
-        self->last = m.last;
-        self->line = m.line;
-        self->col = m.col;
+        self->len += t->len;
+        self->nerr += t->nerr;
+        self->seq = t->seq;
+        self->last = t->last;
+        self->line = t->line;
+        self->col = t->col;
+        EM_SCRATCH_FREE(t);
         return n;
     }
     if (!em_fit(self, n)) {
         self->overflow = 1;
+        EM_SCRATCH_FREE(t);
         return -1;
     }
-    w = *self;
-    if (!w.opts.peers)
-        w.opts.peers = p;
-    w.buf = self->buf + self->len;
-    w.cap = self->cap - self->len;
-    w.len = 0;
-    w.overflow = 0;
-    w.indent = 0;
-    w.nerr = 0;
-    w.n_slices = 0;
-    w.n_names = 0;
-    w.n_meth = 0;
-    w.n_plain = 0;
-    w.n_fr = 0;
-    w.need_runtime = 0;
-    w.need_foreach = 0;
-    w.rt_mode = 0;
-    w.rt_bounds = 0;
-    w.scope_mark = 0;
-    w.in_function = 0;
-    w.last = 0;
-    em_pass_reset_extra(&w);
-    em_program_all(&w, p);
-    if (w.overflow || w.len != n) {
+    *t = *self;
+    if (!t->opts.peers)
+        t->opts.peers = p;
+    t->buf = self->buf + self->len;
+    t->cap = self->cap - self->len;
+    t->len = 0;
+    t->overflow = 0;
+    t->indent = 0;
+    t->nerr = 0;
+    t->n_slices = 0;
+    t->n_names = 0;
+    t->n_meth = 0;
+    t->n_plain = 0;
+    t->n_fr = 0;
+    t->need_runtime = 0;
+    t->need_foreach = 0;
+    t->rt_mode = 0;
+    t->rt_bounds = 0;
+    t->scope_mark = 0;
+    t->in_function = 0;
+    t->last = 0;
+    em_pass_reset_extra(t);
+    em_program_all(t, p);
+    if (t->overflow || t->len != n) {
         self->overflow = 1;
+        EM_SCRATCH_FREE(t);
         return -1;
     }
-    self->len += w.len;
-    self->nerr += w.nerr;
-    self->seq = w.seq;
-    self->last = w.last;
-    self->line = w.line;
-    self->col = w.col;
-    self->rt_mode = w.rt_mode;
-    self->rt_bounds = w.rt_bounds;
-    self->need_runtime = w.need_runtime;
-    self->need_slice_rt = w.need_slice_rt;
-    self->need_err = w.need_err;
-    self->need_fstr = w.need_fstr;
-    self->need_thread = w.need_thread;
-    self->n_sp = w.n_sp;
-    self->need_gc = w.need_gc;                 /* [GC 批次] */
-    self->need_async = w.need_async;
-    self->need_gc_hooks = w.need_gc_hooks;
-    em_vis_copy(self, w.n_vis, w.vis_row);
+    self->len += t->len;
+    self->nerr += t->nerr;
+    self->seq = t->seq;
+    self->last = t->last;
+    self->line = t->line;
+    self->col = t->col;
+    self->rt_mode = t->rt_mode;
+    self->rt_bounds = t->rt_bounds;
+    self->need_runtime = t->need_runtime;
+    self->need_slice_rt = t->need_slice_rt;
+    self->need_err = t->need_err;
+    self->need_fstr = t->need_fstr;
+    self->need_thread = t->need_thread;
+    self->n_sp = t->n_sp;
+    self->need_gc = t->need_gc;                 /* [GC 批次] */
+    self->need_async = t->need_async;
+    self->need_gc_hooks = t->need_gc_hooks;
+    em_vis_copy(self, t->n_vis, t->vis_row);
+    EM_SCRATCH_FREE(t);
     return n;
 }
 
@@ -26894,8 +26933,8 @@ Str emitc_split_path(EmitC *self, int stream)
 
 int emitc_split_program(EmitC *self, AstProgram *p, char **bufs, int *caps)
 {
-    EmitC m = { 0 };
-    EmitC w = { 0 };
+    EmitC *m = 0;
+    EmitC *w = 0;
     int n = 0;
     int i = 0;
 
@@ -26904,22 +26943,28 @@ int emitc_split_program(EmitC *self, AstProgram *p, char **bufs, int *caps)
     if (self->overflow)
         return -1;
     if (!bufs) {
-        m = *self;
-        if (!m.opts.peers)
-            m.opts.peers = p;
-        m.split_c = 1;
-        m.split_bufs = 0;
-        m.split_caps = 0;
-        em_split_reset_streams(&m);
-        em_program_all(&m, p);
-        if (m.overflow)
+        m = EM_SCRATCH_NEW();
+        if (!m)
             return -1;
-        n = m.len;
-        em_split_copy_state(self, &m);
+        *m = *self;
+        if (!m->opts.peers)
+            m->opts.peers = p;
+        m->split_c = 1;
+        m->split_bufs = 0;
+        m->split_caps = 0;
+        em_split_reset_streams(m);
+        em_program_all(m, p);
+        if (m->overflow) {
+            EM_SCRATCH_FREE(m);
+            return -1;
+        }
+        n = m->len;
+        em_split_copy_state(self, m);
         self->len = n;
-        self->nerr += m.nerr;
+        self->nerr += m->nerr;
         self->split_measured = 1;
-        self->seq = m.seq;
+        self->seq = m->seq;
+        EM_SCRATCH_FREE(m);
         return n;
     }
     if (!self->split_measured) {
@@ -26930,28 +26975,36 @@ int emitc_split_program(EmitC *self, AstProgram *p, char **bufs, int *caps)
     }
     if (!caps)
         return -1;
-    w = *self;
-    if (!w.opts.peers)
-        w.opts.peers = p;
-    w.split_c = 1;
-    em_split_reset_streams(&w);
-    w.split_bufs = bufs;
-    w.split_caps = caps;
-    em_program_all(&w, p);
-    if (w.overflow)
+    w = EM_SCRATCH_NEW();
+    if (!w)
         return -1;
-    for (i = 0; i < w.split_n; i++) {
-        if (w.split_len[i] != self->split_len[i]) {
+    *w = *self;
+    if (!w->opts.peers)
+        w->opts.peers = p;
+    w->split_c = 1;
+    em_split_reset_streams(w);
+    w->split_bufs = bufs;
+    w->split_caps = caps;
+    em_program_all(w, p);
+    if (w->overflow) {
+        EM_SCRATCH_FREE(w);
+        return -1;
+    }
+    for (i = 0; i < w->split_n; i++) {
+        if (w->split_len[i] != self->split_len[i]) {
             self->overflow = 1;
+            EM_SCRATCH_FREE(w);
             return -1;
         }
     }
-    self->len = w.len;
-    if (w.nerr > 0)
-        self->nerr += w.nerr;
-    self->seq = w.seq;
-    em_split_copy_state(self, &w);
-    return w.len;
+    self->len = w->len;
+    if (w->nerr > 0)
+        self->nerr += w->nerr;
+    self->seq = w->seq;
+    em_split_copy_state(self, w);
+    n = w->len;
+    EM_SCRATCH_FREE(w);
+    return n;
 }
 
 int emitc_finish(EmitC *self)
@@ -27020,56 +27073,64 @@ int emitc_feature_flags(EmitC *self)
 /* 两趟发射固定内容：measure(buf=0) 一次、write 一次；返回字节数或 -1。 */
 static int em_rt_run(EmitC *self, int header)
 {
-    EmitC m = { 0 };
-    EmitC w = { 0 };
+    EmitC *t = 0;
     int n = 0;
+    int last = 0;
 
-    if (!self)
+    if (!self || self->overflow)
         return -1;
-    if (self->overflow)
+    t = EM_SCRATCH_NEW();
+    if (!t)
         return -1;
-    m = *self;
-    m.buf = 0;
-    m.cap = 0;
-    m.len = 0;
-    m.overflow = 0;
-    m.indent = 0;
-    m.nerr = 0;
-    m.last = 0;
+    *t = *self;
+    t->buf = 0;
+    t->cap = 0;
+    t->len = 0;
+    t->overflow = 0;
+    t->indent = 0;
+    t->nerr = 0;
+    t->last = 0;
     if (header)
-        em_rt_header(&m);
+        em_rt_header(t);
     else
-        em_rt_source(&m);
-    if (m.overflow)
+        em_rt_source(t);
+    if (t->overflow) {
+        EM_SCRATCH_FREE(t);
         return -1;
-    n = m.len;
+    }
+    n = t->len;
+    last = t->last;
     if (!self->buf) {
-        self->len += m.len;
-        self->last = m.last;
+        self->len += n;
+        self->last = last;
+        EM_SCRATCH_FREE(t);
         return n;
     }
     if (!em_fit(self, n)) {
         self->overflow = 1;
+        EM_SCRATCH_FREE(t);
         return -1;
     }
-    w = *self;
-    w.buf = self->buf + self->len;
-    w.cap = self->cap - self->len;
-    w.len = 0;
-    w.overflow = 0;
-    w.indent = 0;
-    w.nerr = 0;
-    w.last = 0;
+    *t = *self;
+    t->buf = self->buf + self->len;
+    t->cap = self->cap - self->len;
+    t->len = 0;
+    t->overflow = 0;
+    t->indent = 0;
+    t->nerr = 0;
+    t->last = 0;
     if (header)
-        em_rt_header(&w);
+        em_rt_header(t);
     else
-        em_rt_source(&w);
-    if (w.overflow || w.len != n) {
+        em_rt_source(t);
+    if (t->overflow || t->len != n) {
         self->overflow = 1;
+        EM_SCRATCH_FREE(t);
         return -1;
     }
-    self->len += w.len;
-    self->last = w.last;
+    self->len += t->len;
+    self->last = t->last;
+    EM_SCRATCH_FREE(t);
     return n;
 }
 
