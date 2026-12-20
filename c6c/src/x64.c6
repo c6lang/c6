@@ -159,6 +159,20 @@ typedef struct X64State {
     u32 bss_n;
     u32 bss_align;
     u32 bss_mem;
+    /* 栈槽压缩（native 后端）：每函数把旧槽号映射到紧凑的新槽号。
+     * slot_map 是 old->new；pl_* 是每函数分析用的复用缓冲（跨函数保留）。 */
+    u32 *slot_map;
+    u32 *pl_def;            /* vreg 的首个定义 op 下标 */
+    u32 *pl_first;          /* vreg 的首次读下标 */
+    u32 *pl_last;           /* vreg 的最后读下标 */
+    u32 *pl_end;            /* 线性扫描：每个颜色当前占用的区间终点 */
+    u32 *pl_ctrl;           /* 控制流 op 的前缀计数（长度 f->n+1） */
+    u8 *pl_defcnt;          /* vreg 定义次数（饱和到 2） */
+    u8 *pl_pin;             /* 旧槽被取过地址/是形参：只能整体搬，不能复用 */
+    u32 slot_cap;
+    u32 slot_nold;
+    u32 slot_used;          /* 压缩后占用的新槽总数 */
+    u8 slot_on;             /* 1 = slot_map 生效；0 = 保持旧槽号（内联汇编/async） */
 } X64State;
 
 static X64State X64;
@@ -377,6 +391,33 @@ static void x_ld_mem(Image *im, int reg, int base, u8 type)
 /* 帧槽地址：第 n 个槽在 rbp-16*(n+1) */
 #define X64_SLOT(n) ((u32)(int)(-16 * (int)((n) + 1)))
 
+/* vreg 的帧槽偏移：栈槽压缩生效时查新槽号，否则保持旧编号（async/内联
+ * 汇编函数不压缩，行为和以前逐字节一致）。 */
+static u32 x64_slot(const X64State *st, u32 v)
+{
+    if (st->slot_on && v < st->slot_nold
+        && st->slot_map[v] != 0xFFFFFFFFu)
+        return X64_SLOT(st->slot_map[v]);
+    return X64_SLOT(v);
+}
+
+/* IR_ADDR 的帧槽偏移（旧编码 -16*(k+1)）换成压缩后的槽偏移；符号/绝对
+ * 地址（flags 1/2）与不认识的偏移原样返回。 */
+static u32 x64_addr_disp(const X64State *st, u32 imm)
+{
+    if (st->slot_on && (int)imm < 0) {
+        u32 u = 0u - imm;
+        u32 k = 0;
+
+        if ((u & 15u) == 0) {
+            k = u / 16u - 1u;
+            if (k < st->slot_nold && st->slot_map[k] != 0xFFFFFFFFu)
+                return X64_SLOT(st->slot_map[k]);
+        }
+    }
+    return imm;
+}
+
 static void x_st64(Image *im, int base, u32 disp, int reg);
 
 /* ---- SSE2 浮点 ------------------------------------------------------------
@@ -423,13 +464,13 @@ static void x_movd_r_xmm(Image *im, int reg, int xmm)
 }
 
 /* 浮点结果落槽：float 走 movd（顺手清零高 32 位），double 直接 8 字节写 */
-static void x_sse_result(Image *im, const IrOp *o, int xmm)
+static void x_sse_result(X64State *st, Image *im, const IrOp *o, int xmm)
 {
     if (o->type == IRT_F32) {
         x_movd_r_xmm(im, R_RAX, xmm);
-        x_st64(im, R_RBP, X64_SLOT(o->dst), R_RAX);
+        x_st64(im, R_RBP, x64_slot(st, o->dst), R_RAX);
     } else {
-        x_sse_st(im, X64_SLOT(o->dst), xmm);
+        x_sse_st(im, x64_slot(st, o->dst), xmm);
     }
 }
 
@@ -550,7 +591,7 @@ static void x_st_slot(Image *im, u32 disp, int reg, u8 type)
 static void x64_pend_flush(X64State *st)
 {
     if (st->pv != X64_PNONE && st->pd)
-        x_st64(st->im, R_RBP, X64_SLOT(st->pv), R_RAX);
+        x_st64(st->im, R_RBP, x64_slot(st, st->pv), R_RAX);
     st->pv = X64_PNONE;
     st->pd = 0;
 }
@@ -597,7 +638,7 @@ static void x64_cmp_operand(X64State *st, u32 b)
     if (x64_imm_of(st, b, &iv))
         x_alu_ri64_opt(st->im, 7, R_RAX, iv);
     else
-        x_memop(st->im, 0x3B, R_RAX, R_RBP, X64_SLOT(b));
+        x_memop(st->im, 0x3B, R_RAX, R_RBP, x64_slot(st, b));
 }
 
 /* 认领 rax 里的待定值 v，准备让本指令覆盖 rax（clobber=1）或只读它（0）。
@@ -608,13 +649,13 @@ static int x64_pend_take(X64State *st, u32 v, int clobber)
         if (clobber && st->pd) {
             /* 只定义一次又只读一次 = 这一读之后就没用了，槽不用写回 */
             if (!x64_pend_dead(st, v))
-                x_st64(st->im, R_RBP, X64_SLOT(v), R_RAX);
+                x_st64(st->im, R_RBP, x64_slot(st, v), R_RAX);
             st->pd = 0;
         }
         return 1;
     }
     x64_pend_flush(st);
-    x_ld64(st->im, R_RAX, R_RBP, X64_SLOT(v));
+    x_ld64(st->im, R_RAX, R_RBP, x64_slot(st, v));
     return 0;
 }
 
@@ -1389,7 +1430,12 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
          * 不碰 rax，所以 rax 里的待定值不必冲回槽、后面也不用再读一次。 */
         if (st->an_ready && o->dst < st->an_nv && st->an_immok[o->dst]
             && st->an_one[o->dst] && st->pv != o->dst) {
-            x_mov_mem_imm32(im, R_RBP, X64_SLOT(o->dst), st->an_imm[o->dst], 8);
+            /* 槽复用后不同 vreg 可能共用一个物理槽：待定值要是正好占着
+             * 这个槽，直接写槽前先把它丢掉（它的寿命已结束）。 */
+            if (st->pv != X64_PNONE
+                && x64_slot(st, st->pv) == x64_slot(st, o->dst))
+                x64_pend_drop(st);
+            x_mov_mem_imm32(im, R_RBP, x64_slot(st, o->dst), st->an_imm[o->dst], 8);
             return 0;
         }
         x64_pend_flush(st);
@@ -1408,7 +1454,7 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
          * 那条 const 自己也就成了死代码（见下面的常量跳过规则）。 */
         if (x64_imm_of(st, o->a, &iv)) {
             x64_pend_flush(st);
-            x_mov_mem_imm32(im, R_RBP, X64_SLOT(o->dst), iv, 8);
+            x_mov_mem_imm32(im, R_RBP, x64_slot(st, o->dst), iv, 8);
             return 0;
         }
         (void)x64_pend_take(st, o->a, 0);
@@ -1435,20 +1481,20 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
             x_mov_rr64(im, R_RDX, R_RAX);
             if (st->pd) {
                 if (!x64_pend_dead(st, o->a))
-                    x_st64(im, R_RBP, X64_SLOT(o->a), R_RDX);
+                    x_st64(im, R_RBP, x64_slot(st, o->a), R_RDX);
                 st->pd = 0;
             }
             x64_pend_drop(st);
-            x_ld64(im, R_RAX, R_RBP, X64_SLOT(o->dst));
+            x_ld64(im, R_RAX, R_RBP, x64_slot(st, o->dst));
         } else if (st->pv == o->dst) {
             /* 地址正好在 rax 里（上一条刚算完 &a[i]）：只把值读进 rdx 就能存 */
-            x_ld64(im, R_RDX, R_RBP, X64_SLOT(o->a));
+            x_ld64(im, R_RDX, R_RBP, x64_slot(st, o->a));
             x_st_mem(im, R_RAX, R_RDX, o->type);
             return 0;               /* 地址继续留在 rax 里待定 */
         } else {
             x64_pend_flush(st);
-            x_ld64(im, R_RAX, R_RBP, X64_SLOT(o->dst));    /* 地址 */
-            x_ld64(im, R_RDX, R_RBP, X64_SLOT(o->a));      /* 值 */
+            x_ld64(im, R_RAX, R_RBP, x64_slot(st, o->dst));    /* 地址 */
+            x_ld64(im, R_RDX, R_RBP, x64_slot(st, o->a));      /* 值 */
         }
         x_st_mem(im, R_RAX, R_RDX, o->type);
         return 0;
@@ -1469,10 +1515,10 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
         } else if (o->flags & 1) {
             x_mov_ri64(im, R_RAX, (u64)o->imm);        /* 绝对地址（自测/hello 用） */
         } else {
-            x_lea(im, R_RAX, R_RBP, (u32)o->imm);
+            x_lea(im, R_RAX, R_RBP, x64_addr_disp(st, o->imm));
         }
         if (o->a) {
-            x_ld64(im, R_RCX, R_RBP, X64_SLOT(o->a));
+            x_ld64(im, R_RCX, R_RBP, x64_slot(st, o->a));
             x_alu_rr64(im, 0x01, R_RAX, R_RCX);
         }
         x64_pend_set(st, o->dst);
@@ -1498,17 +1544,17 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
         img_u8(im, 0x48);                                  /* sub rsp, rax */
         img_u8(im, 0x29);
         x_modrm(im, 3, R_RAX, R_RSP);
-        x_st64(im, R_RBP, X64_SLOT(o->dst), R_RSP);
+        x_st64(im, R_RBP, x64_slot(st, o->dst), R_RSP);
         x64_pend_drop(st);
         return 0;
     case IR_SETRSP:
         x64_pend_flush(st);
-        x_ld64(im, R_RSP, R_RBP, X64_SLOT(o->a));
+        x_ld64(im, R_RSP, R_RBP, x64_slot(st, o->a));
         return 0;
     case IR_LEA:
         (void)x64_pend_take(st, o->a, 1);
         if (o->b) {
-            x_ld64(im, R_RCX, R_RBP, X64_SLOT(o->b));
+            x_ld64(im, R_RCX, R_RBP, x64_slot(st, o->b));
             x_lea_idx(im, R_RAX, R_RAX, R_RCX, (int)o->imm);
         } else if (o->imm) {
             x_lea(im, R_RAX, R_RAX, o->imm);
@@ -1534,15 +1580,15 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
     case IR_COPY:
     case IR_MEMCPY: {
         x64_pend_flush(st);
-        x_ld64(im, R_RDI, R_RBP, X64_SLOT(o->dst));
-        x_ld64(im, R_RSI, R_RBP, X64_SLOT(o->a));
+        x_ld64(im, R_RDI, R_RBP, x64_slot(st, o->dst));
+        x_ld64(im, R_RSI, R_RBP, x64_slot(st, o->a));
         x_mov_ri64(im, R_RCX, (u64)o->imm);
         x_movsb(im);
         return 0;
     }
     case IR_MEMSET:
         x64_pend_flush(st);
-        x_ld64(im, R_RDI, R_RBP, X64_SLOT(o->dst));
+        x_ld64(im, R_RDI, R_RBP, x64_slot(st, o->dst));
         (void)x64_pend_take(st, o->a, 1);
         x_mov_ri64(im, R_RCX, (u64)o->imm);
         x_stosb(im);
@@ -1579,7 +1625,7 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
         /* 第二个操作数直接在帧槽里当内存操作数：省一条 load。
          * 注意方向位：x_memop 的 r/m 是内存，所以用 op|2（01→03 等），
          * 得到的是 `add rax,[b]` 而不是 `add [b],rax`。 */
-        x_memop(im, (u8)(op | 2), R_RAX, R_RBP, X64_SLOT(o->b));
+        x_memop(im, (u8)(op | 2), R_RAX, R_RBP, x64_slot(st, o->b));
         x64_pend_set(st, o->dst);
         return 0;
     }
@@ -1597,9 +1643,9 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
         else if (o->op == IR_FDIV)
             op = 0x5E;
         x64_pend_flush(st);                             /* 下面直接读帧槽 */
-        x_sse_ld(im, 0, X64_SLOT(o->a));
-        x_sse_mem(im, pfx, op, 0, X64_SLOT(o->b));      /* xmm0 = a op [b] */
-        x_sse_result(im, o, 0);
+        x_sse_ld(im, 0, x64_slot(st, o->a));
+        x_sse_mem(im, pfx, op, 0, x64_slot(st, o->b));      /* xmm0 = a op [b] */
+        x_sse_result(st, im, o, 0);
         return 0;
     }
     case IR_FNEG: {
@@ -1610,8 +1656,8 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
         img_u8(im, 0x0F);
         img_u8(im, 0xEF);
         x_modrm(im, 3, 1, 1);
-        x_sse_mem(im, pfx, 0x5C, 1, X64_SLOT(o->a));    /* xmm1 = 0 - x */
-        x_sse_result(im, o, 1);
+        x_sse_mem(im, pfx, 0x5C, 1, x64_slot(st, o->a));    /* xmm1 = 0 - x */
+        x_sse_result(st, im, o, 1);
         return 0;
     }
     case IR_I2F: {
@@ -1627,14 +1673,14 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
             img_u8(im, 0x48);
             img_u8(im, 0x0F);
             img_u8(im, 0x2A);
-            x_mem_modrm(im, 0, R_RBP, X64_SLOT(o->a));
+            x_mem_modrm(im, 0, R_RBP, x64_slot(st, o->a));
             img_u8(im, 0x66);                           /* movq rdx, xmm0 */
             img_u8(im, 0x48);
             img_u8(im, 0x0F);
             img_u8(im, 0x7E);
             x_modrm(im, 3, 0, R_RDX);
-            x_ld64(im, R_RCX, R_RBP, X64_SLOT(o->a));   /* rcx = v */
-            x_ld64(im, R_RAX, R_RBP, X64_SLOT(o->a));   /* rax = v */
+            x_ld64(im, R_RCX, R_RBP, x64_slot(st, o->a));   /* rcx = v */
+            x_ld64(im, R_RAX, R_RBP, x64_slot(st, o->a));   /* rax = v */
             img_u8(im, 0x48);                           /* shr rcx, 1 */
             img_u8(im, 0xD1);
             x_modrm(im, 3, 5, R_RCX);
@@ -1656,7 +1702,7 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
             img_u8(im, 0x0F);
             img_u8(im, 0x7E);
             x_modrm(im, 3, 1, R_RSI);
-            x_ld64(im, R_RAX, R_RBP, X64_SLOT(o->a));   /* rax = v（这里是整数） */
+            x_ld64(im, R_RAX, R_RBP, x64_slot(st, o->a));   /* rax = v（这里是整数） */
             img_u8(im, 0x48);                           /* sar rax, 63 → 掩码 */
             img_u8(im, 0xC1);
             x_modrm(im, 3, 7, R_RAX);
@@ -1670,16 +1716,16 @@ img_u8(im, 0x48);                           /* xor rsi, rdx */
             img_u8(im, 0x48);                           /* xor rdx, rsi */
             img_u8(im, 0x31);
             x_modrm(im, 3, R_RSI, R_RDX);
-            x_st64(im, R_RBP, X64_SLOT(o->dst), R_RDX);
+            x_st64(im, R_RBP, x64_slot(st, o->dst), R_RDX);
             return 0;
         }
-        x_ld64(im, R_RAX, R_RBP, X64_SLOT(o->a));
+        x_ld64(im, R_RAX, R_RBP, x64_slot(st, o->a));
         img_u8(im, pfx);                                /* cvtsi2ss/sd xmm0, rax */
         img_u8(im, 0x48);
         img_u8(im, 0x0F);
         img_u8(im, 0x2A);
         x_modrm(im, 3, 0, R_RAX);
-        x_sse_result(im, o, 0);
+        x_sse_result(st, im, o, 0);
         return 0;
     }
     case IR_F2I: {
@@ -1693,7 +1739,7 @@ img_u8(im, 0x48);                           /* xor rsi, rdx */
              *   mask  = (bits(v) >= bits(2^63)) ? 全 1 : 0
              * 用 xor/and/xor 混合。cmov 版本在这儿踩过：ucomisd 的 CF 在
              * 这条链上没能可靠保留。 */
-            x_sse_ld(im, 0, X64_SLOT(o->a));            /* xmm0 = v */
+            x_sse_ld(im, 0, x64_slot(st, o->a));            /* xmm0 = v */
             img_u8(im, pfx);                            /* cvttsd2si rcx, xmm0 */
             img_u8(im, 0x48);
             img_u8(im, 0x0F);
@@ -1718,7 +1764,7 @@ img_u8(im, 0x48);                           /* xor rsi, rdx */
             /* 掩码：正 double 的位模式按无符号比较是单调的，所以拿位模式跟
              * 2^63 的位模式比就是"数值是否 ≥ 2^63"。不能直接看符号位——那是
              * "值是负数"的意思（踩过：掩码恒 0，大整数全走成 2^63）。 */
-            x_ld64(im, R_RAX, R_RBP, X64_SLOT(o->a));   /* rax = bits(v) */
+            x_ld64(im, R_RAX, R_RBP, x64_slot(st, o->a));   /* rax = bits(v) */
             x_mov_ri64(im, R_RSI, 0x43E0000000000000UL);
             img_u8(im, 0x48);                           /* sub rax, rsi */
             img_u8(im, 0x29);
@@ -1739,10 +1785,10 @@ img_u8(im, 0x48);                           /* xor rsi, rdx */
             img_u8(im, 0x48);                           /* xor rcx, rdx */
             img_u8(im, 0x31);
             x_modrm(im, 3, R_RDX, R_RCX);
-            x_st64(im, R_RBP, X64_SLOT(o->dst), R_RCX);
+            x_st64(im, R_RBP, x64_slot(st, o->dst), R_RCX);
             return 0;
         }
-        x_sse_ld(im, 0, X64_SLOT(o->a));
+        x_sse_ld(im, 0, x64_slot(st, o->a));
         img_u8(im, pfx);                                /* cvttss/sd2si rax, xmm0 */
         img_u8(im, 0x48);
         img_u8(im, 0x0F);
@@ -1753,13 +1799,13 @@ img_u8(im, 0x48);                           /* xor rsi, rdx */
     }
     case IR_FCVT: {
         x64_pend_flush(st);                             /* 下面直接读帧槽 */
-        x_sse_ld(im, 0, X64_SLOT(o->a));
+        x_sse_ld(im, 0, x64_slot(st, o->a));
         if (o->type == IRT_F64) {
             x_sse_rr(im, 0xF3, 0x5A, 0, 0);             /* cvtss2sd xmm0, xmm0 */
         } else {
             x_sse_rr(im, 0xF2, 0x5A, 0, 0);             /* cvtsd2ss xmm0, xmm0 */
         }
-        x_sse_result(im, o, 0);
+        x_sse_result(st, im, o, 0);
         return 0;
     }
     case IR_RET:
@@ -2419,6 +2465,289 @@ static void x64_analyze(X64State *st, IrFn *f)
     st->need_saved = (u8)need_asm;
 }
 
+/* ---- 栈槽压缩：把每函数的帧槽从「一 vreg 一格」压到「同一时刻真正在用的格」 ----
+ *
+ * 背景：func_begin 原来按 f->nvreg 给每个 vreg 都占 16 字节一格，于是
+ * gen_stmt 这类上千 vreg 的大函数一帧 130 KB；c6c 解析 else-if 链会递归
+ * 调 gen_stmt（c6c.c6 自己的选项解析链就有 80 多层），88 层 ×130 KB 就超过
+ * 默认 8 MB 栈（自举时 c6c2 SIGSEGV）。
+ *
+ * 这里给 native 后端单独做一次槽号重排（其它后端与 -S/aarch64 都不走这里，
+ * 它们继续按旧槽号编码）：
+ *   - 被 IR_ADDR 取过地址的槽、形参槽、聚合对象整段槽（frame_slots_for
+ *     登记在 IrFn.aggs 里）原样整体搬到新槽号，彼此不重叠；
+ *   - 多次定义的变量槽（可能是循环/分支里的活值）各占一个新槽，不复用；
+ *   - 其余单定义 vreg 用「定义..最后读」的线性区间做槽复用；区间里跨过
+ *     LABEL/BR/JMP/JMPIND/RET 的（回边可能跳进区间中段）保守延长到函数尾。
+ * 内联汇编（机器码里已经按旧槽号写死偏移）和 async body（任务帧槽布局由
+ * 前端按旧 nvreg 算好、且恢复分发跨挂起）不压缩，保持原槽号。 */
+#define X64_PL_NONE 0xFFFFFFFFu
+
+static int x64_plan_reserve(X64State *st, u32 n)
+{
+    u32 cap = 0;
+    u32 *q = 0;
+    u8 *b = 0;
+
+    if (n <= st->slot_cap)
+        return 1;
+    cap = st->slot_cap ? st->slot_cap : 64u;
+    while (cap < n)
+        cap *= 2u;
+    q = (u32 *)realloc(st->slot_map, (size_t)cap * sizeof(u32));
+    if (!q)
+        return 0;
+    st->slot_map = q;
+    q = (u32 *)realloc(st->pl_def, (size_t)cap * sizeof(u32));
+    if (!q)
+        return 0;
+    st->pl_def = q;
+    q = (u32 *)realloc(st->pl_first, (size_t)cap * sizeof(u32));
+    if (!q)
+        return 0;
+    st->pl_first = q;
+    q = (u32 *)realloc(st->pl_last, (size_t)cap * sizeof(u32));
+    if (!q)
+        return 0;
+    st->pl_last = q;
+    q = (u32 *)realloc(st->pl_end, (size_t)cap * sizeof(u32));
+    if (!q)
+        return 0;
+    st->pl_end = q;
+    q = (u32 *)realloc(st->pl_ctrl, (size_t)cap * sizeof(u32));
+    if (!q)
+        return 0;
+    st->pl_ctrl = q;
+    b = (u8 *)realloc(st->pl_defcnt, (size_t)cap);
+    if (!b)
+        return 0;
+    st->pl_defcnt = b;
+    b = (u8 *)realloc(st->pl_pin, (size_t)cap);
+    if (!b)
+        return 0;
+    st->pl_pin = b;
+    st->slot_cap = cap;
+    return 1;
+}
+
+static void x64_plan_adduse(X64State *st, u32 v, u32 at, u32 nv)
+{
+    if (v >= nv)
+        return;
+    if (st->pl_first[v] == X64_PL_NONE)
+        st->pl_first[v] = at;
+    st->pl_last[v] = at;
+}
+
+static void x64_slot_plan(X64State *st, IrFn *f)
+{
+    u32 nv = f->nvreg;
+    u32 n = f->n;
+    u32 need = 0;
+    u32 i = 0;
+    u32 v = 0;
+    u32 j = 0;
+    u32 next = 0;
+    u32 colors = 0;
+    u32 nargbuf = 0;
+
+    st->slot_on = 0;
+    st->slot_nold = nv;
+    st->slot_used = nv;
+    if (!nv || !n)
+        return;
+    if (f->is_async_body || st->need_saved)
+        return;
+    /* 内联汇编的机器码在解析期就把旧槽偏移编进字节了，整函数不压缩。 */
+    for (i = 0; i < n; i++)
+        if (f->ops[i].op == IR_COMMENT && (f->ops[i].imm & AX_MARK))
+            return;
+    need = (nv > n ? nv : n) + 1u;
+    if (!x64_plan_reserve(st, need))
+        return;
+    memset(st->slot_map, 0xff, (size_t)nv * sizeof(u32));
+    memset(st->pl_def, 0xff, (size_t)nv * sizeof(u32));
+    memset(st->pl_first, 0xff, (size_t)nv * sizeof(u32));
+    memset(st->pl_last, 0, (size_t)nv * sizeof(u32));
+    memset(st->pl_defcnt, 0, (size_t)nv);
+    memset(st->pl_pin, 0, (size_t)nv);
+    st->pl_ctrl[0] = 0;
+    for (i = 0; i < n; i++) {
+        u8 op = f->ops[i].op;
+        u32 cc = 0;
+
+        if (op == IR_LABEL || op == IR_BR || op == IR_JMP
+            || op == IR_JMPIND || op == IR_RET)
+            cc = 1;
+        st->pl_ctrl[i + 1] = st->pl_ctrl[i] + cc;
+    }
+    for (i = 0; i < n; i++) {
+        IrOp *o = &f->ops[i];
+        u8 fm = IR_FIELDS[o->op];
+        u8 lm = IR_LABELS[o->op];
+
+        if (x64_defs_dst(o->op) && o->dst < nv) {
+            if (st->pl_defcnt[o->dst] < 2u)
+                st->pl_defcnt[o->dst]++;
+            if (st->pl_def[o->dst] == X64_PL_NONE)
+                st->pl_def[o->dst] = i;
+        }
+        if ((fm & IRF_A) && !(lm & IRF_A))
+            x64_plan_adduse(st, o->a, i, nv);
+        if ((fm & IRF_B) && !(lm & IRF_B))
+            x64_plan_adduse(st, o->b, i, nv);
+        if ((fm & IRF_C) && !(lm & IRF_C))
+            x64_plan_adduse(st, o->c, i, nv);
+        if ((o->op == IR_STORE || o->op == IR_COPY
+             || o->op == IR_MEMCPY || o->op == IR_MEMSET) && o->dst < nv)
+            x64_plan_adduse(st, o->dst, i, nv);
+        if ((o->op == IR_ALLOCA || o->op == IR_MEMSET) && o->a < nv)
+            x64_plan_adduse(st, o->a, i, nv);
+        if (o->op == IR_ADDR && !(o->flags & 3) && (int)o->imm < 0) {
+            u32 old = (u32)(-(int)o->imm - 1) / 16u;
+
+            if (old < nv)
+                st->pl_pin[old] = 1;
+        }
+        /* 实参是“边求值边 IR_ARG”：后面的参数表达式会在 IR_ARG 之后才发定义
+         * op。实参 vreg 的寿命必须延到对应 CALL/CALLI 真正读槽的那一刻，不能
+         * 只看 IR_ARG 本身那次“假读”。pl_end 在这趟扫描里先当实参暂存用，
+         * 后面的着色阶段会重新填它。 */
+        if (o->op == IR_ARG) {
+            if (nargbuf < need)
+                st->pl_end[nargbuf] = o->a;
+            nargbuf++;
+        } else if (o->op == IR_CALL || o->op == IR_CALLI) {
+            for (j = 0; j < nargbuf && j < need; j++)
+                x64_plan_adduse(st, st->pl_end[j], i, nv);
+            nargbuf = 0;
+        }
+    }
+    for (i = 0; i < f->nparams; i++) {
+        v = f->params[i];
+        if (v < nv)
+            st->pl_pin[v] = 1;
+    }
+    /* 聚合对象先整段连续分配：基址槽占区间最高号（地址最低），往里第 j
+     * 块占 base-j；和 frame_slots_for 的旧布局一一对应。 */
+    if (f->aggs && f->aggsz) {
+        for (i = 0; i < f->naggs; i++) {
+            u32 base = f->aggs[i];
+            u32 sz = f->aggsz[i];
+            u32 kk = (sz + 15u) / 16u;
+
+            if (!kk)
+                kk = 1;
+            if (base >= nv)
+                continue;
+            if (st->slot_map[base] != X64_PL_NONE)
+                continue;
+            if (kk > base + 1u)
+                kk = base + 1u;
+            st->slot_map[base] = next + kk - 1u;
+            for (j = 1; j < kk; j++) {
+                u32 old = base - j;
+
+                if (old < nv && st->slot_map[old] == X64_PL_NONE)
+                    st->slot_map[old] = next + kk - 1u - j;
+            }
+            next += kk;
+        }
+    }
+    /* 不能参与线性区间复用的槽：取过地址的、形参、多定义变量、读在定义
+     * 之前/同条指令的、未定义就被读的。各自独占新槽。 */
+    for (v = 0; v < nv; v++) {
+        int solo = 0;
+
+        if (st->slot_map[v] != X64_PL_NONE)
+            continue;
+        if (st->pl_pin[v])
+            solo = 1;
+        else if (st->pl_defcnt[v] == 0) {
+            if (st->pl_first[v] != X64_PL_NONE)
+                solo = 1;
+        } else if (st->pl_defcnt[v] >= 2)
+            solo = 1;
+        else if (st->pl_first[v] != X64_PL_NONE
+                 && st->pl_first[v] <= st->pl_def[v])
+            solo = 1;
+        if (solo) {
+            st->slot_map[v] = next;
+            next++;
+        }
+    }
+    /* 单定义 vreg 的线性扫描槽复用：按定义在 ops 里的先后扫，区间不重叠
+     * 就复用已结束的颜色；跨过控制流的区间保守延长到函数尾。 */
+    for (i = 0; i < n; i++) {
+        IrOp *o = &f->ops[i];
+        u32 d = o->dst;
+
+        if (!x64_defs_dst(o->op) || d >= nv)
+            continue;
+        if (st->slot_map[d] != X64_PL_NONE)
+            continue;
+        if (st->pl_defcnt[d] != 1) {
+            st->slot_map[d] = next++;
+            continue;
+        }
+        if (st->pl_def[d] != i)
+            continue;
+        {
+            u32 end = i;
+            u32 c = 0;
+            int found = 0;
+
+            if (st->pl_first[d] != X64_PL_NONE) {
+                u32 ulast = st->pl_last[d];
+
+                end = ulast;
+                /* 区间 (i, ulast) 内只要有控制流 op，就保守延长到函数尾：
+                 * 回边/间接跳转可能落在区间中段而不重新定义它。 */
+                if (st->pl_ctrl[ulast] > st->pl_ctrl[i + 1])
+                    end = n - 1u;
+            }
+            for (c = 0; c < colors; c++)
+                if (st->pl_end[c] < i) {
+                    found = 1;
+                    break;
+                }
+            if (!found) {
+                c = colors;
+                colors++;
+            }
+            st->pl_end[c] = end;
+            st->slot_map[d] = next + c;
+        }
+    }
+    st->slot_used = next + colors;
+    for (v = 0; v < nv; v++)
+        if (st->slot_map[v] == X64_PL_NONE)
+            st->slot_map[v] = 0;
+    /* an_slot 里的“纯槽地址”偏移也换成压缩后的槽偏移（LOAD/STORE 折叠
+     * 直接用它当 [rbp+disp]）。 */
+    if (st->an_ready) {
+        for (v = 0; v < nv; v++) {
+            u32 sv = st->an_slot[v];
+
+            if (sv & 1u) {
+                u32 disp = sv & ~3u;
+                u32 old = 0;
+
+                if ((int)disp < 0) {
+                    u32 u = 0u - disp;
+
+                    if ((u & 15u) == 0) {
+                        old = u / 16u - 1u;
+                        if (old < nv && st->slot_map[old] != X64_PL_NONE)
+                            st->an_slot[v] = X64_SLOT(st->slot_map[old]) | 1u;
+                    }
+                }
+            }
+        }
+    }
+    st->slot_on = 1;
+}
+
 /* 目标标签是不是紧跟在第 i 条之后（允许中间夹多个 LABEL）？
  * 是的话这条 jmp/jcc+jmp 可以省掉，让代码自然落到下一块。 */
 static int x64_label_next(IrFn *f, u32 i, u32 label)
@@ -2479,6 +2808,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
     st->va_lbl = X64_MAXLBL;
     st->need_saved = 0;
     x64_analyze(st, f);
+    x64_slot_plan(st, f);
     use = st->an_ready ? st->an_use : NULL;
     slots = st->an_ready ? st->an_slot : NULL;
     if (X64_DBG && X64_NDBGFN < X64_DBGFN_MAX) {
@@ -2496,16 +2826,17 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
      * 也是函数体的一部分；从它之后量会整整短 21 字节，objtool 顺着
      * size 反汇编就会漏掉序言、从函数中间开始。 */
     u32 c6c_fn_start = st->im->n;
-    x64_func_begin(st, st->sym[func_sym].name, f->nvreg + 8,
+    x64_func_begin(st, st->sym[func_sym].name,
+                   st->slot_on ? (st->slot_used + 8u) : (f->nvreg + 8u),
                    f->is_async_body, f->async_dispatch);
     /* 形参：ABI 寄存器 → 槽 */
     for (i = 0; i < f->nparams; i++) {
         if (i < 6) {
-            x_st64(st->im, R_RBP, X64_SLOT(f->params[i]), X64_ARGREG[i]);
+            x_st64(st->im, R_RBP, x64_slot(st, f->params[i]), X64_ARGREG[i]);
         } else {
             /* 第 7 个形参起在栈上：[rbp+16] 是第一个栈参数 */
             x_ld64(st->im, R_RAX, R_RBP, 16 + (i - 6) * 8);
-            x_st64(st->im, R_RBP, X64_SLOT(f->params[i]), R_RAX);
+            x_st64(st->im, R_RBP, x64_slot(st, f->params[i]), R_RAX);
         }
     }
     if (f->is_variadic) {
@@ -2562,11 +2893,11 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
                 if (st->pv == o.a) {
                     /* 值就在 rax 里，直接写进局部量的槽 */
                     x_st_slot(st->im, ad, R_RAX, o.type);
-                    if (ad == X64_SLOT(st->pv))
+                    if (ad == x64_slot(st, st->pv))
                         st->pd = 0;         /* 槽里已经是对的值 */
                 } else {
                     x64_pend_flush(st);
-                    x_ld64(st->im, R_RAX, R_RBP, X64_SLOT(o.a));
+                    x_ld64(st->im, R_RAX, R_RBP, x64_slot(st, o.a));
                     x_st_slot(st->im, ad, R_RAX, o.type);
                     /* 槽里是有效的 a：留个“干净”的待定值，后面读 a 不用 load */
                     st->pv = o.a;
@@ -2598,7 +2929,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
                 if ((si & 1u) && (width == 4 || width == 8)
                     && v <= 0xffffffffu
                     && (width == 4 || (u64)v == (u64)(i64)(int)v)) {
-                    if (st->pv != X64_PNONE && (si & ~3u) == X64_SLOT(st->pv))
+                    if (st->pv != X64_PNONE && (si & ~3u) == x64_slot(st, st->pv))
                         x64_pend_drop(st);   /* 这条 mov 会盖掉待定值的槽 */
                     x_mov_mem_imm32(st->im, R_RBP, si & ~3u, (u32)v, width);
                     i++;
@@ -2643,7 +2974,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
             u32 k = 0;
 
             x64_pend_flush(st);         /* 下面直接读帧槽 */
-            x_ld64(st->im, R_R11, R_RBP, X64_SLOT(o.a));
+            x_ld64(st->im, R_R11, R_RBP, x64_slot(st, o.a));
             if (narg > 6) {
                 u32 nstk = narg - 6;
                 u32 pad = (nstk & 1u) ? 8u : 0u;
@@ -2651,12 +2982,12 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
                 if (pad)
                     x_alu_ri64(st->im, 5, R_RSP, pad);
                 for (k = narg; k > 6; k--) {
-                    x_ld64(st->im, R_RAX, R_RBP, X64_SLOT(arg_v[k - 1]));
+                    x_ld64(st->im, R_RAX, R_RBP, x64_slot(st, arg_v[k - 1]));
                     x_push(st->im, R_RAX);
                 }
             }
             for (k = 0; k < narg && k < 6; k++)
-                x_ld64(st->im, X64_ARGREG[k], R_RBP, X64_SLOT(arg_v[k]));
+                x_ld64(st->im, X64_ARGREG[k], R_RBP, x64_slot(st, arg_v[k]));
             if (o.flags & 1)
                 x_alu_rr64(st->im, 0x31, R_RAX, R_RAX);
             x_rex(st->im, 0, 0, 0, R_R11);
@@ -2685,9 +3016,9 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
             if (o.flags & 2) {
                 /* 系统调用约定：arg0 = 调用号（→rax），arg1..6 → rdi/rsi/rdx/r10/r8/r9 */
                 if (narg > 0)
-                    x_ld64(st->im, R_RAX, R_RBP, X64_SLOT(arg_v[0]));
+                    x_ld64(st->im, R_RAX, R_RBP, x64_slot(st, arg_v[0]));
                 for (k = 1; k < narg && k <= 6; k++)
-                    x_ld64(st->im, X64_SYSREG[k - 1], R_RBP, X64_SLOT(arg_v[k]));
+                    x_ld64(st->im, X64_SYSREG[k - 1], R_RBP, x64_slot(st, arg_v[k]));
                 x_syscall(st->im);
                 x64_pend_set(st, o.dst);
                 narg = 0;
@@ -2703,12 +3034,12 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
                 if (pad)
                     x_alu_ri64(st->im, 5, R_RSP, pad);
                 for (k = narg; k > 6; k--) {
-                    x_ld64(st->im, R_RAX, R_RBP, X64_SLOT(arg_v[k - 1]));
+                    x_ld64(st->im, R_RAX, R_RBP, x64_slot(st, arg_v[k - 1]));
                     x_push(st->im, R_RAX);
                 }
             }
             for (k = 0; k < narg && k < 6; k++)
-                x_ld64(st->im, X64_ARGREG[k], R_RBP, X64_SLOT(arg_v[k]));
+                x_ld64(st->im, X64_ARGREG[k], R_RBP, x64_slot(st, arg_v[k]));
             img_u8(st->im, 0xE8);
             x64_fixup_call(st, o.imm);
             if (narg > 6) {
@@ -2767,12 +3098,12 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
                     cc = (u8)(cc + 4);
                 x64_cc(cc, &setcc, &jcc);
                 x64_pend_flush(st);
-                x_sse_ld(st->im, 0, X64_SLOT(o.a));
+                x_sse_ld(st->im, 0, x64_slot(st, o.a));
                 if (o.type != IRT_F32)
                     img_u8(st->im, 0x66);                   /* ucomisd xmm0, m64 */
                 img_u8(st->im, 0x0F);
                 img_u8(st->im, 0x2E);
-                x_mem_modrm(st->im, 0, R_RBP, X64_SLOT(o.b));
+                x_mem_modrm(st->im, 0, R_RBP, x64_slot(st, o.b));
                 /* 相等/不等碰上 NaN（ucomisd 置"无序"：ZF=PF=CF=1）必须单独
                  * 处理：`sete` 会给 1、`setne` 给 0，正好反了。`dv != dv` 是
                  * printf 和 half 模块判 NaN 的唯一手段，反了这一条 NaN 就被
@@ -2818,7 +3149,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
                 /* 条件值就在 rax 里：test rax,rax（3 字节，比 cmp [slot],0 短） */
                 if (st->pd) {
                     if (!x64_pend_dead(st, o.a))
-                        x_st64(st->im, R_RBP, X64_SLOT(o.a), R_RAX);
+                        x_st64(st->im, R_RBP, x64_slot(st, o.a), R_RAX);
                     st->pd = 0;
                 }
                 x64_pend_drop(st);
@@ -2829,10 +3160,10 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
                 /* 条件值就在帧槽里：cmp qword [slot],0 直接置标志，
                  * 省掉 load + test（原先每个分支都多一条 load）。 */
                 x64_pend_flush(st);
-                x_cmp_mem_imm8(st->im, R_RBP, X64_SLOT(o.a), 0);
+                x_cmp_mem_imm8(st->im, R_RBP, x64_slot(st, o.a), 0);
             } else {
                 x64_pend_flush(st);
-                x_ld64(st->im, R_RAX, R_RBP, X64_SLOT(o.a));
+                x_ld64(st->im, R_RAX, R_RBP, x64_slot(st, o.a));
                 img_u8(st->im, 0x48);                      /* test rax, rax */
                 img_u8(st->im, 0x85);
                 x_modrm(st->im, 3, R_RAX, R_RAX);
@@ -2844,7 +3175,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
         }
         case IR_MUL:
             (void)x64_pend_take(st, o.a, 1);
-            x_imul_rm64(st->im, R_RAX, R_RBP, X64_SLOT(o.b));
+            x_imul_rm64(st->im, R_RAX, R_RBP, x64_slot(st, o.b));
             x64_pend_set(st, o.dst);
             break;
         case IR_DIV:
@@ -2852,9 +3183,9 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
             (void)x64_pend_take(st, o.a, 1);
             img_u8(st->im, 0x48);                          /* cqto */
             img_u8(st->im, 0x99);
-            x_memop(st->im, 0xF7, 7, R_RBP, X64_SLOT(o.b));   /* idiv [b] */
+            x_memop(st->im, 0xF7, 7, R_RBP, x64_slot(st, o.b));   /* idiv [b] */
             if (o.op == IR_MOD) {
-                x_st64(st->im, R_RBP, X64_SLOT(o.dst), R_RDX);
+                x_st64(st->im, R_RBP, x64_slot(st, o.dst), R_RDX);
                 x64_pend_drop(st);
             } else {
                 x64_pend_set(st, o.dst);
@@ -2866,9 +3197,9 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
             img_u8(st->im, 0x48);                          /* xor rdx,rdx */
             img_u8(st->im, 0x31);
             x_modrm(st->im, 3, 2, R_RDX);
-            x_memop(st->im, 0xF7, 6, R_RBP, X64_SLOT(o.b));   /* div [b] */
+            x_memop(st->im, 0xF7, 6, R_RBP, x64_slot(st, o.b));   /* div [b] */
             if (o.op == IR_UMOD) {
-                x_st64(st->im, R_RBP, X64_SLOT(o.dst), R_RDX);
+                x_st64(st->im, R_RBP, x64_slot(st, o.dst), R_RDX);
                 x64_pend_drop(st);
             } else {
                 x64_pend_set(st, o.dst);
@@ -2890,7 +3221,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
                 x_shift_imm(st->im, ext, R_RAX, iv);
             } else {
                 /* 变量移位量：从槽读进 rcx，用 cl */
-                x_ld64(st->im, R_RCX, R_RBP, X64_SLOT(o.b));
+                x_ld64(st->im, R_RCX, R_RBP, x64_slot(st, o.b));
                 x_shift_cl(st->im, ext, R_RAX);
             }
             x64_pend_set(st, o.dst);
@@ -2902,7 +3233,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
             u32 ovf = 16 + (named_gp > 6 ? (named_gp - 6) * 8 : 0);
 
             x64_pend_flush(st);
-            x_ld64(st->im, R_RAX, R_RBP, X64_SLOT(o.a));
+            x_ld64(st->im, R_RAX, R_RBP, x64_slot(st, o.a));
             x_mov_ri64(st->im, R_RCX, (u64)o.imm);
             x_st_mem(st->im, R_RAX, R_RCX, IRT_U32);                  /* gp_offset */
             x_mov_ri64(st->im, R_RCX, 48);
@@ -2927,7 +3258,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
             l_ovf = st->va_lbl;
             l_done = st->va_lbl + 1;
             x64_pend_flush(st);
-            x_ld64(st->im, R_RAX, R_RBP, X64_SLOT(o.a));             /* rax = ap */
+            x_ld64(st->im, R_RAX, R_RBP, x64_slot(st, o.a));             /* rax = ap */
             x_ld_mem(st->im, R_RCX, R_RAX, IRT_U32);                  /* ecx = gp_offset */
             x_mov_ri64(st->im, R_RDX, 48);
             x_alu_rr64(st->im, 0x39, R_RCX, R_RDX);                   /* cmp rcx, rdx */
@@ -2944,7 +3275,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
             x_alu_ri64(st->im, 0, R_RCX, 8);
             x_memop_w(st->im, 0x89, R_RCX, R_RAX, 8, 8);
             x64_label(st, l_done);
-            x_st64(st->im, R_RBP, X64_SLOT(o.dst), R_R8);
+            x_st64(st->im, R_RBP, x64_slot(st, o.dst), R_R8);
             break;
         }
         case IR_VAEND:

@@ -71,7 +71,7 @@
     ["src/env.c6", 1270, "140d11d2"],
     ["src/header.c6", 44310, "4b7b6ad1"],
     ["src/iface.c6", 12376, "2acb288a"],
-    ["src/ir.c6", 40064, "beb67ab3"],
+    ["src/ir.c6", 41552, "ea9ca70d"],
     ["src/ld.c6", 117602, "faaf6f4c"],
     ["src/ldr.c6", 55014, "e9c22e1f"],
     ["src/ldscript.c6", 111438, "917e9eba"],
@@ -93,10 +93,10 @@
     ["src/parse_gen.c6", 83755, "42210024"],
     ["src/parse_init.c6", 128070, "9d06a960"],
     ["src/parse_postfix.c6", 141058, "3caea550"],
-    ["src/parse_stmt.c6", 73653, "4ef06b87"],
+    ["src/parse_stmt.c6", 73693, "aadeb337"],
     ["src/parse_tmpl.c6", 113636, "f95c76fc"],
     ["src/parse_toplevel.c6", 35877, "d0bbde8f"],
-    ["src/parse_types.c6", 101208, "519cb0f3"],
+    ["src/parse_types.c6", 103478, "6f75face"],
     ["src/pm.c6", 126179, "a925319f"],
     ["src/pp.c6", 58518, "c9be80d1"],
     ["src/src.c6", 22776, "feb28e84"],
@@ -108,6 +108,6 @@
     ["src/sym.c6", 23146, "bdffdddb"],
     ["src/type.c6", 37122, "fef9ea9a"],
     ["src/wasm.c6", 132531, "23e29ac4"],
-    ["src/x64.c6", 120236, "b722c34c"]
+    ["src/x64.c6", 132580, "c0a85f24"]
   ]
 }
