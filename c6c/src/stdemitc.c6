@@ -2127,7 +2127,11 @@ static int std_emitc_dump(int argc, char **argv, int at)
         int di = 0;
         Str parts[STD_EM_MAX_RAW_IMPORTS] = { { LXS(0, 0) } };
 
-        if ((!o.single_c && !o.split_c) || o.dump_ast || o.check) {
+        /* 逐文件模式也先把 import 闭包里的模块作为**声明来源**解析出来：
+         * 根模块的宏种子/类型与前缀原型需要它们；但发射循环只发 CLI 输入，
+         * 闭包模块的函数体/全局定义绝不进 root 的 .c。--dump-ast/--check 的
+         * 文档口径仍只用真实 CLI unit，不在此补闭包。 */
+        if (o.dump_ast || o.check) {
             seed = cmd_seed;
         } else {
             names = (char *)malloc((size_t)(STD_EM_MAX_RAW_IMPORTS
@@ -2228,13 +2232,15 @@ static int std_emitc_dump(int argc, char **argv, int at)
         for (i = 0; i < o.nfiles; i++) {
             int k = std_em_imp_find_unit(std_em_items[i].unit);
 
-            if (!o.single_c && !o.split_c) {
-                if (std_em_items[i].unit)
+            if (k < 0) {
+                if (!o.single_c && !o.split_c && std_em_items[i].unit)
                     program_add_unit(ap, std_em_items[i].unit);
                 continue;
             }
-            if (k < 0)
-                continue;
+            /* per-file 同样把闭包 unit 加进 ap 充当 peers：emitc_unit 只发
+             * 当前 CLI unit 的正文，但跨 unit 声明收集（原型/类型/extern）
+             * 因此能看到被导入模块。多个 root / diamond / 环靠 imp_state
+             * 去重，每模块只进 ap 一次。 */
             std_em_imp_walk(&o, ap, k, 0, &ibad, cmd_seed);
             if (ibad)
                 break;

@@ -9240,13 +9240,18 @@ static AstDecl *ps_macro_def(Parser *self)
     return d;
 }
 
-/* `struct/union/enum` 后面是不是定义体（`{` 在 `;`/`,`/`=` 之前）？ */
+/* `struct/union/enum` 后面是不是定义体（`{` 在 `;`/`,`/`=` 之前）？
+ * 只在「关键字 + 可选属性/标签/泛型形参」之后紧跟 `{` 时才算定义体；
+ * 标签之后出现声明符（函数名/变量名/`*`/`(`）说明这是类型引用声明
+ * （例如 `struct X f(...) { ... }`），不能把函数体的 `{` 误判成聚合体。 */
 static int ps_struct_def_ahead(Parser *self)
 {
     Parser save = *self;
     int paren = 0;
     int ok = 0;
     int guard = 0;
+    int seen_tag = 0;
+    int in_attr = 0;
 
     if (!(ps_at_kw(self, KW_STRUCT) || ps_at_kw(self, KW_UNION)
           || ps_at_kw(self, KW_ENUM)))
@@ -9254,35 +9259,64 @@ static int ps_struct_def_ahead(Parser *self)
     ps_adv(self);
     while (!(self->tok.kind == TK_EOF) && guard < 256) {
         guard++;
+        if (paren > 0) {
+            if (ps_at(self, "("))
+                paren++;
+            else if (ps_at(self, ")"))
+                paren--;
+            ps_adv(self);
+            continue;
+        }
         if (ps_at(self, "(")) {
+            if (!in_attr)
+                break;
+            in_attr = 0;
             paren++;
             ps_adv(self);
             continue;
         }
-        if (ps_at(self, ")")) {
-            if (paren > 0) {
-                paren--;
+        if (ps_at(self, ")"))
+            break;
+        if (ps_at(self, "@")) {
+            /* 泛型形参：`@T` 或 `@(T, int N)` */
+            ps_adv(self);
+            if (ps_at(self, "(")) {
+                paren++;
                 ps_adv(self);
                 continue;
             }
+            if (self->tok.kind == TK_IDENT)
+                ps_adv(self);
+            continue;
+        }
+        if (ps_at(self, "{")) {
+            ok = 1;
             break;
         }
-        if (paren == 0) {
-            if (ps_at(self, "{")) {
-                ok = 1;
-                break;
+        /* `struct X!error f(...)`：`!` 是返回类型的 fallible 后缀，不是
+         * 聚合体，也不是声明符的一部分。在此停手，让 ps_toplevel 走
+         * ps_typespec 那条路（ps_typespec_raw 里 struct 分支出来后紧跟
+         * ps_post_type，能吃掉 `!error` 并置 fallible_seen），和
+         * `static struct X!error f(...)` / `X!error f(...)` 同一个口径。 */
+        if (ps_at(self, "!") || ps_at(self, ";") || ps_at(self, ",")
+            || ps_at(self, "="))
+            break;
+        if (self->tok.kind == TK_IDENT) {
+            if (ps_is_ident(self, "__attribute__")
+                || ps_is_ident(self, "__declspec")) {
+                in_attr = 1;
+                ps_adv(self);
+                continue;
             }
-            /* `struct X!error f(...)`：`!` 是返回类型的 fallible 后缀，不是
-             * 聚合体，也不是声明符的一部分。在此停手，让 ps_toplevel 走
-             * ps_typespec 那条路（ps_typespec_raw 里 struct 分支出来后紧跟
-             * ps_post_type，能吃掉 `!error` 并置 fallible_seen），和
-             * `static struct X!error f(...)` / `X!error f(...)` 同一个口径。
-             * 不停手的话：后面的函数体 `{` 会被误判成聚合体（旧 bug 的成因）。 */
-            if (ps_at(self, "!"))
-                break;
-            if (ps_at(self, ";") || ps_at(self, ",") || ps_at(self, "="))
-                break;
+            if (!seen_tag) {
+                seen_tag = 1;
+                ps_adv(self);
+                continue;
+            }
+            break;             /* 标签后的第二个标识符：声明符，不是定义体 */
         }
+        if (seen_tag && ps_at(self, "*"))
+            break;
         ps_adv(self);
     }
     *self = save;
