@@ -10,7 +10,7 @@ c6 —— CMake 是唯一构建入口，CTest 是唯一测试调度器（根 Mak
   辅助    cmake --build build --target check-aux  （4 个 aux 用例，串行）
   c6c快   cmake --build build --target fast          （c6c 当编译器，合并树 -j8 暖态 ≈85 s，含外部语料）
   c6c全量 cmake --build build --target check-all-c6c  （c6c 当编译器，合并树 -j8 ≈221 s，含 c6c99selfhost 与 kernelvmlinux 阶段 B）
-  c6c验   cmake --build build --target check-c6c      （同上，走 ctest，ON 树 10 条用例；OFF 树含回归 102 条）
+  c6c验   cmake --build build --target check-c6c      （同上，走 ctest，ON 树 11 条用例；OFF 树含回归 103 条）
   安装    DESTDIR=$PWD/pkg cmake --install build
   校验    cmake --build build --target check-install
   打包    cpack --config build/CPackConfig.cmake -G DEB -B packages

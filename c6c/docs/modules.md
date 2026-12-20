@@ -1,9 +1,19 @@
 # c6c 的 module / import 设计（v0 草案）
 
 目标：把上游 `tests/module.c6` + `tests/tu/module.c6`、`tests/err_ids.c6` +
-`tests/tu/err_ids.c6` 跑通。这两个用例就是这条线的验收，现在的状态是
-**只做了"限定引用的名字改写"**（`a.b.c` → `a__b__c`），定义侧没加前缀，
-所以 `tests/module.c6:59` 报 `未声明的标识符 'tu__module__add'`。
+`tests/tu/err_ids.c6` 跑通。这两个用例就是这条线的验收。
+
+> **当前实现态（2026-12）**：M1–M6 已全部落地。定义侧统一加模块前缀；导入方支持
+> 短名 / 全限定 / 前缀化 C 名三种写法；`import a.b;` 只解析模块导出声明（函数原型、
+> 类型/typedef/struct/enum/接口、extern 全局），不把函数体/test 块/static 定义/
+> 全局初始化器带进 importer；重复/菱形/环 import 用声明守卫去重（不死循环）。
+> native 可执行/`-run`/`-test` 按实际 import 闭包把每个被导入模块实现作为独立 TU
+> 只编一次（模块 test 恰一次）；native `-c` 的 importer `.o` 只含自己的定义、对
+> 导入符号是带前缀未定义引用，module `.o` 带前缀导出且不含它 import 的依赖实现；
+> C99 `--emit-c` 单文件每模块一次、逐文件 root 只带声明（见
+> `docs/manual/modules.md` 与 `c6c/tests/import-module.sh`）。下文“只做了限定引用
+> 改写 / 定义侧没加前缀 / import 文本内联”的段落是 v0 设计时的旧账，已由现实现
+> 取代（仅 `--emit-ctu` 保留文本内联，见 §5）。
 
 ## 1. 口径（从两个用例反推出来的规范）
 
@@ -18,6 +28,8 @@
    （`tu__module__add`、`tu__module__counter`）。三种必须指向同一个对象。
 4. **import 只取声明，代码来自定义它的那个翻译单元**。用例是两个 `.c6`
    分别编译再链接，`import` 不得把实现体再生成一遍（否则重复符号）。
+   可执行/`-test` 自动按 import 闭包补每个模块的实现 TU 且只编一次；`-c`/`-E`/
+   `-fsyntax-only` 的 importer 只带声明、不发射模块实现。
 5. **错误号段**：`id = (area << 27) | (slot << 12) | code`，bit31 恒 0。
    * 没有 module 的文件：slot = 0，`err(7,"…")` 的 id 就是 7。
    * 模块自己的号段：area = 0，slot 由编译器分配（同一模块恒定）。
@@ -55,7 +67,7 @@ static u32 IMPORTS[IMP_MAX];        /* 当前 TU 导入的 MODS[] 下标，按�
 | 方法 | `Point_area` | `prefix + "Point_area"` |
 | `#include` 进来的普通头文件 | 无前缀 | 无模块 → 不加前缀（保持现状） |
 
-## 4. 实现顺序（每一步都能单独验证）
+## 4. 实现顺序（每一步都能单独验证；已全部落地）
 
 1. **M1 模块登记**：pp 处理 `module a.b;` 时登记 `FILE_MOD[file]` 与
    `MODS[]`（path/prefix），`import a.b;` 记 `IMPORTS[]`。暂时不改名，
@@ -75,11 +87,17 @@ static u32 IMPORTS[IMP_MAX];        /* 当前 TU 导入的 MODS[] 下标，按�
 
 ## 5. 已知的坑
 
-* `c6_rewrite_modules()`（src/src.c6:94）现在把 `import a.b.c;` 改写成
-  `#include "a/b/c.c6"`，也就是**靠文本包含拿到声明**。这条路在 M2 之后
-  仍然能用（定义在别的 TU），但要小心：同一份 `.c6` 被两个 TU 包含时，
-  里面的 `module` 语句会把 `FILE_MOD` 改回它自己的模块 —— 这是对的，
-  因为符号归属该看声明的那个文件，而不是包含它的那个文件。
-* `static` 成员不该加前缀（内部链接），但 `tests/tu/*.c6` 里没有这种写法，
-  M2 先统一加，遇到再分叉。
+* ~~`c6_rewrite_modules()`（src/src.c6）把 `import a.b.c;` 改写成
+  `#include "a/b/c.c6"`，靠文本包含拿声明~~：**旧实现已替换**。现在 `import`
+  走声明式接口（按需从 `.c6` 源生成 / `--use-iface` 解析 `.c6i`），只带声明、
+  实现每模块一次；`--emit-ctu` 是唯一保留旧文本内联的例外（外部 rtos 契约）。
+* `static` 成员保持内部链接、不加模块前缀；只有模块导出的文件作用域函数/
+  全局变量/方法/接口才加前缀。
+* `--emit-iface=路径`（仅 `-c`）写纯声明 `.c6i`；`--use-iface` 已在
+  `src.c6`/`src_load` 真正接入 import 查找（优先 `.c6i`，`--iface-dir` 附加
+  搜索目录），不再依赖 `pm.c6` 把 `.c6i` 影子复制成同名 `.c6` 的旧绕路。
 * 模板实例化出来的名字里禁止出现 `.`（`ty_name` 要能用），前缀用 `__`。
+* RSS/膨胀回归：`c6c/tests/import-module.sh`（CMake target `importcheck`，CTest
+  `c6c-importcheck`）用 synthetic import-heavy fixture 的 Python `wait4`
+  `ru_maxrss` 钉住“同一模块不再每个 importer 重复解析/发射”，另断言 `.o`/
+  `-E`/C99 产物不含被导入模块的未用实现标记。
