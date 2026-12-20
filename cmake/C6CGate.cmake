@@ -174,7 +174,7 @@ if(BUILD_TESTING)
     COMMAND "${CMAKE_CTEST_COMMAND}" ${_c6c_ctest_jflag}
             --output-on-failure -R "^c6c-" -LE perf
     DEPENDS c6c
-    USES_TERMINAL
+    VERBATIM USES_TERMINAL
     COMMENT "c6c: 验收 (1)(2)(3)：fixpoint / 全部后端 / 语料 / 编出 tcc + 第三代 selfhost / 上游 tests1·tests2")
 
   # CMake target 名不能含 `/`，但 GNU make 会优先读取 GNUmakefile。先包含
@@ -195,6 +195,6 @@ check-c6c/feat: check-c6c
     COMMAND "${CMAKE_CTEST_COMMAND}" ${_c6c_ctest_jflag}
             --output-on-failure -L perf
     DEPENDS c6c
-    USES_TERMINAL
+    VERBATIM USES_TERMINAL
     COMMENT "c6c: 上面全部 + 验收 (4) 性能/内存")
 endif()
