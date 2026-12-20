@@ -458,6 +458,15 @@ typedef struct IrFn {
     u8 is_async_body;
     u32 async_dispatch; /* 恢复分发标签号（is_async_body 时有效） */
     u32 async_rev;      /* `__c6_co_restore` 返回值的 vreg（恢复分发里写，io 恢复点读） */
+    /* 本地聚合对象占用的连续帧槽区间（frame_slots_for 登记）：slot 是对象
+     * 基址槽（最后分配到的槽，地址最低），size 是对象字节数。native 后端做
+     * 栈槽压缩时要按这条区间整体搬动，不能把区间里的槽分给别的临时量。
+     * 每函数重新在 arena 里开一份（不复用旧内容）：模板/闭包/延迟发射会
+     * 快照或深拷贝 IrFn，指针必须各自独立，不能被下一个函数覆盖。 */
+    u32 *aggs;
+    u32 *aggsz;
+    u32 naggs;
+    u32 aggcap;
 } IrFn;
 
 static void irfn_push(IrFn *f, u8 op, u8 type, u32 dst, u32 a, u32 b, u32 c, u32 imm);
@@ -497,6 +506,10 @@ static void irfn_reset(IrFn *f, const char *name)
     f->is_async_body = 0;
     f->async_dispatch = 0;
     f->async_rev = 0;
+    f->aggs = 0;
+    f->aggsz = 0;
+    f->naggs = 0;
+    f->aggcap = 0;
     /* -g：ops 的容量是固定 4096 起步的，别只靠在 push 里扩容那条路分配 */
     if (IR_LINES && (!f->lines || f->lcap < f->cap)) {
         f->lines = arena_zalloc(&A_main, (size_t)f->cap * sizeof(u32));
@@ -540,6 +553,29 @@ static u32 irfn_vreg(IrFn *f)
     if (f->nvreg >= 0xFFFFFFF0u)
         ir_mark_overflow();
     return f->nvreg++;
+}
+
+/* 登记一个本地聚合对象占的帧槽区间：slot 是 frame_slots_for 返回的基址槽，
+ * size 是对象字节数。只有 native x64 后端的栈槽压缩读这张表；其它后端照旧
+ * 按 X64_SLOT(slot) 用原始槽号。 */
+static void irfn_agg(IrFn *f, u32 slot, u32 size)
+{
+    if (f->naggs >= f->aggcap) {
+        u32 nc = f->aggcap ? f->aggcap * 2u : 16u;
+        u32 *ns = (u32 *)arena_alloc(&A_main, (size_t)nc * sizeof(u32));
+        u32 *nz = (u32 *)arena_alloc(&A_main, (size_t)nc * sizeof(u32));
+
+        if (f->naggs) {
+            memcpy(ns, f->aggs, (size_t)f->naggs * sizeof(u32));
+            memcpy(nz, f->aggsz, (size_t)f->naggs * sizeof(u32));
+        }
+        f->aggs = ns;
+        f->aggsz = nz;
+        f->aggcap = nc;
+    }
+    f->aggs[f->naggs] = slot;
+    f->aggsz[f->naggs] = size;
+    f->naggs++;
 }
 
 /* 64 位字面量落常量池，返回池下标（重复值复用） */

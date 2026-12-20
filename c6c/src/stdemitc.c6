@@ -2310,21 +2310,21 @@ static int std_emitc_dump(int argc, char **argv, int at)
         r = emitc_program(&e, ap);
         need = emitc_finish(&e);
         if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
-            EmitC d = { 0 };
+            EmitC *d = (EmitC *)calloc(1, sizeof(EmitC));
             char *dbuf = (char *)calloc(1, (size_t)STD_EM_TODO_CAP);
 
             fprintf(stderr, "c6c: --emit-c-ast: error: 发射失败："
                             "有 %d 处未支持构造\n", emitc_errors(&e));
-            if (dbuf) {
-                memset(&d, 0, sizeof d);
-                emitc_open(&d, dbuf, STD_EM_TODO_CAP, eo);
-                emitc_set_locator(&d, std_em_locate, 0);
-                emitc_set_warner(&d, std_em_warn, 0);
-                emitc_program(&d, ap);
-                emitc_finish(&d);
+            if (dbuf && d) {
+                emitc_open(d, dbuf, STD_EM_TODO_CAP, eo);
+                emitc_set_locator(d, std_em_locate, 0);
+                emitc_set_warner(d, std_em_warn, 0);
+                emitc_program(d, ap);
+                emitc_finish(d);
                 std_em_report_todos(dbuf, STD_EM_TODO_CAP - 1);
-                free(dbuf);
             }
+            free(dbuf);
+            free(d);
             return 1;
         }
         body = (char *)malloc((size_t)need + 1);
@@ -2660,19 +2660,20 @@ split_cleanup:
             r = emitc_unit(&e, it->unit);
             need = emitc_finish(&e);
             if (need < 0 || r < 0 || emitc_errors(&e) > 0) {
-                EmitC d = { 0 };
+                EmitC *d = (EmitC *)calloc(1, sizeof(EmitC));
                 char *dbuf = (char *)calloc(1, (size_t)STD_EM_TODO_CAP);
                 fprintf(stderr, "%s: error: 发射失败：有 %d 处未支持构造\n",
                         it->input, emitc_errors(&e));
-                if (dbuf) {
-                    emitc_open(&d, dbuf, STD_EM_TODO_CAP, eo);
-                    emitc_set_locator(&d, std_em_locate, 0);
-                emitc_set_warner(&d, std_em_warn, 0);
-                    emitc_unit(&d, it->unit);
-                    emitc_finish(&d);
+                if (dbuf && d) {
+                    emitc_open(d, dbuf, STD_EM_TODO_CAP, eo);
+                    emitc_set_locator(d, std_em_locate, 0);
+                emitc_set_warner(d, std_em_warn, 0);
+                    emitc_unit(d, it->unit);
+                    emitc_finish(d);
                     std_em_report_todos(dbuf, STD_EM_TODO_CAP - 1);
-                    free(dbuf);
                 }
+                free(dbuf);
+                free(d);
                 return 1;
             }
             body = (char *)malloc((size_t)need + 1);
@@ -2756,4 +2757,6 @@ split_cleanup:
 #undef STD_EM_MAX_IMP
 #undef STD_EM_IMP_NAME_CAP
 #undef STD_EM_TODO_CAP
+#undef EM_SCRATCH_NEW
+#undef EM_SCRATCH_FREE
 #undef C6C_STD_C
