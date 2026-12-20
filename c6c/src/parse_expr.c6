@@ -1589,6 +1589,16 @@ static u32 parse_declarator(u32 base, Declarator *d)
         d->ptr_depth++;
         skip_attributes();
     }
+    /* `@T *`（在 `@T` 隐含的那层指针之上再取一层 `*`）是**普通指针**，不是
+     * 托管引用：只有对象本身是 `@T`（ptr_depth == 0）才带计数、退出作用域
+     * 才释放/注销弱槽。`@Node *pp = &p;` 的 pp 只是指向托管局部量的槽地址，
+     * 按托管量给它插 retain/release 会拿栈槽前面的字节当对象头（见
+     * tests/gc_type.c6「多个 '*'」与 docs/manual/gc.md）。 */
+    if (d->mgd && d->ptr_depth > 0) {
+        d->mgd = 0;
+        d->mgd_kind = 0;
+        d->mgd_shared = 0;
+    }
     /* `(` 后面可以先跟一个 `__attribute__((...))` 再跟 `*`：
      *     typedef int (__attribute__((ms_abi)) *fp_t)(int);
      * 这时 pa_peek(1) 是标识符而不是 `*`，老判断认不出嵌套声明符，把 `(` 当成
