@@ -2263,7 +2263,7 @@ static u32 spawn_thunk(int n, u32 mgdmask)
      * 模块 .o 里用当前 emit 前缀把名字变成跨模块唯一；默认单 TU 前缀虽非
      * 空，但 HEAD 的名字必须一字不改（自举字节对照），所以只有模块路径加。 */
     {
-        const char *enm = C6_IFACE_MODULE_OBJ ? emit_name(nm) : nm;
+        const char *enm = emit_name(nm);
 
         tsym = x64_sym(&X64, enm);
         irfn_reset(&FN, enm);
@@ -3152,7 +3152,7 @@ static u32 call_emit_sym(Sym *fs)
     if (!tn || !fs->name)
         return (u32)fs->val;
     snprintf(mn, sizeof(mn), "%s_%s", tn, fs->name);
-    return x64_sym(&X64, emit_name(tu_static_name(mn)));
+    return x64_sym(&X64, tu_static_name(mn));
 }
 
 /* native / LLVM 的聚合按值返回不发隐藏指针（见 agg_ret_abi）：被调方把

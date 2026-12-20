@@ -11,6 +11,10 @@
 /* 路径哈希表桶数（2 的幂，桶号用 hash & (N-1)）。只收非合成文件，
  * 让 pp.c6 的 already_loaded() 不必每次 #include 都扫整条 FILES 链。 */
 #define SRC_PATH_BUCKETS 1024
+/* `import a.b;` 在改写阶段变成这一条内部 include 路径；pp.c6 认得它，按
+ * 模块规则找接口/源，而不是把整份实现文本内联。前缀里的字符不可能出现在
+ * 正常模块名/路径里（模块名只认 [A-Za-z0-9_.]），不会和用户的 #include 撞。 */
+#define C6_IMPORT_PREFIX "@c6import/"
 
 typedef struct SrcFile {
     struct SrcFile *next;   /* 所有已加载文件（按加载顺序，id 递增） */
@@ -39,6 +43,9 @@ typedef struct SrcFile {
      * 那个文件的身份。纯 C 的 TU 里，外部头不会因为 c6c 自己挂了 rt.c6 就
      * 跟着按 c6 查。 */
     u8 c6_ctx;
+    /* 1 = 改写时真的见过 `import ...;` 行（驱动据此决定是否走模块多 TU
+     * 自动补依赖；无 import 的源仍走原来逐字节等价的单 TU 快路）。 */
+    u8 has_import;
 } SrcFile;
 
 typedef struct SrcTable {
@@ -160,7 +167,8 @@ static int c6_has_module_lines(const char *d, size_t n)
  * 它不认识，必须跳掉（下面 c6_rewrite_modules 里用）。 */
 static int ctu_mode(void);
 
-static char *c6_rewrite_modules(const char *data, size_t size, int *out_owned)
+static char *c6_rewrite_modules(const char *data, size_t size, int *out_owned,
+                                int *out_has_import)
 {
     size_t i = 0;
     size_t cap = size + 4096;
@@ -169,6 +177,8 @@ static char *c6_rewrite_modules(const char *data, size_t size, int *out_owned)
 
     memset(&MODHDR, 0, sizeof(MODHDR));
     *out_owned = 0;
+    if (out_has_import)
+        *out_has_import = 0;
     /* 绝大多数 .c6 是"没有 module/import、以换行结尾"的普通文件（c6c 自己那
      * 20 个源文件就是）：那种文件抄一遍和原样用**逐字节相同**，没理由为它
      * malloc 1.2 MB、逐字节搬一趟、再 strlen 一趟——自编译实测这一趟 ~2 ms。
@@ -241,7 +251,22 @@ static char *c6_rewrite_modules(const char *data, size_t size, int *out_owned)
                         MODHDR.nimport++;
                 }
                 while (o + 24 + (size_t)pn > cap) { cap *= 2; out = realloc(out, cap); }
-                o += (size_t)snprintf(out + o, cap - o, "#include \"%s.c6\"", path);
+                if (ctu_mode()) {
+                    /* --emit-ctu 仍是旧的文本内联（ctu.c6 的缺陷 G 和外部
+                     * rtos 契约都建立在"import = 一份内联源码"上），不在这
+                     * 次模块化改造的范围里。 */
+                    o += (size_t)snprintf(out + o, cap - o,
+                                          "#include \"%s.c6\"", path);
+                } else {
+                    /* 真模块导入：只引接口/声明。pp.c6 认得这个内部路径，
+                     * 按模块名找 .c6i（--use-iface）或从 .c6 源按需生成
+                     * 声明接口，绝不把实现文本内联进来。 */
+                    o += (size_t)snprintf(out + o, cap - o,
+                                          "#include \"%s%s\"",
+                                          C6_IMPORT_PREFIX, path);
+                    if (out_has_import)
+                        *out_has_import = 1;
+                }
                 if (le < size)
                     out[o++] = '\n';
                 i = (le < size) ? le + 1 : le;
@@ -468,14 +493,17 @@ static SrcFile *src_load(const char *path)
         /* `.c6` 文件先把 c6 的 module/import 改写成预处理指令 */
         size_t plen = strlen(path);
         int owned = 0;
+        int had_import = 0;
         int is_c6 = (plen > 3 && strcmp(path + plen - 3, ".c6") == 0);
 
         if (st.st_size > 0 && is_c6) {
-            char *rw = c6_rewrite_modules(p, (size_t)st.st_size, &owned);
+            char *rw = c6_rewrite_modules(p, (size_t)st.st_size, &owned,
+                                          &had_import);
 
             if (rw && owned) {
                 SrcFile *nf = src_new(path, rw, strlen(rw), 1);
 
+                nf->has_import = (u8)(had_import ? 1 : 0);
                 src_note_modhdr(nf);
                 /* --emit-ctu（缺陷 B）：import 是文本内联（`#include "a/b.c6"`），
                  * 没有 include guard；同一个模块在一个 TU 里被 import 多次就会
@@ -503,6 +531,17 @@ static SrcFile *src_load(const char *path)
             return nf;
         }
     }
+}
+
+/* 这个源里有没有真的（改写后）模块 import？单输入驱动用它决定走旧的
+ * 逐字节等价单 TU 快路，还是走"模块每个单独编一次"的多 TU 路。 */
+static int src_has_imports(SrcFile *f)
+{
+    if (!f || !f->data)
+        return 0;
+    if (f->has_import)
+        return 1;
+    return strstr(f->data, C6_IMPORT_PREFIX) != NULL;
 }
 
 /* 命令行 -D 之类的合成内容：拷进 arena，交给同一套词法 */

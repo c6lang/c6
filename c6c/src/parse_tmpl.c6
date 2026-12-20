@@ -2266,6 +2266,13 @@ static u32 parse_agg_spec(int is_union)
                 s = sym_add_tag(nm, k, ty);
                 s->val = (i64)ty;
             }
+            /* 模块文件里跨接口/跨 TU 再定义同名 tag 时，标签表里那条 Sym 可能
+             * 还指着接口/前一个 TU 的类型 id；这次 parse_struct_body 造的新 id
+             * 要补进名字反查表，方法名推导（sym_tag_name）才认得出
+             * `<模块前缀><结构体>_<方法>`。非模块文件维持原口径（短名别名 +
+             * 链接期回填，tests/method.c6 等的既有行为）。 */
+            if (!sym_tag_name(ty) && mod_of_file(SYM_FILE_ID))
+                sym_tag_disp(nm, k, ty);
             c6_auto_typedef(nm, k, ty);
         }
         return ty;

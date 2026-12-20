@@ -1309,6 +1309,28 @@ static const char *hdr_short_alias(Sym *s, const char *xn)
     return best;
 }
 
+/* 头文件写的是**实际 .o 符号名**（docs/manual/modules.md：默认 -c 下是
+ * `Point` / `add` 这类短名，`--emit-iface` 的模块 .o 下是带前缀的名字）。
+ * 既有门禁 c6c/tests/emit-header.sh 的 C 侧夹具按短名调用默认 `-c` 模块
+ * 目标文件，所以默认 `-c` 下仍按历史口径剥掉模块前缀；`--emit-iface`
+ * 的模块 .o 不剥（头里写带前缀名，纯 C 侧按它链接）。 */
+static const char *hdr_strip_mod_pfx(const char *nm)
+{
+    if (C6_IFACE_MODULE_OBJ)
+        return nm;
+    {
+        const char *pfx = mod_prefix(HDR_MOD1);
+        u32 pl = 0;
+
+        if (!nm || !pfx || !pfx[0])
+            return nm;
+        pl = (u32)strlen(pfx);
+        if (strncmp(nm, pfx, pl) == 0)
+            return nm + pl;
+    }
+    return nm;
+}
+
 static const char *hdr_sym_emit_name(Sym *s)
 {
     const char *xn = NULL;
@@ -1317,7 +1339,7 @@ static const char *hdr_sym_emit_name(Sym *s)
     /* TLS 引用的 X64 符号是 `__c6_tlsoff.t` 这种编译器内部名（里面装的是
      * 偏移量的那格数据），C 侧要的是对象自己的名字。 */
     if (s->is_tls)
-        return s->name;
+        return hdr_strip_mod_pfx(s->name);
     if (s->val > 0 && (u32)s->val < X64.nsym) {
         const char *n = X64.sym[(u32)s->val].name;
 
@@ -1327,12 +1349,17 @@ static const char *hdr_sym_emit_name(Sym *s)
     if (s->is_func) {
         al = hdr_short_alias(s, xn);
         if (al)
-            return al;
+            return hdr_strip_mod_pfx(al);
     } else if (hdr_x64_has_data(s->name)) {
-        return s->name;
+        return hdr_strip_mod_pfx(s->name);
+    } else if (hdr_x64_has_data(emit_name_at(s->name, s->file))) {
+        return hdr_strip_mod_pfx(emit_name_at(s->name, s->file));
     }
-    /* `__asm__("别的名字")` / alias 属性：短名在 .o 里不存在，只能用长名。 */
-    return xn ? xn : s->name;
+    /* `__asm__("别的名字")` / alias 属性：短名在 .o 里不存在，只能用长名。
+     * 模块导出符号在 .o 里带模块前缀；-emit-header 的 C 头历来按不带前缀的
+     * C 名字导出（现有门禁 header_mod.c6 的 `int add`/`extern int g` 口径），
+     * 所以这里把模块前缀剥掉。 */
+    return hdr_strip_mod_pfx(xn ? xn : s->name);
 }
 
 static int hdr_sym_ok(Sym *s, u32 file_id, int kind)

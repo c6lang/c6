@@ -640,7 +640,8 @@ static void pa_func_def(Sym *fn, Declarator *d)
         x64_compile(&X64, &FN, task_body);
         async_emit_wrapper(fn, d, task_body, task_tsize, fsz, task_voff);
         if (fn->alias) {
-            u32 to = x64_sym(&X64, emit_name(fn->alias));
+            u32 to = x64_sym(&X64, fn->is_static ? fn->alias
+                                                : emit_name(fn->alias));
 
             if (!X64.sym[to].defined) {
                 x64_alias_idx(&X64, to, (u32)fn->val);
@@ -656,7 +657,8 @@ static void pa_func_def(Sym *fn, Declarator *d)
         u32 asym = 0;
 
         if (fn->alias)
-            asym = x64_sym(&X64, emit_name(fn->alias));
+            asym = x64_sym(&X64, fn->is_static ? fn->alias
+                                               : emit_name(fn->alias));
         def_fn_add(&FN, (u32)fn->val, asym);
         fn->alias = NULL;
         return;
@@ -665,7 +667,8 @@ static void pa_func_def(Sym *fn, Declarator *d)
     if (fn->alias) {
         /* 别名就是另一个名字指向同一份代码（PA 用的镜像里没有符号表，
          * 所以这只是"名字 → 偏移"表里再加一条）。 */
-        u32 to = x64_sym(&X64, emit_name(fn->alias));
+        u32 to = x64_sym(&X64, fn->is_static ? fn->alias
+                                            : emit_name(fn->alias));
 
         if (!X64.sym[to].defined) {
             x64_alias_idx(&X64, to, (u32)fn->val);
