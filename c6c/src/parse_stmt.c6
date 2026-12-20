@@ -62,6 +62,7 @@ static u32 frame_slots_for(u32 size)
     first = irfn_vreg(&FN);
     for (i = 1; i < k; i++)
         (void)irfn_vreg(&FN);
+    irfn_agg(&FN, first + k - 1, size);
     return first + k - 1;
 }
 

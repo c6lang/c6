@@ -124,14 +124,24 @@ if(BUILD_TESTING)
   set_tests_properties(c6c-pm PROPERTIES LABELS "c6c" TIMEOUT 1800
                        RESOURCE_LOCK "c6c-builddir")
 
-  # Linux 内核链接 + qemu 启动：重量级（gcc 基线 + 6 个 c6c .o 替换重链 + qemu 启动），
-  # 不放 c6c 标签，免得 c6c 主 job 重复跑；CI 用 `ctest -R '^c6c-kernelvmlinux$'` 单独调度。
+  # Linux 内核链接 + qemu 启动：重量级（gcc 基线 + 6 个 c6c .o 替换重链 + qemu 启动）。
+  # 只挂 linux-kernel 标签（ctest -L c6c 不选它），但名字仍被 check-c6c 的
+  # `-R "^c6c-"` 选中，且 check-all-c6c 自身也依赖 kernelvmlinux target（两者会
+  # 先后各触发一次脚本）；因此不能只靠"不放 c6c 标签"避免重复，更要防并发。
+  # 必须与其它 c6c-* 一样挂 RESOURCE_LOCK "c6c-builddir"：
+  #   * kernelvmlinux target 默认依赖 c6c，会触发 cmake --build 重建，须与
+  #     c6c-build / c6c-check-all 等串行，不能并发踩同一个 c6c/build/；
+  #   * 脚本会替换并恢复 /tmp/linux-6.12 的 6 个 .o 再重链 + qemu；与 c6c-check-all
+  #     并发跑会互相覆盖内核树，重负载还会把 qemu 启动等待饿成 0 字节 qemu.log 的
+  #     假红（脚本默认 QEMU_TIMEOUT 已提到 60s）。
+  # CI 仍可用 `ctest -R '^c6c-kernelvmlinux$'` 单独调度（无锁竞争，只跑这一条）。
   # 脚本默认只跑阶段 B（SKIP_ALL_TU=1）；依赖不全/缺内核树时 SKIP(0)，CI job 备好
   # /tmp/linux-6.12 与 pc-bios 让它真链真启动；全量 TU 阶段 A 用 SKIP_ALL_TU=0 显式诊断
   # （6.12 实测 PASS=2781/FAIL=89，失败全在 i915 前端已知缺口，如实退出 1，不伪绿）。
   add_test(NAME c6c-kernelvmlinux
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target kernelvmlinux)
-  set_tests_properties(c6c-kernelvmlinux PROPERTIES LABELS "linux-kernel" TIMEOUT 3600)
+  set_tests_properties(c6c-kernelvmlinux PROPERTIES LABELS "linux-kernel" TIMEOUT 3600
+                       RESOURCE_LOCK "c6c-builddir")
 
   add_test(NAME c6c-bench
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"

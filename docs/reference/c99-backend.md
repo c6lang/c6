@@ -316,7 +316,7 @@ cmp 每个文件 stage1==stage2                    # 59/59 逐字节相同
 # stage2 产物并行编译 -> stage3，stage3 --version/-h + 再发射仍 59/59 相同
 ```
 
-- **多文件形态**：c6c.c6 的 include 闭包（61 个被包含源 + 根文件，62 条锁项；合并树 `c6c/c6c.lock` SHA-256 `0eaaaf805500fb852ed50c8145ae327dd0a2a0d4a6e8d80d0c9e2a5c6218cb4f`）按
+- **多文件形态**：c6c.c6 的 include 闭包（61 个被包含源 + 根文件，62 条锁项；合并树 `c6c/c6c.lock` SHA-256 `6f58ab995ef9d3a712e2bf4d05bf8180dcaf96223354d970856978d3a987641c`）按
   `pp_locate` 反查的原始文件归属分片；`c6c/src` 各片段各为一片，`std/analysis` 桥
   包含进来的源也按自身路径单独成片。共享头承接前导/typedef/struct/enum/tag typedef/
   切片/闭包/async 类型/函数原型/extern 全局；每个 `.c` 只放本文件自己的定义体，首行

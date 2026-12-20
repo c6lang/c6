@@ -1024,8 +1024,56 @@ static u32 gen_unary(void)
         irfn_push(&FN, IR_CALL, IRT_I64, dst, 0, 0, 0, x64_sym(&X64, "snprintf"));
         FN.ops[FN.n - 1].narg = (u8)(3 + na);
         GEN_TY = ty_ptr(ty_char());
-        E_WAS_CALL = 1;            /* `@f"…"` 也是新引用（帧内缓冲，够用就行） */
+        E_WAS_CALL = 1;
         FSTR_DEPTH = (int)fdt;
+        /* `@f"…"` 是计数为 1 的托管对象（docs/manual/fstrings.md）：栈缓冲
+         * 只是格式化/拷贝的暂存，不能把栈地址当 `@char` 交出去——那样释放
+         * 时会拿栈槽前面的字节当 C6GcHdr，栈槽一压缩就踩坏相邻槽。这里按
+         * 实际长度分配真正的 GC 对象并把文本拷进去，所有权交给调用方
+         * （声明/赋值/return 用 mgd_tmp_take 接管，临时值由 mgd_tmp_flush
+         * 在语句尾释放）。 */
+        if (fdm) {
+            Sym *mnew = sym_find("__c6_gc_new", 11);
+            Sym *mslen = sym_find("strlen", 6);
+            Sym *mmcpy = sym_find("memcpy", 6);
+
+            if (mnew && mnew->is_func && mslen && mslen->is_func
+                && mmcpy && mmcpy->is_func) {
+                u32 lv = 0;
+                u32 one = 0;
+                u32 sz = 0;
+                u32 zero = 0;
+                u32 gp = 0;
+                u32 mc = 0;
+
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, aptr, 0, 0, 0);
+                lv = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CALL, IRT_I64, lv, 0, 0, 0,
+                          (u32)mslen->val);
+                FN.ops[FN.n - 1].narg = 1;
+                one = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CONST, IRT_U64, one, 0, 0, 0, 1);
+                sz = irfn_vreg(&FN);
+                irfn_push(&FN, IR_ADD, IRT_U64, sz, lv, one, 0, 0);
+                zero = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CONST, IRT_U64, zero, 0, 0, 0, 0);
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, sz, 0, 0, 0);
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, zero, 0, 0, 1);
+                gp = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CALL, IRT_PTR, gp, 0, 0, 0,
+                          (u32)mnew->val);
+                FN.ops[FN.n - 1].narg = 2;
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, gp, 0, 0, 0);
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, aptr, 0, 0, 1);
+                irfn_push(&FN, IR_ARG, IRT_U64, 0, sz, 0, 0, 2);
+                mc = irfn_vreg(&FN);
+                irfn_push(&FN, IR_CALL, IRT_PTR, mc, 0, 0, 0,
+                          (u32)mmcpy->val);
+                FN.ops[FN.n - 1].narg = 3;
+                mgd_tmp_add(gp);
+                return gen_postfix_ops(gp);
+            }
+        }
         return gen_postfix_ops(aptr);
     }
     /* `await expr`：状态机挂起点（设计文档 §2.4）。
