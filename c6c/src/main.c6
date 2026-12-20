@@ -2567,7 +2567,7 @@ int main(int argc, char **argv)
          * -fsyntax-only/-emit-errbase 只解析/发射请求的源本身（import 只带
          * 声明）。--emit-c 走独立的 AST 驱动，不在这里。 */
         int auto_mode = (O.mode == M_EXE || O.mode == M_RUN || tmp_out)
-                        && !(emit_mode() & (EM_C99 | EM_WASM));
+                        && !(emit_mode() & EM_C99);
         int single_auto = 0;
         SrcFile *probe_sf = NULL;
 

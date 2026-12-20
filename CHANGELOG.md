@@ -7,6 +7,57 @@
 
 ## 未发布
 
+（暂无）
+
+## 0.9.0 — 2026-12-20
+
+### C99 后端补齐全语言面，public C99 自举打通
+
+- **public `c6c --emit-c`（std AST → 可读 C99）补齐以下 c6 语言面**：GC 托管引用
+  （`weak` / `own` / `shared` / `move` / `drop` 与运行时插桩）、线程
+  （`spawn` / `thread` 句柄运行期）、捕获式闭包全族（函数字面量 / 闭包 ABI /
+  捕获 / 可失败 / 变参 / 跳板）、泛型单态化（类型与值泛型 / 函数与方法模板 /
+  `typedef` 模板 / ABI）、`async`/`await`/`co`/`task` 状态机与运行期，以及
+  `try`/`catch`、`foreach` 迭代器、类型推断与核心语法/发射收敛。
+  非共享 `@T` 走无锁引用计数、仅 `shared` 保留原子；`@T *` 是普通指针；
+  `@f` 托管字符串进 GC 对象。
+- **public C99 后端自举（`c6c99selfhost`）**：新增 `--emit-c --split-c`，
+  按闭包原始 `.c6` 来源拆成共享声明头 `<basename>_split.h` + 多个独立 `.c`
+  分片；c6c 自身发射 59 文件（共享头 350,850 B + 58 分片 3,787,180 B，总
+  4,138,030 B），宿主 `cc -std=c99 -O2 -Wall -Wextra` 并行编译 stage2/stage3
+  （61 警告 / 0 error），stage2 再发射 59/59 逐字节 fixpoint，stage3 与 stage2
+  二进制相同（2,103,664 B，sha256 `c112c391abe0940e620f4cd47e6c34bda3e7cde8f8533f81ae776be32992395d`）；
+  门禁 12/0，单跑 211 s，进 `check-all-c6c` 不进 `fast`。
+- **C99 全语料与诊断门禁**：新增 `c99c6` 门禁（111 份 tests 语料 + 3 份
+  `EXPECT-C99` + 315 条普通 `EXPECT` 片段 + freestanding 3 例 = **432/0**，
+  严格 `-std=c99 -pedantic -Wall -Wextra -Werror`）；public `--emit-c` 在
+  `-D<片段>` 聚焦模式启用 native 兼容诊断预检（失败 rc1、不写产物），常规发射
+  保留 C99 扩展语义。无 `main` 但定义 `_start` 的单元自动改名为
+  `c6_freestanding_start` 并合成宿主 `main` 包装（3 份 freestanding 示例宿主
+  运行通过）。
+- **既有语料修复**：匿名聚合键纳入成员名/长度，`c99suite` 00046 转正
+  （150/150）；`tests/c99/generic.c6` 的 `OUTPUT` 对齐实测；emitc 模块
+  test 46/0，`c99test` public 差分 112/0/跳过 1；`c99cli` / `c99ext` /
+  `c99import` 分别 **136/0**、**62/0**、**38/0**；`c99inproc` 经 `ctest-c6c`
+  132 成功 + 0 指定失败 + 4 路由钉 + stdasync5。
+
+### 模块导入改为声明-only，每模块实现一次
+
+- **native 模块导入（`import`）**：默认只带声明（原型/类型/extern；无实现体、
+  `test`、`static` 定义与初始化器），重复/菱形/环只展开一次；可执行与 `-test`
+  自动补 import 闭包实现（每模块作为独立 TU 只编一次，模块 `test` 恰执行一次）；
+  `-c` 下 importer `.o` 只含自身定义、对导入符号留带前缀未定义引用，module `.o`
+  带前缀导出且不含依赖实现；多 `.o` 链接无重复定义。
+- **接口与 C99 侧**：`--emit-iface` 写纯声明 `.c6i`，`--use-iface` 真正从
+  `.c6i` 解析；C99 `--emit-c --single-c` 每模块实现一次，逐文件 root `.c` 只带
+  声明并可用严格 `cc -c` 编译；`-emit-header` 写带前缀的 `.o` 符号名。
+- **门禁**：新增 `c6c/tests/import-module.sh`（1431 行）与 `c6c-importcheck`，
+  覆盖声明-only / 每模块一次 / 前缀导出 / `-c` 分开编译链接 / `--use-iface` /
+  C99 逐文件声明 / synthetic import-heavy 的 `ru_maxrss` 峰值回归（旧实现
+  340,616/59,400 KiB → 阈值 120,000/36,864 KiB，缺 python3 时 RSS 两项 SKIP）。
+- **async 回归**：每个顶层声明清 `PA_ASYNC`，保留重复命令行 TU（修
+  `std-async4/5` 与 tcc `146_tls_extern`），import-module 加 async 回归守卫。
+
 ### 标准库第九十五批：RSA / ECDSA / X.509 / WebPKI
 
 - **`std/encoding/rsa.c6`**：RSA 公钥验签（PKCS#1 v1.5 与 RSASSA-PSS，SHA-256/384/512，
@@ -29,6 +80,52 @@
 - 集成示例 `examples/stdwebpki.c6`（`ctest --test-dir build -R '^std-webpki$'`，30 条检查）；
   四个模块的 `deps` 行已登记进 `tests/regression.sh` 的 `stdtest`；`std/` 到 **405** 个
   模块（encoding 59 / net 70）。
+
+### 稳健性与门禁
+
+- **默认 8 MB 栈下的自举崩溃修复**：C99 发射器按值 `EmitC` 临时副本（约
+  1.75 MB/份，嵌套峰值 8.77 MB）改堆分配 scratch；native x64 栈槽线性扫描复用
+  + `@f` 托管对象，修 `selfhost` SIGSEGV；`selfhost` `c6c2 == c6c3`
+  逐字节相同（5,202,956 B / 18,291 symbols）。
+- **native 可执行 / C99 侧 runtime**：修复共享 runtime 缓冲溢出与 `@f`/托管
+  字符串运行期；`libcheck` 随模块 ABI 改为 `lib_mod__lib_add`（20/0）。
+- **Linux 内核链接与 qemu**：`obj.c6` 对空具名段发 `SHT_NULL`（修内核链接脚本
+  unplaced orphan section 拒绝）；`kernel-vmlinux.sh` 加并发资源锁、失败诊断与
+  基线恢复，qemu stdin 重定向 `/dev/null`（避免交互式 tty 下 SIGTTOU）；Linux
+  6.12 阶段 B（6 个 c6c `.o` 重链 vmlinux/bzImage + qemu 启动到 VFS panic）PASS，
+  阶段 A 全量 2870 TU 为 PASS 2781 / FAIL 89（失败全在 i915 前端已知缺口，如实 exit 1）。
+- **测试与工程**：`g2c-tests2.sh` 对齐上游 tests2 逐测试 recipe（127/142，
+  `g2c-na.txt` 12 项）；`pm-tests.sh` 隔离 dogfood 构建并更新 lock；bench 阈值
+  按 2026-12-20 实测重定（native_ms 185 / self_ms 620 / max_rss_mb 120）；
+  CMake `check-c6c`/`check-c6c-perf` 加 `VERBATIM`；根 Makefile 增加
+  `check-c6c/feat` 兼容转发别名；`c6c/c6c.lock` 按当前 62 条源（56 `c6c/src` +
+  6 `std/analysis`）重生成。
+
+### 验证
+
+- **ON 树**（`C6_ENABLE_TCC=ON`，Ninja，编译 `-j 16`、ctest `-j 8`）：`ctest -N -L daily`
+  注册 **5** 条、通过 **5/5**（含修复后复跑 `c6-errcheck`）；`ctest -N -L c6c -LE perf`
+  注册 **11** 条、通过 **11/11**（1079 s，含 `c6c-check-all` 703.7 s、`c6c-c99selfhost`
+  281.2 s）；`c6c-lint`、`c6c-c99perf`（12/12 PASS）、`check-install` 全绿。
+- **OFF 树**（`C6_ENABLE_TCC=OFF`，Ninja，stage0 = gcc）：`ctest -N -L c6c -LE perf`
+  注册 **103** 条（11 门禁 + 92 条 `c6c-regression/*`）、通过 **103/103**（834 s）；
+  `check-install` rc0。
+- **发版前修掉的两条回归**（均补了锁文件并复跑相关门禁）：
+  - `std/encoding/rsa.c6` 的导出函数（`init` / `verify_pkcs1_v15*` / `verify_pss*`）
+    补 `int!error`：修 tcc 形态 `c6-errcheck`（`run-errbase.sh` **15/0**；tcc 编
+    `examples/stdwebpki.c6` 30 条检查 0 失败；rsa `-test` tcc 36/0、c6c 39/0）；
+  - `c6c/src/main.c6` 的 `auto_mode` 不再排除 `EM_WASM`：wasm32 也按 import 闭包
+    自动补模块 TU（声明-only import 后 wasm 侧会丢实现）；`wasmcheck` **15/0**、
+    `import-module.sh` **86/0**、`std-parity` smoke **PASS 224 / FAIL 1 / SKIP 3**
+    （唯一 FAIL 是既有 `std/data/macho.c6` 的 native `-test` SIGSEGV（rc=139），
+    wasm 侧跑完，未进白名单）。
+- `c6c/c6c.lock` 按当前源重生成仍 **62 条**（`c6c.c6` 3327 / `2c00d9e7`、`main.c6`
+  133057 / `c53332e4`）；`std/analysis/emitc.c6` `-test` **46/0**。
+- 规模（发版当天现算）：`git rev-list --count v0.8.0..HEAD` = **102**、
+  `git diff --shortstat v0.8.0..HEAD` = 87 文件 +47,714 −11,578（发布提交前的 0.9.0
+  分支）；`emitc` 单文件 `-test` 用时 0.9 s。
+- 未在本地重跑：`kernelvmlinux`（沿用 sub-013 阶段 B 真跑 PASS / 阶段 A
+  PASS=2781 / FAIL=89 记录）；tag 上 CI 会跑 `ctest -L regression`（约 10–20 分钟）。
 
 ## 0.8.0 — 2026-12-18
 
