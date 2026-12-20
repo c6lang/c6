@@ -544,12 +544,13 @@ static void gen_one_global_inner(u32 ty, Declarator *d)
      * 早期 `lgdt` 装的是副本地址、`mov %ds` 直接 #GP（docs 580）。
      * 别名的值和段完全由目标决定，靠 alias_apply() 在收尾时接上。 */
     if (SAW_ALIAS) {
-        const char *tgt = SAW_ALIAS;
+        const char *tgt = emit_name(SAW_ALIAS);
+        const char *en = emit_name_len(d->name, d->nlen);
 
         SAW_ALIAS = NULL;
         s = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
-        s->val = (i64)x64_data_sym(&X64, s->name, 0);
-        alias_register(s->name, tgt);
+        s->val = (i64)x64_data_sym(&X64, en, 0);
+        alias_register(en, tgt);
         return;
     }
     /* c6：文件作用域的对象也是"定义"，一样要写初始化器。`static`/`extern`
@@ -576,7 +577,11 @@ static void gen_one_global_inner(u32 ty, Declarator *d)
             if (al2 > GLOB_MAX_ALIGN) GLOB_MAX_ALIGN = al2;
             s->goff = data_alloc(ty_size(ty), al2);
         }
-        s->val = (i64)x64_data_sym(&X64, s->name, ELF_HDR + s->goff);
+        {
+            const char *dnm = PA_STATIC ? s->name : emit_name(s->name);
+
+            s->val = (i64)x64_data_sym(&X64, dnm, ELF_HDR + s->goff);
+        }
         /* `static const char x[] = "lit"`（内核里极常见）走这条字符串专用路，
          * 提前 return 不会经过下面 22887 的文件作用域 static 分支——漏设
          * STB_LOCAL，两个 TU 的同名 static 表就 multiple definition。 */
@@ -619,7 +624,11 @@ static void gen_one_global_inner(u32 ty, Declarator *d)
             if (al2 > GLOB_MAX_ALIGN) GLOB_MAX_ALIGN = al2;
             s->goff = data_alloc(ty_size(ty), al2);
         }
-            s->val = (i64)x64_data_sym(&X64, s->name, ELF_HDR + s->goff);
+            {
+                const char *dnm = PA_STATIC ? s->name : emit_name(s->name);
+
+                s->val = (i64)x64_data_sym(&X64, dnm, ELF_HDR + s->goff);
+            }
             if (SCOPE && !SCOPE->up && PA_STATIC) {
                 s->is_static = 1;
                 X64.sym[(u32)s->val].is_static = 1;
@@ -707,16 +716,33 @@ static void gen_one_global_inner(u32 ty, Declarator *d)
         if (PA_TLS) {
             Sym *r = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
             char sn[256] = {0};
+            const char *en = emit_name(r->name);
 
             r->is_tls = 1;
             r->is_extern = 1;
             r->tls_ref = 1;
             r->tls_slot = data_alloc(8, 8);
-            snprintf(sn, sizeof(sn), "__c6_tlsoff.%s", r->name);
+            snprintf(sn, sizeof(sn), "__c6_tlsoff.%s", en);
             r->val = (i64)x64_data_sym(&X64, sn, ELF_HDR + r->tls_slot);
             if (NTLS_REF < TLS_REF_MAX)
                 TLS_REF[NTLS_REF++] = r;
             return;
+        }
+        /* 模块文件里声明的 extern 全局（接口里导出的 `extern int x;`）：
+         * 落点必须是**声明所在模块**的前缀名，且只是一个未定义引用（模块
+         * 实现那个 TU 会定义同名符号）。不能在这里分配孤立存储，否则多
+         * 个 importer 或 native 单镜像会各有一份零值副本。 */
+        {
+            const char *en = emit_name_len(d->name, d->nlen);
+
+            if (en && (strlen(en) != (size_t)d->nlen
+                       || memcmp(en, d->name, (size_t)d->nlen) != 0)) {
+                Sym *r2 = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
+
+                r2->is_extern = 1;
+                r2->val = (i64)x64_data_ref(&X64, en);
+                return;
+            }
         }
         /* 纯 C 的 `extern T x;`（本 TU 没声明过这个对象，定义在别处）：
          * **出 .o 时**只登记一个"引用"符号，不分配存储——C99 6.9.2p2 里带
@@ -778,7 +804,9 @@ static void gen_one_global_inner(u32 ty, Declarator *d)
         s->val = (i64)x64_data_sym(&X64, tu_static_name(s->name), ELF_HDR + s->goff);
         X64.sym[(u32)s->val].is_static = 1;
     } else {
-        s->val = (i64)x64_data_sym(&X64, s->name, ELF_HDR + s->goff);
+        const char *dnm = PA_STATIC ? s->name : emit_name(s->name);
+
+        s->val = (i64)x64_data_sym(&X64, dnm, ELF_HDR + s->goff);
         /* 块作用域的 static 局部（发射名 `<函数>.<N>`）也是本 TU 私有 */
         if (PA_STATIC)
             X64.sym[(u32)s->val].is_static = 1;
@@ -2273,7 +2301,7 @@ static void gen_decl_from_spec(u32 base)
                     && !al && !is_sysentry)
                     fscope_static = 1;
             }
-            enf = fscope_static ? tu_static_name(nm) : nm;
+            enf = fscope_static ? tu_static_name(nm) : emit_name(nm);
             s = sym_find(nm, d.nlen);
             if (s && s->is_func && ty_func_nparams(s->type) > 0)
                 had_proto = 1;
@@ -2308,17 +2336,14 @@ static void gen_decl_from_spec(u32 base)
                         if (!tin)
                             tin = sym_tag_name(self_ty2);
                         meth_add(s, self_ty2);
-                        /* 模块接口（--use-iface）：声明来自提供者的 .c6i，
-                         * 定义处真名是 `<模块前缀><类型>_<方法>`。纯声明若只建
-                         * 一个全局短名（如 next），消费者 TU 的重定位就只是
-                         * `next`，链接器会把它接到**任意**一个模块的同名方法
-                         * 上（实测 lc.cli 调到 std.text.str 的 Split_next，
-                         * 参数布局不对 → 段错误）。按声明所在文件的模块把
-                         * 短名解析成提供者的真名，跨模块才接得对。
-                         * 默认单 TU 路径不变（C6_IFACE_MODULE_OBJ=0）。 */
-                        if (C6_IFACE_MODULE_OBJ && tin && pa_cur()) {
-                            const char *pfx = mod_prefix(mod_of_file(
-                                (u32)pa_cur()->file));
+                        /* 模块文件里的方法（原型或定义）：真符号是
+                         * `<模块前缀><接收者>_<方法>`——接口声明和实现 TU
+                         * 必须落到同一个名字（链接期/纯 C ABI 都按它）。
+                         * 非模块文件保持旧的"原型短名、定义处再改真名+别名"
+                         * 口径（tests/abi/method.c6 这类纯 C 定义要靠短名）。
+                         * static 不走模块前缀（它只有 TU 后缀）。 */
+                        if (tin && !fscope_static && !PA_KERNEL_MODE) {
+                            const char *pfx = mod_prefix(mod_of_file(SYM_FILE_ID));
 
                             if (pfx && pfx[0]) {
                                 u32 pn = (u32)strlen(pfx);
@@ -2340,7 +2365,7 @@ static void gen_decl_from_spec(u32 base)
                 /* `__attribute__((alias("target")))` / `__asm__("target")`：
                  * 这个名字只是 target 的另一个入口，没有自己的代码/存储。 */
                 if (al && s)
-                    alias_register(enf, al);
+                    alias_register(enf, emit_name(al));
                 /* `__attribute__((weak, alias("target")))`（内核 cpu_show_*）：
                  * 这是纯声明（`;` 结尾），走不到函数定义的 SAW_WEAK 应用处。
                  * 在这里把 weak 落到符号，否则发成强定义与真实实现 multiple
@@ -2410,10 +2435,10 @@ static void gen_decl_from_spec(u32 base)
                              * 接的动作留到 `alias_apply()`（偏移定下来之后）。 */
                             u32 old_val = (u32)s->val;
                             const char *sn = s->is_static
-                                ? tu_static_name(s->name) : s->name;
+                                ? tu_static_name(s->name) : emit_name(s->name);
 
                             if (s->is_static)
-                                s->val = (i64)x64_sym(&X64, emit_name(tu_static_name(mn)));
+                                s->val = (i64)x64_sym(&X64, tu_static_name(mn));
                             else
                                 s->val = (i64)x64_sym(&X64, emit_name(mn));
                             if (s->is_static)
@@ -2515,9 +2540,9 @@ static void gen_decl_from_spec(u32 base)
 
             if (!va || va->kind != SC_GLOBAL) {
                 va = sym_add(d.name, d.nlen, ty, SC_GLOBAL);
-                va->val = (i64)x64_sym(&X64, va->name);
+                va->val = (i64)x64_sym(&X64, emit_name(va->name));
             }
-            alias_register(va->name, al);
+            alias_register(emit_name(va->name), emit_name(al));
             if (!pa_accept_ch(','))
                 break;
             continue;
@@ -3123,7 +3148,7 @@ static void alias_apply(void)
 
     for (i = 0; i < NALIAS; i++) {
         u32 from = x64_sym(&X64, ALIAS_FROM[i]);
-        u32 to = x64_sym(&X64, emit_name(ALIAS_TO[i]));
+        u32 to = x64_sym(&X64, ALIAS_TO[i]);
 
         if (!X64.sym[to].defined) {
             fprintf(stderr, "c6c: 未定义的符号 '%s'\n", ALIAS_TO[i]);

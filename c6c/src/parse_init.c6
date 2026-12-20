@@ -1658,7 +1658,7 @@ static void gen_one_local(u32 ty, Declarator *d)
             Sym *r2 = sym_add(d->name, d->nlen, ty, SC_GLOBAL);
 
             r2->is_extern = 1;
-            r2->val = (i64)x64_data_ref(&X64, r2->name);
+            r2->val = (i64)x64_data_ref(&X64, emit_name(r2->name));
         }
         /* extern 声明不许带初始化器；即便带了（GCC 里是定义）也跳过其值，
          * 避免解析器状态错乱。 */
@@ -1742,7 +1742,7 @@ static void gen_one_local(u32 ty, Declarator *d)
             fs->is_func = 1;
             if (top && top->is_func && top->is_static) {
                 fs->is_static = 1;
-                fs->val = (i64)x64_sym(&X64, emit_name(tu_static_name(nm)));
+                fs->val = (i64)x64_sym(&X64, tu_static_name(nm));
                 X64.sym[(u32)fs->val].is_static = 1;
             } else {
                 fs->val = (i64)x64_sym(&X64, emit_name(nm));

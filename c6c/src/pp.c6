@@ -599,7 +599,54 @@ static i64 ev_cond(Ev *e)
     return c;
 }
 
+/* 活跃模块 import 的记账（驱动按真实解析到的 import 闭包补模块实现 TU）。
+ * 只记预处理真正处理到的标记 include —— `#if 0` 里的 import 不会进来，
+ * 不做源码盲扫。路径/名字都只是 arena 指针，不新开大池。 */
+#define PP_IMP_REC_MAX 512
+static const char *PP_IMP_REC_MOD[PP_IMP_REC_MAX];
+static const char *PP_IMP_REC_SRC[PP_IMP_REC_MAX];
+static u32 NPP_IMP_REC;
+
+static void pp_imp_record(const char *dotted, const char *src_path)
+{
+    u32 i = 0;
+
+    if (!dotted || !dotted[0])
+        return;
+    for (i = 0; i < NPP_IMP_REC; i++) {
+        if (PP_IMP_REC_MOD[i] && strcmp(PP_IMP_REC_MOD[i], dotted) == 0
+            && ((!src_path && !PP_IMP_REC_SRC[i])
+                || (src_path && PP_IMP_REC_SRC[i]
+                    && strcmp(PP_IMP_REC_SRC[i], src_path) == 0)))
+            return;
+    }
+    if (NPP_IMP_REC >= PP_IMP_REC_MAX)
+        return;
+    PP_IMP_REC_MOD[NPP_IMP_REC] = arena_strdup(&A_main, dotted);
+    PP_IMP_REC_SRC[NPP_IMP_REC] = src_path
+        ? arena_strdup(&A_main, src_path) : NULL;
+    NPP_IMP_REC++;
+}
+
+static u32 pp_imp_rec_count(void)
+{
+    return NPP_IMP_REC;
+}
+
+static const char *pp_imp_rec_mod(u32 i)
+{
+    return i < NPP_IMP_REC ? PP_IMP_REC_MOD[i] : NULL;
+}
+
+static const char *pp_imp_rec_src(u32 i)
+{
+    return i < NPP_IMP_REC ? PP_IMP_REC_SRC[i] : NULL;
+}
+
 static SrcFile *find_include(const char *name, int quoted, int start, int *dir_index);
+/* iface.c6（排在 pp.c6 之后）按模块名找接口/源；仅前置声明。 */
+static SrcFile *c6_mod_import_file(const char *rel, int *dir_index,
+                                   const char **src_path_out);
 static char *unquote(const Tok *t);
 
 /* __has_include(...)：先展开参数（可能是宏），再按 "..." 或 <...> 求值。
@@ -1074,24 +1121,46 @@ static void do_include(int is_next)
     }
     if (is_next && PP_TOP->is_file)
         start = PP_TOP->dir_index + 1;
-    f = find_include(name, quoted, start, &dir_index);
-    if (!f) {
-        if (C6C_COMPAT_MODE && name) {
-            u32 nl = (u32)strlen(name);
-            if (nl > 3 && strcmp(name + nl - 3, ".c6") == 0) {
-                char mn[160] = {0};
-                u32 k = 0;
-                for (; k + 3 < nl && k + 1 < sizeof(mn); k++)
-                    mn[k] = name[k] == '/' ? '.' : name[k];
-                mn[k] = 0;
-                diag_error(PP_TOP->f, line[0].off,
-                           "cannot find module '%s': expected a file at '%s'",
-                           mn, name);
-                return;
-            }
+    if (name && strncmp(name, C6_IMPORT_PREFIX, strlen(C6_IMPORT_PREFIX)) == 0) {
+        /* 内部 import 标记：找模块接口/源，绝不做普通 find_include 文本内联。 */
+        const char *rel = name + strlen(C6_IMPORT_PREFIX);
+        char dotted[200] = {0};
+        const char *spath = NULL;
+        u32 rl = (u32)strlen(rel);
+        u32 di2 = 0;
+        u32 dk = 0;
+
+        for (di2 = 0; di2 < rl && dk + 1 < sizeof(dotted); di2++)
+            dotted[dk++] = rel[di2] == '/' ? '.' : rel[di2];
+        dotted[dk] = 0;
+        f = c6_mod_import_file(rel, &dir_index, &spath);
+        if (!f) {
+            diag_error(PP_TOP->f, line[0].off,
+                       "cannot find module '%s': expected a file at '%s.c6'",
+                       dotted, rel);
+            return;
         }
-        diag_error(PP_TOP->f, line[0].off, "找不到头文件 '%s'", name);
-        return;
+        pp_imp_record(dotted, spath);
+    } else {
+        f = find_include(name, quoted, start, &dir_index);
+        if (!f) {
+            if (C6C_COMPAT_MODE && name) {
+                u32 nl = (u32)strlen(name);
+                if (nl > 3 && strcmp(name + nl - 3, ".c6") == 0) {
+                    char mn[160] = {0};
+                    u32 k = 0;
+                    for (; k + 3 < nl && k + 1 < sizeof(mn); k++)
+                        mn[k] = name[k] == '/' ? '.' : name[k];
+                    mn[k] = 0;
+                    diag_error(PP_TOP->f, line[0].off,
+                               "cannot find module '%s': expected a file at '%s'",
+                               mn, name);
+                    return;
+                }
+            }
+            diag_error(PP_TOP->f, line[0].off, "找不到头文件 '%s'", name);
+            return;
+        }
     }
     if (f->pragma_once && f->included)
         return;
