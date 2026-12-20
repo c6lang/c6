@@ -2106,6 +2106,63 @@ static int c6c_run_ub(int argc, char **argv)
     return 2;
 }
 
+/* ---- 模块实现自动补 TU 的调度表 ----
+ *
+ * 可执行/-run/-test 下：驱动按**实际解析到**的 import 闭包，把每个被导入、
+ * 又没作为命令行输入出现的模块源作为独立 TU 只编一次（CLI 已列出的不重复
+ * 编；环/重复靠 key 去重 + 接口 guard 挡）。无 import 的单输入仍走原来的
+ * 单 TU 快路径。 */
+#define AUTO_TU_MAX 1024
+static const char *AUTO_TU_PATH[AUTO_TU_MAX];
+static const char *AUTO_TU_KEY[AUTO_TU_MAX];
+static u32 AUTO_TU_N;
+
+static const char *c6c_abs_key(const char *p)
+{
+    char cwd[1024] = {0};
+    char buf[2048] = {0};
+
+    if (!p || !p[0])
+        return path_canon("");
+    if (p[0] == '/' || !getcwd(cwd, sizeof(cwd)))
+        return path_canon(p);
+    snprintf(buf, sizeof(buf), "%s/%s", cwd, p);
+    return path_canon(buf);
+}
+
+/* 登记一个待编源；已在表里（同一绝对路径）返回 0。 */
+static int auto_tu_schedule(const char *path)
+{
+    const char *key = NULL;
+    u32 i = 0;
+
+    if (!path || !path[0])
+        return 0;
+    key = c6c_abs_key(path);
+    for (i = 0; i < AUTO_TU_N; i++)
+        if (AUTO_TU_KEY[i] && strcmp(AUTO_TU_KEY[i], key) == 0)
+            return 0;
+    if (AUTO_TU_N >= AUTO_TU_MAX)
+        return 0;
+    AUTO_TU_PATH[AUTO_TU_N] = arena_strdup(&A_main, path);
+    AUTO_TU_KEY[AUTO_TU_N] = key;
+    AUTO_TU_N++;
+    return 1;
+}
+
+static void auto_tu_scan_imports(void)
+{
+    u32 n = pp_imp_rec_count();
+    u32 i = 0;
+
+    for (i = 0; i < n; i++) {
+        const char *sp = pp_imp_rec_src(i);
+
+        if (sp)
+            (void)auto_tu_schedule(sp);
+    }
+}
+
 /* 库形态（libc6c）不要 main：宿主程序自己有。见 src/c6c-lib.c6。 */
 #ifndef C6C_NO_MAIN
 int main(int argc, char **argv)
@@ -2485,31 +2542,58 @@ int main(int argc, char **argv)
         }
         if (O.test)
             pa_set_test_mode(O.test_filter ? O.test_filter : "");
+        /* 自动补模块实现只对"产出可执行/运行/test"的形态开；-c/-S/-E/
+         * -fsyntax-only/-emit-errbase 只解析/发射请求的源本身（import 只带
+         * 声明）。--emit-c 走独立的 AST 驱动，不在这里。 */
+        int auto_mode = (O.mode == M_EXE || O.mode == M_RUN || tmp_out)
+                        && !(emit_mode() & (EM_C99 | EM_WASM));
+        int single_auto = 0;
+        SrcFile *probe_sf = NULL;
+
+        if (auto_mode && O.nfiles == 1) {
+            probe_sf = src_load(O.files[0]);
+            if (probe_sf && src_has_imports(probe_sf))
+                single_auto = 1;
+        }
         /* 告诉前端"这次编了几个输入文件"：单文件走快路（static 符号不改名），
-         * 多文件才需要按 TU 分家。放在分支之前，两种模式都覆盖到。 */
-        pa_set_nfiles((u32)(O.nfiles > 0 ? O.nfiles : 1));
+         * 多文件才需要按 TU 分家。单输入带 import 走多 TU 自动补实现时也算
+         * 多 TU（root 与模块 TU 的 static 必须分家）。 */
+        pa_set_nfiles((u32)((O.nfiles > 1) ? O.nfiles
+                                        : (single_auto ? 2 : 1)));
         /* 号段收尾（parse.c6 的 pa_finish）里"没有表就补一份空表"只对真的
          * 产出可执行文件的形态开：tcc 的口径是 EXE/DLL/MEMORY，c6c 对应
          * M_EXE / M_RUN / -test（tmp_out）。-c / -S / --emit-c 不建表。 */
         MOD_ERRBASE_CREATE_OK = ((O.mode == M_EXE || O.mode == M_RUN || tmp_out)
                                  && !(emit_mode() & (EM_C99 | EM_LLVM | EM_WASM))) ? 1 : 0;
-        if (O.nfiles > 1) {
+        if (O.nfiles > 1 || single_auto) {
             /* 多 TU：一个源文件 = 一个翻译单元。符号表 / 数据段 / 代码段
              * 整份镜像一份（外部符号按名字互认），文件作用域的 static 按
              * TU 分家（见 parse.c6 的 tu_static_name、sym.c6 的 sym_tu_begin）。
-             * 自带运行时是 TU 0。 */
+             * 自带运行时是 TU 0。带 import 的可执行/run/test 形态再把实际
+             * 解析到的模块源逐个排进同一条 TU 队列（每个只编一次）。 */
             int fi = 0;
 
             rc = pa_begin_multi(out, argv[0],
                                 (O.mode == M_EXE || O.mode == M_RUN || O.mode == M_ASM
                                  || tmp_out) && !O.nostdlib);
             macro_snapshot();          /* 多 TU 基线：每个源文件独立预处理 */
-            for (fi = 0; rc == 0 && fi < O.nfiles; fi++) {
+            AUTO_TU_N = 0;
+            if (auto_mode) {
+                for (fi = 0; fi < O.nfiles; fi++)
+                    (void)auto_tu_schedule(O.files[fi]);
+            } else {
+                for (fi = 0; fi < O.nfiles; fi++)
+                    (void)auto_tu_schedule(O.files[fi]);
+            }
+            for (fi = 0; rc == 0 && fi < (int)AUTO_TU_N; fi++) {
+                const char *fspath = AUTO_TU_PATH[fi];
+
                 pp_reset();
                 macro_restore();       /* 上一个 TU 头里定义的宏不漏进来 */
-                sf = src_load(O.files[fi]);
+                src_reset_included();  /* pragma once / 接口账本按 TU 复位 */
+                sf = src_load(fspath);
                 if (!sf) {
-                    diag_error_plain("打不开源文件 '%s'", O.files[fi]);
+                    diag_error_plain("打不开源文件 '%s'", fspath);
                     rc = 2;
                     break;
                 }
@@ -2518,12 +2602,19 @@ int main(int argc, char **argv)
                     rc = 2;
                     break;
                 }
-                push_defines_at(O.fdefs[fi], O.fundefs[fi]);
+                if (fi < O.nfiles)
+                    push_defines_at(O.fdefs[fi], O.fundefs[fi]);
+                else
+                    push_defines();
                 pa_parse_new_tu();
                 if (DG.errors > 200) {
                     diag_error_plain("错误太多，停止（%d）", DG.errors);
                     rc = 1;
                 }
+                /* 解析完这个 TU 后，把刚刚真正活跃解析到的 import 模块源
+                 * 追加进队列；已在表里的（CLI 输入/环/重复/diamond）跳过。 */
+                if (auto_mode && rc == 0)
+                    auto_tu_scan_imports();
             }
             if (rc == 0)
                 rc = pa_finish(out);

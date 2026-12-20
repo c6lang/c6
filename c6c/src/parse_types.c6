@@ -1584,6 +1584,7 @@ static u32 gen_unary(void)
         u32 d = 0;
         u32 ncnt = 0;
         int is_arr = 0;
+        int is_shared = 0;
         Sym *ms = NULL;
 
         pa_advance();
@@ -1594,9 +1595,11 @@ static u32 gen_unary(void)
             pa_error("a closure cannot be created with 'new': use a function "
                      "literal or a function pointer");
         /* `new shared T` 和 `new T` 的区别：前者带原子计数，能进 shared 槽
-         * （tests/errors/gc_borrow.c6 的 test_shared_new_plain）。 */
+         * （tests/errors/gc_borrow.c6 的 test_shared_new_plain）。原子与否是
+         * 对象自己的属性，分配时就交给运行时的 shared 入口定死在对象头里。 */
         E_NEW_SEEN = 1;
-        E_NEW_SHARED = PA_MGD_SHARED ? 1 : 0;
+        is_shared = PA_MGD_SHARED ? 1 : 0;
+        E_NEW_SHARED = is_shared;
         PA_MGD_SHARED = 0;
         while (pa_accept_ch('*'))
             ty = ty_ptr(ty);
@@ -1608,8 +1611,13 @@ static u32 gen_unary(void)
             pa_expect_ch(']');
             is_arr = 1;
         }
-        ms = sym_find(is_arr ? "__c6_gc_new_arr" : "__c6_gc_new",
-                      is_arr ? 15 : 11);
+        if (is_shared)
+            ms = sym_find(is_arr ? "__c6_gc_new_arr_shared"
+                                 : "__c6_gc_new_shared",
+                          is_arr ? 22 : 18);
+        else
+            ms = sym_find(is_arr ? "__c6_gc_new_arr" : "__c6_gc_new",
+                          is_arr ? 15 : 11);
         if (!ms || !ms->is_func) {
             pa_error("`new` 需要运行时提供 __c6_gc_new");
             GEN_TY = ty_ptr(ty);

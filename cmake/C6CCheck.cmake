@@ -330,6 +330,23 @@ c6c_target(c99import ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
   COMMAND ./tests/c99-import.sh
   COMMENT "c6c: c99import（public import 闭包：unknown type name 归零 + 残余 error 集不增不减）")
 
+# import 语义回归（c6c/tests/import-module.sh）：
+#   * import 只带声明（原型/类型/extern；无实现体/test/static/初始化器），重复/
+#     菱形/环只展开一次；`-E`/`-c`/`-fsyntax-only` 一致，缺源英文诊断；
+#   * native 可执行/-test 自动补 import 闭包实现（每模块作为独立 TU 只编一次），
+#     模块 test 恰一次；native -c importer .o 只含自己定义、对导入符号是带前缀
+#     未定义引用，module .o 带前缀导出且不含依赖实现；多 .o 链接无重复定义；
+#     tests/abi/module.c6 + module_plain.c 两种 >-c + cc 链接顺序通过；
+#   * --emit-iface 写纯声明 .c6i，--use-iface 真正从 .c6i 解析；
+#   * C99 --emit-c --single-c 每模块实现一次；逐文件 root .c 只带声明、严格 cc -c；
+#   * synthetic import-heavy fixture 的 Python wait4 ru_maxrss 峰值 RSS（旧实现
+#     340616/59400 KiB，阈值 120000/36864 KiB；缺 python3 时 RSS 两项 SKIP）。
+# 脚本用 mktemp 工作目录，不写 c6c/build/；进 fast / check-all-c6c，CTest 名
+# c6c-importcheck(label c6c)。
+c6c_target(importcheck ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
+  COMMAND ./tests/import-module.sh
+  COMMENT "c6c: importcheck（import 声明-only / 每模块一次 / 带前缀导出 / --use-iface / C99 逐文件声明 / RSS 回归）")
+
 # tests/ 全语料 C99 单文件门禁：tests/*.c6 51、c6ext 3、exit 4、abi 7、c99 6
 # （c99 组含 generic 的 native rc/stdout 逐字节对照）、errors 正常 40 + EXPECT-C99
 # 3 片段 + 普通 EXPECT 未覆写 316 行/315 片段（321 行/40 文件 = 覆写 4 行/3 片段

@@ -71,7 +71,7 @@
 | C61 | `module NAME;` 只能出现在文件的第一个声明之前，一个文件只能有一个 | `'module' must be the first declaration in the file`；`module 'm' already declared in this file` |
 | C62 | 模块里不能定义 `main` | `'main' cannot be declared in a module` |
 | C63 | `import` 打开的文件必须声明同名模块（点号形式按组合后的前缀比较） | `module file declares 'a__b', expected 'a__c'` |
-| C64 | 模块不能直接或间接 import 自己 | `circular import of module 'x'` |
+| C64 | 模块不能直接或间接 import 自己（tcc 形态保留此诊断；c6c 的 import 环改由声明守卫去重、不死循环，各模块实现仍各编一次） | `circular import of module 'x'`（tcc 形态） |
 | C65 | `-emit-header` 只能用于声明了 `module` 的翻译单元；匿名 struct/union 必须已有 typedef 才能写出 | `-emit-header requires a 'module NAME;' declaration`；`cannot write a C header for an anonymous struct type; give it a typedef first` |
 | C66 | 强引用类型图里不能有环（含自环、数组、按值嵌入） | `reference cycle: A -b-> B -a-> A; break it with 'weak' or 'own' (type 'A' at a.c:3)` |
 | C67 | `-b`（边界检查）不能与 `async` 同用；不能把帧交给 body 的目标（c67）编译期拒绝 `async` | `'-b' cannot be combined with 'async'`；`'async' is not supported on this target` |

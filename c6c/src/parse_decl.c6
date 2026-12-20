@@ -146,21 +146,35 @@ typedef struct Declarator {
  * 符号表里永远是短名（std/ 里跨模块引用、方法表、接口表全按短名比），
  * 只有"最终要落到目标文件里的名字"才加 `<模块前缀>`。这样 std/ 不会被前缀
  * 搅坏，两个 TU 编到一起时又不会撞名。非模块文件前缀是空串，等于恒等。 */
-static const char *emit_name(const char *nm)
+static const char *emit_name_at(const char *nm, u32 file_id)
 {
-    const char *pfx = "";
+    const char *pfx = mod_prefix(mod_of_file(file_id));
     u32 pl = 0;
     char *b = NULL;
 
-    if (CUR_FILE)
-        pfx = mod_prefix(mod_of_file((u32)CUR_FILE->id));
     if (!pfx || !pfx[0] || !nm)
         return nm;
     pl = (u32)strlen(pfx);
+    /* 别名/方法真名有时本身就是带前缀的（或由调用方拼好前缀传进来），
+     * 再套一次会变成 `m__m__foo`。 */
+    if (strncmp(nm, pfx, pl) == 0)
+        return nm;
     b = arena_alloc(&A_main, pl + strlen(nm) + 1);
     memcpy(b, pfx, pl);
     strcpy(b + pl, nm);
     return b;
+}
+
+static const char *emit_name(const char *nm)
+{
+    return emit_name_at(nm, SYM_FILE_ID);
+}
+
+/* 声明符里的名字是指向源码 token 的 (ptr,len)，不一定 NUL 结尾；给
+ * emit_name 用之前先补齐副本。 */
+static const char *emit_name_len(const char *nm, u32 nlen)
+{
+    return emit_name(arena_strndup(&A_main, nm, nlen));
 }
 
 /* --emit-iface 的模块 .o 最后要**链接在一起**：C6 的短名别名（`next`、
@@ -251,8 +265,12 @@ static const char *tu_static_name(const char *nm)
  * 的只有带 TU 后缀的那一个名字（它没有弱别名，源码名在镜像里不存在）。 */
 static u32 addr_sym_of(Sym *t)
 {
-    if (t->is_func && !t->is_static)
-        return x64_sym(&X64, t->name);
+    if (t->is_func && !t->is_static) {
+        /* 非 static 按**声明所在文件**的模块前缀落成源码名（方法/模板实例
+         * 的真符号是 `<结构体>_<函数名>`，源码名是同一段代码的别名；非模块
+         * 文件前缀为空，仍是原来的短名）。 */
+        return x64_sym(&X64, emit_name_at(t->name, t->file));
+    }
     return (u32)t->val;
 }
 

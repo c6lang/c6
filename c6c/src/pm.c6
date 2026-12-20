@@ -1724,31 +1724,10 @@ static int pm_mod_cache_restore(int idx)
     return 0;
 }
 
-/* 当前编译器 src.c6 仍把 `import a.b;` 改写成 `#include "a/b.c6"`：
- * `--use-iface` 只用来给模块 .o 注入 rt 声明，并不改变 import 的查找后缀。
- * 于是 -I PM_IFACEDIR 里只有 .c6i 时，消费者依旧文本展开整份依赖源码：
- * 既把依赖的 test 块一起编进自己 .o（重复符号），又退化成每 TU 全树重编。
- * 把生成的声明接口在同目录再落一份同名 .c6（内容一字不改），由于
- * `-I PM_IFACEDIR` 排在项目 -I 之前，import 就会命中接口而不是源码。
- * 缓存/编译成功后各调一次，依赖先于消费者产出接口，并发下也成立。 */
-static void pm_mod_iface_shadow(int idx)
-{
-    const char *iface = PM_MODS.m[idx].iface;
-    char dst[PM_PATH] = {0};
-    size_t n = strlen(iface);
-
-    if (n < 5 || n >= sizeof(dst))
-        return;
-    memcpy(dst, iface, n - 4);
-    memcpy(dst + n - 4, ".c6", 4);
-    pm_copy_file(iface, dst);
-}
-
-/* pp.c6 的 quoted #include 先找当前文件所在目录：直接编 src/lc/cfg.c6 时，
- * `import lc.app;` 改写出的 "lc/app.c6" 会先命中 src/lc/app.c6 真源码，
- * -I 里的接口影子根本轮不到。把主源临时拷到接口目录（文件名带下标，
- * 不与任何 import 路径相撞）再编，相对路径就先命中同名的接口影子；
- * 项目自己的 "lc/str.h" 等头文件仍由后面的 -I src 解析。 */
+/* pp.c6 的 quoted 搜索先找当前文件所在目录；主源临时拷到接口目录（文件名
+ * 带下标，不与任何 import 路径相撞）再编，`import` 的 `--use-iface` 解析就
+ * 会先在接口目录命中生成的 `.c6i`（不再需要旧实现那种把 `.c6i` 影子复制成
+ * 同名 `.c6` 的 hack）。项目自己的 "lc/str.h" 等头文件仍由后面的 -I 解析。 */
 static void pm_mod_stage_path(int idx, char *out, size_t cap)
 {
     snprintf(out, cap, "%s/__pm_%d.c6", PM_IFACEDIR, idx);
@@ -1920,7 +1899,6 @@ static int pm_mod_run(const PmProject *p, const char *self, int release,
             key[idx] = pm_mod_key(p, release, idx);
             if (!force && pm_mod_cache_hit(idx, key[idx])
                 && pm_mod_cache_restore(idx) == 0) {
-                pm_mod_iface_shadow(idx);
                 PM_MODS.m[idx].state = 2;
                 PM_MODS.cached++;
                 finished++;
@@ -1959,7 +1937,6 @@ static int pm_mod_run(const PmProject *p, const char *self, int release,
                 PM_MODS.m[idx].state = (rc == 0) ? 2 : 3;
                 if (rc == 0) {
                     PM_MODS.compiled++;
-                    pm_mod_iface_shadow(idx);
                     pm_mod_cache_store(idx, key[idx]);
                 } else {
                     PM_MODS.failed++;
