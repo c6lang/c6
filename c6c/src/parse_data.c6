@@ -2124,12 +2124,13 @@ static void pa_parse_tu(void)
          * 的清零）的残留会污染下一条，使 rb_next 这类非 inline 全局函数被误
          * 本地化成 STB_LOCAL，链接期 undefined。 */
         PA_INLINE_SEEN = 0;
-        /* 同理：`async T f(...);` 是接口（.c6i）里很常见的**纯声明**，走不到
-         * pa_func_def 里那句清零，残留会让下一条带 inline 的声明（系统头里的
-         * `static __inline ...`）报 "'async' 不能和 'inline' 一起用"。
-         * 只在模块/接口路径上清：默认单 TU 的字节行为必须与 HEAD 一致。 */
-        if (C6_IFACE_MODULE_OBJ)
-            PA_ASYNC = 0;
+        /* async 修饰符只属于它所在的那条声明。`async T f(...);` 这种**纯声明**
+         * （接口 .c6i、跨 TU 前置声明都常见）走不到 pa_func_def 里那句清零，
+         * 残留会污染下一条：普通方法触发 "'async' functions cannot be methods"，
+         * 下一条带 inline 的声明报 "'async' 不能和 'inline' 一起用"。
+         * 不能只在模块/接口路径上清（那只遮住了 .c6i 那一种形态）：
+         * 每条顶层声明开始处都无条件清，和 PA_INLINE_SEEN 同一个口径。 */
+        PA_ASYNC = 0;
         /* 段属性只属于它所在的那条声明。以前只在 gen_one_global_inner 里
          * 取走清零，可一条声明完全可能走别的路径（纯声明 / typedef / 函数
          * 定义的早退），残留就漏给下一条：dmi_scan.c 里 `__ADDRESSABLE`、
@@ -2202,10 +2203,18 @@ static void pa_async_proto_fix(Sym *fn, Declarator *d)
     u32 pi = 0;
     u32 nmgd = 0;
 
-    if (!fn || !fn->is_func || !ty_is_func(fn->type))
+    /* 不论走哪条出口，这条声明的 async 事实都在这里消费完：不能把
+     * PA_ASYNC 留给下一条顶层声明。下面两处早退以前直接 return，纯声明
+     * 之后紧跟普通方法就会被误判成 async 方法。 */
+    if (!fn || !fn->is_func || !ty_is_func(fn->type)) {
+        PA_ASYNC = 0;
         return;
-    if (ty_is_task_ptr(ty_func_ret(fn->type)))
-        return;             /* 先声明后定义：定义那次已经转过了 */
+    }
+    if (ty_is_task_ptr(ty_func_ret(fn->type))) {
+        /* 先声明后定义：定义那次已经转过了 */
+        PA_ASYNC = 0;
+        return;
+    }
     /* 托管形参个数按声明符上的 `@T` 标记数（和定义处同一口径），任务结构的
      * m[]/val 偏移两边必须一致（跨 TU 的 val_off 是调用方直接用的）。 */
     if (d) {

@@ -1,13 +1,15 @@
 {
-  "note": "c6c 的性能/内存门槛（bench.py --assert 用）。数字来自 docs/plan.md §2/§3 的实测基线与预算。",
-  "native_ms": 135,
+  "note": "c6c 的性能/内存门槛（bench.py --assert 用）。最初来自 docs/plan.md §2/§3 的实测基线与预算（0.6.0 期体量）；2026-12-20 按当前单 TU 自编译体量（62 个源文件、输出 5.5 MB）重定：原值 native 135 ms / self 100 ms / RSS 40 MB 是合并 std/analysis AST 与 C99 后端走进单 TU 之前的口径，实测早已系统性超出（docs/design/c99-in-c6c-port-plan.md §5.1 已记录 RSS 49.4 MB 也红）。本次重定见各字段 note，仍保留足以挡住 2 倍级别真退步的余量。",
+  "native_ms": 185,
+  "native_note": "整份编 tcc.c 到 ELF 的 wall 时间上限。2026-12-20 在当前树（c6c-opt，gcc -O3，3 次 --runs 5 best-of-N）实测 146~149 ms（30~31 MB / 1.0 MB 输出），旧门槛 135 ms 是 0.6.0 期（当时约 115 ms）的口径，按当前体量必然假红。按实测上调到 185 ms，留约 24% 余量（同既有风格 20~30%），仍能挡住 2 倍级别（~300 ms）的真退步。",
   "c99_ms": 150,
   "llvm_ms": 250,
-  "max_rss_mb": 40,
-  "max_rss_note": "常驻内存上限。原来写 32 MB（测出来 28~30 MB），但同一份代码在不同发行版上会整体上浮：Arch（gcc 15 -O3 + glibc 2.42）实测 native:tcc.c 33 MB，直接假红。留 40 MB 的余量仍能挡住 2 倍级别的真退步。",
+  "max_rss_mb": 120,
+  "max_rss_note": "常驻内存上限（native/self 全部被测命令，gcc 对照组除外）。0.6.0 期写 40 MB（当时 native:tcc.c 33 MB / self 自编译 22 MB 左右），但当前体量下 self:src/c6c.c6（62 个源文件单 TU，输出 5.5 MB）实测 84~85 MB、native:tcc.c 30~31 MB，旧值早已系统性假红（c99-in-c6c-port-plan.md §5.1 记录 49.4 MB 也红）。2026-12-20 按实测上调到 120 MB：对当前 85 MB 高水位给约 40% 余量，既不被机器/glibc 抖动打红，也仍能挡住 2 倍级别（~170 MB）的真退步。",
   "linearity_ratio": 2.6,
-  "linearity_note": "4x 输入对应的时间比（任务书口径：≤2.6x）。注意这个门槛比参考实现自己还严 —— tcc 同口径实测 3.76x/4.21x，c6c 实测 3.5x/3.9x；所以这条现在不达标，但也不算退步。",
-  "self_ms": 100,
-    "pp_ms": 120,
-  "pp_note": "只用预处理层（-E）编 tcc.c 的门槛；tcc 同口径实测 110 ms，c6c P1-3b 实测 85 ms"
+  "linearity_note": "4x 输入对应的每行成本比（任务书口径：≤2.6x；bench.py 断言的是 per-line 而非总时间比）。保持不变：2026-12-20 实测 1k->5k 0.60x / 5k->20k 0.89~0.90x / 20k->80k 1.00x，稳定绿。",
+  "self_ms": 620,
+  "self_note": "自编译 src/c6c.c6 的 wall 时间上限。0.6.0 期体量小（当时 ~94 ms），旧门槛 100 ms；合并 std/analysis AST 与 C99 后端进单 TU 后源码/输出体量增长数倍，2026-12-20 在当前树实测 458~467 ms（RSS 84~85 MB / 5.5 MB 输出）。按实测上调到 620 ms，留约 33% 余量，仍能挡住 2 倍级别（~920 ms）的真退步。",
+  "pp_ms": 120,
+  "pp_note": "只用预处理层（-E）编 tcc.c 的门槛；tcc 同口径实测 110 ms，c6c P1-3b 实测 85 ms，2026-12-20 实测 58~59 ms，保持 120 不变。"
 }

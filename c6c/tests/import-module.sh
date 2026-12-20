@@ -933,6 +933,81 @@ else
     bad "--use-iface 消费者" "rc=$ui_rc：$(head -6 "$W/useif.log" | tr '\n' ' ')"
 fi
 
+# --- 1i) async 纯声明（导入接口 / 跨 TU 重声明）不污染下一条普通方法 ---
+# `async T f(...);` 这样的纯声明走不到 pa_func_def 的清零；以前
+# PA_ASYNC 只在模块/接口路径清，root 里 import 带来的 async 声明 + 显式
+# 重声明之后紧跟普通方法会被误判成 async 方法。这里 root 同时覆盖
+# "import 接口带的 async 声明"与"显式重复声明"两种形态。
+AFIX="$W/asyncfix"
+mkdir -p "$AFIX/m"
+cat > "$AFIX/m/amod.c6" <<'EOF'
+module m.amod;
+
+struct ABox { int x; };
+
+async int aplus(int x)
+{
+    return x + 1;
+}
+EOF
+cat > "$AFIX/root.c6" <<'EOF'
+import m.amod;
+
+async int aplus(int x);
+
+struct BBox { int y; };
+
+int bump(struct BBox *b)
+{
+    return b->y + 1;
+}
+
+int main(void)
+{
+    struct BBox b = { 41 };
+
+    if (bump(&b) != 42)
+        return 1;
+    return 0;
+}
+EOF
+run_lim_comb "$W/async_ok.log" "$C6C" -I "$AFIX" -o "$W/async_ok.bin" "$AFIX/root.c6"
+ao_rc=$?
+if [ "$ao_rc" = 0 ] && [ -x "$W/async_ok.bin" ]; then
+    ok "async 声明（import / 重复声明）后的普通方法编译链接通过"
+    run_lim_comb "$W/async_ok.run" "$W/async_ok.bin"
+    if [ $? = 0 ]; then
+        ok "async 声明后的普通方法运行 rc=0"
+    else
+        bad "async 声明后的普通方法运行" "$(head -3 "$W/async_ok.run" | tr '\n' ' ')"
+    fi
+else
+    bad "async 声明后的普通方法" "rc=$ao_rc：$(head -5 "$W/async_ok.log" | tr '\n' ' ')"
+fi
+
+# 负例：真正的 async 方法仍必须报 'async' functions cannot be methods。
+cat > "$AFIX/bad_async_method.c6" <<'EOF'
+struct AC { int x; };
+
+async int ac_bad(struct AC *c)
+{
+    return c->x;
+}
+
+int main(void)
+{
+    return 0;
+}
+EOF
+run_lim_sep "$W/async_bad.out" "$W/async_bad.err" \
+    "$C6C" -fsyntax-only "$AFIX/bad_async_method.c6"
+ab_rc=$?
+if [ "$ab_rc" != 0 ] && grep -qF "'async' functions cannot be methods" "$W/async_bad.err"; then
+    ok "真正的 async 方法仍报 'async' functions cannot be methods"
+else
+    bad "async 方法负例" "rc=$ab_rc：$(head -3 "$W/async_bad.err" "$W/async_bad.out" 2>/dev/null | tr '\n' ' ')"
+fi
+
 # ===========================================================================
 # 2) C99 --emit-c：单文件一次发射 + 严格 cc 运行；逐文件只带声明
 # ===========================================================================
