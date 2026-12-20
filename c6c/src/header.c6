@@ -1274,9 +1274,9 @@ static int hdr_x64_has_data(const char *nm)
 }
 
 /* 普通函数一旦"首形参是指针"就会进方法表：真名落成 `<模块>__<类型>_<名>`，
- * 源码短名是同一段代码的别名（默认 -c 下叫 `sum`，--emit-iface 的模块 .o
- * 里叫 `<模块>__sum`）。头里要挑**纯 C TU 能用的那个**：在同一个代码偏移
- * 上找以 `_<源码名>` 结尾、或者正好等于源码名的已定义函数符号，取最短的。 */
+ * 源码短名是同一段代码的别名（模块文件里叫 `<模块>__sum`，非模块 TU 是
+ * `sum`）。模块文件的 .o 按方法真名导出、importer 也按真名引用，所以模块
+ * 文件直接把真名写进头；非模块 TU 才需要挑纯 C TU 能用的最短别名。 */
 static const char *hdr_short_alias(Sym *s, const char *xn)
 {
     const char *best = NULL;
@@ -1309,37 +1309,15 @@ static const char *hdr_short_alias(Sym *s, const char *xn)
     return best;
 }
 
-/* 头文件写的是**实际 .o 符号名**（docs/manual/modules.md：默认 -c 下是
- * `Point` / `add` 这类短名，`--emit-iface` 的模块 .o 下是带前缀的名字）。
- * 既有门禁 c6c/tests/emit-header.sh 的 C 侧夹具按短名调用默认 `-c` 模块
- * 目标文件，所以默认 `-c` 下仍按历史口径剥掉模块前缀；`--emit-iface`
- * 的模块 .o 不剥（头里写带前缀名，纯 C 侧按它链接）。 */
-static const char *hdr_strip_mod_pfx(const char *nm)
-{
-    if (C6_IFACE_MODULE_OBJ)
-        return nm;
-    {
-        const char *pfx = mod_prefix(HDR_MOD1);
-        u32 pl = 0;
-
-        if (!nm || !pfx || !pfx[0])
-            return nm;
-        pl = (u32)strlen(pfx);
-        if (strncmp(nm, pfx, pl) == 0)
-            return nm + pl;
-    }
-    return nm;
-}
-
 static const char *hdr_sym_emit_name(Sym *s)
 {
     const char *xn = NULL;
-    const char *al = NULL;
+    const char *pfx = mod_prefix(HDR_MOD1);
 
     /* TLS 引用的 X64 符号是 `__c6_tlsoff.t` 这种编译器内部名（里面装的是
      * 偏移量的那格数据），C 侧要的是对象自己的名字。 */
     if (s->is_tls)
-        return hdr_strip_mod_pfx(s->name);
+        return emit_name_at(s->name, s->file);
     if (s->val > 0 && (u32)s->val < X64.nsym) {
         const char *n = X64.sym[(u32)s->val].name;
 
@@ -1347,19 +1325,25 @@ static const char *hdr_sym_emit_name(Sym *s)
             xn = n;
     }
     if (s->is_func) {
-        al = hdr_short_alias(s, xn);
-        if (al)
-            return hdr_strip_mod_pfx(al);
-    } else if (hdr_x64_has_data(s->name)) {
-        return hdr_strip_mod_pfx(s->name);
+        /* 头按**实际 .o 符号名**写（docs/manual/modules.md、docs/reference/cli.md）：
+         * 模块文件（含默认 -c 与 --emit-iface）的 .o 导出带模块前缀的函数/
+         * 方法真名，头里照写前缀名；只有非模块 TU 才挑短名别名。 */
+        if (pfx && pfx[0])
+            return xn ? xn : emit_name_at(s->name, s->file);
+        {
+            const char *al = hdr_short_alias(s, xn);
+
+            if (al)
+                return al;
+        }
     } else if (hdr_x64_has_data(emit_name_at(s->name, s->file))) {
-        return hdr_strip_mod_pfx(emit_name_at(s->name, s->file));
+        return emit_name_at(s->name, s->file);
+    } else if (hdr_x64_has_data(s->name)) {
+        return s->name;
     }
-    /* `__asm__("别的名字")` / alias 属性：短名在 .o 里不存在，只能用长名。
-     * 模块导出符号在 .o 里带模块前缀；-emit-header 的 C 头历来按不带前缀的
-     * C 名字导出（现有门禁 header_mod.c6 的 `int add`/`extern int g` 口径），
-     * 所以这里把模块前缀剥掉。 */
-    return hdr_strip_mod_pfx(xn ? xn : s->name);
+    /* `__asm__("别的名字")` / alias 属性：短名在 .o 里不存在，只能用长名；
+     * 模块导出符号在 .o 里带模块前缀，头里也写实际带前缀的名字。 */
+    return xn ? xn : emit_name_at(s->name, s->file);
 }
 
 static int hdr_sym_ok(Sym *s, u32 file_id, int kind)

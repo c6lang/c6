@@ -4,8 +4,9 @@
 # 口径：
 #   * 只导出**主模块文件**里的非 static 文件作用域声明；`#include` 进来的
 #     头、import 进来的模块都不算；
-#   * struct/union 先前置声明再按依赖顺序出定义；切片/元组生成
-#     `<module>__slice_N` / `<module>__tuple_N` 的 typedef；
+#   * 头按实际 `.o` 符号名写：模块文件（含默认 -c）的函数/全局/方法是带模块
+#     前缀的名字（`header_mod__add` / `linkmod__P_sum`），类型 tag/typedef 仍
+#     是短名；切片/元组生成 `<module>__slice_N` / `<module>__tuple_N` typedef；
 #   * 匿名聚合没有 typedef、`T!error`、native 后端的按值聚合 ABI、以及
 #     packed/aligned 布局都明确报错，不写一个能编过但 ABI 错的头；
 #   * 头必须能过 `cc -std=c99 -Wall -Wextra -Werror`，且 C 侧能按原型调用。
@@ -44,9 +45,9 @@ rc=$?
 if [ "$rc" = 0 ] && [ -s "$WORK/hdr.h" ] && [ -s "$WORK/hdr.o" ] \
     && grep -q 'struct Point {' "$WORK/hdr.h" \
     && grep -q 'typedef struct Point Point;' "$WORK/hdr.h" \
-    && grep -q 'int add(int, int);' "$WORK/hdr.h" \
-    && grep -q 'struct Point \*make(void);' "$WORK/hdr.h" \
-    && grep -q 'extern int g;' "$WORK/hdr.h" \
+    && grep -q 'int header_mod__add(int, int);' "$WORK/hdr.h" \
+    && grep -q 'struct Point \*header_mod__make(void);' "$WORK/hdr.h" \
+    && grep -q 'extern int header_mod__g;' "$WORK/hdr.h" \
     && grep -q '#ifndef C6_HEADER_MOD_H' "$WORK/hdr.h"; then
     ok "基本导出（struct/typedef/全局量/函数原型/枚举别名）"
 else
@@ -65,7 +66,7 @@ cat > "$WORK/use.c" <<'EOF'
 int main(void)
 {
     struct Point p = {1, 2};
-    return add(p.x, p.y) - 3;
+    return header_mod__add(p.x, p.y) - 3;
 }
 EOF
 if "$CC" -std=c99 -Wall -Wextra -Werror -I"$WORK" -c \
@@ -212,7 +213,7 @@ int own_fn(void);
 EOF
 "$C6C" -c -emit-header="$WORK/main.h" -o "$WORK/main.o" \
     "$WORK/main_mod.c6" >/dev/null 2>"$WORK/o.err"
-if [ "$?" = 0 ] && grep -q 'own_fn' "$WORK/main.h" \
+if [ "$?" = 0 ] && grep -q 'main_mod__own_fn' "$WORK/main.h" \
     && ! grep -q 'dep_fn' "$WORK/main.h"; then
     ok "#include 进来的声明不导出"
 else
@@ -325,18 +326,18 @@ cat > "$WORK/linkuse.c" <<'EOF'
 int main(void)
 {
     struct P p = {3, 4};
-    if (add(2, 3) != 5 || sum(&p) != 7 || g != 7) return 1;
-    swap(&p);
-    bump();
-    return (p.x == 4 && p.y == 3 && g == 8) ? 0 : 2;
+    if (linkmod__add(2, 3) != 5 || linkmod__P_sum(&p) != 7 || linkmod__g != 7) return 1;
+    linkmod__P_swap(&p);
+    linkmod__bump();
+    return (p.x == 4 && p.y == 3 && linkmod__g == 8) ? 0 : 2;
 }
 EOF
 "$C6C" -c -emit-header="$WORK/linkmod.h" -o "$WORK/linkmod.o" \
     "$WORK/linkmod.c6" >/dev/null 2>"$WORK/o.err"
 rc=$?
 if [ "$rc" = 0 ] \
-    && grep -q '^int add(int, int);' "$WORK/linkmod.h" \
-    && grep -q '^int sum(struct P \*);' "$WORK/linkmod.h" \
+    && grep -q '^int linkmod__add(int, int);' "$WORK/linkmod.h" \
+    && grep -q '^int linkmod__P_sum(struct P \*);' "$WORK/linkmod.h" \
     && "$CC" -std=c99 -Wall -Wextra -Werror -I"$WORK" \
         -o "$WORK/linkuse" "$WORK/linkuse.c" "$WORK/linkmod.o" \
         >"$WORK/cc.err" 2>&1 \
