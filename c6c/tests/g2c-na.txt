@@ -1,0 +1,16 @@
+#
+#
+#
+
+34_array_assignment	上游 tests2/Makefile 无条件 `SKIP = 34_array_assignment.test # array assignment is not in C standard`；`b = a` 对数组整体赋值，c6c 编出的 tcc、参考 tcc 与 gcc 都拒绝（`lvalue expected` / `assignment to expression with array type`）
+99_fastcall	上游 `ifeq (,$(filter i386,$(ARCH))) SKIP += 98_al_ax_extend.test 99_fastcall.test`；i386 fastcall 调用约定与 32 位 `pushl`，x86-64 上参考 tcc 也报 `bad operand with opcode 'pushl'`
+138_arm64_encoding	上游 `ifneq (-$(ARCH)-,-arm64-) SKIP += 138_arm64_encoding.test`；aarch64 汇编编码验证，x86-64 上参考 tcc 也报 `unknown opcode 'mrs'`
+139_arm64_errors	上游 `ifneq (-$(ARCH)-,-arm64-) SKIP += 139_arm64_errors.test`，且上游 `FLAGS += -dt`；aarch64 内联汇编错误用例，x86-64 上参考 tcc 也报 `unknown opcode 'mrs'`
+140_arm64_extasm	上游 `ifneq (-$(ARCH)-,-arm64-) SKIP += 140_arm64_extasm.test`；aarch64 扩展内联汇编，x86-64 上参考 tcc 也报 `bad operand with opcode 'mov'`
+141_riscv_asm	上游 `ifneq (-$(ARCH)-,-riscv64-) SKIP += 141_riscv_asm.test # riscv64 asm`；x86-64 上该用例只输出 `SKIP`，与 expect 的 riscv64 汇编输出不符
+145_winarm64_interlocked	上游 `ifneq (-$(ARCH)-$(CONFIG_WIN32)-,-arm64-yes-) SKIP += 145_winarm64_interlocked.test`；要 windows.h + win-arm64 内建函数，参考 tcc 也报 `include file 'windows.h' not found`
+112_backtrace	上游 `FLAGS += -dt -b` + FILTER 地址归一，靠 `-dt -run` 逐个 `#if defined test_backtrace_1/bcheck_*` 片段重跑；c6c 编出的 tcc 的 `-run`（TCC_OUTPUT_MEMORY）加载 libc 依赖 `dlopen`，而 `c6c/lib/rt.c6` 的 `dlopen` 桩固定返回 NULL（`dynamic loading is not available`），`-dt -run` 不可用；不带 `-dt` 时没有 `main`
+125_atomic_misc	上游 `FLAGS += -dt`，靠 `-dt -run` 逐个 `#if defined test_atomic_*` 片段跑并捕获诊断；c6c 编出的 tcc 的 `-run` 加载 libc 依赖 `dlopen`，`c6c/lib/rt.c6` 的 `dlopen` 桩返回 NULL，`-dt -run` 不可用；不带 `-dt` 时所有片段被 `#if` 排除、没有 `main`
+128_run_atexit	上游 `FLAGS += -dt`（逐 `test_128_return` / `test_128_exit` 片段重跑并输出 `[returns N]`）；c6c 编出的 tcc 的 `-run` 加载 libc 依赖 `dlopen`，`c6c/lib/rt.c6` 的 `dlopen` 桩返回 NULL，`-dt -run` 不可用；不带 `-dt` 没有 `main`
+60_errors_and_warnings	上游 `FLAGS += -dt`，逐个 `#if defined test_*` 片段编译并核对诊断（上游 `-dt` 在片段出错后继续下一段）；c6c 编出的 tcc 的 `-run` 加载 libc 依赖 `dlopen`，`c6c/lib/rt.c6` 的 `dlopen` 桩返回 NULL，且无 libc 下首段出错即停，`-dt -run` 在本机不可用；不带 `-dt` 没有 `main`
+96_nodata_wanted	上游 `FLAGS += -dt`（逐 `test_static_data_error` / `test_data_suppression_*` 等片段重跑）；c6c 编出的 tcc 的 `-run` 加载 libc 依赖 `dlopen`，`c6c/lib/rt.c6` 的 `dlopen` 桩返回 NULL，`-dt -run` 不可用；不带 `-dt` 没有 `main`
