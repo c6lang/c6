@@ -212,8 +212,11 @@ if [ ! -f "$K/vmlinux" ]; then
         exit 1
     fi
     if ! ( cd "$K" && kbuild_make -j"$(nproc 2>/dev/null || echo 4)" vmlinux > "$BACKUP/baseline.log" 2>&1 ); then
-        echo "基线 vmlinux 构建失败（host 工具链齐全，按真实失败处理），日志尾部："
-        tail -20 "$BACKUP/baseline.log"
+        echo "基线 vmlinux 构建失败（host 工具链齐全，按真实失败处理）；完整日志 $BACKUP/baseline.log"
+        echo "关键错误行："
+        grep -n -E 'Error|error:|undefined reference|No such file|Killed|fatal:|Not found' "$BACKUP/baseline.log" 2>/dev/null | tail -30 || true
+        echo "日志尾部（最后 20 行）："
+        tail -20 "$BACKUP/baseline.log" || true
         exit 1
     fi
 fi
@@ -416,7 +419,10 @@ echo "== 替换了 $REPLACED 个 TU"
 # 3) 只重链接（不换 config，不触发全量重建）
 echo "== 链接 vmlinux / bzImage"
 if ! kbuild_make -j"$KERNEL_JOBS" vmlinux bzImage > "$BACKUP/link.log" 2>&1; then
-    echo "链接失败，最后 20 行："; tail -20 "$BACKUP/link.log"
+    echo "链接失败；完整日志 $BACKUP/link.log"
+    echo "关键错误行："
+    grep -n -E 'Error|error:|undefined reference|No such file|Killed|fatal:|Not found' "$BACKUP/link.log" 2>/dev/null | tail -30 || true
+    echo "最后 20 行："; tail -20 "$BACKUP/link.log" || true
     exit 1
 fi
 

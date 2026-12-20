@@ -507,7 +507,7 @@ test "Mach-O：32 位、fat 与坏头" {
     if (macho_info("a", 1).valid || macho_info(0, 100).valid)
         return err(20, "空指针/太短不该有效");
     {
-        static char bad[128] = { 0 };
+        static char bad[1024] = { 0 };
 
         mw32(bad, 0x12345678);
         if (macho_info(bad, 64).valid)

@@ -5839,18 +5839,19 @@ static int ps_is_typename(Parser *self)
         int base_known = ps_ast_type_known(self, t);
         int has_ptr = 0;
 
+        if (ps_at(self, "*") || ps_at(self, "@"))
+            has_ptr = 1;             /* 指针/托管指针后缀：未知基类型也按类型名收 */
         if (ps_at(self, "*") || ps_at(self, "@") || ps_at(self, "(")
             || ps_at(self, "[")) {
             AstType *dt = 0;
 
-            has_ptr = 1;
             ps_abstract_decl(self, t, &dt);
             if (dt)
                 t = dt;
         }
         if (ps_at(self, ")")) {
             after = lx_peek(&self->lx, 0);
-            if (base_known) {
+            if (base_known || has_ptr) {
                 ok = 1;
             } else if (after.kind == TK_IDENT || after.kind == TK_NUM
                        || after.kind == TK_CHAR || after.kind == TK_STR
@@ -5864,11 +5865,10 @@ static int ps_is_typename(Parser *self)
                                || after.kw == KW_SPAWN))) {
                 ok = 1;
             }
-            /* 未知基类型 + 后缀（`*`/`(`/`[`）时不能只看 has_ptr 就认成类型：
-             * `(g())` 的 `()` 会被 ps_abstract_decl 吃成函数后缀，随后当前
-             * token 是外层 `)`、后面是 `;`——那不是强转，是括号表达式。仍按
-             * after 是否像表达式开头判（`(u32*)p` 的 after 是 IDENT，照过）。 */
-            (void)has_ptr;
+            /* 未知基类型 + 函数/数组后缀（`()`/`[]`）仍不能只看后缀就认成
+             * 类型：`(g())` 的 `()` 会被 ps_abstract_decl 吃成函数后缀，
+             * 随后当前 token 是外层 `)`、后面是 `;`——那不是强转，是括号
+             * 表达式。指针后缀（`sizeof(CfgBlock *)`）不受此限。 */
         } else if (self->tok.kind == TK_IDENT && base_known) {
             ok = 1;              /* 元组解构 `(int q, int r) = f()` */
         } else if (ps_at(self, ",") && base_known) {
@@ -7767,6 +7767,22 @@ static int ps_is_decl(Parser *self)
         return 1;
     if (ps_gparam_is_type(self, self->tok.text))
         return 1;
+    /* `byte` 是标准别名也是常见局部变量名（`unsigned char byte = …`）：
+     * 只有它后面不是 `=`/运算符、而像声明符（`byte x`/`byte[:]`/`byte *`）
+     * 或它是语句首 token 且后面还有类型/声明符时，才按内置类型名收。
+     * 否则 `unsigned char byte` 之后的 `byte |= 0x80` 会被当成声明。 */
+    if (ty_alias_lookup(self->tok.text, 0, 0, 0)
+        && !str_is(self->tok.text, "byte"))
+        return 1;
+    if (str_is(self->tok.text, "byte")) {
+        n1 = lx_peek(&self->lx, 0);
+        if (!tok_is(&n1, "=") && !tok_is(&n1, "|=") && !tok_is(&n1, "&=")
+            && !tok_is(&n1, "+=") && !tok_is(&n1, "-=") && !tok_is(&n1, "^=")
+            && !tok_is(&n1, "++") && !tok_is(&n1, "--") && !tok_is(&n1, ".")
+            && !tok_is(&n1, "[") && !tok_is(&n1, "(") && !tok_is(&n1, ";")
+            && !tok_is(&n1, ","))
+            return 1;
+    }
     /* 多段限定类型名 `tu.module.Point p`（批次 4 第 3 项） */
     if (ps_qual_decl_ahead(self))
         return 1;

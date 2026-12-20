@@ -4226,7 +4226,7 @@ static AstType *em_subst_type(EmitC *self, AstType *t, AstGenParam *gp,
             ng->next = 0;
             if (!na)
                 na = ng;
-            else
+            else if (ntail)
                 ntail->next = ng;
             ntail = ng;
         }

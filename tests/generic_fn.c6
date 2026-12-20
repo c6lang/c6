@@ -89,7 +89,7 @@ test "一份方法覆盖所有实例" {
         return err(4, "last() 不对");
 }
 test "显式应用和接收者写法是同一个函数" {
-    int d[2] = {7, 8};
+    int d[4] = {7, 8, 0, 0};
     Vect@int v = {d, 2};
     int (*fp)(Vect@int *, int) = vat@int;
     int (*fp2)(Vect@int *, int) = vat@int;
