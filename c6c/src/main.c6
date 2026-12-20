@@ -2111,7 +2111,13 @@ static int c6c_run_ub(int argc, char **argv)
  * 可执行/-run/-test 下：驱动按**实际解析到**的 import 闭包，把每个被导入、
  * 又没作为命令行输入出现的模块源作为独立 TU 只编一次（CLI 已列出的不重复
  * 编；环/重复靠 key 去重 + 接口 guard 挡）。无 import 的单输入仍走原来的
- * 单 TU 快路径。 */
+ * 单 TU 快路径。
+ *
+ * 命令行输入本身**不去重**：`c6c f.c -DDEFS f.c` 是合法调用形状（同一个源
+ * 按位置不同的 -D 编两遍，tcc tests2/146_tls_extern 就是它），O.files 里
+ * 出现几次就排几个 TU，且前 O.nfiles 项必须和 O.files 下标逐一对应，后面
+ * 每个 TU 的 push_defines_at(O.fdefs[fi], O.fundefs[fi]) 才对得上位。
+ * 只有 import 闭包自动补的模块 TU 才按绝对路径去重。 */
 #define AUTO_TU_MAX 1024
 static const char *AUTO_TU_PATH[AUTO_TU_MAX];
 static const char *AUTO_TU_KEY[AUTO_TU_MAX];
@@ -2130,7 +2136,22 @@ static const char *c6c_abs_key(const char *p)
     return path_canon(buf);
 }
 
-/* 登记一个待编源；已在表里（同一绝对路径）返回 0。 */
+/* 登记一条命令行输入：按出现次数逐条入队（重复路径也保留），同时记下它的
+ * 绝对路径 key，供后面的 import 闭包去重判断"命令行已列过"。 */
+static int auto_tu_add_cli(const char *path)
+{
+    if (!path || !path[0])
+        return 0;
+    if (AUTO_TU_N >= AUTO_TU_MAX)
+        return 0;
+    AUTO_TU_PATH[AUTO_TU_N] = arena_strdup(&A_main, path);
+    AUTO_TU_KEY[AUTO_TU_N] = c6c_abs_key(path);
+    AUTO_TU_N++;
+    return 1;
+}
+
+/* 登记一个 import 闭包自动补的待编源；已在表里（同一绝对路径，含命令行
+ * 输入）返回 0。 */
 static int auto_tu_schedule(const char *path)
 {
     const char *key = NULL;
@@ -2578,13 +2599,11 @@ int main(int argc, char **argv)
                                  || tmp_out) && !O.nostdlib);
             macro_snapshot();          /* 多 TU 基线：每个源文件独立预处理 */
             AUTO_TU_N = 0;
-            if (auto_mode) {
-                for (fi = 0; fi < O.nfiles; fi++)
-                    (void)auto_tu_schedule(O.files[fi]);
-            } else {
-                for (fi = 0; fi < O.nfiles; fi++)
-                    (void)auto_tu_schedule(O.files[fi]);
-            }
+            /* 命令行输入按出现顺序逐条入队（重复保留，fi 下标与 O.files /
+             * O.fdefs / O.fundefs 一一对应）；import 闭包补的模块 TU 由
+             * auto_tu_scan_imports 按绝对路径去重追加在后面。 */
+            for (fi = 0; fi < O.nfiles; fi++)
+                (void)auto_tu_add_cli(O.files[fi]);
             for (fi = 0; rc == 0 && fi < (int)AUTO_TU_N; fi++) {
                 const char *fspath = AUTO_TU_PATH[fi];
 
