@@ -795,7 +795,7 @@ stdtest)
   std/net/h3.c6) deps="std/net/quic.c6 std/net/hpack.c6 std/net/qpack.c6" ;;
   std/encoding/aead.c6) deps="std/core/bits.c6 std/encoding/aes.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6" ;;
   std/net/quichp.c6) deps="std/core/bits.c6 std/encoding/aes.c6 std/encoding/chacha20.c6" ;;
-  std/net/quictls.c6) deps="std/core/bits.c6 std/encoding/sha256.c6 std/encoding/hkdf.c6 std/encoding/aes.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/encoding/aead.c6 std/net/tlskdf.c6 std/data/x509.c6 std/encoding/asn1.c6" ;;
+  std/net/quictls.c6) deps="std/core/bits.c6 std/encoding/sha256.c6 std/encoding/hkdf.c6 std/encoding/aes.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/encoding/aead.c6 std/net/tlskdf.c6 std/data/x509.c6 std/encoding/asn1.c6 std/encoding/x509.c6 std/encoding/rsa.c6 std/encoding/ecdsa.c6 std/encoding/sha512.c6" ;;
   std/net/quicrecovery.c6) deps="" ;;
   std/net/quicstream.c6) deps="" ;;
   std/net/h3c.c6) deps="std/net/h3conn.c6 std/net/quicconn.c6 std/net/quicstream.c6 std/net/quic.c6 std/net/h3.c6 std/net/qpack.c6 std/net/hpack.c6 std/net/quicrecovery.c6 std/net/quictls.c6 std/net/quichp.c6 std/encoding/aead.c6 std/encoding/aes.c6 std/encoding/chacha20.c6 std/encoding/poly1305.c6 std/core/bits.c6 std/encoding/sha256.c6 std/encoding/hkdf.c6 std/net/tlskdf.c6 std/text/str.c6 std/data/x509.c6 std/encoding/asn1.c6" ;;

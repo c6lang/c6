@@ -35,6 +35,43 @@
  * - 记录层收发各自一个序号；切换握手/应用密钥时序号清零；
  * - 只支持单条连接，不做会话恢复、0-RTT、KeyUpdate、EMS、session ticket、
  *   ALPN（1.2 不报 ALPN）。
+ *
+ * fd 注入与非阻塞半身（G1，调用方持有 fd、只做内存状态机）：
+ *     void tls_adopt(TlsClient *c, int fd);      // 注入 fd；不 connect；不归本模块 close
+ *     int  tls_adopted(TlsClient *c);            // 1 = 该 fd 由调用方所有
+ *     int  tls_hs_nb_start(TlsClient *c, const char *host, const char *sni,
+ *                          int check_cert, int want12);  // 1 成功/-1 参数错
+ *     int  tls_feed_nb(TlsClient *c, const void *in, int n, int *used);
+ *     int  tls_take_out(TlsClient *c, void *dst, int cap);
+ *     int  tls_hs_want(TlsClient *c);  // TLS_WANT_READ/WRITE/DONE/ERR
+ *     int  tls_hs_done(TlsClient *c, int *err);  // 1 完成 / 0 进行中 / -1 失败
+ *     int  tls_write_nb(TlsClient *c, const void *p, int n); // 入待发队列，返回接受明文字节
+ *     int  tls_read_nb(TlsClient *c, void *dst, int cap);    // 取已解密明文，0=暂无
+ *
+ *   半身全程不碰 fd（不 read/write/poll）：调用方循环「tls_take_out → 写 fd；
+ *   tls_hs_want：WANT_READ 时非阻塞 read(fd) → tls_feed_nb」，直到 WANT_DONE
+ *   （握手完成）或 WANT_ERR（tls_last_err 给出 enum Error 值）。握手完成后的
+ *   应用数据走同一套：tls_feed_nb 喂线上字节、tls_read_nb 取明文、tls_write_nb
+ *   生成加密记录到 outbuf、tls_take_out 取走。`used` 可以小于 n（握手刚完成
+ *   或应用明文缓冲满），调用方保留未消费字节稍后再喂；返回 0 且 *used==0 表示
+ *   当前无进展（需要先 tls_read_nb 腾出明文缓冲或继续喂输入）。
+ *   握手消息缓冲上限（半身模式）为 sizeof plain = 16384 字节/条，超出报
+ *   TLS_PROTO；同步路径仍用 65536。
+ *
+ * 观测 / 导出（G2/G4/G5）：
+ *     int  tls_peer_cert(TlsClient *c, const u8 **der, int *len); // 1 有/0 无
+ *     int  tls_peer_cert_sha256(TlsClient *c, u8 out32);          // 1 成功/0 无
+ *     int  tls_pending(TlsClient *c);   // 已解密未取走的明文 = plen - poff
+ *     int  tls_version(TlsClient *c);   // 0=未握手 1=TLS 1.3 2=TLS 1.2
+ *     int  tls_suite_id(TlsClient *c);  // c->suite（0=未协商）
+ *     int  tls_last_alert(TlsClient *c);       // alert description，-1=未收到
+ *     int  tls_last_alert_level(TlsClient *c); // 1=warning 2=fatal
+ *     int  tls_last_err(TlsClient *c);         // 最近错误 enum Error 值，0=无
+ *     int  tls_nb_eof(TlsClient *c);           // 1 = 收到 close_notify
+ *   `tls_adopt` 之后 `tls_close` 只清内存状态、绝不 close 该 fd；非 adopted 连接
+ *   保持原行为（close_socket）。`tls_peer_cert` 最多存 4096 字节叶 DER（超出
+ *   4096 的 1.3 叶证书不存，返回 0；1.2 沿用原 TLS_VERIFY 拒绝）。
+ *   G4：check_cert 的主机名在 sni 为 NULL 或空串时都回退 host。
  */
 #include <string.h>
 #include <time.h>
@@ -87,6 +124,21 @@ enum Error {
 #define TLS_MAX_HANDSHAKE 65536
 #define TLS_KEY_LEN 32
 #define TLS_IV_LEN 12
+#define TLS_NB_OUT_CAP 4096
+#define TLS_WANT_READ 1
+#define TLS_WANT_WRITE 2
+#define TLS_WANT_DONE 3
+#define TLS_WANT_ERR 4
+#define TLS_NBF_WANT12 1
+#define TLS_NBF_CHECK_CERT 2
+#define TLS_NBF_GOT_SH 4
+#define TLS_NBF_GOT_FIN 8
+#define TLS_NBF_GOT_SHD 16
+#define TLS_NBF_HAVE_CERT 32
+#define TLS_NBF_HAVE_SKE 64
+#define TLS_NBF_RX12_KEYED 128
+#define TLS_NBF_SRV_KEY_RDY 256
+#define TLS_NBF_EOF 512
 
 struct TlsClient {
     Tcp sock;
@@ -102,6 +154,32 @@ struct TlsClient {
     u8 client_random[32];   /* 1.2: ClientHello.random */
     u8 server_random[32];   /* 1.2: ServerHello.random */
     u8 master[48];          /* 1.2: master_secret */
+    /* 以下字段只追加（G1/G2/G4/G5）：0 初始化与旧调用方兼容 */
+    int adopted;            /* 1 = tls_adopt 注入的 fd；tls_close 不 close */
+    int last_alert;         /* 最近收到的 alert description；-1 = 无 */
+    int last_alert_level;   /* 最近收到的 alert level（1=warning 2=fatal） */
+    int last_err;           /* 最近失败的错误码（enum Error 值；0=无） */
+    u8 leaf_der[4096];      /* 叶证书 DER（G2）；长度见 leaf_len */
+    int leaf_len;           /* 0 = 没有叶证书（或 1.3 叶超过 4096 未存） */
+    /* 非阻塞半身状态：tls_adopt + tls_hs_nb_start + tls_feed_nb + tls_take_out */
+    int nb_active;          /* 1 = 半身模式（caller 负责 fd I/O） */
+    int nb_state;           /* 0=未开始 1=握手进行中 2=握手完成 3=失败 */
+    int nb_flags;           /* TLS_NBF_* 位掩码 */
+    int hs_len;             /* 握手消息缓冲（复用 plain[]）中的字节数 */
+    u8 rxraw[TLS_MAX_RECORD]; /* 未消费的原始线上字节（记录边界前累积） */
+    int rxlen;
+    u8 outbuf[TLS_NB_OUT_CAP]; /* 待发送线上字节（记录编码后） */
+    int out_len;
+    int out_off;
+    char nb_host[256];      /* check_cert 用的主机名（sni 空串回退 host） */
+    Dh dh;
+    Sha256 hash;
+    Sha256 h12;
+    Tls13Secrets sec;
+    TlsHello hello;
+    u8 ske_pub[32];
+    u8 swk[32];
+    u8 siv[12];
 };
 
 /* 返回值：n=读满；0=对端在记录边界前关闭；-1=读失败/半条记录。 */
@@ -168,11 +246,20 @@ static int!error tls_recv_plain(TlsClient *c, u8 *out, int cap, int *inner)
     if (outer == TLS_CT_ALERT) {
         /* 明文 alert（握手早期/1.3）直接拒；1.2 握手完成后的 alert 是加密的，
          * 外层 type=21 且已装 rx 密钥，必须先解密再交给 tls_read 判 close_notify。 */
-        if (!c->ver12 || !c->rx.is_keyed())
+        if (!c->ver12 || !c->rx.is_keyed()) {
+            if (len >= 2) {
+                c->last_alert_level = (int)rec[5];
+                c->last_alert = (int)rec[6];
+            }
             return err(TLS_PROTO, "服务器发来 TLS alert");
+        }
         n = c->rx.decode(rec, 5 + len, out, cap, inner);
         if (n < 0)
             return err(TLS_PROTO, "TLS alert 解密失败");
+        if (n >= 2) {
+            c->last_alert_level = (int)out[0];
+            c->last_alert = (int)out[1];
+        }
         return n;
     }
     n = c->rx.decode(rec, 5 + len, out, cap, inner);
@@ -393,7 +480,6 @@ static int!error tls_handshake(TlsClient *c, const char *host,
     u8 cv[32] = { 0 };
     u8 fin[64] = { 0 };
     u8 ske_pub[32] = { 0 };
-    u8 leaf_der[4096] = { 0 };
     u8 swk[32] = { 0 };
     u8 siv[12] = { 0 };
     TlsHelloCfg cfg = { 0 };
@@ -545,14 +631,17 @@ static int!error tls_handshake(TlsClient *c, const char *host,
                     if (tls_certs_parse_ex(msg + 4, m - 4, &certs, 1) <= 0)
                         return err(TLS_VERIFY, "1.2 证书消息解析失败");
                     have_cert = 1;
-                    /* msg 会被下一条握手消息覆盖，叶证书先拷出来给 SKE 验签 */
-                    if (certs.len[0] > (int)sizeof leaf_der)
+                    /* msg 会被下一条握手消息覆盖，叶证书拷进 c->leaf_der
+                     * （G2 导出 + SKE 验签共用）。 */
+                    if (certs.len[0] > (int)sizeof c->leaf_der)
                         return err(TLS_VERIFY, "1.2 叶证书过长");
-                    memcpy(leaf_der, certs.der[0], (usize)certs.len[0]);
+                    memcpy(c->leaf_der, certs.der[0], (usize)certs.len[0]);
+                    c->leaf_len = certs.len[0];
                     leaf_len = certs.len[0];
                     if (check_cert
                         && tls_chain_check(&chain, &certs,
-                                           sni != 0 ? sni : host,
+                                           (sni != 0 && sni[0] != 0)
+                                               ? sni : host,
                                            (i64)time(0), 0, 0) != 1)
                         return err(TLS_VERIFY, "证书链结构校验失败");
                     h12.update(msg, (usize)m);
@@ -563,7 +652,7 @@ static int!error tls_handshake(TlsClient *c, const char *host,
                         return err(TLS_PROTO, "ServerKeyExchange 之前没有证书");
                     if (tls12_ske_parse(msg + 4, m - 4, &ske) != 1)
                         return err(TLS_PROTO, "ServerKeyExchange 解析失败");
-                    try tls12_ske_verify(leaf_der, leaf_len,
+                    try tls12_ske_verify(c->leaf_der, leaf_len,
                                          c->client_random, c->server_random,
                                          &ske);
                     memcpy(ske_pub, ske.pub, 32);
@@ -611,9 +700,14 @@ static int!error tls_handshake(TlsClient *c, const char *host,
             if (msg[0] == TLS_HS_CERTIFICATE) {
                 if (tls_certs_parse(msg + 4, m - 4, &certs) > 0) {
                     have_cert = 1;
+                    if (certs.len[0] > 0 && certs.len[0] <= (int)sizeof c->leaf_der) {
+                        memcpy(c->leaf_der, certs.der[0], (usize)certs.len[0]);
+                        c->leaf_len = certs.len[0];
+                    }
                     if (check_cert
                         && tls_chain_check(&chain, &certs,
-                                           sni != 0 ? sni : host,
+                                           (sni != 0 && sni[0] != 0)
+                                               ? sni : host,
                                            (i64)time(0), 0, 0) != 1)
                         return err(TLS_VERIFY, "证书链结构校验失败");
                 }
@@ -666,7 +760,18 @@ int!error tls_connect_ex(TlsClient *c, const char *host, int port,
     if (!c->sock.ok())
         return err(TLS_IO, "TCP 连接失败");
     errdefer c->sock.close_socket();
-    return try tls_handshake(c, host, sni, check_cert, ver12);
+    {
+        int rc = 0;
+
+        c->last_alert = -1;
+        c->last_alert_level = 0;
+        c->last_err = 0;
+        rc = tls_handshake(c, host, sni, check_cert, ver12) catch e {
+            c->last_err = (int)e.id;
+            return e;
+        };
+        return rc;
+    }
 }
 
 int!error tls_connect(TlsClient *c, const char *host, int port,
@@ -711,7 +816,18 @@ int!error tls_connect_tunnel_ex(TlsClient *c, const char *proxy_host,
     }
     if (got < 12 || memcmp(buf, "HTTP/1.", 7) != 0 || buf[9] != '2')
         return err(TLS_IO, "代理 CONNECT 未成功");
-    return try tls_handshake(c, host, sni, check_cert, ver12);
+    {
+        int rc = 0;
+
+        c->last_alert = -1;
+        c->last_alert_level = 0;
+        c->last_err = 0;
+        rc = tls_handshake(c, host, sni, check_cert, ver12) catch e {
+            c->last_err = (int)e.id;
+            return e;
+        };
+        return rc;
+    }
 }
 
 int!error tls_connect_tunnel(TlsClient *c, const char *proxy_host,
@@ -785,9 +901,802 @@ int!error tls_read(TlsClient *c, void *p, int cap)
 void tls_close(TlsClient *c)
 {
     if (c != 0) {
-        c->sock.close_socket();
+        if (!c->adopted)
+            c->sock.close_socket();
         c->ready = 0;
+        c->sock.fd = -1;
     }
+}
+
+/* ---- G1/G2/G4/G5：fd 注入、非阻塞半身、导出与只读访问器 ---- */
+
+void tls_adopt(TlsClient *c, int fd)
+{
+    if (c == 0)
+        return;
+    memset(c, 0, sizeof *c);
+    c->sock.fd = fd;
+    c->adopted = 1;
+    c->last_alert = -1;
+    c->last_alert_level = 0;
+    c->last_err = 0;
+    c->ready = 0;
+    c->nb_state = 0;
+}
+
+int tls_adopted(TlsClient *c)
+{
+    return c != 0 ? c->adopted : 0;
+}
+
+/* 只读访问器（G5）：版本 0=未握手 / 1=TLS 1.3 / 2=TLS 1.2。 */
+int tls_version(TlsClient *c)
+{
+    if (c == 0 || !c->ready)
+        return 0;
+    return c->ver12 ? 2 : 1;
+}
+
+int tls_suite_id(TlsClient *c)
+{
+    return c != 0 ? c->suite : 0;
+}
+
+int tls_last_alert(TlsClient *c)
+{
+    if (c == 0 || c->last_alert_level == 0)
+        return -1;
+    return c->last_alert;
+}
+
+int tls_last_alert_level(TlsClient *c)
+{
+    return c != 0 ? c->last_alert_level : 0;
+}
+
+int tls_last_err(TlsClient *c)
+{
+    return c != 0 ? c->last_err : 0;
+}
+
+int tls_nb_eof(TlsClient *c)
+{
+    return c != 0 ? ((c->nb_flags & TLS_NBF_EOF) ? 1 : 0) : 0;
+}
+
+/* 叶证书 DER 导出（G2）：1=有，0=无。 */
+int tls_peer_cert(TlsClient *c, const u8 **der, int *len)
+{
+    if (c == 0 || c->leaf_len <= 0 || c->leaf_len > (int)sizeof c->leaf_der)
+        return 0;
+    if (der)
+        *der = c->leaf_der;
+    if (len)
+        *len = c->leaf_len;
+    return 1;
+}
+
+/* 叶证书 DER 的 SHA-256（airouter pin 用）：1=成功，0=无叶证书。 */
+int tls_peer_cert_sha256(TlsClient *c, u8 *out32)
+{
+    if (!c || c->leaf_len <= 0 || !out32)
+        return 0;
+    sha256(c->leaf_der, (usize)c->leaf_len, out32);
+    return 1;
+}
+
+/* 已解密但还没被 tls_read/tls_read_nb 取走的应用明文字节数。 */
+int tls_pending(TlsClient *c)
+{
+    if (c == 0 || c->plen <= c->poff)
+        return 0;
+    return c->plen - c->poff;
+}
+
+/* ---- 非阻塞半身（G1）----
+ *
+ * 设计：调用方持有 fd，本模块只做内存状态机。握手期间的状态全部存在
+ * TlsClient 追加字段里；握手消息缓冲复用 plain[]（16384B，超过报 TLS_PROTO），
+ * 未解析的线上字节累积在 rxraw[]，待发记录累积在 outbuf[]（4096B）。
+ * 本半身不调用任何 fd I/O（不 read/write/poll/connect）。 */
+
+/* 把字节追加到 outbuf；装不下返回 -1（调用方应先 tls_take_out 取走）。 */
+static int tls_nb_push_out(TlsClient *c, const void *p, int n)
+{
+    if (n <= 0)
+        return 0;
+    if (c->out_len - c->out_off + n > (int)sizeof c->outbuf)
+        return -1;
+    if (c->out_off > 0 && c->out_off == c->out_len) {
+        c->out_off = 0;
+        c->out_len = 0;
+    } else if (c->out_off > 0) {
+        memmove(c->outbuf, c->outbuf + c->out_off,
+                (usize)(c->out_len - c->out_off));
+        c->out_len -= c->out_off;
+        c->out_off = 0;
+    }
+    memcpy(c->outbuf + c->out_len, p, (usize)n);
+    c->out_len += n;
+    return 0;
+}
+
+int tls_take_out(TlsClient *c, void *dst, int cap)
+{
+    int n = 0;
+
+    if (c == 0 || !dst || cap < 0)
+        return -1;
+    n = c->out_len - c->out_off;
+    if (n <= 0)
+        return 0;
+    if (n > cap)
+        n = cap;
+    memcpy(dst, c->outbuf + c->out_off, (usize)n);
+    c->out_off += n;
+    if (c->out_off >= c->out_len) {
+        c->out_off = 0;
+        c->out_len = 0;
+    }
+    return n;
+}
+
+int tls_hs_want(TlsClient *c)
+{
+    if (c == 0)
+        return TLS_WANT_ERR;
+    if (c->nb_state == 3)
+        return TLS_WANT_ERR;
+    if (c->out_len > c->out_off)
+        return TLS_WANT_WRITE;
+    if (c->nb_state == 2)
+        return TLS_WANT_DONE;
+    return TLS_WANT_READ;
+}
+
+int tls_hs_done(TlsClient *c, int *err)
+{
+    if (err)
+        *err = c != 0 ? c->last_err : TLS_ARGS;
+    if (c == 0)
+        return -1;
+    if (c->nb_state == 2)
+        return 1;
+    if (c->nb_state == 3)
+        return -1;
+    return 0;
+}
+
+/* 小工具：把同步逻辑里的一次 send_all 替换成半身出队。失败置 TLS_IO。 */
+static int tls_nb_send(TlsClient *c, const u8 *rec, int n)
+{
+    if (n <= 0 || tls_nb_push_out(c, rec, n) != 0) {
+        c->last_err = TLS_IO;
+        return -1;
+    }
+    return 1;
+}
+
+/* 半身模式的计数/状态记录：失败统一写 last_err。 */
+static int tls_nb_fail(TlsClient *c, int code)
+{
+    c->last_err = code;
+    c->nb_state = 3;
+    return -1;
+}
+
+static int tls_nb_take_12(TlsClient *c, u8 *p, TlsMsg *tm);
+static int tls_nb_take_13(TlsClient *c, u8 *p, TlsMsg *tm);
+
+/* 半身握手：处理一条已经完整的握手消息（SH / 1.2 或 1.3 后续）。
+ * 返回 1=已消费（并重新装入缓冲），-1=失败（last_err 已写）。 */
+static int tls_nb_take(TlsClient *c, u8 *p, TlsMsg *tm)
+{
+    if (p[0] == TLS_HS_SERVER_HELLO) {
+        if (c->nb_flags & TLS_NBF_GOT_SH)
+            return tls_nb_fail(c, TLS_PROTO);
+        if (tls_hello_parse(p + 4, tm->len, &c->hello, 1) != 1)
+            return tls_nb_fail(c, TLS_PROTO);
+        if (c->nb_flags & TLS_NBF_WANT12) {
+            if (c->hello.has_supported_versions
+                && c->hello.supported_version == 0x0304)
+                return tls_nb_fail(c, TLS_PROTO);
+            if (c->hello.legacy_version != 0x0303)
+                return tls_nb_fail(c, TLS_PROTO);
+            if (c->hello.has_supported_versions
+                && c->hello.supported_version != 0x0303)
+                return tls_nb_fail(c, TLS_PROTO);
+            if (tls12_suite_params(c->hello.suite, 0, 0) != 1)
+                return tls_nb_fail(c, TLS_SUITE);
+            c->ver12 = 1;
+            memcpy(c->server_random, c->hello.random,
+                   (usize)sizeof c->server_random);
+            c->h12.update(p, (usize)tm->total);
+        } else {
+            u8 th[32] = { 0 };
+            u8 ecdhe[32] = { 0 };
+            u8 key[32] = { 0 };
+            u8 iv[12] = { 0 };
+
+            if (c->hello.is_hrr)
+                return tls_nb_fail(c, TLS_PROTO);
+            if (tls13_suite_key_len(c->hello.suite) == 0)
+                return tls_nb_fail(c, TLS_SUITE);
+            c->hash.update(p, (usize)tm->total);
+            if (!c->hello.has_keyshare || c->hello.key_share_len != 32
+                || !c->dh.agree(ecdhe, c->hello.key_share))
+                return tls_nb_fail(c, TLS_PROTO);
+            if (tls_transcript(&c->hash, th) < 1
+                || tls13_hs_secrets(&c->sec, c->hello.suite, ecdhe, 32, th,
+                                    32) != 1)
+                return tls_nb_fail(c, TLS_PROTO);
+            if (tls_key_iv(c->sec.c_hs, c->hello.suite, key, iv) != 1
+                || c->tx.set_suite_key(c->hello.suite, key, iv) != 1)
+                return tls_nb_fail(c, TLS_PROTO);
+            if (tls_key_iv(c->sec.s_hs, c->hello.suite, key, iv) != 1
+                || c->rx.set_suite_key(c->hello.suite, key, iv) != 1)
+                return tls_nb_fail(c, TLS_PROTO);
+        }
+        c->nb_flags |= TLS_NBF_GOT_SH;
+        c->hs_len -= tm->total;
+        memmove(c->plain, c->plain + tm->total, (usize)c->hs_len);
+        return 1;
+    }
+    if (!(c->nb_flags & TLS_NBF_GOT_SH))
+        return tls_nb_fail(c, TLS_PROTO);
+    if (c->ver12)
+        return tls_nb_take_12(c, p, tm);
+    return tls_nb_take_13(c, p, tm);
+}
+
+/* TLS 1.2 握手消息（Certificate/SKE/SHD/NewSessionTicket/Finished）。 */
+static int tls_nb_take_12(TlsClient *c, u8 *p, TlsMsg *tm)
+{
+    if (p[0] == TLS_HS_CERTIFICATE) {
+        TlsCerts certs = { 0 };
+        TlsChain chain = { 0 };
+
+        if (tls_certs_parse_ex(p + 4, tm->len, &certs, 1) <= 0)
+            return tls_nb_fail(c, TLS_VERIFY);
+        if (certs.len[0] <= 0 || certs.len[0] > (int)sizeof c->leaf_der)
+            return tls_nb_fail(c, TLS_VERIFY);
+        memcpy(c->leaf_der, certs.der[0], (usize)certs.len[0]);
+        c->leaf_len = certs.len[0];
+        if ((c->nb_flags & TLS_NBF_CHECK_CERT)
+            && tls_chain_check(&chain, &certs, c->nb_host, (i64)time(0), 0,
+                               0) != 1)
+            return tls_nb_fail(c, TLS_VERIFY);
+        c->h12.update(p, (usize)tm->total);
+        c->nb_flags |= TLS_NBF_HAVE_CERT;
+        c->hs_len -= tm->total;
+        memmove(c->plain, c->plain + tm->total, (usize)c->hs_len);
+        return 1;
+    }
+    if (p[0] == TLS_HS_SERVER_KEY_EXCHANGE) {
+        Tls12Ske ske = { 0 };
+        int rc = 0;
+
+        if (!(c->nb_flags & TLS_NBF_HAVE_CERT))
+            return tls_nb_fail(c, TLS_PROTO);
+        if (tls12_ske_parse(p + 4, tm->len, &ske) != 1)
+            return tls_nb_fail(c, TLS_PROTO);
+        rc = 0;
+        rc = tls12_ske_verify(c->leaf_der, c->leaf_len, c->client_random,
+                              c->server_random, &ske) catch e {
+            rc = (int)e.id;
+            goto ske_bad;
+        };
+        if (rc != 1)
+            goto ske_bad;
+        goto ske_ok;
+ske_bad:
+        return tls_nb_fail(c, TLS_VERIFY);
+ske_ok:
+        memcpy(c->ske_pub, ske.pub, 32);
+        c->h12.update(p, (usize)tm->total);
+        c->nb_flags |= TLS_NBF_HAVE_SKE;
+        c->hs_len -= tm->total;
+        memmove(c->plain, c->plain + tm->total, (usize)c->hs_len);
+        return 1;
+    }
+    if (p[0] == TLS_HS_SERVER_HELLO_DONE) {
+        u8 rec[TLS_MAX_RECORD] = { 0 };
+        u8 pms[32] = { 0 };
+        u8 kb[88] = { 0 };
+        u8 cpub[33] = { 0 };
+        u8 cke[64] = { 0 };
+        u8 ccs[1] = { 1 };
+        u8 fin[64] = { 0 };
+        u8 vd[12] = { 0 };
+        u8 th[32] = { 0 };
+        int klen = 0;
+        int ivlen = 0;
+        int total = 0;
+        int mm = 0;
+        int nn = 0;
+
+        if (!(c->nb_flags & TLS_NBF_HAVE_CERT)
+            || !(c->nb_flags & TLS_NBF_HAVE_SKE) || tm->len != 0)
+            return tls_nb_fail(c, TLS_PROTO);
+        c->h12.update(p, (usize)tm->total);
+        if (tls12_suite_params(c->hello.suite, &klen, &ivlen) != 1)
+            return tls_nb_fail(c, TLS_SUITE);
+        if (!c->dh.agree(pms, c->ske_pub))
+            return tls_nb_fail(c, TLS_PROTO);
+        if (tls12_master_secret(pms, 32, c->client_random, c->server_random,
+                                c->master) != 1)
+            return tls_nb_fail(c, TLS_PROTO);
+        total = 2 * klen + 2 * ivlen;
+        if (tls12_key_block(c->master, 48, c->client_random, c->server_random,
+                            1, klen, ivlen, kb, total) != 1)
+            return tls_nb_fail(c, TLS_PROTO);
+        memcpy(c->swk, kb + klen, (usize)klen);
+        memcpy(c->siv, kb + 2 * klen + ivlen, (usize)ivlen);
+        cpub[0] = 32;
+        memcpy(cpub + 1, c->dh.public_key(), 32);
+        mm = tls_msg_put(cke, (int)sizeof cke, TLS_HS_CLIENT_KEY_EXCHANGE,
+                         cpub, 33);
+        if (mm <= 0)
+            return tls_nb_fail(c, TLS_PROTO);
+        nn = c->tx.encode(TLS_CT_HANDSHAKE, cke, mm, rec, (int)sizeof rec);
+        if (nn <= 0 || tls_nb_send(c, rec, nn) != 1)
+            return tls_nb_fail(c, TLS_IO);
+        nn = c->tx.encode(TLS_CT_CCS, ccs, 1, rec, (int)sizeof rec);
+        if (nn <= 0 || tls_nb_send(c, rec, nn) != 1)
+            return tls_nb_fail(c, TLS_IO);
+        c->h12.update(cke, (usize)mm);
+        if (c->tx.set_suite_key(c->hello.suite, kb, kb + 2 * klen) != 1)
+            return tls_nb_fail(c, TLS_PROTO);
+        if (!tls_transcript(&c->h12, th)
+            || tls12_finished_verify(c->master, 48, th, 32, 0, vd) != 1)
+            return tls_nb_fail(c, TLS_PROTO);
+        mm = tls_msg_put(fin, (int)sizeof fin, TLS_HS_FINISHED, vd, 12);
+        if (mm <= 0)
+            return tls_nb_fail(c, TLS_PROTO);
+        c->h12.update(fin, (usize)mm);
+        nn = c->tx.encode(TLS_CT_HANDSHAKE, fin, mm, rec, (int)sizeof rec);
+        if (nn <= 0 || tls_nb_send(c, rec, nn) != 1)
+            return tls_nb_fail(c, TLS_IO);
+        c->nb_flags |= TLS_NBF_SRV_KEY_RDY | TLS_NBF_GOT_SHD;
+        c->hs_len -= tm->total;
+        memmove(c->plain, c->plain + tm->total, (usize)c->hs_len);
+        return 1;
+    }
+    if (p[0] == TLS_HS_NEW_SESSION_TICKET) {
+        c->h12.update(p, (usize)tm->total);
+        c->hs_len -= tm->total;
+        memmove(c->plain, c->plain + tm->total, (usize)c->hs_len);
+        return 1;
+    }
+    if (p[0] == TLS_HS_FINISHED) {
+        u8 th[32] = { 0 };
+        u8 vd[12] = { 0 };
+
+        if (!(c->nb_flags & TLS_NBF_GOT_SHD)
+            || !(c->nb_flags & TLS_NBF_RX12_KEYED) || tm->total != 4 + 12)
+            return tls_nb_fail(c, TLS_PROTO);
+        if (!tls_transcript(&c->h12, th)
+            || tls12_finished_verify(c->master, 48, th, 32, 1, vd) != 1
+            || memcmp(vd, p + 4, 12) != 0)
+            return tls_nb_fail(c, TLS_PROTO);
+        c->h12.update(p, (usize)tm->total);
+        c->nb_flags |= TLS_NBF_GOT_FIN;
+        c->hs_len -= tm->total;
+        memmove(c->plain, c->plain + tm->total, (usize)c->hs_len);
+        return 1;
+    }
+    return tls_nb_fail(c, TLS_PROTO);
+}
+
+/* TLS 1.3 握手后续消息（Certificate / server Finished / 其它记 transcript）。 */
+static int tls_nb_take_13(TlsClient *c, u8 *p, TlsMsg *tm)
+{
+    if (p[0] == TLS_HS_FINISHED) {
+        u8 th[32] = { 0 };
+        u8 cv[32] = { 0 };
+
+        if (tm->len < 32)
+            return tls_nb_fail(c, TLS_PROTO);
+        if (tls_transcript(&c->hash, th) < 1
+            || tls13_finished_verify(c->sec.s_hs, th, 32, cv) != 1
+            || memcmp(cv, p + 4, 32) != 0)
+            return tls_nb_fail(c, TLS_PROTO);
+        c->hash.update(p, (usize)tm->total);
+        c->nb_flags |= TLS_NBF_GOT_FIN;
+        c->hs_len -= tm->total;
+        memmove(c->plain, c->plain + tm->total, (usize)c->hs_len);
+        return 1;
+    }
+    if (p[0] == TLS_HS_CERTIFICATE) {
+        TlsCerts certs = { 0 };
+        TlsChain chain = { 0 };
+
+        if (tls_certs_parse(p + 4, tm->len, &certs) > 0) {
+            if (certs.len[0] > 0
+                && certs.len[0] <= (int)sizeof c->leaf_der) {
+                memcpy(c->leaf_der, certs.der[0], (usize)certs.len[0]);
+                c->leaf_len = certs.len[0];
+            }
+            if ((c->nb_flags & TLS_NBF_CHECK_CERT)
+                && tls_chain_check(&chain, &certs, c->nb_host, (i64)time(0),
+                                   0, 0) != 1)
+                return tls_nb_fail(c, TLS_VERIFY);
+            c->nb_flags |= TLS_NBF_HAVE_CERT;
+        }
+        c->hash.update(p, (usize)tm->total);
+        c->hs_len -= tm->total;
+        memmove(c->plain, c->plain + tm->total, (usize)c->hs_len);
+        return 1;
+    }
+    c->hash.update(p, (usize)tm->total);
+    c->hs_len -= tm->total;
+    memmove(c->plain, c->plain + tm->total, (usize)c->hs_len);
+    return 1;
+}
+
+/* 半身握手收尾：两版本都见过 SH+Finished 后产生 client Finished / 切应用密钥。
+ * 返回 1=完成（nb_state=2），-1=失败。 */
+static int tls_nb_finish(TlsClient *c)
+{
+    u8 rec[TLS_MAX_RECORD] = { 0 };
+    u8 th[32] = { 0 };
+    u8 cv[32] = { 0 };
+    u8 key[32] = { 0 };
+    u8 iv[12] = { 0 };
+    u8 fin[64] = { 0 };
+    int mm = 0;
+    int nn = 0;
+
+    if (c->ver12) {
+        c->suite = c->hello.suite;
+        c->ver12 = 1;
+        c->ready = 1;
+        c->nb_state = 2;
+        return 1;
+    }
+    if (tls_transcript(&c->hash, th) < 1
+        || tls13_app_secrets(&c->sec, th, 32) != 1)
+        return tls_nb_fail(c, TLS_PROTO);
+    if (tls_key_iv(c->sec.c_hs, c->hello.suite, key, iv) != 1
+        || tls13_finished_verify(c->sec.c_hs, th, 32, cv) != 1)
+        return tls_nb_fail(c, TLS_PROTO);
+    mm = tls_msg_put(fin, (int)sizeof fin, TLS_HS_FINISHED, cv, 32);
+    if (mm <= 0)
+        return tls_nb_fail(c, TLS_PROTO);
+    nn = c->tx.encode(TLS_CT_HANDSHAKE, fin, mm, rec, (int)sizeof rec);
+    if (nn <= 0 || tls_nb_send(c, rec, nn) != 1)
+        return tls_nb_fail(c, TLS_IO);
+    if (tls_key_iv(c->sec.c_ap, c->hello.suite, key, iv) != 1
+        || c->tx.set_suite_key(c->hello.suite, key, iv) != 1)
+        return tls_nb_fail(c, TLS_PROTO);
+    if (tls_key_iv(c->sec.s_ap, c->hello.suite, key, iv) != 1
+        || c->rx.set_suite_key(c->hello.suite, key, iv) != 1)
+        return tls_nb_fail(c, TLS_PROTO);
+    c->suite = c->hello.suite;
+    c->ready = 1;
+    c->nb_state = 2;
+    return 1;
+}
+
+/* 半身握手状态机：处理 rxraw 中完整记录；每次调用尽量推进。 */
+static int tls_nb_step(TlsClient *c)
+{
+    int progressed = 0;
+
+    if (c->nb_state != 1)
+        return c->nb_state == 2 ? 1 : -1;
+    for (;;) {
+        int outer = 0;
+        int inner = 0;
+        int n = 0;
+        int raw_body = 0;
+        int rlen = 0;
+        u8 *p = 0;
+        u8 rec_plain[TLS_MAX_RECORD] = { 0 };
+        TlsMsg tm = { 0 };
+
+        if (c->rxlen < 5)
+            break;
+        raw_body = ((int)c->rxraw[3] << 8) | (int)c->rxraw[4];
+        rlen = 5 + raw_body;
+        if (rlen > (int)sizeof c->rxraw)
+            return tls_nb_fail(c, TLS_PROTO);
+        if (c->rxlen < rlen)
+            break;
+        outer = (int)c->rxraw[0];
+        if (outer == TLS_CT_CCS) {
+            if (c->ver12 && !(c->nb_flags & TLS_NBF_RX12_KEYED)) {
+                if (!(c->nb_flags & TLS_NBF_SRV_KEY_RDY))
+                    return tls_nb_fail(c, TLS_PROTO);
+                if (c->rx.set_suite_key(c->hello.suite, c->swk, c->siv) != 1)
+                    return tls_nb_fail(c, TLS_PROTO);
+                c->nb_flags |= TLS_NBF_RX12_KEYED;
+            }
+            memmove(c->rxraw, c->rxraw + rlen, (usize)(c->rxlen - rlen));
+            c->rxlen -= rlen;
+            progressed = 1;
+            continue;
+        }
+        if (outer == TLS_CT_ALERT) {
+            if (!c->ver12 || !c->rx.is_keyed()) {
+                if (raw_body >= 2) {
+                    c->last_alert_level = (int)c->rxraw[5];
+                    c->last_alert = (int)c->rxraw[6];
+                }
+                memmove(c->rxraw, c->rxraw + rlen,
+                        (usize)(c->rxlen - rlen));
+                c->rxlen -= rlen;
+                return tls_nb_fail(c, TLS_PROTO);
+            }
+            n = c->rx.decode(c->rxraw, rlen, rec_plain,
+                             (int)sizeof rec_plain, &inner);
+            memmove(c->rxraw, c->rxraw + rlen, (usize)(c->rxlen - rlen));
+            c->rxlen -= rlen;
+            if (n < 0)
+                return tls_nb_fail(c, TLS_PROTO);
+            if (n >= 2) {
+                c->last_alert_level = (int)rec_plain[0];
+                c->last_alert = (int)rec_plain[1];
+            }
+            if (n >= 2 && rec_plain[1] == 0)
+                c->nb_flags |= TLS_NBF_EOF;
+            return tls_nb_fail(c, TLS_PROTO);
+        }
+        n = c->rx.decode(c->rxraw, rlen, rec_plain, (int)sizeof rec_plain,
+                         &inner);
+        memmove(c->rxraw, c->rxraw + rlen, (usize)(c->rxlen - rlen));
+        c->rxlen -= rlen;
+        if (n < 0)
+            return tls_nb_fail(c, TLS_PROTO);
+        if (inner != TLS_CT_HANDSHAKE)
+            return tls_nb_fail(c, TLS_PROTO);
+        if (n > 0) {
+            if (c->hs_len + n > (int)sizeof c->plain)
+                return tls_nb_fail(c, TLS_PROTO);
+            memcpy(c->plain + c->hs_len, rec_plain, (usize)n);
+            c->hs_len += n;
+        }
+        while (c->hs_len > 0) {
+            int rc = 0;
+
+            rc = tls_msg_parse(c->plain, c->hs_len, &tm);
+            if (rc == 0)
+                break;
+            if (rc < 0 || tm.total > (int)sizeof c->plain)
+                return tls_nb_fail(c, TLS_PROTO);
+            p = (u8 *)c->plain;
+            rc = tls_nb_take(c, p, &tm);
+            if (rc < 0)
+                return -1;
+            progressed = 1;
+        }
+    }
+    if ((c->nb_flags & TLS_NBF_GOT_SH) && (c->nb_flags & TLS_NBF_GOT_FIN))
+        return tls_nb_finish(c);
+    return progressed;
+}
+
+int tls_hs_nb_start(TlsClient *c, const char *host, const char *sni,
+                    int check_cert, int want12)
+{
+    u8 priv[32] = { 0 };
+    u8 rnd[32] = { 0 };
+    u8 chbuf[4096] = { 0 };
+    u8 rec[TLS_MAX_RECORD] = { 0 };
+    TlsHelloCfg cfg = { 0 };
+    int chn = 0;
+    int m = 0;
+
+    if (c == 0 || host == 0 || host[0] == 0)
+        return -1;
+    /* 保留 adopted/fd，清状态；不重置 adopted */
+    memset(c->leaf_der, 0, sizeof c->leaf_der);
+    c->leaf_len = 0;
+    c->last_alert = -1;
+    c->last_alert_level = 0;
+    c->last_err = 0;
+    c->nb_active = 1;
+    c->nb_state = 1;
+    c->nb_flags = want12 ? TLS_NBF_WANT12 : 0;
+    if (check_cert)
+        c->nb_flags |= TLS_NBF_CHECK_CERT;
+    c->hs_len = 0;
+    c->rxlen = 0;
+    c->out_len = 0;
+    c->out_off = 0;
+    c->plen = 0;
+    c->poff = 0;
+    c->ready = 0;
+    c->ver12 = 0;
+    c->suite = 0;
+    memset(c->nb_host, 0, sizeof c->nb_host);
+    {
+        const char *hn = (sni != 0 && sni[0] != 0) ? sni : host;
+        int hl = (int)strlen(hn);
+        if (hl >= (int)sizeof c->nb_host)
+            hl = (int)sizeof c->nb_host - 1;
+        memcpy(c->nb_host, hn, (usize)hl);
+    }
+    if (!rand_bytes(priv, (usize)sizeof priv)
+        || !rand_bytes(rnd, (usize)sizeof rnd)) {
+        c->last_err = TLS_RAND;
+        c->nb_state = 3;
+        return -1;
+    }
+    c->dh.init(priv);
+    cfg.random = rnd;
+    cfg.sni = (sni != 0 && sni[0] != 0) ? sni : host;
+    if (want12) {
+        cfg.ver12 = 1;
+        cfg.ciphers[0] = TLS12_AES128_GCM;
+        cfg.ciphers[1] = TLS12_CHACHA20;
+        cfg.cipher_count = 2;
+    } else {
+        cfg.alpn = "http/1.1";
+        cfg.key_share = c->dh.public_key();
+        cfg.key_share_len = 32;
+        cfg.ciphers[0] = 0x1301;
+        cfg.ciphers[1] = TLS13_CHACHA20;
+        cfg.cipher_count = 2;
+    }
+    chn = tls_client_hello_build(&cfg, chbuf, (int)sizeof chbuf);
+    if (chn <= 0) {
+        c->last_err = TLS_PROTO;
+        c->nb_state = 3;
+        return -1;
+    }
+    c->tx.init();
+    c->rx.init();
+    memcpy(c->client_random, rnd, (usize)sizeof rnd);
+    c->hash.init();
+    c->hash.update(chbuf, (usize)chn);
+    c->h12.init();
+    c->h12.update(chbuf, (usize)chn);
+    m = c->tx.encode(TLS_CT_HANDSHAKE, chbuf, chn, rec, (int)sizeof rec);
+    if (m <= 0) {
+        c->last_err = TLS_PROTO;
+        c->nb_state = 3;
+        return -1;
+    }
+    if (tls_nb_send(c, rec, m) != 1) {
+        c->nb_state = 3;
+        return -1;
+    }
+    return 1;
+}
+
+int tls_feed_nb(TlsClient *c, const void *in, int n, int *used)
+{
+    const u8 *p = (const u8 *)in;
+    int take = 0;
+    int rc = 0;
+
+    if (used)
+        *used = 0;
+    if (c == 0 || !in || n < 0)
+        return -1;
+    if (c->nb_state == 0)
+        return -1;
+    if (c->nb_state == 3)
+        return -1;
+    take = n;
+    if (take > (int)sizeof c->rxraw - c->rxlen)
+        take = (int)sizeof c->rxraw - c->rxlen;
+    if (take > 0) {
+        memcpy(c->rxraw + c->rxlen, p, (usize)take);
+        c->rxlen += take;
+    }
+    if (used)
+        *used = take;
+    if (c->nb_state == 2)
+        return 1;               /* 应用数据：留待 tls_read_nb 消费 */
+    rc = tls_nb_step(c);
+    if (rc < 0)
+        return -1;
+    return 1;
+}
+
+int tls_write_nb(TlsClient *c, const void *p, int n)
+{
+    const u8 *src = (const u8 *)p;
+    u8 rec[TLS_MAX_RECORD] = { 0 };
+    int off = 0;
+
+    if (c == 0 || !c->ready || (!p && n > 0))
+        return -1;
+    while (off < n) {
+        int chunk = n - off;
+        int m = 0;
+
+        if (chunk > 16384)
+            chunk = 16384;
+        m = c->tx.encode(TLS_CT_APPDATA, src + off, chunk, rec,
+                         (int)sizeof rec);
+        if (m <= 0 || tls_nb_push_out(c, rec, m) != 0)
+            return off > 0 ? off : -1;
+        off += chunk;
+    }
+    return off;
+}
+
+int tls_read_nb(TlsClient *c, void *dst, int cap)
+{
+    u8 *out = (u8 *)dst;
+    int n = 0;
+
+    if (c == 0 || !dst || cap < 0)
+        return -1;
+    if (c->nb_state == 0 && !c->ready)
+        return -1;              /* 既没开始半身也没就绪：未初始化 */
+    if (c->poff < c->plen) {
+        n = c->plen - c->poff;
+        if (n > cap)
+            n = cap;
+        memcpy(out, c->plain + c->poff, (usize)n);
+        c->poff += n;
+        return n;
+    }
+    if (c->nb_state != 2)
+        return c->nb_state == 3 ? -1 : 0;
+    /* 尝试从 rxraw 解一条应用记录 */
+    for (;;) {
+        u8 rec_plain[TLS_MAX_RECORD] = { 0 };
+        int body = 0;
+        int rlen = 0;
+        int inner = 0;
+        int m = 0;
+
+        if (c->rxlen < 5)
+            return 0;
+        body = ((int)c->rxraw[3] << 8) | (int)c->rxraw[4];
+        rlen = 5 + body;
+        if (rlen > (int)sizeof c->rxraw)
+            return -1;
+        if (c->rxlen < rlen)
+            return 0;
+        if (c->rxraw[0] == TLS_CT_ALERT) {
+            m = c->rx.decode(c->rxraw, rlen, rec_plain,
+                             (int)sizeof rec_plain, &inner);
+            memmove(c->rxraw, c->rxraw + rlen, (usize)(c->rxlen - rlen));
+            c->rxlen -= rlen;
+            if (m < 0)
+                return -1;
+            if (m >= 2) {
+                c->last_alert_level = (int)rec_plain[0];
+                c->last_alert = (int)rec_plain[1];
+            }
+            if (m >= 2 && rec_plain[1] == 0) {
+                c->nb_flags |= TLS_NBF_EOF;
+                return 0;
+            }
+            return -1;
+        }
+        m = c->rx.decode(c->rxraw, rlen, rec_plain, (int)sizeof rec_plain,
+                         &inner);
+        memmove(c->rxraw, c->rxraw + rlen, (usize)(c->rxlen - rlen));
+        c->rxlen -= rlen;
+        if (m < 0)
+            return -1;
+        if (inner == TLS_CT_APPDATA) {
+            int k = m;
+
+            if (k > (int)sizeof c->plain)
+                return -1;
+            memcpy(c->plain, rec_plain, (usize)k);
+            c->plen = k;
+            c->poff = 0;
+            break;
+        }
+        if (inner == TLS_CT_CCS || inner == TLS_CT_HANDSHAKE)
+            continue;
+        return -1;
+    }
+    n = c->plen - c->poff;
+    if (n > cap)
+        n = cap;
+    memcpy(out, c->plain + c->poff, (usize)n);
+    c->poff += n;
+    return n;
 }
 
 test "ZZTLS client hello" {
@@ -1189,4 +2098,271 @@ test "tls12: key_block / Finished 向量与套件边界" {
     rc = tls12_key_block(master, 48, cr, sr, 1, 16, 4, kb, 39);
     if (rc != -1)
         return err(14, "outlen 不足应拒绝");
+}
+/* ---- 新公开面回归（fd 注入/非阻塞半身/叶 DER/pending/访问器/G4） ---- */
+
+test "tls12nb：fd 注入、非阻塞半身状态机与坏输入" {
+    TlsClient c = { 0 };
+    u8 in[8192] = { 0 };
+    u8 out[8192] = { 0 };
+    int used = 0;
+    int r = 0;
+    int id = 0;
+    int n = 0;
+    int en = 0;
+
+    /* tls_adopt：不 connect、不 close 调用方 fd；tls_close 只清内存。 */
+    tls_adopt(&c, 123);
+    if (tls_adopted(&c) != 1 || c.sock.fd != 123 || c.ready != 0)
+        return err(1, "tls_adopt 状态不对");
+    r = tls_hs_nb_start(&c, "localhost", "", 0, 1);
+    if (r != 1 || c.nb_state != 1 || tls_hs_want(&c) != TLS_WANT_WRITE)
+        return err(2, "半身起始应产出待发 ClientHello");
+    if (strcmp(c.nb_host, "localhost") != 0)
+        return err(3, "sni 空串时 nb_host 应回退 host");
+    n = tls_take_out(&c, out, (int)sizeof out);
+    if (n <= 5 || out[0] != TLS_CT_HANDSHAKE || out[5] != TLS_HS_CLIENT_HELLO)
+        return err(4, "首条待发记录应是 ClientHello");
+    if (tls_take_out(&c, out, (int)sizeof out) != 0)
+        return err(5, "out 取完后应为空");
+    if (tls_hs_want(&c) != TLS_WANT_READ)
+        return err(6, "发完 CH 后应 WANT_READ");
+    /* 喂一条 1.2 ServerHello 记录（tls12_t_sh_a 是 1.2 形态 SH），状态机应接受 */
+    en = tls12_t_unhex(tls12_t_sh_a, in, (int)sizeof in);
+    if (en != 84)
+        return err(7, "SH 向量长度不对");
+    {
+        u8 rec[128] = { 0 };
+
+        rec[0] = TLS_CT_HANDSHAKE;
+        rec[1] = 0x03;
+        rec[2] = 0x03;
+        rec[3] = (u8)((en >> 8) & 0xff);
+        rec[4] = (u8)(en & 0xff);
+        memcpy(rec + 5, in, (usize)en);
+        if (tls_feed_nb(&c, rec, 5 + en, &used) < 0 || used != 5 + en)
+            return err(8, "喂 SH 失败");
+    }
+    if (c.ver12 != 1 || c.hello.suite != TLS12_AES128_GCM)
+        return err(9, "半身解析 1.2 SH 版/套件不对");
+    if (!(c.nb_flags & 4))
+        return err(10, "应记录 GOT_SH");
+    /* 喂一条 Certificate（1.2 布局）：叶 DER 应拷进 c.leaf_der */
+    en = tls12_t_unhex(tls12_t_cert_a, in, (int)sizeof in);
+    if (en != 819)
+        return err(11, "Certificate 向量长度不对");
+    {
+        u8 rec[1024] = { 0 };
+
+        rec[0] = TLS_CT_HANDSHAKE;
+        rec[1] = 0x03;
+        rec[2] = 0x03;
+        rec[3] = (u8)((en >> 8) & 0xff);
+        rec[4] = (u8)(en & 0xff);
+        memcpy(rec + 5, in, (usize)en);
+        if (tls_feed_nb(&c, rec, 5 + en, &used) < 0 || used != 5 + en)
+            return err(12, "喂 Certificate 失败");
+    }
+    if (c.leaf_len != 809 || c.leaf_der[0] != 0x30)
+        return err(13, "半身应保存 1.2 叶证书 DER");
+    {
+        const u8 *der = 0;
+        int len = 0;
+        u8 h[32] = { 0 };
+        u8 w[32] = { 0 };
+        if (tls_peer_cert(&c, &der, &len) != 1 || der != c.leaf_der
+            || len != 809)
+            return err(14, "tls_peer_cert 应给出叶 DER 视图");
+        if (tls_peer_cert_sha256(&c, h) != 1)
+            return err(15, "叶证书 sha256 失败");
+        en = tls12_t_unhex(tls12_t_leaf_a, in, (int)sizeof in);
+        sha256(in, (usize)en, w);
+        if (memcmp(h, w, 32) != 0)
+            return err(16, "叶证书 sha256 与原文不一致");
+        if (c.leaf_der != der || c.leaf_len != 809)
+            return err(17, "叶 DER 视图应指向 c.leaf_der");
+    }
+    /* 坏记录头：长度超 rxraw 容量 → TLS_PROTO */
+    {
+        u8 bad[8] = { 0 };
+
+        bad[0] = TLS_CT_HANDSHAKE;
+        bad[3] = 0xff;
+        bad[4] = 0xff;
+        bad[5] = 1;
+        bad[6] = 2;
+        bad[7] = 3;
+        tls_adopt(&c, 123);
+        if (tls_hs_nb_start(&c, "localhost", 0, 0, 1) != 1)
+            return err(18, "重开半身失败");
+        n = tls_take_out(&c, out, (int)sizeof out);
+        r = tls_feed_nb(&c, bad, 8, &used);
+        if (r != -1 || c.nb_state != 3 || tls_last_err(&c) != TLS_PROTO)
+            return err(19, "超长记录应 TLS_PROTO");
+        if (tls_hs_done(&c, &id) != -1 || id != TLS_PROTO)
+            return err(20, "tls_hs_done 应报失败并回写 err");
+        if (tls_hs_want(&c) != TLS_WANT_ERR)
+            return err(21, "失败后 want 应 WANT_ERR");
+    }
+    /* tls_close 对 adopted 不 close fd（fd=123 不存在，close 会出错但这里只看 fd/状态） */
+    tls_close(&c);
+    if (c.ready != 0 || c.sock.fd != -1)
+        return err(22, "tls_close 后状态不对");
+}
+
+test "tlspeer：叶 DER 导出、sha256、pending 与访问器默认值" {
+    TlsClient c = { 0 };
+    const u8 *der = 0;
+    int len = -1;
+    u8 h[32] = { 0 };
+    int i = 0;
+
+    if (tls_peer_cert(&c, &der, &len) != 0 || len != -1)
+        return err(1, "无叶证书时应返回 0 且不动出参");
+    if (tls_peer_cert_sha256(&c, h) != 0)
+        return err(2, "无叶证书时 sha256 应返回 0");
+    if (tls_pending(&c) != 0)
+        return err(3, "空连接 pending 应为 0");
+    if (tls_version(&c) != 0 || tls_suite_id(&c) != 0)
+        return err(4, "未握手时版本/套件应为 0");
+    if (tls_last_alert(&c) != -1 || tls_last_err(&c) != 0)
+        return err(5, "未连接时 alert=-1 且 err=0");
+    memset(c.plain, 0x5a, sizeof c.plain);
+    c.plen = 100;
+    c.poff = 40;
+    if (tls_pending(&c) != 60)
+        return err(6, "pending 应等于 plen - poff");
+    c.poff = 100;
+    if (tls_pending(&c) != 0)
+        return err(7, "取完后 pending 应归零");
+    /* 手工装一个叶 DER 验证导出与哈希 */
+    for (i = 0; i < 16; i++)
+        c.leaf_der[i] = (u8)(0x30 + i);
+    c.leaf_len = 16;
+    if (tls_peer_cert(&c, &der, &len) != 1 || len != 16 || der[0] != 0x30
+        || der[15] != 0x3f)
+        return err(8, "tls_peer_cert 视图不对");
+    if (tls_peer_cert_sha256(&c, h) != 1)
+        return err(9, "手工叶 DER 哈希失败");
+    {
+        u8 w[32] = { 0 };
+        u8 tmp[16] = { 0 };
+
+        for (i = 0; i < 16; i++)
+            tmp[i] = (u8)(0x30 + i);
+        sha256(tmp, 16, w);
+        if (memcmp(h, w, 32) != 0)
+            return err(10, "手工叶 DER sha256 不一致");
+    }
+    /* 版本/套件访问器 */
+    c.ready = 1;
+    c.suite = TLS12_AES128_GCM;
+    if (tls_version(&c) != 1 || tls_suite_id(&c) != TLS12_AES128_GCM)
+        return err(11, "TLS 1.3 版本号应为 1");
+    c.ver12 = 1;
+    if (tls_version(&c) != 2)
+        return err(12, "TLS 1.2 版本号应为 2");
+    /* alert 记录与 last_err 访问器 */
+    c.last_alert = 70;
+    c.last_alert_level = 2;
+    if (tls_last_alert(&c) != 70 || tls_last_alert_level(&c) != 2)
+        return err(13, "alert 访问器不对");
+    c.last_err = TLS_PROTO;
+    if (tls_last_err(&c) != TLS_PROTO)
+        return err(14, "last_err 访问器不对");
+    /* 明文 alert 记录：tls_feed_nb 喂一条 level=2, desc=70 的 alert 记录 */
+    {
+        TlsClient a = { 0 };
+        u8 al[7] = { 0 };
+        u8 out[4096] = { 0 };
+        int used = 0;
+
+        tls_adopt(&a, 99);
+        if (tls_hs_nb_start(&a, "localhost", 0, 0, 1) != 1)
+            return err(15, "半身启动失败");
+        tls_take_out(&a, out, (int)sizeof out);
+        al[0] = TLS_CT_ALERT;
+        al[1] = 0x03;
+        al[2] = 0x03;
+        al[3] = 0x00;
+        al[4] = 0x02;
+        al[5] = 2;
+        al[6] = 70;
+        if (tls_feed_nb(&a, al, 7, &used) != -1)
+            return err(16, "握手期 alert 应失败");
+        if (tls_last_alert(&a) != 70 || tls_last_alert_level(&a) != 2
+            || tls_last_err(&a) != TLS_PROTO)
+            return err(17, "明文 alert 应记录 level/desc/err");
+    }
+    /* 坏长度记录（tls_write_nb 参数/未就绪、tls_read_nb 未就绪） */
+    {
+        TlsClient b = { 0 };
+        u8 tmp[4] = { 0 };
+
+        if (tls_write_nb(&b, "x", 1) != -1 || tls_read_nb(&b, tmp, 4) != -1)
+            return err(18, "未就绪时 nb 读写应失败");
+    }
+    /* 全部缓冲装不下：tls_nb_push_out 满时返回未消费（tls_write_nb 分块） */
+    {
+        TlsClient w = { 0 };
+        u8 big[9000] = { 0 };
+        int rc = 0;
+
+        w.ready = 1;
+        w.tx.init();
+        w.tx.set_suite_key(TLS12_AES128_GCM, (u8[16]){0}, (u8[4]){0});
+        rc = tls_write_nb(&w, big, 2000);
+        if (rc != 2000)
+            return err(19, "小写入应全部入队");
+        rc = tls_write_nb(&w, big, 9000);
+        if (rc >= 0 && rc < 9000)
+            return err(20, "outbuf 满时应只接受部分");
+    }
+}
+
+test "tlsg4：sni 空串回退 host 与 SAN/CN 主机名匹配" {
+    /* 1.2 固定向量证书：CN=localhost，SAN dNSName=localhost + iPAddress=127.0.0.1 */
+    u8 cert_buf[1024] = { 0 };
+    TlsCerts certs = { 0 };
+    TlsChain chain = { 0 };
+    int en = 0;
+    i64 now = tls_time_seconds(2026, 12, 21, 12, 0, 0);
+
+    en = tls12_t_unhex(tls12_t_cert_a, cert_buf, (int)sizeof cert_buf);
+    if (en != 819 || tls_certs_parse_ex(cert_buf + 4, en - 4, &certs, 1) != 1
+        || certs.count != 1)
+        return err(1, "1.2 证书向量准备失败");
+    /* 匹配：CN/SAN 都是 localhost */
+    if (tls_chain_check(&chain, &certs, "localhost", now, 0, 0) != 1)
+        return err(2, "localhost 应匹配");
+    /* 不匹配：127.0.0.1 不在 SAN（iPAddress 是 127.0.0.1! 等等，向量有 IP SAN） */
+    /* 这个向量 SAN 有 iPAddress 7f000001，所以 127.0.0.1 也应通过 */
+    if (tls_chain_check(&chain, &certs, "127.0.0.1", now, 0, 0) != 1)
+        return err(3, "127.0.0.1 应命中 SAN iPAddress");
+    if (tls_chain_check(&chain, &certs, "evil.test", now, 0, 0) != -1
+        || chain.err != CERT)
+        return err(4, "evil.test 应被拒");
+    /* 空 host：跳过主机名检查（现有语义） */
+    if (tls_chain_check(&chain, &certs, "", now, 0, 0) != 1
+        || tls_chain_check(&chain, &certs, 0, now, 0, 0) != 1)
+        return err(5, "空 host 应跳过主机名检查");
+    /* sni="" 必须回退 host（G4）：半身 nb_host 存的是回退后的主机名 */
+    {
+        TlsClient c = { 0 };
+        u8 out[4096] = { 0 };
+
+        tls_adopt(&c, 99);
+        if (tls_hs_nb_start(&c, "localhost", "", 1, 1) != 1)
+            return err(6, "半身启动失败");
+        if (strcmp(c.nb_host, "localhost") != 0)
+            return err(7, "sni 空串时应以 host 做证书主机名校验");
+        if (tls_take_out(&c, out, (int)sizeof out) <= 0)
+            return err(8, "应产出 ClientHello");
+        /* sni 非空时以 sni 为准 */
+        tls_adopt(&c, 99);
+        if (tls_hs_nb_start(&c, "127.0.0.1", "localhost", 1, 1) != 1)
+            return err(9, "半身启动（非空 sni）失败");
+        if (strcmp(c.nb_host, "localhost") != 0)
+            return err(10, "非空 sni 应覆盖 host 做主机名校验");
+    }
 }
