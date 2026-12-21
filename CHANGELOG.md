@@ -7,6 +7,12 @@
 
 ## 未发布
 
+（暂无）
+
+## 0.9.1 — 2026-12-21
+
+### 修复 Linux 内核验收基线配置污染
+
 - **修复 `kernelvmlinux` 基线配置被宿主内核配置污染（CI `linux-kernel` job）**：
   `c6c/tests/kernel-vmlinux.sh` 在无 `.config` 的内核树上直接 `make olddefconfig`，
   Linux 6.12 kconfig 会按 `KCONFIG_DEFCONFIG_LIST` 回退读宿主 `/lib/modules/$(uname -r)/.config`、
