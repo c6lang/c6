@@ -67,7 +67,9 @@ enum Error { OK = 0, PARSE = 1, INVAL = 2, RANGE = 3, VERSION = 4, CIPHER = 5,
 #define TLS_HS_END_OF_EARLY_DATA   5
 #define TLS_HS_ENCRYPTED_EXTENSIONS 8
 #define TLS_HS_CERTIFICATE         11
+#define TLS_HS_SERVER_KEY_EXCHANGE 12
 #define TLS_HS_CERTIFICATE_REQUEST 13
+#define TLS_HS_SERVER_HELLO_DONE   14
 #define TLS_HS_CERTIFICATE_VERIFY  15
 #define TLS_HS_FINISHED            20
 #define TLS_HS_KEY_UPDATE          24
@@ -75,6 +77,7 @@ enum Error { OK = 0, PARSE = 1, INVAL = 2, RANGE = 3, VERSION = 4, CIPHER = 5,
 /* 扩展类型 */
 #define TLS_EXT_SERVER_NAME        0x0000
 #define TLS_EXT_SUPPORTED_GROUPS   0x000a
+#define TLS_EXT_EC_POINT_FORMATS   0x000b
 #define TLS_EXT_SIGNATURE_ALGOS    0x000d
 #define TLS_EXT_ALPN               0x0010
 #define TLS_EXT_SUPPORTED_VERSIONS 0x002b
@@ -97,6 +100,9 @@ enum Error { OK = 0, PARSE = 1, INVAL = 2, RANGE = 3, VERSION = 4, CIPHER = 5,
 #define TLS13_AES_256_GCM_SHA384       0x1302
 #define TLS13_CHACHA20_POLY1305_SHA256 0x1303
 #define TLS12_AES_128_GCM_SHA256       0x1301 - 0x0100
+#define TLS12_ECDHE_RSA_AES_128_GCM_SHA256       0xC02F
+#define TLS12_ECDHE_RSA_AES_256_GCM_SHA384       0xC030
+#define TLS12_ECDHE_RSA_CHACHA20_POLY1305_SHA256 0xCCA8
 
 #define TLS_RANDOM_LEN 32
 #define TLS_HASH_LEN   32
@@ -264,6 +270,7 @@ struct TlsHelloCfg {
     int quic_tp_len;
     int ciphers[TLS_MAX_CIPHERS];
     int cipher_count;
+    int ver12;                  /* 0 = 1.3 形态（默认）；1 = 1.2 形态 */
 };
 
 static int tls_put_u16(u8 *p, int v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; return 2; }
@@ -281,6 +288,93 @@ static int tls_put_ext(u8 *out, int cap, int type, const void *body,
     return 4 + blen;
 }
 
+/* TLS 1.2 ClientHello（不含消息头）：无 supported_versions / key_share /
+ * psk_modes / ALPN，带 ec_point_formats；1.3 的 ver12=0 路径逐字节不变。 */
+static int tls12_ch_body(const TlsHelloCfg *cfg, u8 *p, int cap)
+{
+    u8 body[1024] = { 0 };
+    int n = 0;
+    int ext_off = 0;
+    int i = 0;
+
+    if (cfg->session_id_len != 0)
+        return -1;
+    n += tls_put_u16(p + n, 0x0303);
+    if (cfg->random)
+        memcpy(p + n, cfg->random, TLS_RANDOM_LEN);
+    else
+        for (i = 0; i < TLS_RANDOM_LEN; i++)
+            p[n + i] = (u8)(i * 7 + 1);
+    n += TLS_RANDOM_LEN;
+    p[n++] = 0;
+    if (cfg->cipher_count <= 0 || cfg->cipher_count > TLS_MAX_CIPHERS)
+        return -1;
+    n += tls_put_u16(p + n, 2 * cfg->cipher_count);
+    for (i = 0; i < cfg->cipher_count; i++)
+        n += tls_put_u16(p + n, cfg->ciphers[i]);
+    p[n++] = 1;
+    p[n++] = 0;
+    ext_off = n;
+    n += 2;
+    if (cfg->sni && cfg->sni[0]) {
+        int nl = (int)strlen(cfg->sni);
+        int b = 0;
+
+        if (nl > 255 || nl + 5 > (int)sizeof body)
+            return -1;
+        b += tls_put_u16(body + b, 3 + nl);
+        body[b++] = 0;
+        b += tls_put_u16(body + b, nl);
+        memcpy(body + b, cfg->sni, (size_t)nl);
+        b += nl;
+        {
+            int m = tls_put_ext(p + n, cap - n, TLS_EXT_SERVER_NAME, body,
+                                b);
+            if (m < 0)
+                return -1;
+            n += m;
+        }
+    }
+    {
+        int b = 0;
+        int m = 0;
+
+        b += tls_put_u16(body + b, 2);
+        b += tls_put_u16(body + b, TLS_GROUP_X25519);
+        m = tls_put_ext(p + n, cap - n, TLS_EXT_SUPPORTED_GROUPS, body, b);
+        if (m < 0)
+            return -1;
+        n += m;
+    }
+    {
+        int b = 0;
+        int m = 0;
+
+        body[b++] = 1;
+        body[b++] = 0;
+        m = tls_put_ext(p + n, cap - n, TLS_EXT_EC_POINT_FORMATS, body, b);
+        if (m < 0)
+            return -1;
+        n += m;
+    }
+    {
+        int b = 0;
+        int m = 0;
+
+        b += tls_put_u16(body + b, 4);
+        b += tls_put_u16(body + b, TLS_SIG_RSA_PSS_SHA256);
+        b += tls_put_u16(body + b, TLS_SIG_RSA_PKCS1_SHA256);
+        m = tls_put_ext(p + n, cap - n, TLS_EXT_SIGNATURE_ALGOS, body, b);
+        if (m < 0)
+            return -1;
+        n += m;
+    }
+    if (n - ext_off - 2 > 0xffff)
+        return -1;
+    tls_put_u16(p + ext_off, n - ext_off - 2);
+    return n;
+}
+
 /* 构造 ClientHello（不含消息头），返回消息体长度。 */
 int tls_client_hello_body(const TlsHelloCfg *cfg, void *out, int cap)
 {
@@ -292,6 +386,8 @@ int tls_client_hello_body(const TlsHelloCfg *cfg, void *out, int cap)
 
     if (!p || !cfg || cap < 64)
         return -1;
+    if (cfg->ver12)
+        return tls12_ch_body(cfg, p, cap);
     n += tls_put_u16(p + n, 0x0303);            /* legacy_version */
     if (cfg->random) {
         memcpy(p + n, cfg->random, TLS_RANDOM_LEN);
@@ -593,8 +689,9 @@ struct TlsCerts {
     int len[TLS_MAX_CERTS];
 };
 
-/* Certificate 消息体：context<1> + CertificateList<3> + 每项 <3>DER */
-int tls_certs_parse(const void *buf, int n, TlsCerts *c)
+/* Certificate 消息体：context<1> + CertificateList<3> + 每项 <3>DER
+ * （ver12 非 0 时是 TLS 1.2 布局：没有前导 context 字节，从 3 字节 list_len 起）。 */
+int tls_certs_parse_ex(const void *buf, int n, TlsCerts *c, int ver12)
 {
     const u8 *p = (const u8 *)buf;
     int pos = 0;
@@ -602,15 +699,20 @@ int tls_certs_parse(const void *buf, int n, TlsCerts *c)
     int list_len = 0;
     int list_end = 0;
 
-    if (!p || !c || n < 4)
+    if (!p || !c || n < (ver12 ? 3 : 4))
         return -1;
     memset(c, 0, sizeof *c);
-    ctx = p[pos++];
-    if (pos + ctx + 3 > n)
-        return -1;
-    pos += ctx;
-    list_len = ((int)p[pos] << 16) | ((int)p[pos + 1] << 8) | p[pos + 2];
-    pos += 3;
+    if (ver12) {
+        list_len = ((int)p[0] << 16) | ((int)p[1] << 8) | p[2];
+        pos = 3;
+    } else {
+        ctx = p[pos++];
+        if (pos + ctx + 3 > n)
+            return -1;
+        pos += ctx;
+        list_len = ((int)p[pos] << 16) | ((int)p[pos + 1] << 8) | p[pos + 2];
+        pos += 3;
+    }
     if (pos + list_len > n)
         return -1;
     list_end = pos + list_len;
@@ -628,6 +730,54 @@ int tls_certs_parse(const void *buf, int n, TlsCerts *c)
         pos += clen;
     }
     return c->count > 0 ? c->count : -1;
+}
+
+int tls_certs_parse(const void *buf, int n, TlsCerts *c)
+{
+    return tls_certs_parse_ex(buf, n, c, 0);
+}
+
+/* TLS 1.2 ServerKeyExchange 解析（RFC 4492 §5.4 + RFC 5246 §7.4.3）：
+ * curve_type(1) + named_curve(2) + pub_len(1) + pub + sig_scheme(2) +
+ * sig_len(2) + sig；尾部必须恰好。只认 named_curve(0x03) + X25519(0x001d) +
+ * 32 字节公钥。 */
+struct Tls12Ske {
+    int curve_type;
+    int named_curve;
+    const u8 *pub;
+    int pub_len;
+    int scheme;
+    const u8 *sig;
+    int sig_len;
+};
+
+int tls12_ske_parse(const void *buf, int n, Tls12Ske *s)
+{
+    const u8 *p = (const u8 *)buf;
+    int plen = 0;
+    int slen = 0;
+
+    if (!p || !s || n < 4 + 32 + 4)
+        return -1;
+    memset(s, 0, sizeof *s);
+    if (p[0] != 0x03)
+        return -1;
+    s->curve_type = p[0];
+    s->named_curve = tls_get_u16(p + 1);
+    if (s->named_curve != TLS_GROUP_X25519)
+        return -1;
+    plen = p[3];
+    if (plen != 32 || 4 + plen + 4 > n)
+        return -1;
+    s->pub = p + 4;
+    s->pub_len = plen;
+    s->scheme = tls_get_u16(p + 4 + plen);
+    slen = tls_get_u16(p + 4 + plen + 2);
+    if (slen <= 0 || 4 + plen + 4 + slen != n)
+        return -1;
+    s->sig = p + 4 + plen + 4;
+    s->sig_len = slen;
+    return 1;
 }
 
 /* 证书里的签名算法 + 签名（CertificateVerify 消息体） */
@@ -1319,4 +1469,169 @@ test "TLS 1.3：证书链结构校验（RFC 8448 的 rsa 证书）" {
         return err(13, "1970-01-01 应是 0 秒");
     if (tls_time_seconds(2000, 1, 1, 0, 0, 0) != 946684800)
         return err(14, "2000-01-01 应是 946684800 秒");
+}
+
+/* TLS 1.2 辅助：1.2 形态 ClientHello / Certificate / SKE 解析。 */
+test "tls12ch：ClientHello 1.2 形态与 1.3 逐字节不变" {
+    u8 rnd[32] = { 0 };
+    u8 out[512] = { 0 };
+    u8 old[512] = { 0 };
+    TlsHelloCfg cfg = { 0 };
+    TlsHello h = { 0 };
+    int n = 0;
+    int i = 0;
+
+    for (i = 0; i < 32; i++)
+        rnd[i] = (u8)(0x40 + i);
+    cfg.random = rnd;
+    cfg.sni = "localhost";
+    cfg.ciphers[0] = TLS12_ECDHE_RSA_AES_128_GCM_SHA256;
+    cfg.ciphers[1] = TLS12_ECDHE_RSA_CHACHA20_POLY1305_SHA256;
+    cfg.cipher_count = 2;
+    cfg.ver12 = 1;
+    n = tls_client_hello_build(&cfg, out, (int)sizeof out);
+    if (n != 91 || out[0] != TLS_HS_CLIENT_HELLO)
+        return err(1, "1.2 ClientHello 长度/头不对");
+    if (out[4] != 0x03 || out[5] != 0x03)
+        return err(2, "legacy_version 应为 0x0303");
+    if (tls_hello_parse(out + 4, n - 4, &h, 0) != 1)
+        return err(3, "1.2 ClientHello 解析失败");
+    if (h.has_supported_versions || h.has_keyshare || h.has_alpn
+        || h.has_quic_tp)
+        return err(4, "1.2 不应带 supported_versions/key_share/ALPN/quic_tp");
+    if (h.cipher_count != 2
+        || h.ciphers[0] != TLS12_ECDHE_RSA_AES_128_GCM_SHA256
+        || h.ciphers[1] != TLS12_ECDHE_RSA_CHACHA20_POLY1305_SHA256)
+        return err(5, "套件列表不对");
+    if (!h.has_sni || strcmp(h.sni, "localhost") != 0)
+        return err(6, "SNI 不对");
+    {
+        /* 期望固定字节：ec_point_formats + signature_algorithms 0804/0401 */
+        static const char *want =
+            "010000570303404142434445464748494a4b4c4d4e4f50515253545556575859"
+            "5a5b5c5d5e5f000004c02fcca80100002a0000000e000c0000096c6f63616c68"
+            "6f7374000a00040002001d000b00020100000d0006000408040401";
+        u8 exp[128] = { 0 };
+        int en = unhex(want, exp, (int)sizeof exp);
+
+        if (en != n || memcmp(out, exp, (size_t)n) != 0)
+            return err(7, "1.2 ClientHello 字节序列不对");
+    }
+    /* 1.3 路径（ver12=0）逐字节不变：与未设置 ver12 的构造一致 */
+    cfg.ver12 = 0;
+    {
+        TlsHelloCfg c2 = { 0 };
+        int n2 = 0;
+
+        c2.random = rnd;
+        c2.sni = "localhost";
+        c2.ciphers[0] = TLS13_AES_128_GCM_SHA256;
+        c2.cipher_count = 1;
+        n2 = tls_client_hello_build(&c2, old, (int)sizeof old);
+        cfg.ciphers[0] = TLS13_AES_128_GCM_SHA256;
+        cfg.cipher_count = 1;
+        n = tls_client_hello_body(&cfg, out, (int)sizeof out);
+        if (n2 <= 4 || n != n2 - 4 || memcmp(out, old + 4, (size_t)n) != 0)
+            return err(8, "1.3 路径字节变了");
+    }
+    /* 1.2 不允许 session_id */
+    cfg.ver12 = 1;
+    cfg.session_id = rnd;
+    cfg.session_id_len = 1;
+    if (tls_client_hello_build(&cfg, out, (int)sizeof out) != -1)
+        return err(9, "1.2 带 session_id 应拒绝");
+}
+
+test "tls12ske：1.2 SKE 解析与 1.2 Certificate 解析" {
+    /* 向量 A：scheme 0x0804（PSS），X25519 32B 公钥，sig 256B */
+    static const char *ske_a =
+        "0c00012803001d2095c1cc5c33988fa39ef32cbf3100b224b4df6ecacf4fdc9599"
+        "1a83e5ff67db0108040100b9f3463950801867fe3d649d7ff9b11d2da67ea5c20b"
+        "67173d884970277041d8621a0cfefe9db626d47a84ae6863acfad554472cea1710"
+        "5912cdbff978050ba55bc0dce5fdc3c13dbd1781257ecfba097abf24a295efdce8"
+        "b7b6b044ef3fbe83c838b87ceaed3a754db3e2bd54c98b472c6c85807407ecea03"
+        "7e3702d1e5f65ba0821b9404bef5abd08a152aaa5c13e64a6b78e6482ebe4c391f"
+        "4a7f0b7c9febaf1f9fe8db864cb16d654fc7d5d9d89473514fe264810eae580a6b"
+        "b3d552bb9db9ae2831d8fd24ff304b4111999981dcfa10da38763b7c534248709e"
+        "26424392538dbe7246eedfcad2abdf8cd395221d1bd46e4cbb7146706c2e06cfaf"
+        "8644ab";
+    static const char *ske_b =
+        "0c00012803001d20f948c6695216d7acf365c581ac15eeccb63299f263c59b9769"
+        "68115222555d13040101002d29f11fe696b33c8449d317cbef63bce1cf3cf7b214"
+        "6b9524c4d00d97f62fbc66a4c86e0581e317feadbd049b0397cc00c370661a0f1c"
+        "e70dd989dafacf07d1508954842d4722a3a262b26a32408826a5f62c5a7ca64943"
+        "efa3c59b86df9a10ed3c5e4017cfc275559e07be81fdf35a84d322db52d24f24ae"
+        "838af948061619399202abe4640d91bf520ff79d1366679683fda4bd7fd9a1e408"
+        "90a5dcb2622ba0a24be7edb3494c68be73c9d744b3609fa3bca16488cb7d727f2e"
+        "33bd254d245336ddc33c74eced72d673053911739da8436929e1cd6e3b9655553b"
+        "cd28fcac5f66b44d1b6692e0fce690de7bb59c74f703163e484aa88733340130ef"
+        "9714e6";
+    u8 buf[512] = { 0 };
+    u8 bad[512] = { 0 };
+    Tls12Ske s = { 0 };
+    int n = 0;
+
+    n = unhex(ske_a, buf, (int)sizeof buf);
+    if (n != 300)
+        return err(1, "SKE 向量 A 应 300 字节");
+    if (tls12_ske_parse(buf + 4, n - 4, &s) != 1)
+        return err(2, "SKE 向量 A 解析失败");
+    if (s.curve_type != 3 || s.named_curve != TLS_GROUP_X25519
+        || s.pub_len != 32 || s.scheme != TLS_SIG_RSA_PSS_SHA256
+        || s.sig_len != 256 || s.pub[0] != 0x95)
+        return err(3, "SKE 向量 A 字段不对");
+    n = unhex(ske_b, buf, (int)sizeof buf);
+    if (n != 300 || tls12_ske_parse(buf + 4, n - 4, &s) != 1
+        || s.scheme != TLS_SIG_RSA_PKCS1_SHA256 || s.sig_len != 256)
+        return err(4, "SKE 向量 B 字段不对");
+    /* 坏输入：截断 1 字节、尾部多 1 字节、curve_type 非 3、named_curve 非
+     * X25519、pub_len 非 32、sig_len 为 0 */
+    memcpy(bad, buf, (size_t)n);
+    if (tls12_ske_parse(bad + 4, n - 5, &s) != -1)
+        return err(5, "截断应失败");
+    memcpy(bad, buf, (size_t)n);
+    bad[n] = 0;
+    if (tls12_ske_parse(bad + 4, n - 3, &s) != -1)
+        return err(6, "尾部多字节应失败");
+    memcpy(bad, buf, (size_t)n);
+    bad[4] = 0x02;
+    if (tls12_ske_parse(bad + 4, n - 4, &s) != -1)
+        return err(7, "curve_type 非 3 应失败");
+    memcpy(bad, buf, (size_t)n);
+    bad[5] = 0x00;
+    bad[6] = 0x17;
+    if (tls12_ske_parse(bad + 4, n - 4, &s) != -1)
+        return err(8, "named_curve 非 X25519 应失败");
+    memcpy(bad, buf, (size_t)n);
+    bad[4 + 3] = 0x21;
+    if (tls12_ske_parse(bad + 4, n - 4, &s) != -1)
+        return err(9, "pub_len 非 32 应失败");
+    /* 1.2 Certificate（向量 A：无 context 字节，1 张 809B 证书） */
+    {
+        TlsCerts certs = { 0 };
+        u8 cb[1024] = { 0 };
+        int cn = 0;
+
+        cb[0] = 0x00;
+        cb[1] = 0x03;
+        cb[2] = 0x2c;
+        cb[3] = 0x00;
+        cb[4] = 0x03;
+        cb[5] = 0x29;
+        cb[6] = 0x30;
+        cb[7] = 0x82;
+        cb[8] = 0x03;
+        cb[9] = 0x25;
+        cn = 815;
+        if (tls_certs_parse_ex(cb, cn, &certs, 1) != 1
+            || certs.count != 1 || certs.len[0] != 809
+            || certs.der[0][0] != 0x30)
+            return err(10, "1.2 Certificate 解析不对");
+        if (tls_certs_parse(cb, cn, &certs) > 0)
+            return err(11, "1.3 解析器不应把 1.2 布局当成功");
+        /* 坏长度：list_len 越界 */
+        cb[2] = 0x2d;
+        if (tls_certs_parse_ex(cb, cn, &certs, 1) != -1)
+            return err(12, "越界 list_len 应失败");
+    }
 }
