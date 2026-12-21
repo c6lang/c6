@@ -455,7 +455,7 @@ static void rsa_mgf1(int hash, const u8 *seed, int hlen, u8 *out, int mask_len)
 }
 
 /* 初始化公钥：解析大端 n/e，校验范围，预计算 n0inv 与 R^2 mod n。 */
-int init(RsaPub *self, u8[:] n, u8[:] e)
+int!error init(RsaPub *self, u8[:] n, u8[:] e)
 {
     int n0 = 0;
     int nlen = 0;
@@ -526,7 +526,7 @@ int init(RsaPub *self, u8[:] n, u8[:] e)
 }
 
 /* RSASSA-PKCS1-v1_5 验签（工作区版本）。成功返回 1，失败返回 Error。 */
-int verify_pkcs1_v15_ws(RsaPub *self, RsaWork *work, int hash, u8[:] msg, u8[:] sig)
+int!error verify_pkcs1_v15_ws(RsaPub *self, RsaWork *work, int hash, u8[:] msg, u8[:] sig)
 {
     u8 *em = 0;
     u8 *t = 0;
@@ -594,7 +594,7 @@ int verify_pkcs1_v15_ws(RsaPub *self, RsaWork *work, int hash, u8[:] msg, u8[:] 
 }
 
 /* 兼容旧入口：在自身栈上声明一个 RsaWork 并转发到工作区版本。 */
-int verify_pkcs1_v15(RsaPub *self, int hash, u8[:] msg, u8[:] sig)
+int!error verify_pkcs1_v15(RsaPub *self, int hash, u8[:] msg, u8[:] sig)
 {
     RsaWork w = { 0 };
     int rv = 0;
@@ -606,7 +606,7 @@ int verify_pkcs1_v15(RsaPub *self, int hash, u8[:] msg, u8[:] sig)
 }
 
 /* RSASSA-PSS 验签（工作区版本）。成功返回 1，失败返回 Error。 */
-int verify_pss_ws(RsaPub *self, RsaWork *work, int hash, int salt_len,
+int!error verify_pss_ws(RsaPub *self, RsaWork *work, int hash, int salt_len,
                   u8[:] msg, u8[:] sig)
 {
     u8 *em = 0;
@@ -706,7 +706,7 @@ int verify_pss_ws(RsaPub *self, RsaWork *work, int hash, int salt_len,
 }
 
 /* 兼容旧入口：在自身栈上声明一个 RsaWork 并转发到工作区版本。 */
-int verify_pss(RsaPub *self, int hash, int salt_len, u8[:] msg, u8[:] sig)
+int!error verify_pss(RsaPub *self, int hash, int salt_len, u8[:] msg, u8[:] sig)
 {
     RsaWork w = { 0 };
     int rv = 0;

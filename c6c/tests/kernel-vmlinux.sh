@@ -206,14 +206,41 @@ if [ ! -f "$K/vmlinux" ]; then
         skip "缺 libelf-dev（/usr/include/libelf.h 与 pkg-config libelf 都没有），无法构建基线 vmlinux（objtool）"
     fi
     echo "== 构建基线 vmlinux（$K）"
-    if ! ( cd "$K" && kbuild_make olddefconfig > "$BACKUP/olddefconfig.log" 2>&1 ); then
-        echo "基线 olddefconfig 失败，日志尾部："
+    # 配置必须确定地来自树内 defconfig，不能依赖 kconfig 的宿主配置回退：Linux 6.12 的
+    # conf_read_simple 在 .config 不存在时会按 KCONFIG_DEFCONFIG_LIST 依次读
+    # /lib/modules/$(uname -r)/.config、/etc/kernel-config、/boot/config-$(uname -r)，
+    # 最后才轮到 arch/x86/configs/x86_64_defconfig。CI runner 上有宿主内核配置，里面带
+    # CONFIG_SYSTEM_TRUSTED_KEYS="debian/canonical-certs.pem"（或 revocation keys），
+    # olddefconfig 会把它抄进 .config，随后 make vmlinux 在 certs/ 报
+    # “没有规则可制作目标 debian/canonical-certs.pem”（certs/Makefile.build:478 Error 2）。
+    # `make defconfig` 显式走 --defconfig=arch/x86/configs/x86_64_defconfig（本脚本只支持
+    # x86-64），并覆盖已有的脏 .config；再在命令行清空 KCONFIG_DEFCONFIG_LIST（覆盖
+    # scripts/kconfig/Makefile 的 export 默认值）跑 olddefconfig 补齐新符号默认值。
+    if ! ( cd "$K" \
+           && kbuild_make KCONFIG_DEFCONFIG_LIST= defconfig > "$BACKUP/olddefconfig.log" 2>&1 \
+           && kbuild_make KCONFIG_DEFCONFIG_LIST= olddefconfig >> "$BACKUP/olddefconfig.log" 2>&1 ); then
+        echo "基线 defconfig/olddefconfig 失败，日志尾部（完整日志 $BACKUP/olddefconfig.log）："
         tail -15 "$BACKUP/olddefconfig.log"
         exit 1
     fi
+    # 防御性检查：若 .config 的 SYSTEM_TRUSTED_KEYS / SYSTEM_REVOCATION_KEYS 仍指向
+    # 不存在的文件，certs/ 阶段必然失败；这里提前给出明确诊断（正常情况下 defconfig
+    # 产物为空串，不会命中）。
+    for key in CONFIG_SYSTEM_TRUSTED_KEYS CONFIG_SYSTEM_REVOCATION_KEYS; do
+        val=$(sed -n "s/^$key=\"\\(.*\\)\"/\\1/p" "$K/.config" 2>/dev/null | head -1 || true)
+        [ -n "$val" ] || continue
+        case "$val" in /*) kp=$val ;; *) kp="$K/$val" ;; esac
+        if [ ! -e "$kp" ]; then
+            echo "基线配置异常：$K/.config 的 $key=\"$val\" 指向不存在的文件（宿主配置回退/污染？）；删除 $K/.config 后重跑"
+            exit 1
+        fi
+    done
     if ! ( cd "$K" && kbuild_make -j"$(nproc 2>/dev/null || echo 4)" vmlinux > "$BACKUP/baseline.log" 2>&1 ); then
-        echo "基线 vmlinux 构建失败（host 工具链齐全，按真实失败处理），日志尾部："
-        tail -20 "$BACKUP/baseline.log"
+        echo "基线 vmlinux 构建失败（host 工具链齐全，按真实失败处理）；完整日志 $BACKUP/baseline.log"
+        echo "关键错误行："
+        grep -n -E 'Error|error:|错误|没有规则|停止|No rule to make target|undefined reference|No such file|Killed|fatal:|Not found' "$BACKUP/baseline.log" 2>/dev/null | tail -30 || true
+        echo "日志尾部（最后 20 行）："
+        tail -20 "$BACKUP/baseline.log" || true
         exit 1
     fi
 fi
@@ -416,7 +443,10 @@ echo "== 替换了 $REPLACED 个 TU"
 # 3) 只重链接（不换 config，不触发全量重建）
 echo "== 链接 vmlinux / bzImage"
 if ! kbuild_make -j"$KERNEL_JOBS" vmlinux bzImage > "$BACKUP/link.log" 2>&1; then
-    echo "链接失败，最后 20 行："; tail -20 "$BACKUP/link.log"
+    echo "链接失败；完整日志 $BACKUP/link.log"
+    echo "关键错误行："
+    grep -n -E 'Error|error:|错误|没有规则|停止|No rule to make target|undefined reference|No such file|Killed|fatal:|Not found' "$BACKUP/link.log" 2>/dev/null | tail -30 || true
+    echo "最后 20 行："; tail -20 "$BACKUP/link.log" || true
     exit 1
 fi
 

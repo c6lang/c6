@@ -8747,12 +8747,14 @@ static void ub_stmt(Ctx *c, AstStmt *s)
 
             ub_expr(c, s->expr, 0);
             before = vars_clone(c);
+            clear_cmp_facts(c, s->expr);  /* 条件拿变量跟常量比过：分支里它不再等于那个常量 */
             if (nonnull_test(s->expr, &g))
                 mark_nonnull(c, g);  /* `if (p)` 里面 p 一定非空 */
             apply_ret_contract(c, s->expr, 1);
             ub_stmt(c, s->body);
             then_state = vars_clone(c);
             vars_restore(c, before);
+            clear_cmp_facts(c, s->expr);  /* 假分支同理：`else` 里常量实参也不再是那个值 */
             if (s->els) {
                 if (null_test(s->expr, &g))
                     mark_nonnull(c, g);   /* `if (!p) ... else { p 非空 }` */
