@@ -7,7 +7,15 @@
 
 ## 未发布
 
-（暂无）
+- **修复 `kernelvmlinux` 基线配置被宿主内核配置污染（CI `linux-kernel` job）**：
+  `c6c/tests/kernel-vmlinux.sh` 在无 `.config` 的内核树上直接 `make olddefconfig`，
+  Linux 6.12 kconfig 会按 `KCONFIG_DEFCONFIG_LIST` 回退读宿主 `/lib/modules/$(uname -r)/.config`、
+  `/etc/kernel-config`、`/boot/config-$(uname -r)`；CI ubuntu-24.04 runner 的宿主配置带
+  `CONFIG_SYSTEM_TRUSTED_KEYS="debian/canonical-certs.pem"`，`make vmlinux` 随之在
+  `certs/` 报无规则可制作该证书文件（`scripts/Makefile.build:478: certs] Error 2`）。
+  改为基线先 `defconfig`（显式 x86_64_defconfig，覆盖脏 `.config`）再
+  `KCONFIG_DEFCONFIG_LIST= olddefconfig`，并加证书键文件存在性防御检查、错误日志 grep
+  补充中文 make 措辞；验证账见 `c6c/docs/acceptance.md` (7) 2026-12-21 条。
 
 ## 0.9.0 — 2026-12-20
 
