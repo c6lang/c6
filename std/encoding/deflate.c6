@@ -201,8 +201,10 @@ int inflate(const void *in, int n, void *out, int cap)
             do_codes = 1;
         } else if (type == 2) {
             int hlit = 0, hdist = 0, hclen = 0, i = 0, total = 0;
-            u8 cl[DEFL_MAX_BITS + 1] = { 0 };
-            u8 lens[DEFL_MAX_LIT] = { 0 };
+            /* 19 = cl_order length, not DEFL_MAX_BITS+1 (16) */
+            u8 cl[19] = { 0 };
+            /* hlit<=286 + hdist<=30 = 316 max; keep DEFL_MAX_LIT+DEFL_MAX_DIST */
+            u8 lens[DEFL_MAX_LIT + DEFL_MAX_DIST] = { 0 };
             Huff clh = { { 0 }, { 0 } };
 
             hlit = br_bits(&br, 5) + 257;
