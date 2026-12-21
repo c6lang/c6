@@ -51,7 +51,6 @@
 
 module std.net.quictls;
 import std.core.types;
-import std.text.str;
 import std.encoding.sha256;
 import std.encoding.hkdf;
 import std.net.tlskdf;
@@ -990,7 +989,7 @@ static int unhex(const char *s, u8 *dst, int cap)
     return hi < 0 ? n : -1;
 }
 
-static int hex_eq(const u8 *d, int n, const char *want)
+static int quictls_hex_eq(const u8 *d, int n, const char *want)
 {
     int i = 0;
 
@@ -1132,7 +1131,7 @@ test "TLS 1.3：解析 RFC 8448 的真实握手消息" {
         return err(5, "cipher_suites 应是 1301/1303/1302");
     if (!h.has_keyshare || h.group != TLS_GROUP_X25519)
         return err(6, "key_share 组应是 x25519");
-    if (!hex_eq(h.key_share, 32,
+    if (!quictls_hex_eq(h.key_share, 32,
                 "99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c"))
         return err(7, "key_share 公钥不对");
     if (!h.has_supported_versions || h.supported_version != 0x0304)
@@ -1145,7 +1144,7 @@ test "TLS 1.3：解析 RFC 8448 的真实握手消息" {
     if (!h.has_keyshare || h.group != TLS_GROUP_X25519
         || h.key_share_len != 32)
         return err(11, "ServerHello 的 key_share 不对");
-    if (!hex_eq(h.key_share, 32,
+    if (!quictls_hex_eq(h.key_share, 32,
                 "c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f"))
         return err(12, "ServerHello 的公钥不对");
     if (h.is_hrr)
@@ -1167,24 +1166,24 @@ test "TLS 1.3：密钥表（RFC 8448 §3 向量）" {
         return err(2, "transcript hash 向量解析失败");
     if (tls13_hs_secrets(&s, TLS13_AES_128_GCM_SHA256, ecdhe, 32, th, 32) != 1)
         return err(3, "握手密钥推导失败");
-    if (!hex_eq(s.early, 32,
+    if (!quictls_hex_eq(s.early, 32,
                 "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"))
         return err(4, "early secret 不对");
-    if (!hex_eq(s.handshake, 32,
+    if (!quictls_hex_eq(s.handshake, 32,
                 "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"))
         return err(5, "handshake secret 不对");
-    if (!hex_eq(s.c_hs, 32,
+    if (!quictls_hex_eq(s.c_hs, 32,
                 "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"))
         return err(6, "client handshake traffic secret 不对");
-    if (!hex_eq(s.s_hs, 32,
+    if (!quictls_hex_eq(s.s_hs, 32,
                 "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"))
         return err(7, "server handshake traffic secret 不对");
-    if (!hex_eq(s.master, 32,
+    if (!quictls_hex_eq(s.master, 32,
                 "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"))
         return err(8, "master secret 不对");
     /* finished key = HKDF-Expand-Label(c_hs, "finished", "", 32) */
     if (tls13_finished_key(s.c_hs, fin) != 1
-        || !hex_eq(fin, 32,
+        || !quictls_hex_eq(fin, 32,
                    "b80ad01015fb2f0bd65ff7d4da5d6bf83f84821d1f87fdc7d3c75b5a7b42d9c4"))
         return err(9, "client finished key 不对");
     /* 应用流量密钥要用服务器 Finished 之后的 hash，这里只验“拿到了值且不同” */
@@ -1219,12 +1218,12 @@ test "TLS 1.3：QUIC 密钥派生（RFC 9001 A.5）与 nonce" {
         return err(2, "QUIC 密钥派生失败");
     if (k.key_len != 32)
         return err(3, "ChaCha20 的 key 应是 32 字节");
-    if (!hex_eq(k.key, 32,
+    if (!quictls_hex_eq(k.key, 32,
                 "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8"))
         return err(4, "A.5 的 key 不对");
-    if (!hex_eq(k.iv, 12, "e0459b3474bdd0e44a41c144"))
+    if (!quictls_hex_eq(k.iv, 12, "e0459b3474bdd0e44a41c144"))
         return err(5, "A.5 的 iv 不对");
-    if (!hex_eq(k.hp, 32,
+    if (!quictls_hex_eq(k.hp, 32,
                 "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4"))
         return err(6, "A.5 的 hp 不对");
     /* AES-128-GCM 的 key/hp 是 16 字节 */
@@ -1240,7 +1239,7 @@ test "TLS 1.3：QUIC 密钥派生（RFC 9001 A.5）与 nonce" {
     }
     /* nonce = iv xor pn（A.5：pn = 654360564 → e0459b3474bdd0e46d417eb0） */
     tls13_quic_nonce(k.iv, 654360564ull, nonce);
-    if (!hex_eq(nonce, 12, "e0459b3474bdd0e46d417eb0"))
+    if (!quictls_hex_eq(nonce, 12, "e0459b3474bdd0e46d417eb0"))
         return err(9, "A.5 的 nonce 不对");
     {
         u8 n0[12] = { 0 };

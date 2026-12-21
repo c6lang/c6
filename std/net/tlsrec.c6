@@ -36,7 +36,6 @@
 
 module std.net.tlsrec;
 import std.core.types;
-import std.text.str;
 import std.encoding.aead;
 
 #define TLSREC_HDR 5

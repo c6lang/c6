@@ -42,7 +42,6 @@
 
 module std.net.tlskdf;
 import std.core.types;
-import std.text.str;
 import std.encoding.sha256;
 import std.encoding.hkdf;
 
