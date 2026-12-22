@@ -351,19 +351,13 @@ static int hdr_tag_find_ty(u32 ty)
 static const char *hdr_tag_lookup_name(u32 ty)
 {
     u32 tg = TY_AT(ty)->tag;
-    u32 i = 0;
     const char *nm = sym_tag_name(ty);
 
     if (nm)
         return nm;
     if (!tg)
         return NULL;
-    for (i = 0; i < NTAGNAME; i++) {
-        if (TAGNAME_NM[i] && TAGNAME_TY[i] < 0x7FFFFFFFu
-            && TY_AT(TAGNAME_TY[i])->tag == tg)
-            return TAGNAME_NM[i];
-    }
-    return NULL;
+    return sym_tag_name_by_tag(tg);
 }
 
 /* 确保类型有个标签条目；返回下标，失败 -1（非命名聚合不要调用）。 */

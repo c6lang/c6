@@ -434,18 +434,7 @@ static u32 agg_norm(u32 ty)
     if (!tg) {
         /* 限定符/同构副本那条 id 没进 TAGNAME 反查表，但 `tag` 序号是照抄的：
          * 顺着序号找回同一个标签的名字。 */
-        u32 tgid = TY_AT(ty)->tag;
-        u32 i = 0;
-
-        if (tgid) {
-            for (i = 0; i < NTAGNAME; i++) {
-                if (TAGNAME_NM[i] && TAGNAME_TY[i] < 0x7FFFFFFFu
-                    && TY_AT(TAGNAME_TY[i])->tag == tgid) {
-                    tg = TAGNAME_NM[i];
-                    break;
-                }
-            }
-        }
+        tg = sym_tag_name_by_tag(TY_AT(ty)->tag);
     }
     if (!tg)
         return ty;
