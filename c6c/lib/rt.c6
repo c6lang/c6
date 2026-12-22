@@ -98,6 +98,7 @@ static long c6c_sys_errno(long r)
 #define C6C_SYS_BRK 12
 #define C6C_SYS_EXIT 60
 #define C6C_SYS_EXIT_GROUP 231
+#define C6C_SYS_SET_TID_ADDRESS 218
 #define C6C_SYS_MPROTECT 10
 #define C6C_SYS_MUNMAP 11
 #define C6C_SYS_MKDIR 83
@@ -2503,6 +2504,16 @@ void __c6_unlock_(void *p);
 #define C6C_TH_MAX 128
 #define C6C_TH_STACK (256 * 1024)
 
+/* 槽位生命周期：
+ *   - pthread_create 占一个 stack 非空的槽；子线程在 __c6_th_entry 里用
+ *     set_tid_address 把 exited 挂到内核，退出时内核清零并 futex 唤醒；
+ *   - pthread_join 等 done 再等 exited，然后 munmap 栈并清 stack=0（重复
+ *     join 看到 stack==0 直接返回，不会二次 munmap）；
+ *   - c6c_th_join_all 等所有槽并逐个回收（main 退出/测试汇总都会调）；
+ *   - pthread_detach 只置 detached 标记，线程完成后由下一次 pthread_create
+ *     或 c6c_th_join_all 回收；
+ *   - 未 join 且未 detach 的线程保留槽位到 c6c_th_join_all：句柄还可能被
+ *     用来读 done/value，不能提前把槽复用掉。 */
 typedef struct C6CTh {
     unsigned long tid;
     void *(*fn)(void *);
@@ -2510,6 +2521,8 @@ typedef struct C6CTh {
     void *ret;
     long done;
     void *stack;
+    long exited;            /* 非 0 = 线程还没真正退出；set_tid_address 让内核退出时清零 */
+    int detached;           /* pthread_detach：完成后由下一次创建/join_all 回收 */
 } C6CTh;
 
 static C6CTh C6C_THS[C6C_TH_MAX];
@@ -2527,22 +2540,59 @@ static void c6c_th_unlock(void)
     __c6_unlock_(&C6C_TH_LOCK);
 }
 
+static void c6c_th_wait_done(long *p)
+{
+    while (!*p)
+        c6c_sys6(C6C_SYS_FUTEX_, (long)p, C6C_FUTEX_WAIT_, 0, 0, 0, 0);
+    /* 多个 joiner 等同一个 done 时，子线程只 wake 1 个；醒来的这个负责把
+     * 其余等待者一起叫醒，避免第二个 joiner 永久睡在 futex 上。 */
+    c6c_sys6(C6C_SYS_FUTEX_, (long)p, C6C_FUTEX_WAKE_, 0x7fffffff, 0, 0, 0);
+}
+
+/* 等内核把 exited 清零：set_tid_address 在 do_exit 里写 0 并 futex wake，
+ * 此时线程已经不会再碰用户栈，munmap 才是安全的。 */
+static void c6c_th_wait_zero(long *p)
+{
+    while (*p) {
+        long v = *p;
+
+        c6c_sys6(C6C_SYS_FUTEX_, (long)p, C6C_FUTEX_WAIT_, v, 0, 0, 0);
+    }
+    c6c_sys6(C6C_SYS_FUTEX_, (long)p, C6C_FUTEX_WAKE_, 0x7fffffff, 0, 0, 0);
+}
+
+/* 回收已经退出的 detached 槽（调用方持 C6C_TH_LOCK）。done=1 之后子线程
+ * 只剩 futex wake + exit 两条收尾调用，仍在自己的栈上；必须等内核通过
+ * set_tid_address 把 exited 清零（线程真正离开用户栈）再 munmap。 */
+static void c6c_th_reap_locked(void)
+{
+    int i = 0;
+
+    for (i = 0; i < C6C_THN; i++) {
+        C6CTh *t = &C6C_THS[i];
+
+        if (!t->stack || !t->detached || !t->done)
+            continue;
+        if (t->exited)
+            c6c_th_wait_zero(&t->exited);
+        c6c_sys6(C6C_SYS_MUNMAP, (long)t->stack, C6C_TH_STACK, 0, 0, 0, 0);
+        t->stack = 0;
+        t->tid = 0;
+        t->detached = 0;
+    }
+}
+
 static int c6c_th_new(void)
 {
     int i = 0;
 
+    c6c_th_reap_locked();
     for (i = 0; i < C6C_THN; i++)
         if (!C6C_THS[i].stack)
             return i;
     if (C6C_THN >= C6C_TH_MAX)
         return -1;
     return C6C_THN++;
-}
-
-static void c6c_th_wait_done(long *p)
-{
-    while (!*p)
-        c6c_sys6(C6C_SYS_FUTEX_, (long)p, C6C_FUTEX_WAIT_, 0, 0, 0, 0);
 }
 
 /* ---------- 线程局部存储（__thread / _Thread_local） ----------
@@ -2656,11 +2706,16 @@ void __c6_th_entry(void *slot)
     /* 线程局部量：子线程要自己一份（%fs 是从父线程继承来的，直接写会踩
      * 主线程的值——tests2/144_tls 第 40 行起的整段就是查这个）。 */
     c6c_tls_setup();
+    /* 让内核在本线程真正退出时把 exited 清零并 futex 唤醒等待者：
+     * pthread_join 必须等线程离开用户栈之后才能 munmap，否则 done=1 后
+     * 子线程还要在栈上跑 c6c_sys6/c6c_sys1 两条收尾调用。 */
+    c6c_sys1(C6C_SYS_SET_TID_ADDRESS, (long)&C6C_THS[i].exited);
     r = fn ? fn(arg) : 0;
 
     C6C_THS[i].ret = r;
     C6C_THS[i].done = 1;
-    c6c_sys6(C6C_SYS_FUTEX_, (long)&C6C_THS[i].done, C6C_FUTEX_WAKE_, 1, 0, 0, 0);
+    c6c_sys6(C6C_SYS_FUTEX_, (long)&C6C_THS[i].done, C6C_FUTEX_WAKE_, 0x7fffffff,
+             0, 0, 0);
     c6c_sys1(C6C_SYS_EXIT, 0);
     for (;;)
         ;
@@ -2699,11 +2754,15 @@ int pthread_create(unsigned long *th, const void *attr, void *(*fn)(void *), voi
     C6C_THS[i].done = 0;
     C6C_THS[i].stack = st;
     C6C_THS[i].tid = 0;
+    C6C_THS[i].exited = 1;
+    C6C_THS[i].detached = 0;
     tid = __c6_th_spawn(C6C_CLONE_VM | C6C_CLONE_FS | C6C_CLONE_FILES
                         | C6C_CLONE_SIGHAND | C6C_CLONE_THREAD | C6C_CLONE_SYSVSEM,
                         (void *)sp, (void *)(long)i);
     if (tid < 0) {
         C6C_THS[i].stack = 0;          /* 槽位还回去，别让它一直占着 */
+        C6C_THS[i].exited = 0;
+        C6C_THS[i].detached = 0;
         c6c_sys6(C6C_SYS_MUNMAP, (long)st, C6C_TH_STACK, 0, 0, 0, 0);
         c6c_th_unlock();
         return -1;
@@ -2733,12 +2792,24 @@ void *__c6_th_value(void *h)
 int pthread_join(unsigned long th, void **ret)
 {
     C6CTh *t = (C6CTh *)th;
+    void *stack = 0;
 
     if (!t)
         return -1;
     c6c_th_wait_done(&t->done);
     if (ret)
         *ret = t->ret;
+    /* 等线程真正退出再 munmap；重复 join 时 stack 已为 0，不再二次 munmap。 */
+    c6c_th_wait_zero(&t->exited);
+    c6c_th_lock();
+    stack = t->stack;
+    if (stack) {
+        c6c_sys6(C6C_SYS_MUNMAP, (long)stack, C6C_TH_STACK, 0, 0, 0, 0);
+        t->stack = 0;
+        t->tid = 0;
+        t->detached = 0;
+    }
+    c6c_th_unlock();
     return 0;
 }
 
@@ -2747,9 +2818,27 @@ void c6c_th_join_all(void)
 {
     int i = 0;
 
-    for (i = 0; i < C6C_THN; i++)
-        if (C6C_THS[i].stack && !C6C_THS[i].done)
-            c6c_th_wait_done(&C6C_THS[i].done);
+    for (i = 0; i < C6C_THN; i++) {
+        C6CTh *t = &C6C_THS[i];
+        void *stack = 0;
+
+        c6c_th_lock();
+        stack = t->stack;
+        c6c_th_unlock();
+        if (!stack)
+            continue;
+        if (!t->done)
+            c6c_th_wait_done(&t->done);
+        c6c_th_wait_zero(&t->exited);
+        c6c_th_lock();
+        if (t->stack == stack) {
+            c6c_sys6(C6C_SYS_MUNMAP, (long)stack, C6C_TH_STACK, 0, 0, 0, 0);
+            t->stack = 0;
+            t->tid = 0;
+            t->detached = 0;
+        }
+        c6c_th_unlock();
+    }
 }
 
 void *__c6_thr_start(void *env)
@@ -5951,7 +6040,14 @@ int pthread_equal(unsigned long a, unsigned long b)
 
 int pthread_detach(unsigned long th)
 {
-    (void)th;
+    C6CTh *t = (C6CTh *)th;
+
+    if (!t)
+        return -1;
+    c6c_th_lock();
+    if (t->stack)
+        t->detached = 1;
+    c6c_th_unlock();
     return 0;
 }
 
