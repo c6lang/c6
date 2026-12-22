@@ -391,7 +391,7 @@ static void hex_to(u8 *out, const char *hex, int n)
     }
 }
 
-static int hex_eq(const u8 *got, const char *want, int n)
+static int x25519_hex_eq(const u8 *got, const char *want, int n)
 {
     u8 w[32] = { 0 };
 
@@ -406,13 +406,13 @@ test "x25519：RFC 7748 §5.2 向量" {
     hex_to(point, "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", 32);
     if (x25519(out, scalar, point) != 1)
         return err(1, "x25519 失败");
-    if (!hex_eq(out, "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552", 32))
+    if (!x25519_hex_eq(out, "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552", 32))
         return err(2, "第一组向量不对");
     hex_to(scalar, "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", 32);
     hex_to(point, "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493", 32);
     if (x25519(out, scalar, point) != 1)
         return err(3, "x25519 第二次失败");
-    if (!hex_eq(out, "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957", 32))
+    if (!x25519_hex_eq(out, "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957", 32))
         return err(4, "第二组向量不对");
 }
 
@@ -431,9 +431,9 @@ test "x25519：RFC 7748 §6.1 双方一致" {
         return err(5, "init 失败");
     if (!a.is_ready() || !b.is_ready())
         return err(6, "is_ready 不对");
-    if (!hex_eq(a.public_key(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", 32))
+    if (!x25519_hex_eq(a.public_key(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", 32))
         return err(7, "Alice 公钥不对");
-    if (!hex_eq(b.public_key(), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", 32))
+    if (!x25519_hex_eq(b.public_key(), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", 32))
         return err(8, "Bob 公钥不对");
     /* 私钥已经被 clamp 过 */
     if ((a.private_key()[0] & 7) != 0 || (a.private_key()[31] & 0xC0) != 0x40)
@@ -442,7 +442,7 @@ test "x25519：RFC 7748 §6.1 双方一致" {
         return err(10, "shared 失败");
     if (memcmp(ka, kb, 32) != 0)
         return err(11, "双方共享密钥不一致");
-    if (!hex_eq(ka, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", 32))
+    if (!x25519_hex_eq(ka, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", 32))
         return err(12, "共享密钥与向量不符");
     /* 全零公钥要拒绝 */
     if (a.agree(ka, allzero) != 0)

@@ -1,4 +1,4 @@
-/* std/net/tlsrec：TLS 1.3 记录层（RFC 8446 §5.1/§5.2 的帧 + ChaCha20-Poly1305 保护）。
+/* std/net/tlsrec：TLS 1.3/1.2 记录层（RFC 8446 §5.1/§5.2 + TLS 1.2 AEAD 记录保护）。
  *
  *     import std.net.tlsrec;
  *
@@ -31,21 +31,44 @@
  *   正好是 `5 + 头里的长度`；tag 不对返回 -1 且**不推进序号**；
  * - 每次成功的 `encode`/`decode` 推进序号（收发各用一个 `TlsRec`，序号是单向的）；
  * - `rec.seq_of()`/`rec.reset_seq()`/`rec.records()`/`rec.is_keyed()` 是状态查询。
+ *
+ * TLS 1.2（RFC 5246 §6.2.3.3 / RFC 5288 §3 / RFC 7905 §2，`TlsRec.tls12=1`）：
+ *
+ * - `set_suite_key` 扩认 `0xC02F`（AES-128-GCM，key 16B）、`0xC030`（AES-256-GCM，
+ *   key 32B）、`0xCCA8`（ChaCha20-Poly1305，key 32B）；1.3 的两个套件不变；
+ * - 外层 type 就是真实类型（20 CCS / 21 alert / 22 handshake / 23 appdata），
+ *   不是 1.3 的固定 23；记录体无 inner-plaintext type 字节、无 padding；
+ * - AES-GCM（0xC02F/0xC030）：`iv` 只读 4 字节 salt；线上体 = `explicit(8) ||
+ *   ciphertext || tag(16)`，explicit 发送时写 `seq` 大端 8 字节；nonce =
+ *   `salt(4) || explicit(8)`；接收方照读线上 8B explicit，不比对 seq；
+ * - ChaCha20-Poly1305（0xCCA8）：`iv` 读 12 字节 write_IV；**没有 explicit**
+ *   （RFC 7905 §2），线上体 = `ciphertext || tag(16)`；nonce =
+ *   `write_IV(12) XOR (0 || seq_be64)`；
+ * - AAD 恒 13 字节：`seq(8 BE) || type(1) || 0x0303 || 明文长度(2 BE)`；
+ * - CCS（type 20）在 1.2 下永远明文、不加密、不带 tag、不计 seq；
+ * - `tlsrec12_wire_len(suite, plen)` 给 1.2 加密记录总线长
+ *   （AES `5+8+plen+16`、ChaCha `5+0+plen+16`）。
  */
 #include <string.h>
 
 module std.net.tlsrec;
 import std.core.types;
-import std.text.str;
 import std.encoding.aead;
 
 #define TLSREC_HDR 5
 #define TLSREC_TAG 16
 #define TLSREC_MAX 16384
 
+#define TLSREC_CT_CCS 20
 #define TLSREC_CT_ALERT 21
 #define TLSREC_CT_HANDSHAKE 22
 #define TLSREC_CT_APPDATA 23
+
+#define TLSREC12_EXP_AES 8
+#define TLSREC12_EXP_CHACHA 0
+#define TLSREC12_ECDHE_RSA_AES_128_GCM_SHA256 0xC02F
+#define TLSREC12_ECDHE_RSA_AES_256_GCM_SHA384 0xC030
+#define TLSREC12_ECDHE_RSA_CHACHA20_POLY1305_SHA256 0xCCA8
 
 struct TlsRec {
     u8 key[32];
@@ -55,6 +78,8 @@ struct TlsRec {
     int suite;
     Aead aead;
     int nrec;       /* 字段名避开 records() 方法 */
+    int tls12;      /* 追加：1 = TLS 1.2 AEAD 记录格式 */
+    int exp_len;    /* 追加：0xCCA8=0，0xC02F/0xC030=8 */
 };
 
 int init(TlsRec *r)
@@ -65,11 +90,15 @@ int init(TlsRec *r)
     return 1;
 }
 
-/* 按 TLS 套件装 AEAD：0x1301=AES-128-GCM，0x1303=ChaCha20-Poly1305。 */
+/* 按 TLS 套件装 AEAD：0x1301=AES-128-GCM，0x1303=ChaCha20-Poly1305（1.3）；
+ * 0xC02F/0xC030=AES-GCM 1.2，0xCCA8=ChaCha20-Poly1305 1.2（iv 只读 4B salt）。 */
 int set_suite_key(TlsRec *r, int suite, const void *key, const void *iv12)
 {
     int kind = 0;
     int klen = 0;
+    int is12 = 0;
+    int exp = 0;
+    int ivn = 12;
 
     if (!r || !key || !iv12)
         return -1;
@@ -79,6 +108,24 @@ int set_suite_key(TlsRec *r, int suite, const void *key, const void *iv12)
     } else if (suite == 0x1303) {
         kind = AEAD_CHACHA20_POLY1305;
         klen = 32;
+    } else if (suite == TLSREC12_ECDHE_RSA_AES_128_GCM_SHA256) {
+        kind = AEAD_AES_128_GCM;
+        klen = 16;
+        is12 = 1;
+        exp = TLSREC12_EXP_AES;
+        ivn = 4;
+    } else if (suite == TLSREC12_ECDHE_RSA_AES_256_GCM_SHA384) {
+        kind = AEAD_AES_256_GCM;
+        klen = 32;
+        is12 = 1;
+        exp = TLSREC12_EXP_AES;
+        ivn = 4;
+    } else if (suite == TLSREC12_ECDHE_RSA_CHACHA20_POLY1305_SHA256) {
+        kind = AEAD_CHACHA20_POLY1305;
+        klen = 32;
+        is12 = 1;
+        exp = TLSREC12_EXP_CHACHA;
+        ivn = 12;
     } else {
         return -1;
     }
@@ -87,10 +134,12 @@ int set_suite_key(TlsRec *r, int suite, const void *key, const void *iv12)
     if (!r->aead.ok())
         return -1;
     memcpy(r->key, key, (size_t)klen);
-    memcpy(r->iv, iv12, sizeof r->iv);
+    memcpy(r->iv, iv12, (size_t)ivn);
     r->suite = suite;
     r->keyed = 1;
     r->seq = 0;
+    r->tls12 = is12;
+    r->exp_len = exp;
     return 1;
 }
 
@@ -108,6 +157,8 @@ int clear_key(TlsRec *r)
     memset(r->iv, 0, sizeof r->iv);
     r->keyed = 0;
     r->seq = 0;
+    r->tls12 = 0;
+    r->exp_len = 0;
     return 1;
 }
 
@@ -162,12 +213,68 @@ static int tlsrec_get16(const u8 *p)
     return ((int)p[0] << 8) | (int)p[1];
 }
 
+/* ---- TLS 1.2 记录保护（RFC 5246 §6.2.3.3 / RFC 5288 §3 / RFC 7905 §2） ---- */
+
+static void tlsrec12_put_be64(u8 *p, u64 v)
+{
+    int i = 0;
+
+    for (i = 0; i < 8; i++)
+        p[i] = (u8)((v >> (56 - 8 * i)) & 0xff);
+}
+
+/* 1.2 套件的 explicit nonce 长度：AES-GCM 8，ChaCha20-Poly1305 0；未知 -1。 */
+int tlsrec12_exp_len(int suite)
+{
+    if (suite == TLSREC12_ECDHE_RSA_AES_128_GCM_SHA256
+        || suite == TLSREC12_ECDHE_RSA_AES_256_GCM_SHA384)
+        return TLSREC12_EXP_AES;
+    if (suite == TLSREC12_ECDHE_RSA_CHACHA20_POLY1305_SHA256)
+        return TLSREC12_EXP_CHACHA;
+    return -1;
+}
+
+/* 纯函数：1.2 加密记录的总线长（5 头 + exp + plen + 16 tag）。 */
+int tlsrec12_wire_len(int suite, int plen)
+{
+    int exp = tlsrec12_exp_len(suite);
+
+    if (exp < 0 || plen < 0 || plen > TLSREC_MAX)
+        return -1;
+    return TLSREC_HDR + exp + plen + TLSREC_TAG;
+}
+
+/* AAD(13) = seq(8 BE) || type(1) || 0x0303 || plaintext_len(2 BE) */
+static void tlsrec12_aad(u64 seq, int type, int plen, u8 *aad)
+{
+    tlsrec12_put_be64(aad, seq);
+    aad[8] = (u8)type;
+    aad[9] = 0x03;
+    aad[10] = 0x03;
+    aad[11] = (u8)((plen >> 8) & 0xff);
+    aad[12] = (u8)(plen & 0xff);
+}
+
+/* AES: salt(4, 隐式) || explicit(8, 线上)；ChaCha: write_IV XOR (0 || seq) */
+static void tlsrec12_nonce(TlsRec *r, const u8 *explicit8, u8 *nonce12)
+{
+    if (r->exp_len == TLSREC12_EXP_AES) {
+        memcpy(nonce12, r->iv, 4);
+        memcpy(nonce12 + 4, explicit8, 8);
+        return;
+    }
+    tlsrec_nonce(r, nonce12);
+}
+
 int encode(TlsRec *r, int type, const void *payload, int len, void *out, int cap)
 {
     u8 *dst = (u8 *)out;
     u8 nonce[12] = { 0 };
+    u8 aad[13] = { 0 };
+    u8 exp_bytes[8] = { 0 };
     int body = 0;
     int total = 0;
+    int exp = 0;
 
     if (!r || !out || len < 0 || len > TLSREC_MAX)
         return -1;
@@ -175,15 +282,52 @@ int encode(TlsRec *r, int type, const void *payload, int len, void *out, int cap
         return -1;
     if (type < 20 || type > 24)
         return -1;
-    body = r->keyed ? len + 1 + TLSREC_TAG : len;
+
+    /* 1.2 下 CCS(20) 永远是明文、不加密也不计 seq（RFC 5246 §7.1） */
+    if (r->tls12 && type == TLSREC_CT_CCS) {
+        if (cap < TLSREC_HDR + len)
+            return -1;
+        dst[0] = (u8)TLSREC_CT_CCS;
+        tlsrec_put16(dst + 1, 0x0303);
+        tlsrec_put16(dst + 3, len);
+        if (len > 0)
+            memcpy(dst + TLSREC_HDR, payload, (size_t)len);
+        r->nrec++;
+        return TLSREC_HDR + len;
+    }
+
+    if (!r->keyed)
+        body = len;
+    else if (r->tls12)
+        body = r->exp_len + len + TLSREC_TAG;
+    else
+        body = len + 1 + TLSREC_TAG;
     if (cap < TLSREC_HDR + body)
         return -1;
-    dst[0] = (u8)(r->keyed ? TLSREC_CT_APPDATA : type);
+    dst[0] = (u8)((r->keyed && !r->tls12) ? TLSREC_CT_APPDATA : type);
     tlsrec_put16(dst + 1, 0x0303);
     tlsrec_put16(dst + 3, body);
     if (!r->keyed) {
         if (len > 0)
             memcpy(dst + TLSREC_HDR, payload, (size_t)len);
+        r->nrec++;
+        return TLSREC_HDR + body;
+    }
+    if (r->tls12) {
+        exp = r->exp_len;
+        if (exp == TLSREC12_EXP_AES) {
+            tlsrec12_put_be64(exp_bytes, r->seq);
+            memcpy(dst + TLSREC_HDR, exp_bytes, 8);
+        }
+        if (len > 0)
+            memcpy(dst + TLSREC_HDR + exp, payload, (size_t)len);
+        tlsrec12_nonce(r, exp_bytes, nonce);
+        tlsrec12_aad(r->seq, type, len, aad);
+        total = r->aead.seal(nonce, aad, 13, dst + TLSREC_HDR + exp, len,
+                             dst + TLSREC_HDR + exp, cap - TLSREC_HDR - exp);
+        if (total != len + TLSREC_TAG)
+            return -1;
+        r->seq++;
         r->nrec++;
         return TLSREC_HDR + body;
     }
@@ -198,6 +342,49 @@ int encode(TlsRec *r, int type, const void *payload, int len, void *out, int cap
     r->seq++;
     r->nrec++;
     return TLSREC_HDR + body;
+}
+
+static int tlsrec12_decode(TlsRec *r, const u8 *src, int body, u8 *dst,
+                           int cap, int *type)
+{
+    u8 nonce[12] = { 0 };
+    u8 aad[13] = { 0 };
+    int exp = 0;
+    int plain = 0;
+    int n = 0;
+
+    /* 1.2 收到 CCS(20) 永远是明文：不验 tag、不推进 seq */
+    if (src[0] == TLSREC_CT_CCS) {
+        if (body > cap)
+            return -1;
+        if (body > 0)
+            memcpy(dst, src + TLSREC_HDR, (size_t)body);
+        if (type)
+            *type = TLSREC_CT_CCS;
+        r->nrec++;
+        return body;
+    }
+    if (src[0] < TLSREC_CT_ALERT || src[0] > TLSREC_CT_APPDATA)
+        return -1;
+    if (src[1] != 0x03 || src[2] != 0x03)
+        return -1;
+    exp = r->exp_len;
+    if (body < exp + TLSREC_TAG)
+        return -1;
+    plain = body - exp - TLSREC_TAG;
+    if (plain > cap)
+        return -1;
+    tlsrec12_nonce(r, src + TLSREC_HDR, nonce);
+    tlsrec12_aad(r->seq, src[0], plain, aad);
+    n = r->aead.open(nonce, aad, 13, src + TLSREC_HDR + exp, body - exp, dst,
+                     cap);
+    if (n != plain)
+        return -1;
+    if (type)
+        *type = src[0];
+    r->seq++;
+    r->nrec++;
+    return plain;
 }
 
 int decode(TlsRec *r, const void *rec, int reclen, void *out, int cap, int *type)
@@ -224,6 +411,8 @@ int decode(TlsRec *r, const void *rec, int reclen, void *out, int cap, int *type
         r->nrec++;
         return body;
     }
+    if (r->tls12)
+        return tlsrec12_decode(r, src, body, dst, cap, type);
     if (src[0] != TLSREC_CT_APPDATA || body < 1 + TLSREC_TAG)
         return -1;
     plain = body - TLSREC_TAG;
@@ -241,6 +430,61 @@ int decode(TlsRec *r, const void *rec, int reclen, void *out, int cap, int *type
 }
 
 /* ---- 自测 ---- */
+
+/* TLS 1.2 记录向量：Python cryptography AESGCM/ChaCha20Poly1305 独立计算，
+ * 无 RFC 5288/7905 附录向量；V1/V3 另经 OpenSSL 3.2.4 实测记录交叉核对。 */
+static const u8 tlsrec12_v1[42] = {
+    0x17, 0x03, 0x03, 0x00, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0xe2, 0x38, 0xa2, 0xf1, 0x28, 0xaf, 0x40, 0x03, 0x20, 0xe6, 0x1b,
+    0x0d, 0x43, 0xc2, 0xe4, 0xbf, 0x2b, 0x94, 0x77, 0x13, 0x48, 0xd4, 0xab,
+    0xd8, 0x37, 0x71, 0xf0, 0x35, 0x05,
+};
+
+static const u8 tlsrec12_v2[61] = {
+    0x16, 0x03, 0x03, 0x00, 0x38, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x08, 0x7c, 0x07, 0xa1, 0xe4, 0x97, 0x28, 0xbd, 0x07, 0x6c, 0x66, 0xd5,
+    0x80, 0xb1, 0x8a, 0x30, 0x2a, 0x90, 0x93, 0x7e, 0x82, 0x7f, 0x63, 0xf2,
+    0xe1, 0x7c, 0x23, 0xe2, 0x3e, 0xac, 0xf7, 0x9d, 0x55, 0x0d, 0x4b, 0x10,
+    0xdc, 0x54, 0xde, 0xc5, 0x4a, 0x19, 0x0c, 0xe0, 0x64, 0xc8, 0xe2, 0x90,
+    0x1f,
+};
+
+static const u8 tlsrec12_v3[44] = {
+    0x17, 0x03, 0x03, 0x00, 0x27, 0x0a, 0x6f, 0x09, 0x0a, 0x58, 0x06,
+    0x55, 0xb3, 0x45, 0xdd, 0x60, 0x63, 0xa2, 0xd5, 0x58, 0x7b, 0xa3,
+    0x96, 0x31, 0x52, 0xa0, 0x54, 0x83, 0x48, 0xe6, 0x27, 0x6c, 0xdd,
+    0x0d, 0x41, 0x06, 0x3a, 0xb3, 0xbc, 0xa0, 0x9e, 0x03, 0xd0, 0xa2,
+};
+
+static const u8 tlsrec12_v4[36] = {
+    0x17, 0x03, 0x03, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x35, 0x14, 0x6d, 0xd2, 0x03, 0xea, 0x12, 0x98, 0x0e, 0x96, 0x19,
+    0xee, 0x38, 0x7c, 0x50, 0xfc, 0xec, 0x7e, 0x27, 0xe0, 0x1a, 0xee, 0xf3,
+};
+
+static const u8 tlsrec12_v5[47] = {
+    0x17, 0x03, 0x03, 0x00, 0x2a, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba,
+    0xbe, 0x0d, 0x88, 0xf8, 0xab, 0x53, 0x11, 0x41, 0x85, 0x6f, 0xb5, 0xe7,
+    0x10, 0xa7, 0x71, 0x15, 0xe8, 0x66, 0x2e, 0x45, 0x93, 0x90, 0xab, 0x37,
+    0x0b, 0xb6, 0x58, 0xf3, 0x32, 0x24, 0x14, 0xc1, 0x71, 0x35, 0xa8,
+};
+
+static const u8 tlsrec12_v6[29] = {
+    0x16, 0x03, 0x03, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0xf5, 0x81, 0x8d, 0x54, 0xe4, 0xf6, 0xe0, 0x69, 0xf4, 0x66, 0x74,
+    0xe1, 0xb2, 0x01, 0x85, 0x27,
+};
+
+static const u8 tlsrec12_v7[21] = {
+    0x17, 0x03, 0x03, 0x00, 0x10, 0x83, 0x3e, 0xc6, 0x94, 0x6b, 0xcf,
+    0x36, 0xc7, 0xca, 0xef, 0x70, 0x6b, 0x12, 0x3f, 0x9d, 0x02,
+};
+
+static const u8 tlsrec12_v8[28] = {
+    0x17, 0x03, 0x03, 0x00, 0x17, 0xcb, 0x65, 0x42, 0x2e, 0x11, 0x36, 0x30,
+    0x11, 0xcc, 0x2b, 0x2c, 0x6c, 0x26, 0x0c, 0xbb, 0x07, 0x83, 0x13, 0x00,
+    0x47, 0xa0, 0xe6, 0xde,
+};
 
 test "tlsrec：明文记录与头格式" {
     TlsRec r = { 0 };
@@ -395,4 +639,319 @@ test "tlsrec：ChaCha20-Poly1305 加解密" {
         return err(25, "reset_seq 失败");
     if (dec.clear_key() != 1 || dec.is_keyed())
         return err(26, "clear_key 之后应该回到明文模式");
+}
+
+test "tlsrec12：AES-GCM/ChaCha20 向量与线格式" {
+    TlsRec enc = { 0 };
+    TlsRec dec = { 0 };
+    TlsRec c13 = { 0 };
+    u8 k16[16] = { 0 };
+    u8 k32[32] = { 0 };
+    u8 kc[32] = { 0 };
+    u8 s4[4] = { 0xa0, 0xa1, 0xa2, 0xa3 };
+    u8 s4b[4] = { 0xb0, 0xb1, 0xb2, 0xb3 };
+    u8 iv12[12] = { 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+                    0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b };
+    u8 pt32[32] = { 0 };
+    u8 wire[128] = { 0 };
+    u8 out[128] = { 0 };
+    u8 k13[32] = { 0 };
+    u8 iv13[12] = { 0 };
+    int type = 0;
+    int n = 0;
+    int i = 0;
+
+    for (i = 0; i < 16; i++)
+        k16[i] = (u8)i;
+    for (i = 0; i < 32; i++) {
+        k32[i] = (u8)(0x20 + i);
+        kc[i] = (u8)(0x80 + i);
+        k13[i] = (u8)(i * 7 + 1);
+    }
+    for (i = 0; i < 12; i++)
+        iv13[i] = (u8)(0xa0 + i);
+    for (i = 0; i < 32; i++)
+        pt32[i] = (u8)i;
+
+    /* V1: 0xC02F AES-128-GCM seq=0 type=23 "hello tls 1.2" (13B) */
+    if (enc.set_suite_key(0xC02F, k16, s4) != 1 || !enc.is_keyed())
+        return err(1, "0xC02F set_suite_key 失败");
+    n = enc.encode(23, "hello tls 1.2", 13, wire, (int)sizeof wire);
+    if (n != 42 || memcmp(wire, tlsrec12_v1, 42) != 0)
+        return err(2, "V1 AES-128-GCM 线字节不对");
+    if (enc.seq_of() != 1)
+        return err(3, "V1 encode 后 seq 应该是 1");
+    if (dec.set_suite_key(0xC02F, k16, s4) != 1)
+        return err(4, "decode 侧装密钥失败");
+    n = dec.decode(wire, 42, out, (int)sizeof out, &type);
+    if (n != 13 || type != 23 || memcmp(out, "hello tls 1.2", 13) != 0)
+        return err(5, "V1 decode 明文或 type 不对");
+    if (dec.seq_of() != 1 || dec.records() != 1)
+        return err(6, "V1 decode seq/records 不对");
+    if (enc.records() != 1)
+        return err(7, "V1 encode records 不对");
+
+    /* V2: 0xC030 AES-256-GCM seq=0x0102030405060708 type=22 32B */
+    enc.init();
+    enc.seq = 0x0102030405060708ull;
+    if (enc.set_suite_key(0xC030, k32, s4b) != 1)
+        return err(8, "0xC030 set_suite_key 失败");
+    enc.seq = 0x0102030405060708ull;
+    n = enc.encode(22, pt32, 32, wire, (int)sizeof wire);
+    if (n != 61 || memcmp(wire, tlsrec12_v2, 61) != 0)
+        return err(9, "V2 AES-256-GCM 线字节不对");
+    dec.init();
+    if (dec.set_suite_key(0xC030, k32, s4b) != 1)
+        return err(10, "0xC030 decode 装密钥失败");
+    dec.seq = 0x0102030405060708ull;
+    n = dec.decode(wire, 61, out, (int)sizeof out, &type);
+    if (n != 32 || type != 22 || memcmp(out, pt32, 32) != 0)
+        return err(11, "V2 decode 明文或 type 不对");
+
+    /* V3: 0xCCA8 ChaCha20-Poly1305 seq=0x0102030405060708，无 explicit */
+    enc.init();
+    if (enc.set_suite_key(0xCCA8, kc, iv12) != 1)
+        return err(12, "0xCCA8 set_suite_key 失败");
+    enc.seq = 0x0102030405060708ull;
+    n = enc.encode(23, "chacha20-poly1305 tls12", 23, wire, (int)sizeof wire);
+    if (n != 44 || memcmp(wire, tlsrec12_v3, 44) != 0)
+        return err(13, "V3 ChaCha20 线字节不对");
+    dec.init();
+    if (dec.set_suite_key(0xCCA8, kc, iv12) != 1)
+        return err(14, "0xCCA8 decode 装密钥失败");
+    dec.seq = 0x0102030405060708ull;
+    n = dec.decode(wire, 44, out, (int)sizeof out, &type);
+    if (n != 23 || type != 23 || memcmp(out, "chacha20-poly1305 tls12", 23) != 0)
+        return err(15, "V3 decode 明文或 type 不对");
+
+    /* V4: AES-128-GCM seq=1 "seq one" */
+    enc.init();
+    if (enc.set_suite_key(0xC02F, k16, s4) != 1)
+        return err(16, "V4 set_suite_key 失败");
+    enc.seq = 1;
+    n = enc.encode(23, "seq one", 7, wire, (int)sizeof wire);
+    if (n != 36 || memcmp(wire, tlsrec12_v4, 36) != 0)
+        return err(17, "V4 seq=1 线字节不对");
+
+    /* V5: 任意 explicit deadbeefcafebabe，接收方只照读不比对 seq */
+    dec.init();
+    if (dec.set_suite_key(0xC02F, k16, s4) != 1)
+        return err(18, "V5 set_suite_key 失败");
+    n = dec.decode(tlsrec12_v5, 47, out, (int)sizeof out, &type);
+    if (n != 18 || type != 23 || memcmp(out, "arbitrary explicit", 18) != 0)
+        return err(19, "V5 任意 explicit 解不开");
+
+    /* V6/V7: 空明文 */
+    dec.init();
+    dec.set_suite_key(0xC02F, k16, s4);
+    n = dec.decode(tlsrec12_v6, 29, out, (int)sizeof out, &type);
+    if (n != 0 || type != 22)
+        return err(20, "V6 空明文 AES 解不对");
+    dec.init();
+    dec.set_suite_key(0xCCA8, kc, iv12);
+    n = dec.decode(tlsrec12_v7, 21, out, (int)sizeof out, &type);
+    if (n != 0 || type != 23)
+        return err(21, "V7 空明文 ChaCha 解不对");
+
+    /* V8: ChaCha20 seq=1 */
+    enc.init();
+    if (enc.set_suite_key(0xCCA8, kc, iv12) != 1)
+        return err(22, "V8 set_suite_key 失败");
+    enc.seq = 1;
+    n = enc.encode(23, "seq one", 7, wire, (int)sizeof wire);
+    if (n != 28 || memcmp(wire, tlsrec12_v8, 28) != 0)
+        return err(23, "V8 ChaCha seq=1 线字节不对");
+
+    /* wire_len 与 encode 返回长度一致 */
+    if (tlsrec12_wire_len(0xC02F, 13) != 42
+        || tlsrec12_wire_len(0xC030, 32) != 61
+        || tlsrec12_wire_len(0xCCA8, 23) != 44
+        || tlsrec12_wire_len(0x1234, 13) != -1
+        || tlsrec12_wire_len(0xC02F, -1) != -1
+        || tlsrec12_wire_len(0xC02F, TLSREC_MAX + 1) != -1)
+        return err(24, "tlsrec12_wire_len 不对");
+    if (tlsrec12_exp_len(0xC02F) != 8 || tlsrec12_exp_len(0xC030) != 8
+        || tlsrec12_exp_len(0xCCA8) != 0 || tlsrec12_exp_len(7) != -1)
+        return err(25, "tlsrec12_exp_len 不对");
+
+    /* 旧 set_key 仍走 1.3（0x1303），线格式逐字节保持 1.3 */
+    c13.init();
+    if (c13.set_key(k13, iv13) != 1)
+        return err(26, "set_key（1.3）失败");
+    n = c13.encode(23, "x", 1, wire, (int)sizeof wire);
+    if (n != 5 + 1 + 1 + 16 || wire[0] != 23)
+        return err(27, "1.3 set_key 记录格式变了");
+    if (c13.tls12 != 0)
+        return err(28, "1.3 实例 tls12 应为 0");
+}
+
+test "tlsrec12：伪造/篡改必失败且 seq 不前进" {
+    TlsRec dec = { 0 };
+    u8 k16[16] = { 0 };
+    u8 s4[4] = { 0xa0, 0xa1, 0xa2, 0xa3 };
+    u8 wire[64] = { 0 };
+    u8 bad[64] = { 0 };
+    u8 out[64] = { 0 };
+    u64 before = 0;
+    int type = 0;
+    int n = 0;
+    int i = 0;
+
+    for (i = 0; i < 16; i++)
+        k16[i] = (u8)i;
+    if (dec.set_suite_key(0xC02F, k16, s4) != 1)
+        return err(1, "装密钥失败");
+    /* V1 成功解一次，seq 变 1 */
+    if (dec.decode(tlsrec12_v1, 42, out, (int)sizeof out, &type) != 13)
+        return err(2, "V1 首解失败");
+    if (dec.seq_of() != 1)
+        return err(3, "首解后 seq 应为 1");
+    before = dec.seq_of();
+
+    /* 密文翻 1 bit（V4 seq=1）→ -1，seq 不动 */
+    memcpy(wire, tlsrec12_v4, 36);
+    wire[20] ^= 0x01;
+    if (dec.decode(wire, 36, out, (int)sizeof out, &type) != -1)
+        return err(4, "篡改密文应失败");
+    if (dec.seq_of() != before)
+        return err(5, "密文篡改后 seq 不该推进");
+
+    /* tag 翻 1 bit → -1，seq 不动 */
+    memcpy(wire, tlsrec12_v4, 36);
+    wire[35] ^= 0x80;
+    if (dec.decode(wire, 36, out, (int)sizeof out, &type) != -1)
+        return err(6, "篡改 tag 应失败");
+    if (dec.seq_of() != before)
+        return err(7, "tag 篡改后 seq 不该推进");
+
+    /* explicit 翻 1 bit → nonce 变 → 失败 */
+    memcpy(wire, tlsrec12_v4, 36);
+    wire[5] ^= 0x01;
+    if (dec.decode(wire, 36, out, (int)sizeof out, &type) != -1)
+        return err(8, "篡改 explicit 应失败");
+    if (dec.seq_of() != before)
+        return err(9, "explicit 篡改后 seq 不该推进");
+
+    /* 外层 type 23→22（AAD 变）→ 失败 */
+    memcpy(wire, tlsrec12_v4, 36);
+    wire[0] = 22;
+    if (dec.decode(wire, 36, out, (int)sizeof out, &type) != -1)
+        return err(10, "篡改 AAD type 应失败");
+    if (dec.seq_of() != before)
+        return err(11, "type 篡改后 seq 不该推进");
+
+    /* 头里长度字段改大但不配 reclen → -1 */
+    memcpy(wire, tlsrec12_v4, 36);
+    wire[4] ^= 0x01;
+    if (dec.decode(wire, 36, out, (int)sizeof out, &type) != -1)
+        return err(12, "改长度字段应失败");
+    if (dec.seq_of() != before)
+        return err(13, "长度篡改后 seq 不该推进");
+
+    /* 版本 0303→0301 → 拒绝 */
+    memcpy(wire, tlsrec12_v4, 36);
+    wire[2] = 0x01;
+    if (dec.decode(wire, 36, out, (int)sizeof out, &type) != -1)
+        return err(14, "版本 0301 应被拒");
+    if (dec.seq_of() != before)
+        return err(15, "版本篡改后 seq 不该推进");
+
+    /* 失败之后用原文再解一次应成功，证明 seq 只推进成功那一次 */
+    n = dec.decode(tlsrec12_v4, 36, out, (int)sizeof out, &type);
+    if (n != 7 || type != 23 || memcmp(out, "seq one", 7) != 0)
+        return err(16, "失败后原记录应还能解");
+    if (dec.seq_of() != before + 1)
+        return err(17, "成功解后 seq 应只加 1");
+}
+
+test "tlsrec12：CCS 明文与边界" {
+    TlsRec r = { 0 };
+    TlsRec r13 = { 0 };
+    u8 k16[16] = { 0 };
+    u8 k32[32] = { 0 };
+    u8 s4[4] = { 0xa0, 0xa1, 0xa2, 0xa3 };
+    u8 iv12[12] = { 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
+                    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab };
+    u8 wire[64] = { 0 };
+    u8 out[64] = { 0 };
+    u8 k13[32] = { 0 };
+    u8 iv13[12] = { 0 };
+    int type = 0;
+    int n = 0;
+    int i = 0;
+
+    for (i = 0; i < 16; i++)
+        k16[i] = (u8)i;
+    for (i = 0; i < 32; i++) {
+        k32[i] = (u8)i;
+        k13[i] = (u8)(i * 7 + 1);
+    }
+    for (i = 0; i < 12; i++)
+        iv13[i] = (u8)(0xa0 + i);
+
+    /* 1.2 keyed 实例的 CCS：明文、不计 seq、nrec++ */
+    if (r.set_suite_key(0xC02F, k16, s4) != 1)
+        return err(1, "0xC02F 装密钥失败");
+    n = r.encode(TLSREC_CT_CCS, "\x01", 1, wire, (int)sizeof wire);
+    if (n != 6)
+        return err(2, "CCS encode 长度应为 6");
+    if (wire[0] != 20 || wire[1] != 0x03 || wire[2] != 0x03
+        || wire[3] != 0 || wire[4] != 1 || wire[5] != 0x01)
+        return err(3, "CCS 明文线字节不对");
+    if (r.seq_of() != 0)
+        return err(4, "CCS encode 不该推进 seq");
+    n = r.decode(wire, 6, out, (int)sizeof out, &type);
+    if (n != 1 || type != 20 || out[0] != 0x01)
+        return err(5, "CCS decode 不对");
+    if (r.seq_of() != 0)
+        return err(6, "CCS decode 不该推进 seq");
+
+    /* 1.3 keyed 的 type 20 仍加密成 outer 23（1.3 语义不变） */
+    r13.init();
+    if (r13.set_key(k13, iv13) != 1)
+        return err(7, "1.3 装密钥失败");
+    n = r13.encode(TLSREC_CT_CCS, "\x01", 1, wire, (int)sizeof wire);
+    if (n != 5 + 1 + 1 + 16 || wire[0] != 23)
+        return err(8, "1.3 下 CCS 仍应加密为 outer 23");
+
+    /* 空明文 encode/解回 */
+    r.init();
+    r.set_suite_key(0xC02F, k16, s4);
+    n = r.encode(22, 0, 0, wire, (int)sizeof wire);
+    if (n != 29)
+        return err(9, "AES 空明文长度应为 5+8+0+16");
+    r.init();
+    r.set_suite_key(0xCCA8, k32, iv12);
+    n = r.encode(23, 0, 0, wire, (int)sizeof wire);
+    if (n != 21)
+        return err(10, "ChaCha 空明文长度应为 5+0+0+16");
+
+    /* 边界：超长、cap 差 1、type 非法、reclen 太短、body 太短、cap 不足 */
+    r.init();
+    r.set_suite_key(0xC02F, k16, s4);
+    if (r.encode(23, "x", TLSREC_MAX + 1, wire, (int)sizeof wire) != -1)
+        return err(11, "超长应 -1");
+    if (r.encode(23, "x", 1, wire, 5 + 8 + 1 + 16 - 1) != -1)
+        return err(12, "cap 差 1 应 -1");
+    if (r.encode(19, "x", 1, wire, (int)sizeof wire) != -1)
+        return err(13, "type 19 应 -1");
+    if (r.encode(25, "x", 1, wire, (int)sizeof wire) != -1)
+        return err(14, "type 25 应 -1");
+    if (r.decode(tlsrec12_v1, 4, out, (int)sizeof out, &type) != -1)
+        return err(15, "reclen=4 应 -1");
+    /* body 短于 exp+tag：构造一条头声称 body=23（<24）的记录 */
+    memcpy(wire, tlsrec12_v6, 29);
+    wire[3] = 0;
+    wire[4] = 23;
+    if (r.decode(wire, 28, out, (int)sizeof out, &type) != -1)
+        return err(16, "body 太短应 -1");
+    /* cap 小于明文长度 */
+    r.init();
+    r.set_suite_key(0xC02F, k16, s4);
+    if (r.decode(tlsrec12_v1, 42, out, 12, &type) != -1)
+        return err(17, "cap 12 < 明文 13 应 -1");
+    if (r.decode(tlsrec12_v1, 42, out, 13, &type) != 13)
+        return err(18, "cap 13 应正好成功");
+    if (r.seq_of() != 1)
+        return err(19, "失败 decode 不该推进 seq");
 }
