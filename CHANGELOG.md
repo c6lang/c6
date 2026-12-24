@@ -7,7 +7,36 @@
 
 ## 未发布
 
-（暂无）
+### `--split-c` 不再因闭包里的 `test` 块拒绝整程序（2026-12-24）
+
+- **动机**：`em_split_supported`（`std/analysis/emitc.c6`）把 `n_ts`（test 块）与
+  闭包/async/GC/spawn/接口/泛型实例并列为分片模式的拒绝项，而「每模块至少 3 个
+  test 块」是 C6 工程的普遍规范（下游 airouter 118 个模块里 72 个自带 test 块），
+  结果闭包里只要 import 到一个带 test 的模块，整程序就被拒——实测 156/156 全拒，
+  分片模式对真实工程永久不可用；test 块不发射时对产物没有任何语义影响，拒绝它
+  没有语言层面依据。
+- **改法（跳过，不是照发）**：新增 `em_test_wanted`（`-test` → 发；普通无 main →
+  同 native 静默跑；**`--split-c` → 恒不发**），`em_test_register`/`em_scan_decl`
+  （体不扫）/`em_collect_decl`（vtable/闭包不物化）四站点共用这一口径；
+  `em_split_body_decl` 把 `AD_TEST` 排除出分片规划（「只有 test 的源文件」不再
+  规划出空分片）；`em_test_runner` 加硬闸兜底。为什么必须跳过而不是照发不合成
+  runner：runner 只能落在共享头（stream 0），而共享头被每个分片 `#include`，
+  一份 `int32_t main` 就是 N 份重定义——正是逐文件模式已归档缺陷的放大版；
+  且 CLI 本就把 `-test` 限定在 `--single-c`。分片产物是 release 形态（c6c 自身
+  自举即走此路），release 语义下 test 不进产物，与 native「有 main 时 test 静默
+  跳过」同一条口径。
+- **不动其它拒绝项**：闭包/async/GC/spawn/接口/泛型实例六项原样保留（它们真的
+  还没有分片落点）；逐文件 `--emit-c`、`--single-c`、native 后端的语义与产物
+  逐字节不变。
+- **验证**：`make fast` 全绿（含 c99c6 语料 432/0、emitc 模块自身 test 46/0、
+  unitcheck 87/0、lint）；pmtest 因 `c6c.lock` 记录 emitc.c6 摘要而红，按既有流程
+  `c6c lock` 重生成后 88/0；`c6c99selfhost` 12/0（stage1 59 文件 / 逐字节 fixpoint /
+  stage2·stage3 sha 一致），且 stage1 产物与改动前逐字节相同（59 文件 diff rc=0）；
+  `c6c/tests/c99-cli.sh` 新增第 24 节 5 项回归（带 test 的两模块闭包出 2 分片 +
+  共享头、产物零 `int32_t main` 零 `c6test_`、分片经严格 cc 编译并与手写 main
+  链接跑通、含闭包/含接口的程序仍 rc1 且零产物），c99cli 136/0 → **141/0**。
+  下游 airouter 的 split 能力探针由「被拒」转「通过」（叶子模块出 7 分片、
+  严格 gcc 全过），逐文件主路径数字不变（ok=101 / fail=21）。
 
 ## 0.9.1 — 2026-12-21
 

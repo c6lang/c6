@@ -107,7 +107,8 @@
  *     `AD_MACRO`：发 `macro ... (not expanded)` 块注释并 `nerr++`；
  *     `AD_TEST`：普通编译无 main 时同 native 静默运行 test 块（发 `c6test_N`
  *       + 合成 runner main）；有 main 且未开 `-test` 只留 `test:` 块注释；
- *       开 `-test` 发全部 `c6test_N` 与 runner（支持过滤串）；
+ *       开 `-test` 发全部 `c6test_N` 与 runner（支持过滤串）；`--split-c`
+ *       一律不发也不扫体（runner 落共享头会变成 N 份 main，见 `em_test_wanted`）；
  *     结构体内联方法：发成 struct 后面的普通函数并注明 `method ...`。
  * - **未支持节点**：不静默丢弃：输出 `TODO emitc: <kind> @ line` 块注释（表达式
  *   位置再补一个 `0` 占位）并 `nerr++`；`emitc_finish` 返回 -2，调用方据此知道
@@ -866,6 +867,7 @@ static void em_def_name(EmitC *self, Str name);
 static void em_def_tag(EmitC *self, Str name);
 static void em_iface_name(EmitC *self, Str ifn);
 static Str em_sym_cname(EmitC *self, int i);
+static int em_test_wanted(EmitC *self);
 static void em_test_register(EmitC *self, AstDecl *d);
 static void em_test_func(EmitC *self, int n, AstDecl *d);
 static void em_ref_method_name(EmitC *self, Str sname, Str mname);
@@ -7148,9 +7150,13 @@ static void em_scan_decl(EmitC *self, AstDecl *d)
     } else {
         int old_ut = self->unemit_test;
 
-        if (d->kind == AD_TEST && !self->opts.test_mode && self->has_main)
+        if (d->kind == AD_TEST && !em_test_wanted(self))
             self->unemit_test = 1;
-        em_scan_stmt(self, d->body);
+        /* --split-c：test 体根本不落进任何分片，连扫都不扫。扫它会把体里的
+         * 闭包/泛型实例/spawn 记进 em_split_supported 的拒绝表——一个打算
+         * 完全不发射的构造，反倒把整个程序挡在分片模式门外。 */
+        if (d->kind != AD_TEST || !self->split_c)
+            em_scan_stmt(self, d->body);
         self->unemit_test = old_ut;
     }
     em_scan_params(self, d->params);
@@ -8171,10 +8177,11 @@ static void em_collect_decl(EmitC *self, AstDecl *d)
          * 作用域都要在里面收集，否则 -test 发射时 `Shape s = p;` 会当成
          * 「缺 vtable」。只在 -test 下收集：不开 -test 时 test 体根本不落进
          * 产物，收集来的按需物（vtable 等）会变成没人用的 static，严格
-         * -Werror 直接炸。test 块没有形参，sn_ 从空开始。 */
+         * -Werror 直接炸。test 块没有形参，sn_ 从空开始。
+         * --split-c 走同一个 em_test_wanted 口径：分片不承载 test，也就不
+         * 替 test 体物化任何 vtable/闭包。 */
         if ((d->kind == AD_FUNC
-             || (d->kind == AD_TEST
-                 && (self->opts.test_mode || !self->has_main)))
+             || (d->kind == AD_TEST && em_test_wanted(self)))
             && d->body) {
             int save = self->sn_n;
             int old_cap = self->cap_mode;
@@ -16322,6 +16329,28 @@ static void em_func_block_braces(EmitC *self, AstStmt *blk, AstParam *params)
  * 凭空多出一堆没人调用的函数把 -Werror 的严格编译打死。
  */
 
+/* test 块要不要进产物。三条口径与 native/逐文件模式同构：
+ *   1) `-test`（opts.test_mode）：发 `c6test_N` + 合成 runner —— 只有单文件
+ *      形态能这么做，CLI 已把 `-test` 限定在 `--single-c`（main.c6:1695
+ *      「-test 需要 --single-c（逐文件模式无法合成 test runner）」）。
+ *   2) 普通编译且程序没有 main：同 native 静默跑一遍 test 块（逐文件模式下
+ *      每片各合成一个 main，那是已知缺陷；本函数不改逐文件语义）。
+ *   3) **`--split-c` 一律不发**：分片模式的 runner 只能落在共享头（stream 0），
+ *      而共享头被每个分片 `#include`，一份 `int32_t main` 当场变成 N 份重定义
+ *      ——正是逐文件模式那条缺陷的放大版。分片产物是 release 形态（c6c 自身
+ *      自举就走这条），release 语义下 test 不进产物，与 native「有 main 时
+ *      test 静默跳过」同一条口径。 */
+static int em_test_wanted(EmitC *self)
+{
+    if (!self)
+        return 0;
+    if (self->opts.test_mode)
+        return 1;
+    if (self->split_c)
+        return 0;
+    return !self->has_main;
+}
+
 /* 扫描期登记（编号 = 下标；量长与落盘两趟看到的 AST 顺序一致，编号不会漂） */
 static void em_test_register(EmitC *self, AstDecl *d)
 {
@@ -16329,7 +16358,7 @@ static void em_test_register(EmitC *self, AstDecl *d)
 
     if (!self || !d || d->kind != AD_TEST)
         return;
-    if (!self->opts.test_mode && self->has_main)
+    if (!em_test_wanted(self))
         return;
     for (i = 0; i < self->n_ts; i++)
         if (self->ts_body[i] == d->body)
@@ -16460,6 +16489,12 @@ static void em_test_runner(EmitC *self)
     Str f = em_empty();
 
     if (!self || self->test_emitted)
+        return;
+    /* 硬闸：分片模式绝不合成本地入口。runner 只能写在共享头（stream 0），
+     * 而共享头被每个分片 `#include`，一份 `int32_t main` 就是 N 份重定义。
+     * 正常路径下 em_test_wanted 已经让 n_ts 恒为 0，这条兜底是给「将来有人
+     * 绕过口径把 -test 接到 split」的情况——宁可不出 runner，也不出 N 个 main。 */
+    if (self->split_c)
         return;
     /* freestanding 无 main：不跑静默 test runner（入口由 em_freestanding_main 接管） */
     if (self->freestanding_start && !self->opts.test_mode)
@@ -23509,6 +23544,11 @@ static int em_split_body_decl(EmitC *self, AstUnit *u, AstDecl *d)
         || d->kind == AD_UNION || d->kind == AD_ENUM
         || d->kind == AD_INTERFACE)
         return 0;
+    /* test 块不进分片（em_test_wanted 的 split 口径）：既不登记 `c6test_N`，
+     * 也不占分片名额——否则「只有 test 的源文件」会规划出一个空分片，被
+     * 驱动侧「每个分片必须有真实定义」当场拒掉。 */
+    if (d->kind == AD_TEST)
+        return 0;
     if (em_is_fwd_tag_decl(d))
         return 0;
     if (d->kind == AD_FUNC && (d->gparams || !d->body))
@@ -23659,17 +23699,21 @@ static void em_scan_program(EmitC *self, AstProgram *p)
 
 /* --split-c 可行性闸：共享头只承接类型/声明，函数体按源文件分片。源程序若
  * 触发了由发射器合成跨函数 helper 的特性（闭包、async、GC、spawn、接口、
- * 泛型实例、test runner），这些 helper 的归属不是任何源文件、且彼此跨片
- * 引用，本拆分路径明确拒绝而不是悄悄退化成单文件。c6c 自身源码只用切片
- * 运行时（由共享 c6rt 侧车承接），不会触发这里。 */
+ * 泛型实例），这些 helper 的归属不是任何源文件、且彼此跨片引用，本拆分路径
+ * 明确拒绝而不是悄悄退化成单文件。c6c 自身源码只用切片运行时（由共享 c6rt
+ * 侧车承接），不会触发这里。
+ * test 块**不在**拒绝表里：分片模式按 `em_test_wanted` 的口径根本不登记、不
+ * 扫描、不发射 test（runner 只能落共享头，那会是 N 份 main），所以一个带
+ * test 的闭包是完全合法的分片输入——每个模块都有 test 块是 C6 工程的常态
+ * （AGENTS 级规范），拿 test 拒绝整程序等于让分片模式对真实工程永久不可用。
+ * 其余六项一个没放开：它们是真的还没有分片落点。 */
 static int em_split_supported(EmitC *self)
 {
     if (!self)
         return 0;
     if (self->n_if > 0 || self->n_ifvt > 0 || self->n_csig > 0 || self->n_fl > 0
         || self->n_sp > 0 || self->n_gc_need > 0 || self->n_gc_roots > 0
-        || self->n_afn > 0 || self->n_gi > 0 || self->n_fi > 0
-        || self->n_ts > 0)
+        || self->n_afn > 0 || self->n_gi > 0 || self->n_fi > 0)
         return 0;
     return 1;
 }
@@ -23683,7 +23727,7 @@ static void em_program_all(EmitC *self, AstProgram *p)
         return;
     em_scan_program(self, p);
     if (self->split_c && !em_split_supported(self)) {
-        em_todo(self, "split-c: 程序用到闭包/async/GC/spawn/接口/泛型实例/test，暂不支持多文件分片",
+        em_todo(self, "split-c: 程序用到闭包/async/GC/spawn/接口/泛型实例，暂不支持多文件分片",
                 0, 0);
         return;
     }

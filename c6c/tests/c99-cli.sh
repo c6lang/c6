@@ -2175,6 +2175,148 @@ int main(void)
 EOF
 value_case lit_braced "$W/pos_braced_array.c6" 0 -1 1 'ba=9 8'
 
+# ---- 24. --split-c 与 test 块：闭包带 test 照常分片，且绝不合成入口 ----
+# 分片模式按 release 口径不登记、不扫描、不发射 test（em_test_wanted）：runner 只能
+# 落在共享头（stream 0），而共享头被每个分片 #include，一份 int32_t main 就是 N 份
+# 重定义。这里钉四件事：①带 test 的两模块闭包 rc0、出 2 个分片 + 1 个共享头；
+# ②所有产物里 int32_t main 与 c6test_ 都是 0 个（缺陷只能被跳过，不能被带进分片）；
+# ③分片能被严格 cc 编译并与手写 main 链接、跨片调用跑出正确值；④仍未支持的构造
+# （闭包、接口）照旧 rc1 且不落盘——修 test 不许顺手放开别的拒绝项。
+mkdir -p "$W/sp24/src/p24" "$W/sp24/src/p24c" "$W/sp24/src/p24i" "$W/sp24/out"
+cat >"$W/sp24/src/p24/a.c6" <<'EOF'
+module p24.a;
+
+int a_add(int a, int b)
+{
+    return a + b;
+}
+
+test "s24 a 加法" {
+    if (a_add(1, 2) != 3)
+        return err(1, "1+2 不等于 3");
+    return 0;
+}
+EOF
+cat >"$W/sp24/src/p24/b.c6" <<'EOF'
+module p24.b;
+import p24.a;
+
+int b_run(int x)
+{
+    return p24.a.a_add(x, 1);
+}
+
+test "s24 b 加法" {
+    if (b_run(1) != 3)
+        return err(2, "b_run(1) 不等于 3");
+    return 0;
+}
+EOF
+cat >"$W/sp24/main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include "b_split.h"
+
+int32_t main(void)
+{
+    printf("s24=%d\n", p24__b__b_run(41));
+    return 0;
+}
+EOF
+"$C6C" -I "$W/sp24/src" --emit-c --split-c -o "$W/sp24/out/" \
+    "$W/sp24/src/p24/b.c6" >"$W/sp24/em.out" 2>"$W/sp24/em.err"
+rc=$?
+n_shard=$(ls "$W/sp24/out"/*.c 2>/dev/null | wc -l)
+if [ "$rc" = 0 ] && [ "$n_shard" = 2 ] && [ -f "$W/sp24/out/b_split.h" ]; then
+    ok "split-c：闭包带 test 块照常分片（rc0、2 个分片 + 共享头）"
+else
+    bad "split-c：闭包带 test 块照常分片" "rc=$rc 分片=$n_shard $(tail -1 "$W/sp24/em.err")"
+fi
+n_main=$(grep -c 'int32_t main' "$W/sp24/out"/* 2>/dev/null | awk -F: '{s += $NF} END {print s + 0}')
+n_test=$(grep -c 'c6test_' "$W/sp24/out"/* 2>/dev/null | awk -F: '{s += $NF} END {print s + 0}')
+if [ "$n_main" = 0 ] && [ "$n_test" = 0 ]; then
+    ok "split-c：分片与共享头里零 int32_t main、零 c6test_（不合成入口）"
+else
+    bad "split-c：分片不合成入口" "main=$n_main c6test=$n_test"
+fi
+if strict_cc "$W/sp24/prog" -I"$W/sp24/out" "$W/sp24/out"/*.c "$W/sp24/main.c" \
+   && [ "$("$W/sp24/prog" 2>/dev/null)" = "s24=42" ]; then
+    ok "split-c：分片经严格 cc 编译 + 与手写 main 链接、跨片调用输出 s24=42"
+else
+    bad "split-c：分片严格编译链接运行" "$(head -2 "$W/cc.err")"
+fi
+# 反证一：闭包字面量仍在拒绝表里
+cat >"$W/sp24/src/p24c/a.c6" <<'EOF'
+module p24c.a;
+
+int a_add(int a, int b)
+{
+    return a + b;
+}
+
+int a_use(int v)
+{
+    int (*f)(int) = int(int x) { return a_add(x, 1); };
+    return f(v);
+}
+EOF
+cp "$W/sp24/src/p24/b.c6" "$W/sp24/src/p24c/b.c6"
+sed -i -e 's/^module p24\.b;/module p24c.b;/' -e 's/^import p24\.a;/import p24c.a;/' \
+    -e 's/p24\.a\.a_add(x, 1)/p24c.a.a_use(x)/' "$W/sp24/src/p24c/b.c6"
+mkdir -p "$W/sp24/outc"
+"$C6C" -I "$W/sp24/src" --emit-c --split-c -o "$W/sp24/outc/" \
+    "$W/sp24/src/p24c/b.c6" >"$W/sp24/emc.out" 2>"$W/sp24/emc.err"
+rc=$?
+if [ "$rc" != 0 ] && [ -z "$(ls "$W/sp24/outc" 2>/dev/null)" ] \
+   && grep -q '未支持构造' "$W/sp24/emc.err"; then
+    ok "split-c：含闭包的程序仍被拒且零产物（拒绝项没被顺手放开）"
+else
+    bad "split-c：含闭包的程序仍被拒" "rc=$rc 产物=$(ls "$W/sp24/outc" 2>/dev/null | wc -l) 条"
+fi
+# 反证二：interface 仍在拒绝表里
+cat >"$W/sp24/src/p24i/a.c6" <<'EOF'
+module p24i.a;
+
+interface Area { int area(); }
+
+struct Sq { int r; };
+typedef struct Sq Sq;
+
+int area(Sq *self) { return self->r * self->r; }
+
+int a_run(void)
+{
+    Sq q = { 3 };
+    Area a = q;
+    return a.area();
+}
+EOF
+cat >"$W/sp24/src/p24i/b.c6" <<'EOF'
+module p24i.b;
+import p24i.a;
+
+int b_run(void)
+{
+    return p24i.a.a_run();
+}
+
+test "s24i 反证" {
+    if (b_run() != 9)
+        return err(1, "面积不等于 9");
+    return 0;
+}
+EOF
+mkdir -p "$W/sp24/outi"
+"$C6C" -I "$W/sp24/src" --emit-c --split-c -o "$W/sp24/outi/" \
+    "$W/sp24/src/p24i/b.c6" >"$W/sp24/emi.out" 2>"$W/sp24/emi.err"
+rc=$?
+if [ "$rc" != 0 ] && [ -z "$(ls "$W/sp24/outi" 2>/dev/null)" ] \
+   && grep -q '未支持构造' "$W/sp24/emi.err"; then
+    ok "split-c：含接口的程序仍被拒且零产物"
+else
+    bad "split-c：含接口的程序仍被拒" "rc=$rc 产物=$(ls "$W/sp24/outi" 2>/dev/null | wc -l) 条"
+fi
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0

@@ -183,8 +183,12 @@ extern 全局；每个分片只放该源文件自己的函数体/全局定义，
 不是空壳文件。分片模式把顶层 `static`/`inline` 提升为外部链接，给未定长数组的 extern
 声明从定义的花括号初值推算显式上界（如 `extern const AsmBlob ASMBLOBS[13];`），并对
 同一名字的多条 tentative 顶层变量只保留选中的一条定义（如 `NLOOP`/`DEF_DEPTH`）。
-当前 `--split-c` 只支持不含闭包/async/GC/spawn/接口/泛型实例/test 的程序（c6c 自身
-满足），其它程序按显式 `em_todo` 报错且不落盘。单文件 `--single-c` 仍只作对照/其它
+当前 `--split-c` 只支持不含闭包/async/GC/spawn/接口/泛型实例的程序（c6c 自身
+满足），其它程序按显式 `em_todo` 报错且不落盘。**`test` 块不是拒绝条件**：分片
+模式按 `em_test_wanted` 的口径不登记/不扫描/不发射 test（runner 只能落共享头，
+而共享头被每片 `#include`，一份 `int32_t main` 就是 N 份重定义），所以闭包里带
+test 的合法程序照常分片；要跑 test 用 `-test --single-c`（CLI 已强制二者同用）。
+单文件 `--single-c` 仍只作对照/其它
 门禁，最终自举门禁走多文件 + 并行编译。
 
 逐文件输出布局：
