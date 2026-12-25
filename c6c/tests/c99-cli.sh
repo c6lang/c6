@@ -3055,6 +3055,70 @@ else
     bad "split-c：D/E/F/G/H 分片严格 cc" "rc=$? $(head -2 "$W/cc.err")"
 fi
 
+# ---- 28d. --split-c 跨模块同名 static 变量：去重只在「落地成同一个 C 符号」内 ----
+# 两个模块各有同名顶层 static 变量（一组 a 带初值/b 不带，一组 a 不带/b 带初值）。
+# 旧逻辑按短名跨模块去重、只留一条定义，另一个模块分片里引用的带模块前缀符号
+# 在链接期 undefined reference（airouter bill/bill_snap 的 bs_msg_buf、
+# bill_store/bill_scan 的 bs_bad 就是被这样吞掉的）。这里钉：各自定义都在分片
+# 里（带模块前缀），严格 cc 编译 + 链接 + 运行通过。
+mkdir -p "$W/sp28d/src/t" "$W/sp28d/out"
+cat >"$W/sp28d/src/t/a.c6" <<'EOF'
+module t.a;
+
+static int dup_init = 7;
+static int dup_late;
+
+int a_get(void) { return dup_init; }
+void a_set_late(int v) { dup_late = v; }
+int a_get_late(void) { return dup_late; }
+EOF
+cat >"$W/sp28d/src/t/b.c6" <<'EOF'
+module t.b;
+
+static int dup_init;
+static int dup_late = 11;
+
+int b_get(void) { return dup_init; }
+void b_set_init(int v) { dup_init = v; }
+int b_get_late(void) { return dup_late; }
+EOF
+cat >"$W/sp28d/src/main.c6" <<'EOF'
+module t.main;
+import t.a;
+import t.b;
+
+int main(void)
+{
+    if (a_get() != 7) return 1;
+    if (b_get_late() != 11) return 2;
+    b_set_init(5);
+    a_set_late(9);
+    if (b_get() != 5) return 3;
+    if (a_get_late() != 9) return 4;
+    return 0;
+}
+EOF
+"$C6C" --emit-c --split-c -I "$W/sp28d/src" -o "$W/sp28d/out/" \
+    "$W/sp28d/src/main.c6" >"$W/sp28d/em.out" 2>"$W/sp28d/em.err"
+rc=$?
+sp28d_a=$(ls "$W/sp28d/out/"*_t_a.c 2>/dev/null | head -1)
+sp28d_b=$(ls "$W/sp28d/out/"*_t_b.c 2>/dev/null | head -1)
+if [ "$rc" = 0 ] && [ -n "$sp28d_a" ] && [ -n "$sp28d_b" ] \
+   && grep -q 'int32_t t__a__dup_init = 7;' "$sp28d_a" \
+   && grep -q 'int32_t t__a__dup_late;' "$sp28d_a" \
+   && grep -q 'int32_t t__b__dup_init;' "$sp28d_b" \
+   && grep -q 'int32_t t__b__dup_late = 11;' "$sp28d_b"; then
+    ok "split-c：跨模块同名 static 各发各的定义（带初值/不带初值两组）"
+else
+    bad "split-c：跨模块同名 static 定义" "rc=$rc $(head -1 "$W/sp28d/em.err")"
+fi
+if strict_cc "$W/sp28d/prog" -I"$W/sp28d/out" "$W/sp28d/out"/*.c \
+   && "$W/sp28d/prog"; then
+    ok "split-c：跨模块同名 static 分片严格 cc 编译链接运行 rc0"
+else
+    bad "split-c：跨模块同名 static 分片严格 cc" "rc=$? $(head -2 "$W/cc.err")"
+fi
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0

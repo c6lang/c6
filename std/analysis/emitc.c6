@@ -29286,7 +29286,31 @@ static void em_split_copy_state(EmitC *dst, EmitC *src)
     em_vis_copy(dst, src->n_vis, src->vis_row);
 }
 
-static AstDecl *em_split_var_selected(EmitC *self, AstProgram *p, AstDecl *d)
+/* split 下一条顶层 AD_VAR 的最终 C 名是否相同：名字相同、且落地前缀相同。
+ * 模块前缀不同的同名 static/全局变量（airouter 的 air__bill__bs_msg_buf 与
+ * air__bill_snap__bs_msg_buf）是两个不同的 C 符号，不能按短名合并；`__`
+ * 开头的名字不加前缀（em_sym_external/em_split_static_decl 口径），各模块
+ * 都落地成裸名，仍算同名。 */
+static int em_split_var_same_cname(AstUnit *ua, AstDecl *a,
+                                   AstUnit *ub, AstDecl *b)
+{
+    if (!a || !b || a->name.s.len <= 0 || !em_str_eq(a->name, b->name))
+        return 0;
+    if (a->name.s.len > 1 && a->name.s.data[0] == '_'
+        && a->name.s.data[1] == '_')
+        return 1;
+    return em_str_eq(ua ? ua->module : em_empty(),
+                     ub ? ub->module : em_empty());
+}
+
+/* 在「会落地成同一个 C 符号」的顶层 AD_VAR 里选出一条定义（优先带初值的
+ * 那条）。同一 unit 的多个 tentative definition（c6c 自己 parse_decl /
+ * parse_stmt 各一份 `static int NLOOP;`）仍合成一个；不同模块的同名 static
+ * 各发各的——按短名跨模块去重会把后一个模块的定义整条吞掉（链接 undefined
+ * reference）。du 是 d 的所属 unit，必须由调用方从 p->units 的遍历里传入：
+ * plan 期 cur_unit 还没建立，em_decl_owner_unit 此时对谁都回 NULL。 */
+static AstDecl *em_split_var_selected(EmitC *self, AstProgram *p,
+                                      AstUnit *du, AstDecl *d)
 {
     AstUnit *u = 0;
     AstDecl *e = 0;
@@ -29298,7 +29322,7 @@ static AstDecl *em_split_var_selected(EmitC *self, AstProgram *p, AstDecl *d)
         for (e = u->decls; e; e = e->next) {
             if (!em_split_body_decl(self, u, e) || e->kind != AD_VAR)
                 continue;
-            if (!em_str_eq(e->name, d->name))
+            if (!em_split_var_same_cname(u, e, du, d))
                 continue;
             if (!sel)
                 sel = e;
@@ -29331,12 +29355,14 @@ int emitc_split_plan(EmitC *self, AstProgram *p)
         self->split_skip[i] = 0;
     }
     /* 第一遍：同名顶层 AD_VAR 去重，选出一条定义（优先带初值的那条），其余
-     * 记入 split_skip。单 TU C 的多个 tentative definition 在这里合成一个。 */
+     * 记入 split_skip。单 TU C 的多个 tentative definition 在这里合成一个；
+     * 去重范围限「落地成同一个 C 符号」（同 unit 或同模块前缀）——不同模块
+     * 的同名 static 落地符号带各自模块前缀，不能合并。 */
     for (u = p->units; u; u = u->next) {
         for (d = u->decls; d; d = d->next) {
             if (!em_split_body_decl(self, u, d) || d->kind != AD_VAR)
                 continue;
-            if (em_split_var_selected(self, p, d) == d)
+            if (em_split_var_selected(self, p, u, d) == d)
                 continue;
             if (self->split_skip_n >= EMITC_MAX_NAMES)
                 return -1;
