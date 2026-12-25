@@ -1,5 +1,5 @@
 {
-  "note": "public c6c（c6 -> AST -> 可读 C99）性能门禁阈值（c6c/bench/c99perf.py --assert 用）。语料在 c6c/bench/c99/，含一期扩展（slice.c6/foreach.c6/methods.c6）：单文件模式内联 c6 runtime（自包含，无 c6rt.h），逐文件模式额外发 c6rt.c（作为其中一个 .c 一起严格编译）。",
+  "note": "public c6c（c6 -> AST -> 可读 C99）性能门禁阈值（c6c/bench/c99perf.py --assert 用）。语料在 c6c/bench/c99/，含一期扩展（slice.c6/foreach.c6/methods.c6）与宽 import 闭包语料 wideclosure.c6（+ wide/m00..m19.c6 模块，c99perf 用 -I c6c/bench/c99/ 解析）：单文件模式内联 c6 runtime（自包含，无 c6rt.h），逐文件模式额外发 c6rt.c（作为其中一个 .c 一起严格编译）。",
   "run_ratio_max": 1.5,
   "run_ratio_note": "run_ratio = c99_run_ms / max(native_run_ms, 1)。生成 C 用宿主 cc -O2 编译，不应比原生 c6c 产出的可执行文件慢 1.5 倍以上。",
   "min_abs_ms": 5.0,
@@ -7,7 +7,7 @@
   "cc_ms_max": 2000,
   "cc_ms_note": "单个 bench 的单文件生成 C 经宿主 cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror 编译+链接的时间上限（ms，best-of-N）。若每次发射都内联整份运行时，约 1.2 MB 的 C 会远超这条。",
   "emit_ms_max": 1000,
-  "emit_ms_note": "public c6c 发射单个 bench 的耗时上限（ms，best-of-N，含一次 warmup）。",
+  "emit_ms_note": "public c6c 发射单个 bench 的耗时上限（ms，best-of-N，含一次 warmup）。也是 import 可见度缓存 + 符号表哈希（b2cd294）的性能门禁：wideclosure.c6（20 模块 × 20 函数 × 3 处跨模块引用）逐文件发射有缓存实测约 0.1s，去掉缓存（旧发射器线性扫 peers）实测 60s+ 超时；单文件模式两侧都远低于上限。",
   "emit_rss_mb_max": 256,
   "emit_rss_mb_note": "public c6c 发射单个 bench 的峰值 RSS 上限（MB，os.wait4 的 ru_maxrss）。",
   "size_ratio_max": 8.0,

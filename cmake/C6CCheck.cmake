@@ -115,6 +115,10 @@ c6c_target(tmplcheck ENV C6C=${C6C_BIN} COMMAND ./tests/tmpl-check.sh)
 # TAGNAME 反查表动态扩容：>512 个 struct/同名方法，验证方法真符号仍为
 # <Struct>_<method>（固定 512 槽时第 513 个起退化成裸名，出现同名碰撞）。
 c6c_target(tagnamecheck ENV C6C=${C6C_BIN} COMMAND ./tests/tagname-check.sh)
+# 方法表 METH_MAX 去重 + 满表响亮报错（修多 TU 假 missing-method）：模板实例
+# 两趟重复登记去重后不溢出、接口实现检查不误报；>8192 唯一方法报 1 条
+# 「方法表溢出」且不再刷假 missing-method。
+c6c_target(methcheck ENV C6C=${C6C_BIN} COMMAND ./tests/meth-check.sh)
 # 用 c6c 跑根目录 tests/regression.sh 里已经全绿的那批用例（列表单一数据源：
 # c6c/tests/regression-c6c.list）。交付物要能不带 tcc，这批回归就得能只靠 c6c 跑。
 c6c_target(regression-c6c ENV C6C=${C6C_BIN} COMMAND ./tests/regression-c6c.sh)

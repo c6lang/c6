@@ -1,0 +1,27 @@
+/* 宽 import 闭包语料：模块 wide.m03（20 个函数，链式 import 前 3 个模块，
+ * 偶数项转调更早模块的函数，制造跨模块符号可见度查询）。 */
+module wide.m03;
+import wide.m02;
+import wide.m01;
+import wide.m00;
+
+int f03_00(int x) { return x + 0; }
+int f03_01(int x) { return x + 1; }
+int f03_02(int x) { return x + 2; }
+int f03_03(int x) { return x + 3; }
+int f03_04(int x) { return x + 4; }
+int f03_05(int x) { return x + 5; }
+int f03_06(int x) { return x + 6; }
+int f03_07(int x) { return x + 7; }
+int f03_08(int x) { return x + 8; }
+int f03_09(int x) { return x + 9; }
+int f03_10(int x) { return x + 10; }
+int f03_11(int x) { return x + 11; }
+int f03_12(int x) { return x + 12; }
+int f03_13(int x) { return x + 13; }
+int f03_14(int x) { return x + 14; }
+int f03_15(int x) { return x + 15; }
+int f03_16(int x) { return x + 16; }
+int f03_17(int x) { return x + 17; }
+int f03_18(int x) { return x + 18; }
+int f03_19(int x) { return x + 19; }

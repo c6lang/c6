@@ -372,8 +372,11 @@ def main():
             os.makedirs(btmp, exist_ok=True)
 
             # a. 原生基线：c6c 编译同一份 bench
+            #    -I BENCH_DIR：语料可用 import 模块（如 wideclosure.c6 的
+            #    wide/m*.c6）；现有单文件语料没有 import，不受影响。
             native_bin = os.path.join(btmp, "native")
-            nb = measure_tool([c6c_path, "-o", native_bin, src], btmp,
+            nb = measure_tool([c6c_path, "-I", BENCH_DIR,
+                               "-o", native_bin, src], btmp,
                               args.runs, btmp, "native-build", warmup=1,
                               verbose=args.verbose)
             b["native_build_ms"] = nb["ms"]
@@ -410,6 +413,7 @@ def main():
                 b["single"] = s
                 out_c = os.path.join(btmp, "single.c")
                 em = measure_tool([c6c_path, "--emit-c", "--single-c",
+                                   "-I", BENCH_DIR,
                                    "-o", out_c, src], btmp, args.runs, btmp,
                                   "emit-single", warmup=1,
                                   verbose=args.verbose)
@@ -488,7 +492,7 @@ def main():
                 b["perfile"] = pf
                 pf_dir = os.path.join(btmp, "perfile")
                 os.makedirs(pf_dir, exist_ok=True)
-                em = measure_tool([c6c_path, "--emit-c",
+                em = measure_tool([c6c_path, "--emit-c", "-I", BENCH_DIR,
                                    "-o", pf_dir + os.sep, src], btmp,
                                   args.runs, btmp, "emit-perfile", warmup=1,
                                   verbose=args.verbose)
@@ -607,8 +611,8 @@ def main():
         "root": root,
         "c6c": c6c_path,
         "emit_commands": {
-            "single": [c6c_path, "--emit-c", "--single-c"],
-            "per-file": [c6c_path, "--emit-c"],
+            "single": [c6c_path, "--emit-c", "--single-c", "-I", BENCH_DIR],
+            "per-file": [c6c_path, "--emit-c", "-I", BENCH_DIR],
         },
         "cc": cc_path,
         "runs": args.runs,

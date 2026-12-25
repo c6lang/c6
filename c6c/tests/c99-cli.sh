@@ -3119,6 +3119,319 @@ else
     bad "split-c：跨模块同名 static 分片严格 cc" "rc=$? $(head -2 "$W/cc.err")"
 fi
 
+# ---- 29. 逐文件 / --split-c 放开 airouter 6 族源级构造（781ae5f）----
+# 6 族（每族各一条 ok/bad 形状断言，两种发射模式都要落到同一形状）：
+#   1) fstring expr type unknown：f-string 里插 catch 绑定字段 {e.id}/{e.msg}
+#      （catch 变量绑运行时发明的 struct c6_err_info，旧发射器推不出类型）以及
+#      切片 typedef 别名字段的 .data（`k.data.data`，旧发射器不解 typedef 别名）；
+#   2) catch operand type unknown：catch 操作数是接口指针接收者的方法调用
+#      （`sp->version(out) catch e`，旧发射器不剥指针、判不出接口且错发直调）；
+#   3) AE_AWAIT unsupported operand：模块限定 await 且目标模块是**传递依赖**
+#      （mid 只 import p29.link，link import timer；`await p29.timer.t_add(...)`），
+#      旧发射器只按 AE_IDENT 短名查 async 表；
+#   4) AE_ERR (use return err)：`return c ? err(5, "d-bad") : 7;` 表达式位置，
+#      旧发射器直接报未支持；
+#   5) AE_CATCH (unsupported position)：async 函数里声明式 catch
+#      （`int n = t_fail(x) catch e {...};`，旧 async decl 路径不调 hoist）；
+#   6) AE_AWAIT（裸，无带后缀）：await 落在 else-if 条件里（`x < 0 || !await f()`
+#      的宏体形状；旧 em_if_core 递归 else-if 不过 prep，await 没进 awmap）。
+# 口径：逐文件 `--emit-c`（多输入）与 `--emit-c --split-c` 两侧都 rc0、零未支持
+# 构造、分片经 `cc -std=c99 -O2 -pedantic -Wall -Wextra -Werror -pthread` 严格
+# 编译链接、运行输出与期望逐字一致（两模式互相对平）。
+mkdir -p "$W/p29/src/p29" "$W/p29/pf" "$W/p29/sp"
+cat >"$W/p29/src/p29/timer.c6" <<'EOF'
+module p29.timer;
+
+async int t_add(int x, int ms)
+{
+    return x + ms;
+}
+
+async int t_iszero(int x)
+{
+    return x == 0 ? 1 : 0;
+}
+
+int!error t_fail(int n)
+{
+    if (n < 0)
+        return err(11, "tneg");
+    return n;
+}
+EOF
+cat >"$W/p29/src/p29/link.c6" <<'EOF'
+module p29.link;
+import p29.timer;
+
+int link_idle(int x)
+{
+    return x;
+}
+EOF
+cat >"$W/p29/src/p29/istore.c6" <<'EOF'
+module p29.istore;
+import p29.timer;
+
+interface StoreS {
+    int version(int *out);
+}
+
+struct ImplS { int v; };
+
+typedef char[:] StrS;
+
+struct Kind {
+    StrS data;
+    int n;
+};
+
+static char fm_buf[64] = { 0 };
+
+int version(ImplS *self, int *out)
+{
+    *out = self->v;
+    return 0;
+}
+
+StoreS istore_make(ImplS *im)
+{
+    return *im;
+}
+
+int iface_probe(StoreS *sp, int *out)
+{
+    return sp->version(out) catch e {
+        return -1;
+    };
+}
+
+int fmt_in_catch(void)
+{
+    return p29.timer.t_fail(-1) catch e {
+        const char *s = f"id={e.id} msg={e.msg}";
+        int i = 0;
+
+        while (i < 63 && s[i]) {
+            fm_buf[i] = s[i];
+            i++;
+        }
+        fm_buf[i] = 0;
+        return 1;
+    };
+}
+
+int fmt_kind(int n)
+{
+    char buf[6] = { 'h', 'e', 'l', 'l', 'o', 0 };
+    Kind k = { { buf, 5 }, n };
+    const char *s = f"d={k.data.data} n={k.n}";
+    int i = 0;
+
+    while (i < 63 && s[i]) {
+        fm_buf[i] = s[i];
+        i++;
+    }
+    fm_buf[i] = 0;
+    return (int)k.data.len;
+}
+
+const char *fm_text(void)
+{
+    return fm_buf;
+}
+EOF
+cat >"$W/p29/src/p29/mid.c6" <<'EOF'
+module p29.mid;
+import p29.link;
+import p29.istore;
+
+async int m_call(int x)
+{
+    int y = await p29.timer.t_add(x, 5);
+
+    return y * 2;
+}
+
+async int m_cond(int x)
+{
+    int r = 0;
+
+    if (x < 0) {
+        r = 1;
+    } else if (x < 0 || !await p29.timer.t_iszero(x)) {
+        r = 2;
+    } else {
+        r = 3;
+    }
+    return r;
+}
+
+async int m_catch(int x)
+{
+    int n = p29.timer.t_fail(x) catch e {
+        return 100 + (int)e.id;
+    };
+
+    return n + 1;
+}
+
+int!error pick(int c)
+{
+    return c ? err(5, "d-bad") : 7;
+}
+EOF
+cat >"$W/p29/main.c6" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+import p29.mid;
+import p29.istore;
+
+static int last_id = 0;
+
+static int pick_catch(int c)
+{
+    last_id = 0;
+    return p29.mid.pick(c) catch e {
+        last_id = (int)e.id;
+        return 0;
+    };
+}
+
+int main(void)
+{
+    struct m_call_task *t1 = p29.mid.m_call(20);
+    struct m_cond_task *t2 = p29.mid.m_cond(0);
+    struct m_cond_task *t3 = p29.mid.m_cond(5);
+    struct m_catch_task *t4 = p29.mid.m_catch(-1);
+    struct m_catch_task *t5 = p29.mid.m_catch(3);
+    int v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0;
+    int pr = 0;
+    int out = 0;
+    int irc = 0;
+    char f1[64] = { 0 };
+    char f2[64] = { 0 };
+    int fl = 0;
+    ImplS im = { 9 };
+    StoreS iface = p29.istore.istore_make(&im);
+    StoreS *sp = &iface;
+
+    __c6_co_wait(t1);
+    v1 = t1->val;
+    __c6_co_destroy(t1);
+    __c6_co_wait(t2);
+    v2 = t2->val;
+    __c6_co_destroy(t2);
+    __c6_co_wait(t3);
+    v3 = t3->val;
+    __c6_co_destroy(t3);
+    __c6_co_wait(t4);
+    v4 = t4->val;
+    __c6_co_destroy(t4);
+    __c6_co_wait(t5);
+    v5 = t5->val;
+    __c6_co_destroy(t5);
+    pr = pick_catch(1);
+    irc = p29.istore.iface_probe(sp, &out);
+    p29.istore.fmt_in_catch();
+    snprintf(f1, sizeof(f1), "%s", p29.istore.fm_text());
+    fl = p29.istore.fmt_kind(2);
+    snprintf(f2, sizeof(f2), "%s", p29.istore.fm_text());
+    printf("v=%d,%d,%d,%d,%d pick=%d id=%d ist=%d,%d f1=%s f2=%s len=%d\n",
+           v1, v2, v3, v4, v5, pr, last_id, irc, out, f1, f2, fl);
+    return 0;
+}
+EOF
+"$C6C" -I "$W/p29/src" --emit-c -o "$W/p29/pf/" \
+    "$W/p29/src/p29/timer.c6" "$W/p29/src/p29/link.c6" \
+    "$W/p29/src/p29/istore.c6" "$W/p29/src/p29/mid.c6" \
+    "$W/p29/main.c6" >"$W/p29/pf.out" 2>"$W/p29/pf.err"
+pf_rc=$?
+"$C6C" -I "$W/p29/src" --emit-c --split-c -o "$W/p29/sp/" \
+    "$W/p29/main.c6" >"$W/p29/sp.out" 2>"$W/p29/sp.err"
+sp_rc=$?
+p29_want="v=50,3,2,111,4 pick=0 id=5 ist=0,9 f1=id=11 msg=tneg f2=d=hello n=2 len=5"
+p29_pf_mid="$W/p29/pf/mid.c"
+p29_pf_ist="$W/p29/pf/istore.c"
+p29_sp_mid=$(ls "$W/p29/sp/"*_p29_mid.c 2>/dev/null | head -1)
+p29_sp_ist=$(ls "$W/p29/sp/"*_p29_istore.c 2>/dev/null | head -1)
+p29_sp_timer=$(ls "$W/p29/sp/"*_p29_timer.c 2>/dev/null | head -1)
+if [ "$pf_rc" = 0 ] && [ ! -s "$W/p29/pf.err" ] \
+   && [ -s "$W/p29/pf/main.c" ] && [ -s "$p29_pf_mid" ] \
+   && [ -s "$p29_pf_ist" ] && [ -s "$W/p29/pf/timer.c" ] \
+   && ! grep -q '未支持构造' "$W/p29/pf.out" "$W/p29/pf.err"; then
+    ok "p29：逐文件 --emit-c 6 族夹具 rc0、零未支持构造、产物齐"
+else
+    bad "p29：逐文件 --emit-c 6 族夹具" "rc=$pf_rc $(head -1 "$W/p29/pf.err")"
+fi
+if [ "$sp_rc" = 0 ] && [ ! -s "$W/p29/sp.err" ] \
+   && [ -s "$W/p29/sp/main_split.h" ] && [ -n "$p29_sp_mid" ] \
+   && [ -s "$p29_sp_mid" ] && [ -n "$p29_sp_ist" ] \
+   && [ -s "$p29_sp_ist" ] && [ -n "$p29_sp_timer" ] \
+   && [ -s "$p29_sp_timer" ] \
+   && ! grep -q '未支持构造' "$W/p29/sp.out" "$W/p29/sp.err"; then
+    ok "p29：--split-c 6 族夹具 rc0、零未支持构造、分片与共享头齐"
+else
+    bad "p29：--split-c 6 族夹具" "rc=$sp_rc $(head -1 "$W/p29/sp.err")"
+fi
+if grep -q 'c6_fmt_int((long long)(e.id)' "$p29_pf_ist" \
+   && grep -q 'c6_fmt_str((const char \*)(e.msg)' "$p29_pf_ist" \
+   && grep -q 'c6_fmt_str((const char \*)(k.data.data)' "$p29_pf_ist" \
+   && grep -q 'c6_fmt_int((long long)(e.id)' "$p29_sp_ist" \
+   && grep -q 'c6_fmt_str((const char \*)(e.msg)' "$p29_sp_ist" \
+   && grep -q 'c6_fmt_str((const char \*)(k.data.data)' "$p29_sp_ist"; then
+    ok "p29 族1/6：f-string 插 catch e 字段与切片 typedef .data 都发成 c6_fmt_*"
+else
+    bad "p29 族1/6：f-string 表达式类型" "形状不符（$(basename "$p29_pf_ist")/$(basename "$p29_sp_ist")）"
+fi
+if grep -q '((sp)->vt->version)((sp)->obj, out)' "$p29_pf_ist" \
+   && grep -q '((sp)->vt->version)((sp)->obj, out)' "$p29_sp_ist"; then
+    ok "p29 族2/6：接口指针接收者的方法调用发成 vt 分派（catch 操作数有类型）"
+else
+    bad "p29 族2/6：接口指针 catch 操作数" "未发成 vt 分派"
+fi
+if grep -q '(void \*)(p29__timer__t_add(' "$p29_pf_mid" \
+   && grep -q '(void \*)(p29__timer__t_add(' "$p29_sp_mid"; then
+    ok "p29 族3/6：模块限定 await（传递依赖）发成 async 包装器调用"
+else
+    bad "p29 族3/6：AE_AWAIT unsupported operand" "未找到 p29__timer__t_add 调用"
+fi
+if grep -q 'return c ? (c6_err_set(5, "d-bad"), -1) : 7;' "$p29_pf_mid" \
+   && grep -q 'return c ? (c6_err_set(5, "d-bad"), -1) : 7;' "$p29_sp_mid"; then
+    ok "p29 族4/6：三元 err(id,msg) 发成 (c6_err_set(..), -1) 逗号表达式"
+else
+    bad "p29 族4/6：AE_ERR (use return err)" "三元 err 形状不符"
+fi
+if grep -qE 'int32_t c6_try[0-9]+ = p29__timer__t_fail\(' "$p29_pf_mid" \
+   && grep -q '100 + (int32_t)e.id' "$p29_pf_mid" \
+   && grep -qE 'int32_t c6_try[0-9]+ = p29__timer__t_fail\(' "$p29_sp_mid" \
+   && grep -q '100 + (int32_t)e.id' "$p29_sp_mid"; then
+    ok "p29 族5/6：async 函数声明式 catch 提升成 try 临时量"
+else
+    bad "p29 族5/6：AE_CATCH (unsupported position)" "声明式 catch 未提升"
+fi
+if grep -q '(void \*)(p29__timer__t_iszero(' "$p29_pf_mid" \
+   && grep -q 'c6_co_await2(' "$p29_pf_mid" \
+   && grep -q '(void \*)(p29__timer__t_iszero(' "$p29_sp_mid" \
+   && grep -q 'c6_co_await2(' "$p29_sp_mid"; then
+    ok "p29 族6/6：else-if 条件里的 await 也进 awmap（发成 c6_co_await2）"
+else
+    bad "p29 族6/6：AE_AWAIT（else-if 条件）" "else-if await 未登记"
+fi
+if strict_cc "$W/p29/pf_prog" -pthread -I"$W/p29/pf" "$W/p29/pf"/*.c \
+   && [ "$("$W/p29/pf_prog" 2>/dev/null)" = "$p29_want" ]; then
+    ok "p29：逐文件 6 族夹具严格 cc 编译链接运行输出对平"
+else
+    bad "p29：逐文件严格编译/运行" \
+        "rc=$? $(head -2 "$W/cc.err") out=$("$W/p29/pf_prog" 2>/dev/null)"
+fi
+if strict_cc "$W/p29/sp_prog" -pthread -I"$W/p29/sp/" "$W/p29/sp"/*.c \
+   && [ "$("$W/p29/sp_prog" 2>/dev/null)" = "$p29_want" ]; then
+    ok "p29：split 6 族夹具严格 cc 编译链接运行输出对平"
+else
+    bad "p29：split 严格编译/运行" \
+        "rc=$? $(head -2 "$W/cc.err") out=$("$W/p29/sp_prog" 2>/dev/null)"
+fi
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0

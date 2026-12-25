@@ -1,0 +1,27 @@
+/* 宽 import 闭包语料：模块 wide.m15（20 个函数，链式 import 前 3 个模块，
+ * 偶数项转调更早模块的函数，制造跨模块符号可见度查询）。 */
+module wide.m15;
+import wide.m14;
+import wide.m13;
+import wide.m12;
+
+int f15_00(int x) { return wide.m14.f14_00(x) + 1; }
+int f15_01(int x) { return x + 1; }
+int f15_02(int x) { return wide.m12.f12_02(x) + 1; }
+int f15_03(int x) { return x + 3; }
+int f15_04(int x) { return wide.m13.f13_04(x) + 1; }
+int f15_05(int x) { return x + 5; }
+int f15_06(int x) { return wide.m14.f14_06(x) + 1; }
+int f15_07(int x) { return x + 7; }
+int f15_08(int x) { return wide.m12.f12_08(x) + 1; }
+int f15_09(int x) { return x + 9; }
+int f15_10(int x) { return wide.m13.f13_10(x) + 1; }
+int f15_11(int x) { return x + 11; }
+int f15_12(int x) { return wide.m14.f14_12(x) + 1; }
+int f15_13(int x) { return x + 13; }
+int f15_14(int x) { return wide.m12.f12_14(x) + 1; }
+int f15_15(int x) { return x + 15; }
+int f15_16(int x) { return wide.m13.f13_16(x) + 1; }
+int f15_17(int x) { return x + 17; }
+int f15_18(int x) { return wide.m14.f14_18(x) + 1; }
+int f15_19(int x) { return x + 19; }
