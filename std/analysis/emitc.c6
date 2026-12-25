@@ -18789,6 +18789,97 @@ static int em_asm_stmt(EmitC *self, Str t)
     return 0;
 }
 
+/* ---- case/default 分支体里的裸 defer/errdefer/thread/cleanup 声明 ----
+ *
+ * C 的 `case X:` 后面直接是语句，分支体本身没有块作用域，于是分支里直接写
+ * 的 defer/errdefer（以及同口径的 `thread`、`__attribute__((cleanup(fn)))`
+ * 声明、托管局部量声明）在发射期会被判成「needs block scope」。这里在
+ * switch 发射时给**确实含这类语句**的分支体套一层 `{ ... }`：块内语句按块
+ * 直接子语句发（stmt_direct=1），作用域栈/清理栈走 em_push_scope/
+ * em_pop_scope，break/continue/return/goto 的清理口径与普通块完全一致。
+ * 不含这类语句的分支不套块，产物逐字节不变。 */
+static int em_arm_stmt_needs_block(EmitC *self, AstStmt *s)
+{
+    AstDecl *d = 0;
+
+    if (!self || !s)
+        return 0;
+    if (s->kind == AS_DEFER || s->kind == AS_ERRDEFER || s->kind == AS_THREAD)
+        return 1;
+    if (s->kind == AS_LABEL)
+        return s->body ? em_arm_stmt_needs_block(self, s->body) : 0;
+    /* async 体里的 cleanup 声明/托管局部量走帧字段登记，不看 is_direct，
+     * 改前就能在 case 分支里发射——不因本批给它们套块（保持产物不变）。 */
+    if (s->kind != AS_DECL || self->async_active)
+        return 0;
+    for (d = s->decls; d; d = d->next) {
+        if (d->kind != AD_VAR)
+            continue;
+        if (d->cleanup.s.len > 0)
+            return 1;
+        if (d->flags & (AST_DF_STATIC | AST_DF_EXTERN))
+            continue;
+        if (em_gc_kind_of(d->type, 0) > 0)
+            return 1;
+        if (em_gc_array_info(d->type, 0, 0) > 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* 从分支体第一条语句往后看到下一个 case/default 标号为止：任一语句需要
+ * 块作用域就给整个分支体套块（defer 的作用域 = 这个块）。 */
+static int em_arm_needs_block(EmitC *self, AstStmt *t)
+{
+    AstStmt *u = 0;
+
+    for (u = t; u; u = u->next) {
+        if (u->kind == AS_CASE || u->kind == AS_DEFAULT)
+            break;
+        if (em_arm_stmt_needs_block(self, u))
+            return 1;
+    }
+    return 0;
+}
+
+static void em_arm_block_open(EmitC *self)
+{
+    em_indent(self);
+    em_str(self, "{\n");
+    self->indent++;
+    em_push_scope(self);
+}
+
+static void em_arm_block_close(EmitC *self)
+{
+    em_pop_scope(self);
+    self->indent--;
+    em_indent(self);
+    em_str(self, "}\n");
+}
+
+/* 发分支体的一条语句：分支需要块时先在第一条语句前开块，块内按块直接
+ * 子语句发；不需要块时保持原来的缩进 + em_stmt 口径。 */
+static void em_arm_stmt(EmitC *self, AstStmt *t, int *in_blk, int *checked)
+{
+    if (!*checked) {
+        if (em_arm_needs_block(self, t)) {
+            em_arm_block_open(self);
+            *in_blk = 1;
+        }
+        *checked = 1;
+    }
+    if (*in_blk) {
+        self->stmt_direct = 1;
+        em_stmt(self, t);
+        self->stmt_direct = 0;
+    } else {
+        self->indent++;
+        em_stmt(self, t);
+        self->indent--;
+    }
+}
+
 /* ================= GNU 区间 case `case lo ... hi:`（批次 15）=================
  *
  * parse.c6 早就把上界存进 AS_CASE.expr2（ps_case 里 `if (ps_accept(self,"...")) expr2 = ps_cond(self);`），
@@ -18811,6 +18902,7 @@ static int em_asm_stmt(EmitC *self, Str t)
  * 4. 不含区间 case 的 switch 走**逐字节不变**的老路径（em_ice_expr 原字面量写法
  *    也保留），tests/c 里没有区间语料，所以尺子数不应被本批推动。
  */
+
 static void em_switch_cases(EmitC *self, AstStmt *it)
 {
     AstStmt *seg_s[EMITC_CASE_MAX] = { 0 };  /* 对应的 AS_CASE 语句 */
@@ -18824,6 +18916,8 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
     int has_range = 0;
     int truncated = 0;
     int arm_stmt = 0;
+    int arm_blk = 0;
+    int arm_checked = 0;
     int i = 0;
     int j = 0;
     int idx = -1;
@@ -18848,6 +18942,11 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
              * `-std=c99 -Werror=implicit-fallthrough` 需要；C99 下注释合法、
              * 不改任何语义，空标号/终结语句支不补（保持原产物字节）。 */
             if (t->kind == AS_CASE || t->kind == AS_DEFAULT) {
+                if (arm_blk) {
+                    em_arm_block_close(self);
+                    arm_blk = 0;
+                }
+                arm_checked = 0;
                 if (arm_stmt && !self->flow_dead) {
                     em_indent(self);
                     em_str(self, "/* fall through */\n");
@@ -18876,12 +18975,12 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
                     em_str(self, ";\n");
                 }
             } else {
-                self->indent++;
-                em_stmt(self, t);
-                self->indent--;
+                em_arm_stmt(self, t, &arm_blk, &arm_checked);
                 arm_stmt = 1;
             }
         }
+        if (arm_blk)
+            em_arm_block_close(self);
         return;
     }
     /* 登记：每个 AS_CASE 一条 seg，折叠值域。普通单值 case 折不动不改口径
@@ -18952,6 +19051,11 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
      * 老口径 em_ice_expr（原字面量写法不变）。body 是后续兄弟语句，天然共享一份。 */
     for (t = it; t; t = t->next) {
         if (t->kind == AS_CASE || t->kind == AS_DEFAULT) {
+            if (arm_blk) {
+                em_arm_block_close(self);
+                arm_blk = 0;
+            }
+            arm_checked = 0;
             if (arm_stmt && !self->flow_dead) {
                 em_indent(self);
                 em_str(self, "/* fall through */\n");
@@ -19011,12 +19115,12 @@ static void em_switch_cases(EmitC *self, AstStmt *it)
                 em_str(self, ";\n");
             }
         } else {
-            self->indent++;
-            em_stmt(self, t);
-            self->indent--;
+            em_arm_stmt(self, t, &arm_blk, &arm_checked);
             arm_stmt = 1;
         }
     }
+    if (arm_blk)
+        em_arm_block_close(self);
 }
 
 static int em_spawn_find(EmitC *self, AstStmt *s)

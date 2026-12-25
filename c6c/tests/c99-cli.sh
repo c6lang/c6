@@ -2673,6 +2673,89 @@ else
     bad "缺陷⑤：single-c 静默 runner 被误砍" "rc=$rc main=$(grep -c 'int32_t main(' "$W/pf25/one.c" 2>/dev/null) c6test=$(grep -c '^void c6test_' "$W/pf25/one.c" 2>/dev/null)"
 fi
 
+
+# ---- 26. case/default 分支体里的裸 defer（break/return/fallthrough 都要清理）----
+# 改前 case 分支体没有块作用域，`defer` 直接 em_todo「AS_DEFER (needs block
+# scope)」（airouter src/air/opreg.c6:496 撞的就是这条）。修法：只给含这类
+# 语句的分支体套 `{ ... }`，其余分支产物逐字节不变。这里钉语义：
+#   case 1: defer + break      -> 清理在 break 前执行（trace=132）
+#   case 2: defer + return     -> 清理在 return 前执行（trace=45, r=7）
+#   case 3: defer + fallthrough-> 清理在离开分支块时执行，再进 case 4（trace=678）
+#   default: defer + break     -> 同样清理（trace=91）
+mkdir -p "$W/dic26"
+cat >"$W/dic26/src.c6" <<'EOF'
+#include <stdio.h>
+
+static int trace = 0;
+
+static void add(int v)
+{
+    trace = trace * 10 + v;
+}
+
+static int sw(int x)
+{
+    switch (x) {
+    case 1:
+        add(1);
+        defer add(2);
+        add(3);
+        break;
+    case 2:
+        add(4);
+        defer add(5);
+        return 7;
+    case 3:
+        add(6);
+        defer add(7);
+    case 4:
+        add(8);
+        break;
+    default:
+        add(9);
+        defer add(1);
+        break;
+    }
+    return 0;
+}
+
+int main(void)
+{
+    int r = 0;
+
+    trace = 0;
+    r = sw(1);
+    printf("c1=%d t=%d\n", r, trace);
+    trace = 0;
+    r = sw(2);
+    printf("c2=%d t=%d\n", r, trace);
+    trace = 0;
+    r = sw(3);
+    printf("c3=%d t=%d\n", r, trace);
+    trace = 0;
+    r = sw(9);
+    printf("c9=%d t=%d\n", r, trace);
+    return 0;
+}
+EOF
+"$C6C" --emit-c --single-c -o "$W/dic26/src.c" "$W/dic26/src.c6" \
+    >"$W/dic26/em.out" 2>"$W/dic26/em.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -s "$W/dic26/src.c" ] \
+   && ! grep -q 'AS_DEFER' "$W/dic26/em.err"; then
+    ok "case 分支裸 defer：发射 rc0 且无 needs block scope"
+else
+    bad "case 分支裸 defer：发射" "rc=$rc $(head -1 "$W/dic26/em.err")"
+fi
+printf 'c1=0 t=132\nc2=7 t=45\nc3=0 t=678\nc9=0 t=91\n' >"$W/dic26/want"
+if strict_cc "$W/dic26/prog" "$W/dic26/src.c" \
+   && "$W/dic26/prog" >"$W/dic26/got" 2>"$W/dic26/run.err" \
+   && cmp -s "$W/dic26/got" "$W/dic26/want"; then
+    ok "case 分支裸 defer：break/return/fallthrough/default 清理顺序正确"
+else
+    bad "case 分支裸 defer：运行输出" "rc=$? got=[$(tr '\n' '|' <"$W/dic26/got" 2>/dev/null)] $(head -1 "$W/cc.err")"
+fi
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0
