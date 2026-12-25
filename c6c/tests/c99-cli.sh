@@ -2317,6 +2317,99 @@ else
     bad "split-c：含接口的程序仍被拒" "rc=$rc 产物=$(ls "$W/sp24/outi" 2>/dev/null | wc -l) 条"
 fi
 
+# ---- 25. 逐文件模式与 test 块：多 TU 交付不合成入口（缺陷⑤）----
+# 逐文件 --emit-c 的产物只是多 TU 交付里的一片。改前「自带 test 块且程序没有
+# main」的 TU 每片各合成一份 int32_t main + 一份 c6test_N（em_test_wanted 落
+# 到 !has_main 分支），下游 airouter 的 build/c99/units 实测 64 份 main、
+# c6test_ 2972 次——单 TU 各自能编，同一条链接必然 duplicate symbol 'main'，
+# C99 交付路径在链接段永远不可能变绿。本节钉四件事：
+# ①两个自带 test 块、无 main 的模块逐文件发射 rc0、各出一个 .c；
+# ②两个 .c（含 c6rt.c）里 int32_t main 与 c6test_ 都是 0 个（test 不进
+#   release 产物，与 native「有 main 时 test 静默跳过」同口径）；
+# ③两个 .c 与一份手写 main 严格 cc **链接**跑出正确值——baseline 在这一步
+#   报 multiple definition of 'main'，本条就是缺陷⑤的链接期证据；
+# ④--single-c 的静默 runner 照发（它是 c99c6 §5 c99test.c6「emit→严格 cc
+#   链接→运行」的唯一入口，不许被这条修复顺手砍掉）。
+mkdir -p "$W/pf25/src/p25/a" "$W/pf25/src/p25/b" "$W/pf25/out"
+cat >"$W/pf25/src/p25/a/a.c6" <<'EOF'
+module p25.a;
+
+int a_add(int a, int b)
+{
+    return a + b;
+}
+
+test "p25 a 加法" {
+    if (a_add(1, 2) != 3)
+        return err(1, "1+2 不等于 3");
+    return 0;
+}
+EOF
+cat >"$W/pf25/src/p25/b/b.c6" <<'EOF'
+module p25.b;
+import p25.a;
+
+int b_run(int x)
+{
+    return p25.a.a_add(x, 1);
+}
+
+test "p25 b 加法" {
+    if (b_run(1) != 3)
+        return err(2, "b_run(1) 不等于 3");
+    return 0;
+}
+EOF
+cat >"$W/pf25/main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+
+int32_t p25__a__a_add(int32_t x, int32_t y);
+int32_t p25__b__b_run(int32_t x);
+
+int32_t main(void)
+{
+    printf("p25=%d\n", p25__b__b_run(41));
+    return 0;
+}
+EOF
+"$C6C" -I "$W/pf25/src" --emit-c -o "$W/pf25/out/" \
+    "$W/pf25/src/p25/a/a.c6" "$W/pf25/src/p25/b/b.c6" \
+    >"$W/pf25/em.out" 2>"$W/pf25/em.err"
+rc=$?
+n_pf=$(ls "$W/pf25/out"/*.c 2>/dev/null | wc -l)
+if [ "$rc" = 0 ] && [ "$n_pf" -ge 2 ] && [ -s "$W/pf25/out/a.c" ] \
+        && [ -s "$W/pf25/out/b.c" ]; then
+    ok "缺陷⑤：自带 test 块且无 main 的两模块逐文件发射 rc0（2 个 .c）"
+else
+    bad "缺陷⑤：逐文件发射" "rc=$rc 产物=$n_pf $(head -1 "$W/pf25/em.err")"
+fi
+n_main25=$(grep -c 'int32_t main' "$W/pf25/out"/*.c 2>/dev/null | awk -F: '{s += $NF} END {print s + 0}')
+n_test25=$(grep -c 'c6test_' "$W/pf25/out"/*.c 2>/dev/null | awk -F: '{s += $NF} END {print s + 0}')
+if [ "$n_main25" = 0 ] && [ "$n_test25" = 0 ]; then
+    ok "缺陷⑤：逐文件产物零 int32_t main、零 c6test_（多 TU 不合成入口）"
+else
+    bad "缺陷⑤：逐文件产物不合成入口" "main=$n_main25 c6test=$n_test25"
+fi
+if strict_cc "$W/pf25/prog" -I"$W/pf25/out" "$W/pf25/out"/*.c "$W/pf25/main.c" \
+   && [ "$("$W/pf25/prog" 2>/dev/null)" = "p25=42" ]; then
+    ok "缺陷⑤：逐文件产物 + 手写 main 同一链接跑出 p25=42（改前 duplicate main）"
+else
+    bad "缺陷⑤：多 TU 链接运行" "$(head -2 "$W/cc.err")"
+fi
+# 反证：--single-c 的静默 runner 必须还在（rule 4）
+rm -f "$W/pf25/one.c"
+"$C6C" -I "$W/pf25/src" --emit-c --single-c -o "$W/pf25/one.c" \
+    "$W/pf25/src/p25/a/a.c6" >"$W/pf25/one.out" 2>"$W/pf25/one.err"
+rc=$?
+if [ "$rc" = 0 ] \
+   && [ "$(grep -c 'int32_t main(' "$W/pf25/one.c")" = 1 ] \
+   && [ "$(grep -c '^void c6test_' "$W/pf25/one.c")" = 1 ]; then
+    ok "缺陷⑤：--single-c 无 main 仍发静默 runner（c99test.c6 的唯一入口未动）"
+else
+    bad "缺陷⑤：single-c 静默 runner 被误砍" "rc=$rc main=$(grep -c 'int32_t main(' "$W/pf25/one.c" 2>/dev/null) c6test=$(grep -c '^void c6test_' "$W/pf25/one.c" 2>/dev/null)"
+fi
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0

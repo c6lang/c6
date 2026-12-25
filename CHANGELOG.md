@@ -7,6 +7,40 @@
 
 ## 未发布
 
+### `--emit-c` 逐文件（多 TU）模式不再发 test 块 / 合成 runner main（2026-12-24）
+
+- **动机（airouter 归档缺陷⑤）**：上一批引入统一口径 `em_test_wanted` 时把
+  「普通构建且程序无 main 就发 `c6test_N` + 静默 runner」保留给了**逐文件模式**
+  （`--emit-c` 不带 `--single-c`/`--split-c`）。但逐文件产物是多 TU 交付里的一片：
+  同一条链接里每个「自带 test 块且没有 main」的 TU 各自合成一份 `int32_t main`，
+  链接期必然 duplicate symbol。下游 airouter 实测 `build/c99/units` 里 **64 份
+  `int32_t main`、`c6test_` 出现 2972 次**——逐文件 C99 交付路径在链接段永远不
+  可能变绿，与修掉多少非合规源码无关。
+- **落点判定（runner 确有合法用途，只砍多 TU）**：静默 runner 的唯一合法入口是
+  「`--emit-c --single-c` 产出一份能直接跑的测试二进制」，且**门禁真依赖它**
+  （`c6c/tests/c99-c6.sh` §5 用 `--emit-c --single-c`、不带 `-test` 发射
+  `tests/c99/c99test.c6`——15 块 test、无 main——再严格 cc **链接并运行**、比
+  `// OUTPUT`）。冲突只在多 TU 链接发生，单 TU 无此问题。CLI 本就把 `-test`
+  限定在 `--single-c`，逐文件 + `-test` 早已 rc2（§17 钉）。
+- **改法**：`em_test_wanted`（`std/analysis/emitc.c6:16356`）加第三条口径——
+  **逐文件模式（`opts.peers && !opts.single_file`）恒不发 test、不合成 runner**；
+  判据与 `em_ref_decl`/`em_import_visible` 的「peers && 非 single_file」同源。
+  四条口径合起来：`-test` → 发；逐文件多 TU → 不发；`--split-c` → 不发；
+  合并单文件无 main → 静默 runner（保留）。四处站点（`em_scan_decl`/`em_collect_decl`
+  体扫与 vtable 物化/`em_test_register`→`n_ts`/`em_test_runner` 靠 `n_ts` 兜底）
+  一律走这一条口，改一处即全链路生效，零新增站点。
+- **不动其它**：native 后端、`--single-c`、`--split-c` 三者的产物逐字节不变；
+  版本号未 bump。
+- **验证**：`c99-cli` 141/0 → **145/0**（新增 §25 五项：两模块逐文件发射 rc0、
+  产物零 `int32_t main` 零 `c6test_`、产物 + 手写 main 同链接跑出 `p25=42`
+  ——改前在此报 `multiple definition of main`、`--single-c` 静默 runner 仍在）；
+  `c99-c6` 432/0（含 §5 `c99 6/0`，单文件 runner 未退化）、`c99-ext` 62/0、
+  `c99-import` 38/0、`c99-inproc` 132/0、`c99test` 绿、`c6c99selfhost` 12/0
+  （59/59 fixpoint 逐字节一致，split 路径不退化）、`c99-suite` 150 绿；
+  编译器自带 test 块（含 `emitc.c6` 无 main 静默 runner 断言）native `-test`
+  跑 rc0/0 失败。`c6c/c6c.lock` 因 emitc.c6 摘要变化按 `c6c lock` 重生成。
+  下游 airouter `make release-c99` 首次到达第 3 段链接。
+
 ### `--split-c` 不再因闭包里的 `test` 块拒绝整程序（2026-12-24）
 
 - **动机**：`em_split_supported`（`std/analysis/emitc.c6`）把 `n_ts`（test 块）与

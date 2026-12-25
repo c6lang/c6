@@ -191,6 +191,12 @@ test 的合法程序照常分片；要跑 test 用 `-test --single-c`（CLI 已�
 单文件 `--single-c` 仍只作对照/其它
 门禁，最终自举门禁走多文件 + 并行编译。
 
+**逐文件（默认 `--emit-c`，多 TU 交付）也不发 test、不合成 runner**：本产物只是
+同一条链接里的一片，每个「自带 test 块且没有 main」的 TU 各合成一份 `int32_t main`
+会在链接期 duplicate symbol（`em_test_wanted` 的 `peers && !single_file` 口径）。
+`test` 块进产物只有两条合法入口：`-test --single-c`（显式）与 `--emit-c --single-c`
+无 main（静默 runner，见上 §5 `c99test.c6`）。
+
 逐文件输出布局：
 
 - `-o <已存在目录>/` → 每个命令行输入按**输入 basename 拍平**为 `<dir>/<name>.c`；
