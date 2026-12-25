@@ -12,6 +12,10 @@ static Sym *METH_SYM[METH_MAX];
 static u32 METH_SELF[METH_MAX];
 static u32 METH_NEXT[METH_MAX];
 static u32 NMETH;
+/* 方法表溢出（METH_MAX 满）已经报过错。接口满足性检查据此不再刷
+ * 「does not implement interface: missing method ...」——表不完整时那条
+ * 是假象，真因（方法表溢出）已经报过了。 */
+static int METH_OVF;
 
 /* (接收者类型 → 方法) 的桶链。原来 meth_find 线性扫整张方法表：tcc.c 这种 TU
  * 里表长近两千，而每次查找只有两三千次调用、却要扫上千个条目 —— profile 里
@@ -31,11 +35,43 @@ static void meth_add(Sym *p, u32 self_ty)
 {
     u32 i = 0;
     u32 b = 0;
+    u32 j = 0;
 
-    if (NMETH >= METH_MAX)
-        return;
-    i = NMETH++;
     b = meth_bucket(self_ty);
+    /* 同 (接收者, 名字) 已经有登记：后来的这份是重复声明（多 TU 下每个 TU
+     * 都会重新解析导入接口里的声明、重新展开模板实例）。meth_find 永远返回
+     * 「先登记的在前」的那一条，后来的重复条目根本查不到；以前照单全收，
+     * airouter 合并树 162 个 TU 累计登记尝试 9728 次，其中 5653 次是重复，
+     * 唯一 4075 条——按「先登记」占格在 TU108 就填满 METH_MAX 8192，之后
+     * 542 条唯一方法被静默丢弃，接口实现检查就报成假的
+     * "does not implement interface: missing method"。
+     *
+     * 不能改成按 TU 清空：符号表跨 TU 共享，且部分头文件（rt.c6 在
+     * macro_snapshot 之前包含的那些）不会在每个 TU 重新展开，后一个 TU 的
+     * 方法查找仍依赖前面 TU 登记过的条目（按 TU 清空会让 std.encoding.random
+     * 里的 open() 退化成符号表里另一个同名重载，实测 4 个随机数 test 挂）。
+     *
+     * 这里跳过重复项：链上的相对次序不变，meth_find 的返回与「先登记的
+     * 在前」逐条一致（重复条目本来就不是任何查找的命中项）。 */
+    for (j = METH_HEAD[b]; j; j = METH_NEXT[j - 1]) {
+        Sym *q = METH_SYM[j - 1];
+
+        if (METH_SELF[j - 1] == self_ty && q && q->len == p->len
+            && memcmp(q->name, p->name, p->len) == 0)
+            return;
+    }
+    if (NMETH >= METH_MAX) {
+        /* 不再静默丢弃：满表是编译器上限，必须响亮报出来，否则后面全是
+         * 误导性的「does not implement interface」。同一次编译只报一次。 */
+        if (!METH_OVF) {
+            METH_OVF = 1;
+            pa_error("方法表溢出：单次编译方法数超过 METH_MAX（上限 %d），"
+                     "无法登记：%.*s（接收者类型 %u）",
+                     METH_MAX, (int)p->len, p->name, (unsigned)self_ty);
+        }
+        return;
+    }
+    i = NMETH++;
     METH_SYM[i] = p;
     METH_SELF[i] = self_ty;
     METH_NEXT[i] = 0;

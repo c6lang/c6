@@ -3041,6 +3041,11 @@ static void iface_check_impl(u32 ty, u32 ifx)
         if (!ms || !ms->is_func) {
             const char *inm = ty_disp(ty);
 
+            /* 方法表溢出时这里必然缺项：真因已经由 meth_add 报过，别再刷
+             * 一串假的 missing-method 把根因淹掉。 */
+            if (METH_OVF)
+                continue;
+
             if (PA_COMPAT_DIAG && sym_tag_name(ty))
                 inm = sym_tag_name(ty);
             pa_error("'%s' does not implement interface '%.*s': missing method '%.*s'",
