@@ -530,6 +530,14 @@ struct EmitC {
      * 重定义。 */
     AstDecl *td_early[EMITC_MAX_NAMES];
     int n_td_early;
+    /* --split-c 按值依赖提前发射（split_c=0 时不参与发射，产物逐字节不变）：
+     * slice_done 记录已提前发过体的 `struct c6_slice_<T>`；td_busy 防按值环；
+     * share_unit 记录已做过 em_share_scan 的 unit（提前发会先摸到别的 unit）。 */
+    int slice_done[EMITC_MAX_SLICES];
+    AstDecl *td_busy[EMITC_MAX_NAMES];
+    int n_td_busy;
+    AstUnit *share_unit[EMITC_MAX_SPLIT];
+    int n_share_unit;
     /* 顶层具名枚举 decl（同枚举符跨枚举重名时改成 `<tag>__<item>`） */
     AstDecl *en_decl[EMITC_MAX_NAMES];
     AstUnit *en_unit[EMITC_MAX_NAMES];
@@ -9820,6 +9828,63 @@ static int em_type_ident_is_type(EmitC *self, Str name)
     return 0;
 }
 
+/* split 模式下文件作用域 static 的定义/原型会去掉 static 提升为外部链接，
+ * 名字必须带模块前缀：否则不同模块的同名 static 会撞符号（airouter 的
+ * bl_node 函数 vs 变量、bs_msg_buf 两种长度）。非 split 保持原口径
+ * （static 不加前缀），产物逐字节不变。 */
+static int em_split_static_decl(AstDecl *d)
+{
+    if (!d || d->name.s.len <= 0 || !d->name.s.data)
+        return 0;
+    if (!(d->flags & AST_DF_STATIC) || (d->flags & AST_DF_EXTERN))
+        return 0;
+    if (d->name.s.len > 1 && d->name.s.data[0] == '_'
+        && d->name.s.data[1] == '_')
+        return 0;
+    return 1;
+}
+
+/* 该 static 声明是文件作用域顶层声明吗（函数体内也可能有块作用域 static，
+ * 那些不加模块前缀；只有顶层 static 在 split 下被提升为外部链接）。 */
+static int em_split_static_top(EmitC *self, AstDecl *d)
+{
+    AstUnit *u = 0;
+    AstDecl *x = 0;
+
+    if (!self || !d || !em_split_static_decl(d))
+        return 0;
+    u = em_decl_owner_unit(self, d);
+    if (!u)
+        return 0;
+    for (x = u->decls; x; x = x->next)
+        if (x == d)
+            return 1;
+    return 0;
+}
+
+/* 引用点按名找当前 unit 的文件作用域 static 声明（static 不进 su 符号表）。 */
+static AstDecl *em_split_static_find(EmitC *self, Str name, int kinds)
+{
+    AstUnit *u = em_owner_unit(self);
+    AstDecl *d = 0;
+
+    if (!self || !self->split_c || !u || u->module.s.len <= 0
+        || name.s.len <= 0 || !name.s.data)
+        return 0;
+    for (d = u->decls; d; d = d->next) {
+        if (d->name.s.len <= 0 || !em_str_eq(d->name, name))
+            continue;
+        if (!em_split_static_decl(d))
+            continue;
+        if (d->kind == AD_FUNC && (kinds & (1 << EM_SYM_FUNC)))
+            return d;
+        if (d->kind == AD_VAR && (kinds & (1 << EM_SYM_VAR))
+            && !em_is_fwd_tag_decl(d))
+            return d;
+    }
+    return 0;
+}
+
 static void em_ref_sym(EmitC *self, Str name, int kinds)
 {
     int i = 0;
@@ -9843,6 +9908,19 @@ static void em_ref_sym(EmitC *self, Str name, int kinds)
             em_sym_require(self, i);
             em_ident(self, cn);
             return;
+        }
+        if (self->split_c) {
+            AstDecl *sd = em_split_static_find(self, name, kinds);
+
+            if (sd) {
+                AstUnit *su = em_decl_owner_unit(self, sd);
+
+                if (su && su->module.s.len > 0) {
+                    em_mod_prefix(self, su->module);
+                    em_ident(self, name);
+                    return;
+                }
+            }
         }
     }
     em_ident(self, name);
@@ -9945,7 +10023,9 @@ static int em_pfx_enter(EmitC *self, AstDecl *d)
     if (!self)
         return 0;
     old = self->pfx_name;
-    self->pfx_name = em_sym_external(d) && !self->in_function;
+    self->pfx_name = (em_sym_external(d)
+                      || (self->split_c && em_split_static_decl(d)))
+                     && !self->in_function;
     self->pfx_tag = self->pfx_name;
     return old;
 }
@@ -11159,6 +11239,10 @@ static void em_field_decl(EmitC *self, AstField *f)
 
 static void em_inline_fields(EmitC *self, AstField *f)
 {
+    int pfx_keep = self ? self->pfx_name : 0;
+
+    if (self && self->split_c)
+        self->pfx_name = 0;            /* 字段名是成员名，不加模块前缀 */
     em_str(self, " {\n");
     self->indent++;
     for (; f; f = f->next) {
@@ -11169,6 +11253,8 @@ static void em_inline_fields(EmitC *self, AstField *f)
     self->indent--;
     em_indent(self);
     em_ch(self, '}');
+    if (self && self->split_c)
+        self->pfx_name = pfx_keep;
 }
 
 /* 模块 `enum Error` 的错误码号段基址：与 tcc 前端 mod.c6 同一条公式
@@ -11392,6 +11478,32 @@ static void em_share_scan(EmitC *self, AstUnit *u)
         if (node)
             em_share_note(self, node, d->name);
     }
+}
+
+/* split 模式：每个 unit 的共享定义节点只扫一次。按值依赖提前发射可能
+ * 在 phase 0 主循环摸到那个 unit 之前就发它的 typedef，那时 sh_cnt 还没数；
+ * 这里做幂等包装，主循环与提前发共用（非 split 仍走原 em_share_scan）。 */
+static int em_share_unit_seen(EmitC *self, AstUnit *u)
+{
+    int i = 0;
+
+    for (i = 0; i < self->n_share_unit; i++)
+        if (self->share_unit[i] == u)
+            return 1;
+    return 0;
+}
+
+static void em_share_scan_once(EmitC *self, AstUnit *u)
+{
+    if (!self || !u)
+        return;
+    if (self->split_c) {
+        if (em_share_unit_seen(self, u))
+            return;
+        if (self->n_share_unit < EMITC_MAX_SPLIT)
+            self->share_unit[self->n_share_unit++] = u;
+    }
+    em_share_scan(self, u);
 }
 
 /* 布局属性发射（packed / aligned）。
@@ -11988,6 +12100,7 @@ static void em_params(EmitC *self, AstParam *p, int variadic)
 {
     int first = 1;
     int printed_va = 0;
+    int pfx_keep = self ? self->pfx_name : 0;
 
     em_ch(self, '(');
     if (!p && !variadic) {
@@ -12019,6 +12132,8 @@ static void em_params(EmitC *self, AstParam *p, int variadic)
         em_str(self, "...");
     }
     em_ch(self, ')');
+    if (self && self->split_c)
+        self->pfx_name = pfx_keep;     /* split：形参清 0 后还原，不污染外层声明符 */
 }
 
 /* ---- 表达式：字面量与转义 ---- */
@@ -16736,6 +16851,19 @@ static void em_func_name(EmitC *self, AstDecl *d)
     /* 不在表里：static（不加前缀）、块作用域函数、`main`（入口符号保持原名）、
      * 泛型实例等，一律走原来的口径 */
     sname = em_func_mangle_struct(self, d);
+    if (self->split_c && d && em_split_static_top(self, d)) {
+        AstUnit *su = em_decl_owner_unit(self, d);
+
+        if (su && su->module.s.len > 0) {
+            em_mod_prefix(self, su->module);
+            if (sname.s.len > 0) {
+                em_sv(self, sname);
+                em_ch(self, '_');
+            }
+            em_ident(self, d->name);
+            return;
+        }
+    }
     if (sname.s.len <= 0 && d && d->name.s.len > 0
         && em_static_fn_collides(self, d)) {
         AstUnit *su = em_decl_owner_unit(self, d);
@@ -21727,9 +21855,22 @@ static void em_iface_vt_types(EmitC *self)
     for (i = 0; i < self->n_if; i++) {
         AstDecl *d = self->if_decl[i];
         AstDecl *m = 0;
+        AstUnit *save_u = self->cur_unit;
+        AstUnit *save_ctx = self->ctx_unit;
+        int save_pfx = self->pfx_name;
+        int save_ptag = self->pfx_tag;
 
         if (!d || d->name.s.len <= 0)
             continue;
+        if (self->split_c) {
+            AstUnit *ou = em_decl_owner_unit(self, d);
+
+            if (ou)
+                self->cur_unit = ou;
+            self->ctx_unit = 0;
+            self->pfx_name = 0;
+            self->pfx_tag = 0;
+        }
         em_str(self, "struct ");
         em_iface_name(self, d->name);
         em_str(self, "_vt {\n");
@@ -21747,6 +21888,12 @@ static void em_iface_vt_types(EmitC *self)
         }
         self->indent--;
         em_str(self, "};\n");
+        if (self->split_c) {
+            self->cur_unit = save_u;
+            self->ctx_unit = save_ctx;
+            self->pfx_name = save_pfx;
+            self->pfx_tag = save_ptag;
+        }
     }
     em_ch(self, '\n');
 }
@@ -21807,6 +21954,8 @@ static void em_type_def_decl(EmitC *self, AstDecl *d)
     switch (d->kind) {
     case AD_TYPEDEF:
         em_typedef_decl(self, d, 1);
+        if (self->split_c)
+            em_pfx_leave(self, pfx_keep);
         return;
     case AD_STRUCT:
     case AD_UNION:
@@ -21815,12 +21964,16 @@ static void em_type_def_decl(EmitC *self, AstDecl *d)
             em_str(self, "/* generic template ");
             em_sv(self, d->name);
             em_str(self, " (monomorphized on demand) */\n");
+            if (self->split_c)
+                em_pfx_leave(self, pfx_keep);
             return;
         }
         em_struct_decl(self, d);
+        if (self->split_c)
+            em_pfx_leave(self, pfx_keep);
         return;
     case AD_ENUM: {
-        int pfx_keep = em_pfx_enter(self, d);
+        int pfx_keep_e = em_pfx_enter(self, d);
 
         em_decl_marker(self, d);
         em_str(self, "enum ");
@@ -21837,11 +21990,15 @@ static void em_type_def_decl(EmitC *self, AstDecl *d)
         }
         em_inline_items(self, d->items, em_enum_err_base(self, d), d);
         em_str(self, ";\n");
-        em_pfx_leave(self, pfx_keep);
+        em_pfx_leave(self, pfx_keep_e);
         em_enum_typedef_after(self, d);
+        if (self->split_c)
+            em_pfx_leave(self, pfx_keep);
         return;
     }
     default:
+        if (self->split_c)
+            em_pfx_leave(self, pfx_keep);
         return;
     }
 }
@@ -22004,6 +22161,266 @@ static void em_early_add(EmitC *self, AstDecl *d)
     self->td_early[self->n_td_early++] = d;
 }
 
+/* ---- split 模式：按值依赖感知的提前发射 ----
+ *
+ * 共享头把全部 unit 的 typedef（含匿名聚合的完整定义）整体排在命名聚合定义
+ * 与 slice 结构体之前；跨 unit 时源码里的定义顺序被打散，按值内嵌的字段就
+ * 会撞上「不完整类型」（Atomic/SpinLock/StorePeriod/StrS 等）。这里在发射
+ * 每个类型定义前，递归把按值位置真正需要完整定义的依赖提前发掉；只走
+ * split_c 门控，非 split 路径逐字节不变。 */
+static int em_split_busy_has(EmitC *self, AstDecl *d)
+{
+    int i = 0;
+
+    for (i = 0; i < self->n_td_busy; i++)
+        if (self->td_busy[i] == d)
+            return 1;
+    return 0;
+}
+
+static void em_split_busy_add(EmitC *self, AstDecl *d)
+{
+    if (self->n_td_busy >= EMITC_MAX_NAMES)
+        return;
+    self->td_busy[self->n_td_busy++] = d;
+}
+
+static void em_split_busy_del(EmitC *self, AstDecl *d)
+{
+    int i = 0;
+
+    for (i = self->n_td_busy - 1; i >= 0; i--)
+        if (self->td_busy[i] == d) {
+            self->td_busy[i] = self->td_busy[self->n_td_busy - 1];
+            self->n_td_busy--;
+            return;
+        }
+}
+
+static int em_split_same_ns(AstUnit *a, AstUnit *b)
+{
+    if (!a || !b)
+        return a == b;
+    if (a->module.s.len == 0 && b->module.s.len == 0)
+        return 1;
+    if (a->module.s.len > 0 && b->module.s.len > 0
+        && em_str_eq(a->module, b->module))
+        return 1;
+    return 0;
+}
+
+/* 同模块同 kind 同名的重复类型定义由先出现的那条代表（与 em_type_dup_program
+ * 同口径）；提前发也要落到代表那条上，否则会发出主循环会丢弃的副本。 */
+static AstDecl *em_split_type_canon(EmitC *self, AstProgram *p, AstUnit *u,
+                                    AstDecl *d)
+{
+    AstUnit *uu = 0;
+    AstDecl *dd = 0;
+
+    (void)self;
+    if (!p || !u || !d || !em_type_dup_program(p, u, d))
+        return d;
+    for (uu = p->units; uu; uu = uu->next) {
+        if (!em_split_same_ns(uu, u))
+            continue;
+        for (dd = uu->decls; dd; dd = dd->next) {
+            if (dd == d)
+                return d;
+            if (dd->kind == d->kind && !dd->gparams
+                && em_str_eq(dd->name, d->name))
+                return dd;
+        }
+    }
+    return d;
+}
+
+/* `struct c6_slice_<T> { T *data; size_t len; };` 单条定义（em_slice_defs 与
+ * 提前发共用，保证两条路字节一致）。 */
+static void em_slice_def_one(EmitC *self, AstType *el)
+{
+    em_str(self, "struct ");
+    em_slice_tag(self, el);
+    em_str(self, " {\n");
+    self->indent++;
+    em_indent(self);
+    em_type_name(self, el);
+    em_str(self, " *data;\n");
+    em_indent(self);
+    em_str(self, "size_t len;\n");
+    self->indent--;
+    em_indent(self);
+    em_str(self, "};\n");
+}
+
+static void em_split_ensure_type(EmitC *self, AstProgram *p, AstType *t,
+                                 int need, int depth);
+static void em_split_ensure_decl(EmitC *self, AstProgram *p, AstUnit *u,
+                                 AstDecl *d);
+
+static void em_split_ensure_slice(EmitC *self, AstProgram *p, AstType *elem)
+{
+    int i = 0;
+
+    if (!self || !elem)
+        return;
+    elem = em_gen_resolve_type(self, elem);
+    if (!elem)
+        return;
+    em_collect_slice(self, elem);
+    for (i = 0; i < self->n_slices; i++)
+        if (em_type_same(self->slices[i], elem))
+            break;
+    if (i >= self->n_slices || self->slice_done[i])
+        return;
+    self->slice_done[i] = 1;
+    em_split_ensure_type(self, p, elem, 0, 0);
+    em_slice_def_one(self, self->slices[i]);
+}
+
+static void em_split_ensure_decl(EmitC *self, AstProgram *p, AstUnit *u,
+                                 AstDecl *d)
+{
+    AstUnit *ou = 0;
+    AstUnit *save_u = 0;
+    AstUnit *save_ctx = 0;
+    Str save_file = em_empty();
+    int save_line = 0;
+    AstField *f = 0;
+
+    if (!self || !self->split_c || !d)
+        return;
+    if (d->kind != AD_TYPEDEF && d->kind != AD_STRUCT && d->kind != AD_UNION
+        && d->kind != AD_ENUM)
+        return;
+    if (d->gparams)
+        return;
+    ou = u ? u : em_decl_owner_unit(self, d);
+    if (!ou)
+        ou = em_owner_unit(self);
+    d = em_split_type_canon(self, p, ou, d);
+    if (!d || em_early_has(self, d) || em_split_busy_has(self, d))
+        return;
+    if (ou)
+        em_share_scan_once(self, ou);
+    em_split_busy_add(self, d);
+    save_u = self->cur_unit;
+    save_ctx = self->ctx_unit;
+    save_file = self->file;
+    save_line = self->line;
+    if (ou) {
+        self->cur_unit = ou;
+        if (ou->path.s.len > 0)
+            self->file = ou->path;
+    }
+    self->ctx_unit = 0;
+    self->line = d->line;
+    if (d->kind == AD_TYPEDEF)
+        em_split_ensure_type(self, p, d->type, 0, 0);
+    else if (d->kind == AD_STRUCT || d->kind == AD_UNION)
+        for (f = d->fields; f; f = f->next)
+            em_split_ensure_type(self, p, f->type, 1, 0);
+    em_early_add(self, d);
+    em_type_def_decl(self, d);
+    self->cur_unit = save_u;
+    self->ctx_unit = save_ctx;
+    self->file = save_file;
+    self->line = save_line;
+    em_split_busy_del(self, d);
+}
+
+static void em_split_ensure_type(EmitC *self, AstProgram *p, AstType *t,
+                                 int need, int depth)
+{
+    int i = 0;
+    AstDecl *d = 0;
+    AstUnit *u = 0;
+    AstField *f = 0;
+    AstParam *pa = 0;
+
+    if (!self || !self->split_c || !t || depth > 16)
+        return;
+    switch (t->kind) {
+    case AT_NAMED:
+        if (t->name.s.len <= 0 || !t->name.s.data)
+            return;
+        if (t->tag_kind == AST_TAG_STRUCT || t->tag_kind == AST_TAG_UNION
+            || t->tag_kind == AST_TAG_ENUM) {
+            if (!need)
+                return;
+            i = em_sym_find(self, t->name, 1 << EM_SYM_TAG);
+            if (i >= 0 && self->su_decl[i]) {
+                d = self->su_decl[i];
+                if (d->kind == AD_STRUCT || d->kind == AD_UNION
+                    || d->kind == AD_ENUM)
+                    em_split_ensure_decl(self, p, self->su_owner[i], d);
+            }
+            return;
+        }
+        i = em_sym_find(self, t->name, (1 << EM_SYM_TDEF)
+                                      | (1 << EM_SYM_TAG));
+        if (i < 0)
+            return;
+        d = self->su_decl[i];
+        u = self->su_owner[i];
+        if (self->su_kind[i] == EM_SYM_TDEF) {
+            AstUnit *save_u = self->cur_unit;
+            AstUnit *save_ctx = self->ctx_unit;
+
+            em_split_ensure_decl(self, p, u, d);
+            if (need && d) {
+                /* 走 typedef 底层类型时按它所属 unit 的可见性解析（调用方
+                 * 可能看不到定义方 import 的模块）。 */
+                if (u)
+                    self->cur_unit = u;
+                self->ctx_unit = 0;
+                em_split_ensure_type(self, p, d->type, 1, depth + 1);
+                self->cur_unit = save_u;
+                self->ctx_unit = save_ctx;
+            }
+            return;
+        }
+        if (need && d && (d->kind == AD_STRUCT || d->kind == AD_UNION
+                          || d->kind == AD_ENUM))
+            em_split_ensure_decl(self, p, u, d);
+        return;
+    case AT_STRUCT:
+    case AT_UNION:
+        for (f = t->fields; f; f = f->next)
+            em_split_ensure_type(self, p, f->type, 1, depth + 1);
+        return;
+    case AT_ENUM:
+        return;
+    case AT_ARRAY:
+        em_split_ensure_type(self, p, t->elem, 1, depth + 1);
+        return;
+    case AT_SLICE:
+        if (need)
+            em_split_ensure_slice(self, p, t->elem);
+        return;
+    case AT_PTR:
+    case AT_MANAGED:
+    case AT_WEAK:
+    case AT_OWN:
+    case AT_SHARED:
+        em_split_ensure_type(self, p, t->elem, 0, depth + 1);
+        return;
+    case AT_FUNC:
+        em_split_ensure_type(self, p, t->ret, 0, depth + 1);
+        for (pa = t->params; pa; pa = pa->next)
+            em_split_ensure_type(self, p, pa->type, 0, depth + 1);
+        return;
+    case AT_TUPLE: {
+        AstType *e = 0;
+
+        for (e = t->elems; e; e = e->next)
+            em_split_ensure_type(self, p, e, need, depth + 1);
+        return;
+    }
+    default:
+        return;
+    }
+}
+
 /* 发一条 typedef 前，若它的数组元素是还没发体的 tag，先把那个定义发掉。
  *
  * C99 要求数组元素类型完整（内核 include/linux/parser.h 的
@@ -22078,8 +22495,12 @@ static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p, int phase)
     /* typedef 的 phase 是 0，聚合定义的 phase 是 1：共享定义节点必须在发
      * typedef 之前就数好，否则第一个声明符不知道要挂 tag（phase 2 是两趟
      * 合一起的调用方，同样先扫）。 */
-    if (phase != 1)
-        em_share_scan(self, u);
+    if (phase != 1) {
+        if (self->split_c)
+            em_share_scan_once(self, u);
+        else
+            em_share_scan(self, u);
+    }
     for (d = u->decls; d; d = d->next) {
         if (phase != 0 && em_is_fwd_tag_decl(d)) {
             em_fwd_tag_decl_var(self, d);
@@ -22094,10 +22515,14 @@ static void em_type_defs_unit(EmitC *self, AstUnit *u, AstProgram *p, int phase)
             continue;
         if (phase == 1 && d->kind == AD_TYPEDEF)
             continue;
-        if (phase == 1 && em_early_has(self, d))
+        if ((phase == 1 || self->split_c) && em_early_has(self, d))
             continue;           /* 已经随某条 typedef 提前发过了 */
         if (p ? em_type_dup_program(p, u, d) : em_type_dup_unit(u, d))
             continue;
+        if (self->split_c) {
+            em_split_ensure_decl(self, p, u, d);
+            continue;
+        }
         if (d->kind == AD_TYPEDEF)
             em_typedef_needs_tag_def(self, u, p, d);
         em_type_def_decl(self, d);
@@ -22232,9 +22657,22 @@ static void em_iface_funcs(EmitC *self)
         Str stn = self->ifvt_st[pi];
         AstDecl *iface = em_iface_find(self, ifn);
         AstDecl *m = 0;
+        AstUnit *save_u = self->cur_unit;
+        AstUnit *save_ctx = self->ctx_unit;
+        int save_pfx = self->pfx_name;
+        int save_ptag = self->pfx_tag;
 
         if (!iface || !em_iface_pair_ok(self, iface, stn))
             continue;
+        if (self->split_c) {
+            AstUnit *ou = em_decl_owner_unit(self, iface);
+
+            if (ou)
+                self->cur_unit = ou;
+            self->ctx_unit = 0;
+            self->pfx_name = 0;
+            self->pfx_tag = 0;
+        }
         for (m = iface->members; m; m = m->next) {
             AstDecl *impl = em_method_decl(self, m->name, stn);
 
@@ -22255,6 +22693,12 @@ static void em_iface_funcs(EmitC *self)
         }
         self->indent--;
         em_str(self, "};\n");
+        if (self->split_c) {
+            self->cur_unit = save_u;
+            self->ctx_unit = save_ctx;
+            self->pfx_name = save_pfx;
+            self->pfx_tag = save_ptag;
+        }
     }
     em_ch(self, '\n');
 }
@@ -22744,18 +23188,12 @@ static void em_slice_defs(EmitC *self)
     for (i = 0; i < self->n_slices; i++) {
         AstType *el = self->slices[i];
 
-        em_str(self, "struct ");
-        em_slice_tag(self, el);
-        em_str(self, " {\n");
-        self->indent++;
-        em_indent(self);
-        em_type_name(self, el);
-        em_str(self, " *data;\n");
-        em_indent(self);
-        em_str(self, "size_t len;\n");
-        self->indent--;
-        em_indent(self);
-        em_str(self, "};\n");
+        if (self->split_c) {
+            if (self->slice_done[i])
+                continue;
+            self->slice_done[i] = 1;
+        }
+        em_slice_def_one(self, el);
     }
     em_ch(self, '\n');
 }
@@ -24693,7 +25131,8 @@ static Str em_async_cname(EmitC *self, int idx)
             *t = *self;
             t->buf = cb;
             t->cap = EMITC_ACNAME_MAX;
-            t->split_c = 0;
+            t->split_c = self->split_c;
+            t->in_function = 0;
             t->len = 0;
             t->last = 0;
             t->overflow = 0;
@@ -24711,7 +25150,8 @@ static Str em_async_cname(EmitC *self, int idx)
                 *t = *self;
                 t->buf = cb;
                 t->cap = EMITC_ACNAME_MAX;
-                t->split_c = 0;
+                t->split_c = self->split_c;
+                t->in_function = 0;
                 t->len = 0;
                 t->last = 0;
                 t->overflow = 0;
@@ -25215,14 +25655,20 @@ static AstType *em_async_param_storage(EmitC *self, AstType *t)
 static void em_async_emit_field_decl(EmitC *self, AstType *t, Str name,
                                      int is_param_array)
 {
+    int pfx_keep = self ? self->pfx_name : 0;
+
     if (!self)
         return;
+    if (self->split_c)
+        self->pfx_name = 0;            /* 帧/环境字段名不加模块前缀 */
     if (!t) {
         em_str(self, "void");
         if (name.s.len > 0) {
             em_ch(self, ' ');
             em_sv(self, name);
         }
+        if (self->split_c)
+            self->pfx_name = pfx_keep;
         return;
     }
     if (is_param_array && t->kind == AT_ARRAY) {
@@ -25230,9 +25676,13 @@ static void em_async_emit_field_decl(EmitC *self, AstType *t, Str name,
         em_ch(self, ' ');
         em_str(self, "*");
         em_sv(self, name);
+        if (self->split_c)
+            self->pfx_name = pfx_keep;
         return;
     }
     em_type_decl(self, t, name);
+    if (self->split_c)
+        self->pfx_name = pfx_keep;
 }
 
 static void em_async_site_guard(EmitC *self, int fresh_off)
@@ -25393,9 +25843,20 @@ static void em_async_task_defs(EmitC *self)
         AstParam *p = 0;
         int pi = 0;
         long valoff = 0;
+        AstUnit *save_u = self->cur_unit;
+        AstUnit *save_ctx = self->ctx_unit;
+        int save_pfx = self->pfx_name;
+        int save_ptag = self->pfx_tag;
 
         if (cn.s.len <= 0)
             continue;
+        if (self->split_c) {
+            if (fn->unit)
+                self->cur_unit = fn->unit;
+            self->ctx_unit = 0;
+            self->pfx_name = 0;
+            self->pfx_tag = 0;
+        }
         p = fn->decl ? fn->decl->params : 0;
         for (; p; p = p->next) {
             if (!p->type || em_str_is(p->name, "..."))
@@ -25446,6 +25907,12 @@ static void em_async_task_defs(EmitC *self)
         em_str(self, "_task ");
         em_sv(self, cn);
         em_str(self, "_task;\n");
+        if (self->split_c) {
+            self->cur_unit = save_u;
+            self->ctx_unit = save_ctx;
+            self->pfx_name = save_pfx;
+            self->pfx_tag = save_ptag;
+        }
     }
 }
 
@@ -25455,6 +25922,7 @@ static void em_async_proto_decl(EmitC *self, AstDecl *d)
     Str cn = em_empty();
     AstParam *p = 0;
     int first = 1;
+    int pfx_keep = self ? self->pfx_name : 0;
 
     if (afi < 0) {
         em_todo(self, "async function", d->line, d->col);
@@ -25478,6 +25946,8 @@ static void em_async_proto_decl(EmitC *self, AstDecl *d)
     em_str(self, "_task *");
     em_sv(self, cn);
     em_ch(self, '(');
+    if (self->split_c)
+        self->pfx_name = 0;
     for (p = d->params; p; p = p->next) {
         if (!first)
             em_str(self, ", ");
@@ -25489,6 +25959,8 @@ static void em_async_proto_decl(EmitC *self, AstDecl *d)
         }
         em_type_decl(self, p->type, p->name);
     }
+    if (self->split_c)
+        self->pfx_name = pfx_keep;
     if (!first)
         em_str(self, ", ");
     em_str(self, "long c6_run");
@@ -27485,6 +27957,14 @@ static void em_pass_reset_extra(EmitC *x)
     x->n_ia = 0;
     x->anon_seq = 0;
     x->n_td_early = 0;
+    x->n_td_busy = 0;
+    x->n_share_unit = 0;
+    {
+        int si = 0;
+
+        for (si = 0; si < EMITC_MAX_SLICES; si++)
+            x->slice_done[si] = 0;
+    }
     x->n_bd_fn = 0;
     x->need_slice_rt = 0;
     x->need_err = 0;

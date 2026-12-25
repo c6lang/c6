@@ -2756,6 +2756,92 @@ else
     bad "case 分支裸 defer：运行输出" "rc=$? got=[$(tr '\n' '|' <"$W/dic26/got" 2>/dev/null)] $(head -1 "$W/cc.err")"
 fi
 
+# ---- 27. --split-c 共享头：按值依赖提前发射 + 函数指针字段别名前缀 ----
+# 27a：共享头把所有 unit 的 typedef（含匿名聚合体）排在命名 struct 定义之前；
+#      `typedef struct { S s; i64 y; } T;` 里的按值字段 S 必须先把 struct S 的
+#      定义提到 T 之前，否则严格 cc 报 field has incomplete type。顺带钉字段名
+#      不加模块前缀（`t__sp27a__S s;` 而不是 `t__sp27a__s`）。
+mkdir -p "$W/sp27a/out"
+cat >"$W/sp27a/src.c6" <<'EOF'
+module t.sp27a;
+
+typedef long i64;
+
+struct S { int x; };
+typedef struct { S s; i64 y; } T;
+
+static T g = { { 3 }, 4 };
+
+int main(void)
+{
+    T t = { { 5 }, 6 };
+    return (int)(g.s.x + t.s.x + g.y + t.y) - 18;
+}
+EOF
+"$C6C" --emit-c --split-c -o "$W/sp27a/out/" "$W/sp27a/src.c6" \
+    >"$W/sp27a/em.out" 2>"$W/sp27a/em.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -s "$W/sp27a/out/src_split.h" ] \
+   && grep -q 't__sp27a__S s;' "$W/sp27a/out/src_split.h" \
+   && ! grep -q 't__sp27a__s;' "$W/sp27a/out/src_split.h"; then
+    ok "split-c：typedef 匿名聚合按值内嵌具名 struct 提前发射、字段名不加前缀"
+else
+    bad "split-c：按值依赖提前发射" "rc=$rc $(head -1 "$W/sp27a/em.err")"
+fi
+if strict_cc "$W/sp27a/prog" -I"$W/sp27a/out" "$W/sp27a/out"/*.c \
+   && "$W/sp27a/prog"; then
+    ok "split-c：按值内嵌具名 struct 的分片严格 cc 编译运行 rc0"
+else
+    bad "split-c：按值依赖分片严格 cc" "rc=$? $(head -2 "$W/cc.err")"
+fi
+
+# 27b：函数指针字段的 typedef 别名必须带模块前缀（em_params 清 pfx_name 后
+#      漏还原会把 `} BillSharedExt;` 发成裸名），字段名/形参名保持裸名。
+mkdir -p "$W/sp27b/out"
+cat >"$W/sp27b/src.c6" <<'EOF'
+module t.sp27b;
+
+typedef struct {
+    void *ctx;
+    int (*cb)(void *ctx, int x);
+} Ext;
+
+static int add1(void *ctx, int x)
+{
+    int *p = (int *)ctx;
+    return *p + x;
+}
+
+struct Holder {
+    Ext ext;
+    int v;
+};
+
+int main(void)
+{
+    int base = 10;
+    struct Holder h = { { &base, add1 }, 5 };
+    return h.ext.cb(h.ext.ctx, h.v) - 15;
+}
+EOF
+"$C6C" --emit-c --split-c -o "$W/sp27b/out/" "$W/sp27b/src.c6" \
+    >"$W/sp27b/em.out" 2>"$W/sp27b/em.err"
+rc=$?
+if [ "$rc" = 0 ] && [ -s "$W/sp27b/out/src_split.h" ] \
+   && grep -q '} t__sp27b__Ext;' "$W/sp27b/out/src_split.h" \
+   && grep -q 'int32_t (\*cb)(void \*ctx, int32_t x);' "$W/sp27b/out/src_split.h" \
+   && grep -q 't__sp27b__add1(void \*ctx, int32_t x);' "$W/sp27b/out/src_split.h"; then
+    ok "split-c：函数指针字段 typedef 别名带模块前缀、字段/形参/static 函数名同规则"
+else
+    bad "split-c：函数指针字段别名前缀" "rc=$rc $(head -1 "$W/sp27b/em.err")"
+fi
+if strict_cc "$W/sp27b/prog" -I"$W/sp27b/out" "$W/sp27b/out"/*.c \
+   && "$W/sp27b/prog"; then
+    ok "split-c：函数指针字段别名分片严格 cc 编译运行 rc0"
+else
+    bad "split-c：函数指针字段别名分片严格 cc" "rc=$? $(head -2 "$W/cc.err")"
+fi
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0
