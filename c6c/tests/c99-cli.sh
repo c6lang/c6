@@ -2397,6 +2397,189 @@ else
     bad "split-c：spawn 分片严格编译链接运行" "$(head -2 "$W/cc.err")"
 fi
 
+# ---- 24b. --split-c 与 async/await：只声明 async、同片/跨片 await、static ----
+# 分片模式下 async 的 `<cn>_env`/`<cn>_task` 与原型进共享头，`<cn>_frame` /
+# `static long c6_body_<cn>` / 包装函数进函数所属分片。改前 `em_ch` 在
+# split_c=1 时不看 self->buf（async 体/名字捕获用的临时缓冲），体文本灌进
+# 分片流又补 clen 个 NUL、而量长趟的 self->len 被回滚 ⇒ CLI 报「--split-c
+# 量长不一致」。本节钉四件事：①只声明 async（无 await/无调用）照常分片且
+# 函数名完好（不是 NUL）；②跨片 await + 同片 await + static async 照常
+# 分片（rc0、3 分片 + 共享头）；③分片严格 cc 链接运行输出与逐文件对平；
+# ④顶层 async 原型/包装不留 `static`（否则未定义它的分片撞 -Werror 的
+# 「declared static but never defined」）。
+mkdir -p "$W/sp26x/src/p26x" "$W/sp26x/out"
+cat >"$W/sp26x/src/p26x/a.c6" <<'EOF'
+module p26x.a;
+
+async int x_idle(int x) { return x; }
+EOF
+cat >"$W/sp26x/src/p26x/b.c6" <<'EOF'
+module p26x.b;
+import p26x.a;
+
+int b_plain(int x) { return x + 1; }
+EOF
+"$C6C" -I "$W/sp26x/src" --emit-c --split-c -o "$W/sp26x/out/" \
+    "$W/sp26x/src/p26x/b.c6" >"$W/sp26x/em.out" 2>"$W/sp26x/em.err"
+rc=$?
+n_shardx=$(ls "$W/sp26x/out"/*.c 2>/dev/null | grep -vc '/c6rt\.c$')
+if [ "$rc" = 0 ] && [ "$n_shardx" = 2 ] && [ -f "$W/sp26x/out/b_split.h" ] \
+   && grep -q 'p26x__a__x_idle' "$W/sp26x/out"/*; then
+    ok "split-c：只声明 async（无 await/无调用）照常分片且函数名完好"
+else
+    bad "split-c：只声明 async 照常分片" "rc=$rc 分片=$n_shardx $(tail -1 "$W/sp26x/em.err")"
+fi
+mkdir -p "$W/sp26/src/p26a" "$W/sp26/src/p26b" "$W/sp26/out" "$W/sp26/outpf"
+cat >"$W/sp26/src/p26a/a.c6" <<'EOF'
+module p26a.a;
+
+async int a_inc(int x) { return x + 1; }
+
+async int a_idle(int x) { return x; }
+
+static async int a_priv(int x) { return x + 10; }
+
+int a_call_priv(int x)
+{
+    struct a_priv_task *t = a_priv(x);
+    int v = 0;
+
+    __c6_co_wait(t);
+    v = t->val;
+    __c6_co_destroy(t);
+    return v;
+}
+EOF
+cat >"$W/sp26/src/p26b/b.c6" <<'EOF'
+module p26b.b;
+import p26a.a;
+
+async int b_go(int x)
+{
+    int y = await p26a.a.a_inc(x);
+
+    return y * 2;
+}
+
+async int b_same(int x)
+{
+    int y = await b_go(x);
+
+    return y + 1;
+}
+EOF
+cat >"$W/sp26/main.c6" <<'EOF'
+#include <stdio.h>
+
+import p26a.a;
+import p26b.b;
+
+int main(void)
+{
+    struct b_same_task *t = p26b.b.b_same(20);
+    int v = 0;
+
+    __c6_co_wait(t);
+    v = t->val;
+    __c6_co_destroy(t);
+    printf("s26=%d priv=%d\n", v, p26a.a.a_call_priv(5));
+    return 0;
+}
+EOF
+"$C6C" -I "$W/sp26/src" --emit-c --split-c -o "$W/sp26/out/" \
+    "$W/sp26/main.c6" >"$W/sp26/em.out" 2>"$W/sp26/em.err"
+rc=$?
+n_sharda=$(ls "$W/sp26/out"/*.c 2>/dev/null | grep -vc '/c6rt\.c$')
+if [ "$rc" = 0 ] && [ "$n_sharda" = 3 ] && [ -f "$W/sp26/out/main_split.h" ]; then
+    ok "split-c：跨片 await + 同片 await + static async 照常分片（rc0、3 分片 + 共享头）"
+else
+    bad "split-c：async 分片" "rc=$rc 分片=$n_sharda $(tail -1 "$W/sp26/em.err")"
+fi
+n_static_task=$(grep -E 'static struct [A-Za-z0-9_]+_task \*' \
+    "$W/sp26/out"/*.c "$W/sp26/out"/*.h 2>/dev/null | wc -l)
+if [ "$n_static_task" = 0 ]; then
+    ok "split-c：顶层 async 原型/包装不留 static（跨分片共享，严格 cc 零告警）"
+else
+    bad "split-c：async static 未提升" "static_task=$n_static_task"
+fi
+if strict_cc "$W/sp26/progs" -pthread -I"$W/sp26/out" \
+   "$W/sp26/out"/*.c \
+   && [ "$("$W/sp26/progs" 2>/dev/null)" = "s26=43 priv=15" ]; then
+    ok "split-c：async 分片严格 cc 编译链接运行输出 s26=43 priv=15"
+else
+    bad "split-c：async 分片严格编译链接运行" "$(head -2 "$W/cc.err")"
+fi
+"$C6C" -I "$W/sp26/src" --emit-c -o "$W/sp26/outpf/" \
+    "$W/sp26/src/p26a/a.c6" "$W/sp26/src/p26b/b.c6" "$W/sp26/main.c6" \
+    >"$W/sp26/empf.out" 2>"$W/sp26/empf.err"
+rc=$?
+if [ "$rc" = 0 ] \
+   && strict_cc "$W/sp26/progpf" -pthread -I"$W/sp26/outpf" \
+      "$W/sp26/outpf"/*.c \
+   && [ "$("$W/sp26/progpf" 2>/dev/null)" = "s26=43 priv=15" ]; then
+    ok "split-c：async 分片与逐文件产物运行输出对平（s26=43 priv=15）"
+else
+    bad "split-c：async split 与逐文件对平" "rc=$rc $(head -2 "$W/cc.err")"
+fi
+
+# 同名 static async 跨模块：静态函数不进 su 符号表，短名兜底必须先认当前 unit
+mkdir -p "$W/sp26d/src/p26d" "$W/sp26d/out"
+cat >"$W/sp26d/src/p26d/a.c6" <<'EOF'
+module p26d.a;
+
+static async int df(int x) { return x + 1; }
+
+int a_call(int x)
+{
+    struct df_task *t = df(x);
+    int v = 0;
+
+    __c6_co_wait(t);
+    v = t->val;
+    __c6_co_destroy(t);
+    return v;
+}
+EOF
+cat >"$W/sp26d/src/p26d/b.c6" <<'EOF'
+module p26d.b;
+
+static async int df(int x) { return x + 2; }
+
+int b_call(int x)
+{
+    struct df_task *t = df(x);
+    int v = 0;
+
+    __c6_co_wait(t);
+    v = t->val;
+    __c6_co_destroy(t);
+    return v;
+}
+EOF
+cat >"$W/sp26d/main.c6" <<'EOF'
+#include <stdio.h>
+
+import p26d.a;
+import p26d.b;
+
+int main(void)
+{
+    printf("dup=%d,%d\n", p26d.a.a_call(10), p26d.b.b_call(10));
+    return 0;
+}
+EOF
+"$C6C" -I "$W/sp26d/src" --emit-c --split-c -o "$W/sp26d/out/" \
+    "$W/sp26d/main.c6" >"$W/sp26d/em.out" 2>"$W/sp26d/em.err"
+rc=$?
+if [ "$rc" = 0 ] \
+   && strict_cc "$W/sp26d/prog" -pthread -I"$W/sp26d/out" \
+      "$W/sp26d/out"/*.c \
+   && [ "$("$W/sp26d/prog" 2>/dev/null)" = "dup=11,12" ]; then
+    ok "split-c：跨模块同名 static async 各调本模块实现（输出 dup=11,12）"
+else
+    bad "split-c：同名 static async 分片解析" "rc=$rc $(head -2 "$W/cc.err")"
+fi
+
 # ---- 25. 逐文件模式与 test 块：多 TU 交付不合成入口（缺陷⑤）----
 # 逐文件 --emit-c 的产物只是多 TU 交付里的一片。改前「自带 test 块且程序没有
 # main」的 TU 每片各合成一份 int32_t main + 一份 c6test_N（em_test_wanted 落

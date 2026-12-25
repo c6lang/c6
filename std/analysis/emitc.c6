@@ -1083,7 +1083,7 @@ static void em_ch(EmitC *self, char c)
 {
     if (!self || self->overflow)
         return;
-    if (self->split_c) {
+    if (self->split_c && !self->buf) {
         int k = self->split_cur;
 
         if (k < 0 || k >= self->split_n) {
@@ -23952,14 +23952,19 @@ static void em_scan_program(EmitC *self, AstProgram *p)
  * 跳板、`c6_vtw_*` 包装与 `c6_vt_*` vtable）由 em_spawn_defs / em_iface_funcs
  * 统一发进共享头（stream 0），每个分片各有一份 `static` 副本；转换点取本片
  * 的 vtable、跨片只经 `void *obj` + 函数指针分派，不产生跨片符号引用。
- * 其余项一个没放开：闭包/async/GC/泛型实例是真的还没有分片落点。 */
+ * async 同样不在拒绝表里：`<cn>_env`/`<cn>_task` 由 em_async_task_defs 与
+ * 原型（em_async_proto_decl）发进共享头，`<cn>_frame` + `static long
+ * c6_body_<cn>` + 包装函数发在函数所属分片；`em_ch` 在 `buf` 非空时走临时
+ * 缓冲（async 体/名字捕获），`buf==0` 才写分片流，两趟量长才一致。跨片
+ * await 只经共享头里的 task 类型与原型。
+ * 其余项一个没放开：闭包/GC/泛型实例是真的还没有分片落点。 */
 static int em_split_supported(EmitC *self)
 {
     if (!self)
         return 0;
     if (self->n_csig > 0 || self->n_fl > 0
         || self->n_gc_need > 0 || self->n_gc_roots > 0
-        || self->n_afn > 0 || self->n_gi > 0 || self->n_fi > 0)
+        || self->n_gi > 0 || self->n_fi > 0)
         return 0;
     return 1;
 }
@@ -23973,7 +23978,7 @@ static void em_program_all(EmitC *self, AstProgram *p)
         return;
     em_scan_program(self, p);
     if (self->split_c && !em_split_supported(self)) {
-        em_todo(self, "split-c: 程序用到闭包/async/GC/泛型实例，暂不支持多文件分片",
+        em_todo(self, "split-c: 程序用到闭包/GC/泛型实例，暂不支持多文件分片",
                 0, 0);
         return;
     }
@@ -24218,6 +24223,7 @@ static Str em_async_cname(EmitC *self, int idx)
             *t = *self;
             t->buf = cb;
             t->cap = EMITC_ACNAME_MAX;
+            t->split_c = 0;
             t->len = 0;
             t->last = 0;
             t->overflow = 0;
@@ -24235,6 +24241,7 @@ static Str em_async_cname(EmitC *self, int idx)
                 *t = *self;
                 t->buf = cb;
                 t->cap = EMITC_ACNAME_MAX;
+                t->split_c = 0;
                 t->len = 0;
                 t->last = 0;
                 t->overflow = 0;
@@ -24318,6 +24325,7 @@ static int em_async_fn_by_name(EmitC *self, Str name)
 {
     int i = 0;
     int si = 0;
+    int best = -1;
 
     if (!self || name.s.len <= 0)
         return -1;
@@ -24327,10 +24335,20 @@ static int em_async_fn_by_name(EmitC *self, Str name)
             if (self->afn[i].decl == self->su_decl[si])
                 return i;
     }
-    for (i = 0; i < self->n_afn; i++)
-        if (em_str_eq(self->afn[i].name, name))
+    /* 静态 async 函数不进 su 符号表（em_sym_scan_decls 只登记外部链接），
+     * 按短名兜底时必须先认当前/上下文的 unit——分片模式一次发射整个闭包，
+     * 两个模块各有同名 `static async f` 时不能一律取表里第一条。 */
+    for (i = 0; i < self->n_afn; i++) {
+        if (!em_str_eq(self->afn[i].name, name))
+            continue;
+        if (self->afn[i].unit
+            && (self->afn[i].unit == self->cur_unit
+                || self->afn[i].unit == self->ctx_unit))
             return i;
-    return -1;
+        if (best < 0)
+            best = i;
+    }
+    return best;
 }
 
 /* await 的操作数可能是模块限定调用 `await air.timer.tmr_await_deadline(...)`：
@@ -24977,11 +24995,13 @@ static void em_async_proto_decl(EmitC *self, AstDecl *d)
     if ((d->flags & AST_DF_FALLIBLE)
         || (d->type && (d->type->flags & AST_TF_FALLIBLE)))
         em_str(self, "/* fallible */ ");
-    if (d->flags & AST_DF_STATIC)
+    if ((d->flags & AST_DF_STATIC)
+        && !(self->split_c && !self->in_function))
         em_str(self, "static ");
     else if (d->flags & AST_DF_EXTERN)
         em_str(self, "extern ");
-    if (d->flags & AST_DF_INLINE)
+    if ((d->flags & AST_DF_INLINE)
+        && !(self->split_c && !self->in_function))
         em_str(self, "inline ");
     em_str(self, "struct ");
     em_sv(self, cn);
@@ -25720,11 +25740,11 @@ static void em_async_func_def(EmitC *self, AstDecl *d)
         em_sv(self, bt);
     }
     em_str(self, "}\n");
-    if (d->flags & AST_DF_STATIC)
+    if ((d->flags & AST_DF_STATIC) && !(self->split_c && !old_in_function))
         em_str(self, "static ");
     if (d->flags & AST_DF_EXTERN)
         em_str(self, "extern ");
-    if (d->flags & AST_DF_INLINE)
+    if ((d->flags & AST_DF_INLINE) && !(self->split_c && !old_in_function))
         em_str(self, "inline ");
     em_str(self, "struct ");
     em_sv(self, cn);
@@ -27524,6 +27544,8 @@ static void em_split_reset_streams(EmitC *x)
     x->indent = 0;
     x->nerr = 0;
     x->overflow = 0;
+    /* 量长趟与写趟必须从同一临时编号起步（c6_tryN/c6_tupN/foreach 槽） */
+    x->seq = 0;
     x->buf = 0;
     x->cap = 0;
     x->n_slices = 0;
