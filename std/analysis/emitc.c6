@@ -185,6 +185,8 @@ enum EmitCLimits {
      * [C2] 128 在导入多模块的 --single-c 发射里会静默丢函数返回类型（stdbox
      * 闭包 11 个 unit 约 228 个函数），导致 catch/try 报 operand type unknown。 */
     EMITC_MAX_NAMES = 2048,
+    EMITC_MAX_FR = 8192,   /* 顶层函数登记表（独立于局部名字表，见 em_func_reg） */
+    EMITC_MAX_XSTRUCT = 1024, /* 外来 struct/union 推断缓存条目（见 em_struct_find_ext） */
     EMITC_MAX_CLEANUPS = 64,
     EMITC_MAX_SCOPES = 64,
     EMITC_MAX_TRY = 16,
@@ -208,14 +210,14 @@ enum EmitCLimits {
     /* 批次 9：模块符号表 / 跨 TU 需求集 / test 登记表
      * [C2] 与 EMITC_MAX_NAMES 同步放大：导入闭包超 320 条外部符号时 su 表满，
      * 会让已登记函数的 C 名解析退化/丢失。 */
-    EMITC_MAX_SYMS = 2048,   /* 符号表条目上限（全部 peer 的文件作用域外部符号） */
+    EMITC_MAX_SYMS = 8192,   /* 符号表条目上限（全部 peer 的文件作用域外部符号） */
     EMITC_MAX_REQS = 512,    /* 本 TU 引用到的外来符号条目上限 */
     /* [C2] 泛型方法返回类型替换的合成 AST 类型槽（两趟发射同序分配）。 */
     EMITC_MAX_C2TYPE = 512,
     EMITC_MAX_C2ARGS = 1024,
     EMITC_MAX_TESTS = 256,   /* -test：test 块条目上限（native 的表是 512） */
     EMITC_MAX_TLS = 64,      /* 批次 F-0b（止血①）：文件作用域 `__thread` 变量名表上限 */
-    EMITC_POOL = 65536,      /* 「模块前缀 + 原名」的最终名常量池 */
+    EMITC_POOL = 262144,     /* 「模块前缀 + 原名」的最终名常量池 */
     /* 批次 15：GNU 区间 case `case lo ... hi:` 的发射约束。 */
     EMITC_CASE_MAX_SPAN = 256, /* 跨度上限：hi-lo+1 超过它就不展开，显式 TODO（防产出行数爆炸的 C） */
     EMITC_CASE_MAX = 128,      /* 单 switch 内为重叠检测而登记的 case 分支上限 */
@@ -467,6 +469,10 @@ struct EmitC {
     AstType *nm_type[EMITC_MAX_NAMES];
     unsigned char nm_cap[EMITC_MAX_NAMES]; /* 当前 nm 条目是否是活动闭包的捕获（遮蔽后置 0） */
     int n_names;
+    /* 外来 struct/union 推断缓存（见 em_struct_find_ext） */
+    Str xe_name[EMITC_MAX_XSTRUCT];
+    AstDecl *xe_decl[EMITC_MAX_XSTRUCT];
+    int n_xe;
     /* struct/union/enum tag -> AstDecl（成员类型推断）与 typedef 名 -> 目标类型 */
     Str st_name[EMITC_MAX_NAMES];
     AstDecl *st_decl[EMITC_MAX_NAMES];
@@ -540,12 +546,12 @@ struct EmitC {
     Str ge_dead[EMITC_MAX_NAMES];
     int n_ge_dead;
     /* 顶层函数记录：返回值类型（供 slice 传播）+ 方法信息（接收者结构名/自参指针性） */
-    AstDecl *fr_decl[EMITC_MAX_NAMES];
-    Str fr_name[EMITC_MAX_NAMES];
-    AstType *fr_ret[EMITC_MAX_NAMES];
-    AstParam *fr_params[EMITC_MAX_NAMES];
-    Str fr_struct[EMITC_MAX_NAMES]; /* 非空=是方法，值为接收者结构名 */
-    int fr_self_ptr[EMITC_MAX_NAMES];
+    AstDecl *fr_decl[EMITC_MAX_FR];
+    Str fr_name[EMITC_MAX_FR];
+    AstType *fr_ret[EMITC_MAX_FR];
+    AstParam *fr_params[EMITC_MAX_FR];
+    Str fr_struct[EMITC_MAX_FR]; /* 非空=是方法，值为接收者结构名 */
+    int fr_self_ptr[EMITC_MAX_FR];
     int n_fr;
     /* 接口表：名字 -> AD_INTERFACE（vtable/转换用） */
     Str if_name[EMITC_MAX_IFACE];
@@ -581,6 +587,7 @@ struct EmitC {
     AstType syn_f32;              /* [C2] float 字面量/浮点二元表达式类型 */
     AstType syn_char;             /* [C2] 字符串字面量/嵌套 f-string 的元素类型 */
     AstType syn_str_ptr;          /* [C2] 字符串/f-string 表达式的 char * 类型 */
+    AstType syn_err_info;         /* catch 绑定变量的 struct c6_err_info 类型 */
     /* [C2] 泛型方法返回类型替换用的合成类型/实参节点（不持久跨语句，
      * 但同一趟内可能被绑定名表引用；两趟按同序分配）。 */
     AstType syn_c2_type[EMITC_MAX_C2TYPE];
@@ -880,6 +887,7 @@ static void em_main_join_emit(EmitC *self);
 /* async 状态机辅助（定义在文件后段） */
 static int em_async_fn_add(EmitC *self, AstDecl *d);
 static int em_async_fn_by_name(EmitC *self, Str name);
+static int em_async_fn_by_callee(EmitC *self, AstExpr *callee);
 static int em_async_fn_by_tag(EmitC *self, Str tag);
 static Str em_async_cname(EmitC *self, int idx);
 static int em_async_tag_ref(EmitC *self, Str tag);
@@ -3191,6 +3199,12 @@ static AstType *em_name_lookup(EmitC *self, Str name)
     for (i = self->n_names - 1; i >= 0; i--)
         if (em_str_eq(self->nm_name[i], name))
             return self->nm_type[i];
+    /* 顶层函数登记表兜底：函数返回类型不再占用 nm_name（大闭包里会被
+     * 函数名撑满，局部名反被丢掉 → fstring/成员推断失败）。后登记优先，
+     * 与旧 em_name_add 全局同名「后写覆盖」同序。 */
+    for (i = self->n_fr - 1; i >= 0; i--)
+        if (em_str_eq(self->fr_name[i], name))
+            return self->fr_ret[i];
     return 0;
 }
 
@@ -3248,6 +3262,49 @@ static AstDecl *em_struct_find(EmitC *self, Str name)
         if (em_str_eq(self->st_name[i], name))
             return self->st_decl[i];
     return 0;
+}
+
+/* 只给**类型推断**用的外来 struct/union 查找：先查发射表 st_*，查不到再到
+ * peers 的声明里找一条，并把结果记在 xe_* 里（不写进 st_*）。
+ * 为什么不直接 em_struct_add：st_* 同时是「哪些定义要发进产物」的判据之一，
+ * 把外来 struct 塞进去会改写跨模块枚举定义的发射集合——实测 air/bops_ro.c
+ * 的 `enum std__core__err__Error{...}` / `enum air__base__Error{...}` 两块
+ * 定义会整段消失，引用点转成未声明名。推断与发射必须分开。 */
+static AstDecl *em_struct_find_ext(EmitC *self, Str name)
+{
+    int i = 0;
+    AstUnit *un = 0;
+    AstDecl *d = 0;
+    AstDecl *f = 0;
+
+    if (!self || name.s.len <= 0 || !name.s.data)
+        return 0;
+    d = em_struct_find(self, name);
+    if (d)
+        return d;
+    for (i = 0; i < self->n_xe; i++)
+        if (em_str_eq(self->xe_name[i], name))
+            return self->xe_decl[i];
+    if (self->opts.peers) {
+        for (un = self->opts.peers->units; un && !f; un = un->next) {
+            if (!un->decls)
+                continue;
+            for (d = un->decls; d; d = d->next) {
+                if (d->kind != AD_STRUCT && d->kind != AD_UNION)
+                    continue;
+                if (em_str_eq(d->name, name)) {
+                    f = d;
+                    break;
+                }
+            }
+        }
+    }
+    if (self->n_xe < EMITC_MAX_XSTRUCT) {
+        self->xe_name[self->n_xe] = name;
+        self->xe_decl[self->n_xe] = f;
+        self->n_xe++;
+    }
+    return f;
 }
 
 static void em_typedef_add(EmitC *self, Str name, AstType *t)
@@ -3965,6 +4022,43 @@ static AstDecl *em_iface_of_type(EmitC *self, AstType *t)
             break;
         t = u;
         guard++;
+    }
+    if (t && t->kind == AT_NAMED)
+        return em_iface_find(self, t->name);
+    return 0;
+}
+
+/* 指向接口值的指针（`Store *s` / `StoreShared *st`）上的方法调用：
+ * 先剥 typedef 别名，再剥一层指针，最后按接口名查表。is_ptr 回填是否指针。 */
+static AstDecl *em_iface_ptr_of_type(EmitC *self, AstType *t, int *is_ptr)
+{
+    int guard = 0;
+
+    if (is_ptr)
+        *is_ptr = 0;
+    if (!self || !t)
+        return 0;
+    while (t && t->kind == AT_NAMED && guard < 8) {
+        AstType *u = em_typedef_find(self, t->name);
+
+        if (!u || u == t)
+            break;
+        t = u;
+        guard++;
+    }
+    if (t && t->kind == AT_PTR && t->elem) {
+        if (is_ptr)
+            *is_ptr = 1;
+        t = t->elem;
+        guard = 0;
+        while (t && t->kind == AT_NAMED && guard < 8) {
+            AstType *u = em_typedef_find(self, t->name);
+
+            if (!u || u == t)
+                break;
+            t = u;
+            guard++;
+        }
     }
     if (t && t->kind == AT_NAMED)
         return em_iface_find(self, t->name);
@@ -4853,6 +4947,13 @@ static AstType *em_struct_field_type(EmitC *self, AstType *t, Str name, int *is_
     }
     if (!t)
         return 0;
+    if (t->kind == AT_NAMED && em_str_is(t->name, "c6_err_info")) {
+        if (em_str_is(name, "id"))
+            return &self->syn_alias_i32;
+        if (em_str_is(name, "msg"))
+            return &self->syn_str_ptr;
+        return 0;
+    }
     if (t->kind == AT_GENERIC) {
         int gi = em_gen_find(self, t);
         AstGenParam *oldp = 0;
@@ -4897,7 +4998,7 @@ static AstType *em_struct_field_type(EmitC *self, AstType *t, Str name, int *is_
 
         if (at)
             return at;
-        d = em_struct_find(self, t->name);
+        d = em_struct_find_ext(self, t->name);
         if (d) {
             for (f = d->fields; f; f = f->next)
                 if (em_str_eq(f->name, name))
@@ -5180,6 +5281,28 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
             && em_async_is_generic_task(self, e->a))
             return &self->syn_task_long;
         t = em_expr_type(self, e->a);
+        {
+            AstType *rt = t;
+            int tg = 0;
+
+            while (rt && rt->kind == AT_NAMED && rt->tag_kind == AST_TAG_NONE
+                   && tg < 8) {
+                AstType *u = em_typedef_find(self, rt->name);
+
+                if (!u || u == rt)
+                    break;
+                rt = u;
+                tg++;
+            }
+            /* 只补 `.data`（f-string 里 `{kind.data}` 这一类）。**不动 `.len`**：
+             * 老口径下别名的 `.len` 推不出类型，也就不会走「无符号量对 0 的
+             * `<=` 折叠成 `==`」那条判定；一并放行会把已有绿产物的比较式改写
+             * （实测 air/num64.c6:99 `t.len <= 0` 会变 `t.len == 0`），那不属于
+             * 本批要修的族，宁可留给单独一刀。 */
+            if (rt && rt->kind == AT_SLICE && em_str_is(e->name, "data"))
+                return rt->elem && rt->elem->kind == AT_CHAR
+                    ? &self->syn_str_ptr : 0;
+        }
         if (t && t->kind == AT_TUPLE) {
             Str nm = e->name;
             /* __c6_t<N> 字段 */
@@ -5205,8 +5328,11 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
         if (t && t->kind == AT_SLICE) {
             if (em_str_is(e->name, "len"))
                 return &self->syn_alias_u64;
-            if (em_str_is(e->name, "data"))
+            if (em_str_is(e->name, "data")) {
+                if (t->elem && t->elem->kind == AT_CHAR)
+                    return &self->syn_str_ptr;
                 return 0;
+            }
         }
         return em_struct_field_type(self, t, e->name, &is_ptr);
     }
@@ -5279,6 +5405,8 @@ static AstType *em_expr_type(EmitC *self, AstExpr *e)
                 return 0;
             }
             ifc = em_iface_of_type(self, rt);
+            if (!ifc)
+                ifc = em_iface_ptr_of_type(self, rt, 0);
             if (ifc) {
                 AstDecl *mb = em_iface_member_find(ifc, e->a->name);
                 return mb ? mb->type : 0;
@@ -6299,12 +6427,18 @@ static int em_generic_pick(EmitC *self, AstExpr *e, AstExpr **out)
 static void em_func_reg(EmitC *self, AstDecl *d)
 {
     int sp = 0;
+    int i = 0;
     Str sname = em_empty();
 
     if (!self || !d || d->kind != AD_FUNC || d->name.s.len <= 0)
         return;
-    em_name_add(self, d->name, d->type);   /* 调用返回类型推断 */
-    if (self->n_fr >= EMITC_MAX_NAMES)
+    /* 同一份声明在多 unit 预登记里会被反复看到（single-c 全闭包 O(unit×func)），
+     * 按 decl 指针去重；不再写进局部名字表 nm_name——调用返回类型改由
+     * em_name_lookup 的 fr 兜底查，省得把 nm_name 撑满、挤掉函数局部名。 */
+    for (i = 0; i < self->n_fr; i++)
+        if (self->fr_decl[i] == d)
+            return;
+    if (self->n_fr >= EMITC_MAX_FR)
         return;
     if (d->params) {
         sname = em_gen_recv_tag_str(self, d->params->type, &sp);
@@ -8469,6 +8603,51 @@ static Str em_pool_name(EmitC *self, Str mod, Str nm)
     need = em_mod_prefix_len(mod) + nm.s.len;
     if (need <= 0)
         return nm;
+    /* 同一条「模块前缀 + 原名」只建一次：`em_pool_name` 的调用点里有一条按
+     * **每个 AST 出现点** 走（枚举成员 `E.ITEM` 的重名分支），不查重的话
+     * 一次整程序发射能往池里塞几万条同样的串——airouter 的 --single-c 实测
+     * 64 KiB 池被打穿（pool_of 置位后每一处引用都报 `module symbol name pool`，
+     * 27346 处）。查重后池的规模只随**不同名字数**增长。 */
+    {
+        int off = 0;
+
+        while (off < self->pool_n) {
+            int len = 0;
+
+            while (off + len < self->pool_n && self->pool[off + len] != 0)
+                len++;
+            if (len == need) {
+                int same = 1;
+                int k = 0;
+                int w = 0;
+
+                for (k = 0; k < mod.s.len && same; k++) {
+                    if (mod.s.data[k] == '.') {
+                        if (self->pool[off + w] != '_' || self->pool[off + w + 1] != '_')
+                            same = 0;
+                        w += 2;
+                    } else {
+                        if (self->pool[off + w] != mod.s.data[k])
+                            same = 0;
+                        w += 1;
+                    }
+                }
+                if (same && mod.s.len > 0) {
+                    if (self->pool[off + w] != '_' || self->pool[off + w + 1] != '_')
+                        same = 0;
+                    w += 2;
+                }
+                for (k = 0; k < nm.s.len && same; k++)
+                    if (self->pool[off + w + k] != nm.s.data[k])
+                        same = 0;
+                if (same) {
+                    out.s = LXS(self->pool + off, need);
+                    return out;
+                }
+            }
+            off += len + 1;
+        }
+    }
     if (self->pool_n + need + 1 > EMITC_POOL) {
         self->pool_of = 1;
         return nm;
@@ -13767,8 +13946,8 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         }
         if (em_async_task_method_call(self, e))
             return;
-        if (cf && cf->kind == AE_IDENT) {
-            int afi = em_async_fn_by_name(self, cf->name);
+        if (cf && (cf->kind == AE_IDENT || cf->kind == AE_MEMBER)) {
+            int afi = em_async_fn_by_callee(self, cf);
 
             if (afi >= 0) {
                 em_async_call_emit(self, e, 0);
@@ -13779,6 +13958,7 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         if (cf && cf->kind == AE_MEMBER && cf->name.s.len > 0) {
             AstType *rt = em_expr_type(self, cf->a);
             AstDecl *iface = 0;
+            int ifc_ptr = 0;
 
             if (rt == &self->syn_thread) {
                 if (em_str_is(cf->name, "join"))
@@ -13797,6 +13977,8 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
                 return;
             }
             iface = em_iface_of_type(self, rt);
+            if (!iface)
+                iface = em_iface_ptr_of_type(self, rt, &ifc_ptr);
             if (iface) {
                 AstDecl *mb = em_iface_member_find(iface, cf->name);
 
@@ -13812,11 +13994,11 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
                 }
                 em_str(self, "((");
                 em_sub(self, cf->a, EP_POSTFIX);
-                em_str(self, ").vt->");
+                em_str(self, ifc_ptr ? ")->vt->" : ").vt->");
                 em_ident(self, cf->name);
                 em_str(self, ")((");
                 em_sub(self, cf->a, EP_POSTFIX);
-                em_str(self, ").obj");
+                em_str(self, ifc_ptr ? ")->obj" : ").obj");
                 if (e->args)
                     em_str(self, ", ");
                 em_args_typed(self, e->args, mb->params);
@@ -14652,14 +14834,42 @@ static void em_expr_inner(EmitC *self, AstExpr *e)
         else
             em_str(self, "c6_err_iserr()");
         return;
-    case AE_ERR:
+    case AE_ERR: {
+        AstExpr *id = 0;
+        AstExpr *msg = 0;
+        AstType *t = self->cur_ret;
+
         if (!e->args) {
             em_str(self, "c6_err_peek()");
             return;
         }
-        em_todo(self, "AE_ERR (use return err)", e->line, e->col);
-        em_str(self, " 0");
+        id = e->args;
+        msg = id ? id->next : 0;
+        /* err(id, msg) 作为表达式值（如 `return cond ? err(...) : 0;`）：
+         * 置错误槽后给出与 return 哨兵同值的逗号表达式；C99 逗号左操作数
+         * 允许是 void 表达式。 */
+        em_str(self, "(c6_err_set(");
+        if (id)
+            em_expr(self, id);
+        else
+            em_ch(self, '0');
+        em_str(self, ", ");
+        if (msg)
+            em_expr(self, msg);
+        else
+            em_str(self, "\"\"");
+        em_str(self, "), ");
+        if (t && t->kind == AT_FLOAT)
+            em_str(self, "0");
+        else if (t && (t->kind == AT_INT || t->kind == AT_BOOL
+                       || t->kind == AT_CHAR
+                       || (t->kind == AT_NAMED && t->tag_kind == AST_TAG_ENUM)))
+            em_str(self, "-1");
+        else
+            em_str(self, "0");
+        em_ch(self, ')');
         return;
+    }
     case AE_FN_LIT: {
         int li = em_fl_find(self, e);
         EmClosLit *l = 0;
@@ -15454,6 +15664,13 @@ static void em_if_core(EmitC *self, AstStmt *s)
     if (s->els) {
         em_str(self, " else");
         if (s->els->kind == AS_IF) {
+            /* else-if 的体是**递归 em_if_core**，不经过 em_stmt_core 的 AS_IF
+             * 分支——那条分支才是 async 侧 `em_async_prepare_expr(cond)` 的唯一
+             * 入口。漏了它，`else if (x || !await f())` 里的 await 从未被登记
+             * 进 awmap，发射到该节点只能报 `AE_AWAIT`（airouter up.c6 的
+             * UP_WAIT_AT/UP_FILL_IN 宏体正是这个形状）。 */
+            if (self->async_active)
+                em_async_prepare_expr(self, s->els->expr);
             if (em_has_try(s->els->expr)) {
                 em_todo(self, "try/catch in else-if condition", s->els->line, s->els->col);
                 em_ch(self, '\n');
@@ -17036,8 +17253,15 @@ static void em_hoist_catch_node(EmitC *self, AstExpr *e)
         em_indent(self);
         em_str(self, "(void)c6_err_take();\n");
     }
-    if (e->body)
-        em_stmt(self, e->body);
+    {
+        int old_names = self->n_names;
+
+        if (e->name.s.len > 0 && !em_str_is(e->name, "_"))
+            em_name_add(self, e->name, &self->syn_err_info);
+        if (e->body)
+            em_stmt(self, e->body);
+        self->n_names = old_names;
+    }
     /* catch 消费错误后，处理体正常结束就继续后续语句，不再发运行时 abort。
      * 前端（c6c/src/parse_arith.c6）仍强制非 void 的 catch 必须以
      * return/err/goto 收尾；return/break/continue 等控制流由 em_stmt 发射。 */
@@ -24105,6 +24329,51 @@ static int em_async_fn_by_name(EmitC *self, Str name)
     return -1;
 }
 
+/* await 的操作数可能是模块限定调用 `await air.timer.tmr_await_deadline(...)`：
+ * AE_MEMBER 链按「模块前缀 + 函数名」匹配 async 函数表。 */
+static int em_async_fn_by_callee(EmitC *self, AstExpr *callee)
+{
+    Str segs[16] = { 0 };
+    int n = 0;
+    int i = 0;
+
+    if (!self || !callee)
+        return -1;
+    if (callee->kind == AE_IDENT)
+        return em_async_fn_by_name(self, callee->name);
+    if (callee->kind != AE_MEMBER || callee->op == AST_OP_ARROW)
+        return -1;
+    n = em_chain_collect(callee, segs, 16);
+    if (n < 2)
+        return -1;
+    if (em_sym_is_local(self, segs[0]))
+        return -1;
+    for (i = 0; i < self->n_afn; i++) {
+        if (!self->afn[i].unit)
+            continue;
+        if (em_sym_rank(self, self->afn[i].unit) >= 9)
+            continue;
+        if (!em_mod_match(self->afn[i].unit, segs, n - 1))
+            continue;
+        if (em_str_eq(self->afn[i].name, segs[n - 1]))
+            return i;
+    }
+    /* 可见度查不到时退回「不看可见度的模块名匹配」：--single-c 的
+     * em_import_reaches 只认直接 import（不沿 peers 递归），而 airouter 里
+     * `await air.timer.tmr_await_deadline(...)` 的宿主模块常常是**传递**依赖
+     * 拿到 air.timer 的（up_tls.c6:381/423）。短名口 em_async_fn_by_name 本来
+     * 就不判可见度，这里同一口径兜一层，逐文件模式走不到（第一趟已命中）。 */
+    for (i = 0; i < self->n_afn; i++) {
+        if (!self->afn[i].unit)
+            continue;
+        if (!em_mod_match(self->afn[i].unit, segs, n - 1))
+            continue;
+        if (em_str_eq(self->afn[i].name, segs[n - 1]))
+            return i;
+    }
+    return -1;
+}
+
 static AstType *em_async_struct_field(EmitC *self, Str tagname, Str field)
 {
     int idx = em_async_fn_by_tag(self, tagname);
@@ -24428,10 +24697,10 @@ static AstType *em_async_await_type(EmitC *self, AstExpr *e)
     op = e->a;
     if (!op)
         return 0;
-    if (op->kind == AE_CALL && op->a && op->a->kind == AE_IDENT) {
-        if (em_str_is(op->a->name, "c6_io"))
+    if (op->kind == AE_CALL && op->a) {
+        if (op->a->kind == AE_IDENT && em_str_is(op->a->name, "c6_io"))
             return &self->syn_task_long;
-        fi = em_async_fn_by_name(self, op->a->name);
+        fi = em_async_fn_by_callee(self, op->a);
         if (fi >= 0)
             return self->afn[fi].decl ? self->afn[fi].decl->type : 0;
     }
@@ -24785,9 +25054,9 @@ static void em_async_call_emit(EmitC *self, AstExpr *e, int runval)
     AstParam *p = 0;
     int first = 1;
 
-    if (!self || !e || e->kind != AE_CALL || !e->a || e->a->kind != AE_IDENT)
+    if (!self || !e || e->kind != AE_CALL || !e->a)
         return;
-    fi = em_async_fn_by_name(self, e->a->name);
+    fi = em_async_fn_by_callee(self, e->a);
     if (fi < 0) {
         em_todo(self, "async call target", e->line, e->col);
         em_str(self, " 0");
@@ -24897,9 +25166,9 @@ static void em_async_prep_await(EmitC *self, AstExpr *e)
         em_aw_add(self, e, 4, 0, -1, -1, 0);
         return;
     }
-    /* await f(...) 直接调用 async 包装器 */
-    if (op->kind == AE_CALL && op->a && op->a->kind == AE_IDENT) {
-        fi = em_async_fn_by_name(self, op->a->name);
+    /* await f(...) / await mod.f(...) 直接调用 async 包装器 */
+    if (op->kind == AE_CALL && op->a) {
+        fi = em_async_fn_by_callee(self, op->a);
         if (fi >= 0) {
             fresh = 1;
             rt = self->afn[fi].decl ? self->afn[fi].decl->type : 0;
@@ -25719,6 +25988,8 @@ static void em_async_decl_stmt(EmitC *self, AstStmt *s, int is_direct)
         }
         if (d->init)
             em_async_prepare_expr(self, d->init);
+        if (d->init)
+            em_hoist_expr(self, d->init);
         if (!dt)
             fi = em_af_new(self, 0, 1);
         else
@@ -25893,6 +26164,8 @@ static void em_async_task_stmt(EmitC *self, AstStmt *s)
         if (self->async_active && self->async_alloc) {
             if (d->init)
                 em_async_prepare_expr(self, d->init);
+            if (d->init)
+                em_hoist_expr(self, d->init);
             fi = em_af_new(self, 0, 1);
             em_indent(self);
             em_fexp(self, fi);
@@ -26932,6 +27205,12 @@ void emitc_open(EmitC *self, char *buf, int cap, EmitOpts opts)
     self->syn_str_ptr.flags = 0;
     self->syn_str_ptr.size = 8;
     self->syn_str_ptr.elem = &self->syn_char;
+    self->syn_err_info.kind = AT_NAMED;
+    self->syn_err_info.flags = 0;
+    self->syn_err_info.tag_kind = AST_TAG_STRUCT;
+    self->syn_err_info.has_keyword = 1;
+    self->syn_err_info.size = 16;
+    self->syn_err_info.name = S("c6_err_info");
     self->syn_task_long.kind = AT_INT;
     self->syn_task_long.flags = 0;
     self->syn_task_long.size = 8;
