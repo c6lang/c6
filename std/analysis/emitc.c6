@@ -237,7 +237,17 @@ enum EmitCLimits {
     EMITC_ACNAME_MAX = 220,
     /* --split-c 多文件发射：stream 0 是共享头，1..split_n-1 是各源文件分片；
      * 自举 c6c 只有 62 个物理 include 文件，留到 256 足够且显式拒绝溢出。 */
-    EMITC_MAX_SPLIT = 256
+    EMITC_MAX_SPLIT = 256,
+    /* 性能（P0）：em_import_reaches 的「模块名 → AstUnit*」开放寻址表与
+     * 「每个 base 的可达模块位图」缓存。两张表都内嵌在 EmitC 里（合计约
+     * 50 KiB，EmitC 本体 1.7 MiB 的 2.9%），*t = *self 的临时副本增量可
+     * 忽略；不引堆分配、不跨 emitter 共享。PEERMAP/REACH 都必须是 2 的幂，
+     * PEERMAP 还要能被 64 整除（位图按槽号取位）。 */
+    EMITC_MAX_PEERMAP = 512,
+    EMITC_MAX_REACH = 512,
+    /* 性能（P1）：符号表/函数登记表的名字哈希链槽数（2 的幂；链本身无上限，
+     * 不会因为条目多而失效，不需要回落）。 */
+    EMITC_MAX_SUHASH = 8192
 };
 
 /* 模块符号表条目的种类；em_sym_find 的 kinds 是 (1 << 本枚举值) 的掩码 */
@@ -741,6 +751,42 @@ struct EmitC {
     int su_built;                       /* 本次发射已建表（两趟各建一次） */
     AstUnit *cur_unit;                  /* 正在发射的 unit */
     AstUnit *ctx_unit;                  /* 发外来声明期间临时切到的 unit */
+    /* ---- 性能（P0）：import 可见度缓存 ----
+     * 根因：em_import_reaches 对每条 import 线性扫全部 peers unit 找同名
+     * module，逐文件/split 下占 95%+ CPU（单次调用 1.5万–2.5万次 peer 比较）。
+     * pm_* 是「模块名 → AstUnit*」开放寻址表，em_sym_build 按 peers->units
+     * 顺序建：同模块取首个（与旧线性扫同序），跳过空 module；表满或 peers
+     * 里出现同名模块（旧扫会逐个试同名候选，语义不同）时 pm_ok/pm_dup 置位
+     * 并回落旧线性扫（宁可慢不可错）。键是 AstUnit 里的 module 切片，不复制
+     * 字节、不改写。rb_* 是按 base 指针直接映射的可达模块位图（位号 = pm
+     * 槽号）：em_import_reaches(base, mod) 的遍历顺序/seen/depth 上限与 mod
+     * 无关，只有命中 mod 时的提前返回不同，所以对每个 base 做一趟「不提前
+     * 返回」的 DFS 记下所有被访问节点的直接 import 模块即可一次算清全部
+     * target（旧版按 (base,target) 对缓存，大闭包上万对必然撞爆）。两张表都
+     * 在 em_sym_build 里清零。 */
+    Str pm_key[EMITC_MAX_PEERMAP];
+    AstUnit *pm_unit[EMITC_MAX_PEERMAP];
+    int pm_n;
+    int pm_ok;
+    int pm_dup;
+    AstUnit *rb_base[EMITC_MAX_REACH];
+    u64 rb_bits[EMITC_MAX_REACH * (EMITC_MAX_PEERMAP / 64)];
+    /* ---- 性能（P1）：符号表 / 顶层函数登记表的名字哈希链 ----
+     * 根因：em_sym_find / em_sym_find_decl / em_qual_ref / em_sym_add 对
+     * n_su（≤8192）线性扫，em_name_lookup 对 fr_name（≤8192）反向扫；逐文件
+     * 与自举（单 unit 大表）下它们合计占 50%+ CPU。链按插入序追加（= 下标
+     * 升序），遍历候选的顺序与旧线性扫逐条相同，所以 r==0 早退、最小 rank
+     * tie-break、同键取首个的语义一字不变。su_next/sd_next 按 su 下标索引，
+     * fr_next 按 fr 下标索引；fr_hash_n 是已入链的 fr 条数（fr 表会被清零
+     * 复用，查表前按需同步）。 */
+    int su_head[EMITC_MAX_SUHASH];
+    int su_tail[EMITC_MAX_SUHASH];
+    int su_next[EMITC_MAX_SYMS];
+    int sd_head[EMITC_MAX_SUHASH];
+    int sd_next[EMITC_MAX_SYMS];
+    int fr_head[EMITC_MAX_SUHASH];
+    int fr_next[EMITC_MAX_FR];
+    int fr_hash_n;
     char pool[EMITC_POOL];
     int pool_n;
     int pool_of;                        /* 1=名字池不够（必须报错，不能发半截名） */
@@ -934,6 +980,125 @@ static int em_str_eq(Str a, Str b)
         if (a.s.data[i] != b.s.data[i])
             return 0;
     return 1;
+}
+
+/* 名字哈希（FNV-1a，只读切片字节，不要求 NUL 结尾）。em_sym_* / fr_name /
+ * peer 模块名三张哈希表共用同一把尺子。 */
+static u32 em_str_hash(Str s)
+{
+    u32 h = 2166136261u;
+    int i = 0;
+
+    for (i = 0; i < s.s.len; i++) {
+        h ^= (u32)(unsigned char)s.s.data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* 指针哈希（AstDecl 或 AstUnit 指针键）：指针按 8 字节对齐，先右移 3 位再乘
+ * 黄金比例常数混开低位。 */
+static u32 em_ptr_hash(void *p)
+{
+    return (u32)((((u64)p >> 3) * 2654435761u) >> 16);
+}
+
+/* ---- 名字/指针哈希链（P1） ----
+ * 链里存「下标 + 1」，0 表示无后继：这样 EmitC 全零（emitc_open 的 memset
+ * 与测试里的 `EmitC ec = { 0 }`）就是合法空表，不需要初始化循环。链按插入
+ * 序追加（= 下标升序），遍历顺序与旧线性扫一致。 */
+static int em_su_hash_slot(Str key)
+{
+    return (int)(em_str_hash(key) & (u32)(EMITC_MAX_SUHASH - 1));
+}
+
+static int em_sd_hash_slot(AstDecl *d)
+{
+    return (int)(em_ptr_hash(d) & (u32)(EMITC_MAX_SUHASH - 1));
+}
+
+static int em_fr_hash_slot(Str name)
+{
+    return (int)(em_str_hash(name) & (u32)(EMITC_MAX_SUHASH - 1));
+}
+
+static void em_su_chain_add(EmitC *self, int idx)
+{
+    int slot = em_su_hash_slot(self->su_key[idx]);
+    int v = idx + 1;
+
+    self->su_next[idx] = 0;
+    if (self->su_head[slot] == 0) {
+        self->su_head[slot] = v;
+    } else {
+        self->su_next[self->su_tail[slot] - 1] = v;
+    }
+    self->su_tail[slot] = v;
+}
+
+static void em_sd_chain_add(EmitC *self, int idx)
+{
+    int slot = em_sd_hash_slot(self->su_decl[idx]);
+    int i = self->sd_head[slot] - 1;
+
+    if (i == idx)
+        return;
+    self->sd_next[idx] = 0;
+    if (i < 0) {
+        self->sd_head[slot] = idx + 1;
+        return;
+    }
+    while (self->sd_next[i] != 0) {
+        if (self->sd_next[i] - 1 == idx)
+            return;
+        i = self->sd_next[i] - 1;
+    }
+    self->sd_next[i] = idx + 1;
+}
+
+static void em_fr_chain_add(EmitC *self, int idx)
+{
+    int slot = em_fr_hash_slot(self->fr_name[idx]);
+    int i = self->fr_head[slot] - 1;
+
+    self->fr_next[idx] = 0;
+    if (i < 0) {
+        self->fr_head[slot] = idx + 1;
+        return;
+    }
+    while (self->fr_next[i] != 0)
+        i = self->fr_next[i] - 1;
+    self->fr_next[i] = idx + 1;
+}
+
+/* fr 表会被清零复用（临时副本 `t->n_fr = 0`），查表前按需把 [fr_hash_n,n_fr)
+ * 补进链；发现 n_fr 被回退就先清链重来。 */
+static void em_fr_hash_sync(EmitC *self)
+{
+    int i = 0;
+
+    if (!self)
+        return;
+    if (self->fr_hash_n > self->n_fr) {
+        for (i = 0; i < EMITC_MAX_SUHASH; i++)
+            self->fr_head[i] = 0;
+        self->fr_hash_n = 0;
+    }
+    for (i = self->fr_hash_n; i < self->n_fr; i++)
+        em_fr_chain_add(self, i);
+    self->fr_hash_n = self->n_fr;
+}
+
+/* 符号表两张链（su_key / su_decl）在每趟 em_sym_build 开头清零 */
+static void em_sym_hash_reset(EmitC *self)
+{
+    int i = 0;
+
+    for (i = 0; i < EMITC_MAX_SUHASH; i++) {
+        self->su_head[i] = 0;
+        self->su_tail[i] = 0;
+        self->sd_head[i] = 0;
+    }
 }
 
 static int em_str_is(Str a, const char *z)
@@ -3192,6 +3357,8 @@ static int em_name_find(EmitC *self, Str name)
 static AstType *em_name_lookup(EmitC *self, Str name)
 {
     int i = 0;
+    int best = -1;
+    int slot = 0;
 
     if (!self || name.s.len <= 0 || !name.s.data)
         return 0;
@@ -3202,9 +3369,16 @@ static AstType *em_name_lookup(EmitC *self, Str name)
     /* 顶层函数登记表兜底：函数返回类型不再占用 nm_name（大闭包里会被
      * 函数名撑满，局部名反被丢掉 → fstring/成员推断失败）。后登记优先，
      * 与旧 em_name_add 全局同名「后写覆盖」同序。 */
-    for (i = self->n_fr - 1; i >= 0; i--)
+    em_fr_hash_sync(self);
+    slot = em_fr_hash_slot(name);
+    for (i = self->fr_head[slot] - 1; i >= 0; i = self->fr_next[i] - 1) {
+        if (i >= self->n_fr)
+            break;
         if (em_str_eq(self->fr_name[i], name))
-            return self->fr_ret[i];
+            best = i;
+    }
+    if (best >= 0)
+        return self->fr_ret[best];
     return 0;
 }
 
@@ -5046,14 +5220,20 @@ static int em_enum_qual_member(EmitC *self, AstExpr *e)
 static int em_is_top_func_name(EmitC *self, Str name)
 {
     int i = 0;
+    int slot = 0;
 
     if (!self || name.s.len <= 0)
         return 0;
     if (self->in_function && em_sym_is_local(self, name))
         return 0;                 /* [C2] 局部 shadow 不得被当成顶层函数 */
-    for (i = 0; i < self->n_fr; i++)
+    em_fr_hash_sync(self);
+    slot = em_fr_hash_slot(name);
+    for (i = self->fr_head[slot] - 1; i >= 0; i = self->fr_next[i] - 1) {
+        if (i >= self->n_fr)
+            break;
         if (em_str_eq(self->fr_name[i], name))
             return 1;
+    }
     return 0;
 }
 
@@ -8756,10 +8936,12 @@ static int em_sym_external(AstDecl *d)
 static int em_sym_add(EmitC *self, AstUnit *u, Str key, int kind, AstDecl *d)
 {
     int i = 0;
+    int slot = 0;
 
     if (!self || !u || d == 0 || key.s.len <= 0 || !key.s.data)
         return -1;
-    for (i = 0; i < self->n_su; i++) {
+    slot = em_su_hash_slot(key);
+    for (i = self->su_head[slot] - 1; i >= 0; i = self->su_next[i] - 1) {
         if (self->su_owner[i] == u && em_str_eq(self->su_key[i], key)
             && self->su_kind[i] == kind) {
             /* [C2] 同 unit 同名重载/多接收者方法（has/next/area）必须各占一条：
@@ -8777,6 +8959,8 @@ static int em_sym_add(EmitC *self, AstUnit *u, Str key, int kind, AstDecl *d)
     self->su_decl[i] = d;
     self->su_cname[i] = em_empty();
     self->n_su++;
+    em_su_chain_add(self, i);
+    em_sd_chain_add(self, i);
     return i;
 }
 
@@ -8856,11 +9040,13 @@ static int em_sym_find_method(EmitC *self, Str sname, Str mname)
 /* 按定义节点找条目（定义点/原型点用，避免同名字符串歧义） */
 static int em_sym_find_decl(EmitC *self, AstDecl *d, int kind)
 {
+    int slot = 0;
     int i = 0;
 
     if (!self || !d)
         return -1;
-    for (i = 0; i < self->n_su; i++)
+    slot = em_sd_hash_slot(d);
+    for (i = self->sd_head[slot] - 1; i >= 0; i = self->sd_next[i] - 1)
         if (self->su_decl[i] == d && self->su_kind[i] == kind)
             return i;
     return -1;
@@ -8970,9 +9156,131 @@ static Str em_sym_cname(EmitC *self, int i)
     return self->su_cname[i];
 }
 
+/* 按 peers->units 顺序建「模块名 → AstUnit*」表：同模块取首个、跳过空 module。
+ * 表满（pm_ok=0）或出现同名模块（pm_dup=1）时调用方回落旧线性扫。 */
+static void em_peer_map_build(EmitC *self, AstProgram *peers)
+{
+    AstUnit *u = 0;
+    int i = 0;
+
+    self->pm_n = 0;
+    self->pm_ok = 1;
+    self->pm_dup = 0;
+    for (i = 0; i < EMITC_MAX_PEERMAP; i++) {
+        self->pm_key[i] = em_empty();
+        self->pm_unit[i] = 0;
+    }
+    if (!peers)
+        return;
+    for (u = peers->units; u; u = u->next) {
+        int h = 0;
+        int probe = 0;
+
+        if (u->module.s.len <= 0 || !u->module.s.data)
+            continue;
+        h = (int)(em_str_hash(u->module) & (u32)(EMITC_MAX_PEERMAP - 1));
+        for (probe = 0; probe < EMITC_MAX_PEERMAP; probe++) {
+            int slot = (h + probe) & (EMITC_MAX_PEERMAP - 1);
+
+            if (!self->pm_unit[slot]) {
+                self->pm_key[slot] = u->module;
+                self->pm_unit[slot] = u;
+                self->pm_n++;
+                break;
+            }
+            if (em_str_eq(self->pm_key[slot], u->module)) {
+                if (self->pm_unit[slot] != u)
+                    self->pm_dup = 1;
+                break;
+            }
+        }
+        if (probe >= EMITC_MAX_PEERMAP) {
+            self->pm_ok = 0;
+            return;
+        }
+    }
+}
+
+/* 表槽号（0..EMITC_MAX_PEERMAP-1）；未命中回 -1（只读，不写表） */
+static int em_pmap_slot(EmitC *self, Str mod)
+{
+    int h = 0;
+    int probe = 0;
+
+    if (mod.s.len <= 0 || !mod.s.data)
+        return -1;
+    h = (int)(em_str_hash(mod) & (u32)(EMITC_MAX_PEERMAP - 1));
+    for (probe = 0; probe < EMITC_MAX_PEERMAP; probe++) {
+        int slot = (h + probe) & (EMITC_MAX_PEERMAP - 1);
+
+        if (!self->pm_unit[slot])
+            return -1;
+        if (em_str_eq(self->pm_key[slot], mod))
+            return slot;
+    }
+    return -1;
+}
+
+/* 表命中回该模块的 AstUnit*；未命中回 0（只读，不写表） */
+static AstUnit *em_peer_map_get(EmitC *self, Str mod)
+{
+    int slot = em_pmap_slot(self, mod);
+
+    return slot >= 0 ? self->pm_unit[slot] : 0;
+}
+
+static void em_vis_cache_reset(EmitC *self)
+{
+    int i = 0;
+
+    for (i = 0; i < EMITC_MAX_REACH; i++)
+        self->rb_base[i] = 0;
+    for (i = 0; i < EMITC_MAX_REACH * (EMITC_MAX_PEERMAP / 64); i++)
+        self->rb_bits[i] = 0;
+}
+
+/* 「不提前返回」的 DFS：与 em_import_reaches 同序、同 seen、同 nseen>=64 /
+ * depth>32 上限，唯一区别是把每个被访问节点的直接 import 命中记进位图而不是
+ * 遇到目标就返回。对固定 base 一趟算清所有 target 的可达性。 */
+static void em_reach_walk(EmitC *self, AstUnit *base, AstUnit *node,
+                          AstUnit **seen, int nseen, int depth, u64 *bits)
+{
+    int i = 0;
+
+    if (!self || !node || depth > 32 || nseen >= 64)
+        return;
+    for (i = 0; i < node->nimports && i < AST_MAX_IMPORTS; i++) {
+        Str imp = node->imports[i];
+        AstUnit *v = 0;
+        int j = 0;
+        int slot = 0;
+
+        if (imp.s.len <= 0 || !imp.s.data)
+            continue;
+        slot = em_pmap_slot(self, imp);
+        if (slot >= 0)
+            bits[slot >> 6] |= (u64)1u << (slot & 63);
+        if (self->opts.single_file || !self->opts.peers)
+            continue;
+        v = slot >= 0 ? self->pm_unit[slot] : 0;
+        if (!v || v == base)
+            continue;
+        for (j = 0; j < nseen; j++)
+            if (seen[j] == v)
+                break;
+        if (j < nseen)
+            continue;
+        if (nseen >= 64)
+            break;
+        seen[nseen] = v;
+        em_reach_walk(self, base, v, seen, nseen + 1, depth + 1, bits);
+    }
+}
+
 /* import 可见性：直接 import 永远算；逐文件模式（peers + 非 single_file）
  * 再沿 peers 里同名模块的 import 链递归，让「三层链 / diamond」的根也能拿到
- * 递归依赖的声明。环用 seen 表 + 深度闸兜底；single_file 口径保持不变。 */
+ * 递归依赖的声明。环用 seen 表 + 深度闸兜底；single_file 口径保持不变。
+ * peers 查找走 em_peer_map_get 的 O(1) 表（表不可用/同名模块时回落旧线性扫）。 */
 static int em_import_reaches(EmitC *self, AstUnit *base, Str mod,
                              AstUnit **seen, int nseen, int depth)
 {
@@ -8983,6 +9291,7 @@ static int em_import_reaches(EmitC *self, AstUnit *base, Str mod,
     for (i = 0; i < base->nimports && i < AST_MAX_IMPORTS; i++) {
         Str imp = base->imports[i];
         AstUnit *v = 0;
+        int j = 0;
 
         if (imp.s.len <= 0 || !imp.s.data)
             continue;
@@ -8990,9 +9299,23 @@ static int em_import_reaches(EmitC *self, AstUnit *base, Str mod,
             return 1;
         if (self->opts.single_file || !self->opts.peers)
             continue;
+        if (self->pm_ok && !self->pm_dup) {
+            /* 模块名唯一：旧线性扫至多命中一个 v（v==base 时旧扫跳过它，
+             * 唯一模块下也没有第二个候选，等价于 continue）。 */
+            v = em_peer_map_get(self, imp);
+            if (!v || v == base)
+                continue;
+            for (j = 0; j < nseen; j++)
+                if (seen[j] == v)
+                    break;
+            if (j < nseen)
+                continue;
+            seen[nseen] = v;
+            if (em_import_reaches(self, v, mod, seen, nseen + 1, depth + 1))
+                return 1;
+            continue;
+        }
         for (v = self->opts.peers->units; v; v = v->next) {
-            int j = 0;
-
             if (v == base || v->module.s.len <= 0)
                 continue;
             if (!em_str_eq(v->module, imp))
@@ -9012,14 +9335,48 @@ static int em_import_reaches(EmitC *self, AstUnit *base, Str mod,
     return 0;
 }
 
+/* em_import_reaches(base, u->module) 的位图查表包装：对固定 peers/opts 是
+ * 纯函数，结果只取决于 (base, u)。base 的位图按需算一次（直接映射槽，冲突
+ * 覆盖只影响重算次数，不影响结果）；表不可用（表满/同名模块/u 不在 peers）
+ * 时回落旧 em_import_reaches。 */
+static int em_vis_reaches(EmitC *self, AstUnit *base, AstUnit *u)
+{
+    int tslot = 0;
+    int bslot = 0;
+    int w = 0;
+    u64 *bits = 0;
+
+    if (self->pm_ok && !self->pm_dup && base) {
+        tslot = em_pmap_slot(self, u->module);
+        if (tslot >= 0 && self->pm_unit[tslot] == u) {
+            bslot = (int)((((u64)base >> 3) * 2654435761u)
+                          & (u64)(EMITC_MAX_REACH - 1));
+            bits = &self->rb_bits[bslot * (EMITC_MAX_PEERMAP / 64)];
+            if (self->rb_base[bslot] != base) {
+                AstUnit *seen[64] = { 0 };
+
+                for (w = 0; w < EMITC_MAX_PEERMAP / 64; w++)
+                    bits[w] = 0;
+                em_reach_walk(self, base, base, seen, 0, 0, bits);
+                self->rb_base[bslot] = base;
+            }
+            return (int)((bits[tslot >> 6] >> (tslot & 63)) & 1u);
+        }
+    }
+    {
+        AstUnit *seen[64] = { 0 };
+
+        return em_import_reaches(self, base, u->module, seen, 0, 0);
+    }
+}
+
 /* 该 unit 的符号对本次发射可见吗：自己/ctx 一定可见；被 import 的模块可见
  * （逐文件模式含递归依赖）；没写 module 的文件按老式多文件 C 程序处理（符号
- * 全程序可见，native 同口径）。 */
+ * 全程序可见，native 同口径）。两条递归查询都走 (base, u) 记忆化。 */
 static int em_sym_visible(EmitC *self, AstUnit *u)
 {
     AstUnit *cur = self ? self->cur_unit : 0;
     AstUnit *ctx = self ? self->ctx_unit : 0;
-    AstUnit *seen[64] = { 0 };
 
     if (!u)
         return 0;
@@ -9029,12 +9386,10 @@ static int em_sym_visible(EmitC *self, AstUnit *u)
         return 1;
     if (!cur)
         return 0;
-    if (em_import_reaches(self, cur, u->module, seen, 0, 0))
+    if (em_vis_reaches(self, cur, u))
         return 1;
     if (!self->opts.single_file && ctx && ctx != cur) {
-        AstUnit *seen2[64] = { 0 };
-
-        if (em_import_reaches(self, ctx, u->module, seen2, 0, 0))
+        if (em_vis_reaches(self, ctx, u))
             return 1;
     }
     return 0;
@@ -9060,10 +9415,12 @@ static int em_sym_find(EmitC *self, Str name, int kinds)
     int best = -1;
     int bestr = 99;
     int i = 0;
+    int slot = 0;
 
     if (!self || name.s.len <= 0 || !name.s.data)
         return -1;
-    for (i = 0; i < self->n_su; i++) {
+    slot = em_su_hash_slot(name);
+    for (i = self->su_head[slot] - 1; i >= 0; i = self->su_next[i] - 1) {
         int r = 0;
 
         if ((kinds & (1 << self->su_kind[i])) == 0)
@@ -9271,8 +9628,10 @@ static void em_sym_scan_decls(EmitC *self, AstUnit *u, AstDecl *ds)
                  * 完整定义（声明只带前向，引用/导入按完整类型走）。 */
                 if (ti >= 0 && self->su_decl[ti] != d
                     && self->su_decl[ti]
-                    && em_is_fwd_tag_decl(self->su_decl[ti]))
+                    && em_is_fwd_tag_decl(self->su_decl[ti])) {
                     self->su_decl[ti] = d;
+                    em_sd_chain_add(self, ti);
+                }
                 for (it = d->items; it; it = it->next)
                     if (it->name.s.len > 0)
                         em_sym_add(self, u, it->name, EM_SYM_ITEM, d);
@@ -9428,6 +9787,9 @@ static void em_sym_build(EmitC *self, AstUnit *cur, AstProgram *peers)
         return;
     self->su_built = 1;
     self->cur_unit = cur;
+    em_peer_map_build(self, peers);
+    em_vis_cache_reset(self);
+    em_sym_hash_reset(self);
     if (peers) {
         for (u = peers->units; u; u = u->next) {
             em_sym_scan_decls(self, u, u->decls);
@@ -9695,10 +10057,12 @@ static int em_sym_find_mod(EmitC *self, Str mod, Str name, int kinds)
     int best = -1;
     int bestr = 99;
     int i = 0;
+    int slot = 0;
 
     if (!self || mod.s.len <= 0 || name.s.len <= 0)
         return -1;
-    for (i = 0; i < self->n_su; i++) {
+    slot = em_su_hash_slot(name);
+    for (i = self->su_head[slot] - 1; i >= 0; i = self->su_next[i] - 1) {
         AstUnit *u = self->su_owner[i];
         int r = 0;
 
@@ -9743,7 +10107,9 @@ static int em_qual_ref(EmitC *self, AstExpr *e)
         return 0;
     /* 最长的模块前缀优先（`a.b.c` 先试 a.b.c 再试 a.b） */
     for (k = n - 1; k >= 1 && best < 0; k--) {
-        for (i = 0; i < self->n_su; i++) {
+        int slot = em_su_hash_slot(segs[k]);
+
+        for (i = self->su_head[slot] - 1; i >= 0; i = self->su_next[i] - 1) {
             AstUnit *u = self->su_owner[i];
 
             if ((kinds & (1 << self->su_kind[i])) == 0)
