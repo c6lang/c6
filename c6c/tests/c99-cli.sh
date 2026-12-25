@@ -2181,7 +2181,7 @@ value_case lit_braced "$W/pos_braced_array.c6" 0 -1 1 'ba=9 8'
 # 重定义。这里钉四件事：①带 test 的两模块闭包 rc0、出 2 个分片 + 1 个共享头；
 # ②所有产物里 int32_t main 与 c6test_ 都是 0 个（缺陷只能被跳过，不能被带进分片）；
 # ③分片能被严格 cc 编译并与手写 main 链接、跨片调用跑出正确值；④仍未支持的构造
-# （闭包、接口）照旧 rc1 且不落盘——修 test 不许顺手放开别的拒绝项。
+# （闭包）照旧 rc1 且不落盘；⑤interface 与 spawn 已放开，照常分片并跨片分派。
 mkdir -p "$W/sp24/src/p24" "$W/sp24/src/p24c" "$W/sp24/src/p24i" "$W/sp24/out"
 cat >"$W/sp24/src/p24/a.c6" <<'EOF'
 module p24.a;
@@ -2273,7 +2273,7 @@ if [ "$rc" != 0 ] && [ -z "$(ls "$W/sp24/outc" 2>/dev/null)" ] \
 else
     bad "split-c：含闭包的程序仍被拒" "rc=$rc 产物=$(ls "$W/sp24/outc" 2>/dev/null | wc -l) 条"
 fi
-# 反证二：interface 仍在拒绝表里
+# 正例：interface 与 spawn 不再拒绝，照常按共享头 + 分片发射并跨片分派
 cat >"$W/sp24/src/p24i/a.c6" <<'EOF'
 module p24i.a;
 
@@ -2300,9 +2300,20 @@ int b_run(void)
     return p24i.a.a_run();
 }
 
-test "s24i 反证" {
+test "s24i 正例" {
     if (b_run() != 9)
         return err(1, "面积不等于 9");
+    return 0;
+}
+EOF
+cat >"$W/sp24/maini.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include "b_split.h"
+
+int32_t main(void)
+{
+    printf("s24i=%d\n", p24i__b__b_run());
     return 0;
 }
 EOF
@@ -2310,11 +2321,80 @@ mkdir -p "$W/sp24/outi"
 "$C6C" -I "$W/sp24/src" --emit-c --split-c -o "$W/sp24/outi/" \
     "$W/sp24/src/p24i/b.c6" >"$W/sp24/emi.out" 2>"$W/sp24/emi.err"
 rc=$?
-if [ "$rc" != 0 ] && [ -z "$(ls "$W/sp24/outi" 2>/dev/null)" ] \
-   && grep -q '未支持构造' "$W/sp24/emi.err"; then
-    ok "split-c：含接口的程序仍被拒且零产物"
+n_shardi=$(ls "$W/sp24/outi"/*.c 2>/dev/null | wc -l)
+if [ "$rc" = 0 ] && [ "$n_shardi" = 2 ] && [ -f "$W/sp24/outi/b_split.h" ]; then
+    ok "split-c：含接口的程序照常分片（rc0、2 个分片 + 共享头）"
 else
-    bad "split-c：含接口的程序仍被拒" "rc=$rc 产物=$(ls "$W/sp24/outi" 2>/dev/null | wc -l) 条"
+    bad "split-c：含接口的程序照常分片" "rc=$rc 分片=$n_shardi $(tail -1 "$W/sp24/emi.err")"
+fi
+if strict_cc "$W/sp24/progi" -I"$W/sp24/outi" "$W/sp24/outi"/*.c "$W/sp24/maini.c" \
+   && [ "$("$W/sp24/progi" 2>/dev/null)" = "s24i=9" ]; then
+    ok "split-c：接口分片经严格 cc 编译 + 链接运行输出 s24i=9"
+else
+    bad "split-c：接口分片严格编译链接运行" "$(head -2 "$W/cc.err")"
+fi
+mkdir -p "$W/sp24/src/p24s"
+cat >"$W/sp24/src/p24s/a.c6" <<'EOF'
+module p24s.a;
+
+void __c6_th_join_all(void);
+
+int g_sum = 0;
+int g_done = 0;
+
+int a_work(int x)
+{
+    g_sum = g_sum + x;
+    g_done = 1;
+    return x + 1;
+}
+
+int a_spawn(int x)
+{
+    g_sum = 0;
+    g_done = 0;
+    spawn a_work(x);
+    __c6_th_join_all();
+    return g_sum * 10 + g_done;
+}
+EOF
+cat >"$W/sp24/src/p24s/b.c6" <<'EOF'
+module p24s.b;
+import p24s.a;
+
+int b_run(int x)
+{
+    return p24s.a.a_spawn(x);
+}
+EOF
+cat >"$W/sp24/mains.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include "b_split.h"
+
+int32_t main(void)
+{
+    printf("s24s=%d\n", p24s__b__b_run(4));
+    return 0;
+}
+EOF
+mkdir -p "$W/sp24/outs"
+"$C6C" -I "$W/sp24/src" --emit-c --split-c -o "$W/sp24/outs/" \
+    "$W/sp24/src/p24s/b.c6" >"$W/sp24/ems.out" 2>"$W/sp24/ems.err"
+rc=$?
+n_shards=$(ls "$W/sp24/outs"/*.c 2>/dev/null | grep -vc '/c6rt\.c$')
+if [ "$rc" = 0 ] && [ "$n_shards" = 2 ] && [ -f "$W/sp24/outs/b_split.h" ] \
+   && [ -f "$W/sp24/outs/c6rt.c" ]; then
+    ok "split-c：含 spawn 的程序照常分片（rc0、2 个分片 + c6rt.c + 共享头）"
+else
+    bad "split-c：含 spawn 的程序照常分片" "rc=$rc 分片=$n_shards $(tail -1 "$W/sp24/ems.err")"
+fi
+if strict_cc "$W/sp24/progs" -pthread -I"$W/sp24/outs" \
+   "$W/sp24/outs"/*.c "$W/sp24/mains.c" \
+   && [ "$("$W/sp24/progs" 2>/dev/null)" = "s24s=41" ]; then
+    ok "split-c：spawn 分片经严格 cc -pthread 编译 + 链接运行输出 s24s=41"
+else
+    bad "split-c：spawn 分片严格编译链接运行" "$(head -2 "$W/cc.err")"
 fi
 
 # ---- 25. 逐文件模式与 test 块：多 TU 交付不合成入口（缺陷⑤）----

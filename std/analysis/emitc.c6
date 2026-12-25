@@ -23940,21 +23940,25 @@ static void em_scan_program(EmitC *self, AstProgram *p)
 }
 
 /* --split-c 可行性闸：共享头只承接类型/声明，函数体按源文件分片。源程序若
- * 触发了由发射器合成跨函数 helper 的特性（闭包、async、GC、spawn、接口、
- * 泛型实例），这些 helper 的归属不是任何源文件、且彼此跨片引用，本拆分路径
- * 明确拒绝而不是悄悄退化成单文件。c6c 自身源码只用切片运行时（由共享 c6rt
- * 侧车承接），不会触发这里。
+ * 触发了由发射器合成跨函数 helper 的特性（闭包、async、GC、泛型实例），这些
+ * helper 的归属不是任何源文件、且彼此跨片引用，本拆分路径明确拒绝而不是悄悄
+ * 退化成单文件。c6c 自身源码只用切片运行时（由共享 c6rt 侧车承接），不会触发
+ * 这里。
  * test 块**不在**拒绝表里：分片模式按 `em_test_wanted` 的口径根本不登记、不
  * 扫描、不发射 test（runner 只能落共享头，那会是 N 份 main），所以一个带
  * test 的闭包是完全合法的分片输入——每个模块都有 test 块是 C6 工程的常态
  * （AGENTS 级规范），拿 test 拒绝整程序等于让分片模式对真实工程永久不可用。
- * 其余六项一个没放开：它们是真的还没有分片落点。 */
+ * spawn 与 interface 也不在拒绝表里：两者的合成 helper（`c6_sp_N` 参数块/
+ * 跳板、`c6_vtw_*` 包装与 `c6_vt_*` vtable）由 em_spawn_defs / em_iface_funcs
+ * 统一发进共享头（stream 0），每个分片各有一份 `static` 副本；转换点取本片
+ * 的 vtable、跨片只经 `void *obj` + 函数指针分派，不产生跨片符号引用。
+ * 其余项一个没放开：闭包/async/GC/泛型实例是真的还没有分片落点。 */
 static int em_split_supported(EmitC *self)
 {
     if (!self)
         return 0;
-    if (self->n_if > 0 || self->n_ifvt > 0 || self->n_csig > 0 || self->n_fl > 0
-        || self->n_sp > 0 || self->n_gc_need > 0 || self->n_gc_roots > 0
+    if (self->n_csig > 0 || self->n_fl > 0
+        || self->n_gc_need > 0 || self->n_gc_roots > 0
         || self->n_afn > 0 || self->n_gi > 0 || self->n_fi > 0)
         return 0;
     return 1;
@@ -23969,7 +23973,7 @@ static void em_program_all(EmitC *self, AstProgram *p)
         return;
     em_scan_program(self, p);
     if (self->split_c && !em_split_supported(self)) {
-        em_todo(self, "split-c: 程序用到闭包/async/GC/spawn/接口/泛型实例，暂不支持多文件分片",
+        em_todo(self, "split-c: 程序用到闭包/async/GC/泛型实例，暂不支持多文件分片",
                 0, 0);
         return;
     }
