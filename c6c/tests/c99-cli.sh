@@ -2842,6 +2842,219 @@ else
     bad "split-c：函数指针字段别名分片严格 cc" "rc=$? $(head -2 "$W/cc.err")"
 fi
 
+# ---- 28. --split-c 非共享头残留错误回归（A/B/C/D/E/F/G/H/I/J） ----
+# 28a：A 裸调用不劫持 libc close/write（方法 close 仍按结构体名落地）；
+#      B 跨模块同名方法原型按最终 C 名去重（两份 close/ok 都要进共享头）；
+#      I struct Limits 与 enum Limits 同名 tag 按 struct 关键字消歧；
+#      J 匿名 enum 同名项 DUP_MAX 按各自模块前缀拆开、不重复定义。
+mkdir -p "$W/sp28a/src/t" "$W/sp28a/out"
+cat >"$W/sp28a/src/t/a.c6" <<'EOF'
+module t.a;
+
+enum { DUP_MAX = 16 };
+struct Limits { int x; };
+struct A { int x; };
+
+int close(A *self) { return self->x; }
+int ok(A *self) { return self->x + 1; }
+int a_dup(void) { return DUP_MAX; }
+EOF
+cat >"$W/sp28a/src/t/b.c6" <<'EOF'
+module t.b;
+import t.a;
+
+enum { DUP_MAX = 16 };
+enum Limits { LIMITS_E = 7 };
+struct B { int x; };
+
+int close(B *self) { return self->x + 2; }
+int ok(B *self) { return self->x + 3; }
+int b_dup(void) { return DUP_MAX; }
+int b_enum(void) { return LIMITS_E; }
+int call_b(void)
+{
+    B b = { 4 };
+    return close(&b) + ok(&b);
+}
+EOF
+cat >"$W/sp28a/src/main.c6" <<'EOF'
+module t.main;
+#include <unistd.h>
+import t.b;
+import t.a;
+
+int main(void)
+{
+    A a = { 1 };
+    int fd = -1;
+    int w = 0;
+    struct Limits lim = { 5 };
+
+    if (fd >= 0) close(fd);
+    if (fd >= 0) w = (int)write(fd, "x", 1);
+    return close(&a) + ok(&a) + call_b() + a_dup() + b_dup()
+           + b_enum() + lim.x + LIMITS_E + w
+           - (1 + 2 + 13 + 16 + 16 + 7 + 5 + 7);
+}
+EOF
+"$C6C" --emit-c --split-c -I "$W/sp28a/src" -o "$W/sp28a/out/" \
+    "$W/sp28a/src/main.c6" >"$W/sp28a/em.out" 2>"$W/sp28a/em.err"
+rc=$?
+sp28a_main=$(ls "$W/sp28a/out/"*_main.c 2>/dev/null | head -1)
+if [ "$rc" = 0 ] && [ -s "$W/sp28a/out/main_split.h" ] \
+   && [ -n "$sp28a_main" ] \
+   && grep -q 't__a__A_close(t__a__A \*self);' "$W/sp28a/out/main_split.h" \
+   && grep -q 't__b__B_close(t__b__B \*self);' "$W/sp28a/out/main_split.h" \
+   && grep -q 'struct t__a__Limits {' "$W/sp28a/out/main_split.h" \
+   && grep -q 't__a__DUP_MAX = 16' "$W/sp28a/out/main_split.h" \
+   && grep -q 't__b__DUP_MAX = 16' "$W/sp28a/out/main_split.h" \
+   && grep -q '        close(fd);' "$sp28a_main" \
+   && grep -q '(int32_t)write(fd, "x", 1);' "$sp28a_main" \
+   && ! grep -q 'A_close(fd)\|B_close(fd)' "$sp28a_main"; then
+    ok "split-c：A/B/I/J 裸调用不劫持、同名原型/同名 tag/匿名 enum 项正确"
+else
+    bad "split-c：A/B/I/J 回归夹具" "rc=$rc $(head -1 "$W/sp28a/em.err")"
+fi
+if strict_cc "$W/sp28a/prog" -I"$W/sp28a/out" "$W/sp28a/out"/*.c \
+   && "$W/sp28a/prog"; then
+    ok "split-c：A/B/I/J 分片严格 cc 编译运行 rc0"
+else
+    bad "split-c：A/B/I/J 分片严格 cc" "rc=$? $(head -2 "$W/cc.err")"
+fi
+
+# 28b：C 限定名重导出——`t.mid.dup` 实际定义在 t.mid import 闭包里的 t.owner，
+#      分片要落到 `t__owner__dup` 并补原型，不能发不存在的 `t__mid__dup`。
+mkdir -p "$W/sp28b/src/t" "$W/sp28b/out"
+cat >"$W/sp28b/src/t/owner.c6" <<'EOF'
+module t.owner;
+
+typedef char[:] StrS;
+
+StrS dup(StrS s) { return s; }
+int bump(int x) { return x + 1; }
+EOF
+cat >"$W/sp28b/src/t/mid.c6" <<'EOF'
+module t.mid;
+import t.owner;
+
+int use_reexp(StrS s)
+{
+    StrS d = t.mid.dup(s);
+    return (int)d.len + t.mid.bump(1);
+}
+EOF
+cat >"$W/sp28b/src/main.c6" <<'EOF'
+module t.main;
+import t.mid;
+import t.owner;
+
+int main(void)
+{
+    StrS s = (char[:]){ (char *)"hi", 2 };
+    return use_reexp(s) - 4;
+}
+EOF
+"$C6C" --emit-c --split-c -I "$W/sp28b/src" -o "$W/sp28b/out/" \
+    "$W/sp28b/src/main.c6" >"$W/sp28b/em.out" 2>"$W/sp28b/em.err"
+rc=$?
+sp28b_mid=$(ls "$W/sp28b/out/"*_t_mid.c 2>/dev/null | head -1)
+if [ "$rc" = 0 ] && [ -n "$sp28b_mid" ] \
+   && grep -q 't__owner__dup(' "$sp28b_mid" \
+   && ! grep -q 't__mid__dup(' "$sp28b_mid"; then
+    ok "split-c：C 限定名重导出落到真实 owner 符号 t__owner__dup"
+else
+    bad "split-c：C 限定名重导出" "rc=$rc $(head -1 "$W/sp28b/em.err")"
+fi
+if strict_cc "$W/sp28b/prog" -I"$W/sp28b/out" "$W/sp28b/out"/*.c \
+   && "$W/sp28b/prog"; then
+    ok "split-c：C 限定名重导出分片严格 cc 编译运行 rc0"
+else
+    bad "split-c：C 限定名重导出分片严格 cc" "rc=$? $(head -2 "$W/cc.err")"
+fi
+
+# 28c：D 聚合全局标量 0 初值 -> { 0 }；E catch 里 StrS = e.msg（char* -> slice）
+#      补 <string.h> 且运行时带 c6_err_set_slice 声明/实现；F err(id, slice) 走
+#      c6_err_set_slice；G 逗号 return 加括号；H catch 里 return e 传播错误槽。
+mkdir -p "$W/sp28c/src/t" "$W/sp28c/out"
+cat >"$W/sp28c/src/t/h1.c6" <<'EOF'
+module t.h1;
+
+typedef char[:] StrS;
+
+struct Atomic { long v; };
+struct Atomic g_atom = 0;
+
+int comma_ret(int x)
+{
+    int z = x;
+    defer z = 0;
+    return z + 1, 3;
+}
+
+StrS msg_of(int rc)
+{
+    return rc ? (char[:]){ (char *)"bad", 3 } : (char[:]){ (char *)"ok", 2 };
+}
+
+int!error fail_slice(int rc)
+{
+    if (rc) return err(9, msg_of(rc));
+    return 0;
+}
+
+int!error inner(int *len)
+{
+    fail_slice(1) catch e {
+        StrS em = e.msg;
+        *len = (int)em.len;
+        return e;
+    };
+    return 0;
+}
+EOF
+cat >"$W/sp28c/src/main.c6" <<'EOF'
+module t.main;
+import t.h1;
+
+int main(void)
+{
+    int n = 0;
+    int rc = 0;
+    int id2 = 0;
+
+    inner(&n) catch e2 { rc = (int)e2.id; };
+    if (rc != 9 || n != 3) return 1;
+    fail_slice(1) catch e3 { id2 = (int)e3.id; };
+    if (id2 != 9) return 2;
+    if (comma_ret(5) != 3) return 3;
+    if (g_atom.v != 0) return 4;
+    return 0;
+}
+EOF
+"$C6C" --emit-c --split-c -I "$W/sp28c/src" -o "$W/sp28c/out/" \
+    "$W/sp28c/src/main.c6" >"$W/sp28c/em.out" 2>"$W/sp28c/em.err"
+rc=$?
+sp28c_h1=$(ls "$W/sp28c/out/"*_t_h1.c 2>/dev/null | head -1)
+if [ "$rc" = 0 ] && [ -n "$sp28c_h1" ] \
+   && grep -q 'g_atom = { 0 };' "$sp28c_h1" \
+   && grep -q 'c6_ret[0-9]* = (z + 1, 3);' "$sp28c_h1" \
+   && grep -q 'c6_err_set_slice(9,' "$sp28c_h1" \
+   && grep -q 'strlen(e.msg)' "$sp28c_h1" \
+   && grep -q 'c6_err_set(e.id, e.msg);' "$sp28c_h1" \
+   && grep -q 'void c6_err_set_slice' "$W/sp28c/out/c6rt.h" \
+   && grep -q 'void c6_err_set_slice' "$W/sp28c/out/c6rt.c" \
+   && grep -q '#include <string.h>' "$W/sp28c/out/main_split.h"; then
+    ok "split-c：D/E/F/G/H 聚合 0 初值、slice 转换/传参、逗号 return、catch return e 正确"
+else
+    bad "split-c：D/E/F/G/H 回归夹具" "rc=$rc $(head -1 "$W/sp28c/em.err")"
+fi
+if strict_cc "$W/sp28c/prog" -I"$W/sp28c/out" "$W/sp28c/out"/*.c \
+   && "$W/sp28c/prog"; then
+    ok "split-c：D/E/F/G/H 分片严格 cc 编译运行 rc0"
+else
+    bad "split-c：D/E/F/G/H 分片严格 cc" "rc=$? $(head -2 "$W/cc.err")"
+fi
+
 echo "c99-cli: $pass 通过 / $fail 失败"
 [ "$fail" -eq 0 ] || exit 1
 exit 0
