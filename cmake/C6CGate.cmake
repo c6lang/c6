@@ -19,14 +19,14 @@
 add_custom_target(fast
   DEPENDS lint unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
           objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck tagnamecheck methcheck bcheck c99cli c99ext c99import importcheck c99c6 ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
-          embedcheck pkgcheck tests2-check tests1-check ctutest c99suite ${C6C_LLVM_TARGETS}
+          embedcheck pkgcheck tests2-check tests1-check ctutest c99suite stdlibcheck ${C6C_LLVM_TARGETS}
   COMMENT "c6c: fast（快速门禁 ≈85 s（合并树 -j8 暖态），含外部语料 c99suite / 上游 tests1·tests2 / native 内联汇编机器码 / wasm32 直出 / public C99 import 闭包与 tests/ 全语料 c99c6 / tests/unit 单元测试（含 bf16 三后端））")
 
 add_custom_target(check-all-c6c
   DEPENDS unitcheck hello ctest-c6c runflag testflag outflag pmtest stage1check
           objcheck ldcheck dyncheck sharedcheck sousecheck printfcheck esccheck tmplcheck tagnamecheck methcheck bcheck c99cli c99ext c99import importcheck c99c6 c6c99selfhost ubcli ubcli-complete ubpp dbgcheck asmcheck asmnativecheck a64check archcheck wasmcheck
           embedcheck pkgcheck ctutest selfhost selfhost-opt selftest stdtest diagtest c99test
-          c99suite ${C6C_LLVM_TARGETS} test-c6c build-tcc tests1-check tests2-check regression-c6c kernelvmlinux
+          c99suite stdlibcheck ${C6C_LLVM_TARGETS} test-c6c build-tcc tests1-check tests2-check regression-c6c kernelvmlinux
   COMMENT "c6c: check-all-c6c（全量验收：fixpoint / 全部后端 / wasm32 直出 / 语料 / 编出 tcc + 第三代 selfhost + c6c .o 链接 vmlinux 启动）")
 
 add_custom_target(check-all-perf
@@ -95,6 +95,14 @@ if(BUILD_TESTING)
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target importcheck)
   set_tests_properties(c6c-importcheck PROPERTIES LABELS "c6c" TIMEOUT 900
+                       RESOURCE_LOCK "c6c-builddir")
+
+  # 预编译标准库（stdlib.c6 + C99 iface/stdemitc）：emit/abi/iface/按需链接/
+  # public C99 split-c 跳过 std 分片。脚本自包含 mktemp，不写 c6c/build/。
+  add_test(NAME c6c-stdlibcheck
+           COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+                   --target stdlibcheck)
+  set_tests_properties(c6c-stdlibcheck PROPERTIES LABELS "c6c" TIMEOUT 300
                        RESOURCE_LOCK "c6c-builddir")
 
   # tests/ 全语料 C99 门禁（111 份语料 + 3 EXPECT-C99 片段 + 315 条普通 EXPECT 片段

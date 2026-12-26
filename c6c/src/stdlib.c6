@@ -1,0 +1,2281 @@
+/* stdlib.c6 —— 预编译标准库（libc6std.a）的产出/消费驱动与 ABI 校验
+ *
+ * 两块职责：
+ *   1) `--emit-stdlib=<dir>`：枚举 std/**\/*.c6 → 拓扑排序 → 并行调用子 c6c
+ *      把每个模块编成 ET_REL（同时写 .c6i）→ 写 order.txt / abi.key / 自包含
+ *      的 GNU-ar 普通归档 libc6std.a（成员名 std/.../*.o，顺序同 order.txt，
+ *      带 `//` 长名表与 `/` 符号索引）。
+ *   2) `--use-stdlib=<dir>`（或环境 C6_STDLIB）：校验 abi.key；`import std.*`
+ *      只读 `<dir>/iface/std/...c6i`，绝不读 std 的 .c6 源码；直接出可执行
+ *      文件时按需抽成员、编 runtime、按「runtime → 用户对象 → std 成员」链接。
+ *
+ * 本文件不改变未启用 stdlib 模式的任何既有路径；只给带 stdlib 开关的调用
+ * 提供入口。所有路径/成员顺序都确定化：order.txt 是唯一权威，归档成员与
+ * 链接时追加的 std 对象都按它排。
+ */
+
+#include <dirent.h>
+
+#ifndef C6C_VERSION
+#define C6C_VERSION "unknown"
+#endif
+
+#define SL_MAX_MOD 1024
+#define SL_MAX_DEP 64
+#define SL_MAX_PATH 1024
+#define SL_MAX_SRC 512
+
+typedef struct SlMod {
+    char name[160];             /* 点分模块名，如 std.core.types */
+    char rel[512];              /* std/core/types（不含 .o/.c6i 后缀） */
+    char src[SL_MAX_PATH];
+    char iface[SL_MAX_PATH];
+    char obj[SL_MAX_PATH];
+    char log[SL_MAX_PATH];
+    int dep[SL_MAX_DEP];
+    int ndep;
+    int state;                  /* 0 待编 / 1 运行 / 2 成功 / 3 失败 */
+    int pid;
+} SlMod;
+
+static SlMod SL_MODS[SL_MAX_MOD];
+static int SL_NMOD = 0;
+static const char *SL_DIR = NULL;
+
+static const char *c6_stdlib_dir(void) { return SL_DIR; }
+
+static void c6_stdlib_set_dir(const char *dir)
+{
+    SL_DIR = (dir && dir[0]) ? dir : NULL;
+}
+
+static int c6_stdlib_consumer_active(void)
+{
+    return (SL_DIR && SL_DIR[0]) ? 1 : 0;
+}
+
+/* 消费端 import std.*：只读 <libdir>/iface/<rel>.c6i；缺失直接报错，绝不
+ * 回退到 std 的 .c6 源。*src_path_out 恒为 NULL，auto_tu_scan_imports 不会
+ * 把 std 源排进编译闭包。 */
+static SrcFile *c6_stdlib_iface_file(const char *rel, int *dir_index,
+                                     const char **src_path_out)
+{
+    char path[SL_MAX_PATH] = {0};
+    SrcFile *f = NULL;
+
+    if (dir_index)
+        *dir_index = -1;
+    if (src_path_out)
+        *src_path_out = NULL;
+    if (!SL_DIR || !SL_DIR[0] || !rel || !rel[0])
+        return NULL;
+    snprintf(path, sizeof(path), "%s/iface/%s.c6i", SL_DIR, rel);
+    if (access(path, R_OK) != 0) {
+        diag_error_plain("stdlib: 找不到 std 模块接口 '%s'（--use-stdlib=%s）",
+                         path, SL_DIR);
+        return NULL;
+    }
+    f = src_load(path_canon(path));
+    if (!f)
+        diag_error_plain("stdlib: 读不了 std 模块接口 '%s'", path);
+    return f;
+}
+
+/* ---- 小工具：路径 / 文件 / 目录 ---- */
+
+static void sl_path_join(const char *a, const char *b, char *out, size_t cap)
+{
+    size_t n = (a && a[0]) ? strlen(a) : 0;
+
+    if (n == 0) {
+        snprintf(out, cap, "%s", b ? b : "");
+        return;
+    }
+    snprintf(out, cap, "%s%s%s", a, a[n - 1] == '/' ? "" : "/", b ? b : "");
+}
+
+static int sl_file_read(const char *path, unsigned char **out, size_t *outn)
+{
+    FILE *fp = NULL;
+    long sz = 0;
+    unsigned char *buf = NULL;
+    size_t got = 0;
+
+    if (out)
+        *out = NULL;
+    if (outn)
+        *outn = 0;
+    if (!path || !path[0])
+        return -1;
+    fp = fopen(path, "rb");
+    if (!fp)
+        return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    sz = ftell(fp);
+    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    buf = (unsigned char *)malloc((size_t)sz + 1u);
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
+    if (sz > 0)
+        got = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    if (got != (size_t)sz) {
+        free(buf);
+        return -1;
+    }
+    buf[sz] = 0;
+    if (out)
+        *out = buf;
+    else
+        free(buf);
+    if (outn)
+        *outn = (size_t)sz;
+    return 0;
+}
+
+static int sl_file_write(const char *path, const void *data, size_t n)
+{
+    FILE *fp = fopen(path, "wb");
+
+    if (!fp)
+        return -1;
+    if (n > 0 && fwrite(data, 1, n, fp) != n) {
+        fclose(fp);
+        return -1;
+    }
+    return fclose(fp) == 0 ? 0 : -1;
+}
+
+static int sl_path_exists(const char *path)
+{
+    struct stat st = {0};
+
+    return stat(path, &st) == 0;
+}
+
+static int sl_is_dir(const char *path)
+{
+    struct stat st = {0};
+
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static void sl_mkdir_for_file(const char *path)
+{
+    char dir[SL_MAX_PATH] = {0};
+    char *slash = NULL;
+    size_t n = 0;
+
+    if (!path)
+        return;
+    snprintf(dir, sizeof(dir), "%s", path);
+    slash = strrchr(dir, '/');
+    if (!slash)
+        return;
+    n = (size_t)(slash - dir);
+    if (n == 0)
+        return;
+    dir[n] = 0;
+    pm_mkdir_p(dir);
+}
+
+static void sl_rm_rf(const char *path)
+{
+    struct stat st = {0};
+    DIR *d = NULL;
+    struct dirent *de = NULL;
+
+    if (!path || !path[0])
+        return;
+    if (lstat(path, &st) != 0)
+        return;
+    if (!S_ISDIR(st.st_mode)) {
+        unlink(path);
+        return;
+    }
+    d = opendir(path);
+    if (!d) {
+        rmdir(path);
+        return;
+    }
+    while ((de = readdir(d)) != NULL) {
+        char sub[SL_MAX_PATH] = {0};
+
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        sl_path_join(path, de->d_name, sub, sizeof(sub));
+        sl_rm_rf(sub);
+    }
+    closedir(d);
+    rmdir(path);
+}
+
+static void sl_abs_path(const char *path, char *out, size_t cap)
+{
+    char tmp[PATH_MAX] = {0};
+    char cwd[SL_MAX_PATH] = {0};
+
+    out[0] = 0;
+    if (!path || !path[0])
+        return;
+    if (realpath(path, tmp)) {
+        snprintf(out, cap, "%s", tmp);
+        return;
+    }
+    if (path[0] == '/') {
+        snprintf(out, cap, "%s", path);
+        return;
+    }
+    if (getcwd(cwd, sizeof(cwd))) {
+        snprintf(out, cap, "%s/%s", cwd, path);
+        return;
+    }
+    snprintf(out, cap, "%s", path);
+}
+
+/* ---- FNV-1a 64 与 ABI 键 ---- */
+
+static u64 sl_fnv_add(u64 h, const void *p, size_t n)
+{
+    const unsigned char *s = (const unsigned char *)p;
+    size_t i = 0;
+
+    for (i = 0; i < n; i++) {
+        h ^= (u64)s[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static const char *c6_stdlib_backend(void)
+{
+    return (emit_mode() & EM_C99) ? "c99" : "native";
+}
+
+/* FNV-1a over: "c6std-abi-v1\0"（含 NUL）、backend、C6C_VERSION、运行时
+ * c6c 可执行文件字节、解析到的 lib/rt.c6 字节（缺失时哈希固定标记）。 */
+static void sl_abi_hash(const char *argv0, const char *backend, char hex[17])
+{
+    u64 h = 14695981039346656037ull;
+    static const char lit[] = "c6std-abi-v1";
+    static const char exe_miss[] = "c6std-exe-missing";
+    static const char rt_miss[] = "c6std-rt-missing";
+    char exepath[PATH_MAX] = {0};
+    unsigned char *buf = NULL;
+    size_t n = 0;
+    ssize_t r = 0;
+    const char *rt = NULL;
+
+    h = sl_fnv_add(h, lit, sizeof(lit));
+    h = sl_fnv_add(h, backend, strlen(backend));
+    h = sl_fnv_add(h, C6C_VERSION, strlen(C6C_VERSION));
+    r = readlink("/proc/self/exe", exepath, sizeof(exepath) - 1);
+    if (r > 0 && (size_t)r < sizeof(exepath)) {
+        exepath[r] = 0;
+    } else if (argv0 && argv0[0]) {
+        snprintf(exepath, sizeof(exepath), "%s", argv0);
+    } else {
+        exepath[0] = 0;
+    }
+    if (exepath[0] && sl_file_read(exepath, &buf, &n) == 0) {
+        h = sl_fnv_add(h, buf, n);
+        free(buf);
+        buf = NULL;
+    } else {
+        h = sl_fnv_add(h, exe_miss, sizeof(exe_miss));
+    }
+    rt = find_runtime(argv0);
+    if (rt && rt[0] && sl_file_read(rt, &buf, &n) == 0) {
+        h = sl_fnv_add(h, buf, n);
+        free(buf);
+        buf = NULL;
+    } else {
+        h = sl_fnv_add(h, rt_miss, sizeof(rt_miss));
+    }
+    snprintf(hex, 17, "%016llx", (unsigned long long)h);
+}
+
+static void sl_abi_line(char *out, size_t cap, const char *argv0,
+                        const char *backend)
+{
+    char hex[17] = {0};
+
+    sl_abi_hash(argv0, backend, hex);
+    snprintf(out, cap, "c6std-abi 1 %s %s %s", backend, C6C_VERSION, hex);
+}
+
+static int c6_stdlib_abi_check(const char *self, const char *backend)
+{
+    char path[SL_MAX_PATH] = {0};
+    char want[256] = {0};
+    unsigned char *buf = NULL;
+    size_t n = 0;
+    char got[256] = {0};
+    size_t c = 0;
+
+    if (!c6_stdlib_consumer_active())
+        return 0;
+    if (!backend || !backend[0])
+        backend = c6_stdlib_backend();
+    sl_path_join(SL_DIR, "abi.key", path, sizeof(path));
+    sl_abi_line(want, sizeof(want), self, backend);
+    if (sl_file_read(path, &buf, &n) != 0) {
+        fprintf(stderr, "c6c: stdlib: 找不到 ABI 键 '%s'"
+                        "（先用 --emit-stdlib 生成库）\n", path);
+        return 2;
+    }
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'
+                     || buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+        n--;
+    c = n < sizeof(got) - 1 ? n : sizeof(got) - 1;
+    memcpy(got, buf, c);
+    got[c] = 0;
+    free(buf);
+    if (strcmp(got, want) != 0) {
+        fprintf(stderr, "c6c: stdlib: ABI 键不匹配（%s）："
+                        "期望 '%s'，实际 '%s'\n", path, want, got);
+        return 2;
+    }
+    return 0;
+}
+
+static void c6_stdlib_print_abi_line(char *out, size_t cap,
+                                     const char *self, const char *backend)
+{
+    sl_abi_line(out, cap, self, backend);
+}
+
+static int c6_stdlib_write_abi(const char *dir, const char *self,
+                               const char *backend)
+{
+    char path[SL_MAX_PATH] = {0};
+    char line[512] = {0};
+    char out[640] = {0};
+
+    sl_path_join(dir, "abi.key", path, sizeof(path));
+    sl_abi_line(line, sizeof(line), self, backend);
+    snprintf(out, sizeof(out), "%s\n", line);
+    return sl_file_write(path, out, strlen(out));
+}
+
+/* ---- ELF64 符号表解析（归档符号索引 / M_LINK 按需选成员共用） ---- */
+
+static u16 sl_rd16(const unsigned char *p)
+{
+    return (u16)((unsigned)p[0] | ((unsigned)p[1] << 8));
+}
+
+static u32 sl_rd32(const unsigned char *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16)
+           | ((u32)p[3] << 24);
+}
+
+static u64 sl_rd64(const unsigned char *p)
+{
+    return (u64)sl_rd32(p) | ((u64)sl_rd32(p + 4) << 32);
+}
+
+typedef struct SlSymList {
+    char **names;
+    int n;
+    int cap;
+} SlSymList;
+
+static void sl_symlist_add(SlSymList *l, const char *name)
+{
+    char *cp = NULL;
+    int ne = 0;
+
+    if (!name || !name[0])
+        return;
+    if (l->n >= l->cap) {
+        ne = l->cap ? l->cap * 2 : 16;
+        l->names = (char **)realloc(l->names, (size_t)ne * sizeof(char *));
+        if (!l->names) {
+            l->n = 0;
+            l->cap = 0;
+            return;
+        }
+        l->cap = ne;
+    }
+    cp = (char *)malloc(strlen(name) + 1u);
+    if (!cp)
+        return;
+    strcpy(cp, name);
+    l->names[l->n++] = cp;
+}
+
+static void sl_symlist_free(SlSymList *l)
+{
+    int i = 0;
+
+    if (!l)
+        return;
+    for (i = 0; i < l->n; i++)
+        free(l->names[i]);
+    free(l->names);
+    l->names = NULL;
+    l->n = 0;
+    l->cap = 0;
+}
+
+/* 读一个 ET_REL ELF64 的 .symtab。want_def=1 收已定义的 GLOBAL/WEAK/UNIQUE
+ * 符号名；want_def=0 收 UND 的同类符号名。返回 0 成功，-1 非 ELF/无 symtab。 */
+static int sl_elf_syms(const unsigned char *b, size_t n, int want_def,
+                       SlSymList *out)
+{
+    u64 shoff = 0;
+    u16 shent = 0, shnum = 0;
+    u32 i = 0;
+    int symsec = -1;
+
+    (void)out;
+    if (!b || n < 64)
+        return -1;
+    if (!(b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F'))
+        return -1;
+    if (b[4] != 2 || b[5] != 1)
+        return -1;
+    if (sl_rd16(b + 16) != 1)
+        return -1;
+    shoff = sl_rd64(b + 40);
+    shent = sl_rd16(b + 58);
+    shnum = sl_rd16(b + 60);
+    if (shent < 64 || shnum == 0)
+        return -1;
+    if (shoff > (u64)n || (u64)shent * (u64)shnum > (u64)n - shoff)
+        return -1;
+    for (i = 0; i < (u32)shnum; i++) {
+        const unsigned char *sh = b + shoff + (u64)i * shent;
+
+        if (sl_rd32(sh + 4) == 2) {
+            symsec = (int)i;
+            break;
+        }
+    }
+    if (symsec < 0)
+        return -1;
+    {
+        const unsigned char *sh = b + shoff + (u64)symsec * shent;
+        u64 syoff = sl_rd64(sh + 24);
+        u64 sysz = sl_rd64(sh + 32);
+        u32 link = sl_rd32(sh + 40);
+        u64 ent = sl_rd64(sh + 56);
+        u64 stroff = 0, strsz = 0;
+        u32 cnt = 0;
+
+        if (link >= (u32)shnum)
+            return -1;
+        if (ent == 0)
+            ent = 24;
+        if (ent < 24 || syoff > (u64)n || sysz > (u64)n - syoff)
+            return -1;
+        {
+            const unsigned char *ssh = b + shoff + (u64)link * shent;
+
+            stroff = sl_rd64(ssh + 24);
+            strsz = sl_rd64(ssh + 32);
+            if (stroff > (u64)n || strsz > (u64)n - stroff)
+                return -1;
+        }
+        cnt = (u32)(sysz / ent);
+        for (i = 0; i < cnt; i++) {
+            const unsigned char *e = b + syoff + (u64)i * ent;
+            u32 noff = sl_rd32(e);
+            u8 info = e[4];
+            u16 shndx = sl_rd16(e + 6);
+            u8 bind = (u8)(info >> 4);
+            u8 type = (u8)(info & 0x0f);
+            const char *nm = NULL;
+            size_t avail = 0, ln = 0;
+
+            if (bind != 1 && bind != 2 && bind != 10)
+                continue;
+            if (type == 3 || type == 4)
+                continue;
+            if (want_def ? (shndx == 0) : (shndx != 0))
+                continue;
+            if ((u64)noff >= strsz)
+                continue;
+            nm = (const char *)(b + stroff + noff);
+            avail = (size_t)(strsz - noff);
+            while (ln < avail && nm[ln])
+                ln++;
+            if (ln == 0)
+                continue;
+            {
+                char tmp[256] = {0};
+                size_t cp = ln < sizeof(tmp) - 1 ? ln : sizeof(tmp) - 1;
+
+                memcpy(tmp, nm, cp);
+                tmp[cp] = 0;
+                sl_symlist_add(out, tmp);
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---- GNU ar 普通归档：自包含写出（带 // 长名表与 / 符号索引） ---- */
+
+typedef struct SlArSym {
+    char *name;
+    int mem;
+} SlArSym;
+
+static int sl_ar_sym_cmp(const void *a, const void *b)
+{
+    const SlArSym *x = (const SlArSym *)a;
+    const SlArSym *y = (const SlArSym *)b;
+    int c = strcmp(x->name, y->name);
+
+    if (c)
+        return c;
+    return x->mem - y->mem;
+}
+
+static int sl_ar_hdr(FILE *fp, const char *name, size_t size)
+{
+    char h[60] = {0};
+    char tmp[32] = {0};
+    size_t nl = 0;
+    int tl = 0;
+
+    memset(h, ' ', 60);
+    if (name) {
+        nl = strlen(name);
+        if (nl > 16)
+            nl = 16;
+        memcpy(h, name, nl);
+    }
+    snprintf(tmp, sizeof(tmp), "0");
+    memcpy(h + 16, tmp, strlen(tmp));
+    snprintf(tmp, sizeof(tmp), "0");
+    memcpy(h + 28, tmp, strlen(tmp));
+    snprintf(tmp, sizeof(tmp), "0");
+    memcpy(h + 34, tmp, strlen(tmp));
+    snprintf(tmp, sizeof(tmp), "100644");
+    memcpy(h + 40, tmp, strlen(tmp));
+    tl = snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)size);
+    if (tl > 10)
+        return -1;
+    memcpy(h + 48, tmp, (size_t)tl);
+    h[58] = '`';
+    h[59] = '\n';
+    return fwrite(h, 1, 60, fp) == 60 ? 0 : -1;
+}
+
+static int sl_ar_pad(FILE *fp, size_t size)
+{
+    char c = '\n';
+
+    if (size & 1u)
+        return fwrite(&c, 1, 1, fp) == 1 ? 0 : -1;
+    return 0;
+}
+
+typedef struct SlBuf {
+    unsigned char *p;
+    size_t n;
+    size_t cap;
+} SlBuf;
+
+static void sl_buf_add(SlBuf *b, const void *p, size_t n)
+{
+    size_t need = b->n + n;
+    size_t cap = b->cap ? b->cap : 256;
+
+    if (!b->p || need > cap) {
+        unsigned char *np = NULL;
+
+        while (cap < need)
+            cap *= 2;
+        np = (unsigned char *)realloc(b->p, cap);
+        if (!np) {
+            free(b->p);
+            b->p = NULL;
+            b->n = 0;
+            b->cap = 0;
+            return;
+        }
+        b->p = np;
+        b->cap = cap;
+    }
+    if (n)
+        memcpy(b->p + b->n, p, n);
+    b->n += n;
+}
+
+static void sl_buf_be32(SlBuf *b, u32 v)
+{
+    unsigned char t[4] = {0};
+
+    t[0] = (unsigned char)((v >> 24) & 0xff);
+    t[1] = (unsigned char)((v >> 16) & 0xff);
+    t[2] = (unsigned char)((v >> 8) & 0xff);
+    t[3] = (unsigned char)(v & 0xff);
+    sl_buf_add(b, t, 4);
+}
+
+static void sl_ar_name_of(int i, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s.o", SL_MODS[i].rel);
+}
+
+static int sl_ar_name_is_long(const char *nm)
+{
+    size_t n = strlen(nm);
+
+    return (n > 15 || strchr(nm, '/') != NULL) ? 1 : 0;
+}
+
+/* 按 SL_MODS[0..SL_NMOD) 顺序写 libc6std.a。 */
+static int sl_ar_write(const char *archive_path)
+{
+    int n = SL_NMOD;
+    int i = 0, j = 0;
+    unsigned char **data = NULL;
+    size_t *sz = NULL;
+    int *is_long = NULL;
+    size_t *longoff = NULL;
+    size_t *memoff = NULL;
+    SlArSym *syms = NULL;
+    int nsyms = 0, csyms = 0;
+    size_t longlen = 0;
+    size_t symsz = 0;
+    SlBuf sb = {0};
+    FILE *fp = NULL;
+    int rc = -1;
+    size_t off = 8;
+
+    data = (unsigned char **)calloc((size_t)(n > 0 ? n : 1), sizeof(*data));
+    sz = (size_t *)calloc((size_t)(n > 0 ? n : 1), sizeof(*sz));
+    is_long = (int *)calloc((size_t)(n > 0 ? n : 1), sizeof(*is_long));
+    longoff = (size_t *)calloc((size_t)(n > 0 ? n : 1), sizeof(*longoff));
+    memoff = (size_t *)calloc((size_t)(n > 0 ? n : 1), sizeof(*memoff));
+    if (!data || !sz || !is_long || !longoff || !memoff)
+        goto done;
+    for (i = 0; i < n; i++) {
+        char nm[640] = {0};
+        SlSymList sl = {0};
+
+        sl_ar_name_of(i, nm, sizeof(nm));
+        if (sl_file_read(SL_MODS[i].obj, &data[i], &sz[i]) != 0) {
+            fprintf(stderr, "c6c: stdlib: 读不到目标文件 '%s'\n",
+                    SL_MODS[i].obj);
+            goto done;
+        }
+        is_long[i] = sl_ar_name_is_long(nm);
+        if (is_long[i]) {
+            longoff[i] = longlen;
+            longlen += strlen(nm) + 2u;     /* name + "/\n" */
+        }
+        if (sl_elf_syms(data[i], sz[i], 1, &sl) == 0) {
+            for (j = 0; j < sl.n; j++) {
+                if (nsyms >= csyms) {
+                    int nc = csyms ? csyms * 2 : 256;
+                    SlArSym *ns = (SlArSym *)realloc(syms,
+                                    (size_t)nc * sizeof(SlArSym));
+
+                    if (!ns) {
+                        sl_symlist_free(&sl);
+                        goto done;
+                    }
+                    syms = ns;
+                    csyms = nc;
+                }
+                syms[nsyms].name = (char *)malloc(strlen(sl.names[j]) + 1u);
+                if (!syms[nsyms].name) {
+                    sl_symlist_free(&sl);
+                    goto done;
+                }
+                strcpy(syms[nsyms].name, sl.names[j]);
+                syms[nsyms].mem = i;
+                nsyms++;
+            }
+        }
+        sl_symlist_free(&sl);
+    }
+    if (nsyms > 0)
+        qsort(syms, (size_t)nsyms, sizeof(SlArSym), sl_ar_sym_cmp);
+    symsz = 4u + 4u * (size_t)nsyms;
+    for (i = 0; i < nsyms; i++)
+        symsz += strlen(syms[i].name) + 1u;
+    /* 先算每个成员头在归档里的偏移（符号索引里记这个偏移） */
+    off = 8u + 60u + symsz + (symsz & 1u);
+    if (longlen > 0)
+        off += 60u + longlen + (longlen & 1u);
+    for (i = 0; i < n; i++) {
+        memoff[i] = off;
+        off += 60u + sz[i] + (sz[i] & 1u);
+    }
+    sl_buf_be32(&sb, (u32)nsyms);
+    for (i = 0; i < nsyms; i++)
+        sl_buf_be32(&sb, (u32)memoff[syms[i].mem]);
+    for (i = 0; i < nsyms; i++) {
+        sl_buf_add(&sb, syms[i].name, strlen(syms[i].name) + 1u);
+    }
+    if (sb.n != symsz)
+        goto done;
+    fp = fopen(archive_path, "wb");
+    if (!fp)
+        goto done;
+    if (fwrite("!<arch>\n", 1, 8, fp) != 8)
+        goto done;
+    if (sl_ar_hdr(fp, "/", symsz) != 0 || (symsz && fwrite(sb.p, 1, symsz, fp) != symsz))
+        goto done;
+    if (sl_ar_pad(fp, symsz) != 0)
+        goto done;
+    if (longlen > 0) {
+        unsigned char *lt = (unsigned char *)calloc(1, longlen);
+
+        if (!lt)
+            goto done;
+        for (i = 0; i < n; i++) {
+            char nm[640] = {0};
+
+            if (!is_long[i])
+                continue;
+            sl_ar_name_of(i, nm, sizeof(nm));
+            memcpy(lt + longoff[i], nm, strlen(nm));
+            lt[longoff[i] + strlen(nm)] = '/';
+            lt[longoff[i] + strlen(nm) + 1u] = '\n';
+        }
+        if (sl_ar_hdr(fp, "//", longlen) != 0) {
+            free(lt);
+            goto done;
+        }
+        if (fwrite(lt, 1, longlen, fp) != longlen) {
+            free(lt);
+            goto done;
+        }
+        free(lt);
+        if (sl_ar_pad(fp, longlen) != 0)
+            goto done;
+    }
+    for (i = 0; i < n; i++) {
+        char nm[640] = {0};
+        char hname[32] = {0};
+
+        sl_ar_name_of(i, nm, sizeof(nm));
+        if (is_long[i])
+            snprintf(hname, sizeof(hname), "/%lu", (unsigned long)longoff[i]);
+        else
+            snprintf(hname, sizeof(hname), "%s/", nm);
+        if (sl_ar_hdr(fp, hname, sz[i]) != 0)
+            goto done;
+        if (sz[i] && fwrite(data[i], 1, sz[i], fp) != sz[i])
+            goto done;
+        if (sl_ar_pad(fp, sz[i]) != 0)
+            goto done;
+    }
+    rc = 0;
+done:
+    if (fp && fclose(fp) != 0)
+        rc = -1;
+    if (rc != 0)
+        unlink(archive_path);
+    for (i = 0; i < n; i++)
+        free(data ? data[i] : NULL);
+    free(data);
+    free(sz);
+    free(is_long);
+    free(longoff);
+    free(memoff);
+    for (i = 0; i < nsyms; i++)
+        free(syms ? syms[i].name : NULL);
+    free(syms);
+    free(sb.p);
+    return rc;
+}
+
+/* ---- 归档读取（消费端按需抽成员 / M_LINK 选成员） ---- */
+
+typedef struct SlArMem {
+    char name[256];
+    const unsigned char *data;
+    size_t size;
+} SlArMem;
+
+static unsigned char *SL_AR_IMG = NULL;
+static size_t SL_AR_IMGSZ = 0;
+static SlArMem SL_AR_MEMS[SL_MAX_MOD];
+static int SL_AR_N = 0;
+
+static void sl_ar_free(void)
+{
+    free(SL_AR_IMG);
+    SL_AR_IMG = NULL;
+    SL_AR_IMGSZ = 0;
+    SL_AR_N = 0;
+}
+
+static int sl_ar_load(const char *path)
+{
+    unsigned char *img = NULL;
+    size_t len = 0;
+    size_t p = 0;
+    const char *nt = NULL;
+    size_t ntlen = 0;
+
+    sl_ar_free();
+    if (sl_file_read(path, &img, &len) != 0) {
+        fprintf(stderr, "c6c: stdlib: 找不到归档 '%s'\n", path);
+        return -1;
+    }
+    if (len < 8 || memcmp(img, "!<arch>\n", 8) != 0) {
+        fprintf(stderr, "c6c: stdlib: '%s' 不是普通 GNU ar 归档\n", path);
+        free(img);
+        return -1;
+    }
+    SL_AR_IMG = img;
+    SL_AR_IMGSZ = len;
+    p = 8;
+    while (p + 60 <= len) {
+        const unsigned char *h = img + p;
+        size_t msize = 0;
+        int k = 0;
+        char nm[256] = {0};
+
+        if (h[58] != '`' || h[59] != '\n') {
+            fprintf(stderr, "c6c: stdlib: 归档 '%s' 成员头损坏\n", path);
+            sl_ar_free();
+            return -1;
+        }
+        for (k = 48; k < 58; k++) {
+            if (h[k] >= '0' && h[k] <= '9')
+                msize = msize * 10u + (size_t)(h[k] - '0');
+            else if (h[k] != ' ')
+                break;
+        }
+        if (p + 60 + msize > len) {
+            fprintf(stderr, "c6c: stdlib: 归档 '%s' 成员越界\n", path);
+            sl_ar_free();
+            return -1;
+        }
+        if (h[0] == '/' && h[1] == '/') {
+            nt = (const char *)(h + 60);
+            ntlen = msize;
+            p += 60u + ((msize + 1u) & ~(size_t)1u);
+            continue;
+        }
+        if (h[0] == '/' && (h[1] == ' ' || h[1] == 0 || h[1] == 'S')) {
+            p += 60u + ((msize + 1u) & ~(size_t)1u);
+            continue;
+        }
+        if (h[0] == '/' && h[1] >= '0' && h[1] <= '9') {
+            size_t no = (size_t)atoi((const char *)h + 1);
+            size_t z = 0;
+
+            if (nt && no < ntlen) {
+                while (no + z < ntlen && nt[no + z] && nt[no + z] != '\n'
+                       && z + 1u < sizeof(nm)) {
+                    nm[z] = nt[no + z];
+                    z++;
+                }
+                nm[z] = 0;
+                if (z > 0 && nm[z - 1] == '/')
+                    nm[z - 1] = 0;
+            }
+        } else {
+            size_t z = 0;
+
+            while (z < 16u && h[z] && h[z] != ' ' && h[z] != '/') {
+                nm[z] = (char)h[z];
+                z++;
+            }
+            nm[z] = 0;
+        }
+        if (nm[0] && SL_AR_N < SL_MAX_MOD) {
+            snprintf(SL_AR_MEMS[SL_AR_N].name,
+                     sizeof(SL_AR_MEMS[SL_AR_N].name), "%s", nm);
+            SL_AR_MEMS[SL_AR_N].data = h + 60;
+            SL_AR_MEMS[SL_AR_N].size = msize;
+            SL_AR_N++;
+        }
+        p += 60u + ((msize + 1u) & ~(size_t)1u);
+    }
+    return 0;
+}
+
+static int sl_ar_find_mem(const char *name)
+{
+    int i = 0;
+
+    for (i = 0; i < SL_AR_N; i++)
+        if (strcmp(SL_AR_MEMS[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+/* ---- --emit-stdlib：枚举 / 解析 import / 拓扑排序 / 并行编译 ---- */
+
+static int sl_mod_cmp(const void *a, const void *b)
+{
+    const SlMod *x = (const SlMod *)a;
+    const SlMod *y = (const SlMod *)b;
+
+    return strcmp(x->name, y->name);
+}
+
+static int sl_ends_with(const char *s, const char *suf)
+{
+    size_t a = strlen(s), b = strlen(suf);
+
+    return a >= b && strcmp(s + a - b, suf) == 0 ? 1 : 0;
+}
+
+static void sl_collect_rec(const char *stddir, const char *sub, int *err)
+{
+    char dir[SL_MAX_PATH] = {0};
+    DIR *d = NULL;
+    struct dirent *de = NULL;
+
+    sl_path_join(stddir, sub[0] ? sub : ".", dir, sizeof(dir));
+    d = opendir(dir);
+    if (!d) {
+        fprintf(stderr, "c6c: stdlib: 打不开目录 '%s'\n", dir);
+        *err = 1;
+        return;
+    }
+    while ((de = readdir(d)) != NULL) {
+        char relsub[SL_MAX_PATH] = {0};
+        char full[SL_MAX_PATH] = {0};
+        struct stat st = {0};
+
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        if (sub[0])
+            snprintf(relsub, sizeof(relsub), "%s/%s", sub, de->d_name);
+        else
+            snprintf(relsub, sizeof(relsub), "%s", de->d_name);
+        sl_path_join(stddir, relsub, full, sizeof(full));
+        if (stat(full, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            sl_collect_rec(stddir, relsub, err);
+            if (*err)
+                break;
+            continue;
+        }
+        if (!S_ISREG(st.st_mode) || !sl_ends_with(de->d_name, ".c6"))
+            continue;
+        if (SL_NMOD >= SL_MAX_MOD) {
+            fprintf(stderr, "c6c: stdlib: std 模块超过上限 %d\n", SL_MAX_MOD);
+            *err = 1;
+            break;
+        }
+        {
+            SlMod *m = &SL_MODS[SL_NMOD];
+            char noext[SL_MAX_PATH] = {0};
+            size_t i = 0, o = 0;
+
+            memset(m, 0, sizeof(*m));
+            snprintf(noext, sizeof(noext), "%s", relsub);
+            noext[strlen(noext) - 3] = 0;   /* 去 .c6 */
+            snprintf(m->rel, sizeof(m->rel), "std/%s", noext);
+            for (i = 0; m->rel[i] && o + 1 < sizeof(m->name); i++)
+                m->name[o++] = m->rel[i] == '/' ? '.' : m->rel[i];
+            m->name[o] = 0;
+            snprintf(m->src, sizeof(m->src), "%s", full);
+            SL_NMOD++;
+        }
+    }
+    closedir(d);
+}
+
+static int sl_mod_find(const char *name)
+{
+    int i = 0;
+
+    for (i = 0; i < SL_NMOD; i++)
+        if (strcmp(SL_MODS[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+static int sl_mod_add_dep(SlMod *m, int di)
+{
+    int i = 0;
+
+    for (i = 0; i < m->ndep; i++)
+        if (m->dep[i] == di)
+            return 0;
+    if (m->ndep >= SL_MAX_DEP) {
+        fprintf(stderr, "c6c: stdlib: 模块 %s 的依赖超过 %d\n",
+                m->name, SL_MAX_DEP);
+        return -1;
+    }
+    m->dep[m->ndep++] = di;
+    return 0;
+}
+
+
+static int sl_std_root_find(const char *srcroot_arg, const char *self_path,
+                            const char *const *incs, int nincs,
+                            char *stddir, size_t dcap)
+{
+    char selfdir[SL_MAX_PATH] = {0};
+    const char *slash = NULL;
+    const char *env = NULL;
+    char tryb[SL_MAX_PATH] = {0};
+    int i = 0;
+
+    stddir[0] = 0;
+    if (srcroot_arg && srcroot_arg[0]) {
+        snprintf(tryb, sizeof(tryb), "%s/std", srcroot_arg);
+        if (sl_is_dir(tryb)) {
+            snprintf(stddir, dcap, "%s", tryb);
+            return 0;
+        }
+        snprintf(tryb, sizeof(tryb), "%s/core/types.c6", srcroot_arg);
+        if (sl_path_exists(tryb)) {
+            snprintf(stddir, dcap, "%s", srcroot_arg);
+            return 0;
+        }
+        fprintf(stderr, "c6c: stdlib: --stdlib-src=%s 下找不到 std/ 目录\n",
+                srcroot_arg);
+        return -1;
+    }
+    env = getenv("C6_ROOT");
+    if (env && env[0]) {
+        snprintf(tryb, sizeof(tryb), "%s/std", env);
+        if (sl_is_dir(tryb)) {
+            snprintf(stddir, dcap, "%s", tryb);
+            return 0;
+        }
+    }
+    if (self_path && self_path[0]) {
+        slash = strrchr(self_path, '/');
+        if (slash) {
+            size_t dn = (size_t)(slash - self_path);
+
+            if (dn < sizeof(selfdir)) {
+                memcpy(selfdir, self_path, dn);
+                selfdir[dn] = 0;
+                {
+                    static const char *cand[3] = {
+                        "/../std", "/../../std", "/../lib/c6/std"
+                    };
+                    int k = 0;
+
+                    for (k = 0; k < 3; k++) {
+                        snprintf(tryb, sizeof(tryb), "%s%s", selfdir, cand[k]);
+                        if (sl_is_dir(tryb)) {
+                            char rp[SL_MAX_PATH] = {0};
+
+                            if (realpath(tryb, rp)) {
+                                snprintf(stddir, dcap, "%s", rp);
+                            } else {
+                                snprintf(stddir, dcap, "%s", tryb);
+                            }
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (i = 0; i < nincs; i++) {
+        snprintf(tryb, sizeof(tryb), "%s/std/core/types.c6", incs[i]);
+        if (sl_path_exists(tryb)) {
+            snprintf(stddir, dcap, "%s/std", incs[i]);
+            return 0;
+        }
+    }
+    fprintf(stderr, "c6c: stdlib: 找不到 std 源码树"
+                    "（用 --stdlib-src=<root> / C6_ROOT / -I 指定）\n");
+    return -1;
+}
+
+static void sl_root_of_std(const char *stddir, char *root, size_t cap)
+{
+    size_t n = strlen(stddir);
+
+    snprintf(root, cap, "%s", stddir);
+    if (n >= 4 && strcmp(root + n - 4, "/std") == 0) {
+        if (n == 4)
+            strcpy(root, "/");
+        else
+            root[n - 4] = 0;
+    }
+}
+
+static int sl_mod_parse_imports(void)
+{
+    int i = 0;
+
+    for (i = 0; i < SL_NMOD; i++) {
+        unsigned char *buf = NULL;
+        size_t n = 0;
+        char *q = NULL;
+
+        if (sl_file_read(SL_MODS[i].src, &buf, &n) != 0) {
+            fprintf(stderr, "c6c: stdlib: 读不到模块源 '%s'\n",
+                    SL_MODS[i].src);
+            return -1;
+        }
+        q = (char *)buf;
+        while (q && *q) {
+            char *e = strchr(q, '\n');
+            char *s = q;
+            size_t ln = e ? (size_t)(e - q) : strlen(q);
+
+            while (ln > 0 && (*s == ' ' || *s == '\t')) {
+                s++;
+                ln--;
+            }
+            if (ln > 7 && memcmp(s, "import ", 7) == 0) {
+                char name[160] = {0};
+                size_t k = 7;
+                int dn = 0;
+
+                while (k < ln && s[k] != ';' && s[k] != ' '
+                       && s[k] != '\t' && s[k] != '\r' && dn < 159)
+                    name[dn++] = s[k++];
+                name[dn] = 0;
+                if (strncmp(name, "std.", 4) == 0) {
+                    int di = sl_mod_find(name);
+
+                    if (di < 0) {
+                        fprintf(stderr, "c6c: stdlib: %s import 的 %s "
+                                        "在源码树里不存在\n",
+                                SL_MODS[i].name, name);
+                        free(buf);
+                        return -1;
+                    }
+                    if (sl_mod_add_dep(&SL_MODS[i], di) != 0) {
+                        free(buf);
+                        return -1;
+                    }
+                }
+            }
+            if (!e)
+                break;
+            q = e + 1;
+        }
+        free(buf);
+    }
+    return 0;
+}
+
+/* Kahn 拓扑：依赖先出；就绪集合里取点分名最小者（字典序 tie-break）。 */
+static int sl_mod_topo(int *order, int max)
+{
+    unsigned char done[SL_MAX_MOD] = {0};
+    int count = 0, i = 0, j = 0, best = -1;
+
+    while (count < SL_NMOD && count < max) {
+        best = -1;
+        for (i = 0; i < SL_NMOD; i++) {
+            int ready = 1;
+
+            if (done[i])
+                continue;
+            for (j = 0; j < SL_MODS[i].ndep; j++) {
+                if (!done[SL_MODS[i].dep[j]]) {
+                    ready = 0;
+                    break;
+                }
+            }
+            if (ready && (best < 0
+                          || strcmp(SL_MODS[i].name, SL_MODS[best].name) < 0))
+                best = i;
+        }
+        if (best < 0) {
+            fprintf(stderr, "c6c: stdlib: import 图有环，无法拓扑排序\n");
+            return -1;
+        }
+        done[best] = 1;
+        order[count++] = best;
+    }
+    return count;
+}
+
+static int sl_default_jobs(void)
+{
+    long n = 1;
+
+#ifdef _SC_NPROCESSORS_ONLN
+    n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    if (n < 1)
+        n = 1;
+    if (n > 8)
+        n = 8;
+    return (int)n;
+}
+
+static int sl_mod_launch(const char *self, const char *libdir,
+                         const char *ifacedir, const char *root, int idx)
+{
+    SlMod *m = &SL_MODS[idx];
+    const char *av[16] = {(char *)0};
+    char ep[SL_MAX_PATH + 32] = {0};
+    char id[SL_MAX_PATH + 32] = {0};
+    char slarg[SL_MAX_PATH + 32] = {0};
+    int n = 0;
+
+    snprintf(ep, sizeof(ep), "--emit-iface=%s", m->iface);
+    snprintf(id, sizeof(id), "--iface-dir=%s", ifacedir);
+    snprintf(slarg, sizeof(slarg), "--use-stdlib=%s", libdir);
+    av[n++] = (char *)self;
+    av[n++] = (char *)"-c";
+    av[n++] = slarg;
+    av[n++] = (char *)"--use-iface";
+    av[n++] = ep;
+    av[n++] = id;
+    av[n++] = (char *)"-I";
+    av[n++] = (char *)root;
+    av[n++] = (char *)"-o";
+    av[n++] = m->obj;
+    av[n++] = m->src;
+    av[n] = (char *)0;
+    return pm_spawn_bg(av, m->log, &m->pid);
+}
+
+static int sl_mod_wait_one(int *idx_out, int *rc_out)
+{
+    int st = 0, wr = 0, i = 0;
+
+    do {
+        wr = waitpid(-1, &st, 0);
+    } while (wr < 0 && errno == EINTR);
+    if (wr < 0)
+        return -1;
+    for (i = 0; i < SL_NMOD; i++) {
+        if (SL_MODS[i].state == 1 && SL_MODS[i].pid == wr) {
+            *idx_out = i;
+            *rc_out = pm_status(st);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void sl_print_fail_log(const SlMod *m, int rc)
+{
+    unsigned char *buf = NULL;
+    size_t n = 0;
+
+    fprintf(stderr, "c6c: stdlib: %s 编译失败（退出 %d）\n", m->name, rc);
+    if (sl_file_read(m->log, &buf, &n) == 0) {
+        size_t lim = n < 8192u ? n : 8192u;
+
+        if (lim)
+            fwrite(buf, 1, lim, stderr);
+        if (lim == 0 || buf[lim - 1] != '\n')
+            fputc('\n', stderr);
+        free(buf);
+    }
+}
+
+static int sl_mod_compile_all(const char *self, const char *libdir,
+                              const char *ifacedir, const char *root,
+                              const int *order, int n, int jobs)
+{
+    int running = 0, finished = 0, failed = 0;
+    int i = 0;
+
+    while (finished < n) {
+        int progress = 0;
+
+        for (i = 0; i < n && running < jobs && !failed; i++) {
+            int idx = order[i];
+            int j = 0, ready = 1, blocked = 0;
+
+            if (SL_MODS[idx].state != 0)
+                continue;
+            for (j = 0; j < SL_MODS[idx].ndep; j++) {
+                int ds = SL_MODS[SL_MODS[idx].dep[j]].state;
+
+                if (ds == 3)
+                    blocked = 1;
+                else if (ds != 2)
+                    ready = 0;
+            }
+            if (blocked) {
+                SL_MODS[idx].state = 3;
+                failed = 1;
+                finished++;
+                progress = 1;
+                continue;
+            }
+            if (!ready)
+                continue;
+            if (sl_mod_launch(self, libdir, ifacedir, root, idx) != 0) {
+                SL_MODS[idx].state = 3;
+                failed = 1;
+                finished++;
+                progress = 1;
+                continue;
+            }
+            SL_MODS[idx].state = 1;
+            running++;
+            progress = 1;
+        }
+        if (running > 0) {
+            int idx = 0, rc = 0;
+            int wr = sl_mod_wait_one(&idx, &rc);
+
+            if (wr < 0)
+                return 2;
+            if (wr == 0) {
+                SL_MODS[idx].state = (rc == 0) ? 2 : 3;
+                if (rc == 0)
+                    unlink(SL_MODS[idx].log);
+                else {
+                    sl_print_fail_log(&SL_MODS[idx], rc);
+                    failed = 1;
+                }
+                running--;
+                finished++;
+            }
+            continue;
+        }
+        if (!progress) {
+            for (i = 0; i < n; i++) {
+                int idx = order[i];
+
+                if (SL_MODS[idx].state == 0) {
+                    SL_MODS[idx].state = 3;
+                    finished++;
+                    failed = 1;
+                }
+            }
+            break;
+        }
+    }
+    return failed ? 2 : 0;
+}
+
+static int c6_stdlib_emit(const char *libdir, const char *self,
+                          const char *srcroot_arg, int jobs,
+                          const char *const *incs, int nincs)
+{
+    char stddir[SL_MAX_PATH] = {0};
+    char root[SL_MAX_PATH] = {0};
+    char ifacedir[SL_MAX_PATH] = {0};
+    char objdir[SL_MAX_PATH] = {0};
+    char path[SL_MAX_PATH] = {0};
+    char orderfile[SL_MAX_PATH] = {0};
+    char arfile[SL_MAX_PATH] = {0};
+    int order[SL_MAX_MOD] = {0};
+    int n = 0, i = 0, rc = 0;
+    const char *backend = c6_stdlib_backend();
+
+    if (!libdir || !libdir[0]) {
+        fprintf(stderr, "c6c: --emit-stdlib= 后面要跟目录\n");
+        return 2;
+    }
+    if (jobs < 1)
+        jobs = sl_default_jobs();
+    if (jobs > 64)
+        jobs = 64;
+    if (sl_std_root_find(srcroot_arg, self, incs, nincs,
+                         stddir, sizeof(stddir)) != 0)
+        return 2;
+    sl_root_of_std(stddir, root, sizeof(root));
+    SL_NMOD = 0;
+    {
+        int err = 0;
+
+        sl_collect_rec(stddir, "", &err);
+        if (err)
+            return 2;
+    }
+    if (SL_NMOD == 0) {
+        fprintf(stderr, "c6c: stdlib: %s 下没有 .c6 模块\n", stddir);
+        return 2;
+    }
+    qsort(SL_MODS, (size_t)SL_NMOD, sizeof(SlMod), sl_mod_cmp);
+    if (sl_mod_parse_imports() != 0)
+        return 2;
+    n = sl_mod_topo(order, SL_MAX_MOD);
+    if (n < 0 || n != SL_NMOD)
+        return 2;
+    sl_path_join(libdir, "iface", ifacedir, sizeof(ifacedir));
+    sl_path_join(libdir, "obj", objdir, sizeof(objdir));
+    pm_mkdir_p(libdir);
+    pm_mkdir_p(ifacedir);
+    pm_mkdir_p(objdir);
+    for (i = 0; i < SL_NMOD; i++) {
+        SlMod *m = &SL_MODS[i];
+        char d[SL_MAX_PATH] = {0};
+
+        snprintf(m->iface, sizeof(m->iface), "%s/%s.c6i", ifacedir, m->rel);
+        snprintf(m->obj, sizeof(m->obj), "%s/%s.o", objdir, m->rel);
+        snprintf(m->log, sizeof(m->log), "%s/%s.log", objdir, m->rel);
+        sl_mkdir_for_file(m->iface);
+        sl_mkdir_for_file(m->obj);
+        sl_mkdir_for_file(m->log);
+        (void)d;
+    }
+    /* abi.key 先落盘：子 c6c 带 --use-stdlib=<libdir> 编译，用它覆盖环境
+     * C6_STDLIB 并校验 ABI（同一二进制，哈希一致）。 */
+    if (c6_stdlib_write_abi(libdir, self, backend) != 0) {
+        sl_path_join(libdir, "abi.key", path, sizeof(path));
+        fprintf(stderr, "c6c: stdlib: 写不出 '%s'\n", path);
+        return 2;
+    }
+    rc = sl_mod_compile_all(self, libdir, ifacedir, root, order, n, jobs);
+    if (rc != 0)
+        return rc;
+    /* order.txt：模块点分名，一行一个，顺序同拓扑序 */
+    {
+        SlBuf ob = {0};
+
+        for (i = 0; i < n; i++) {
+            int idx = order[i];
+
+            sl_buf_add(&ob, SL_MODS[idx].name, strlen(SL_MODS[idx].name));
+            sl_buf_add(&ob, "\n", 1u);
+        }
+        sl_path_join(libdir, "order.txt", orderfile, sizeof(orderfile));
+        if (!ob.p && n > 0) {
+            fprintf(stderr, "c6c: stdlib: 内存不足（order.txt）\n");
+            return 2;
+        }
+        if (sl_file_write(orderfile, ob.p, ob.n) != 0) {
+            free(ob.p);
+            fprintf(stderr, "c6c: stdlib: 写不出 '%s'\n", orderfile);
+            return 2;
+        }
+        free(ob.p);
+    }
+    /* 归档按 order.txt 的顺序重排 SL_MODS，使成员顺序 = order.txt */
+    {
+        SlMod *copy = (SlMod *)malloc((size_t)SL_NMOD * sizeof(SlMod));
+
+        if (!copy)
+            return 2;
+        for (i = 0; i < n; i++)
+            memcpy(&copy[i], &SL_MODS[order[i]], sizeof(SlMod));
+        for (i = 0; i < n; i++)
+            memcpy(&SL_MODS[i], &copy[i], sizeof(SlMod));
+        free(copy);
+        SL_NMOD = n;
+    }
+    sl_path_join(libdir, "libc6std.a", arfile, sizeof(arfile));
+    if (sl_ar_write(arfile) != 0) {
+        fprintf(stderr, "c6c: stdlib: 写不出归档 '%s'\n", arfile);
+        return 2;
+    }
+    if (getenv("C6C_STDLIB_VERBOSE"))
+        fprintf(stderr, "c6c: stdlib: 已生成 %s（%d 个模块）\n",
+                libdir, n);
+    return 0;
+}
+
+/* ---- 消费端：所需 std 模块闭包（直接 import + iface 里的 @c6import 标记） ---- */
+
+static char SL_NEED[SL_MAX_MOD][160];
+static int SL_NNEED = 0;
+
+static int sl_need_find(const char *name)
+{
+    int i = 0;
+
+    for (i = 0; i < SL_NNEED; i++)
+        if (strcmp(SL_NEED[i], name) == 0)
+            return i;
+    return -1;
+}
+
+static int sl_need_insert(const char *name)
+{
+    int i = 0;
+    int pos = SL_NNEED;
+
+    if (SL_NNEED >= SL_MAX_MOD) {
+        fprintf(stderr, "c6c: stdlib: 所需 std 模块超过上限 %d\n", SL_MAX_MOD);
+        return -1;
+    }
+    for (i = 0; i < SL_NNEED; i++) {
+        int c = strcmp(name, SL_NEED[i]);
+
+        if (c == 0)
+            return 0;
+        if (c < 0) {
+            pos = i;
+            break;
+        }
+    }
+    for (i = SL_NNEED; i > pos; i--)
+        memcpy(SL_NEED[i], SL_NEED[i - 1], sizeof(SL_NEED[i]));
+    snprintf(SL_NEED[pos], sizeof(SL_NEED[pos]), "%s", name);
+    SL_NNEED++;
+    return 0;
+}
+
+static void c6_stdlib_need_reset(void)
+{
+    SL_NNEED = 0;
+}
+
+static int sl_need_add_rec(const char *dotted, int depth)
+{
+    char rel[512] = {0};
+    char path[SL_MAX_PATH] = {0};
+    unsigned char *buf = NULL;
+    size_t n = 0;
+    size_t i = 0;
+    const char *q = NULL;
+
+    if (!dotted || strncmp(dotted, "std.", 4) != 0)
+        return 0;
+    if (sl_need_find(dotted) >= 0)
+        return 0;
+    if (depth > 256) {
+        fprintf(stderr, "c6c: stdlib: std 模块接口 import 链过深（%s）\n",
+                dotted);
+        return -1;
+    }
+    for (i = 0; dotted[i] && i + 1 < sizeof(rel); i++)
+        rel[i] = dotted[i] == '.' ? '/' : dotted[i];
+    rel[i] = 0;
+    snprintf(path, sizeof(path), "%s/iface/%s.c6i", SL_DIR, rel);
+    if (sl_file_read(path, &buf, &n) != 0) {
+        fprintf(stderr, "c6c: stdlib: 缺少 std 模块接口 '%s'"
+                        "（import %s）\n", path, dotted);
+        return -1;
+    }
+    if (sl_need_insert(dotted) != 0) {
+        free(buf);
+        return -1;
+    }
+    q = (const char *)buf;
+    while (q && (q = strstr(q, "@c6import/")) != NULL) {
+        char dep[160] = {0};
+        int dn = 0;
+        const char *r = q + 10;
+
+        while (*r && *r != '"' && *r != '\n' && *r != '\r'
+               && *r != ' ' && *r != '\t' && dn < 159) {
+            dep[dn++] = (*r == '/') ? '.' : *r;
+            r++;
+        }
+        dep[dn] = 0;
+        q = r;
+        if (strncmp(dep, "std.", 4) == 0) {
+            if (sl_need_add_rec(dep, depth + 1) != 0) {
+                free(buf);
+                return -1;
+            }
+        }
+    }
+    free(buf);
+    return 0;
+}
+
+static int c6_stdlib_need_add(const char *dotted)
+{
+    return sl_need_add_rec(dotted, 0);
+}
+
+static int c6_stdlib_need_count(void) { return SL_NNEED; }
+
+static const char *c6_stdlib_need_at(int i)
+{
+    return (i >= 0 && i < SL_NNEED) ? SL_NEED[i] : NULL;
+}
+
+/* ---- order.txt 与归档成员抽取 ---- */
+
+static char SL_ORDER[SL_MAX_MOD][160];
+static int SL_NORDER = 0;
+
+static int sl_order_load(void)
+{
+    char path[SL_MAX_PATH] = {0};
+    unsigned char *buf = NULL;
+    size_t n = 0;
+    char *q = NULL;
+
+    SL_NORDER = 0;
+    snprintf(path, sizeof(path), "%s/order.txt", SL_DIR);
+    if (sl_file_read(path, &buf, &n) != 0) {
+        fprintf(stderr, "c6c: stdlib: 找不到 '%s'\n", path);
+        return -1;
+    }
+    q = (char *)buf;
+    while (q && *q && SL_NORDER < SL_MAX_MOD) {
+        char *e = strchr(q, '\n');
+        size_t ln = e ? (size_t)(e - q) : strlen(q);
+
+        while (ln > 0 && (q[ln - 1] == '\r' || q[ln - 1] == ' '
+                          || q[ln - 1] == '\t'))
+            ln--;
+        while (ln > 0 && (*q == ' ' || *q == '\t')) {
+            q++;
+            ln--;
+        }
+        if (ln > 0 && ln < 159) {
+            memcpy(SL_ORDER[SL_NORDER], q, ln);
+            SL_ORDER[SL_NORDER][ln] = 0;
+            SL_NORDER++;
+        }
+        if (!e)
+            break;
+        q = e + 1;
+    }
+    free(buf);
+    return 0;
+}
+
+static char SL_EX_PATH[SL_MAX_MOD][SL_MAX_PATH];
+static unsigned char SL_EX_TMP[SL_MAX_MOD];
+static int SL_EX_N = 0;
+
+static void c6_stdlib_ex_cleanup(void)
+{
+    int i = 0;
+
+    for (i = 0; i < SL_EX_N; i++)
+        if (SL_EX_TMP[i])
+            unlink(SL_EX_PATH[i]);
+    SL_EX_N = 0;
+}
+
+static int c6_stdlib_ex_count(void) { return SL_EX_N; }
+
+static const char *c6_stdlib_ex_at(int i)
+{
+    return (i >= 0 && i < SL_EX_N) ? SL_EX_PATH[i] : NULL;
+}
+
+static void sl_rel_of_name(const char *dotted, char *rel, size_t cap)
+{
+    size_t i = 0;
+
+    for (i = 0; dotted[i] && i + 1 < cap; i++)
+        rel[i] = dotted[i] == '.' ? '/' : dotted[i];
+    rel[i] = 0;
+}
+
+/* 把归档成员写到 outdir/<rel>.o（持久；调用方给目录）或临时文件（outdir
+ * 为 NULL 时自动 mkstemp 并登记清理）。返回路径进 SL_EX_*，成功 0。 */
+static int sl_ex_emit_member(const char *rel, const SlArMem *mem,
+                             const char *outdir)
+{
+    if (SL_EX_N >= SL_MAX_MOD)
+        return -1;
+    if (outdir && outdir[0]) {
+        char path[SL_MAX_PATH] = {0};
+
+        snprintf(path, sizeof(path), "%s/%s.o", outdir, rel);
+        sl_mkdir_for_file(path);
+        if (sl_file_write(path, mem->data, mem->size) != 0) {
+            fprintf(stderr, "c6c: stdlib: 写不出抽取的成员 '%s'\n", path);
+            return -1;
+        }
+        snprintf(SL_EX_PATH[SL_EX_N], sizeof(SL_EX_PATH[SL_EX_N]), "%s", path);
+        SL_EX_TMP[SL_EX_N] = 0;
+        SL_EX_N++;
+        return 0;
+    }
+    {
+        const char *td = getenv("TMPDIR");
+        char tmpl[SL_MAX_PATH] = {0};
+        int fd = -1;
+        size_t off = 0;
+
+        if (!td || !td[0])
+            td = "/tmp";
+        snprintf(tmpl, sizeof(tmpl), "%s/c6c-std-XXXXXX", td);
+        fd = mkstemp(tmpl);
+        if (fd < 0) {
+            fprintf(stderr, "c6c: stdlib: 建临时成员文件失败\n");
+            return -1;
+        }
+        while (off < mem->size) {
+            ssize_t w = write(fd, mem->data + off, mem->size - off);
+
+            if (w <= 0) {
+                close(fd);
+                unlink(tmpl);
+                fprintf(stderr, "c6c: stdlib: 写临时成员文件失败\n");
+                return -1;
+            }
+            off += (size_t)w;
+        }
+        close(fd);
+        snprintf(SL_EX_PATH[SL_EX_N], sizeof(SL_EX_PATH[SL_EX_N]), "%s", tmpl);
+        SL_EX_TMP[SL_EX_N] = 1;
+        SL_EX_N++;
+        return 0;
+    }
+}
+
+/* 按 order.txt 顺序抽取当前 needed 集合里的归档成员。
+ * outdir 非空=持久写到 outdir/<rel>.o；NULL=临时文件。 */
+static int c6_stdlib_extract_needed(const char *outdir)
+{
+    char arch[SL_MAX_PATH] = {0};
+    int matched = 0;
+    int i = 0;
+
+    SL_EX_N = 0;
+    if (SL_NNEED == 0)
+        return 0;
+    if (sl_order_load() != 0)
+        return -1;
+    snprintf(arch, sizeof(arch), "%s/libc6std.a", SL_DIR);
+    if (sl_ar_load(arch) != 0)
+        return -1;
+    for (i = 0; i < SL_NORDER; i++) {
+        char rel[512] = {0};
+        char memname[640] = {0};
+        int mi = -1;
+
+        if (sl_need_find(SL_ORDER[i]) < 0)
+            continue;
+        sl_rel_of_name(SL_ORDER[i], rel, sizeof(rel));
+        snprintf(memname, sizeof(memname), "%s.o", rel);
+        mi = sl_ar_find_mem(memname);
+        if (mi < 0) {
+            fprintf(stderr, "c6c: stdlib: 归档里缺少成员 '%s'\n", memname);
+            sl_ar_free();
+            return -1;
+        }
+        if (sl_ex_emit_member(rel, &SL_AR_MEMS[mi], outdir) != 0) {
+            sl_ar_free();
+            return -1;
+        }
+        matched++;
+    }
+    sl_ar_free();
+    if (matched != SL_NNEED) {
+        fprintf(stderr, "c6c: stdlib: order.txt 缺少所需的 std 模块"
+                        "（所需 %d，order 命中 %d）\n", SL_NNEED, matched);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- M_LINK 按未定义符号固定点选归档成员 ---- */
+
+typedef struct SlSelSym {
+    char name[256];
+    int mem;
+    unsigned char defined;
+} SlSelSym;
+
+typedef struct SlNameList {
+    char (*names)[256];
+    int n;
+    int cap;
+} SlNameList;
+
+static int sl_namelist_find(const SlNameList *l, const char *name)
+{
+    int i = 0;
+
+    for (i = 0; i < l->n; i++)
+        if (strcmp(l->names[i], name) == 0)
+            return i;
+    return -1;
+}
+
+static void sl_namelist_add(SlNameList *l, const char *name)
+{
+    int ne = 0;
+
+    if (!name || !name[0] || sl_namelist_find(l, name) >= 0)
+        return;
+    if (l->n >= l->cap) {
+        ne = l->cap ? l->cap * 2 : 64;
+        l->names = (char (*)[256])realloc(l->names,
+                                         (size_t)ne * sizeof(*l->names));
+        if (!l->names) {
+            l->n = 0;
+            l->cap = 0;
+            return;
+        }
+        l->cap = ne;
+    }
+    snprintf(l->names[l->n], 256, "%s", name);
+    l->n++;
+}
+
+static void sl_namelist_free(SlNameList *l)
+{
+    free(l->names);
+    l->names = NULL;
+    l->n = 0;
+    l->cap = 0;
+}
+
+/* 输入对象里已定义的符号集合 + 未定义符号集合；然后从归档按固定点补成员。
+ * 传入 outdir 同 extract_needed。 */
+static int c6_stdlib_select_link(const char **objs, int nobjs,
+                                 const char **extra, int nextra,
+                                 const char *outdir)
+{
+    SlSelSym *ss = NULL;
+    int nss = 0, css = 0;
+    unsigned char sel[SL_MAX_MOD] = {0};
+    SlNameList ind = {0};
+    SlNameList need = {0};
+    SlNameList udef = {0};
+    char arch[SL_MAX_PATH] = {0};
+    int i = 0, j = 0, qi = 0;
+    int selected_n = 0, emitted = 0;
+
+    SL_EX_N = 0;
+    if (sl_order_load() != 0)
+        return -1;
+    snprintf(arch, sizeof(arch), "%s/libc6std.a", SL_DIR);
+    if (sl_ar_load(arch) != 0)
+        return -1;
+    for (i = 0; i < SL_AR_N; i++) {
+        SlSymList sl = {0};
+
+        if (sl_elf_syms(SL_AR_MEMS[i].data, SL_AR_MEMS[i].size, 1, &sl) == 0) {
+            for (j = 0; j < sl.n; j++) {
+                if (nss >= css) {
+                    int nc = css ? css * 2 : 256;
+                    SlSelSym *ns = (SlSelSym *)realloc(ss,
+                                     (size_t)nc * sizeof(SlSelSym));
+
+                    if (!ns) {
+                        sl_symlist_free(&sl);
+                        goto fail;
+                    }
+                    ss = ns;
+                    css = nc;
+                }
+                snprintf(ss[nss].name, sizeof(ss[nss].name), "%s", sl.names[j]);
+                ss[nss].mem = i;
+                ss[nss].defined = 1;
+                nss++;
+            }
+        }
+        sl_symlist_free(&sl);
+        if (sl_elf_syms(SL_AR_MEMS[i].data, SL_AR_MEMS[i].size, 0, &sl) == 0) {
+            for (j = 0; j < sl.n; j++) {
+                if (nss >= css) {
+                    int nc = css ? css * 2 : 256;
+                    SlSelSym *ns = (SlSelSym *)realloc(ss,
+                                     (size_t)nc * sizeof(SlSelSym));
+
+                    if (!ns) {
+                        sl_symlist_free(&sl);
+                        goto fail;
+                    }
+                    ss = ns;
+                    css = nc;
+                }
+                snprintf(ss[nss].name, sizeof(ss[nss].name), "%s", sl.names[j]);
+                ss[nss].mem = i;
+                ss[nss].defined = 0;
+                nss++;
+            }
+        }
+        sl_symlist_free(&sl);
+    }
+    for (i = 0; i < nobjs; i++) {
+        unsigned char *buf = NULL;
+        size_t n = 0;
+        SlSymList sl = {0};
+
+        if (!objs[i] || sl_file_read(objs[i], &buf, &n) != 0)
+            continue;
+        if (sl_elf_syms(buf, n, 1, &sl) == 0) {
+            for (j = 0; j < sl.n; j++)
+                sl_namelist_add(&ind, sl.names[j]);
+        }
+        sl_symlist_free(&sl);
+        if (sl_elf_syms(buf, n, 0, &sl) == 0) {
+            for (j = 0; j < sl.n; j++)
+                sl_namelist_add(&need, sl.names[j]);
+        }
+        sl_symlist_free(&sl);
+        free(buf);
+    }
+    for (i = 0; i < nextra; i++)
+        sl_namelist_add(&need, extra[i]);
+    /* 已被输入对象自己定义的 UND 不算缺口（用户手工把 std 对象一起传进来
+     * 时不会再重复抽成员）。 */
+    for (i = 0; i < need.n; i++)
+        if (sl_namelist_find(&ind, need.names[i]) < 0)
+            sl_namelist_add(&udef, need.names[i]);
+    qi = 0;
+    while (qi < udef.n) {
+        const char *nm = udef.names[qi++];
+        int cand = -1;
+        int sat = 0;
+
+        for (i = 0; i < nss; i++) {
+            if (!ss[i].defined || strcmp(ss[i].name, nm) != 0)
+                continue;
+            if (sel[ss[i].mem]) {
+                sat = 1;
+                break;
+            }
+            if (cand < 0)
+                cand = ss[i].mem;
+        }
+        if (!sat && cand >= 0) {
+            sel[cand] = 1;
+            selected_n++;
+            for (i = 0; i < nss; i++) {
+                if (ss[i].mem == cand && !ss[i].defined)
+                    sl_namelist_add(&udef, ss[i].name);
+            }
+        }
+    }
+    /* 按 order.txt 顺序抽取被选中的成员 */
+    for (i = 0; i < SL_NORDER; i++) {
+        char rel[512] = {0};
+        char memname[640] = {0};
+        int mi = -1;
+
+        sl_rel_of_name(SL_ORDER[i], rel, sizeof(rel));
+        snprintf(memname, sizeof(memname), "%s.o", rel);
+        mi = sl_ar_find_mem(memname);
+        if (mi < 0 || !sel[mi])
+            continue;
+        if (sl_ex_emit_member(rel, &SL_AR_MEMS[mi], outdir) != 0)
+            goto fail;
+        emitted++;
+    }
+    free(ss);
+    sl_namelist_free(&ind);
+    sl_namelist_free(&need);
+    sl_namelist_free(&udef);
+    sl_ar_free();
+    if (emitted != selected_n) {
+        fprintf(stderr, "c6c: stdlib: 选中的 std 成员不在 order.txt 中"
+                        "（选中 %d，抽出 %d）\n", selected_n, emitted);
+        return -1;
+    }
+    return 0;
+fail:
+    free(ss);
+    sl_namelist_free(&ind);
+    sl_namelist_free(&need);
+    sl_namelist_free(&udef);
+    sl_ar_free();
+    return -1;
+}
+
+/* ---- 直接源文件出可执行：发现用户模块 / 编译 / 抽 std / 链接 ---- */
+
+static char SL_SRCS[SL_MAX_SRC][SL_MAX_PATH];
+static int SL_NSRCS = 0;
+
+static int sl_src_find(const char *abs)
+{
+    int i = 0;
+
+    for (i = 0; i < SL_NSRCS; i++)
+        if (strcmp(SL_SRCS[i], abs) == 0)
+            return i;
+    return -1;
+}
+
+static int sl_src_add(const char *path)
+{
+    char abs[SL_MAX_PATH] = {0};
+
+    sl_abs_path(path, abs, sizeof(abs));
+    if (sl_src_find(abs) >= 0)
+        return 0;
+    if (SL_NSRCS >= SL_MAX_SRC) {
+        fprintf(stderr, "c6c: stdlib: 源文件超过上限 %d\n", SL_MAX_SRC);
+        return -1;
+    }
+    snprintf(SL_SRCS[SL_NSRCS], sizeof(SL_SRCS[SL_NSRCS]), "%s", abs);
+    SL_NSRCS++;
+    return 0;
+}
+
+static int sl_find_user_module(const char *cur_src, const char *dotted,
+                               const char *const *incs, int nincs,
+                               char *out, size_t cap)
+{
+    char rel[512] = {0};
+    char dir[SL_MAX_PATH] = {0};
+    char tryb[SL_MAX_PATH] = {0};
+    char *slash = NULL;
+    int i = 0;
+
+    for (i = 0; dotted[i] && i + 1 < sizeof(rel); i++)
+        rel[i] = dotted[i] == '.' ? '/' : dotted[i];
+    rel[i] = 0;
+    snprintf(tryb, sizeof(tryb), "%s.c6", rel);
+    /* 先找当前源文件同目录（与 pp.c6 的 quoted include 语义一致） */
+    snprintf(dir, sizeof(dir), "%s", cur_src);
+    slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = 0;
+        snprintf(out, cap, "%s/%s", dir, tryb);
+        if (sl_path_exists(out))
+            return 0;
+    }
+    for (i = 0; i < nincs; i++) {
+        snprintf(out, cap, "%s/%s", incs[i], tryb);
+        if (sl_path_exists(out))
+            return 0;
+    }
+    return -1;
+}
+
+/* 递归扫用户源里的 import：std.* 进 needed 闭包，非 std 找源文件加进 SL_SRCS。 */
+static int sl_discover_user_sources(const char *const *incs, int nincs)
+{
+    int idx = 0;
+
+    while (idx < SL_NSRCS) {
+        char cur[SL_MAX_PATH] = {0};
+        unsigned char *buf = NULL;
+        size_t n = 0;
+        char *q = NULL;
+
+        snprintf(cur, sizeof(cur), "%s", SL_SRCS[idx]);
+        idx++;
+        if (sl_file_read(cur, &buf, &n) != 0) {
+            fprintf(stderr, "c6c: stdlib: 读不到源文件 '%s'\n", cur);
+            return -1;
+        }
+        q = (char *)buf;
+        while (q && *q) {
+            char *e = strchr(q, '\n');
+            char *s = q;
+            size_t ln = e ? (size_t)(e - q) : strlen(q);
+
+            while (ln > 0 && (*s == ' ' || *s == '\t')) {
+                s++;
+                ln--;
+            }
+            if (ln > 7 && memcmp(s, "import ", 7) == 0) {
+                char name[160] = {0};
+                size_t k = 7;
+                int dn = 0;
+
+                while (k < ln && s[k] != ';' && s[k] != ' '
+                       && s[k] != '\t' && s[k] != '\r' && dn < 159)
+                    name[dn++] = s[k++];
+                name[dn] = 0;
+                if (strncmp(name, "std.", 4) == 0) {
+                    if (c6_stdlib_need_add(name) != 0) {
+                        free(buf);
+                        return -1;
+                    }
+                } else if (name[0]) {
+                    char modp[SL_MAX_PATH] = {0};
+
+                    if (sl_find_user_module(cur, name, incs, nincs,
+                                            modp, sizeof(modp)) != 0) {
+                        fprintf(stderr,
+                                "c6c: stdlib: 找不到模块 '%s' 的源码"
+                                "（被 %s import）\n", name, cur);
+                        free(buf);
+                        return -1;
+                    }
+                    if (sl_src_add(modp) != 0) {
+                        free(buf);
+                        return -1;
+                    }
+                }
+            }
+            if (!e)
+                break;
+            q = e + 1;
+        }
+        free(buf);
+    }
+    return 0;
+}
+
+static int sl_make_tmpdir(char *out, size_t cap)
+{
+    const char *td = getenv("TMPDIR");
+    char tmpl[SL_MAX_PATH] = {0};
+
+    if (!td || !td[0])
+        td = "/tmp";
+    snprintf(tmpl, sizeof(tmpl), "%s/c6c-std-XXXXXX", td);
+    if (!mkdtemp(tmpl)) {
+        fprintf(stderr, "c6c: stdlib: 建不了临时目录 '%s'\n", tmpl);
+        return -1;
+    }
+    snprintf(out, cap, "%s", tmpl);
+    return 0;
+}
+
+static int sl_build_rt_obj(const char *self, const char *dir, const char *extra_flag,
+                           char *out, size_t cap)
+{
+    const char *rt = find_runtime(self);
+    unsigned char *buf = NULL;
+    size_t n = 0;
+    unsigned char *big = NULL;
+    static const char tail[] =
+        "\n__attribute__((weak)) char **environ = 0;\n";
+    size_t tn = sizeof(tail) - 1u;
+    char src[SL_MAX_PATH] = {0};
+    const char *av[8] = {(char *)0};
+    int rc = 0;
+
+    snprintf(out, cap, "%s/_c6rt.o", dir);
+    snprintf(src, sizeof(src), "%s/_c6rt_src.c", dir);
+    if (!rt || sl_file_read(rt, &buf, &n) != 0) {
+        fprintf(stderr, "c6c: stdlib: 找不到或读不了自带运行时 lib/rt.c6\n");
+        return -1;
+    }
+    big = (unsigned char *)malloc(n + tn + 1u);
+    if (!big) {
+        free(buf);
+        return -1;
+    }
+    memcpy(big, buf, n);
+    memcpy(big + n, tail, tn);
+    big[n + tn] = 0;
+    free(buf);
+    if (sl_file_write(src, big, n + tn) != 0) {
+        free(big);
+        fprintf(stderr, "c6c: stdlib: 写不出 '%s'\n", src);
+        return -1;
+    }
+    free(big);
+    av[0] = (char *)self;
+    av[1] = (char *)"-c";
+    if (extra_flag && extra_flag[0]) {
+        av[2] = extra_flag;
+        av[3] = src;
+        av[4] = (char *)"-o";
+        av[5] = out;
+        av[6] = (char *)0;
+    } else {
+        av[2] = src;
+        av[3] = (char *)"-o";
+        av[4] = out;
+        av[5] = (char *)0;
+    }
+    rc = pm_spawn((char **)av);
+    unlink(src);
+    if (rc != 0) {
+        unlink(out);
+        fprintf(stderr, "c6c: stdlib: 编译自带运行时失败（退出 %d）\n", rc);
+        return -1;
+    }
+    return 0;
+}
+
+static int c6_stdlib_drive(const char *self, const char *out,
+                           const char *const *files, int nfiles,
+                           const char *const *incs, int nincs,
+                           const char *const *defs, int ndefs,
+                           const char *const *undefs, int nundefs,
+                           int jobs, int debug, int bcheck, int olevel,
+                           int nostdinc)
+{
+    char tmp[SL_MAX_PATH] = {0};
+    char slarg[SL_MAX_PATH + 32] = {0};
+    char rtobj[SL_MAX_PATH] = {0};
+    char objp[SL_MAX_SRC][SL_MAX_PATH] = {{0}};
+    const char *av[SL_MAX_SRC + 64] = {(char *)0};
+    int i = 0, n = 0, rc = 0, k = 0;
+
+    (void)jobs;
+    if (!c6_stdlib_consumer_active()) {
+        fprintf(stderr, "c6c: stdlib: 内部错误（未设置 --use-stdlib 目录）\n");
+        return 2;
+    }
+    snprintf(slarg, sizeof(slarg), "--use-stdlib=%s", SL_DIR);
+    snprintf(objp[0], sizeof(objp[0]), "%s", "");
+    SL_NSRCS = 0;
+    c6_stdlib_need_reset();
+    for (i = 0; i < nfiles; i++) {
+        if (sl_src_add(files[i]) != 0)
+            return 2;
+    }
+    if (sl_discover_user_sources(incs, nincs) != 0)
+        return 2;
+    if (sl_make_tmpdir(tmp, sizeof(tmp)) != 0)
+        return 2;
+    /* 编译用户源：子 c6c -c --use-stdlib=<dir> ... */
+    for (i = 0; i < SL_NSRCS; i++) {
+        snprintf(objp[i], sizeof(objp[i]), "%s/u_%d.o", tmp, i);
+        n = 0;
+        av[n++] = (char *)self;
+        av[n++] = (char *)"-c";
+        av[n++] = slarg;
+        for (k = 0; k < nincs; k++) {
+            av[n++] = (char *)"-I";
+            av[n++] = (char *)incs[k];
+        }
+        for (k = 0; k < ndefs; k++) {
+            av[n++] = (char *)"-D";
+            av[n++] = (char *)defs[k];
+        }
+        for (k = 0; k < nundefs; k++) {
+            av[n++] = (char *)"-U";
+            av[n++] = (char *)undefs[k];
+        }
+        if (debug)
+            av[n++] = (char *)"-g";
+        if (bcheck)
+            av[n++] = (char *)"-b";
+        if (nostdinc)
+            av[n++] = (char *)"-nostdinc";
+        if (olevel > 0) {
+            static char obuf[8] = {0};
+
+            snprintf(obuf, sizeof(obuf), "-O%d", olevel);
+            av[n++] = obuf;
+        }
+        av[n++] = (char *)"-o";
+        av[n++] = objp[i];
+        av[n++] = SL_SRCS[i];
+        av[n] = (char *)0;
+        rc = pm_spawn((char **)av);
+        if (rc != 0) {
+            fprintf(stderr, "c6c: stdlib: 编译 '%s' 失败（退出 %d）\n",
+                    SL_SRCS[i], rc);
+            sl_rm_rf(tmp);
+            return 2;
+        }
+    }
+    if (sl_build_rt_obj(self, tmp, slarg, rtobj, sizeof(rtobj)) != 0) {
+        sl_rm_rf(tmp);
+        return 2;
+    }
+    if (c6_stdlib_extract_needed(tmp) != 0) {
+        c6_stdlib_ex_cleanup();
+        sl_rm_rf(tmp);
+        return 2;
+    }
+    /* 链接：runtime 最前 → 用户对象 → std 成员（order.txt 顺序）。 */
+    n = 0;
+    av[n++] = (char *)self;
+    av[n++] = slarg;
+    av[n++] = (char *)"-nostdlib";
+    av[n++] = (char *)"-o";
+    av[n++] = (char *)out;
+    av[n++] = rtobj;
+    for (i = 0; i < SL_NSRCS; i++)
+        av[n++] = objp[i];
+    for (i = 0; i < c6_stdlib_ex_count(); i++)
+        av[n++] = (char *)c6_stdlib_ex_at(i);
+    av[n] = (char *)0;
+    rc = pm_spawn((char **)av);
+    c6_stdlib_ex_cleanup();
+    sl_rm_rf(tmp);
+    if (rc != 0) {
+        fprintf(stderr, "c6c: stdlib: 链接 '%s' 失败（退出 %d）\n", out, rc);
+        return 2;
+    }
+    return 0;
+}

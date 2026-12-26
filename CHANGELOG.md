@@ -7,6 +7,30 @@
 
 ## 未发布
 
+### 预编译标准库 `--emit-stdlib` / `--use-stdlib`（native + C99，2026-12-26）
+
+- **新增**：`c6c/src/stdlib.c6` 实现 `--emit-stdlib=<dir> --stdlib-src=<root>
+  --jobs=N`（产出 `abi.key` / `order.txt` / `iface/std/.../*.c6i` / 自包含
+  GNU ar 归档 `libc6std.a`）与 `--use-stdlib=<dir>` / `C6_STDLIB`（校验 ABI 键、
+  `import std.*` 只读 iface、native 直出/`-run`/`-c`+链接/`c6c build` 按未定义
+  符号从归档按需选成员，链接顺序 runtime → 用户对象 → std 成员）。`c6c/src/iface.c6`
+  保留泛型函数模板体/泛型结构体体并剥离普通体/test/static/初始化器；
+  `c6c/c6c.lock` 按新源重生成。
+- **C99 后端**：`std/analysis/emitc.c6` + `c6c/src/stdemitc.c6` 认 `--use-stdlib`，
+  std.* 只读 `<dir>/iface` 的 `.c6i` 并归一化 `@c6import`/`__c6_module_decl`；
+  std iface unit 只贡献声明/类型/模板体，`--emit-c --split-c` 跳过 std 分片、共享头
+  带嵌套 std 声明/原型；`--single-c` 可从 iface 实例化泛型模板。
+- **CLI/CMake/测试**：新增 `--print-stdlib-abi-key=<native|c99>`（无输入打印当前
+  `abi.key` 行）、`c6c/tests/stdlib-archive.sh`（34 项：emit/ar/nm/iface/ABI 失败
+  路径/隐藏源码根消费/按需链接/C99 严格编译链接/泛型模板）、CMake target
+  `stdlibcheck`（进 `fast`/`check-all-c6c`，CTest `c6c-stdlibcheck`）与可选
+  `c6c-stdlib`（从仓库真实 `std/` 树生成 `<build>/libc6std`）；文档
+  `c6c/README.md`、`docs/reference/{cli,c99-backend}.md`、`c6c/docs/management.md`
+  同步。
+- **验证**：`stdlibcheck` 34 通过/0 失败（实测 ≈0.9 s）；`--print-stdlib-abi-key`
+  native/c99 键不同且与 `--emit-stdlib` 写出的 `abi.key` 逐字一致；native 库 key
+  用于 public C99 路径 rc2、c99 库 key 用于 native 路径 rc2；不 bump 版本（仍 0.9.1）。
+
 ### C99 后端 `--split-c` 主路径全绿（2026-12-26）
 
 - **背景**：airouter 改走 `make release-c99`（`--emit-c --split-c` 逐 TU 并行

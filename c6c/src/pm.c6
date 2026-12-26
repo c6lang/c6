@@ -96,6 +96,19 @@ typedef struct {
 #endif
 int waitpid(int pid, int *status, int options);
 
+/* stdlib.c6（在 pm.c6 之后 include）的接口；只在 --use-stdlib 模式下使用。 */
+static const char *c6_stdlib_dir(void);
+static void c6_stdlib_set_dir(const char *dir);
+static int c6_stdlib_abi_check(const char *self, const char *backend);
+static void c6_stdlib_need_reset(void);
+static int c6_stdlib_need_add(const char *dotted);
+static int c6_stdlib_need_count(void);
+static const char *c6_stdlib_need_at(int i);
+static int c6_stdlib_extract_needed(const char *outdir);
+static int c6_stdlib_ex_count(void);
+static const char *c6_stdlib_ex_at(int i);
+static void c6_stdlib_ex_cleanup(void);
+
 static void pm_zero_project(PmProject *p)
 {
     memset(p, 0, sizeof(*p));
@@ -1210,6 +1223,7 @@ static int pm_build(PmProject *p, const char *self, int force, int release,
     char *av[PM_MAX_ARGS] = {(char *)0};
     int n = 0, i = 0, rc = 0;
     char parent[PM_PATH] = {0};
+    char slarg[PM_PATH + 32] = {0};
     char *slash = (char *)0;
     char merged[PM_PATH] = {0};
     if (p->nsrc == 0) {
@@ -1228,6 +1242,10 @@ static int pm_build(PmProject *p, const char *self, int force, int release,
             pm_mkdir_p(parent);
     }
     av[n++] = (char *)self;
+    if (c6_stdlib_dir()) {
+        snprintf(slarg, sizeof(slarg), "--use-stdlib=%s", c6_stdlib_dir());
+        av[n++] = slarg;
+    }
     av[n++] = (char *)"-o";
     av[n++] = p->out[0] ? p->out : "build/a.out";
     for (i = 0; i < p->ninc && n + 2 < PM_MAX_ARGS; i++) {
@@ -1349,6 +1367,7 @@ typedef struct {
 } PmMods;
 
 static PmMods PM_MODS;          /* 静态区：结构体很大，别放栈上 */
+static int PM_STD_ERR = 0;      /* --use-stdlib 的 std 接口闭包扫描失败 */
 static char PM_OBJDIR[PM_PATH];
 static char PM_IFACEDIR[PM_PATH];
 static char PM_CACHEDIR[PM_PATH];
@@ -1575,7 +1594,13 @@ static void pm_mod_scan(const PmProject *p, const char *self, int idx)
             snprintf(imps[nimps++], sizeof(imps[0]), "%s", name);
     }
     for (i = 0; i < nimps; i++) {
-        int di = pm_mod_find(imps[i]);
+        int di = -1;
+        if (c6_stdlib_dir() && strncmp(imps[i], "std.", 4) == 0) {
+            if (c6_stdlib_need_add(imps[i]) != 0)
+                PM_STD_ERR = 1;
+            continue;
+        }
+        di = pm_mod_find(imps[i]);
         if (di < 0) {
             if (pm_mod_resolve(p, self, imps[i], path, sizeof(path)) != 0) {
                 fprintf(stderr,
@@ -1672,6 +1697,30 @@ static u64 pm_mod_key(const PmProject *p, int release, int idx)
     for (i = 0; i < m->ndep; i++) {
         h = pm_mod_hash_str(h, "Iface:");
         h = pm_mod_hash_file(h, PM_MODS.m[m->dep[i]].iface);
+    }
+    /* --use-stdlib：ABI 键、order.txt 与所需 std 接口内容都进缓存键。 */
+    if (c6_stdlib_dir()) {
+        char bp[PM_PATH] = {0};
+        int si = 0;
+
+        snprintf(bp, sizeof(bp), "%s/abi.key", c6_stdlib_dir());
+        h = pm_mod_hash_str(h, "StdAbi:");
+        h = pm_mod_hash_file(h, bp);
+        snprintf(bp, sizeof(bp), "%s/order.txt", c6_stdlib_dir());
+        h = pm_mod_hash_str(h, "StdOrder:");
+        h = pm_mod_hash_file(h, bp);
+        for (si = 0; si < c6_stdlib_need_count(); si++) {
+            const char *nm = c6_stdlib_need_at(si);
+            char rel[512] = {0};
+            size_t sk = 0;
+
+            for (sk = 0; nm[sk] && sk + 1 < sizeof(rel); sk++)
+                rel[sk] = nm[sk] == '.' ? '/' : nm[sk];
+            rel[sk] = 0;
+            snprintf(bp, sizeof(bp), "%s/iface/%s.c6i", c6_stdlib_dir(), rel);
+            h = pm_mod_hash_str(h, "StdIface:");
+            h = pm_mod_hash_file(h, bp);
+        }
     }
     /* 运行时内容进键：找不到时 pm_mod_hash_file 记 <c6cache:missing>，
      * 与「找到但内容不同」区分开。 */
@@ -1789,6 +1838,7 @@ static int pm_mod_launch(const PmProject *p, const char *self, int release,
 {
     const char *av[PM_MAX_ARGS] = {(char *)0};
     char ifarg[PM_PATH + 32] = {0};
+    char slarg[PM_PATH + 32] = {0};
     char stage[PM_PATH] = {0};
     char srcdir[PM_PATH] = {0};
     char *slash = (char *)0;
@@ -1810,6 +1860,10 @@ static int pm_mod_launch(const PmProject *p, const char *self, int release,
     av[n++] = (char *)"-c";
     av[n++] = ifarg;
     av[n++] = (char *)"--use-iface";
+    if (c6_stdlib_dir()) {
+        snprintf(slarg, sizeof(slarg), "--use-stdlib=%s", c6_stdlib_dir());
+        av[n++] = slarg;
+    }
     av[n++] = (char *)"-I";
     av[n++] = PM_IFACEDIR;
     if (n + 2 < PM_MAX_ARGS) {
@@ -1971,6 +2025,8 @@ static int pm_mod_link_fresh(const PmProject *p, const int *order, int n)
     struct stat so = {0};
     struct stat ss = {0};
     int i = 0;
+    if (c6_stdlib_dir())
+        return 0;
     if (PM_MODS.compiled != 0)
         return 0;
     if (PM_MODS.cached > 0)
@@ -2047,6 +2103,7 @@ static int pm_mod_rt_obj(const PmProject *p, const char *self,
 {
     char src[PM_PATH] = {0};
     char tmp[PM_PATH] = {0};
+    char slarg[PM_PATH + 32] = {0};
     char buf[PM_FILE_CAP] = {0};
     char *av[8] = {(char *)0};
     FILE *fp = NULL;
@@ -2069,9 +2126,18 @@ static int pm_mod_rt_obj(const PmProject *p, const char *self,
     fclose(fp);
     av[0] = (char *)self;
     av[1] = (char *)"-c";
-    av[2] = tmp;
-    av[3] = (char *)"-o";
-    av[4] = out;
+    if (c6_stdlib_dir()) {
+        snprintf(slarg, sizeof(slarg), "--use-stdlib=%s", c6_stdlib_dir());
+        av[2] = slarg;
+        av[3] = tmp;
+        av[4] = (char *)"-o";
+        av[5] = out;
+        av[6] = (char *)0;
+    } else {
+        av[2] = tmp;
+        av[3] = (char *)"-o";
+        av[4] = out;
+    }
     rc = pm_spawn(av);
     unlink(tmp);
     if (rc != 0)
@@ -2084,6 +2150,7 @@ static int pm_mod_link(const PmProject *p, const char *self, int release,
 {
     const char *av[PM_MAX_ARGS] = {(char *)0};
     char rt[PM_PATH] = {0};
+    char slarg[PM_PATH + 32] = {0};
     int x = 0, i = 0, rc = 0;
     if (!force && pm_mod_link_fresh(p, order, n)) {
         printf("c6c: build --modules: %s 已是最新，跳过链接\n", p->out);
@@ -2094,6 +2161,10 @@ static int pm_mod_link(const PmProject *p, const char *self, int release,
         return 2;
     }
     av[x++] = (char *)self;
+    if (c6_stdlib_dir()) {
+        snprintf(slarg, sizeof(slarg), "--use-stdlib=%s", c6_stdlib_dir());
+        av[x++] = slarg;
+    }
     av[x++] = (char *)"-o";
     av[x++] = p->out[0] ? p->out : "build/a.out";
     for (i = 0; i < p->ninc && x + 2 < PM_MAX_ARGS; i++) {
@@ -2110,8 +2181,23 @@ static int pm_mod_link(const PmProject *p, const char *self, int release,
     av[x++] = rt;
     for (i = 0; i < n && x + 1 < PM_MAX_ARGS; i++)
         av[x++] = PM_MODS.m[order[i]].obj;
+    if (c6_stdlib_dir()) {
+        char outdir[PM_PATH] = {0};
+        int exn = 0;
+
+        snprintf(outdir, sizeof(outdir), "%s/_c6std", PM_OBJDIR);
+        if (c6_stdlib_extract_needed(outdir) != 0) {
+            fprintf(stderr, "c6c: build --modules: 抽取 std 成员失败\n");
+            return 2;
+        }
+        exn = c6_stdlib_ex_count();
+        for (i = 0; i < exn && x + 1 < PM_MAX_ARGS; i++)
+            av[x++] = (char *)c6_stdlib_ex_at(i);
+    }
     av[x] = (char *)0;
     rc = pm_spawn((char **)av);
+    if (c6_stdlib_dir())
+        c6_stdlib_ex_cleanup();
     if (rc != 0)
         fprintf(stderr, "c6c: build --modules: 链接 %s 失败（退出 %d）\n",
                 p->out, rc);
@@ -2136,6 +2222,8 @@ static int pm_build_modules(PmProject *p, const char *self, int force,
     if (jobs > PM_MOD_JOBS_MAX)
         jobs = PM_MOD_JOBS_MAX;
     memset(&PM_MODS, 0, sizeof(PM_MODS));
+    PM_STD_ERR = 0;
+    c6_stdlib_need_reset();
     snprintf(out, sizeof(out), "%s", p->out[0] ? p->out : "build/a.out");
     slash = strrchr(out, '/');
     if (slash) {
@@ -2162,6 +2250,10 @@ static int pm_build_modules(PmProject *p, const char *self, int force,
     }
     for (i = 0; i < PM_MODS.n; i++)
         pm_mod_scan(p, self, i);
+    if (PM_STD_ERR) {
+        fprintf(stderr, "c6c: build --modules: std 模块接口闭包解析失败\n");
+        return 2;
+    }
     n = pm_mod_topo(order, PM_MOD_MAX);
     if (n < 0)
         return 2;
@@ -3221,6 +3313,7 @@ int pm_dispatch(int argc, char **argv)
     int force = 0, dry = 0, tag = 0, locked = 0, from_set = 0, i = 0;
     int passthrough = 0;
     int modules = 0, single = 0, jobs = 0, jobs_set = 0;
+    const char *use_stdlib_arg = (const char *)0;
     int rc = 0;
     if (getcwd(startcwd, sizeof(startcwd)) == 0)
         startcwd[0] = 0;
@@ -3239,6 +3332,15 @@ int pm_dispatch(int argc, char **argv)
             modules = 1;
         else if (strcmp(a, "--single") == 0)
             single = 1;
+        else if (strncmp(a, "--use-stdlib=", 13) == 0)
+            use_stdlib_arg = a + 13;
+        else if (strcmp(a, "--use-stdlib") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "c6c: %s: --use-stdlib 需要目录\n", cmd);
+                return 2;
+            }
+            use_stdlib_arg = argv[++i];
+        }
         else if (strcmp(a, "-j") == 0 || strncmp(a, "-j", 2) == 0
                  || strncmp(a, "--jobs=", 7) == 0) {
             /* -j 8 / -j8 / --jobs=8 都收；验证脚本用 -j8 这种紧凑写法 */
@@ -3383,6 +3485,18 @@ int pm_dispatch(int argc, char **argv)
         return rc;
     }
     if (strcmp(cmd, "build") == 0) {
+        const char *sl = use_stdlib_arg;
+        const char *envsl = getenv("C6_STDLIB");
+
+        if ((!sl || !sl[0]) && envsl && envsl[0])
+            sl = envsl;
+        if (sl && sl[0]) {
+            c6_stdlib_set_dir(sl);
+            if (c6_stdlib_abi_check(self, "native") != 0)
+                return 2;
+        } else {
+            c6_stdlib_set_dir(NULL);
+        }
         if (pm_proj_lock(manifest) != 0)
             return 2;
         if (pm_load(&p, manifest) != 0) { pm_proj_unlock(); return 2; }

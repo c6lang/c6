@@ -16,7 +16,7 @@ c6c scan              # 只扫描仓库：推断 name/version/kind、源文件�
 c6c init [--force] [--from=cmake|cargo|make|auto]
                       # 扫描仓库写 c6c.yaml，可从既有 CMake/Cargo 工程迁移元数据
 c6c build [--force] [--locked] [--release] [-j N|--jobs=N]
-          [--modules|--single]
+          [--use-stdlib=DIR] [--modules|--single]
                       # 默认按模块 DAG 并行编译 + 内容寻址缓存（-j 1..16，默认 CPU 核数）；
                       # firmware / merge_c6 仍走单 TU（mtime + 指纹）旧语义；--single 强制单 TU，
                       # --modules 是默认路径的兼容写法；两者同时出现时以 --single 为准
@@ -41,7 +41,12 @@ c6c help                # 子命令帮助（编译器选项看 `c6c -h` / `--hel
 `--` 之后的内容一律原样透传。通用开关还有 `--profile=release` /
 `--profile=dev`（`--release` 的别名与反向选择）、`--manifest-path=<清单路径>`
 （任意子命令，`env` 也认）、`--destdir=` / `--prefix=`（`install` / `env`）；
-`-j` / `--jobs` 只用于 `build`。实现见 `src/pm.c6:3185-3277`。
+`-j` / `--jobs` 只用于 `build`。`build --use-stdlib=DIR`（或环境 `C6_STDLIB`）启用预编译
+标准库：先校验 `DIR/abi.key`（后端/编译器不匹配 rc2），`import std.*` 只从
+`DIR/iface/std/...c6i` 解析；模块编译与最终链接都把 `--use-stdlib=DIR` 透传给子 c6c，
+最终链接按未定义符号从 `DIR/libc6std.a` 抽取所需 std 成员并放在 runtime 与用户对象之后
+（`order.txt` 序）。`abi.key`、`order.txt` 与所需 `.c6i` 内容进模块构建缓存键。实现见
+`src/pm.c6:3185-3277` 及 `src/stdlib.c6`。
 
 ## 扫描与推断
 

@@ -354,6 +354,21 @@ c6c_target(importcheck ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
   COMMAND ./tests/import-module.sh
   COMMENT "c6c: importcheck（import 声明-only / 每模块一次 / 带前缀导出 / --use-iface / C99 逐文件声明 / RSS 回归）")
 
+# 预编译标准库（libc6std.a / iface / abi.key）端到端回归：
+#   * --emit-stdlib 产出 abi.key/order.txt/iface/libc6std.a，ar 成员顺序同
+#     order.txt，nm -s 索引与模块前缀定义符号齐全；.c6i 保留泛型模板体、
+#     剥离普通体/test/static/初始化器；
+#   * 隐藏伪 std 源码根后，native 直出/-run/-c 链接/c6c build/泛型实例化全
+#     只靠 libdir；ABI 坏哈希/缺键/跨后端被拒 rc2；未引用 std 模块不进二进制；
+#   * public C99 --emit-c --split-c --use-stdlib=<c99lib> 只发 app 分片与共享
+#     头（无 std 分片），严格 cc 编译 app 分片并与 C99 std 对象链接运行正确；
+#     --single-c 可从 iface 解析泛型模板体。
+# 脚本自包含 mktemp，不写 c6c/build/；进 fast / check-all-c6c，CTest 名
+# c6c-stdlibcheck(label c6c)。
+c6c_target(stdlibcheck ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
+  COMMAND ./tests/stdlib-archive.sh
+  COMMENT "c6c: stdlibcheck（预编译标准库：emit/iface/ABI/按需链接/C99 跳过 std 分片）")
+
 # tests/ 全语料 C99 单文件门禁：tests/*.c6 51、c6ext 3、exit 4、abi 7、c99 6
 # （c99 组含 generic 的 native rc/stdout 逐字节对照）、errors 正常 40 + EXPECT-C99
 # 3 片段 + 普通 EXPECT 未覆写 316 行/315 片段（321 行/40 文件 = 覆写 4 行/3 片段
@@ -386,6 +401,13 @@ c6c_target(c6c99selfhost ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
 c6c_target(c99perf ENV C6C=${C6C_BIN}
   COMMAND ./tests/c99-perf.sh
   COMMENT "c6c: c99perf（public C99 后端性能门禁：可读性/体积/运行比/发射+编译耗时）")
+
+# 可选（不进 ALL / fast）：用刚编好的 c6c 从仓库真实 std/ 树生成共享预编译库
+# <build>/libc6std（abi.key / order.txt / iface / libc6std.a）。
+c6c_target(c6c-stdlib ENV C6C=${C6C_BIN}
+  COMMAND "${C6C_BIN}" "--emit-stdlib=${C6C_BUILD}/libc6std"
+          "--stdlib-src=${C6C_ROOT}" "--jobs=${C6C_JOBS}"
+  COMMENT "c6c: c6c-stdlib（从仓库 std/ 树生成 ${C6C_BUILD}/libc6std/libc6std.a）")
 
 # --- 2.8 c6c 编出上游 tcc（G2c），再让那个 tcc 跑 tests2 ---
 # 这一步编的是 tcc 的**源码**（语料），它要用三个**生成**物：
