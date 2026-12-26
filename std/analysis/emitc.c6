@@ -344,6 +344,7 @@ struct EmitOpts {
     Str test_filter;      /* -test-filter：只跑描述含此子串的 test 块 */
     AstProgram *peers;    /* 逐文件模式：本次一起链接的全部 unit（跨 TU 原型表用） */
     int split_c;          /* 1=--split-c：按源文件归属拆共享头 + 多分片（要求单 unit 程序） */
+    Str std_iface_prefix; /* --use-stdlib：<dir>/iface/ 前缀；其下 .c6i unit 只出声明 */
 };
 
 /* 清理项种类。defer/errdefer 带 body；cleanup(fn) 的对象声明不带 body，
@@ -9191,7 +9192,7 @@ static int em_sym_external(AstDecl *d)
         return 1;
     if (!d || d->name.s.len <= 0 || !d->name.s.data)
         return 0;
-    if (d->flags & AST_DF_STATIC)
+    if ((d->flags & AST_DF_STATIC) && !(d->flags & AST_DF_EXTERN))
         return 0;
     if (d->name.s.data[0] == '_' && d->name.s.len > 1 && d->name.s.data[1] == '_')
         return 0;
@@ -25417,9 +25418,27 @@ static int em_split_var_skipped(EmitC *self, AstDecl *d)
     return 0;
 }
 
+/* --use-stdlib 载入的 std 接口 unit：只提供声明/类型/模板体，不产生普通函数
+ * 定义或 split-c 分片。空前缀（默认）恒为 0，旧行为逐字节不变。 */
+static int em_unit_is_std_iface(EmitC *self, AstUnit *u)
+{
+    Str p = em_empty();
+
+    if (!self || !u)
+        return 0;
+    p = self->opts.std_iface_prefix;
+    if (p.s.len <= 0 || !p.s.data)
+        return 0;
+    if (u->path.s.len < p.s.len || !u->path.s.data)
+        return 0;
+    return memcmp(u->path.s.data, p.s.data, (size_t)p.s.len) == 0;
+}
+
 static int em_split_body_decl(EmitC *self, AstUnit *u, AstDecl *d)
 {
     if (!d)
+        return 0;
+    if (em_unit_is_std_iface(self, u))
         return 0;
     if (d->kind == AD_MODULE || d->kind == AD_IMPORT || d->kind == AD_EMPTY
         || d->kind == AD_TYPEDEF || d->kind == AD_STRUCT
@@ -25485,6 +25504,8 @@ static void em_unit_body(EmitC *self, AstUnit *u, AstProgram *p, int banner)
     had = em_unit_header(self, u);
     { int em_bi = 0;
     for (d = u->decls; d; d = d->next, em_bi++) {
+        if (em_unit_is_std_iface(self, u))
+            continue;
         if (d->kind == AD_MODULE || d->kind == AD_IMPORT || d->kind == AD_EMPTY)
             continue;
         if (d->kind == AD_TYPEDEF || d->kind == AD_STRUCT

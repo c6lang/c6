@@ -77,6 +77,9 @@ typedef int64_t i64;
 #include "ldscript.c6"
 #include "arlib.c6"
 #include "pm.c6"
+/* stdlib.c6：--emit-stdlib / --use-stdlib 的归档、ABI、按需抽取与驱动；
+ * 要复用 pm.c6 的 spawn/mkdir/read 助手，所以排在 pm.c6 之后、main.c6 之前。 */
+#include "stdlib.c6"
 /* 五条 std 桥都是 public AST 后端与真 --dump-ast/--check 的永久宿主 C 组成。
  * stdlex 必须先于 main 和其余 std 桥，提供词法器与 LxSlice/LxStr。 */
 #include "stdlex.c6"

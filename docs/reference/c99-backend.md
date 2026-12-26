@@ -191,6 +191,27 @@ test 的合法程序照常分片；要跑 test 用 `-test --single-c`（CLI 已�
 单文件 `--single-c` 仍只作对照/其它
 门禁，最终自举门禁走多文件 + 并行编译。
 
+### 预编译 std 库（`--use-stdlib=<libdir>`）
+
+C99 后端也认 `--use-stdlib=<libdir>`（或 `C6_STDLIB`）：先按当前 `--emit-c` 路径校验
+`<libdir>/abi.key` 的 `c99` 键（与 native 键不同；不匹配/缺失 rc2 且不落产物），然后
+`import std.*` 只读 `<libdir>/iface/std/.../*.c6i`、绝不读 std `.c` 源码。发射时
+std iface unit 只贡献声明/类型/模板体，**不产生 std 分片**；`--emit-c --split-c` 的
+输出目录只有 app 共享头 + app 分片（+ 按需的 `c6rt.c`），共享头带上（含嵌套 iface
+import 的）std 原型/extern/typedef。头里保留泛型函数模板体与泛型结构体体，
+`--emit-c --single-c` 可从 iface 实例化泛型模板；`--split-c` 含泛型实例时仍按既有
+限制显式报错。std 模块的 C 对象由调用方预先 `c6c --emit-c` 编成 `.o`，与 app 分片
+一起交给宿主 cc 严格编译/链接：
+
+```sh
+# libdir 可由 native 库的 iface/order + c99 abi.key 组成
+c6c --print-stdlib-abi-key=c99 > /tmp/c6std-c99/abi.key
+mkdir -p /tmp/appout
+c6c --emit-c --split-c --use-stdlib=/tmp/c6std-c99 -o /tmp/appout app.c6
+cc -std=c99 -pedantic -Wall -Wextra -Werror -pthread -c -I /tmp/appout /tmp/appout/app_*.c
+# 再与预编好的 std C99 对象链接运行
+```
+
 **逐文件（默认 `--emit-c`，多 TU 交付）也不发 test、不合成 runner**：本产物只是
 同一条链接里的一片，每个「自带 test 块且没有 main」的 TU 各合成一份 `int32_t main`
 会在链接期 duplicate symbol（`em_test_wanted` 的 `peers && !single_file` 口径）。

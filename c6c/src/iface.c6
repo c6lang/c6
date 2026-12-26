@@ -29,6 +29,12 @@ int C6_IFACE_MODULE_OBJ = 0;
 const char *C6_IFACE_EMIT_PATH = NULL;
 const char *C6_IFACE_DIR = NULL;
 
+/* stdlib.c6（排在 pm.c6 之后）提供：消费模式激活判断与 std.* 接口直读。
+ * iface.c6 排在 stdlib.c6 前面，先给原型。 */
+static int c6_stdlib_consumer_active(void);
+static SrcFile *c6_stdlib_iface_file(const char *rel, int *dir_index,
+                                     const char **src_path_out);
+
 typedef struct IfaceBuf {
     char *buf;
     size_t cap;
@@ -235,6 +241,10 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
     int decl_saw_at = 0;    /* 本声明顶层见过 '@'（模板聚合体，不是函数体） */
     int decl_is_iface = 0;  /* 本声明是 interface 定义 */
     int decl_iface_closed = 0; /* interface 体已结束，下一条 token 是新声明 */
+    int decl_is_tmpl = 0;   /* 本声明以顶层 `|...|` 泛型模板开头 */
+    int par_depth = 0;      /* 顶层圆括号嵌套深度（区分函数参数表与 @(T)） */
+    int decl_outer_paren_at = 0; /* 最外层 '(' 紧跟 '@'（模板聚合体的 @(...)） */
+    int decl_tmpl_body = 0; /* 正在原样保留泛型函数模板的体 */
 
     if (!f)
         return -1;
@@ -266,6 +276,10 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
                 decl_saw_at = 0;
                 decl_is_iface = 0;
                 decl_iface_closed = 0;
+                decl_is_tmpl = 0;
+                par_depth = 0;
+                decl_outer_paren_at = 0;
+                decl_tmpl_body = 0;
                 at_decl_start = 1;
                 have_prev = 0;
             } else {
@@ -278,6 +292,10 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
                 decl_saw_at = 0;
                 decl_is_iface = 0;
                 decl_iface_closed = 0;
+                decl_is_tmpl = 0;
+                par_depth = 0;
+                decl_outer_paren_at = 0;
+                decl_tmpl_body = 0;
                 at_decl_start = 1;
                 have_prev = 0;
                 continue;
@@ -290,6 +308,20 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
             iface_copy(b, d, copied, t.off);
             copied = t.off;
             decl_at = b->n;
+            /* 孤立顶层分号（例如函数定义的 `};` 尾巴）：原样留下，不生成
+             * 空声明，也不让后面的 extern 插进来。 */
+            if (iface_ch(&t, ';')) {
+                iface_copy(b, d, t.off, t.off + t.len);
+                copied = t.off + t.len;
+                at_decl_start = 1;
+                have_prev = 0;
+                continue;
+            }
+            /* 顶层 `|T| ...` 是泛型模板声明：模板体/typedef 都不能补 extern */
+            if (iface_ch(&t, '|')) {
+                decl_is_tmpl = 1;
+                decl_no_extern = 1;
+            }
             /* static 声明整条不导出（接口里不出现 static 定义/原型） */
             if (k == TK_IDENT && tok_eq(&t, "static")) {
                 u32 end = iface_skip_static(&L, d, size, t.off + t.len);
@@ -302,6 +334,10 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
                 decl_saw_at = 0;
                 decl_is_iface = 0;
                 decl_iface_closed = 0;
+                decl_is_tmpl = 0;
+                par_depth = 0;
+                decl_outer_paren_at = 0;
+                decl_tmpl_body = 0;
                 at_decl_start = 1;
                 have_prev = 0;
                 continue;
@@ -326,6 +362,14 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
             decl_saw_agg = 1;
         if (depth == 0 && iface_ch(&t, '@'))
             decl_saw_at = 1;
+        if (!depth && iface_ch(&t, '(')) {
+            if (par_depth == 0)
+                decl_outer_paren_at = (have_prev && iface_ch(&prev, '@'));
+            par_depth++;
+        } else if (!depth && iface_ch(&t, ')')) {
+            if (par_depth > 0)
+                par_depth--;
+        }
         /* 预处理指令整行照抄（#define S(lit) 这类宏消费者还要用）。
          * 反斜杠续行也算同一条指令。 */
         if ((t.flags & TF_BOL) && iface_ch(&t, '#')) {
@@ -359,6 +403,10 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
                 decl_saw_at = 0;
                 decl_is_iface = 0;
                 decl_iface_closed = 0;
+                decl_is_tmpl = 0;
+                par_depth = 0;
+                decl_outer_paren_at = 0;
+                decl_tmpl_body = 0;
                 at_decl_start = 1;
                 have_prev = 0;
             }
@@ -381,6 +429,10 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
                 decl_saw_at = 0;
                 decl_is_iface = 0;
                 decl_iface_closed = 0;
+                decl_is_tmpl = 0;
+                par_depth = 0;
+                decl_outer_paren_at = 0;
+                decl_tmpl_body = 0;
                 at_decl_start = 1;
                 have_prev = 0;
                 continue;
@@ -388,6 +440,20 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
         }
         if (iface_ch(&t, '{')) {
             if (!depth) {
+                int tmpl_fn = decl_is_tmpl && have_prev
+                              && iface_ch(&prev, ')')
+                              && !decl_outer_paren_at;
+
+                if (tmpl_fn) {
+                    /* 泛型函数模板定义：体原样保留，实例化时要展开它。 */
+                    iface_copy(b, d, copied, t.off + t.len);
+                    copied = t.off + t.len;
+                    decl_tmpl_body = 1;
+                    depth = 1;
+                    prev = t;
+                    have_prev = 1;
+                    continue;
+                }
                 if (have_prev && iface_ch(&prev, ')') && !decl_saw_at) {
                     /* 函数定义：留下原型，整个函数体丢掉。 */
                     iface_copy(b, d, copied, t.off);
@@ -402,6 +468,10 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
                     decl_saw_at = 0;
                     decl_is_iface = 0;
                     decl_iface_closed = 0;
+                    decl_is_tmpl = 0;
+                    par_depth = 0;
+                    decl_outer_paren_at = 0;
+                    decl_tmpl_body = 0;
                     at_decl_start = 1;
                     have_prev = 0;
                     prev = t;
@@ -415,6 +485,26 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
                 depth--;
             if (depth == 0 && decl_is_iface)
                 decl_iface_closed = 1;
+            if (depth == 0 && decl_tmpl_body) {
+                /* 模板函数体结束：下一条顶层 token 是全新声明，不能把
+                 * 上一条声明的 extern/模板状态带进后面的全局初始化器。 */
+                iface_copy(b, d, copied, t.off + t.len);
+                copied = t.off + t.len;
+                decl_at = b->n;
+                decl_no_extern = 0;
+                decl_has_extern = 0;
+                decl_saw_agg = 0;
+                decl_saw_at = 0;
+                decl_is_iface = 0;
+                decl_iface_closed = 0;
+                decl_is_tmpl = 0;
+                par_depth = 0;
+                decl_outer_paren_at = 0;
+                decl_tmpl_body = 0;
+                at_decl_start = 1;
+                have_prev = 0;
+                continue;
+            }
         } else if (!depth && iface_ch(&t, '=')) {
             /* 全局量初始化器：去掉初始化器，声明改成 extern，免得消费者
              * 得到一个重复定义的 tentative definition。enum 里的 '=' 在
@@ -439,6 +529,10 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
             decl_saw_at = 0;
             decl_is_iface = 0;
             decl_iface_closed = 0;
+            decl_is_tmpl = 0;
+            par_depth = 0;
+            decl_outer_paren_at = 0;
+            decl_tmpl_body = 0;
             have_prev = 0;
             continue;
         }
@@ -463,6 +557,10 @@ static int iface_build(SrcFile *f, IfaceBuf *b, const char *seed)
             decl_saw_at = 0;
             decl_is_iface = 0;
             decl_iface_closed = 0;
+            decl_is_tmpl = 0;
+            par_depth = 0;
+            decl_outer_paren_at = 0;
+            decl_tmpl_body = 0;
             at_decl_start = 1;
             have_prev = 0;
         }
@@ -590,6 +688,10 @@ static SrcFile *c6_mod_import_file(const char *rel, int *dir_index,
     memcpy(nsrc + rl, ".c6", 4);
     memcpy(nif, rel, rl);
     memcpy(nif + rl, ".c6i", 5);
+    /* --use-stdlib：std.* 一律只从 <libdir>/iface/ 读声明接口，绝不回退
+     * 到 std 的 .c6 源码（消费端可能根本没有 std 源码树）。 */
+    if (c6_stdlib_consumer_active() && rl >= 4 && memcmp(rel, "std/", 4) == 0)
+        return c6_stdlib_iface_file(rel, dir_index, src_path_out);
     if (!C6_IFACE_USE) {
         /* 默认：优先由 .c6 源按需生成接口；没有源才回退磁盘 .c6i。 */
         fs = find_include(nsrc, 1, 0, &di);

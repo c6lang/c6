@@ -115,6 +115,7 @@ typedef struct StdEmOpts {
     int no_bounds;
     int test_mode;
     const char *test_filter;
+    const char *use_stdlib; /* --use-stdlib=<dir>：std.* 只读 <dir>/iface 的 .c6i */
     const char *out;
     const char *incdirs[STD_EM_MAX_INCDIRS];
     int nincdirs;
@@ -145,6 +146,7 @@ static void std_em_usage(FILE *out)
             "  -test-filter[=子串] 只跑描述含该子串的 test 块\n"
             "  --single-c          合并输入与 import 闭包（内部入口默认如此）\n"
             "  --split-c           单输入 + -o 目录：按原始 .c6 源文件拆共享头 + 多 .c\n"
+            "  --use-stdlib=DIR    std.* 模块只从 DIR/iface/std/... 的 .c6i 接口加载\n"
             "  --dump-ast          输出 std AST 的真实 S 表达式，不写 C\n"
             "  --check             std parser 只查错，不写 C\n"
             "  -h, --help          这份说明\n"
@@ -1445,6 +1447,221 @@ static int std_em_imp_mod_rel(const char *name, char *out, int cap)
     return 0;
 }
 
+/* module a.b.c -> 相对接口路径 a/b/c.c6i（--use-stdlib 的 iface/ 布局）。 */
+static int std_em_imp_mod_iface_rel(const char *name, char *out, int cap)
+{
+    int n = name ? (int)strlen(name) : 0;
+    int i = 0;
+    int o = 0;
+
+    if (n <= 0 || n + 5 >= cap)
+        return -1;
+    for (i = 0; i < n; i++)
+        out[o++] = name[i] == '.' ? '/' : name[i];
+    out[o++] = '.';
+    out[o++] = 'c';
+    out[o++] = '6';
+    out[o++] = 'i';
+    out[o] = 0;
+    return 0;
+}
+
+/* 点分模块名合法性：非空、点分段非空、字符只许字母数字下划线。 */
+static int std_em_iface_mod_ok(const char *s, int n)
+{
+    int i = 0;
+    int seg = 0;
+
+    if (n <= 0)
+        return 0;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+
+        if (c == '.') {
+            if (seg == 0)
+                return 0;
+            seg = 0;
+        } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                   || (c >= '0' && c <= '9') || c == '_') {
+            seg = 1;
+        } else {
+            return 0;
+        }
+    }
+    return seg != 0;
+}
+
+/* `@c6import/a/b` 的相对路径段 -> 点分模块名（允许带 .c6/.c6i 后缀）。 */
+static int std_em_iface_rel_to_mod(const char *rel, int rn, char *out, int cap)
+{
+    int i = 0;
+    int o = 0;
+
+    if (rn > 4 && memcmp(rel + rn - 4, ".c6i", 4) == 0)
+        rn -= 4;
+    else if (rn > 3 && memcmp(rel + rn - 3, ".c6", 3) == 0)
+        rn -= 3;
+    if (rn <= 0 || rn >= cap)
+        return 0;
+    for (i = 0; i < rn; i++) {
+        char c = rel[i];
+
+        if (c == '/')
+            out[o++] = '.';
+        else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                 || (c >= '0' && c <= '9') || c == '_' || c == '.')
+            out[o++] = c;
+        else
+            return 0;
+    }
+    out[o] = 0;
+    if (!std_em_iface_mod_ok(out, o))
+        return 0;
+    return o;
+}
+
+/* 把 .c6i 里的内部标记行还原成 stdemitc 认的声明语法：
+ *   #include "@c6import/a/b"    ->  import a.b;
+ *   __c6_module_decl("a.b");    ->  module a.b;
+ * 其余行逐字节保留（guard/注释/普通 include/模板体、CRLF 与行尾空白照抄），
+ * 每条标记仍占一行，诊断行号不漂移。返回 malloc 缓冲；失败给 NULL。 */
+static char *std_em_norm_iface(const char *src, int len, int *out_len)
+{
+    char *out = 0;
+    int o = 0;
+    int i = 0;
+
+    *out_len = 0;
+    if (!src || len < 0)
+        return 0;
+    out = (char *)malloc((size_t)len + 64);
+    if (!out)
+        return 0;
+    while (i < len) {
+        int ls = i;
+        int le = 0;
+        int ce = 0;
+        int q = 0;
+        int next = 0;
+        int done = 0;
+
+        while (i < len && src[i] != '\n')
+            i++;
+        le = i;
+        next = (le < len) ? le + 1 : le;
+        ce = le;
+        while (ce > ls && (src[ce - 1] == '\r' || src[ce - 1] == ' '
+                           || src[ce - 1] == '\t'))
+            ce--;
+        q = ls;
+        while (q < ce && (src[q] == ' ' || src[q] == '\t'))
+            q++;
+        if (q < ce && src[q] == '#') {
+            int p = q + 1;
+            int s = 0;
+            int nlen = 0;
+            char mod[STD_EM_IMP_NAME_CAP] = { 0 };
+
+            while (p < ce && (src[p] == ' ' || src[p] == '\t'))
+                p++;
+            if (p + 7 <= ce && memcmp(src + p, "include", 7) == 0) {
+                p += 7;
+                while (p < ce && (src[p] == ' ' || src[p] == '\t'))
+                    p++;
+                if (p < ce && (src[p] == '"' || src[p] == '<')) {
+                    char close = src[p] == '"' ? '"' : '>';
+
+                    p++;
+                    s = p;
+                    while (p < ce && src[p] != close)
+                        p++;
+                    if (p < ce && p > s) {
+                        nlen = p - s;
+                        p++;
+                        while (p < ce && (src[p] == ' ' || src[p] == '\t'))
+                            p++;
+                        if (p < ce && src[p] == ';') {
+                            p++;
+                            while (p < ce && (src[p] == ' ' || src[p] == '\t'))
+                                p++;
+                        }
+                        if (p == ce && nlen > 10
+                            && memcmp(src + s, "@c6import/", 10) == 0) {
+                            int dl = std_em_iface_rel_to_mod(
+                                src + s + 10, nlen - 10, mod, (int)sizeof mod);
+
+                            if (dl > 0) {
+                                memcpy(out + o, "import ", 7);
+                                o += 7;
+                                memcpy(out + o, mod, (size_t)dl);
+                                o += dl;
+                                out[o++] = ';';
+                                out[o++] = '\n';
+                                done = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!done && q + 16 <= ce
+            && memcmp(src + q, "__c6_module_decl", 16) == 0) {
+            int p = q + 16;
+            int s = 0;
+            int nlen = 0;
+
+            while (p < ce && (src[p] == ' ' || src[p] == '\t'))
+                p++;
+            if (p < ce && src[p] == '(') {
+                p++;
+                while (p < ce && (src[p] == ' ' || src[p] == '\t'))
+                    p++;
+                if (p < ce && src[p] == '"') {
+                    p++;
+                    s = p;
+                    while (p < ce && src[p] != '"')
+                        p++;
+                    if (p < ce && p > s) {
+                        nlen = p - s;
+                        p++;
+                        while (p < ce && (src[p] == ' ' || src[p] == '\t'))
+                            p++;
+                        if (p < ce && src[p] == ')') {
+                            p++;
+                            while (p < ce && (src[p] == ' ' || src[p] == '\t'))
+                                p++;
+                            if (p < ce && src[p] == ';') {
+                                p++;
+                                while (p < ce
+                                       && (src[p] == ' ' || src[p] == '\t'))
+                                    p++;
+                            }
+                            if (p == ce
+                                && std_em_iface_mod_ok(src + s, nlen)) {
+                                memcpy(out + o, "module ", 7);
+                                o += 7;
+                                memcpy(out + o, src + s, (size_t)nlen);
+                                o += nlen;
+                                out[o++] = ';';
+                                out[o++] = '\n';
+                                done = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!done) {
+            memcpy(out + o, src + ls, (size_t)(next - ls));
+            o += next - ls;
+        }
+        i = next;
+    }
+    out[o] = 0;
+    *out_len = o;
+    return out;
+}
+
 static AstUnit *std_em_imp_parse_one(Arena *ca, const StdEmOpts *o,
                                      const char *path, char *src, int len,
                                      int k, int *bad, Str seed_src)
@@ -1490,36 +1707,71 @@ static int std_em_imp_open_raw(const StdEmOpts *o, const char *nm,
     char rel[STD_EM_PATH_CAP] = { 0 };
     char cand[STD_EM_PATH_CAP] = { 0 };
     char dir[STD_EM_PATH_CAP] = { 0 };
+    char stdbase[STD_EM_PATH_CAP] = { 0 };
     char *src = 0;
     int len = 0;
     int i = 0;
     int k = 0;
     long cap_l = 0;
     u8 *ab = 0;
+    int stdmode = 0;
 
     k = std_em_imp_find_name(nm);
     if (k >= 0)
         return k;
-    if (std_em_imp_mod_rel(nm, rel, (int)sizeof rel) != 0) {
-        fprintf(stderr, "c6c: --emit-c-ast: import %s：模块名太长\n", nm);
-        *bad = 1;
-        return -1;
-    }
-    /* 1) -I 目录；2) 引入方所在目录；3) 当前目录 */
-    for (i = 0; i < o->nincdirs + 2 && !src; i++) {
-        if (i < o->nincdirs) {
-            if (std_em_join_path(o->incdirs[i], rel, cand,
-                                 (int)sizeof cand) != 0)
-                continue;
-        } else if (i == o->nincdirs) {
-            if (std_em_dirname_of(from, dir, (int)sizeof dir) <= 0)
-                continue;
-            if (std_em_join_path(dir, rel, cand, (int)sizeof cand) != 0)
-                continue;
-        } else {
-            strcpy(cand, rel);
+    stdmode = (o->use_stdlib && nm && strncmp(nm, "std.", 4) == 0) ? 1 : 0;
+    if (stdmode) {
+        /* --use-stdlib：std.* 只读 <dir>/iface/<rel>.c6i，绝不回退 .c6 源。 */
+        if (std_em_imp_mod_iface_rel(nm, rel, (int)sizeof rel) != 0) {
+            fprintf(stderr, "c6c: --emit-c-ast: import %s：模块名太长\n", nm);
+            *bad = 1;
+            return -1;
+        }
+        if (std_em_join_path(o->use_stdlib, "iface", stdbase,
+                             (int)sizeof stdbase) != 0
+            || std_em_join_path(stdbase, rel, cand, (int)sizeof cand) != 0) {
+            fprintf(stderr, "c6c: --emit-c-ast: import %s：接口路径太长\n", nm);
+            *bad = 1;
+            return -1;
         }
         src = std_em_read(cand, &len);
+        if (src) {
+            int nlen = 0;
+            char *norm = std_em_norm_iface(src, len, &nlen);
+
+            free(src);
+            src = 0;
+            if (!norm) {
+                fprintf(stderr, "c6c: --emit-c-ast: %s: 内存不够（接口归一化）\n",
+                        cand);
+                *bad = 1;
+                return -1;
+            }
+            src = norm;
+            len = nlen;
+        }
+    } else {
+        if (std_em_imp_mod_rel(nm, rel, (int)sizeof rel) != 0) {
+            fprintf(stderr, "c6c: --emit-c-ast: import %s：模块名太长\n", nm);
+            *bad = 1;
+            return -1;
+        }
+        /* 1) -I 目录；2) 引入方所在目录；3) 当前目录 */
+        for (i = 0; i < o->nincdirs + 2 && !src; i++) {
+            if (i < o->nincdirs) {
+                if (std_em_join_path(o->incdirs[i], rel, cand,
+                                     (int)sizeof cand) != 0)
+                    continue;
+            } else if (i == o->nincdirs) {
+                if (std_em_dirname_of(from, dir, (int)sizeof dir) <= 0)
+                    continue;
+                if (std_em_join_path(dir, rel, cand, (int)sizeof cand) != 0)
+                    continue;
+            } else {
+                strcpy(cand, rel);
+            }
+            src = std_em_read(cand, &len);
+        }
     }
     if (!src)
         return -1;                 /* 找不到：留给 AST walk 报原警告/兜底 */
@@ -1632,10 +1884,16 @@ static int std_em_imp_discover(const StdEmOpts *o, const char *nm,
         *bad = 1;
     if (k < 0) {
         if (!ob) {
-            fprintf(stderr,
-                    "c6c: --emit-c-ast: 警告：import %s 找不到源文件（试过 -I 目录、"
-                    "%s 所在目录与当前目录）——按 import 只带声明处理\n",
-                    nm, from);
+            if (o->use_stdlib && nm && strncmp(nm, "std.", 4) == 0)
+                fprintf(stderr,
+                        "c6c: --emit-c-ast: 警告：import %s 找不到预编译接口"
+                        "（在 --use-stdlib=%s/iface 下）——按 import 只带声明处理\n",
+                        nm, o->use_stdlib);
+            else
+                fprintf(stderr,
+                        "c6c: --emit-c-ast: 警告：import %s 找不到源文件（试过 -I 目录、"
+                        "%s 所在目录与当前目录）——按 import 只带声明处理\n",
+                        nm, from);
             k = std_em_imp_note(0, nm, 0, 0);
             if (k < 0) {
                 fprintf(stderr,
@@ -1812,6 +2070,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
 {
     StdEmOpts o = { 0 };
     int i = 0;
+    int single_explicit = 0;
     long total = 0;
     long total_text = 0;
     long cap_l = 0;
@@ -1823,11 +2082,12 @@ static int std_emitc_dump(int argc, char **argv, int at)
     int pre_bad = 0;
     Str cmd_seed = { LXS(0, 0) };
     const char *outpath = "a.c";
+    char stdpref[STD_EM_PATH_CAP] = { 0 };
 
     memset(&o, 0, sizeof o);
     memset(&eo, 0, sizeof eo);
-    /* 内部测试入口恒 single；public --emit-c 默认 per-file。 */
-    o.single_c = strcmp(argv[at], "--emit-c-ast") == 0 ? 1 : 0;
+    /* 内部测试入口默认 single；public --emit-c 默认 per-file（显式 --split-c
+     * 在下一轮把内部入口切到分片路）。 */
     /* 1) 命令行：--emit-c 是模式标记，--single-c 选择合并；其余未知旗子
      *    必须响亮退 2，不能静默吞下。 */
     for (i = at + 1; i < argc; i++) {
@@ -1843,6 +2103,7 @@ static int std_emitc_dump(int argc, char **argv, int at)
             continue;
         if (strcmp(z, "--single-c") == 0) {
             o.single_c = 1;
+            single_explicit = 1;
             continue;
         }
         if (strcmp(z, "--split-c") == 0) {
@@ -1905,6 +2166,25 @@ static int std_emitc_dump(int argc, char **argv, int at)
                 return 2;
             }
             o.out = argv[++i];
+            continue;
+        }
+        if (strncmp(z, "--use-stdlib=", 13) == 0
+            || strcmp(z, "--use-stdlib") == 0) {
+            const char *v = z[12] == '=' ? z + 13 : "";
+
+            if (z[12] != '=') {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "c6c: --emit-c-ast: --use-stdlib 需要一个目录\n");
+                    return 2;
+                }
+                v = argv[++i];
+            }
+            if (!v[0] || !std_em_is_dir(v)) {
+                fprintf(stderr, "c6c: --emit-c-ast: --use-stdlib 需要一个已存在的目录"
+                                "（给了 '%s'）\n", v);
+                return 2;
+            }
+            o.use_stdlib = v;
             continue;
         }
         if (strcmp(z, "-I") == 0) {
@@ -1980,6 +2260,9 @@ static int std_emitc_dump(int argc, char **argv, int at)
         }
         o.files[o.nfiles++] = z;
     }
+    if (strcmp(argv[at], "--emit-c-ast") == 0 && !single_explicit
+        && !o.split_c)
+        o.single_c = 1;
     if (o.nfiles == 0) {
         fprintf(stderr, "c6c: --emit-c-ast: 需要至少一个源文件\n");
         std_em_usage(stderr);
@@ -2297,6 +2580,17 @@ static int std_emitc_dump(int argc, char **argv, int at)
     eo.test_mode = o.test_mode ? 1 : 0;
     if (o.test_filter && o.test_filter[0])
         eo.test_filter.s = LXS(o.test_filter, (int)strlen(o.test_filter));
+    if (o.use_stdlib) {
+        int plen = snprintf(stdpref, sizeof stdpref, "%s%siface/",
+                            o.use_stdlib,
+                            std_em_ends_slash(o.use_stdlib) ? "" : "/");
+
+        if (plen < 0 || plen >= (int)sizeof stdpref) {
+            fprintf(stderr, "c6c: --emit-c-ast: --use-stdlib 目录太长\n");
+            return 2;
+        }
+        eo.std_iface_prefix = std_em_path(stdpref);
+    }
 
     /* 8) 两趟发射（先量长度再重放，长度必须相等），再拼 #include 段写盘 */
     if (o.single_c) {

@@ -56,6 +56,12 @@ typedef struct Opts {
     int pthread;
     /* -emit-errbase[=FILE]：写钉号表就停（是模式，不是开关） */
     const char *emit_errbase;
+    /* --emit-stdlib / --stdlib-src / --use-stdlib / --jobs / -j */
+    const char *emit_stdlib;
+    const char *stdlib_src;
+    const char *use_stdlib;
+    const char *print_stdlib_abi_key;
+    int stdlib_jobs;
     /* -emit-header FILE / -emit-header=FILE：-c 时额外写普通 C 头文件 */
     const char *emit_header;
     int nostdlib;
@@ -222,6 +228,12 @@ static void usage(FILE *fp)
         "  -c                   只编不链：输出可重定位目标文件（ET_REL，.o），\n"
         "                       不带运行时、不查 main；一个输入出一个 .o\n"
         "  --emit-iface=路径    -c 时额外写声明式模块接口 .c6i（无函数体/test 块）\n"
+        "  --emit-stdlib=目录   生成预编译标准库（abi.key / iface / order.txt / libc6std.a）\n"
+        "  --stdlib-src=目录    --emit-stdlib 的 std 源码根（含 std/ 的目录）\n"
+        "  --use-stdlib=目录    消费预编译标准库（import std.* 读 iface，不读 std 源码）\n"
+        "                       也可用环境变量 C6_STDLIB（显式开关优先）\n"
+        "  --print-stdlib-abi-key=<native|c99>\n"
+        "                       打印当前编译器/后端对应的 abi.key 行并退出（rc0）\n"
         "  -emit-header 文件    -c 时把模块导出写成普通 C 头（struct/typedef/\n"
         "                       函数原型；切片/元组自动生成 typedef）\n"
         "  --use-iface          import a.b; 改找 a/b.c6i 而不是 a/b.c6\n"
@@ -339,8 +351,9 @@ static int c6c_compat_precheck(void);
  * 默认是真实逐文件模式（一次调用、跨 TU peers），只有 --single-c 才合并。 */
 static int c6c_emit_ast(const char *out)
 {
-    int cap = 16 + O.nfiles + O.nincs * 2 + O.ndefs * 2 + O.nundefs * 2;
+    int cap = 18 + O.nfiles + O.nincs * 2 + O.ndefs * 2 + O.nundefs * 2;
     char **av = (char **)calloc((size_t)cap, sizeof(*av));
+    static char slflag[1200] = {0};
     int n = 0;
     int i = 0;
     int rc = 0;
@@ -386,6 +399,10 @@ static int c6c_emit_ast(const char *out)
     }
     if (O.single_c)
         av[n++] = (char *)"--single-c";
+    if (c6_stdlib_consumer_active()) {
+        snprintf(slflag, sizeof(slflag), "--use-stdlib=%s", c6_stdlib_dir());
+        av[n++] = slflag;
+    }
     if (O.split_c)
         av[n++] = (char *)"--split-c";
     if (out) {
@@ -1225,6 +1242,50 @@ for (i = 1; i < argc; i++) {
             }
             i++;
             O.emit_header = argv[i];
+        } else if (strncmp(a, "--emit-stdlib=", 14) == 0) {
+            if (!a[14]) { diag_error_plain("--emit-stdlib= 后面要跟目录"); return -1; }
+            O.emit_stdlib = a + 14;
+        } else if (strcmp(a, "--emit-stdlib") == 0) {
+            if (i + 1 >= argc) { diag_error_plain("--emit-stdlib 后面要跟目录"); return -1; }
+            O.emit_stdlib = argv[++i];
+        } else if (strncmp(a, "--stdlib-src=", 13) == 0) {
+            if (!a[13]) { diag_error_plain("--stdlib-src= 后面要跟目录"); return -1; }
+            O.stdlib_src = a + 13;
+        } else if (strcmp(a, "--stdlib-src") == 0) {
+            if (i + 1 >= argc) { diag_error_plain("--stdlib-src 后面要跟目录"); return -1; }
+            O.stdlib_src = argv[++i];
+        } else if (strncmp(a, "--use-stdlib=", 13) == 0) {
+            if (!a[13]) { diag_error_plain("--use-stdlib= 后面要跟目录"); return -1; }
+            O.use_stdlib = a + 13;
+        } else if (strcmp(a, "--use-stdlib") == 0) {
+            if (i + 1 >= argc) { diag_error_plain("--use-stdlib 后面要跟目录"); return -1; }
+            O.use_stdlib = argv[++i];
+        } else if (strncmp(a, "--print-stdlib-abi-key=", 23) == 0) {
+            const char *v = a + 23;
+
+            if (strcmp(v, "native") != 0 && strcmp(v, "c99") != 0) {
+                diag_error_plain("--print-stdlib-abi-key= 后面只认 native 或 c99");
+                return -1;
+            }
+            O.print_stdlib_abi_key = v;
+        } else if (strcmp(a, "--print-stdlib-abi-key") == 0) {
+            const char *v = (i + 1 < argc) ? argv[++i] : "";
+
+            if (strcmp(v, "native") != 0 && strcmp(v, "c99") != 0) {
+                diag_error_plain("--print-stdlib-abi-key 后面只认 native 或 c99");
+                return -1;
+            }
+            O.print_stdlib_abi_key = v;
+        } else if (strcmp(a, "-j") == 0 || strncmp(a, "-j", 2) == 0
+                   || strncmp(a, "--jobs=", 7) == 0) {
+            const char *v = (strncmp(a, "--jobs=", 7) == 0) ? a + 7
+                          : (a[2] ? a + 2 : ((i + 1 < argc) ? argv[++i] : ""));
+            int jv = atoi(v);
+            if (!v[0] || v[0] < '0' || v[0] > '9' || jv < 1 || jv > 256) {
+                diag_error_plain("-j/--jobs 需要 1..256 的整数");
+                return -1;
+            }
+            O.stdlib_jobs = jv;
         } else if (strncmp(a, "--emit-iface=", 13) == 0) {
             /* 声明式模块接口：只和 -c 一起生效（生成时不动默认 import 路径） */
             C6_IFACE_EMIT_PATH = a + 13;
@@ -1765,6 +1826,19 @@ for (i = 1; i < argc; i++) {
          * 自动执行的抑制点在 main() 的 tmp_out：`-test` 只在 native 下走临时
          * ELF。 */
     }
+    /* --use-stdlib（或环境 C6_STDLIB）：--emit-stdlib 模式下不启用消费端 */
+    if (!O.emit_stdlib) {
+        if (!O.use_stdlib || !O.use_stdlib[0]) {
+            const char *envsl = getenv("C6_STDLIB");
+
+            if (envsl && envsl[0])
+                O.use_stdlib = envsl;
+        }
+        if (O.use_stdlib && O.use_stdlib[0])
+            c6_stdlib_set_dir(O.use_stdlib);
+        else
+            c6_stdlib_set_dir(NULL);
+    }
     return 0;
 }
 
@@ -2258,6 +2332,25 @@ int main(int argc, char **argv)
         printf("%s\n", O.pfn);
         return 0;
     }
+    if (O.emit_stdlib) {
+        int erc = c6_stdlib_emit(O.emit_stdlib, argv[0], O.stdlib_src,
+                                 O.stdlib_jobs, (const char *const *)O.incs,
+                                 O.nincs);
+
+        return erc ? 2 : 0;
+    }
+    if (O.print_stdlib_abi_key) {
+        char keyline[512] = {0};
+
+        c6_stdlib_print_abi_line(keyline, sizeof(keyline), argv[0],
+                                 O.print_stdlib_abi_key);
+        printf("%s\n", keyline);
+        return 0;
+    }
+    if (c6_stdlib_consumer_active()) {
+        if (c6_stdlib_abi_check(argv[0], c6_stdlib_backend()) != 0)
+            return 2;
+    }
     if (O.nfiles == 0) {
         usage(stderr);
         return 2;
@@ -2266,6 +2359,50 @@ int main(int argc, char **argv)
      * --check 因此与 native 的 -fsyntax-only 分开，后者仍走 M_CHECK。 */
     if (O.dump_ast || O.std_check)
         return c6c_emit_ast(O.out);
+    /* --use-stdlib 直接源文件出可执行 / -run：按需抽 libc6std.a 成员并链接。
+     * --emit-c / LLVM / wasm / CTU / -S 不走这里（各自后端自己处理）。 */
+    if (c6_stdlib_consumer_active()
+        && (O.mode == M_EXE || O.mode == M_RUN)
+        && !(emit_mode() & (EM_C99 | EM_LLVM | EM_WASM | EM_CTU | EM_ASM))) {
+        int slrc = 0;
+
+        if (O.test) {
+            diag_error_plain("--use-stdlib 暂不支持 -test"
+                             "（先 -c 再链接，或去掉 -test）");
+            return 2;
+        }
+        if (O.partial || O.so_out) {
+            diag_error_plain("--use-stdlib 的源文件直出路径不支持 -r/-shared"
+                             "（请先 -c 再链接）");
+            return 2;
+        }
+        if (O.mode == M_RUN) {
+            if (run_make_tmp() < 0)
+                return 2;
+            slrc = c6_stdlib_drive(argv[0], RUN_PATH,
+                                   (const char *const *)O.files, O.nfiles,
+                                   (const char *const *)O.incs, O.nincs,
+                                   (const char *const *)O.defs, O.ndefs,
+                                   (const char *const *)O.undefs, O.nundefs,
+                                   O.stdlib_jobs, O.debug, O.bcheck,
+                                   O.olevel, O.nostdinc);
+            if (slrc == 0)
+                slrc = run_elf(argv + O.run_argi);
+            unlink(RUN_PATH);
+            return slrc;
+        } else {
+            const char *slout = O.out ? O.out : "a.out";
+
+            slrc = c6_stdlib_drive(argv[0], slout,
+                                   (const char *const *)O.files, O.nfiles,
+                                   (const char *const *)O.incs, O.nincs,
+                                   (const char *const *)O.defs, O.ndefs,
+                                   (const char *const *)O.undefs, O.nundefs,
+                                   O.stdlib_jobs, O.debug, O.bcheck,
+                                   O.olevel, O.nostdinc);
+            return slrc;
+        }
+    }
 
     switch (O.mode) {
     case M_LINK: {
@@ -2273,6 +2410,9 @@ int main(int argc, char **argv)
          * 退出码 0 = 成功，2 = 链接失败（ld.c6 里已经把原因写到 stderr 了）。
          * `-shared` 时改成 ET_DYN 共享库。 */
         const char *files[MAX_SRC + 1] = {0};
+        const char *slfiles[MAX_SRC + 1] = {0};
+        char sltmp[SL_MAX_PATH] = {0};
+        char slrt[SL_MAX_PATH] = {0};
         char rtpath[768] = {0};
         char tmpl[] = "/tmp/c6c-rt-XXXXXX";
         int n = 0, i = 0, fd = -1, pid = 0, st = 0, rc = 0;
@@ -2323,6 +2463,80 @@ int main(int argc, char **argv)
                 return 2;
             }
         }
+        /* --use-stdlib 的 M_LINK：按未定义符号固定点从 libc6std.a 选成员；
+         * 需要时把 runtime 编出来放最前，顺序固定为 runtime → 输入对象 →
+         * std 成员（order.txt 顺序）。 */
+        if (c6_stdlib_consumer_active() && !O.partial) {
+            int rti = -1, ni = 0, j = 0, k = 0;
+            const char *rtp = NULL;
+
+            for (i = 0; i < n; i++) {
+                const char *b = strrchr(files[i], '/');
+
+                b = b ? b + 1 : files[i];
+                if (strcmp(b, "_c6rt.o") == 0) {
+                    rti = i;
+                    break;
+                }
+            }
+            if (rti < 0 && !O.nostdlib && !O.so_out) {
+                char slarg[SL_MAX_PATH + 32] = {0};
+
+                snprintf(slarg, sizeof(slarg), "--use-stdlib=%s",
+                         c6_stdlib_dir());
+                if (sl_make_tmpdir(sltmp, sizeof(sltmp)) != 0) {
+                    arlib_cleanup();
+                    return 2;
+                }
+                if (sl_build_rt_obj(C6C_ARGV0 ? C6C_ARGV0 : argv[0],
+                                    sltmp, slarg, slrt, sizeof(slrt)) != 0) {
+                    sl_rm_rf(sltmp);
+                    arlib_cleanup();
+                    return 2;
+                }
+                rtp = slrt;
+            } else if (rti >= 0) {
+                rtp = files[rti];
+            }
+            if (rtp && ni < MAX_SRC)
+                slfiles[ni++] = rtp;
+            for (i = 0; i < n; i++) {
+                if (i == rti)
+                    continue;
+                if (ni >= MAX_SRC) {
+                    fprintf(stderr, "c6c: 链接输入太多（上限 %d）\n", MAX_SRC);
+                    if (sltmp[0])
+                        sl_rm_rf(sltmp);
+                    arlib_cleanup();
+                    return 2;
+                }
+                slfiles[ni++] = files[i];
+            }
+            if (c6_stdlib_select_link(slfiles, ni,
+                                      (const char **)C6C_UNDEF, C6C_NUNDEF,
+                                      NULL) != 0) {
+                c6_stdlib_ex_cleanup();
+                if (sltmp[0])
+                    sl_rm_rf(sltmp);
+                arlib_cleanup();
+                return 2;
+            }
+            j = c6_stdlib_ex_count();
+            for (k = 0; k < j; k++) {
+                if (ni >= MAX_SRC) {
+                    fprintf(stderr, "c6c: 链接输入太多（上限 %d）\n", MAX_SRC);
+                    c6_stdlib_ex_cleanup();
+                    if (sltmp[0])
+                        sl_rm_rf(sltmp);
+                    arlib_cleanup();
+                    return 2;
+                }
+                slfiles[ni++] = c6_stdlib_ex_at(k);
+            }
+            for (i = 0; i < ni; i++)
+                files[i] = slfiles[i];
+            n = ni;
+        }
         /* 模块 .o（--emit-iface 产物）里的 err()/libc 调用留给最终链接的
          * 运行时；看到标记就按 allow-undefined 处理，普通 .o 不受影响。 */
         for (i = 0; i < n; i++) {
@@ -2350,7 +2564,7 @@ int main(int argc, char **argv)
          * -nostdlib（内核链接）或 -shared（动态库）时不加；找不到 rt.c6
          * 就退回原行为，不阻塞纯 .o 链接。 */
         if ((getenv("C6C_LINK_WITH_RT") || O.host_tools) && !O.nostdlib
-            && !O.so_out &&
+            && !O.so_out && !c6_stdlib_consumer_active() &&
             n > 0 && n < MAX_SRC && C6C_ARGV0) {
             /* 源码树、新布局 <prefix>/c6/lib、旧布局 <prefix>/lib/c6 都能用；
              * 顺序与 parse.c6:find_runtime / pm_mod_rt_obj 的候选一致。 */
@@ -2400,6 +2614,9 @@ int main(int argc, char **argv)
         }
         if (O.ld_script_set && C6C_LD_SCRIPT) {
             rc = ld_script_link(files, n, out, C6C_LD_SCRIPT);
+            c6_stdlib_ex_cleanup();
+            if (sltmp[0])
+                sl_rm_rf(sltmp);
             arlib_cleanup();
             return rc;
         }
@@ -2409,6 +2626,9 @@ int main(int argc, char **argv)
             return rc;
         }
         rc = ld_link(files, n, out);
+        c6_stdlib_ex_cleanup();
+        if (sltmp[0])
+            sl_rm_rf(sltmp);
         arlib_cleanup();
         return rc;
     }
