@@ -49,7 +49,7 @@
   "sources": [
     ["src/../../std/analysis/ast.c6", 99552, "548c1133"],
     ["src/../../std/analysis/cfg.c6", 93014, "efcddbde"],
-    ["src/../../std/analysis/emitc.c6", 1004408, "06298971"],
+    ["src/../../std/analysis/emitc.c6", 1079006, "1e848df9"],
     ["src/../../std/analysis/lex.c6", 28479, "e4757fa6"],
     ["src/../../std/analysis/parse.c6", 350629, "c8f07266"],
     ["src/../../std/analysis/pp.c6", 131358, "caa09ded"],
@@ -101,7 +101,7 @@
     ["src/pp.c6", 61047, "fdfff7b3"],
     ["src/src.c6", 24848, "bf06a255"],
     ["src/stdast.c6", 3865, "0c11a1a4"],
-    ["src/stdemitc.c6", 95586, "a1dc622a"],
+    ["src/stdemitc.c6", 95770, "e5b06d7a"],
     ["src/stdlex.c6", 2820, "fd22c76f"],
     ["src/stdparse.c6", 9364, "45314870"],
     ["src/stdpp.c6", 4265, "c1d709ee"],
