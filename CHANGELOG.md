@@ -7,6 +7,40 @@
 
 ## 未发布
 
+### C99 后端 `--split-c` 主路径全绿（2026-12-26）
+
+- **背景**：airouter 改走 `make release-c99`（`--emit-c --split-c` 逐 TU 并行
+  发射 + gcc 编译 + `c6rt.c` 运行时）时，逐文件/split 路径被 6 族源级构造与
+  非共享头错误挡住，只能退回慢且不完整的单 TU 合并路径。
+- **修复提交**：`781ae5f`（修掉逐文件发射被拒的 6 族源级构造）、`4f09671`
+  （`--split-c` 放开 `spawn` 与具名 `interface`）、`5591cb3`（放开 `async`，
+  并修两趟量长与静态 async 链接）、`b2cd294`（压低 `--emit-c` 超线性发射耗时：
+  import 可见度缓存 + 符号表哈希）、`16e89ae`（支持 `case/default` 分支体里的
+  裸 `defer`，自动套块）、`685c074`（共享头按值依赖提前发射 + 前缀/静态名修复）、
+  `0bb1648`（修非共享头残留 10 类错误 A–J）、`efebdec`（修同名 static 变量跨模块
+  去重吞掉定义）、`2c57820`（补 `1ffbdbc`/`781ae5f`/`b2cd294` 回归夹具）。
+- **验证**：airouter `make release-c99` 走 split 主路径 rc=0（125 TU + `rt.o`
+  首位链接，约 14–15 s，产物 3,880,136 B 静态 ELF 无 NEEDED/INTERP）；
+  c6c 侧 `c99-cli` 178/0、`c99-diff` 112/0、`c99-ext` 62/0、`c99-import` 38/0、
+  `c99-c6` 432/0、emitc 模块 46/0。
+- **不动**：native 后端/运行时语义不变；版本号未 bump（仍 0.9.1）。
+
+### C99 发射：调度器 TLS 改 `__thread`；f-string 改构建区回写稳定槽（2026-12-26）
+
+- **提交**：`3c2e77f`（`std/analysis/emitc.c6`）。
+- **调度器 TLS**：C99 后端把调度器线程局部状态由伪 TLS 改成宿主
+  `static __thread`，消除多 worker/多线程下的状态串扰。
+- **f-string 槽**：`f".."` 原先直接写调用方深度槽，C99 下同一深度下一次求值会
+  覆盖上一次结果；改为先写构建区、`c6_fmt_end` 回写调用方稳定槽，与 native
+  语义一致。
+- **锁文件**：`7f4d3ef` 重新生成 `c6c/c6c.lock`（62 条，含 emitc/stdemitc
+  新哈希）。
+- **验证**：c6c C99 回归套件全绿（c99-cli 178/0、c99-diff 112/0、c99-ext 62/0、
+  c99-import 38/0、c99-c6 432/0、emitc module 46/0、fstr 15/0、raun-tests 96/0）；
+  新装机 `~/c6/c6c/build/c6c` 2,225,040 B，md5
+  `5cd740a27f3f20c7e3bf03c7f0bc5b13`。
+
+
 ### `--emit-c` 逐文件（多 TU）模式不再发 test 块 / 合成 runner main（2026-12-24）
 
 - **动机（airouter 归档缺陷⑤）**：上一批引入统一口径 `em_test_wanted` 时把
