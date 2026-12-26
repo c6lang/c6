@@ -20874,6 +20874,10 @@ static void em_rt_fstr_impl(EmitC *self, int inl)
 {
     em_str(self, "struct c6_fmt_slot { char *buf; size_t len; size_t cap; };\n");
     em_str(self, "static __thread struct c6_fmt_slot c6_fmt_slots[16];\n");
+    /* 构建缓冲与已发布槽分开：c6_fmt_begin 不清已发布槽，格式化期间旧槽内容仍可读
+     * （`p = f"a{i}"; q = f"{p}.b"` 这类写法在 C99 上不会读到空串），c6_fmt_end
+     * 才把结果拷回同深度槽（覆盖旧借用，与 native 的复用语义一致）。 */
+    em_str(self, "static __thread struct c6_fmt_slot c6_fmt_build[16];\n");
     em_str(self, "static __thread int c6_fmt_depth;\n");
     em_str(self, "struct c6_fspec { int left, zero, plus, alt, width, prec, has_prec; char conv; };\n");
     em_rt_int(self, inl);
@@ -20890,21 +20894,28 @@ static void em_rt_fstr_impl(EmitC *self, int inl)
     em_rt_int(self, inl);
     em_str(self, "struct c6_fmt_slot *c6_fmt_cur(void)\n{\n");
     em_str(self, "    if (c6_fmt_depth <= 0) c6_fmt_depth = 1;\n");
-    em_str(self, "    return &c6_fmt_slots[c6_fmt_depth - 1];\n}\n");
+    em_str(self, "    return &c6_fmt_build[c6_fmt_depth - 1];\n}\n");
     em_rt_pub(self, inl);
     em_str(self, "void c6_fmt_begin(void)\n{\n");
     em_str(self, "    if (c6_fmt_depth >= 16) abort();\n");
-    em_str(self, "    c6_fmt_slots[c6_fmt_depth].len = 0;\n");
-    em_str(self, "    if (c6_fmt_slots[c6_fmt_depth].buf) c6_fmt_slots[c6_fmt_depth].buf[0] = 0;\n");
+    em_str(self, "    c6_fmt_build[c6_fmt_depth].len = 0;\n");
+    em_str(self, "    if (c6_fmt_build[c6_fmt_depth].buf) c6_fmt_build[c6_fmt_depth].buf[0] = 0;\n");
     em_str(self, "    c6_fmt_depth++;\n}\n");
     em_rt_pub(self, inl);
     em_str(self, "char *c6_fmt_end(void)\n{\n");
-    em_str(self, "    struct c6_fmt_slot *s = 0;\n");
+    em_str(self, "    struct c6_fmt_slot *s = 0;\n    struct c6_fmt_slot *b = 0;\n");
     em_str(self, "    if (c6_fmt_depth <= 0) return (char *)\"\";\n");
-    em_str(self, "    c6_fmt_depth--;\n    s = &c6_fmt_slots[c6_fmt_depth];\n");
-    em_str(self, "    if (!s->buf) {\n        s->cap = 16;\n");
-    em_str(self, "        s->buf = (char *)malloc(s->cap);\n");
-    em_str(self, "        if (!s->buf) abort();\n        s->buf[0] = 0;\n    }\n");
+    em_str(self, "    c6_fmt_depth--;\n");
+    em_str(self, "    s = &c6_fmt_slots[c6_fmt_depth];\n    b = &c6_fmt_build[c6_fmt_depth];\n");
+    em_str(self, "    if (s->cap < b->len + 1) {\n");
+    em_str(self, "        size_t nc = s->cap ? s->cap : 16;\n");
+    em_str(self, "        char *nb = 0;\n");
+    em_str(self, "        while (nc < b->len + 1) nc *= 2;\n");
+    em_str(self, "        nb = (char *)realloc(s->buf, nc);\n");
+    em_str(self, "        if (!nb) abort();\n");
+    em_str(self, "        s->buf = nb;\n        s->cap = nc;\n    }\n");
+    em_str(self, "    if (b->len) memcpy(s->buf, b->buf, b->len);\n");
+    em_str(self, "    s->buf[b->len] = 0;\n    s->len = b->len;\n");
     em_str(self, "    return s->buf;\n}\n");
     em_rt_pub(self, inl);
     em_str(self, "char *c6_fmt_end_dup(void)\n{\n");
@@ -22060,15 +22071,18 @@ static void em_rt_async_impl(EmitC *self, int inl)
     em_str(self, "    int magic;\n    struct C6Co2 *rnext;\n");
     em_str(self, "    struct C6Co2 *child, *parent;\n");
     em_str(self, "};\n");
-    em_str(self, "static struct C6Co2 *c6_co2_run = 0;\n");
-    em_str(self, "static struct C6Co2 *c6_co2_cur = 0;\n");
-    em_str(self, "static long c6_co2_reapneed = 0;\n");
-    em_str(self, "static int c6_co2_epfd = -1;\n");
-    em_str(self, "static int *c6_co2_fds = 0;\nstatic int *c6_co2_evs = 0;\n");
-    em_str(self, "static int c6_co2_nf = 0;\nstatic int c6_co2_cap = 0;\n");
-    em_str(self, "static int *c6_co2_armed = 0;\nstatic int c6_co2_narmed = 0;\nstatic int c6_co2_acap = 0;\n");
-    em_str(self, "static struct pollfd *c6_co2_pf = 0;\nstatic struct C6Co2 **c6_co2_pw = 0;\n");
-    em_str(self, "static int c6_co2_pcap = 0;\n");
+    /* 每线程一份（与 native 的 C6Co2Tls 对齐）：多 worker 各自跑 __c6_co_run()，
+     * 共享 runlist/epoll 等待集/pollfd 工作区会把别人的任务和事件当自己的恢复
+     * （A 线程 poll 返回下标读到 B 线程写的 revents → 假 POLLIN、乱唤醒）。 */
+    em_str(self, "static __thread struct C6Co2 *c6_co2_run = 0;\n");
+    em_str(self, "static __thread struct C6Co2 *c6_co2_cur = 0;\n");
+    em_str(self, "static __thread long c6_co2_reapneed = 0;\n");
+    em_str(self, "static __thread int c6_co2_epfd = -1;\n");
+    em_str(self, "static __thread int *c6_co2_fds = 0;\nstatic __thread int *c6_co2_evs = 0;\n");
+    em_str(self, "static __thread int c6_co2_nf = 0;\nstatic __thread int c6_co2_cap = 0;\n");
+    em_str(self, "static __thread int *c6_co2_armed = 0;\nstatic __thread int c6_co2_narmed = 0;\nstatic __thread int c6_co2_acap = 0;\n");
+    em_str(self, "static __thread struct pollfd *c6_co2_pf = 0;\nstatic __thread struct C6Co2 **c6_co2_pw = 0;\n");
+    em_str(self, "static __thread int c6_co2_pcap = 0;\n");
     /* internal helper prototypes */
     em_rt_int(self, inl);
     em_str(self, "struct C6Co2 *c6_co2_find(void *task);\n");
