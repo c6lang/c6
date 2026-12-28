@@ -655,12 +655,14 @@ errcheck)
 stdtest)
   mkdir -p "$C6_OUT" # std/os/io.c6 的用例要往 $C6_OUT/ 写临时文件，干净树上得先有目录
   fail=0; for f in $(find std -name '*.c6' | sort); do printf '%-26s ' "$f"; case $f in std/container/sort.c6) deps="std/text/str.c6" ;;
+  std/container/strmap.c6) deps="" ;;
   std/container/vec.c6) deps="std/container/sort.c6 std/text/str.c6" ;;
   std/text/strbuf.c6) deps="std/text/fmt.c6" ;;
   std/os/path.c6) deps="std/text/str.c6" ;;
   std/container/set.c6) deps="std/container/map.c6" ;;
   std/container/bitset.c6) deps="std/core/bits.c6" ;;
   std/data/json.c6) deps="std/core/mem.c6 std/text/str.c6 std/text/num.c6 std/core/err.c6" ;;
+  std/data/jscan.c6) deps="" ;;
   std/data/csv.c6) deps="std/text/str.c6" ;;
   std/data/protobuf.c6) deps="std/text/str.c6" ;;
   std/os/env.c6) deps="std/text/str.c6 std/core/err.c6" ;;

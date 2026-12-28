@@ -1,0 +1,409 @@
+/* std/container/strmap：只读字符串键索引（借用调用方数组，零分配）。
+ *
+ *     import std.container.strmap;
+ *
+ *     char[:] keys[4] = { S("gpt-4o"), S("gpt-4"), S("claude"), S("o3") };
+ *     int slots[8] = { 0 };
+ *     StrMap m = { 0 };
+ *     try m.build(keys, 4, slots, 8);
+ *     m.get(S("gpt-4"));          // 1
+ *     m.get(S("nope"));           // -1
+ *     m.count();                  // 4
+ *
+ * 这是「装载期建一次、之后只读查询」的字符串键表：keys 是调用方给的
+ * `char[:]` 数组（State 装载期一次建好），slots 是调用方给的 int 容量表。
+ * 本结构只记下两个指针和计数——不分配、不释放、不拥有键字节，键的
+ * 生命周期由调用方保证（表建好之后 keys 的 data/len 不能再变）。
+ *
+ * 哈希是 FNV-1a 64（offset 0xcbf29ce484222325、prime 0x100000001b3），
+ * 本地 static 实现：与 `std.encoding.fnv.fnv1a64` 逐字节同值，但本模块只
+ * import `std.core.types` 与 `std.core.err`，避免把 std.text.str 和
+ * `std.encoding.fnv` 的依赖带进装载期索引。槽位布局是开放寻址 + 线性探测，
+ * cap 必须是 2 的幂且 >= 2*nkeys（负载因子 <= 0.5，短键不会扎堆）。
+ *
+ * 为什么不复用 `std.container.map`：Map@(K,V) 按 `sizeof(K)` 字节 memcmp
+ * 比键，而 `char[:]` 是 `{data, len}` 视图——内容相同的两个切片指针不同，
+ * 会被当成两个键；它还带托管数组、必须 new 出来用，不适合装载期零分配
+ * 的只读索引。这里要的是一张扁平、可借用调用方栈/arena 数组的表。
+ *
+ * 约定：
+ *
+ * - `strmap_slots_for(nkeys)`：返回 >= 2*nkeys 的最小 2 的幂（nkeys==0 返回 0；
+ *   上限 1<<23，超了返回 0）；
+ * - `build(keys, nkeys, slots, cap)`：校验 m/keys/slots 非空、nkeys >= 0、
+ *   nkeys <= (1<<23)、cap 合法且是 2 的幂且 >= 2*nkeys（nkeys==0 时 cap 可为 0，
+ *   空表 get 一律 -1）；slots 清零为 -1 后按 FNV-1a 64 开放寻址插入。
+ *   重复 key 整表失败（`err(INVAL, "strmap: duplicate key")`），失败时不留下
+ *   半张表：字段复位为未构建状态（keys/slots/nkeys/cap 归零），但不会动
+ *   调用方的 slots 数组里超过失败点的内容（它已清零为 -1，可重新 build）；
+ * - `get(key)`：命中返回 keys 下标，未命中/未构建/坏切片（len<0 或 len>0 且
+ *   data==0）返回 -1；探测上限 cap 次防死循环（表被外部写坏也不卡死）；
+ * - `count()` 返回 nkeys；`has(key)` 返回 1/0；
+ * - `key_at(i, &out)` 越界返回 0，否则写视图返回 1；
+ * - 不分配、不删除、不扩容、不复制键字节、不排序、不报告重复位置（重复
+ *   必须整表失败）；未知 key 返回 -1 是数据不是异常。
+ */
+#include <string.h>
+
+module std.container.strmap;
+import std.core.types;
+import std.core.err;
+
+/* 上限：与 FNV-1a 哈希表的装载期索引一致，2^23 键 × 2 槽 * int 仍远小于
+ * 地址空间；超了返回 0 由调用方报错，绝不把 int 容量乘溢出成负数。 */
+enum StrMapLimit {
+    STRMAP_MAX_KEYS = 1 << 23,
+};
+
+struct StrMap {
+    char[:] *keys;           /* 调用方数组，不拥有、不复制 */
+    int nkeys;               /* 有效条目数（0 = 空表/未构建） */
+    int *slots;              /* 调用方给的槽位表，-1 = 空槽 */
+    int cap;                 /* 槽位数，2 的幂 */
+};
+
+/* FNV-1a 64：纯算术，无分配；与 std.encoding.fnv.fnv1a64 同参数 */
+static u64 strmap_hash(char[:] s)
+{
+    u64 h = 0xcbf29ce484222325;
+    int i = 0;
+
+    for (i = 0; i < s.len; i++) {
+        h ^= (u64)(unsigned char)s.data[i];
+        h *= 0x100000001b3;
+    }
+    return h;
+}
+
+/* 逐字节比：不 import std.text.str（避免 text/str 的 struct Str 与依赖泄漏） */
+static int strmap_eq(char[:] a, char[:] b)
+{
+    int i = 0;
+
+    if (a.len != b.len)
+        return 0;
+    if (a.len < 0)
+        return 0;
+    if (a.len == 0)
+        return 1;
+    if (!a.data || !b.data)
+        return 0;
+    for (i = 0; i < a.len; i++) {
+        if (a.data[i] != b.data[i])
+            return 0;
+    }
+    return 1;
+}
+
+/* 坏切片：length 为负，或有长度却没有字节 */
+static int strmap_bad(char[:] s)
+{
+    return s.len < 0 || (s.len > 0 && !s.data);
+}
+
+/* >= 2*nkeys 的最小 2 的幂；nkeys==0 返回 0，上限外返回 0 */
+int strmap_slots_for(int nkeys)
+{
+    int cap = 8;
+
+    if (nkeys <= 0)
+        return 0;
+    if (nkeys > (int)STRMAP_MAX_KEYS)
+        return 0;
+    while (cap < nkeys * 2) {
+        if (cap >= (1 << 24))
+            return 0;
+        cap = cap * 2;
+    }
+    return cap;
+}
+
+/* 复位为未构建状态：不碰 slots 里的内容，也不释放任何东西（不是我们分配的） */
+static void strmap_reset(StrMap *m)
+{
+    if (!m)
+        return;
+    m->keys = 0;
+    m->nkeys = 0;
+    m->slots = 0;
+    m->cap = 0;
+}
+
+/* 建表：slots 由调用方提供并被清零为 -1；keys 字节不复制、不拥有。
+ * 重复 key 整表失败，失败后 m 处于未构建状态（get 一律 -1）。 */
+int!error build(StrMap *m, char[:] *keys, int nkeys, int *slots, int cap)
+{
+    int i = 0;
+
+    if (!m)
+        return err(std.core.err.INVAL, "strmap: null");
+    strmap_reset(m);
+    if (nkeys < 0 || (nkeys > 0 && !keys))
+        return err(std.core.err.INVAL, "strmap: keys");
+    if (nkeys > (int)STRMAP_MAX_KEYS)
+        return err(std.core.err.INVAL, "strmap: too many keys");
+    if (nkeys == 0) {
+        /* 空表是合法状态：cap 可为 0；给了 cap 就要合法且 slots 非空 */
+        if (cap < 0 || cap > (1 << 24) || (cap != 0 && (cap & (cap - 1)) != 0))
+            return err(std.core.err.INVAL, "strmap: cap");
+        if (cap > 0 && !slots)
+            return err(std.core.err.INVAL, "strmap: slots");
+        return 0;
+    }
+    if (!slots)
+        return err(std.core.err.INVAL, "strmap: slots");
+    if (cap < 2 || (cap & (cap - 1)) != 0 || cap < nkeys * 2
+        || cap > (1 << 24))
+        return err(std.core.err.INVAL, "strmap: cap");
+    for (i = 0; i < nkeys; i++) {
+        if (strmap_bad(keys[i]))
+            return err(std.core.err.INVAL, "strmap: bad key slice");
+    }
+    for (i = 0; i < cap; i++)
+        slots[i] = -1;      /* -1 = 空槽（下标从 0 起，0 当空会歧义） */
+    m->keys = keys;
+    m->slots = slots;
+    m->cap = cap;
+    m->nkeys = 0;
+    for (i = 0; i < nkeys; i++) {
+        int slot = (int)(strmap_hash(keys[i]) & (u64)(cap - 1));
+
+        while (slots[slot] >= 0) {
+            /* 重复 key 必须报错：调用方装的是配置/名字表，「取第一个」
+             * 会静默掩盖一份错误配置。 */
+            if (strmap_eq(keys[slots[slot]], keys[i])) {
+                strmap_reset(m);
+                return err(std.core.err.INVAL, "strmap: duplicate key");
+            }
+            slot = (slot + 1) & (cap - 1);
+        }
+        slots[slot] = i;
+        m->nkeys++;
+    }
+    return 0;
+}
+
+/* 命中返回 keys 下标，未命中/未构建/坏切片返回 -1；
+ * 探测上限 cap 次，即使表被外部写坏也不会死循环。 */
+int get(StrMap *m, char[:] key)
+{
+    int mask = 0;
+    int slot = 0;
+    int probe = 0;
+    int idx = -1;
+
+    if (!m || !m->slots || m->cap <= 0 || m->nkeys <= 0 || !m->keys)
+        return -1;
+    if (strmap_bad(key))
+        return -1;
+    mask = m->cap - 1;
+    slot = (int)(strmap_hash(key) & (u64)mask);
+    for (probe = 0; probe < m->cap; probe++) {
+        idx = m->slots[slot];
+        if (idx < 0)
+            return -1;
+        if (idx < m->nkeys && strmap_eq(m->keys[idx], key))
+            return idx;
+        slot = (slot + 1) & mask;
+    }
+    return -1;
+}
+
+int count(StrMap *m)
+{
+    return m ? m->nkeys : 0;
+}
+
+int has(StrMap *m, char[:] key)
+{
+    return get(m, key) >= 0 ? 1 : 0;
+}
+
+int key_at(StrMap *m, int i, char[:] *out)
+{
+    if (!m || !m->keys || i < 0 || i >= m->nkeys)
+        return 0;
+    if (out)
+        *out = m->keys[i];
+    return 1;
+}
+
+/* ---- 自测 ---- */
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+test "strmap：基本命中 / 未命中 / 空表 / 单 key" {
+    {
+        StrMap m = { 0, 0, 0, 0 };
+        int slots[1] = { 0 };
+
+        try m.build(0, 0, slots, 0);
+        if (m.count() != 0 || m.cap != 0 || m.slots != 0)
+            return err(1, "空表不该记下任何东西");
+        if (m.get(S("x")) != -1 || m.has(S("x")) != 0)
+            return err(2, "空表查询该 -1");
+        if (get((StrMap *)0, S("x")) != -1)
+            return err(3, "空指针查询该 -1");
+    }
+    {
+        char[:] keys[1] = { S("gpt-4o") };
+        int slots[2] = { 0 };
+        StrMap m = { 0, 0, 0, 0 };
+        char[:] v = { 0, 0 };
+
+        try m.build(keys, 1, slots, 2);
+        if (m.count() != 1 || m.cap < 2 || (m.cap & (m.cap - 1)) != 0)
+            return err(4, "容量必须是 >=2*nkeys 的 2 的幂");
+        if (m.get(S("gpt-4o")) != 0 || m.has(S("gpt-4o")) != 1)
+            return err(5, "单 key 命中");
+        if (m.get(S("gpt-4")) != -1 || m.get(S("gpt-4o ")) != -1
+            || m.get(S("")) != -1)
+            return err(6, "前缀 / 多一字节 / 空 key 都不算命中");
+        if (m.key_at(0, &v) != 1 || v.len != 6)
+            return err(7, "key_at 越界/回视图不对");
+        if (m.key_at(-1, &v) != 0 || m.key_at(1, &v) != 0)
+            return err(8, "key_at 越界该 0");
+    }
+    {
+        char[:] keys[3] = { S("alpha"), S("beta"), S("gamma") };
+        int slots[8] = { 0 };
+        StrMap m = { 0, 0, 0, 0 };
+        char[:] v = { 0, 0 };
+
+        try m.build(keys, 3, slots, 8);
+        if (m.count() != 3)
+            return err(9, "3 个 key 计数不对");
+        if (m.get(S("alpha")) != 0 || m.get(S("beta")) != 1
+            || m.get(S("gamma")) != 2)
+            return err(10, "3 个 key 命中下标不对");
+        if (m.get(S("delta")) != -1 || m.get(S("gam")) != -1)
+            return err(11, "未命中该 -1");
+        if (m.key_at(2, &v) != 1 || v.len != 5)
+            return err(12, "key_at 2 不对");
+    }
+}
+
+test "strmap：1000 个 key 全命中 + 未命中 + 槽位函数" {
+    static char raw[5000];
+    char[:] keys[1000] = { { 0, 0 } };
+    static int slots[2048];
+    StrMap m = { 0, 0, 0, 0 };
+    int i = 0;
+
+    if (strmap_slots_for(0) != 0 || strmap_slots_for(1) != 8
+        || strmap_slots_for(1000) != 2048)
+        return err(1, "slots_for 不对");
+    if (strmap_slots_for((1 << 23) + 1) != 0)
+        return err(2, "超上限该 0");
+    for (i = 0; i < 1000; i++) {
+        raw[i * 5] = 'k';
+        raw[i * 5 + 1] = (char)('0' + i / 100);
+        raw[i * 5 + 2] = (char)('0' + (i / 10) % 10);
+        raw[i * 5 + 3] = (char)('0' + i % 10);
+        raw[i * 5 + 4] = (char)('a' + i % 26);
+        keys[i] = (char[:]){ raw + i * 5, 5 };
+    }
+    try m.build(keys, 1000, slots, 2048);
+    if (m.count() != 1000 || m.cap != 2048)
+        return err(3, "计数/容量不对");
+    for (i = 0; i < 1000; i++) {
+        if (m.get(keys[i]) != i)
+            return err(4, "1000 个 key 有命中下标不对的");
+    }
+    if (m.get(S("k1000a")) != -1 || m.get(S("zzzzz")) != -1)
+        return err(5, "未命中要 -1");
+    {
+        char[:] v = { 0, 0 };
+
+        if (m.key_at(999, &v) != 1 || v.len != 5)
+            return err(6, "最后一个 key 视图不对");
+        if (m.key_at(1000, &v) != 0)
+            return err(7, "key_at 越界该 0");
+    }
+}
+
+test "strmap：重复 key 报错不留半状态 / 非法参数 / 坏切片" {
+    {
+        char[:] keys[3] = { S("alice"), S("bob"), S("alice") };
+        int slots[8] = { 0 };
+        StrMap m = { 0, 0, 0, 0 };
+        int rc = m.build(keys, 3, slots, 8) catch e {
+            if (e.id == INVAL)
+                return 0;
+            return err(1, "重复 key 该报 INVAL");
+        };
+
+        if (rc != 0)
+            return err(2, "重复 key 被静默接受");
+        if (m.keys != 0 || m.slots != 0 || m.nkeys != 0 || m.cap != 0)
+            return err(3, "失败时不能留下半张表");
+        if (m.get(S("alice")) != -1)
+            return err(4, "失败后 get 必须 -1");
+    }
+    {
+        char[:] keys[2] = { S("a"), S("b") };
+        int slots[8] = { 0 };
+        StrMap m = { 0, 0, 0, 0 };
+        int rc = m.build((char[:] *)0, 2, slots, 8) catch e {
+            if (e.id == INVAL)
+                return 0;
+            return err(5, "keys 为空该报 INVAL");
+        };
+
+        if (rc != 0)
+            return err(6, "空 keys 被接受");
+        rc = m.build(keys, -1, slots, 8) catch e {
+            if (e.id == INVAL)
+                return 0;
+            return err(7, "负 nkeys 该报 INVAL");
+        };
+        if (rc != 0)
+            return err(8, "负 nkeys 被接受");
+        rc = m.build(keys, 2, (int *)0, 8) catch e {
+            if (e.id == INVAL)
+                return 0;
+            return err(9, "空 slots 该报 INVAL");
+        };
+        if (rc != 0)
+            return err(10, "空 slots 被接受");
+        rc = m.build(keys, 2, slots, 4) catch e {
+            if (e.id == INVAL)
+                return 0;
+            return err(11, "cap 不足该报 INVAL");
+        };
+        if (rc != 0)
+            return err(12, "cap 不足被接受");
+        rc = m.build(keys, 2, slots, 6) catch e {
+            if (e.id == INVAL)
+                return 0;
+            return err(13, "cap 非 2 的幂该报 INVAL");
+        };
+        if (rc != 0)
+            return err(14, "cap 非 2 的幂被接受");
+        rc = m.build(keys, (1 << 23) + 1, slots, 8) catch e {
+            if (e.id == INVAL)
+                return 0;
+            return err(15, "nkeys 越上限该报 INVAL");
+        };
+        if (rc != 0)
+            return err(16, "nkeys 越上限被接受");
+    }
+    {
+        /* 坏切片：data=0 len>0 不崩，build 拒绝；get 也当作未命中 */
+        char[:] bad[1] = { { 0, 3 } };
+        char[:] keys[1] = { S("ok") };
+        int slots[8] = { 0 };
+        StrMap m = { 0, 0, 0, 0 };
+        int rc = m.build(bad, 1, slots, 8) catch e {
+            if (e.id == INVAL)
+                return 0;
+            return err(17, "坏切片该报 INVAL");
+        };
+
+        if (rc != 0)
+            return err(18, "坏切片被接受");
+        try m.build(keys, 1, slots, 8);
+        if (m.get((char[:]){ 0, 3 }) != -1 || m.get((char[:]){ 0, -1 }) != -1)
+            return err(19, "坏查询切片该 -1");
+    }
+}

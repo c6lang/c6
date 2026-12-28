@@ -25,6 +25,17 @@
  * - 两种表互不混用：标准表下 `-`/`_` 是非法字符，反之亦然；
  * - 纯空输入解出 0 字节。
  *
+ * 严格标准 Base64 判据（`b64_strict_valid` / `b64_strict_decoded_len`）是与
+ * 上面宽容解码**分开**的一层，供证书锚、配置锚等要求规范化编码的场合使用
+ * （JWT/JWKS 走 URL-safe 表，仍用现有的显式表/填充参数接口）：
+ * - 只认标准表 `A-Za-z0-9+/`，不认 URL-safe `-`/`_` 与任何 ASCII 空白；
+ * - 长度必须 `% 4 == 0`，`=` 只允许在末尾出现 0/1/2 个且补齐规则正确；
+ * - 尾字符未用低位必须为 0（canonical，如 `Zg==` 收、`Zh==` 拒）；
+ * - 空输入/长度 <= 0 按非法处理（`b64_strict_valid` 给 0，
+ *   `b64_strict_decoded_len` 给 -1），与 `air.state_b64` 口径一致。
+ * 现有 `b64_decoded_len` / `b64_decode` 的宽容语义（跳空白、不查 canonical
+ * 尾位）保持不变，调用方按场景自行选择。
+ *
  * `*_decode_inplace` 在**同一块缓冲**上解码（输入和输出可以重叠），给
  * 「读进一大块再解」的场合省一次搬运。
  */
@@ -274,6 +285,62 @@ int b64url_decode_inplace(char[:] src, char *dst, int cap)
     return n;
 }
 
+/* ---- 严格标准表 Base64（无空白、无 URL-safe、canonical 尾位） ---- */
+
+/* 内部判据：严格标准表下整串是否合法；只用 b64_val(c, 0)，不跳任何空白。 */
+static int b64_strict_accept(char[:] s)
+{
+    int n = 0;
+    int eq = 0;
+    int i = 0;
+    int v = 0;
+
+    if (!s.data || s.len <= 0 || s.len % 4 != 0)
+        return 0;
+    n = s.len;
+    if (s.data[n - 1] == '=') {
+        eq = 1;
+        if (n >= 2 && s.data[n - 2] == '=')
+            eq = 2;
+    }
+    for (i = 0; i < n - eq; i++)
+        if (b64_val((u8)s.data[i], 0) < 0)
+            return 0;
+    for (i = n - eq; i < n; i++)
+        if (s.data[i] != '=')
+            return 0;
+    if (eq == 1) {
+        v = b64_val((u8)s.data[n - 2], 0);
+        if ((v & 3) != 0)
+            return 0;
+    } else if (eq == 2) {
+        v = b64_val((u8)s.data[n - 3], 0);
+        if ((v & 15) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+/* 严格标准 base64 判定：合法返回 1，否则 0（空输入/长度 <= 0 也是 0）。 */
+int b64_strict_valid(char[:] s)
+{
+    return b64_strict_accept(s);
+}
+
+/* 严格标准 base64 的解出字节数：合法返回 > 0，否则 -1；
+ * 字节数与 b64_decoded_len(s, 0, 1) 对平。 */
+int b64_strict_decoded_len(char[:] s)
+{
+    int n = 0;
+
+    if (!b64_strict_accept(s))
+        return -1;
+    n = b64_decoded_len(s, 0, 1);
+    if (n <= 0)
+        return -1;
+    return n;
+}
+
 /* ---- 便捷：判断是否是合法 Base64（不写任何东西） ---- */
 int b64_valid(char[:] s, int url, int pad)
 {
@@ -485,5 +552,75 @@ test "往返：所有 0..255 的字节" {
             return err(54, "URL 往返长度不一致");
         if (n > 0 && memcmp(raw, back, n) != 0)
             return err(55, "URL 往返内容不一致");
+    }
+}
+
+test "严格标准 base64 正例：向量、空输入约定与长度对平" {
+    char[:] ok[6] = {
+        { (char *)"Zg==", 4 },
+        { (char *)"Zm8=", 4 },
+        { (char *)"Zm9v", 4 },
+        { (char *)"Zm9vYmFy", 8 },
+        { (char *)"QUJD", 4 },
+        { (char *)"+/+/", 4 },
+    };
+    int want[6] = { 1, 2, 3, 6, 3, 3 };
+    int i = 0;
+
+    for (i = 0; i < 6; i++) {
+        int n = b64_strict_decoded_len(ok[i]);
+
+        if (b64_strict_valid(ok[i]) != 1)
+            return err(60, "严格正例被拒");
+        if (n != want[i])
+            return err(61, "严格解码长度不对");
+        if (n != b64_decoded_len(ok[i], 0, 1))
+            return err(62, "严格长度与 b64_decoded_len(s,0,1) 不对平");
+    }
+    /* 非填充整除长度：无 '='、长度 %4==0 */
+    if (b64_strict_valid((char[:]){ (char *)"Zm9vYg==", 8 }) != 1
+        || b64_strict_decoded_len((char[:]){ (char *)"Zm9vYg==", 8 }) != 4)
+        return err(63, "2 字节补的整块正例不对");
+    /* 空输入/非正长度约定：valid 给 0、decoded_len 给 -1 */
+    if (b64_strict_valid((char[:]){ (char *)"", 0 }) != 0)
+        return err(64, "空输入应给 0");
+    if (b64_strict_decoded_len((char[:]){ (char *)"", 0 }) != -1)
+        return err(65, "空输入长度应给 -1");
+    if (b64_strict_valid((char[:]){ (char *)"Zg==", -1 }) != 0
+        || b64_strict_decoded_len((char[:]){ (char *)"Zg==", -1 }) != -1)
+        return err(66, "负长度应拒");
+    if (b64_strict_valid((char[:]){ 0, 4 }) != 0
+        || b64_strict_decoded_len((char[:]){ 0, 4 }) != -1)
+        return err(67, "空指针应拒");
+}
+
+test "严格标准 base64 反例：空白、URL-safe、填充与 canonical 尾位" {
+    char[:] bad[18] = {
+        { (char *)" Zm9v", 5 },      /* 前导空白 */
+        { (char *)"Zm9v ", 5 },      /* 尾随空白 */
+        { (char *)"Zm\r\n9v", 6 },   /* CRLF */
+        { (char *)"Z\tm9v", 5 },     /* 制表符 */
+        { (char *)"Zm-v", 4 },       /* URL-safe '-' */
+        { (char *)"Zm_v", 4 },       /* URL-safe '_' */
+        { (char *)"Zm9", 3 },        /* len % 4 != 0 */
+        { (char *)"Z", 1 },          /* len % 4 == 1 */
+        { (char *)"Zg=Z", 4 },       /* 中间 '=' */
+        { (char *)"=", 1 },          /* 单独 '=' */
+        { (char *)"====", 4 },       /* 全 '=' */
+        { (char *)"Zg===", 5 },      /* 3 个 '=' 且长 5 */
+        { (char *)"A===", 4 },       /* 3 个 '=' 且长 4 */
+        { (char *)"Zh==", 4 },       /* 非 canonical：低 4 位非 0 */
+        { (char *)"Zm9=", 4 },       /* 非 canonical：低 2 位非 0 */
+        { (char *)"Zm9v=", 5 },      /* 整块后带 '=' 且长 5 */
+        { (char *)"Zm9v!", 5 },      /* 非法字符 */
+        { (char *)"AB==", 4 },       /* 非 canonical 2 补 */
+    };
+    int i = 0;
+
+    for (i = 0; i < 18; i++) {
+        if (b64_strict_valid(bad[i]) != 0)
+            return err(70, "严格反例被收下");
+        if (b64_strict_decoded_len(bad[i]) != -1)
+            return err(71, "严格反例长度没给 -1");
     }
 }

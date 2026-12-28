@@ -1,0 +1,753 @@
+/* std/data/jscan：零分配的 JSON 结构快扫层。
+ *
+ *     import std.data.jscan;
+ *
+ *     char[:] body = S("{\"model\":\"gpt-x\",\"stream\":true,\"n\":12}");
+ *     char[:] span = (char[:]){ (char *)0, 0 };
+ *     i64 n = 0;
+ *     char model[64] = { 0 };
+ *     char[:] out = (char[:]){ model, (int)sizeof model };
+ *     if (jscan_span(body, S("model"), &span)) { ... }   // 原文视图，不复制
+ *     if (jscan_str(body, S("model"), out) > 0) { ... }  // 解转义
+ *     if (jscan_int(body, S("n"), &n)) { ... }           // 标量直接取走
+ *
+ * 与 std.data.json 的分工：
+ * - std.data.json 是 **Arena DOM** 解析器（依赖 std.core.mem，会分配节点、键数组
+ *   与解码后的字符串），适合控制面/配置以及要在整棵文档上随机访问、严格校验
+ *   RFC 8259 的场景；
+ * - std.data.jscan 只给 **原文 span 与标量**：请求体里只取 model/stream、MCP
+ *   入参只取整数/字符串、限流与计费只读几个顶层键的热路径用这一层。它不建 DOM、
+ *   不分配、不复制、不拥有任何缓冲——输出都写调用方给的缓冲区，返回的 span 是
+ *   指向输入 `b` 的视图，输入必须比视图活得久。
+ *
+ * 有意不做完整 RFC 8259 校验：
+ * - 字面量（数字/true/false/null/未知 token）只**吃到分隔符**（空白、`,`、`}`、
+ *   `]`）为止，不检查语法；`jscan_valid` 只判「结构上像一个值且后面只有空白」，
+ *   不做前导零/小数/转义合法性校验。
+ * - 对象/数组只跟踪括号深度、引号（跳过转义）以及 `,` 后不能立刻闭合，不校验
+ *   括号类型配对（`{]` 会被当成闭合）、不校验嵌套元素间缺逗号、不限制嵌套深度；
+ *   扫描是迭代的（O(n)），恶意深嵌套不递归、不爆栈。
+ * - 重复键取**第一个**命中的顶层 key（与 std.data.json 的「后者覆盖」不同）；
+ *   key 按**原始字节**精确比较（不做 `\u` 解码、不做大小写折叠），带转义的写法
+ *   （如 `"\u0061"` 对 `a`）匹配不上。
+ * - `jscan_int` 只认 `[+-]?digits`（前导零当十进制数；小数/指数/其余 token 回 0），
+ *   整数越界**钳位**到 I64_MIN/I64_MAX 并返回 1，绝不回绕：2^64+1 必须钳成
+ *   I64_MAX，不能变成 1（先比后乘，杜绝 u64 溢出）。
+ *
+ * 所有函数返回 int：命中/成功 1，未命中/失败 0 或 -1，具体见各函数注释。
+ * 零依赖：只 import std.core.types（不 import std.text.str，避免把 std 的
+ * `struct Str` 带进来；对外一律用 `char[:]` 切片）。
+ */
+module std.data.jscan;
+import std.core.types;
+
+#define JSCAN_I64_MAX 9223372036854775807ll
+#define JSCAN_I64_MIN (-9223372036854775807ll - 1ll)
+
+/* ---- 内部字节/空白助手 ---- */
+
+static int js_ws(char[:] b, int i)
+{
+    while (i >= 0 && i < b.len) {
+        char c = b.data[i];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
+            break;
+        i++;
+    }
+    return i;
+}
+
+/* i 指向开引号，返回闭引号之后的下标；-1 = 没闭合 */
+static int js_send(char[:] b, int i)
+{
+    for (i++; i < b.len; i++) {
+        if (b.data[i] == '\\') {
+            i++;
+            continue;
+        }
+        if (b.data[i] == '"')
+            return i + 1;
+    }
+    return -1;
+}
+
+static int js_eq(char[:] a, const char *lit, int n)
+{
+    int k = 0;
+    if (a.len != n)
+        return 0;
+    if (n > 0 && !a.data)
+        return 0;
+    for (k = 0; k < n; k++)
+        if (a.data[k] != lit[k])
+            return 0;
+    return 1;
+}
+
+/* ---- 结构扫描 ---- */
+
+/* 跳过一个值，返回其后下标；i 先跳过前导空白。坏值/未闭合返回 -1。
+ * 字符串按闭引号跳（内部 `\"` 被转义跳过）；对象/数组按括号深度到配平为止
+ * （不校验括号类型与缺逗号）；其它字面量吃到分隔符，零长 token 判坏。 */
+int jscan_skip(char[:] b, int i)
+{
+    int depth = 0;
+    int m = 0;
+    i = js_ws(b, i);
+    if (i < 0 || i >= b.len || !b.data)
+        return -1;
+    if (b.data[i] == '"')
+        return js_send(b, i);
+    if (b.data[i] == '{' || b.data[i] == '[') {
+        for (; i < b.len; i++) {
+            char c = b.data[i];
+            if (c == '"') {
+                m = js_send(b, i);
+                if (m < 0)
+                    return -1;
+                i = js_ws(b, m);
+                if (i >= b.len || (b.data[i] != ':' && b.data[i] != ','
+                    && b.data[i] != '}' && b.data[i] != ']'))
+                    return -1;
+                i--;
+                continue;
+            }
+            if (c == ',') {
+                m = js_ws(b, i + 1);
+                if (m >= b.len || b.data[m] == '}' || b.data[m] == ']')
+                    return -1;
+            }
+            if (c == '{' || c == '[')
+                depth++;
+            else if ((c == '}' || c == ']') && --depth == 0)
+                return i + 1;
+        }
+        return -1;
+    }
+    for (depth = i; i < b.len; i++) {
+        char c = b.data[i];
+        if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t'
+            || c == '\n' || c == '\r')
+            break;
+    }
+    return i > depth ? i : -1;
+}
+
+/* 整串为一个结构合法值且余料只有空白：1/0（不做字面量细节校验）。 */
+int jscan_valid(char[:] b)
+{
+    int e = jscan_skip(b, 0);
+    return e >= 0 && js_ws(b, e) == b.len;
+}
+
+/* 在对象顶层找 key 的取值区间 [*vs, *ve)；1 = 找到，0 = 没有/不是对象/坏。
+ * key 与原文里引号之间的字节精确比较（不解转义）；只扫顶层，嵌套值由
+ * jscan_skip 整体跳过，因此嵌套同名 key 不会误匹配。 */
+static int js_find(char[:] b, char[:] key, int *vs, int *ve)
+{
+    int i = js_ws(b, 0);
+    int ks = 0;
+    int ke = 0;
+    int e = 0;
+    int hit = 0;
+    int k = 0;
+    if (i >= b.len || b.data[i] != '{')
+        return 0;
+    if (key.len > 0 && !key.data)
+        return 0;
+    i = js_ws(b, i + 1);
+    while (i < b.len && b.data[i] != '}') {
+        ks = i;
+        ke = js_send(b, i);
+        if (ke < 0)
+            return 0;
+        i = js_ws(b, ke);
+        if (i >= b.len || b.data[i] != ':')
+            return 0;
+        i = js_ws(b, i + 1);
+        e = jscan_skip(b, i);
+        if (e < 0)
+            return 0;
+        hit = 1;
+        if (ke - ks - 2 != key.len)
+            hit = 0;
+        for (k = 0; hit && k < key.len; k++)
+            if (b.data[ks + 1 + k] != key.data[k])
+                hit = 0;
+        if (hit) {
+            if (vs)
+                *vs = i;
+            if (ve)
+                *ve = e;
+            return 1;
+        }
+        i = js_ws(b, e);
+        if (i < b.len && b.data[i] == ',')
+            i = js_ws(b, i + 1);
+    }
+    return 0;
+}
+
+/* 对象顶层 key 的原文 span（含原始引号/空白内结构）；命中 1，未命中 0。
+ * out 可为 0；未命中时 *out 置为空 span。key 按字节精确比较。 */
+int jscan_span(char[:] b, char[:] key, char[:] *out)
+{
+    int vs = 0;
+    int ve = 0;
+    if (out)
+        *out = (char[:]){ (char *)0, 0 };
+    if (!js_find(b, key, &vs, &ve))
+        return 0;
+    if (out)
+        *out = (char[:]){ b.data + vs, ve - vs };
+    return 1;
+}
+
+/* ---- 字符串解码 ---- */
+
+static int js_hex4(char[:] b, int i)
+{
+    int v = 0;
+    int k = 0;
+    char c = 0;
+    for (k = 0; k < 4; k++) {
+        c = b.data[i + k];
+        if (c >= '0' && c <= '9')
+            v = v * 16 + (c - '0');
+        else if (c >= 'a' && c <= 'f')
+            v = v * 16 + (c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            v = v * 16 + (c - 'A' + 10);
+        else
+            return -1;
+    }
+    return v;
+}
+
+/* 码点 → UTF-8；dst 为 0 时只算长度。调用方保证 cp 是标量值（非代理）。 */
+static int js_utf8(int cp, char *dst)
+{
+    if (cp < 0x80) {
+        if (dst)
+            dst[0] = (char)(cp & 0x7f);
+        return 1;
+    }
+    if (cp < 0x800) {
+        if (dst) {
+            dst[0] = (char)(0xC0 | (cp >> 6));
+            dst[1] = (char)(0x80 | (cp & 0x3F));
+        }
+        return 2;
+    }
+    if (cp < 0x10000) {
+        if (dst) {
+            dst[0] = (char)(0xE0 | (cp >> 12));
+            dst[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            dst[2] = (char)(0x80 | (cp & 0x3F));
+        }
+        return 3;
+    }
+    if (dst) {
+        dst[0] = (char)(0xF0 | (cp >> 18));
+        dst[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        dst[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        dst[3] = (char)(0x80 | (cp & 0x3F));
+    }
+    return 4;
+}
+
+/* raw.data[i] == 'u'（\u 的 u）：解析 \uXXXX，代理对合并成 1 个码点写 *cp，
+ * 并把 *at 推到最后一个 hex 字符下标；坏 hex / 落单代理 / 配对缺失 → -1。 */
+static int js_uesc(char[:] raw, int i, int *cp, int *at)
+{
+    int hi = 0;
+    int lo = 0;
+    if (i + 4 > raw.len - 2)
+        return -1;
+    hi = js_hex4(raw, i + 1);
+    if (hi < 0)
+        return -1;
+    i += 4;
+    if (hi >= 0xD800 && hi <= 0xDBFF) {
+        if (i + 6 > raw.len - 2)
+            return -1;
+        if (raw.data[i + 1] != '\\' || raw.data[i + 2] != 'u')
+            return -1;
+        lo = js_hex4(raw, i + 3);
+        if (lo < 0xDC00 || lo > 0xDFFF)
+            return -1;
+        hi = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+        i += 6;
+    } else if (hi >= 0xDC00 && hi <= 0xDFFF) {
+        return -1;
+    }
+    *cp = hi;
+    *at = i;
+    return 0;
+}
+
+/* 单趟解码：dst 为 0 时只量长度并返回字节数；dst 非 0 时按 cap 限长写入。
+ * 坏转义 / 落单代理 / 引号不配 → -1。内部使用，调用方负责先量后写。 */
+static int js_decode(char[:] raw, char *dst, int cap)
+{
+    int n = 0;
+    int i = 0;
+    int k = 0;
+    int cp = 0;
+    char c = 0;
+    char e = 0;
+    if (raw.len < 2 || !raw.data)
+        return -1;
+    if (raw.data[0] != '"' || raw.data[raw.len - 1] != '"')
+        return -1;
+    for (i = 1; i < raw.len - 1; i++) {
+        c = raw.data[i];
+        if (c != '\\') {
+            if (dst) {
+                if (n >= cap)
+                    return -1;
+                dst[n] = c;
+            }
+            n++;
+            continue;
+        }
+        i++;
+        if (i >= raw.len - 1)
+            return -1;
+        c = raw.data[i];
+        switch (c) {
+        case '"': e = '"'; break;
+        case '\\': e = '\\'; break;
+        case '/': e = '/'; break;
+        case 'b': e = '\b'; break;
+        case 'f': e = '\f'; break;
+        case 'n': e = '\n'; break;
+        case 'r': e = '\r'; break;
+        case 't': e = '\t'; break;
+        case 'u':
+            if (js_uesc(raw, i, &cp, &i) < 0)
+                return -1;
+            k = js_utf8(cp, dst ? dst + n : (char *)0);
+            if (dst && n + k > cap)
+                return -1;
+            n += k;
+            continue;
+        default:
+            return -1;
+        }
+        if (dst) {
+            if (n >= cap)
+                return -1;
+            dst[n] = e;
+        }
+        n++;
+    }
+    return n;
+}
+
+/* 解码含引号的 raw 到 out：返回字节数；坏转义 / 落单代理 / 坏十六进制 /
+ * raw 首尾不是 '"' / 放不下 → -1。支持 \" \\ \/ \b \f \n \r \t 与 \uXXXX
+ *（UTF-8 1..4 字节；代理对合并，落单代理拒绝）。不写结尾 NUL，容量按字节
+ * 精确算（out.len 只需 >= 返回字节数）；先量后写，放不下时一个字节都不写。 */
+int jscan_decode(char[:] raw, char[:] out)
+{
+    int need = js_decode(raw, (char *)0, 0);
+    int got = 0;
+    if (need < 0)
+        return -1;
+    if (need > out.len)
+        return -1;
+    if (need > 0 && !out.data)
+        return -1;
+    if (need > 0) {
+        got = js_decode(raw, out.data, out.len);
+        if (got != need)
+            return -1;
+    }
+    return need;
+}
+
+/* 顶层 key 的字符串值解码写进 out：返回字节数；没有这个键 / 值不是字符串 /
+ * 坏转义 / 放不下 → -1（口径同 jscan_decode，不写结尾 NUL、不写半截）。 */
+int jscan_str(char[:] b, char[:] key, char[:] out)
+{
+    char[:] v = (char[:]){ (char *)0, 0 };
+    if (!jscan_span(b, key, &v))
+        return -1;
+    if (v.len < 2 || !v.data || v.data[v.len - 1] != '"')
+        return -1;
+    return jscan_decode(v, out);
+}
+
+/* ---- 整数 / 布尔 ---- */
+
+/* 顶层 key 的整数或布尔（true/false → 1/0）：命中 1，未命中/非整数 0。
+ * 词法只认 `[+-]?digits`：前导零照十进制算（`007` → 7），`-0` → 0，只有符号
+ * 没有数字回 0，小数（1.5）/指数（1e9）/字符串/对象/缺键都回 0。
+ * 越界十进制**钳到 I64_MIN/I64_MAX 并返回 1**，绝不回绕（先比后乘）：
+ * 2^63 与 2^64+1 都钳成 I64_MAX，-2^63-1 钳成 I64_MIN；out 可为 0。 */
+int jscan_int(char[:] b, char[:] key, i64 *out)
+{
+    char[:] v = (char[:]){ (char *)0, 0 };
+    u64 n = 0;
+    u64 lim = 0;
+    u64 d = 0;
+    int i = 0;
+    int neg = 0;
+    int over = 0;
+    if (!jscan_span(b, key, &v))
+        return 0;
+    if (js_eq(v, "true", 4)) {
+        if (out)
+            *out = 1;
+        return 1;
+    }
+    if (js_eq(v, "false", 5)) {
+        if (out)
+            *out = 0;
+        return 1;
+    }
+    if (v.len <= 0 || !v.data)
+        return 0;
+    if (v.data[0] == '-') {
+        neg = 1;
+        i = 1;
+    } else if (v.data[0] == '+') {
+        i = 1;
+    }
+    if (i >= v.len)
+        return 0;
+    lim = neg ? (u64)JSCAN_I64_MAX + 1 : (u64)JSCAN_I64_MAX;
+    for (; i < v.len; i++) {
+        if (v.data[i] < '0' || v.data[i] > '9')
+            return 0;
+        if (over)
+            continue;
+        d = (u64)(v.data[i] - '0');
+        if (n > (lim - d) / 10) {
+            over = 1;
+            continue;
+        }
+        n = n * 10 + d;
+    }
+    if (over)
+        n = lim;
+    if (out)
+        *out = neg ? (i64)(0 - n) : (i64)n;
+    return 1;
+}
+
+/* ---- 数组 ---- */
+
+/* 数组第 idx 个元素的原文 span（保留原始引号/嵌套）。
+ * - idx >= 0：命中 1（*out 指向原文）；越界 / 坏元素 / 非数组 0（*out 置空）；
+ * - idx < 0：返回元素个数；非数组 / 未闭合截断 / 坏元素 / 尾逗号 → -1
+ *   （*out 置空）。out 可为 0。 */
+int jscan_at(char[:] arr, int idx, char[:] *out)
+{
+    int i = js_ws(arr, 0);
+    int n = 0;
+    int e = 0;
+    if (out)
+        *out = (char[:]){ (char *)0, 0 };
+    if (i >= arr.len || !arr.data || arr.data[i] != '[')
+        return idx < 0 ? -1 : 0;
+    i = js_ws(arr, i + 1);
+    while (i < arr.len && arr.data[i] != ']') {
+        e = jscan_skip(arr, i);
+        if (e < 0)
+            return idx < 0 ? -1 : 0;
+        if (n == idx) {
+            if (out)
+                *out = (char[:]){ arr.data + i, e - i };
+            return 1;
+        }
+        n++;
+        i = js_ws(arr, e);
+        if (i < arr.len && arr.data[i] == ',') {
+            i = js_ws(arr, i + 1);
+            if (i < arr.len && arr.data[i] == ']')
+                return idx < 0 ? -1 : 0;
+        }
+    }
+    if (i >= arr.len)
+        return idx < 0 ? -1 : 0;
+    return idx < 0 ? n : 0;
+}
+
+/* ---- 自测 ---- */
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+test "jscan 顶层 key：span/str/int/bool 与嵌套同名不误匹配" {
+    char[:] doc = S(
+        " { \"a\": {\"n\": 999, \"only_inner\": {\"c\":\"}]\"}},"
+        " \"t\": true, \"n\": -7, \"z\": \"x\", \"s\": \"hi\","
+        " \"e\": {} } ");
+    char[:] v = (char[:]){ (char *)0, 0 };
+    char[:] w = (char[:]){ (char *)0, 0 };
+    char[:] got = (char[:]){ (char *)0, 0 };
+    char[:] compact = S("{\"k\":1,\"k2\":2}");
+    char[:] spaced = S(" \t\r\n {\"k\": \"v\"} \n ");
+    char buf[16] = { 0 };
+    char[:] out = (char[:]){ buf, (int)sizeof buf };
+    i64 iv = 0;
+    int n = 0;
+
+    if (!jscan_valid(doc))
+        return err(1, "带空白与嵌套的对象该结构合法");
+    if (!jscan_span(doc, S("a"), &v) || !jscan_valid(v))
+        return err(2, "顶层 a 的 span 该是合法嵌套对象");
+    if (!jscan_span(v, S("n"), &w) || !js_eq(w, "999", 3))
+        return err(3, "a 里的 n 该能取到");
+    if (jscan_span(doc, S("only_inner"), &v) || v.len != 0)
+        return err(4, "只出现在嵌套里的键不该命中顶层");
+    if (jscan_span(doc, S("c"), &v))
+        return err(5, "深层 key 不该被顶层 span 误匹配");
+    if (!jscan_span(doc, S("t"), &v) || !js_eq(v, "true", 4))
+        return err(6, "顶层布尔 span");
+    if (!jscan_span(doc, S("z"), &v) || !js_eq(v, "\"x\"", 3))
+        return err(7, "字符串 span 保留原始引号");
+    if (jscan_span(doc, S("nope"), &v) || v.len != 0)
+        return err(8, "缺键给空 span");
+    if (!jscan_span(doc, S("t"), 0))
+        return err(9, "out 可为 0");
+    if (!jscan_int(doc, S("n"), &iv) || iv != -7)
+        return err(10, "顶层 n 不该被嵌套同名 n 抢走");
+    if (!jscan_int(doc, S("t"), &iv) || iv != 1)
+        return err(11, "true 该解成 1");
+    if (jscan_int(doc, S("nope"), &iv))
+        return err(12, "缺键的 jscan_int 该回 0");
+    n = jscan_str(doc, S("s"), out);
+    got = (char[:]){ buf, n };
+    if (n != 2 || !js_eq(got, "hi", 2))
+        return err(13, "字符串 top key 解码");
+    if (jscan_str(doc, S("n"), out) != -1)
+        return err(14, "非字符串值该回 -1");
+    if (jscan_str(doc, S("nope"), out) != -1)
+        return err(15, "缺键的 jscan_str 该回 -1");
+    if (jscan_span(doc, S("N"), &v) || jscan_span(doc, S("a "), &v))
+        return err(16, "key 该按字节精确比较");
+    if (!jscan_valid(compact) || !jscan_int(compact, S("k2"), &iv)
+        || iv != 2)
+        return err(17, "紧凑对象");
+    if (!jscan_span(compact, S("k"), &v) || !js_eq(v, "1", 1))
+        return err(18, "紧凑对象的首键");
+    if (!jscan_valid(spaced))
+        return err(19, "空白包裹的对象该合法");
+    n = jscan_str(spaced, S("k"), out);
+    got = (char[:]){ buf, n };
+    if (n != 1 || !js_eq(got, "v", 1))
+        return err(20, "空白里的字符串值");
+}
+
+test "jscan 解码：转义、\\u 与代理对、坏转义与容量不写半截" {
+    char[:] doc = S(
+        "{\"s\":\"a\\\"b\\\\c\\/d\\b\\f\\n\\r\\t\","
+        "\"u\":\"A\\u4e2d\",\"pair\":\"\\ud83d\\ude00\","
+        "\"one\":\"\\u0041\",\"e2\":\"\\u00e9\","
+        "\"bad\":\"x\\q\",\"badu\":\"\\u12g4\","
+        "\"lon\":\"\\ud83d\",\"lol\":\"\\ude00\","
+        "\"badpair\":\"\\ud83d\\u0041\",\"o\":{},\"num\":12}");
+    char buf[32] = { 0 };
+    char[:] out = (char[:]){ buf, (int)sizeof buf };
+    int n = 0;
+    int i = 0;
+
+    n = jscan_str(doc, S("s"), out);
+    if (n != 12)
+        return err(1, "八种转义解码后的字节数");
+    if (buf[0] != 'a' || buf[1] != '"' || buf[2] != 'b'
+        || buf[3] != '\\' || buf[4] != 'c' || buf[5] != '/'
+        || buf[6] != 'd' || buf[7] != '\b' || buf[8] != '\f'
+        || buf[9] != '\n' || buf[10] != '\r' || buf[11] != '\t')
+        return err(2, "转义表逐字节");
+    n = jscan_str(doc, S("u"), out);
+    if (n != 4 || buf[0] != 'A' || (u8)buf[1] != 0xE4
+        || (u8)buf[2] != 0xB8 || (u8)buf[3] != 0xAD)
+        return err(3, "\\u4e2d 该转成 3 字节 UTF-8");
+    n = jscan_str(doc, S("pair"), out);
+    if (n != 4 || (u8)buf[0] != 0xF0 || (u8)buf[1] != 0x9F
+        || (u8)buf[2] != 0x98 || (u8)buf[3] != 0x80)
+        return err(4, "代理对该合并成 4 字节 UTF-8");
+    n = jscan_str(doc, S("one"), out);
+    if (n != 1 || buf[0] != 'A')
+        return err(5, "\\u0041 该是 1 字节 ASCII");
+    n = jscan_str(doc, S("e2"), out);
+    if (n != 2 || (u8)buf[0] != 0xC3 || (u8)buf[1] != 0xA9)
+        return err(6, "\\u00e9 该是 2 字节 UTF-8");
+    if (jscan_str(doc, S("bad"), out) != -1)
+        return err(7, "坏转义 \\q 该 -1");
+    if (jscan_str(doc, S("badu"), out) != -1)
+        return err(8, "坏十六进制该 -1");
+    if (jscan_str(doc, S("lon"), out) != -1)
+        return err(9, "落单高代理该 -1");
+    if (jscan_str(doc, S("lol"), out) != -1)
+        return err(10, "落单低代理该 -1");
+    if (jscan_str(doc, S("badpair"), out) != -1)
+        return err(11, "高代理后面不是低代理该 -1");
+    if (jscan_str(doc, S("o"), out) != -1
+        || jscan_str(doc, S("num"), out) != -1)
+        return err(12, "非字符串值该 -1");
+    for (i = 0; i < 32; i++)
+        buf[i] = 'Z';
+    out = (char[:]){ buf, 2 };
+    if (jscan_decode(S("\"a\\nb\""), out) != -1)
+        return err(13, "放不下该 -1");
+    for (i = 0; i < 32; i++)
+        if (buf[i] != 'Z')
+            return err(14, "放不下时一个字节都不该写");
+    out = (char[:]){ buf, 3 };
+    if (jscan_decode(S("\"a\\nb\""), out) != 3)
+        return err(15, "刚好放下该成功");
+    if (buf[0] != 'a' || buf[1] != '\n' || buf[2] != 'b' || buf[3] != 'Z')
+        return err(16, "解码字节与不写 NUL");
+    for (i = 0; i < 32; i++)
+        buf[i] = 'Z';
+    out = (char[:]){ buf, 3 };
+    if (jscan_str(doc, S("u"), out) != -1)
+        return err(17, "jscan_str 放不下该 -1");
+    for (i = 0; i < 32; i++)
+        if (buf[i] != 'Z')
+            return err(18, "jscan_str 放不下不该写半截");
+    out = (char[:]){ buf, 16 };
+    if (jscan_decode(S("abc"), out) != -1)
+        return err(19, "不带引号的 raw 该 -1");
+    if (jscan_decode(S("\"abc"), out) != -1)
+        return err(20, "缺闭引号该 -1");
+    if (jscan_decode(S("\"\""), (char[:]){ (char *)0, 0 }) != 0)
+        return err(21, "空串解码成 0 字节");
+    if (jscan_decode(S("\"a\\u0000b\""), out) != 3
+        || buf[0] != 'a' || buf[1] != 0 || buf[2] != 'b')
+        return err(22, "\\u0000 写 0 字节且不截断");
+}
+
+test "jscan 整数边界：I64 两端、2^63、2^64+1、-2^63-1 与钳位" {
+    char[:] jd = S(
+        "{\"p1\":18446744073709551617,\"p2\":9223372036854775808,"
+        "\"n1\":-9223372036854775809,\"mx\":9223372036854775807,"
+        "\"mn\":-9223372036854775808,\"s\":007,\"z0\":0,\"nz\":-0,"
+        "\"plus\":+7,\"f\":1.5,\"e\":1e9,\"negsign\":-,\"plussign\":+,"
+        "\"t\":true,\"fl\":false,\"str\":\"12\","
+        "\"big\":1234567890123456789012345678901234567890,"
+        "\"zbig\":0000000000000000000000000000009223372036854775808,"
+        "\"nin\":-0000000000000000000000000000009223372036854775808}");
+    i64 iv = 0;
+
+    if (!jscan_valid(jd))
+        return err(1, "测试文档该结构合法");
+    if (!jscan_int(jd, S("mx"), &iv) || iv != JSCAN_I64_MAX)
+        return err(2, "I64_MAX 字面量必须原样接受");
+    if (!jscan_int(jd, S("mn"), &iv) || iv != JSCAN_I64_MIN)
+        return err(3, "I64_MIN 字面量必须原样接受");
+    if (!jscan_int(jd, S("p1"), &iv))
+        return err(4, "2^64+1 该钳位而不是失败");
+    if (iv == 1)
+        return err(5, "2^64+1 绝不许回绕成 1");
+    if (iv != JSCAN_I64_MAX)
+        return err(6, "2^64+1 该钳到 I64_MAX");
+    if (!jscan_int(jd, S("p2"), &iv) || iv != JSCAN_I64_MAX)
+        return err(7, "2^63 该钳到 I64_MAX");
+    if (!jscan_int(jd, S("n1"), &iv) || iv != JSCAN_I64_MIN)
+        return err(8, "-2^63-1 该钳到 I64_MIN");
+    if (!jscan_int(jd, S("s"), &iv) || iv != 7)
+        return err(9, "前导零按十进制数");
+    if (!jscan_int(jd, S("z0"), &iv) || iv != 0)
+        return err(10, "0 照旧");
+    if (!jscan_int(jd, S("nz"), &iv) || iv != 0)
+        return err(11, "-0 照旧为 0");
+    if (!jscan_int(jd, S("plus"), &iv) || iv != 7)
+        return err(12, "正号该接受");
+    if (jscan_int(jd, S("negsign"), &iv)
+        || jscan_int(jd, S("plussign"), &iv))
+        return err(13, "只有符号没有数字该回 0");
+    if (jscan_int(jd, S("f"), &iv) || jscan_int(jd, S("e"), &iv))
+        return err(14, "小数与指数不算整数");
+    if (jscan_int(jd, S("str"), &iv) || jscan_int(jd, S("nope"), &iv))
+        return err(15, "字符串值/缺键不算整数");
+    if (!jscan_int(jd, S("t"), &iv) || iv != 1)
+        return err(16, "true→1");
+    if (!jscan_int(jd, S("fl"), &iv) || iv != 0)
+        return err(17, "false→0");
+    if (!jscan_int(jd, S("t"), 0))
+        return err(18, "out 可为 0");
+    if (!jscan_int(jd, S("big"), &iv) || iv != JSCAN_I64_MAX)
+        return err(19, "40 位超长串钳到 I64_MAX");
+    if (!jscan_int(jd, S("zbig"), &iv) || iv != JSCAN_I64_MAX)
+        return err(20, "前导零越界照样钳到 I64_MAX");
+    if (!jscan_int(jd, S("nin"), &iv) || iv != JSCAN_I64_MIN)
+        return err(21, "前导零负向越界照样钳到 I64_MIN");
+}
+
+test "jscan skip/valid/at：数组、嵌套括号、坏 JSON 与截断" {
+    char[:] arr = S("[1, {\"k\": [true, \"x]y\"]}, \"s,t\", [ ], -12 ]");
+    char[:] tail = S("  {\"a\":[1,2]} rest");
+    char[:] sq = S("\"a\\\"b]\" rest");
+    char[:] v = (char[:]){ (char *)0, 0 };
+    char[:] w = (char[:]){ (char *)0, 0 };
+    char[:] rest = (char[:]){ (char *)0, 0 };
+    int e = 0;
+
+    if (!jscan_valid(arr))
+        return err(1, "嵌套数组该合法");
+    if (jscan_at(arr, -1, 0) != 5)
+        return err(2, "数组该有 5 个元素");
+    if (!jscan_at(arr, 0, &v) || !js_eq(v, "1", 1))
+        return err(3, "第 0 个元素");
+    if (!jscan_at(arr, 1, &v) || !jscan_valid(v)
+        || !jscan_span(v, S("k"), &w) || !jscan_valid(w))
+        return err(4, "第 1 个元素与其嵌套数组");
+    if (jscan_at(w, -1, 0) != 2)
+        return err(5, "嵌套数组该有 2 个元素");
+    if (!jscan_at(arr, 2, &v) || !js_eq(v, "\"s,t\"", 5))
+        return err(6, "含逗号的字符串元素 span");
+    if (!jscan_at(arr, 3, &v) || !js_eq(v, "[ ]", 3)
+        || jscan_at(v, -1, 0) != 0 || jscan_at(v, 0, &w) != 0)
+        return err(7, "空数组元素");
+    if (!jscan_at(arr, 4, &v) || !js_eq(v, "-12", 3))
+        return err(8, "最后元素 -12");
+    if (jscan_at(arr, 5, &v) != 0 || v.len != 0)
+        return err(9, "越界该回 0 且 out 置空");
+    if (jscan_at(arr, -1, &v) != 5 || v.len != 0)
+        return err(10, "负下标返回个数且 out 置空");
+    e = jscan_skip(arr, 0);
+    if (e != arr.len)
+        return err(11, "skip 整个数组");
+    e = jscan_skip(tail, 0);
+    if (e != 13)
+        return err(12, "skip 嵌套对象后的下标");
+    e = jscan_skip(sq, 0);
+    if (e != 7)
+        return err(13, "字符串里的 \\\" 与 ] 不该影响闭引号");
+    rest = (char[:]){ sq.data + e, sq.len - e };
+    if (!js_eq(rest, " rest", 5))
+        return err(14, "skip 停在闭引号之后");
+    if (!jscan_valid(S("  true  ")))
+        return err(15, "带空白的字面量");
+    if (jscan_valid(S("{\"a\":1} x")) || jscan_valid(S(""))
+        || jscan_valid(S("   ")))
+        return err(16, "余料/空串/纯空白非法");
+    if (jscan_valid(S("{\"a\": 1,}")) || jscan_valid(S("{\"a\":[1,2]"))
+        || jscan_valid(S("{\"a\" 1}")) || jscan_valid(S("[1,[2,3]")))
+        return err(17, "尾逗号/截断/缺冒号/缺闭括号非法");
+    if (jscan_skip(S("{\"a\":[1,2]"), 0) != -1
+        || jscan_skip(S("\"abc"), 0) != -1
+        || jscan_skip(S(""), 0) != -1
+        || jscan_skip(S("   "), 0) != -1
+        || jscan_skip(S("{"), 0) != -1)
+        return err(18, "未闭合/空输入 skip 该 -1");
+    if (jscan_at(S("{\"a\":1}"), -1, 0) != -1
+        || jscan_at(S(""), -1, 0) != -1
+        || jscan_at(S("[1,"), -1, 0) != -1
+        || jscan_at(S("[1,]"), -1, 0) != -1
+        || jscan_at(S("[1,,2]"), -1, 0) != -1)
+        return err(19, "非数组/截断/坏元素/尾逗号该 -1");
+    if (jscan_at(S("[]"), -1, 0) != 0
+        || jscan_at(S("[]"), 0, &v) != 0)
+        return err(20, "空数组");
+    if (jscan_at(S(" [1, 2] "), -1, 0) != 2
+        || !jscan_at(S(" [1, 2] "), 1, &v) || !js_eq(v, "2", 1))
+        return err(21, "带空白的数组");
+    if (jscan_at(S("x[1]"), -1, 0) != -1)
+        return err(22, "开括号前有非空白该 -1");
+}

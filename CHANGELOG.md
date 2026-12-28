@@ -7,6 +7,51 @@
 
 ## 未发布
 
+### std：从 airouter 归纳通用原语（2026-12-28）
+
+- **新增 `std/container/strmap.c6`**（`std.container.strmap`）：只读字符串键索引 `StrMap`
+  （借用调用方 `keys`/`slots`，零分配、不复制键字节，FNV-1a 64 开放寻址 + 线性探测）：
+  `strmap_slots_for(nkeys)`、`m.build(keys, nkeys, slots, cap)`（`int!error`，重复 key
+  整表 `INVAL` 失败并复位、不留半状态）、`m.get(key)`（命中下标/未命中 -1）、`count()`/
+  `has()`/`key_at()`；依赖仅 `std.core.types`/`std.core.err`，`tests/regression.sh` 的
+  `stdtest` deps 登记为 `""`。验证：`./c6c/build/c6c -I . -I std -fsyntax-only
+  std/container/strmap.c6` rc=0 + `-test std/container/strmap.c6` → 10 test(s),
+  0 failure(s)。
+- **新增 `std/data/jscan.c6`**（`std.data.jscan`）：零分配 JSON 结构快扫（不建 DOM）：
+  `jscan_skip`/`jscan_valid`/`jscan_span`/`jscan_decode`/`jscan_str`/`jscan_int`
+  （越界十进制钳到 I64_MIN/I64_MAX 并返回 1、绝不回绕）/`jscan_at`；依赖仅
+  `std.core.types`，`stdtest` deps 登记为 `""`。验证：`./c6c/build/c6c -I . -I std
+  -fsyntax-only std/data/jscan.c6` rc=0 + `-test std/data/jscan.c6` → 8 test(s),
+  0 failure(s)。
+- **`std/text/str.c6` 补强**：新增 `to_i64`（完整 I64_MIN..I64_MAX 十进制解析，错误码
+  1/2/3/4 与 `to_int`/`to_u64` 对齐，先判后乘不回绕）与 `eq_ct`（常数时间逐字节比较，
+  长度不等先返回 0）。验证：`./c6c/build/c6c -I . -I std -fsyntax-only std/text/str.c6`
+  rc=0 + `-test std/text/str.c6` → 29 test(s), 0 failure(s)。
+- **`std/encoding/base64.c6` 补强**：新增 `b64_strict_valid(char[:] s)` 与
+  `b64_strict_decoded_len(char[:] s)`（严格标准表、无空白、拒 URL-safe、len%4==0、尾部
+  0..2 '=' 且尾字符未用低位必须为 0 即 canonical；解出字节数与 `b64_decoded_len(s,0,1)`
+  对平）。验证：`./c6c/build/c6c -I . -I std -fsyntax-only std/encoding/base64.c6` rc=0
+  + `-test std/encoding/base64.c6` → 17 test(s), 0 failure(s)。
+- **`std/os/fs.c6` 补强**：新增 `fs_write_atomic(char *dir, char *path, char[:] data,
+  u32 mode)`（同目录 O_EXCL 临时文件 → 写全 → fsync(tmp) 失败不 rename 并清 tmp →
+  rename → fsync(dir) best-effort；失败不留临时文件）。验证：`./c6c/build/c6c -I . -I std
+  -fsyntax-only std/os/fs.c6` rc=0 + `-test std/os/fs.c6` → 16 test(s), 0 failure(s)。
+- **`std/data/jwt.c6` 补强**：新增 `jwt_sign_hs256(char[:] payload, char[:] key,
+  char[:] out)`（固定 header `{"alg":"HS256","typ":"JWT"}`、三段式 HMAC-SHA256、容量不够
+  -1 不写半截、payload 上限 `JWT_SIGN_PAYLOAD_MAX` 2048 字节）。验证：
+  `./c6c/build/c6c -I . -I std -fsyntax-only std/data/jwt.c6` rc=0 + `-test
+  std/data/jwt.c6` → 72 test(s), 0 failure(s)。
+- **`std/net/redis.c6` 补强**：加固 RESP 解析（`$`/`*` 长度与个数只允许 -1 或
+  0..I32_MAX，超限返回 -1，不再 `(int)` 截断越界，全程 i64 边界检查），新增
+  `resp_encode_cmds(char[:] *argv, int argc, char *dst, int cap)` 切片命令编码（支持含
+  NUL 字节，容量不够 -1 不改 dst）。验证：`./c6c/build/c6c -I . -I std -fsyntax-only
+  std/net/redis.c6` rc=0 + `-test std/net/redis.c6` → 30 test(s), 0 failure(s)。
+- **登记与文档**：`tests/regression.sh` 的 `stdtest` 依赖表补 `std/container/strmap.c6`
+  与 `std/data/jscan.c6` 两行（`deps=""`）；`docs/stdlib.md` 补两张表行、既有行与第九十六批
+  小节（模块计数 405 → 407）；`docs/stdlib-coverage.md` 更新模块计数与覆盖矩阵（container
+  33 → 34、data 86 → 87、合计 405 → 407）；按 c6c 自动散列先例不改 `tcc/tccgen.c` 与
+  `docs/reference/grammar.md`、不写 `errbase.def`；未 bump 版本（仍 0.9.1）。
+
 ### 预编译标准库 `--emit-stdlib` / `--use-stdlib`（native + C99，2026-12-26）
 
 - **新增**：`c6c/src/stdlib.c6` 实现 `--emit-stdlib=<dir> --stdlib-src=<root>

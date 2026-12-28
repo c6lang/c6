@@ -66,7 +66,7 @@
 | `std/text/ascii.c6` | `std.text.ascii` | ASCII 判别与转换（零分配、零依赖）：`ascii_is_digit`/`is_alpha`/`is_alnum`/`is_space`/`is_print`/`is_punct`/`is_cntrl`、`ascii_digit_value`/`hex_value`/`hex_char`、`ascii_to_lower`/`to_upper`、原地 `ascii_lower`/`upper`、`ascii_cmp_nocase`/`eq_nocase` |
 | `std/text/fmt.c6` | `std.text.fmt` | 定长格式化缓冲 `Buf@(N)`：`write_int`/`write_uint`/`write_u64`、`write_hex`/`write_hex64`/`write_bin`、`write_bool`/`write_ptr`、`write_pad`、拼接；数字转换原语 `digits_u32`/`digits_u64`/`digits_hex` 与 `std.text.strbuf` 共用 |
 | `std/text/num.c6` | `std.text.num` | 浮点格式化与解析（不链 libm）：`fmt_f64`（固定位）、`fmt_f64_sci`（`%e`）、`fmt_f64_g`（`%g` 语义、去尾零）、`round_to`、`f64_is_nan`/`f64_is_inf`、`parse_f64`/`parse_f64_cstr`（inf/nan、`INVAL`/`PARSE`/`RANGE`） |
-| `std/text/str.c6` | `std.text.str` | 字符串视图 `Str`（`char[:]` 的包装，不分配）与字面量宏 `S()`：切分 `split`/`lines`/`join`、查找 `find`/`last_find`/`contains`/`count_char`/`count_sub`、裁剪 `trim`/`trim_left`/`trim_right`、转换 `to_int`/`to_base`/`copy_upper`/`copy_lower`、`cmp`/`cmp_str`/`cmp_cstr`、`replace`/`split_once`、`hash` |
+| `std/text/str.c6` | `std.text.str` | 字符串视图 `Str`（`char[:]` 的包装，不分配）与字面量宏 `S()`：切分 `split`/`lines`/`join`、查找 `find`/`last_find`/`contains`/`count_char`/`count_sub`、裁剪 `trim`/`trim_left`/`trim_right`、转换 `to_int`/`to_i64`（完整 I64_MIN..I64_MAX 十进制解析，错误码 1/2/3/4 与 `to_int`/`to_u64` 对齐，先判后乘不回绕）/`to_base`/`copy_upper`/`copy_lower`、`cmp`/`cmp_str`/`cmp_cstr`/`eq_ct`（常数时间逐字节比较，长度不等先返回 0）、`replace`/`split_once`、`hash` |
 | `std/text/template.c6` | `std.text.template` | `{{name}}` 文本模板（零分配）：`tpl` 工厂、`Template` 的 `render`/`render_len`/`render_opt`/`vars`；名字两侧空白忽略、`{{{{` 输出字面量 `{{`、单独 `}}` 原样、缺变量严格 -1（`render_opt(..., 0)` 给空串）、值不递归展开、`vars` 去重收集名字、放不下不写半截 |
 | `std/text/strbuf.c6` | `std.text.strbuf` | 会自己长大的字符缓冲 `StrBuf`（托管引用）：`write`/`write_cstr`/`push`、`write_int`/`write_u64`/`write_hex`、`reserve`/`truncate`/`clear`/`slice`/`cstr`（依赖 `std.text.fmt` 的数字原语） |
 | `std/text/utf8.c6` | `std.text.utf8` | UTF-8 解码 `utf8_decode`（返回 1..4，拒绝过长编码/代理区/超范围/截断）、编码 `utf8_encode`、`utf8_valid`/`utf8_count`、`Rune` 与 `utf8_runes()` 迭代器 |
@@ -99,6 +99,7 @@
 | `std/container/span.c6` | `std.container.span` | 别人内存上的窗口 `Span@T`（纯值，零拷贝） |
 | `std/container/graph.c6` | `std.container.graph` | 邻接表图（前向星，借用调用方数组）：`graph_init`/`add_edge`、`Graph` 的 `bfs`（无权最短路）/`dfs`（迭代前序，显式栈）/`toposort`（Kahn，有环返回 0）/`components`（并查集弱连通分量）/`dijkstra`（非负权 + `prev` 回溯链）；队列/栈/工作区都由调用方给 |
 | `std/container/lru.c6` | `std.container.lru` | LRU 缓存（链式哈希表 + 双向链表，O(1)）：`lru_init`、`Lru` 的 `get`（命中挪到头部）/`peek`（不动顺序）/`put`（满了淘汰尾部）/`remove`/`clear`/`size`/`capacity`/`is_empty`；`hits`/`misses`/`evicts` 统计；数组全由调用方给 |
+| `std/container/strmap.c6` | `std.container.strmap` | 只读字符串键索引 `StrMap`（借用调用方 `char[:]` keys 与 `int` slots，零分配、不复制键，FNV-1a 64 开放寻址 + 线性探测）：`strmap_slots_for(nkeys)` 给 >=2*nkeys 的最小 2 的幂（空表/超限 0）、`build(keys, nkeys, slots, cap)`（重复 key 整表 `INVAL` 失败并复位为未构建、不留半张表）、`get`（命中下标/未命中 -1，探测上限 cap 防坏表死循环）/`count`/`has`/`key_at`；不删除/不扩容/不排序，键字节生命周期由调用方保证 |
 | `std/container/region.c6` | `std.container.region` | 半开区间 `[lo, hi)` 集合：`region_init`、`Region` 的 `add`（重叠与相邻合并、失败不改内容）/`contains`（二分）/`overlaps`（相邻不算）/`find_gap`（第一个够长的空隙，带溢出保护）/`total`/`count_region`/`clear`；i64 坐标、允许负数 |
 | `std/container/trie.c6` | `std.container.trie` | 字节前缀树（节点池由调用方给）：`trie_init`、`Trie` 的 `put`（新键 1/覆盖 0/池满 -1）/`get`/`has_prefix`/`remove`（只清词尾标记）/`clear`/`size`/`node_count`；键是任意字节序列（含 `\0`，长度显式传） |
 | `std/container/vec.c6` | `std.container.vec` | 会长的数组 `Vect@T`（托管引用，`new` 出来）与 `Iter@T`：`push`/`pop`、`insert`/`remove_at`/`truncate`、`first`/`last`、`index_of`/`contains`、`reverse`、`slice`/`extend`、`sort`/`sort_lex`、`each`/`filter`/`fold` |
@@ -108,7 +109,7 @@
 | 文件 | 模块 | 内容 |
 | --- | --- | --- |
 | `std/os/env.c6` | `std.os.env` | 环境变量与命令行（POSIX）：`env_get`/`env_has`/`env_set`/`env_unset`、`env_home`/`env_tmpdir`/`env_path`/`env_user`、`env_get_int`/`env_get_u64`/`env_get_bool`、`env_args`/`env_argc`/`env_arg`/`env_prog` |
-| `std/os/fs.c6` | `std.os.fs` | POSIX 文件系统元数据与目录：`StatInfo`、`fs_stat`/`fs_lstat`/`fs_exists`/`fs_is_dir`/`fs_is_file`/`fs_size`、`fs_mkdir`/`fs_mkdir_p`/`fs_remove`/`fs_rmdir`/`fs_rename`、`fs_getcwd`/`fs_chdir`、零分配 `Dir` 遍历 |
+| `std/os/fs.c6` | `std.os.fs` | POSIX 文件系统元数据与目录：`StatInfo`、`fs_stat`/`fs_lstat`/`fs_exists`/`fs_is_dir`/`fs_is_file`/`fs_size`、`fs_mkdir`/`fs_mkdir_p`/`fs_remove`/`fs_rmdir`/`fs_rename`、`fs_getcwd`/`fs_chdir`、零分配 `Dir` 遍历、`fs_write_atomic(dir, path, data, mode)`（同目录 `O_EXCL` 临时文件 → 写全 → `fsync(tmp)` → `rename` → `fsync(dir)` 最佳努力；`fsync(tmp)` 失败不 rename 并清临时文件，任何失败路径都不留半成品，空路径/空数据 `INVAL`、路径超长 `RANGE`、IO 失败 `IO`） |
 | `std/os/io.c6` | `std.os.io` | 文件与标准流：`Reader`（`read_line`/`read_all`/`read_bytes`/`seek_to`/`tell`/`eof`/`close`）、`Writer`（`write_line`/`write_bytes`/`write_slice`/`flush`/`close`）、零分配的按行迭代 `CFile`（`has`/`next`）；调用一律写 `pr->read_line(...)` |
 | `std/os/path.c6` | `std.os.path` | POSIX 路径：`path_base`/`path_dir`/`path_ext`/`path_stem`/`path_is_abs`/`path_has_ext`/`path_split`、`path_join`/`path_normalize`（写调用方缓冲，放不下返回 -1 且不写半截） |
 | `std/os/args.c6` | `std.os.args` | 命令行选项解析（零分配、按规格表迭代）：`args_open` + `Args.next(specs, n, &arg)`、`ArgSpec`（长名/短名/`has_value`）、`Arg` 的 `kind`/`spec`/`name`/`value`/`index`、`args_find`、`Args.positional_count`；`--name=value`、`--name value`、`-n value`、`-n=value` 都认，`--` 之后全按位置参数，未知选项/开关带值/缺值分别报 `ARG_EUNKNOWN`/`ARG_EMISSING` |
@@ -133,7 +134,7 @@
 
 | 文件 | 模块 | 内容 |
 | --- | --- | --- |
-| `std/encoding/base64.c6` | `std.encoding.base64` | Base64（RFC 4648）标准表与 URL 安全表：`b64_encode`/`b64_decode`、`b64url_encode`/`b64url_decode`、显式表与填充的 `b64_encode_ex`/`b64_decode_ex`/`b64_decoded_len`/`b64_encoded_len`、`b64_valid`、就地 `b64_decode_inplace`/`b64url_decode_inplace`（跳过空白、严格填充、放不下不写半截） |
+| `std/encoding/base64.c6` | `std.encoding.base64` | Base64（RFC 4648）标准表与 URL 安全表：`b64_encode`/`b64_decode`、`b64url_encode`/`b64url_decode`、显式表与填充的 `b64_encode_ex`/`b64_decode_ex`/`b64_decoded_len`/`b64_encoded_len`、`b64_valid`、就地 `b64_decode_inplace`/`b64url_decode_inplace`（跳过空白、严格填充、放不下不写半截）、严格标准表判据 `b64_strict_valid`（1/0）与 `b64_strict_decoded_len`（合法给 >0 字节数，否则 -1；与 `b64_decoded_len(s,0,1)` 对平）：只认标准表、无空白、拒 URL-safe、len%4==0、尾部 0..2 个 `=` 且尾字符未用低位必须为 0（canonical，`Zg==` 收 `Zh==` 拒），空输入按非法处理 |
 | `std/encoding/base32.c6` | `std.encoding.base32` | Base32（RFC 4648）：`b32_encode`/`b32_decode`/`b32hex_encode`/`b32hex_decode`、`b32_encode_ex`/`b32_decode_ex`（显式表与填充策略）、`b32_encoded_len`/`b32_decoded_len`/`b32_valid`；解码跳过空白、接受省略填充与小写，拒绝非零填充位 |
 | `std/encoding/base85.c6` | `std.encoding.base85` | Ascii85（Adobe）与 Z85（ZeroMQ）：`a85_encode`/`a85_decode`、`a85_encoded_len`/`a85_decoded_len`/`a85_valid`（`z` 简写、部分组 n+1 字符、解码跳空白、`~>` 终止、溢出/非法字符拒绝）；`z85_encode`/`z85_decode`/`z85_valid`/`z85_encoded_len`/`z85_decoded_len`（长度必须 4/5 的倍数、严格字母表） |
 | `std/encoding/base58.c6` | `std.encoding.base58` | Bitcoin Base58：`b58_encode`/`b58_decode`、`b58_encoded_len`（上界）/`b58_max_decoded_len`/`b58_valid`；前导零写 `1`，解码拒绝歧义字符 |
@@ -189,6 +190,7 @@
 | `std/data/toml.c6` | `std.data.toml` | TOML 子集零分配读取（事件式）：`toml_open` + `TomlReader.next`（`TOML_TABLE`/`TOML_ARRAY_TABLE`/`TOML_KEY`）、`TomlEntry` 的 `kind`/`section`/`key`/`raw`/`line` 与 `decode`（基本字符串转义与 `\uXXXX`）、`toml_int`（十进制/0x/0o/0b/`_`/符号）、`toml_float`（委托 `std.text.num` 的 `parse_f64`，含 inf/nan）、`toml_bool`、`toml_array_len`/`toml_array_at`；语法错误给行号且能继续读 |
 | `std/data/xml.c6` | `std.data.xml` | XML 零分配扫描（事件式，不做 DOM）：`xml_open` + `XmlReader.next`（`XML_START`/`XML_END`/`XML_SELF`/`XML_TEXT`）、`XmlEvent` 的 `name`/`text`/`attrs` 与 `attr_count`/`attr_at`/`attr`、`xml_unescape`（`&amp;` 等 5 个预定义实体 + `&#NNN;`/`&#xHH;`）；跳过注释/处理指令/DOCTYPE，CDATA 当文本，32 层标签配对校验，出错给字节位置 |
 | `std/data/json.c6` | `std.data.json` | JSON（RFC 8259）解析与写出，DOM 住在 `std.core.mem` 的 `Arena` 上：`Json`（`JNULL`/`JBOOL`/`JNUM`/`JSTR`/`JARR`/`JOBJ`）、`Arena` 的 `json_parse`/`json_parse_at`、`Json` 的 `get`/`at`/`count`/`key`、`get_str`/`get_num`/`get_bool`、`write`/`write_pretty`/`json_escape`/`json_unescape`（数字保留原文、`\uXXXX` 与代理对解码、深度上限 64） |
+| `std/data/jscan.c6` | `std.data.jscan` | 零分配 JSON 结构快扫（不建 DOM，只给原文 span 与标量）：`jscan_skip` 跳过一个值、`jscan_valid` 整串结构检查、`jscan_span` 顶层 key 取值区间、`jscan_decode` 解转义（`\"`/`\\`/`\/`/`\b`/`\f`/`\n`/`\r`/`\t`/`\uXXXX` 与代理对）、`jscan_str` 顶层字符串值解出、`jscan_int` 顶层整数/布尔（`[+-]?digits`，越界钳 I64_MIN/I64_MAX 不回绕，小数/指数/字符串/缺键回 0）、`jscan_at` 数组第 idx 元素 span / 负 idx 取个数；重复键取第一个、key 按原始字节比较、不做完整 RFC 8259 校验（迭代 O(n) 不递归） |
 | `std/data/bencode.c6` | `std.data.bencode` | Bencode（BEP 3，零分配）：`benc_writer` + `BencWriter` 的 `write_int`/`write_str`/`write_list`/`write_dict`/`write_end`、`benc_reader` + `BencReader.next` 的标记流（`BENC_INT`/`BENC_STR`/`BENC_LIST`/`BENC_DICT`/`BENC_END`）、`error_at`；整数/长度拒绝前导零与溢出，字典键排序交给调用方 |
 | `std/data/msgpack.c6` | `std.data.msgpack` | MessagePack（零分配）：`mp_writer` + `MpWriter` 的 `write_nil`/`write_bool`/`write_uint`/`write_int`/`write_f64`/`write_str`/`write_bin`/`write_array`/`write_map`、`mp_reader` + `MpReader.next` 得到 `MpTag`（类型/值/视图/元素个数）；读端支持定型整数、fixstr/str8/16/32、bin8/16/32、float32/float64，扩展类型与保留码 `c1` 一律 -1 |
 | `std/data/protobuf.c6` | `std.data.protobuf` | protobuf 线格式（零分配）：`pb_writer`/`pb_reader` 两个工厂 + `PbWriter` 的 `write_key`/`write_tag_*`/`write_fixed*`/`write_str`/`put`/`mark`/`mark_end`、`PbReader.next` 得到 `PbField`（字段号/线类型/视图/整数）与 `as_*` 访问器、`packed` 迭代器 `PbIter`；`skip` 支持未知字段与 group 配对；配套 `tools/protoc6` 把 `.proto` 生成结构体与 `init`/`size`/`encode`/`decode` |
@@ -225,7 +227,7 @@
 | `std/data/midi.c6` | `std.data.midi` | 标准 MIDI 文件：`midi_info` 解 `MThd`（格式/轨数/division，含 SMPTE 分支），`midi_track_at` 按 `MTrk` 取轨，`midi_vlq` 解 1~4 字节变长量，`midi_event_at` 解通道消息 / meta / sysex（running status 不支持） |
 | `std/net/smtp.c6` | `std.net.smtp` | SMTP：`smtp_reply` 解三位状态码（`250-` 表示还有后续行、`250 ` 是末行），`smtp_cmd` 拼「动词 + 参数 + CRLF」并拒 CR/LF 注入，`smtp_data` 做 DATA 段的三件事（CRLF 归一、行首点再补点、末尾 `.<CRLF>`） |
 | `std/net/ftp.c6` | `std.net.ftp` | FTP：`ftp_reply` 解状态码与多行标志，`ftp_pasv` 从 `227 …(h1,h2,h3,h4,p1,p2)` 拼出地址与端口（`p1*256+p2`），`ftp_cmd` 拼命令，`ftp_list_line` 解类 Unix 长格式、`ftp_mlsd_line` 解 `type=…;size=…; name` |
-| `std/net/redis.c6` | `std.net.redis` | RESP：`resp_parse` 解 `+`/`-`/`:`/`$`/`*` 五种类型（给出内容偏移、长度、整段字节数，`$-1`/`*-1` 是 null），`resp_encode_bulk`/`resp_encode_int`/`resp_encode_array_hdr`/`resp_encode_cmd` 负责编码；数组只解头 |
+| `std/net/redis.c6` | `std.net.redis` | RESP：`resp_parse` 解 `+`/`-`/`:`/`$`/`*` 五种类型（给出内容偏移、长度、整段字节数，`$-1`/`*-1` 是 null），`resp_encode_bulk`/`resp_encode_int`/`resp_encode_array_hdr`/`resp_encode_cmd`/`resp_encode_cmds`（切片数组版，保留含 NUL 的任意字节，先量总长再写、容量不够返回 -1 且不改 dst）负责编码；数组只解头；声明长度/个数严格只收 -1 或 0..I32_MAX，全程 i64 边界检查（不再 `(int)` 截断越界），超限返回 -1 |
 | `std/net/telnet.c6` | `std.net.telnet` | Telnet：`telnet_parse` 分别返回协商命令（WILL/WONT/DO/DONT/SB…SE）、普通数据字节、`IAC IAC` 转义的 0xFF，`telnet_reply` 按方向给应答（WILL→DO、DO→WILL），`telnet_unescape` 丢协商、还原 0xFF |
 | `std/container/fenwick.c6` | `std.container.fenwick` | 树状数组（**方法**：`f.init`/`f.add`/`f.sum`/`f.range`/`f.all`/`f.lower`）：单点加、前缀与区间和、按前缀和二分定位；存储由调用方给（`n+1` 个 `i64`） |
 | `std/container/segtree.c6` | `std.container.segtree` | 迭代线段树（2n 数组，**方法**：`t.init`/`t.set`/`t.add`/`t.get`/`t.range`/`t.all`）：按 `SEG_SUM`/`SEG_MIN`/`SEG_MAX` 建树，点赋值/点加/闭区间聚合 |
@@ -412,7 +414,7 @@
 
 
 | `std/data/x509.c6` | `std.data.x509` | X.509 v3 证书解析（零分配，只读）：`x509_parse` 借 `std.encoding.asn1` 拆 `tbsCertificate`/`signatureAlgorithm`/`signatureValue`，给出 `version`/`serial`（十六进制）/`sig_alg`（点分 OID）/`issuer` 与 `subject` 的 CN·O·C/`not_before`·`not_after`（6 个整数）/`spki` 视图/`key_bits`（RSA 模数位数）/`sig` 视图；不验签、不验链、不处理 PEM，坏结构返回 `valid=0` |
-| `std/data/jwt.c6` | `std.data.jwt` | JWS 紧凑格式（JWT）解析与 HMAC 验签（零分配）：`jwt_verify(token, n, key, klen, hdrbuf, hcap, paybuf, pcap)` 解出 `Jwt`（`header`/`payload` 视图 + `alg`），支持 HS256/HS384/HS512，签名按常量时间比较；`alg=none`、RS/ES/PS 与签名长度不符一律拒绝；不解析 JSON、不校验 `exp`/`nbf` |
+| `std/data/jwt.c6` | `std.data.jwt` | JWS 紧凑格式（JWT）解析与 HMAC 验签/签发（零分配）：`jwt_verify(token, n, key, klen, hdrbuf, hcap, paybuf, pcap)` 解出 `Jwt`（`header`/`payload` 视图 + `alg`），支持 HS256/HS384/HS512，签名按常量时间比较；`jwt_sign_hs256(payload, key, out)` 固定 header `{"alg":"HS256","typ":"JWT"}` 三段式 HMAC-SHA256 签发（成功返回长度并补 NUL，容量不够/空指针/超 `JWT_SIGN_PAYLOAD_MAX` 2048 字节一律 -1 且不改 out）；`alg=none`、RS/ES/PS 与签名长度不符一律拒绝；不解析 JSON、不校验 `exp`/`nbf` |
 
 | `std/data/gif.c6` | `std.data.gif` | GIF87a/89a 解码（零分配）：`gif_info` 给画布尺寸/全局调色板/帧数/背景色，`gif_frame`/`gif_decode` 按索引取帧并解成 RGBA8888；支持全局/局部调色板、图形控制扩展（透明色/延迟/处置方式）、隔行扫描（4 遍重排）、多帧；不合成画布、不处理处置方式 |
 | `std/data/tiff.c6` | `std.data.tiff` | 基线 TIFF 解码（零分配）：`tiff_info` 读 IFD（尺寸/样本数/位深/压缩/光度/条带数），`tiff_decode` 逐条带解压成 RGBA；支持 II/MM 字节序、STRIP 组织、8 位、chunky、压缩 none/Deflate(zlib)/PackBits、RGB 与 BlackIsZero/WhiteIsZero 灰度、1/3/4 样本；LZW/JPEG/16 位/分平面/分块不支持 |
@@ -4956,8 +4958,96 @@ cmake --build build --target std-docs
   + `stdtest` 的 `deps` 映射（rsa→sha256/sha512/bits；ecdsa 无额外依赖；x509→asn1/
     str/rsa/ecdsa/sha256/sha512/bits；webpki→asn1/x509/rsa/ecdsa/sha256/sha512/
     punycode/str/utf8/bits）。
-- 错误码用模块内 `enum Error`（std 号段自动管理，不写 `errbase.def`）；`std/` 到 **405**
+- 错误码用模块内 `enum Error`（std 号段自动管理，不写 `errbase.def`）；`std/` 到 **407**
   个模块（encoding 59 / net 70）。
+
+### 第九十六批：从 airouter 归纳的通用原语（`strmap` / `jscan` / `str` / `base64` / `fs` / `jwt` / `redis`）
+
+这一批没有新示例、也不加 `C6_STD_TARGETS` / `C6_TEST_ALL` 用例：两件新增模块（`std/container/strmap.c6`
+与 `std/data/jscan.c6`）是下游 airouter 在请求热路径与装载期索引里反复手写的原语，另外五件是在既有
+模块上补强（`str` / `base64` / `fs` / `jwt` / `redis`）。全部零分配、不引第三方依赖、纯 c6；新增模块的
+`tests/regression.sh` `stdtest` 依赖映射均为 `deps=""`。按既有先例，本批不改 `tcc/tccgen.c` 与
+`docs/reference/grammar.md`（新模块错误码走 std 号段自动管理，不写 `errbase.def`）。
+
+**`std/container/strmap.c6`**——只读字符串键索引 `StrMap`（借用调用方 `keys` / `slots`，零分配）：
+
+- API：`strmap_slots_for(nkeys)` 返回 >=2*nkeys 的最小 2 的幂（`nkeys==0` 或超 `STRMAP_MAX_KEYS`
+  =1<<23 返回 0）；`m.build(keys, nkeys, slots, cap)`（`int!error`）校验入参后把 `slots` 清零为 -1
+  并按 FNV-1a 64 开放寻址 + 线性探测插入；`m.get(key)` 命中返回 keys 下标、未命中/未构建/坏切片
+  -1（探测上限 cap 次防坏表死循环）；`count()`/`has(key)`/`key_at(i, &out)`。
+- 边界与语义：只记两个指针 + 计数，**不分配、不释放、不复制键字节、不删除、不扩容、不排序**；
+  key 按内容（`char[:]` 的字节与长度）比较，空表 `get` 一律 -1；重复 key 整表 `INVAL` 失败并复位
+  为未构建状态（不留半张表）；`cap` 必须是 2 的幂且 >= 2*nkeys（负载因子 <= 0.5）；键字节生命周期
+  由调用方保证（建表后 `keys` 的 data/len 不能再变）。
+- 验证：`./c6c/build/c6c -I . -I std -test std/container/strmap.c6` → 10 test(s), 0 failure(s)。
+
+**`std/data/jscan.c6`**——零分配 JSON 结构快扫（不建 DOM，只给原文 span 与标量）：
+
+- API：`jscan_skip(b, i)` 跳过一个值返回其后下标（坏值/未闭合 -1）；`jscan_valid(b)` 整串为一个
+  结构合法值且余料只有空白（1/0）；`jscan_span(b, key, &out)` 顶层 key 的取值区间（1 命中 /
+  0 没有或不是对象）；`jscan_decode(raw, out)` 解含引号 raw 的转义（`\"` `\\` `\/` `\b` `\f`
+  `\n` `\r` `\t` `\uXXXX` 与代理对，落单代理/坏十六进制 -1，先量后写、放不下不写半截）；
+  `jscan_str(b, key, out)` 顶层字符串值解码；`jscan_int(b, key, &out)` 顶层整数或布尔
+  （`true/false`→1/0，词法 `[+-]?digits`，前导零按十进制，小数/指数/字符串/对象/缺键回 0，
+  **越界钳位到 I64_MIN/I64_MAX 并返回 1，绝不回绕**，如 2^64+1 → I64_MAX）；`jscan_at(arr, idx, &out)`
+  取数组第 idx 元素原文 span（`idx<0` 返回元素个数，非数组/截断/尾逗号 -1）。
+- 边界与语义：只 import `std.core.types`（不把 `std.text.str` 的 `struct Str` 带进来），对外一律
+  `char[:]`；输出是输入 `b` 的视图或写调用方缓冲，不分配/不复制/不拥有；有意不做完整 RFC 8259
+  校验（只跟踪括号深度、引号与 `,` 后不能立刻闭合，不校验括号类型配对/缺逗号/嵌套深度，迭代 O(n)
+  不递归）；重复键取第一个、key 按原始字节精确比较（不解 `\u`、不做大小写折叠）。与
+  `std.data.json` 的分工：json 是 Arena DOM（控制面/配置与整棵文档随机访问），jscan 是热路径只读
+  几个顶层键。
+- 验证：`./c6c/build/c6c -I . -I std -test std/data/jscan.c6` → 8 test(s), 0 failure(s)。
+
+**`std/text/str.c6`**——补 `to_i64` 与 `eq_ct`：
+
+- `to_i64(&out)`：十进制有符号 64 位解析（允许两端空白与单个前导 `+`/`-`），覆盖完整
+  I64_MIN..I64_MAX；错误码 1/2/3/4 与 `to_int`/`to_u64` 对齐（1 空、2 不是数字、3 越界、4 没有
+  数字），`*out` 只在成功时写；负端绝对值上限 9223372036854775808，先判后乘全程 u64 不回绕。
+- `eq_ct(char[:] o)`：常数时间逐字节比较（无符号 XOR 累积、不提前返回），长度不等先返回 0
+  （长度本身不是秘密）；空串口径与 `cmp`/`eq` 一致，有长度却无字节不解引用直接判不等。
+- 验证：`./c6c/build/c6c -I . -I std -test std/text/str.c6` → 29 test(s), 0 failure(s)。
+
+**`std/encoding/base64.c6`**——补严格标准表判据 `b64_strict_valid` / `b64_strict_decoded_len`：
+
+- 与既有宽容解码分开的一层：只认标准表 `A-Za-z0-9+/`、不认 URL-safe `-`/`_` 与任何 ASCII 空白、
+  长度必须 `%4==0`、`=` 只允许末尾 0/1/2 个且补齐规则正确、尾字符未用低位必须为 0（canonical，
+  `Zg==` 收 `Zh==` 拒）；空输入/长度 <=0/空指针按非法处理（valid 0、decoded_len -1）。
+- `b64_strict_decoded_len(s)` 合法返回 >0 字节数且与 `b64_decoded_len(s, 0, 1)` 对平；既有
+  `b64_decoded_len`/`b64_decode` 的宽容语义（跳空白、不查 canonical 尾位）不变。
+- 验证：`./c6c/build/c6c -I . -I std -test std/encoding/base64.c6` → 17 test(s), 0 failure(s)。
+
+**`std/os/fs.c6`**——补原子写 `fs_write_atomic(char *dir, char *path, char[:] data, u32 mode)`：
+
+- 同目录 `O_EXCL` 临时文件 → 写全（EINTR 重试）→ `fsync(tmp)` → `close` → `rename(tmp, path)`
+  → `fsync(dir)` 最佳努力；`fsync(tmp)` 失败**不 rename** 并清临时文件，任何失败路径都清掉临时
+  文件、不留半成品；rename 成功后目录 fsync 失败不影响成功结果（只影响崩溃持久性）。
+- 错误（`std.core.err`）：空路径/空数据 `INVAL`，`dir`/`path` 达 `PATH_MAX` 或临时名放不下
+  `RANGE`，建临时/写/fsync/close/rename 失败 `IO`（消息含 `"fsync"` 便于定位）。
+- 验证：`./c6c/build/c6c -I . -I std -test std/os/fs.c6` → 16 test(s), 0 failure(s)。
+
+**`std/data/jwt.c6`**——补 HS256 签发 `jwt_sign_hs256(char[:] payload, char[:] key, char[:] out)`：
+
+- 固定 header `{"alg":"HS256","typ":"JWT"}`，结果 `hdr.payload.sig` 三段 Base64URL（无填充）写进
+  `out`，成功返回写入长度并在 `out.data[len]` 补 NUL（要求 `len+1 <= out.len`）；容量不够/空 `out`/
+  空指针/负长度/`payload.len > JWT_SIGN_PAYLOAD_MAX`（2048 字节）一律返回 -1 且 `out` 一个字节
+  都不改；空 `payload` 可签（但既有 `jwt_verify` 要求每段非空，不接受空载荷段，语义不变）。
+- `payload` 是调用方已序列化的 JSON 字节（不做 JSON 校验）；`key` 任意字节、空 key 合法；不分配，
+  中间串在栈上拼，故有 2048 字节上限（更大载荷请用流式接口自行组装）；不做 `exp`/`nbf` 校验。
+- 验证：`./c6c/build/c6c -I . -I std -test std/data/jwt.c6` → 72 test(s), 0 failure(s)。
+
+**`std/net/redis.c6`**——RESP 长度加固与切片命令编码：
+
+- 加固：`$` 的声明长度与 `*` 的声明个数只接受 -1（null）或 `0..I32_MAX`（2147483647），超过/小于
+  -1 一律返回 -1；解析长度/个数与计算 `data_off`/`total` 全程 i64，先确认 v 落在 [-1, I32_MAX]
+  再做边界检查，杜绝 `(int)` 截断与加法回绕；`:` 整数仍走 `resp_int`（i64，上限 1e12，乘加前先判
+  上界防回绕）。
+- 新增 `resp_encode_cmds(char[:] *argv, int argc, char *dst, int cap)`：与 `resp_encode_cmd` 同形
+  （数组头 + 每项 bulk），收切片数组、保留切片里的任意字节（含 NUL 与非 NUL 结尾）；先量总长再
+  写，容量不够返回 -1 且 `dst` 一个字节都不写；`argv`/`dst` 为空、`argc<=0`、负长度或坏切片返回 -1。
+- 验证：`./c6c/build/c6c -I . -I std -test std/net/redis.c6` → 30 test(s), 0 failure(s)。
+
+---
 
 ### 第九十四批：QUIC 与 HTTP/3（`quic` / `aead` / `hpack` / `qpack` / `h3` / `quichp` / `quictls` / `quicrecovery` / `quicstream` / `quicconn` / `h3conn` / `h3c` / `h3d` / `quicd`）
 

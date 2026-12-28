@@ -7,6 +7,7 @@
  *     if (resp_parse(buf, n, 0, &r) == 1)
  *         // r.type / r.integer / r.len / r.data_off / r.total
  *     resp_encode_cmd(argv, argc, out, (int)sizeof out);   // *n + 各 $len 块
+ *     resp_encode_cmds(slices, argc, out, (int)sizeof out); // 切片版，保留 NUL
  *
  * 五种类型前缀：`+` 简单串、`-` 错误、`:` 整数、`$` 批量串、`*` 数组。行尾都是
  * CRLF；批量串在长度行之后跟数据与 CRLF；长度/个数为 `-1` 表示 null。
@@ -19,9 +20,20 @@
  * - 数组只解头（元素要调用方按 `total` 递进继续解）；
  * - `resp_parse` 不认行内联命令（inline command），也不做管道批处理；
  * - `resp_encode_bulk` 写 `$len\r\n…\r\n`，`resp_encode_int` 写 `:v\r\n`，
- *   `resp_encode_array_hdr` 写 `*n\r\n`，`resp_encode_cmd` 把 `argv` 编成数组 +
- *   批量串（Redis 客户端发命令的标准形态）；
- * - 容量不够一律返回 -1。
+ *   `resp_encode_array_hdr` 写 `*n\r\n`，`resp_encode_cmd` 把 NUL 结尾 C 串
+ *   `argv` 编成数组 + 批量串（Redis 客户端发命令的标准形态）；
+ * - **严格上限**：`$` 的声明长度与 `*` 的声明个数只接受 -1（null）或
+ *   0..I32_MAX（2147483647），超过/小于 -1 一律返回 -1；解析长度/个数与
+ *   计算 `data_off`/`total` 全程用 i64，先确认 v 落在 [-1, I32_MAX] 再做
+ *   边界检查，杜绝 `(int)` 截断与加法回绕；`:` 整数仍走 resp_int（i64，
+ *   上限 1e12 不变，乘加前先判上界防回绕）；
+ * - **切片命令编码**：`resp_encode_cmds(char[:] *argv, int argc, char *dst,
+ *   int cap)` 与 `resp_encode_cmd` 同形状（数组头 + 每项 bulk），但收切片
+ *   数组，保留切片里的任意字节（含 NUL 与非 NUL 结尾）；先量总长再写，
+ *   容量不足返回 -1 且 dst 一个字节都不写；`argv`/`dst` 为空、`argc<=0`、
+ *   非法切片（负长度或正长度却无数据）返回 -1；
+ * - 容量不够一律返回 -1（`resp_encode_cmd`/`resp_encode_bulk`/`resp_encode_int`/
+ *   `resp_encode_array_hdr` 逐项写，可能留下已写前缀；`resp_encode_cmds` 原子）；
  */
 #include <string.h>
 
@@ -60,16 +72,34 @@ static int resp_int(const u8 *p, int off, int end, i64 *out)
         i++;
     }
     for (; i < end; i++) {
+        i64 d = 0;
+
         if (p[i] < '0' || p[i] > '9')
             return -1;
-        v = v * 10 + (i64)(p[i] - '0');
-        digits++;
-        if (v > 1000000000000LL)
+        d = (i64)(p[i] - '0');
+        if (v > (1000000000000LL - d) / 10)
             return -1;
+        v = v * 10 + d;
+        digits++;
     }
     if (!digits)
         return -1;
     *out = v * sign;
+    return 1;
+}
+
+/* 解 `$`/`*` 行声明的长度/个数：返回行尾下标并严格卡范围 [-1, I32_MAX] */
+static int resp_count(const u8 *p, int n, int off, int *end, i64 *v)
+{
+    int e = resp_line_end(p, n, off + 1);
+
+    if (e < 0)
+        return -1;
+    if (resp_int(p, off + 1, e, v) != 1)
+        return -1;
+    if (*v < -1 || *v > 2147483647LL)
+        return -1;
+    *end = e;
     return 1;
 }
 
@@ -110,12 +140,9 @@ int resp_parse(const void *src, int n, int off, Resp *out)
         return 1;
     }
     case '$': {
-        i64 v = 0;
+        i64 v = 0, data_at = 0, total = 0;
 
-        end = resp_line_end(p, n, off + 1);
-        if (end < 0)
-            return -1;
-        if (resp_int(p, off + 1, end, &v) != 1)
+        if (resp_count(p, n, off, &end, &v) != 1)
             return -1;
         out->len = (int)v;
         if (v == -1) {
@@ -123,22 +150,21 @@ int resp_parse(const void *src, int n, int off, Resp *out)
             out->total = end + 2 - off;
             return 1;
         }
-        if (v < 0 || end + 2 + (int)v + 2 > n)
+        data_at = (i64)end + 2;
+        total = data_at + v + 2 - (i64)off;
+        if (total > (i64)n)
             return -1;
-        out->data_off = end + 2;
-        out->total = end + 2 + (int)v + 2 - off;
-        if (p[end + 2 + (int)v] != '\r'
-            || p[end + 2 + (int)v + 1] != '\n')
+        if (p[(int)(data_at + v)] != '\r'
+            || p[(int)(data_at + v + 1)] != '\n')
             return -1;
+        out->data_off = (int)data_at;
+        out->total = (int)total;
         return 1;
     }
     case '*': {
         i64 v = 0;
 
-        end = resp_line_end(p, n, off + 1);
-        if (end < 0)
-            return -1;
-        if (resp_int(p, off + 1, end, &v) != 1)
+        if (resp_count(p, n, off, &end, &v) != 1)
             return -1;
         out->len = (int)v;
         if (v == -1) {
@@ -146,8 +172,6 @@ int resp_parse(const void *src, int n, int off, Resp *out)
             out->total = end + 2 - off;
             return 1;
         }
-        if (v < 0)
-            return -1;
         out->data_off = end + 2;
         out->total = end + 2 - off;
         return 1;
@@ -290,6 +314,48 @@ int resp_encode_cmd(const char **argv, int argc, char *dst, int cap)
     return o;
 }
 
+static int resp_dec_len(int v)
+{
+    int k = 1;
+
+    while (v >= 10) {
+        v /= 10;
+        k++;
+    }
+    return k;
+}
+
+/* 切片版命令编码：与 resp_encode_cmd 同形（*n + 各 bulk），但逐项收 char[:]，
+ * 保留任意字节（含 NUL）。先量总长再写，容量不足一个字节都不写（原子）。 */
+int resp_encode_cmds(char[:] *argv, int argc, char *dst, int cap)
+{
+    i64 need = 0;
+    int i = 0, o = 0, r = 0;
+
+    if (!argv || !dst || argc <= 0 || cap < 0)
+        return -1;
+    need = 1 + resp_dec_len(argc) + 2;
+    for (i = 0; i < argc; i++) {
+        if (argv[i].len < 0 || (argv[i].len > 0 && !argv[i].data))
+            return -1;
+        need += 1 + resp_dec_len(argv[i].len) + 2;
+        need += (i64)argv[i].len + 2;
+    }
+    if (need > (i64)cap)
+        return -1;
+    r = resp_encode_array_hdr(argc, dst, cap);
+    if (r < 0)
+        return -1;
+    o = r;
+    for (i = 0; i < argc; i++) {
+        r = resp_encode_bulk(argv[i], dst + o, cap - o);
+        if (r < 0)
+            return -1;
+        o += r;
+    }
+    return o;
+}
+
 /* ---- 自测 ---- */
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
@@ -363,4 +429,76 @@ test "RESP：编码与坏数据" {
         return err(19, "数据不足应该 -1");
     if (resp_parse((u8 *)":abc\r\n", 6, 0, &r) != -1)
         return err(20, "非数字整数应该 -1");
+}
+
+test "RESP：严格长度上限与截断" {
+    Resp r = { 0 };
+    static u8 buf[16] = { 0 };
+
+    memcpy(buf, "$2147483647\r\n", 13);
+    if (resp_parse(buf, 13, 0, &r) != -1)
+        return err(21, "1.2 长度短数据应该 -1");
+    memcpy(buf, "$4294967300\r\n", 13);
+    if (resp_parse(buf, 13, 0, &r) != -1)
+        return err(22, "超 i32 长度应该 -1");
+    memcpy(buf, "*2147483647\r\n", 13);
+    if (resp_parse(buf, 13, 0, &r) != 1 || r.len != 2147483647
+        || r.total != 13)
+        return err(23, "数组头 1.2 计数应成功");
+    memcpy(buf, "*4294967300\r\n", 13);
+    if (resp_parse(buf, 13, 0, &r) != -1)
+        return err(24, "超 i32 个数应该 -1");
+    memcpy(buf, "$-1\r\n", 5);
+    if (resp_parse(buf, 5, 0, &r) != 1 || r.null != 1 || r.len != -1)
+        return err(25, "null 仍应成功");
+    memcpy(buf, "$-2\r\n", 5);
+    if (resp_parse(buf, 5, 0, &r) != -1)
+        return err(26, "负数长度应该 -1");
+    memcpy(buf, "*-2\r\n", 5);
+    if (resp_parse(buf, 5, 0, &r) != -1)
+        return err(27, "负数个数应该 -1");
+    memcpy(buf, ":999999999999\r\n", 15);
+    if (resp_parse(buf, 15, 0, &r) != 1
+        || r.integer != 999999999999LL)
+        return err(28, "冒号大整数应正确解析");
+}
+
+test "RESP：切片命令编码" {
+    char out[128] = { 0 };
+    char cmpbuf[128] = { 0 };
+    char val[5] = { 'a', 0, 'b', 0, 'c' };
+    char[:] sl[3] = { S("SET"), S("key"), { val, 5 } };
+    char[:] plain[3] = { S("SET"), S("key"), S("value") };
+    char[:] bad1[2] = { S("SET"), { 0, -1 } };
+    char[:] bad2[2] = { S("SET"), { 0, 2 } };
+    static const char *cargv[3] = { "SET", "key", "value" };
+    char want[33] = {
+        '*', '3', '\r', '\n', '$', '3', '\r', '\n', 'S', 'E', 'T',
+        '\r', '\n', '$', '3', '\r', '\n', 'k', 'e', 'y', '\r', '\n',
+        '$', '5', '\r', '\n', 'a', 0, 'b', 0, 'c', '\r', '\n'
+    };
+
+    if (resp_encode_cmds(sl, 3, out, (int)sizeof out) != 33
+        || memcmp(out, want, 33) != 0)
+        return err(29, "切片含 NUL 编码不对");
+    if (resp_encode_cmd(cargv, 3, cmpbuf, (int)sizeof cmpbuf) != 33)
+        return err(30, "旧命令编码长度不对");
+    memset(out, 0, sizeof out);
+    if (resp_encode_cmds(plain, 3, out, (int)sizeof out) != 33
+        || memcmp(out, cmpbuf, 33) != 0)
+        return err(31, "切片与 C 串结果应一致");
+    memset(out, 0x5a, sizeof out);
+    if (resp_encode_cmds(plain, 3, out, 32) != -1
+        || out[0] != 0x5a || out[31] != 0x5a || out[32] != 0x5a)
+        return err(32, "容量差 1 应 -1 且不写半截");
+    if (resp_encode_cmds(0, 3, out, (int)sizeof out) != -1)
+        return err(33, "空 argv 应 -1");
+    if (resp_encode_cmds(plain, 0, out, (int)sizeof out) != -1)
+        return err(34, "argc<=0 应 -1");
+    if (resp_encode_cmds(plain, 3, 0, 100) != -1)
+        return err(35, "空 dst 应 -1");
+    if (resp_encode_cmds(bad1, 2, out, (int)sizeof out) != -1)
+        return err(36, "负长度切片应 -1");
+    if (resp_encode_cmds(bad2, 2, out, (int)sizeof out) != -1)
+        return err(37, "无数据正长度切片应 -1");
 }

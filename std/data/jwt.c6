@@ -21,6 +21,21 @@
  * - 不解析 JSON、不校验 `exp`/`nbf`/`iss`/`aud`——这些交给
  *   `std.data.json` 与调用方的策略；
  * - 只认三段式（两个 `.`），段里的 '=' 可有可无（Base64URL 无填充）。
+ *
+ * 签发（HS256，见 `jwt_sign_hs256`）：
+ *
+ * - HTTP header 固定为 `{"alg":"HS256","typ":"JWT"}`（27 字节，与常见网关一致）；
+ * - `payload` 是调用方已序列化好的 JSON 字节（不做 JSON 校验）；`key` 任意字节，
+ *   空 key 合法（等价 HMAC 空密钥），但 `key.data==NULL && key.len>0` 拒绝；
+ * - 结果写成 `hdr.payload.sig` 三段 Base64URL（无填充），写进调用方缓冲 `out`；
+ *   成功时在末尾补 NUL（不计入返回值），故要求 `len + 1 <= out.len`；
+ *   容量不够、空 `out.data`、负长度或 `payload.len > JWT_SIGN_PAYLOAD_MAX`
+ *   （2048 字节）一律返回 -1，且 `out` 一个字节都不改；
+ * - 不分配：中间串（`b64(hdr).b64(payload)`，最多约 2.8 KiB）在栈上拼；
+ *   因此 payload 有明确上限，超限返回 -1（需要更大载荷请用 `std.encoding.sha256`
+ *   的流式接口自行组装，或分块签）；
+ * - 空 payload 可签（`hdr..sig`），但现有 `jwt_verify` 要求每段非空，
+ *   不接受空载荷段（其语义不变）；需要 `jwt_verify` 验通的请给非空 JSON。
  */
 #include <string.h>
 
@@ -137,6 +152,60 @@ Jwt jwt_verify(const void *token, int n, const void *key, int klen,
     return j;
 }
 
+/* 签发载荷的明文字节上限：无堆分配，中间签名串在栈上拼（见文件头）。 */
+#define JWT_SIGN_PAYLOAD_MAX 2048
+#define JWT_SIGN_PB_MAX 2736
+#define JWT_SIGN_IN_MAX 2784
+
+/* HS256 签发：固定 header `{"alg":"HS256","typ":"JWT"}`，三段式 Base64URL。
+ * 成功返回写入的令牌长度并在 out.data[len] 补 NUL（len+1 <= out.len）；
+ * 任何失败（容量不足/超上限/空指针/负长度）返回 -1 且不改 out。 */
+int jwt_sign_hs256(char[:] payload, char[:] key, char[:] out)
+{
+    char[:] hdr = S("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+    char hb[64] = { 0 };
+    char pb[JWT_SIGN_PB_MAX] = { 0 };
+    char sign[JWT_SIGN_IN_MAX] = { 0 };
+    char sig[64] = { 0 };
+    u8 mac[32] = { 0 };
+    int hlen = 0, plen = 0, slen = 0, siglen = 0, total = 0;
+    int payn = payload.len, keyn = key.len, ocap = out.len;
+
+    if (!out.data || ocap <= 0 || payn < 0 || keyn < 0)
+        return -1;
+    if ((!payload.data && payn > 0) || (!key.data && keyn > 0))
+        return -1;
+    if (payn > JWT_SIGN_PAYLOAD_MAX)
+        return -1;
+    hlen = b64_encoded_len((int)hdr.len, 0);
+    plen = b64_encoded_len(payn, 0);
+    siglen = b64_encoded_len(32, 0);
+    slen = hlen + 1 + plen;
+    total = slen + 1 + siglen;
+    if (slen > (int)sizeof sign || total + 1 > ocap)
+        return -1;
+    if (b64url_encode(hdr, hb, (int)sizeof hb) != hlen)
+        return -1;
+    if (plen > 0 && b64url_encode(payload, pb, (int)sizeof pb) != plen)
+        return -1;
+    memcpy(sign, hb, (usize)hlen);
+    sign[hlen] = '.';
+    if (plen > 0)
+        memcpy(sign + hlen + 1, pb, (usize)plen);
+    hmac_sha256(key.data, (usize)keyn, sign, (usize)slen, mac);
+    if (b64url_encode((char[:]){ (char *)mac, 32 }, sig,
+                      (int)sizeof sig) != siglen)
+        return -1;
+    memcpy(out.data, hb, (usize)hlen);
+    out.data[hlen] = '.';
+    if (plen > 0)
+        memcpy(out.data + hlen + 1, pb, (usize)plen);
+    out.data[slen] = '.';
+    memcpy(out.data + slen + 1, sig, (usize)siglen);
+    out.data[total] = 0;
+    return total;
+}
+
 /* ---- 自测 ---- */
 
 test "HS256 的已知令牌" {
@@ -243,4 +312,141 @@ test "HS512、alg 混淆与坏输入" {
                        pay, (int)sizeof pay).valid)
             return err(14, "签名长度不匹配应该失败");
     }
+}
+
+test "jwt_sign_hs256 签发与验签" {
+    char[:] payload = S("{\"sub\":\"u1\",\"exp\":9999999999}");
+    char tok[512] = { 0 }, hdr[128] = { 0 }, pay[256] = { 0 };
+    char copy[512] = { 0 };
+    int n = 0, i = 0, dots = 0;
+    Jwt j = { 0, 0, { { (char *)0, 0 } }, { { (char *)0, 0 } } };
+
+    n = jwt_sign_hs256(payload, S("s1"), (char[:]){ tok, (int)sizeof tok });
+    if (n <= 0 || tok[n] != 0)
+        return err(20, "签发应成功并在末尾补 NUL");
+    for (i = 0; i < n; i++)
+        if (tok[i] == '.')
+            dots++;
+    if (dots != 2)
+        return err(21, "令牌应为三段式（两个点）");
+    /* 固定 header 的 Base64URL 前缀 */
+    if (strncmp(tok, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", 37) != 0)
+        return err(22, "header 段应为固定的 HS256 header");
+    j = jwt_verify(tok, n, "s1", 2, hdr, (int)sizeof hdr, pay,
+                   (int)sizeof pay);
+    if (!j.valid || j.alg != JWT_ALG_HS256)
+        return err(23, "签出的令牌应验签通过且 alg=HS256");
+    if (!jwt_has(hdr, (int)j.header.s.len, "HS256"))
+        return err(24, "解出的 header 应含 HS256");
+    if (j.payload.s.len != payload.len
+        || memcmp(j.payload.s.data, payload.data, (usize)payload.len) != 0)
+        return err(25, "载荷应逐字节解码回原字节");
+    /* 换 key 验签失败 */
+    if (jwt_verify(tok, n, "s2", 2, hdr, (int)sizeof hdr, pay,
+                   (int)sizeof pay).valid)
+        return err(26, "换 key 验签应该失败");
+    /* 篡改签名段最后一个字符 */
+    memcpy(copy, tok, (usize)n + 1);
+    copy[n - 1] = copy[n - 1] == 'A' ? 'B' : 'A';
+    if (jwt_verify(copy, n, "s1", 2, hdr, (int)sizeof hdr, pay,
+                   (int)sizeof pay).valid)
+        return err(27, "篡改签名段应该失败");
+    /* 篡改载荷段（签名不变） */
+    memcpy(copy, tok, (usize)n + 1);
+    copy[37] ^= 0x01;
+    if (jwt_verify(copy, n, "s1", 2, hdr, (int)sizeof hdr, pay,
+                   (int)sizeof pay).valid)
+        return err(28, "篡改载荷段应该失败");
+    /* 与 RFC 7519 已知向量逐字节一致 */
+    {
+        char[:] p2 = S("{\"sub\":\"1234567890\",\"name\":\"John Doe\","
+                       "\"iat\":1516239022}");
+        char *want =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2"
+            "MjM5MDIyfQ."
+            "XbPfbIHMI6arZ3Y922BhjWgQzWXcXNrz0ogtVhfEd2o";
+        char ktok[512] = { 0 };
+        int kn = jwt_sign_hs256(p2, S("secret"),
+                                (char[:]){ ktok, (int)sizeof ktok });
+
+        if (kn != (int)strlen(want) || strcmp(ktok, want) != 0)
+            return err(29, "应与已知 HS256 向量逐字节一致");
+    }
+}
+
+test "jwt_sign_hs256 容量、空载荷与边界" {
+    char[:] payload = S("{\"a\":1}");
+    char full[256] = { 0 }, small[256] = { 0 }, tok[256] = { 0 };
+    char big[2049] = { 0 }, out2[2816] = { 0 };
+    char big2048[2048] = { 0 }, edge[2816] = { 0 };
+    u8 mac[32] = { 0 };
+    char raw[64] = { 0 };
+    int need = 0, n = 0, i = 0, rl = 0;
+    int ok = 1;
+
+    need = jwt_sign_hs256(payload, S("k"),
+                          (char[:]){ full, (int)sizeof full });
+    if (need <= 0)
+        return err(30, "基准签发应成功");
+    /* 容量刚好（need+1，留 NUL）成功；差 1 字节返回 -1 且 out 原样 */
+    n = jwt_sign_hs256(payload, S("k"),
+                       (char[:]){ full, need + 1 });
+    if (n != need || full[need] != 0)
+        return err(31, "容量刚好（含 NUL）应成功");
+    memset(small, 0x5a, sizeof small);
+    if (jwt_sign_hs256(payload, S("k"), (char[:]){ small, need }) != -1)
+        return err(32, "容量差 1 字节应返回 -1");
+    for (i = 0; i < (int)sizeof small; i++)
+        if ((u8)small[i] != (u8)0x5a)
+            ok = 0;
+    if (!ok)
+        return err(33, "容量不足时 out 一个字节都不该改");
+    /* 空载荷：三段式可签，签名可独立复核（现 jwt_verify 要求三段非空） */
+    n = jwt_sign_hs256((char[:]){ (char *)0, 0 }, S("k"),
+                       (char[:]){ tok, (int)sizeof tok });
+    if (n != 81 || tok[36] != '.' || tok[37] != '.' || tok[n] != 0)
+        return err(34, "空载荷应签成 hdr..sig（81 字节）");
+    hmac_sha256("k", 1, tok, 37, mac);
+    rl = b64url_decode((char[:]){ tok + 38, n - 38 }, raw,
+                       (int)sizeof raw);
+    if (rl != 32 || !sha256_eq(mac, (const u8 *)raw))
+        return err(35, "空载荷令牌的签名应匹配 hmac(hdr + \".\")");
+    if (jwt_sign_hs256(S(""), S("k"),
+                       (char[:]){ edge, (int)sizeof edge }) != n
+        || memcmp(edge, tok, (usize)n) != 0)
+        return err(36, "S(\"\") 与空切片应签出同一令牌");
+    if (jwt_verify(tok, n, "k", 1, raw, (int)sizeof raw, edge,
+                   (int)sizeof edge).valid)
+        return err(37, "jwt_verify 既有语义：空载荷段不接受");
+    /* 超上限（2049）返回 -1 且不改 out */
+    memset(big, 'a', sizeof big);
+    memset(out2, 0x5a, sizeof out2);
+    if (jwt_sign_hs256((char[:]){ big, 2049 }, S("k"),
+                       (char[:]){ out2, (int)sizeof out2 }) != -1)
+        return err(38, "超上限 payload 应返回 -1");
+    ok = 1;
+    for (i = 0; i < (int)sizeof out2; i++)
+        if ((u8)out2[i] != (u8)0x5a)
+            ok = 0;
+    if (!ok)
+        return err(39, "超上限失败不应改 out");
+    /* 正好上限 2048 字节可签 */
+    memset(big2048, 'b', sizeof big2048);
+    if (jwt_sign_hs256((char[:]){ big2048, 2048 }, S("k"),
+                       (char[:]){ edge, (int)sizeof edge }) != 2812)
+        return err(40, "2048 字节 payload 应可签（2812 字节）");
+    /* 空指针 / 负长度 / 零容量 */
+    if (jwt_sign_hs256(payload, S("k"), (char[:]){ (char *)0, 64 }) != -1
+        || jwt_sign_hs256(payload, S("k"), (char[:]){ small, 0 }) != -1
+        || jwt_sign_hs256(payload, S("k"), (char[:]){ small, -1 }) != -1
+        || jwt_sign_hs256((char[:]){ (char *)0, 5 }, S("k"),
+                          (char[:]){ small, (int)sizeof small }) != -1
+        || jwt_sign_hs256(payload, (char[:]){ (char *)0, 5 },
+                          (char[:]){ small, (int)sizeof small }) != -1)
+        return err(41, "空指针/负长度/零容量应返回 -1");
+    /* key.data=NULL 且 len=0 视为空密钥，允许 */
+    if (jwt_sign_hs256(payload, (char[:]){ (char *)0, 0 },
+                       (char[:]){ small, (int)sizeof small }) <= 0)
+        return err(42, "空指针配空长度 key 应视为空密钥允许");
 }

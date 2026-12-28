@@ -32,6 +32,7 @@
 #include <sys/types.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -322,6 +323,93 @@ void close(Dir *self)
     }
 }
 
+/* ---- 原子写文件 ---- */
+
+/* 临时名计数器：不跨进程保证唯一（进程间靠 pid），只防同进程重复调用撞名。
+   每次调用递增；O_EXCL 保证即使撞名也只会失败，不会覆盖已有文件。 */
+static unsigned long fs_atomic_seq = 0;
+
+/* 在 dir 下拼临时文件名 `<dir>/.tmp.<pid>.<seq>`（同目录才可能原子 rename）。
+   先算长度上限再 snprintf，宁可不做也不截断；放不下返回 -1。 */
+static int fs_atomic_tmp_name(char *dir, char *out, int cap)
+{
+    size_t dl = strlen(dir);
+    int sep = (dl > 0 && dir[(int)dl - 1] == '/') ? 0 : 1;
+    int n = 0;
+
+    /* ".tmp." 5 + pid<=20 + '.' 1 + seq<=20 + NUL 1 = 47 */
+    if (dl + (size_t)sep + 47 > (size_t)cap)
+        return -1;
+    fs_atomic_seq++;
+    n = snprintf(out, (size_t)cap, "%s%s.tmp.%ld.%lu", dir,
+                 sep ? "/" : "", (long)getpid(), fs_atomic_seq);
+    if (n < 0 || n >= cap)
+        return -1;
+    return 0;
+}
+
+/* 原子写：同目录建 O_EXCL 临时文件 → 写全 → fsync(tmp) → close →
+   rename(tmp, path) → fsync(dir) 最佳努力。返回 0 成功。
+
+   错误（std.core.err）：
+   - INVAL：dir/path 为空串或空指针，data.data 为空指针或 data.len <= 0；
+   - RANGE：dir/path 达到 PATH_MAX，或临时文件名在路径缓冲里放不下；
+   - IO：建临时文件、写、fsync（消息含 "fsync"）、close、rename 失败。
+   任何失败路径都会清掉临时文件，不留下半成品；rename 成功后的目录 fsync
+   失败不影响结果（只影响崩溃后的持久性）。 */
+int!error fs_write_atomic(char *dir, char *path, char[:] data, u32 mode)
+{
+    char tmp[PATH_MAX] = { 0 };
+    int fd = -1;
+    int dfd = -1;
+    int len = data.len;
+    int done = 0;
+    ssize_t w = 0;
+
+    if (!dir || !*dir || !path || !*path)
+        return err(std.core.err.INVAL, "fs_write_atomic: empty path");
+    if (!data.data || data.len <= 0)
+        return err(std.core.err.INVAL, "fs_write_atomic: empty data");
+    if (strlen(dir) >= PATH_MAX || strlen(path) >= PATH_MAX)
+        return err(std.core.err.RANGE, "fs_write_atomic: path too long");
+    if (fs_atomic_tmp_name(dir, tmp, (int)sizeof tmp) != 0)
+        return err(std.core.err.RANGE, "fs_write_atomic: temp name too long");
+    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, (mode_t)mode);
+    if (fd < 0)
+        return err(std.core.err.IO, "fs_write_atomic: open temp failed");
+    while (done < len) {
+        w = write(fd, data.data + done, (size_t)(len - done));
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0) {
+            close(fd);
+            unlink(tmp);
+            return err(std.core.err.IO, "fs_write_atomic: write failed");
+        }
+        done += (int)w;
+    }
+    if (fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp);
+        return err(std.core.err.IO, "fs_write_atomic: fsync temp failed");
+    }
+    if (close(fd) != 0) {
+        unlink(tmp);
+        return err(std.core.err.IO, "fs_write_atomic: close temp failed");
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return err(std.core.err.IO, "fs_write_atomic: rename failed");
+    }
+    /* rename 成功后 fsync 目录只为崩溃恢复服务；失败不把已成功的写入报成失败 */
+    dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+    return 0;
+}
+
 /* ---- 自测 ---- */
 
 /* 测试都在 build/fs-test/ 下，跑完删干净；不依赖 std.os.io（少一份依赖）。 */
@@ -515,4 +603,175 @@ test "getcwd / chdir 往返" {
 small_ok:
     if (strlen(back) != 0 && strcmp(back, cwd) != 0)
         return err(52, "buffer 太小时写了半截");
+}
+
+/* ---- 原子写自测（独立目录 build/fs-atomic-test，不碰 build/fs-test） ---- */
+
+static char *fs_atomic_root(void) { return (char *)"build/fs-atomic-test"; }
+
+/* 1 = 目录里有残留的 .tmp.* 项，0 = 没有，-1 = 目录打不开 */
+static int fs_atomic_has_tmp(char *dir)
+{
+    Dir d = dir_open(dir);
+    Dir *pd = &d;
+    char name[256] = { 0 };
+    int rc = 0;
+    int saw = 0;
+
+    if (!pd->ok())
+        return -1;
+    while ((rc = pd->next(name, sizeof name, 0)) > 0) {
+        if (strncmp(name, ".tmp.", 5) == 0)
+            saw = 1;
+    }
+    pd->close();
+    if (rc < 0)
+        return -1;
+    return saw;
+}
+
+static int fs_atomic_read_eq(char *path, char *want, int wlen)
+{
+    char buf[64] = { 0 };
+    FILE *f = fopen(path, "rb");
+    int n = 0;
+
+    if (!f)
+        return 0;
+    n = (int)fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    if (n != wlen)
+        return 0;
+    return memcmp(buf, want, (size_t)wlen) == 0;
+}
+
+test "fs_write_atomic 新建与覆盖、不残留临时文件" {
+    StatInfo st = { 0 };
+    char *dir = fs_atomic_root();
+    char *p = (char *)"build/fs-atomic-test/atomic.txt";
+    char *d1 = (char *)"hello\nworld";
+    char *d2 = (char *)"bye";
+
+    fs_mkdir_p(dir, 0755) catch e { return err(60, "建原子写测试目录失败"); };
+    fs_write_atomic(dir, p, (char[:]){ d1, 11 }, 0644)
+        catch e { return err(61, "新建原子写失败"); };
+    fs_stat(p, &st) catch e { return err(62, "stat 新建文件失败"); };
+    if (!st.is_file || st.size != 11)
+        return err(63, "新建文件类型或大小不对");
+    if (!fs_atomic_read_eq(p, d1, 11))
+        return err(64, "新建文件内容不对");
+    if (fs_atomic_has_tmp(dir) != 0)
+        return err(65, "新建后残留了 .tmp 文件");
+
+    fs_write_atomic(dir, p, (char[:]){ d2, 3 }, 0644)
+        catch e { return err(66, "覆盖原子写失败"); };
+    fs_stat(p, &st) catch e { return err(67, "stat 覆盖文件失败"); };
+    if (st.size != 3)
+        return err(68, "覆盖后大小不对");
+    if (!fs_atomic_read_eq(p, d2, 3))
+        return err(69, "覆盖后内容不对");
+    if (fs_atomic_has_tmp(dir) != 0)
+        return err(70, "覆盖后残留了 .tmp 文件");
+
+    /* 目录参数带结尾斜杠也不应拼出双斜杠或越界 */
+    fs_write_atomic((char *)"build/fs-atomic-test/", p,
+                    (char[:]){ d1, 11 }, 0644)
+        catch e { return err(93, "带结尾斜杠的目录原子写失败"); };
+    if (!fs_atomic_read_eq(p, d1, 11))
+        return err(94, "带结尾斜杠时内容不对");
+    if (fs_atomic_has_tmp(dir) != 0)
+        return err(95, "带结尾斜杠时残留了 .tmp 文件");
+
+    fs_remove(p) catch e { return err(71, "清理原子写文件失败"); };
+    fs_rmdir(dir) catch e { return err(72, "清理原子写目录失败"); };
+}
+
+test "fs_write_atomic 失败路径不留临时文件、不改旧内容" {
+    char *dir = fs_atomic_root();
+    char *p = (char *)"build/fs-atomic-test/keep.txt";
+    char *old = (char *)"old";
+    char big[PATH_MAX + 8] = { 0 };
+    int seen = -1;
+
+    fs_mkdir_p(dir, 0755) catch e { return err(73, "建原子写失败测试目录失败"); };
+    fs_write_atomic(dir, p, (char[:]){ old, 3 }, 0644)
+        catch e { return err(74, "写旧内容失败"); };
+
+    /* 目录不存在：IO，目标不存在 */
+    seen = -1;
+    fs_write_atomic((char *)"build/fs-atomic-test/nope",
+                    (char *)"build/fs-atomic-test/nope/x.txt",
+                    (char[:]){ old, 3 }, 0644) catch e {
+        seen = e.id;
+        goto bad_dir_checked;
+    };
+    return err(75, "目录不存在时没有失败");
+bad_dir_checked:
+    if (seen != std.core.err.IO)
+        return err(76, "目录不存在时错误码不是 IO");
+    if (fs_exists((char *)"build/fs-atomic-test/nope/x.txt") != 0)
+        return err(77, "目录不存在时却建出了目标文件");
+
+    /* 空路径 / 空 dir / 空 data：INVAL，旧内容保持不变 */
+    seen = -1;
+    fs_write_atomic((char *)"", p, (char[:]){ old, 3 }, 0644) catch e {
+        seen = e.id;
+        goto empty_dir_checked;
+    };
+    return err(78, "空 dir 没有失败");
+empty_dir_checked:
+    if (seen != std.core.err.INVAL)
+        return err(79, "空 dir 错误码不是 INVAL");
+
+    seen = -1;
+    fs_write_atomic(dir, (char *)"", (char[:]){ old, 3 }, 0644) catch e {
+        seen = e.id;
+        goto empty_path_checked;
+    };
+    return err(80, "空 path 没有失败");
+empty_path_checked:
+    if (seen != std.core.err.INVAL)
+        return err(81, "空 path 错误码不是 INVAL");
+
+    seen = -1;
+    fs_write_atomic(dir, p, (char[:]){ (char *)0, 3 }, 0644) catch e {
+        seen = e.id;
+        goto null_data_checked;
+    };
+    return err(82, "空 data 指针没有失败");
+null_data_checked:
+    if (seen != std.core.err.INVAL)
+        return err(83, "空 data 错误码不是 INVAL");
+    if (!fs_atomic_read_eq(p, old, 3))
+        return err(84, "参数失败后旧内容被改了");
+
+    /* 零长度切片（data 非空但为空内容）：INVAL，旧内容保持不变 */
+    seen = -1;
+    fs_write_atomic(dir, p, (char[:]){ old, 0 }, 0644) catch e {
+        seen = e.id;
+        goto zero_len_checked;
+    };
+    return err(90, "零长度 data 没有失败");
+zero_len_checked:
+    if (seen != std.core.err.INVAL)
+        return err(91, "零长度 data 错误码不是 INVAL");
+    if (!fs_atomic_read_eq(p, old, 3))
+        return err(92, "零长度 data 失败后旧内容被改了");
+
+    /* 超长路径：RANGE，不写任何东西 */
+    memset(big, 'a', PATH_MAX);
+    seen = -1;
+    fs_write_atomic(dir, big, (char[:]){ old, 3 }, 0644) catch e {
+        seen = e.id;
+        goto long_path_checked;
+    };
+    return err(85, "超长 path 没有失败");
+long_path_checked:
+    if (seen != std.core.err.RANGE)
+        return err(86, "超长 path 错误码不是 RANGE");
+    if (fs_atomic_has_tmp(dir) != 0)
+        return err(87, "失败路径残留了 .tmp 文件");
+
+    fs_remove(p) catch e { return err(88, "清理 keep 文件失败"); };
+    fs_rmdir(dir) catch e { return err(89, "清理原子写失败测试目录失败"); };
 }
