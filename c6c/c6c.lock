@@ -71,7 +71,7 @@
     ["src/env.c6", 1270, "140d11d2"],
     ["src/header.c6", 44817, "4eaa3911"],
     ["src/iface.c6", 26776, "865311ed"],
-    ["src/ir.c6", 41552, "ea9ca70d"],
+    ["src/ir.c6", 78686, "541e9ec9"],
     ["src/ld.c6", 117602, "faaf6f4c"],
     ["src/ldr.c6", 55014, "e9c22e1f"],
     ["src/ldscript.c6", 111438, "917e9eba"],
