@@ -668,6 +668,24 @@ static int ir_opt_level(void)
     return IR_OPT_LEVEL;
 }
 
+/* 函数内联开关与符号名回调：由 main.c6 在 native x64 的 -O2/-O3 下打开。
+ * ir.c6 在 x64.c6 之前 include，看不到 X64 符号表，所以用回调查名字；
+ * 其它后端（C99/LLVM/wasm/-S/aarch64）保持关闭，输出逐字节不变。 */
+static const char *(*IR_SYM_NAME)(u32);
+static int IR_INLINE_ON;
+static int IR_INL_STATS_ON;
+
+static void ir_set_sym_name(const char *(*fn)(u32))
+{
+    IR_SYM_NAME = fn;
+}
+
+static void ir_set_inline(int on)
+{
+    IR_INLINE_ON = on ? 1 : 0;
+    IR_INL_STATS_ON = (on && getenv("C6C_INLINE_STATS")) ? 1 : 0;
+}
+
 /* 有副作用 / 控制流语义：dst 没人用也不能删 */
 static int ir_has_side_effect(u8 op)
 {
@@ -2344,11 +2362,733 @@ static void ir_fix_const_mov(IrFn *f)
     }
 }
 
+/* ---------------- 函数内联（-O2 native x64）----------------
+ * 候选是已经优化完的小函数：无变参/async/浮点/内联汇编/VLA/聚合局部量，
+ * 帧槽只允许访问自己的形参槽。调用点把实参写进新分配的调用者帧槽，再把
+ * 候选体深拷贝进来；同一轮 ir_optimize 后面的 mem2reg / 折叠 / 拷贝传播 /
+ * DCE 会把这些槽和参数传递清干净。所有映射与注册顺序都确定（按遇见顺序
+ * 编号，无地址/哈希遍历顺序），保证自举 fixpoint。 */
+#define IR_INL_MAXS 1024
+#define IR_INL_HSIZE 2048
+#define IR_INL_MAX_OPS 64
+#define IR_INL_MAX_VREG 128
+#define IR_INL_MAX_LBL 32
+#define IR_INL_MAX_PARAM 12
+#define IR_INL_CALLER_MAX 4096
+
+typedef struct IrInlineCand {
+    const char *name;
+    IrOp *ops;
+    u32 n;
+    u32 nvreg;
+    u32 nlbl;
+    u32 nparams;
+    u32 params[16];
+    u8 ptype[16];       /* 每个形参槽绑定时写回的宽度（可提升时用窄类型） */
+    u8 ret_type;
+    u8 has_nonvoid;
+    u16 ret_mask;
+    u64 *kpool;
+    u32 nk;
+    u32 emit_n;         /* 内联展开后产生的 op 数（预算用） */
+} IrInlineCand;
+
+static IrInlineCand IR_INL[IR_INL_MAXS];
+static u32 IR_INL_N;
+static u32 IR_INL_HT[IR_INL_HSIZE];
+
+static u32 ir_inl_slot_imm(u32 slot)
+{
+    return (u32)(int)(-16 * (int)(slot + 1u));
+}
+
+static u32 ir_inl_hash(const char *s)
+{
+    u32 h = 2166136261u;
+
+    while (*s) {
+        h ^= (u8)(*s);
+        h *= 16777619u;
+        s++;
+    }
+    return h & (IR_INL_HSIZE - 1u);
+}
+
+/* 返回候选下标 + 1；0 = 没有。开放寻址线性探测，确定性。 */
+static u32 ir_inl_find_idx(const char *name)
+{
+    u32 h = 0;
+    u32 p = 0;
+
+    if (!name || !name[0])
+        return 0;
+    h = ir_inl_hash(name);
+    for (p = 0; p < IR_INL_HSIZE; p++) {
+        u32 v = IR_INL_HT[(h + p) & (IR_INL_HSIZE - 1u)];
+
+        if (!v)
+            return 0;
+        if (strcmp(IR_INL[v - 1u].name, name) == 0)
+            return v;
+    }
+    return 0;
+}
+
+/* 返回类型匹配：c6c 前端会给每个函数末尾补一条不可达的 `ret I64 0`，void
+ * 函数显式 return 又是 IRT_VOID；IR 里的返回值就是 rax 的 64 位原始位，
+ * 所以只要调用点类型与任意一个非 void 返回类型同宽同符号（或候选全 void）
+ * 即可。 */
+static int ir_inl_ret_ok(const IrInlineCand *c, u8 t)
+{
+    u32 m = 0;
+    u32 k = 0;
+
+    if (!c->has_nonvoid)
+        return 1;
+    if (!ir_tint(t))
+        return 0;
+    m = c->ret_mask;
+    for (k = 1; k <= IRT_AGG; k++)
+        if ((m & (1u << k)) && ir_tcompat(t, (u8)k))
+            return 1;
+    return 0;
+}
+
+static void ir_inline_register(IrFn *f)
+{
+    IrInlineCand *c = 0;
+    u32 i = 0;
+    u32 j = 0;
+    u32 k = 0;
+    u32 p = 0;
+    u32 nv = 0;
+    u32 nl = 0;
+    u32 nk = 0;
+    u32 emit_n = 0;
+    u32 has_ret = 0;
+    u32 has_nonvoid = 0;
+    u32 has_void = 0;
+    u32 first_rt = IRT_VOID;
+    u32 ret_mask = 0;
+    u8 direct_ref[IR_INL_MAX_PARAM] = {0};
+    u8 ptype[IR_INL_MAX_PARAM] = {0};
+    u32 slot = 0;
+    u32 h = 0;
+    u32 placed = 0;
+
+    if (!IR_INLINE_ON || IR_OPT_LEVEL < 2)
+        return;
+    if (!f || !f->name || !f->name[0] || f->n == 0)
+        return;
+    if (f->is_async_body || f->is_variadic)
+        return;
+    if (f->n > IR_INL_MAX_OPS || f->nvreg > IR_INL_MAX_VREG
+        || f->nlbl > IR_INL_MAX_LBL || f->nparams > IR_INL_MAX_PARAM)
+        return;
+    if (f->naggs)
+        return;
+    if (ir_inl_find_idx(f->name))
+        return;
+    if (IR_INL_N >= IR_INL_MAXS)
+        return;
+    nv = f->nvreg;
+    nl = f->nlbl;
+    nk = f->nk;
+    for (k = 0; k < f->nparams; k++) {
+        slot = f->params[k];
+        if (slot >= nv || slot >= IR_INL_MAX_VREG)
+            return;
+        for (j = 0; j < k; j++)
+            if (f->params[j] == slot)
+                return;
+    }
+    for (k = 0; k < f->nparams; k++) {
+        direct_ref[k] = 0;
+        ptype[k] = IRT_U64;
+    }
+
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+        u8 op = o->op;
+        u8 fm = 0;
+        u8 lm = 0;
+
+        if (op >= IRK_N)
+            return;
+        switch (op) {
+        case IR_VASTART: case IR_VAARG: case IR_VAEND:
+        case IR_JMPIND: case IR_LABELADDR:
+        case IR_ALLOCA: case IR_SETRSP:
+        case IR_COPY: case IR_MEMCPY: case IR_MEMSET:
+        case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV:
+        case IR_FNEG: case IR_F2I: case IR_I2F: case IR_FCVT:
+            return;
+        case IR_COMMENT:
+            if (o->imm & 0x80000000u)
+                return;
+            break;
+        default:
+            break;
+        }
+        if (o->type > IRT_AGG || o->type == IRT_F32 || o->type == IRT_F64
+            || o->type == IRT_AGG)
+            return;
+        fm = IR_FIELDS[op];
+        lm = IR_LABELS[op];
+        if (op == IR_ADDR) {
+            if ((o->flags & 3u) == 0) {
+                u32 sl = 0;
+                int found = 0;
+
+                if (o->flags != 0 || o->a != 0)
+                    return;
+                if ((int)o->imm >= 0 || (o->imm & 15u) != 0)
+                    return;
+                sl = (0u - o->imm) / 16u - 1u;
+                for (p = 0; p < f->nparams; p++)
+                    if (f->params[p] == sl) {
+                        found = 1;
+                        break;
+                    }
+                if (!found)
+                    return;
+            } else {
+                if (o->flags & 4u) {
+                    if (o->c >= nk)
+                        return;
+                }
+                if (o->a != 0 && o->a >= nv)
+                    return;
+            }
+        }
+        if (op == IR_CONSTK && o->imm >= nk)
+            return;
+        if ((lm & IRF_A) && o->a >= nl)
+            return;
+        if ((lm & IRF_B) && o->b >= nl)
+            return;
+        if ((lm & IRF_C) && o->c >= nl)
+            return;
+        if ((fm & IRF_DST) && o->dst >= nv)
+            return;
+        if ((fm & IRF_A) && !(lm & IRF_A)) {
+            if (op == IR_ADDR) {
+                /* 已校验：a==0 是哨兵，否则 < nv */
+            } else if (op == IR_RET) {
+                if (o->type != IRT_VOID && o->a >= nv)
+                    return;
+            } else if (o->a >= nv) {
+                return;
+            }
+        }
+        if ((fm & IRF_B) && !(lm & IRF_B)) {
+            if (!(op == IR_LEA && o->b == 0) && o->b >= nv)
+                return;
+        }
+        if ((fm & IRF_C) && !(lm & IRF_C)) {
+            if (o->c >= nv)
+                return;
+        }
+        if (op == IR_RET) {
+            has_ret = 1;
+            if (o->type == IRT_VOID) {
+                has_void = 1;
+            } else {
+                if (!ir_tint(o->type))
+                    return;
+                has_nonvoid = 1;
+                if (first_rt == IRT_VOID)
+                    first_rt = o->type;
+                ret_mask |= (1u << o->type);
+            }
+        }
+    }
+    if (!has_ret || (!has_nonvoid && !has_void))
+        return;
+
+    /* 形参槽若还被直接当 vreg 值用/定义，绑定宽度保守用 8 字节。 */
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+        u8 op = o->op;
+        u8 fm = IR_FIELDS[op];
+        u8 lm = IR_LABELS[op];
+        u32 v = 0;
+
+        if (fm & IRF_DST) {
+            v = o->dst;
+            for (k = 0; k < f->nparams; k++)
+                if (f->params[k] == v)
+                    direct_ref[k] = 1;
+        }
+        if ((fm & IRF_A) && !(lm & IRF_A)) {
+            if (!((op == IR_ADDR && o->a == 0)
+                  || (op == IR_RET && o->type == IRT_VOID))) {
+                v = o->a;
+                for (k = 0; k < f->nparams; k++)
+                    if (f->params[k] == v)
+                        direct_ref[k] = 1;
+            }
+        }
+        if ((fm & IRF_B) && !(lm & IRF_B)) {
+            if (!(op == IR_LEA && o->b == 0)) {
+                v = o->b;
+                for (k = 0; k < f->nparams; k++)
+                    if (f->params[k] == v)
+                        direct_ref[k] = 1;
+            }
+        }
+        if ((fm & IRF_C) && !(lm & IRF_C)) {
+            v = o->c;
+            for (k = 0; k < f->nparams; k++)
+                if (f->params[k] == v)
+                    direct_ref[k] = 1;
+        }
+    }
+
+    /* 每个形参槽只由一条 ADDR + 一条同类型 LOAD 访问时（mem2reg 提升后的
+     * 标准形态），绑定 STORE 用该类型，调用者 mem2reg 才能把它一起提升。 */
+    for (k = 0; k < f->nparams; k++) {
+        u32 naddr = 0;
+        u32 addr_idx = 0;
+        u32 addr_dst = 0;
+        u32 nload = 0;
+        u8 ltype = 0;
+        u32 complex = 0;
+
+        if (direct_ref[k]) {
+            ptype[k] = IRT_U64;
+            continue;
+        }
+        slot = f->params[k];
+        for (i = 0; i < f->n; i++) {
+            IrOp *o = &f->ops[i];
+
+            if (o->op == IR_ADDR && o->flags == 0 && o->a == 0
+                && (int)o->imm < 0 && (o->imm & 15u) == 0) {
+                u32 sl = (0u - o->imm) / 16u - 1u;
+
+                if (sl == slot) {
+                    naddr++;
+                    addr_idx = i;
+                    addr_dst = o->dst;
+                }
+            }
+        }
+        if (naddr != 1) {
+            ptype[k] = IRT_U64;
+            continue;
+        }
+        for (i = 0; i < f->n; i++) {
+            IrOp *o = &f->ops[i];
+            u8 op = o->op;
+            u8 fm = IR_FIELDS[op];
+            u8 lm = IR_LABELS[op];
+
+            if (complex)
+                break;
+            if (i != addr_idx && ir_defs_dst(op) && o->dst == addr_dst) {
+                complex = 1;
+                break;
+            }
+            if (op == IR_STORE && o->dst == addr_dst) {
+                complex = 1;
+                break;
+            }
+            if ((fm & IRF_A) && !(lm & IRF_A)) {
+                if (!((op == IR_ADDR && o->a == 0)
+                      || (op == IR_RET && o->type == IRT_VOID))
+                    && o->a == addr_dst) {
+                    if (op == IR_LOAD) {
+                        nload++;
+                        if (ltype == 0)
+                            ltype = o->type;
+                        else if (!ir_tcompat(ltype, o->type))
+                            complex = 1;
+                    } else {
+                        complex = 1;
+                    }
+                }
+            }
+            if ((fm & IRF_B) && !(lm & IRF_B)) {
+                if (!(op == IR_LEA && o->b == 0) && o->b == addr_dst)
+                    complex = 1;
+            }
+            if ((fm & IRF_C) && !(lm & IRF_C)) {
+                if (o->c == addr_dst)
+                    complex = 1;
+            }
+        }
+        if (!complex && nload == 1 && ltype != 0 && ir_tint(ltype))
+            ptype[k] = ltype;
+        else
+            ptype[k] = IRT_U64;
+    }
+
+    emit_n = 2u * f->nparams + 1u;
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+
+        if (o->op == IR_NOP)
+            continue;
+        emit_n += (o->op == IR_RET) ? 2u : 1u;
+    }
+    c = &IR_INL[IR_INL_N];
+    c->name = arena_strdup(&A_main, f->name);
+    c->n = f->n;
+    c->nvreg = nv;
+    c->nlbl = nl;
+    c->nparams = f->nparams;
+    for (k = 0; k < f->nparams; k++) {
+        c->params[k] = f->params[k];
+        c->ptype[k] = ptype[k];
+    }
+    c->ops = (IrOp *)arena_alloc(&A_main, (size_t)f->n * sizeof(IrOp));
+    memcpy(c->ops, f->ops, (size_t)f->n * sizeof(IrOp));
+    c->nk = nk;
+    if (nk) {
+        c->kpool = (u64 *)arena_alloc(&A_main, (size_t)nk * sizeof(u64));
+        memcpy(c->kpool, f->kpool, (size_t)nk * sizeof(u64));
+    }
+    c->ret_type = (u8)first_rt;
+    c->has_nonvoid = (u8)has_nonvoid;
+    c->ret_mask = (u16)ret_mask;
+    c->emit_n = emit_n;
+    h = ir_inl_hash(c->name);
+    for (p = 0; p < IR_INL_HSIZE; p++) {
+        u32 idx = (h + p) & (IR_INL_HSIZE - 1u);
+
+        if (!IR_INL_HT[idx]) {
+            IR_INL_HT[idx] = IR_INL_N + 1u;
+            placed = 1;
+            break;
+        }
+    }
+    if (!placed)
+        return;
+    IR_INL_N++;
+    if (IR_INL_STATS_ON)
+        fprintf(stderr, "[inline] register %s n=%u nv=%u np=%u\n",
+                c->name, c->n, c->nvreg, c->nparams);
+}
+
+static void ir_inl_site(IrFn *f, IrOp *out, u32 *out_n, u32 *outl,
+                        u32 have_lines, const IrInlineCand *c,
+                        const u32 *arg_v, const IrOp *callop, u32 line)
+{
+    u32 vmap[IR_INL_MAX_VREG] = {0};
+    u32 lmap[IR_INL_MAX_LBL] = {0};
+    u32 smap[IR_INL_MAX_VREG] = {0};
+    u32 ps[IR_INL_MAX_PARAM] = {0};
+    u32 cont = 0;
+    u32 k = 0;
+    u32 old = 0;
+    u32 j = 0;
+    u32 on = 0;
+
+    on = *out_n;
+    for (old = 0; old < IR_INL_MAX_VREG; old++)
+        smap[old] = 0xffffffffu;
+    for (k = 0; k < c->nparams; k++) {
+        ps[k] = irfn_vreg(f);
+        smap[c->params[k]] = ps[k];
+    }
+    for (old = 0; old < c->nvreg; old++) {
+        if (smap[old] != 0xffffffffu)
+            vmap[old] = smap[old];
+        else
+            vmap[old] = irfn_vreg(f);
+    }
+    for (old = 0; old < c->nlbl; old++)
+        lmap[old] = irfn_label(f);
+    cont = irfn_label(f);
+    for (k = 0; k < c->nparams; k++) {
+        u32 av = irfn_vreg(f);
+        IrOp aop = {0};
+        IrOp sop = {0};
+
+        aop.op = IR_ADDR;
+        aop.type = IRT_PTR;
+        aop.dst = av;
+        aop.a = 0;
+        aop.imm = ir_inl_slot_imm(ps[k]);
+        sop.op = IR_STORE;
+        sop.type = c->ptype[k];
+        sop.dst = av;
+        sop.a = arg_v[k];
+        out[on] = aop;
+        if (have_lines)
+            outl[on] = line;
+        on++;
+        out[on] = sop;
+        if (have_lines)
+            outl[on] = line;
+        on++;
+    }
+    for (j = 0; j < c->n; j++) {
+        IrOp co = c->ops[j];
+        u8 op = co.op;
+        u8 fm = 0;
+        u8 lm = 0;
+        IrOp no = {0};
+
+        if (op == IR_NOP)
+            continue;
+        if (op == IR_RET) {
+            IrOp jop = {0};
+
+            if (co.type == IRT_VOID) {
+                no.op = IR_CONST;
+                no.type = callop->type;
+                no.dst = callop->dst;
+                no.imm = 0;
+            } else {
+                no.op = IR_MOV;
+                no.type = callop->type;
+                no.dst = callop->dst;
+                no.a = vmap[co.a];
+            }
+            out[on] = no;
+            if (have_lines)
+                outl[on] = line;
+            on++;
+            jop.op = IR_JMP;
+            jop.type = IRT_VOID;
+            jop.a = cont;
+            out[on] = jop;
+            if (have_lines)
+                outl[on] = line;
+            on++;
+            continue;
+        }
+        no = co;
+        fm = IR_FIELDS[op];
+        lm = IR_LABELS[op];
+        if (fm & IRF_DST)
+            no.dst = vmap[co.dst];
+        if (fm & IRF_A) {
+            if (lm & IRF_A)
+                no.a = lmap[co.a];
+            else if (op == IR_ADDR)
+                no.a = (co.a != 0) ? vmap[co.a] : 0;
+            else if (op == IR_RET)
+                no.a = (co.type == IRT_VOID) ? 0 : vmap[co.a];
+            else
+                no.a = vmap[co.a];
+        }
+        if (fm & IRF_B) {
+            if (lm & IRF_B)
+                no.b = lmap[co.b];
+            else if (op == IR_LEA && co.b == 0)
+                no.b = 0;
+            else
+                no.b = vmap[co.b];
+        }
+        if (fm & IRF_C) {
+            if (lm & IRF_C)
+                no.c = lmap[co.c];
+            else
+                no.c = vmap[co.c];
+        }
+        if (op == IR_ADDR) {
+            if ((co.flags & 3u) == 0) {
+                u32 sl = (0u - co.imm) / 16u - 1u;
+
+                no.imm = ir_inl_slot_imm(smap[sl]);
+            } else if (co.flags & 4u) {
+                no.c = irfn_kconst(f, c->kpool[co.c]);
+            }
+        } else if (op == IR_CONSTK) {
+            no.imm = irfn_kconst(f, c->kpool[co.imm]);
+        }
+        out[on] = no;
+        if (have_lines)
+            outl[on] = line;
+        on++;
+    }
+    {
+        IrOp lab = {0};
+
+        lab.op = IR_LABEL;
+        lab.type = IRT_VOID;
+        lab.a = cont;
+        out[on] = lab;
+        if (have_lines)
+            outl[on] = line;
+        on++;
+    }
+    *out_n = on;
+    if (IR_INL_STATS_ON)
+        fprintf(stderr, "[inline] %s <- %s n=%u np=%u\n",
+                f->name ? f->name : "?", c->name, c->n, c->nparams);
+}
+
+static void ir_inline_pass(IrFn *f)
+{
+    u32 *plan = 0;
+    u32 i = 0;
+    u32 j = 0;
+    u32 pend_n = 0;
+    u32 seen = 0;
+    u32 bad = 0;
+    u32 out_n = 0;
+    u32 did = 0;
+    u32 have_lines = 0;
+    u32 final_n = 0;
+    IrOp *out = 0;
+    u32 *outl = 0;
+    IrOp pend_op[256] = {0};
+    u32 pend_line[256] = {0};
+    u32 arg_v[16] = {0};
+
+    if (!IR_INLINE_ON || IR_OPT_LEVEL < 2 || !f || f->n == 0)
+        return;
+    if (f->is_async_body || f->is_variadic)
+        return;
+    if (f->n > IR_INL_CALLER_MAX)
+        return;
+    if (!IR_INL_N || !IR_SYM_NAME)
+        return;
+    for (i = 0; i < f->n; i++)
+        if (f->ops[i].op == IR_CALL)
+            break;
+    if (i >= f->n)
+        return;
+    plan = (u32 *)arena_zalloc(&A_opt, (size_t)f->n * sizeof(u32));
+    for (i = 0; i < f->n; i++) {
+        IrOp *e = &f->ops[i];
+        u8 op = e->op;
+
+        if (op == IR_ARG) {
+            u32 im = e->imm;
+
+            if (im < 16 && !(seen & (1u << im)))
+                seen |= (1u << im);
+            else
+                bad = 1;
+            pend_n++;
+            continue;
+        }
+        if (op == IR_CALL || op == IR_CALLI) {
+            u32 ci = 0;
+
+            if (op == IR_CALL && e->flags == 0
+                && e->narg <= IR_INL_MAX_PARAM && e->narg == pend_n
+                && !bad && seen == ((1u << e->narg) - 1u)) {
+                const char *nm = IR_SYM_NAME(e->imm);
+
+                if (nm && nm[0]
+                    && !(f->name && strcmp(nm, f->name) == 0)) {
+                    u32 idx = ir_inl_find_idx(nm);
+
+                    if (idx) {
+                        IrInlineCand *c = &IR_INL[idx - 1u];
+
+                        if (c->nparams == e->narg
+                            && c->nparams <= IR_INL_MAX_PARAM
+                            && ir_inl_ret_ok(c, e->type)
+                            && out_n + c->emit_n
+                                   + (f->n - i - 1u) <= IR_INL_CALLER_MAX)
+                            ci = idx;
+                    }
+                }
+            }
+            if (ci) {
+                plan[i] = ci;
+                out_n += IR_INL[ci - 1u].emit_n;
+                did = 1;
+            } else {
+                out_n += pend_n + 1u;
+            }
+            pend_n = 0;
+            seen = 0;
+            bad = 0;
+            continue;
+        }
+        out_n++;
+    }
+    out_n += pend_n;
+    if (!did)
+        return;
+    have_lines = (f->lines != 0) ? 1u : 0u;
+    out = (IrOp *)arena_alloc(&A_opt, (size_t)out_n * sizeof(IrOp));
+    if (have_lines)
+        outl = (u32 *)arena_alloc(&A_opt, (size_t)out_n * sizeof(u32));
+    pend_n = 0;
+    seen = 0;
+    bad = 0;
+    for (i = 0; i < 16; i++)
+        arg_v[i] = 0;
+    for (i = 0; i < f->n; i++) {
+        IrOp *e = &f->ops[i];
+        u8 op = e->op;
+
+        if (op == IR_ARG) {
+            u32 im = e->imm;
+            u32 ln = have_lines ? f->lines[i] : 0;
+
+            if (pend_n < 256) {
+                pend_op[pend_n] = *e;
+                pend_line[pend_n] = ln;
+            }
+            if (im < 16 && !(seen & (1u << im))) {
+                seen |= (1u << im);
+                arg_v[im] = e->a;
+            } else {
+                bad = 1;
+            }
+            pend_n++;
+            continue;
+        }
+        if (op == IR_CALL || op == IR_CALLI) {
+            if (op == IR_CALL && plan[i]) {
+                const IrInlineCand *c = &IR_INL[plan[i] - 1u];
+                u32 cl = have_lines ? f->lines[i] : 0;
+
+                ir_inl_site(f, out, &final_n, outl, have_lines, c,
+                            arg_v, e, cl);
+            } else {
+                for (j = 0; j < pend_n && j < 256; j++) {
+                    out[final_n] = pend_op[j];
+                    if (have_lines)
+                        outl[final_n] = pend_line[j];
+                    final_n++;
+                }
+                out[final_n] = *e;
+                if (have_lines)
+                    outl[final_n] = f->lines[i];
+                final_n++;
+            }
+            pend_n = 0;
+            seen = 0;
+            bad = 0;
+            continue;
+        }
+        out[final_n] = *e;
+        if (have_lines)
+            outl[final_n] = f->lines[i];
+        final_n++;
+    }
+    for (j = 0; j < pend_n && j < 256; j++) {
+        out[final_n] = pend_op[j];
+        if (have_lines)
+            outl[final_n] = pend_line[j];
+        final_n++;
+    }
+    irfn_need(f, final_n);
+    if (final_n)
+        memcpy(f->ops, out, (size_t)final_n * sizeof(IrOp));
+    if (have_lines)
+        memcpy(f->lines, outl, (size_t)final_n * sizeof(u32));
+    f->n = final_n;
+}
+
 static void ir_optimize(IrFn *f)
 {
     if (IR_OPT_LEVEL <= 0 || !f || !f->n)
         return;
     arena_reset(&A_opt);
+    if (IR_INLINE_ON && IR_OPT_LEVEL >= 2)
+        ir_inline_pass(f);
     /* -O1：标量槽提升 + 常量折叠 + 强度削减 + 跳转串接 + DCE */
     ir_mem2reg(f);
     ir_fold(f);
@@ -2376,5 +3116,7 @@ static void ir_optimize(IrFn *f)
         ir_dce(f);
     }
     ir_fix_const_mov(f);
+    if (IR_INLINE_ON && IR_OPT_LEVEL >= 2)
+        ir_inline_register(f);
     arena_reset(&A_opt);
 }
