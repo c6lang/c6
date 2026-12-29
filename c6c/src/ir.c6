@@ -1002,11 +1002,15 @@ static void ir_dce(IrFn *f)
 
 /* O2：块内拷贝传播。MOV 是纯位拷贝，把它的源一直传下去可以省掉大量
  * 寄存器间倒手；跨基本块/调用一律清空，保证不会混进另一条控制流路径。 */
+static int ir_defs_dst(u8 op);
+
 static void ir_copyprop(IrFn *f)
 {
     u32 *cp = 0;
     u8 *live = 0;
     u8 *esc = 0;                 /* 地址被 IR_ADDR 暴露的栈槽 */
+    u32 *dc = 0;                 /* 每个 vreg 的定义次数 */
+    u32 *dp = 0;                 /* 首次定义位置 */
     u32 i = 0;
 
     if (!f->nvreg)
@@ -1019,6 +1023,9 @@ static void ir_copyprop(IrFn *f)
     cp = arena_zalloc(&A_opt, (size_t)f->nvreg * sizeof(u32));
     live = arena_zalloc(&A_opt, f->nvreg);
     esc = arena_zalloc(&A_opt, f->nvreg);
+    dc = arena_zalloc(&A_opt, (size_t)f->nvreg * sizeof(u32));
+    dp = arena_zalloc(&A_opt, (size_t)f->nvreg * sizeof(u32));
+    memset(dp, 0xff, (size_t)f->nvreg * sizeof(u32));
     for (i = 0; i < f->n; i++) {
         IrOp *o = &f->ops[i];
 
@@ -1028,6 +1035,11 @@ static void ir_copyprop(IrFn *f)
 
             if (slot < f->nvreg)
                 esc[slot] = 1;
+        }
+        if (ir_defs_dst(o->op) && o->dst < f->nvreg) {
+            if (dc[o->dst] == 0)
+                dp[o->dst] = i;
+            dc[o->dst]++;
         }
     }
 #define CP_GET(x) (live[(x)] && !esc[(x)] ? cp[(x)] : (x))
@@ -1056,9 +1068,14 @@ static void ir_copyprop(IrFn *f)
             o->dst = CP_GET(o->dst);
         if (o->op == IR_MOV && o->dst < f->nvreg) {
             /* 槽地址被取过就不能信拷贝关系：函数/ memcpy 可能绕过 IR
-             * 直接改这块栈。实测不挡这一点会把整批用例搞崩。 */
+             * 直接改这块栈。实测不挡这一点会把整批用例搞崩。
+             * 另外源 vreg 若会在后面被重新定义（promoted 槽的 slotv 就是
+             * 多定义），把拷贝继续传下去会拿到新值：只传“单定义且定义在
+             * 前面/未定义”的源。 */
             if (!esc[o->dst] && o->a < f->nvreg && !esc[o->a]
-                && o->a != o->dst) {
+                && o->a != o->dst
+                && dc[o->a] <= 1
+                && (dc[o->a] == 0 || dp[o->a] < i)) {
                 cp[o->dst] = o->a;
                 live[o->dst] = 1;
             } else {
@@ -1158,28 +1175,1206 @@ static void ir_unreachable(IrFn *f)
     f->n = j;
 }
 
+/* ---------------- mem2reg：标量帧槽提升 ----------------
+ * 前端把标量局部量放在帧槽里：`IR_ADDR dst, flags=0, a=0, imm=X64_SLOT(slot)`
+ * 后接 `IR_LOAD`（a=addr）/`IR_STORE`（dst=addr）。另外声明初始化 / foreach
+ * 绑定 / K&R 形参转换会直接定义同号 vreg（vreg 与槽号共用编号空间，x64 里
+ * vreg v 的家槽就是 X64_SLOT(v)）。这里把一个槽的全部读写提升成一个新
+ * vreg；形参在入口补一次初始 load；只处理地址没逃逸、类型一致、且每条
+ * 路径上读之前都已赋值的槽。 */
+
+/* 真正定义 dst 的 op：STORE/COPY/MEMCPY/MEMSET 的 dst 是地址输入。 */
+static int ir_defs_dst(u8 op)
+{
+    if (!(IR_FIELDS[op] & IRF_DST))
+        return 0;
+    return !(op == IR_STORE || op == IR_COPY || op == IR_MEMCPY
+             || op == IR_MEMSET);
+}
+
+static u32 ir_tsize(u8 t)
+{
+    switch (t) {
+    case IRT_U8:
+    case IRT_I8: return 1;
+    case IRT_U16:
+    case IRT_I16: return 2;
+    case IRT_U32:
+    case IRT_I32: return 4;
+    case IRT_F32: return 4;
+    default: return 8;
+    }
+}
+
+static int ir_tsigned(u8 t)
+{
+    return t == IRT_I8 || t == IRT_I16 || t == IRT_I32 || t == IRT_I64;
+}
+
+static int ir_tint(u8 t)
+{
+    return t != IRT_VOID && t != IRT_AGG && t != IRT_F32 && t != IRT_F64;
+}
+
+/* 两种整数/指针访问类型是否规范到同一个 64 位值。8 字节类型只按位看，
+ * 窄类型要求同宽且同符号性（LOAD 的符号/零扩展必须一致）。 */
+static int ir_tcompat(u8 a, u8 b)
+{
+    u32 wa = 0;
+    u32 wb = 0;
+
+    if (!ir_tint(a) || !ir_tint(b))
+        return 0;
+    wa = ir_tsize(a);
+    wb = ir_tsize(b);
+    if (wa != wb)
+        return 0;
+    if (wa >= 8)
+        return 1;
+    return ir_tsigned(a) == ir_tsigned(b);
+}
+
+/* 按类型宽度截断再符号/零扩展：与 x64 x_extend_self / LLVM ll_narrow 同口径。 */
+static u64 ir_tcanon(u64 v, u8 t)
+{
+    u32 w = ir_tsize(t);
+    u32 bits = 0;
+    u64 mask = 0;
+
+    if (w >= 8)
+        return v;
+    bits = w * 8u;
+    mask = ((u64)1 << bits) - 1ULL;
+    v &= mask;
+    if (ir_tsigned(t) && (v & ((u64)1 << (bits - 1u))))
+        v |= ~mask;
+    return v;
+}
+
+/* 记一次 vreg 使用：pure 地址 vreg 只允许做 LOAD.a / STORE.dst；槽号本身
+ * 被当值用（或当地址值用）都算逃逸。 */
+static void ir_m2r_use(const u32 *is_av, const u8 *has_slot, u8 *esc,
+                       u32 nv, u32 v, int allowed_addr)
+{
+    u32 avs = 0;
+
+    if (v >= nv)
+        return;
+    avs = is_av[v];
+    if (avs != 0 && !allowed_addr) {
+        u32 sl = avs - 1u;
+
+        if (sl < nv)
+            esc[sl] = 1;
+    }
+    if (has_slot[v]) {
+        if (!(is_av[v] == v + 1u && allowed_addr))
+            esc[v] = 1;
+    }
+}
+
+static void ir_mem2reg(IrFn *f)
+{
+    u32 nv = f->nvreg;
+    u32 n = f->n;
+    u32 nlbl = f->nlbl;
+    u32 i = 0;
+    u32 s = 0;
+    u32 v = 0;
+    u32 b = 0;
+    u32 nc = 0;
+    u32 nb = 0;
+    u32 words = 0;
+    u32 nprom = 0;
+    u32 *defcnt = 0;
+    u32 *is_av = 0;
+    u8 *has_slot = 0;
+    u8 *esc = 0;
+    u8 *cover = 0;
+    u8 *isparam = 0;
+    u8 *bad = 0;
+    u8 *stype = 0;
+    u8 *has_load = 0;
+    u32 *cidx1 = 0;
+    u32 *cslot = 0;
+    u32 *slotv = 0;
+    u8 *prom = 0;
+    u8 *unsafe = 0;
+    u8 *isstart = 0;
+    u32 *bstart = 0;
+    u32 *lblblk = 0;
+    u32 *succ1 = 0;
+    u32 *succ2 = 0;
+    u8 *reach = 0;
+    u32 *stack = 0;
+    u32 *predcnt = 0;
+    u32 *predoff = 0;
+    u32 *predlist = 0;
+    u32 *fill = 0;
+    u64 *inb = 0;
+    u64 *outb = 0;
+    u64 *wmask = 0;
+    u64 *pmask = 0;
+    u64 *seen = 0;
+    u64 *newin = 0;
+    u32 *queue = 0;
+    u8 *inq = 0;
+
+    if (!f || !nv || !n)
+        return;
+    if (f->is_async_body)
+        return;
+    for (i = 0; i < n; i++) {
+        if (f->ops[i].op == IR_COMMENT && (f->ops[i].imm & 0x80000000u))
+            return;
+        if (f->ops[i].op == IR_JMPIND || f->ops[i].op == IR_LABELADDR)
+            return;
+    }
+
+    defcnt = arena_zalloc(&A_opt, (size_t)nv * sizeof(u32));
+    is_av = arena_zalloc(&A_opt, (size_t)nv * sizeof(u32));
+    has_slot = arena_zalloc(&A_opt, (size_t)nv);
+    esc = arena_zalloc(&A_opt, (size_t)nv);
+    cover = arena_zalloc(&A_opt, (size_t)nv);
+    isparam = arena_zalloc(&A_opt, (size_t)nv);
+    bad = arena_zalloc(&A_opt, (size_t)nv);
+    stype = arena_zalloc(&A_opt, (size_t)nv);
+    has_load = arena_zalloc(&A_opt, (size_t)nv);
+    cidx1 = arena_zalloc(&A_opt, (size_t)nv * sizeof(u32));
+    cslot = arena_zalloc(&A_opt, (size_t)nv * sizeof(u32));
+    slotv = arena_zalloc(&A_opt, (size_t)nv * sizeof(u32));
+    prom = arena_zalloc(&A_opt, (size_t)nv);
+
+    /* 聚合对象覆盖的槽不能提升（x64 栈槽压缩按整段搬）。 */
+    if (f->aggs && f->aggsz) {
+        for (i = 0; i < f->naggs; i++) {
+            u32 base = f->aggs[i];
+            u32 sz = f->aggsz[i];
+            u32 kk = (sz + 15u) / 16u;
+            u32 j = 0;
+
+            if (!kk)
+                kk = 1;
+            if (base >= nv)
+                continue;
+            if (kk > base + 1u)
+                kk = base + 1u;
+            for (j = 0; j < kk; j++)
+                cover[base - j] = 1;
+        }
+    }
+    for (i = 0; i < f->nparams && i < 16u; i++) {
+        s = f->params[i];
+        if (s < nv)
+            isparam[s] = 1;
+    }
+
+    /* 第一遍：定义计数 + 认出纯槽地址 vreg / 槽逃逸。 */
+    for (i = 0; i < n; i++) {
+        IrOp *o = &f->ops[i];
+        u8 op = o->op;
+
+        if (ir_defs_dst(op) && o->dst < nv)
+            defcnt[o->dst]++;
+        if (op == IR_ADDR && (o->flags & 3u) == 0
+            && (int)o->imm < 0 && (o->imm & 15u) == 0) {
+            u32 sl = (0u - o->imm) / 16u - 1u;
+
+            if (sl < nv) {
+                if (o->a == 0) {
+                    has_slot[sl] = 1;
+                    if (o->dst < nv) {
+                        if (is_av[o->dst] == 0)
+                            is_av[o->dst] = sl + 1u;
+                        else
+                            esc[sl] = 1;
+                    }
+                } else {
+                    esc[sl] = 1;
+                }
+            }
+        }
+    }
+
+    /* 第二遍：所有操作数位置；纯地址 vreg 只许出现在 LOAD.a/STORE.dst。 */
+    for (i = 0; i < n; i++) {
+        IrOp *o = &f->ops[i];
+        u8 op = o->op;
+        u8 fm = IR_FIELDS[op];
+        u8 lm = IR_LABELS[op];
+
+        if (o->dst < nv) {
+            if (op == IR_STORE || op == IR_COPY || op == IR_MEMCPY
+                || op == IR_MEMSET)
+                ir_m2r_use(is_av, has_slot, esc, nv, o->dst, op == IR_STORE);
+        }
+        if ((fm & IRF_A) && !(lm & IRF_A)) {
+            if (op == IR_ADDR) {
+                if (o->a != 0)
+                    ir_m2r_use(is_av, has_slot, esc, nv, o->a, 0);
+            } else if (op == IR_RET && o->type == IRT_VOID) {
+                if (o->a != 0)
+                    ir_m2r_use(is_av, has_slot, esc, nv, o->a, 0);
+            } else if (op == IR_LOAD) {
+                ir_m2r_use(is_av, has_slot, esc, nv, o->a, 1);
+            } else {
+                ir_m2r_use(is_av, has_slot, esc, nv, o->a, 0);
+            }
+        }
+        if ((fm & IRF_B) && !(lm & IRF_B)) {
+            if (!(op == IR_LEA && o->b == 0))
+                ir_m2r_use(is_av, has_slot, esc, nv, o->b, 0);
+        }
+        if ((fm & IRF_C) && !(lm & IRF_C))
+            ir_m2r_use(is_av, has_slot, esc, nv, o->c, 0);
+        if (op == IR_ALLOCA || op == IR_MEMSET)
+            ir_m2r_use(is_av, has_slot, esc, nv, o->a, 0);
+    }
+    for (v = 0; v < nv; v++) {
+        if (is_av[v] != 0) {
+            u32 sl = is_av[v] - 1u;
+
+            if (sl < nv && defcnt[v] != 1)
+                esc[sl] = 1;
+        }
+    }
+
+    /* 类型收集：槽的所有 LOAD/STORE 必须规范到同一个类型。 */
+    for (i = 0; i < n; i++) {
+        IrOp *o = &f->ops[i];
+        u8 op = o->op;
+
+        if (op == IR_LOAD && o->a < nv && is_av[o->a] != 0) {
+            s = is_av[o->a] - 1u;
+            if (s < nv) {
+                if (!ir_tint(o->type))
+                    bad[s] = 1;
+                else if (stype[s] == 0)
+                    stype[s] = o->type;
+                else if (!ir_tcompat(stype[s], o->type))
+                    bad[s] = 1;
+                has_load[s] = 1;
+            }
+        }
+        if (op == IR_STORE && o->dst < nv && is_av[o->dst] != 0) {
+            s = is_av[o->dst] - 1u;
+            if (s < nv) {
+                if (!ir_tint(o->type))
+                    bad[s] = 1;
+                else if (stype[s] == 0)
+                    stype[s] = o->type;
+                else if (!ir_tcompat(stype[s], o->type))
+                    bad[s] = 1;
+            }
+        }
+    }
+    /* 直接定义同号 vreg（初始化/foreach 绑定/K&R 转换）也是写槽。 */
+    for (i = 0; i < n; i++) {
+        IrOp *o = &f->ops[i];
+        u8 op = o->op;
+
+        if (!ir_defs_dst(op) || o->dst >= nv)
+            continue;
+        if (!has_slot[o->dst] || is_av[o->dst] != 0)
+            continue;
+        s = o->dst;
+        if (op == IR_CONST || op == IR_CONSTK) {
+            if (!ir_tint(o->type))
+                bad[s] = 1;
+        } else if (op == IR_MOV || op == IR_LOAD || op == IR_TRUNC) {
+            if (!ir_tint(o->type) || stype[s] == 0
+                || !ir_tcompat(stype[s], o->type))
+                bad[s] = 1;
+        } else {
+            bad[s] = 1;
+        }
+    }
+
+    for (s = 0; s < nv; s++) {
+        if (!has_slot[s] || esc[s] || cover[s] || bad[s] || stype[s] == 0)
+            continue;
+        if (is_av[s] != 0 && is_av[s] != s + 1u)
+            continue;
+        cidx1[s] = nc + 1u;
+        cslot[nc] = s;
+        nc++;
+    }
+    if (!nc)
+        return;
+
+    /* 基本块划分：LABEL 开头、终结 op 之后开头。 */
+    isstart = arena_zalloc(&A_opt, (size_t)n + 1u);
+    bstart = arena_alloc(&A_opt, (size_t)(n + 1u) * sizeof(u32));
+    lblblk = arena_alloc(&A_opt, (size_t)(nlbl ? nlbl : 1u) * sizeof(u32));
+    memset(lblblk, 0xff, (size_t)(nlbl ? nlbl : 1u) * sizeof(u32));
+    isstart[0] = 1;
+    for (i = 0; i < n; i++) {
+        u8 op = f->ops[i].op;
+
+        if (op == IR_LABEL)
+            isstart[i] = 1;
+        if ((op == IR_JMP || op == IR_BR || op == IR_RET || op == IR_TRAP
+             || op == IR_JMPIND) && i + 1 < n)
+            isstart[i + 1] = 1;
+    }
+    for (i = 0; i < n; i++)
+        if (isstart[i])
+            bstart[nb++] = i;
+    bstart[nb] = n;
+    for (b = 0; b < nb; b++) {
+        u32 st = bstart[b];
+        if (f->ops[st].op == IR_LABEL && f->ops[st].a < nlbl)
+            lblblk[f->ops[st].a] = b;
+    }
+    succ1 = arena_alloc(&A_opt, (size_t)nb * sizeof(u32));
+    succ2 = arena_alloc(&A_opt, (size_t)nb * sizeof(u32));
+    for (b = 0; b < nb; b++) {
+        u32 en = bstart[b + 1];
+        IrOp *last = &f->ops[en - 1];
+
+        succ1[b] = 0xffffffffu;
+        succ2[b] = 0xffffffffu;
+        if (last->op == IR_JMP) {
+            if (last->a < nlbl)
+                succ1[b] = lblblk[last->a];
+        } else if (last->op == IR_BR) {
+            if (last->b < nlbl)
+                succ1[b] = lblblk[last->b];
+            if (last->c < nlbl)
+                succ2[b] = lblblk[last->c];
+        } else if (last->op == IR_RET || last->op == IR_TRAP
+                   || last->op == IR_JMPIND) {
+            /* 无后继 */
+        } else if (b + 1 < nb) {
+            succ1[b] = b + 1;
+        }
+    }
+
+    reach = arena_zalloc(&A_opt, (size_t)nb);
+    stack = arena_alloc(&A_opt, (size_t)nb * sizeof(u32));
+    {
+        u32 sp = 0;
+
+        reach[0] = 1;
+        stack[sp++] = 0;
+        while (sp) {
+            u32 bb = stack[--sp];
+            u32 t = succ1[bb];
+
+            if (t < nb && !reach[t]) {
+                reach[t] = 1;
+                stack[sp++] = t;
+            }
+            t = succ2[bb];
+            if (t < nb && !reach[t]) {
+                reach[t] = 1;
+                stack[sp++] = t;
+            }
+        }
+    }
+
+    predcnt = arena_zalloc(&A_opt, (size_t)nb * sizeof(u32));
+    for (b = 0; b < nb; b++) {
+        u32 t = succ1[b];
+
+        if (t < nb)
+            predcnt[t]++;
+        t = succ2[b];
+        if (t < nb)
+            predcnt[t]++;
+    }
+    predoff = arena_alloc(&A_opt, (size_t)(nb + 1u) * sizeof(u32));
+    predoff[0] = 0;
+    for (b = 0; b < nb; b++)
+        predoff[b + 1u] = predoff[b] + predcnt[b];
+    predlist = arena_alloc(&A_opt,
+                           (size_t)(predoff[nb] ? predoff[nb] : 1u) * sizeof(u32));
+    fill = arena_zalloc(&A_opt, (size_t)nb * sizeof(u32));
+    for (b = 0; b < nb; b++) {
+        u32 t = succ1[b];
+
+        if (t < nb)
+            predlist[predoff[t] + fill[t]++] = b;
+        t = succ2[b];
+        if (t < nb)
+            predlist[predoff[t] + fill[t]++] = b;
+    }
+
+    words = (nc + 63u) / 64u;
+    inb = arena_zalloc(&A_opt, (size_t)nb * (size_t)words * sizeof(u64));
+    outb = arena_zalloc(&A_opt, (size_t)nb * (size_t)words * sizeof(u64));
+    wmask = arena_zalloc(&A_opt, (size_t)nb * (size_t)words * sizeof(u64));
+    pmask = arena_zalloc(&A_opt, (size_t)words * sizeof(u64));
+    for (i = 0; i < f->nparams && i < 16u; i++) {
+        s = f->params[i];
+        if (s < nv && cidx1[s] != 0) {
+            u32 c = cidx1[s] - 1u;
+
+            pmask[c >> 6] |= ((u64)1 << (c & 63u));
+        }
+    }
+    for (b = 0; b < nb; b++) {
+        u32 st = bstart[b];
+        u32 en = bstart[b + 1];
+        size_t base = (size_t)b * (size_t)words;
+
+        for (i = st; i < en; i++) {
+            IrOp *o = &f->ops[i];
+            u8 op = o->op;
+
+            if (op == IR_STORE && o->dst < nv && is_av[o->dst] != 0) {
+                s = is_av[o->dst] - 1u;
+                if (s < nv && cidx1[s] != 0) {
+                    u32 c = cidx1[s] - 1u;
+
+                    wmask[base + (c >> 6)] |= ((u64)1 << (c & 63u));
+                }
+            }
+            if (ir_defs_dst(op) && o->dst < nv && is_av[o->dst] == 0
+                && has_slot[o->dst]) {
+                s = o->dst;
+                if (cidx1[s] != 0) {
+                    u32 c = cidx1[s] - 1u;
+
+                    wmask[base + (c >> 6)] |= ((u64)1 << (c & 63u));
+                }
+            }
+        }
+    }
+
+    /* 必赋值数据流：in[b] = 所有前驱 out 的交集；入口 in = 形参位。 */
+    for (b = 0; b < nb; b++) {
+        size_t base = (size_t)b * (size_t)words;
+        u32 wi = 0;
+
+        if (!reach[b])
+            continue;
+        for (wi = 0; wi < words; wi++) {
+            u64 iv = (b == 0) ? pmask[wi] : ~(u64)0;
+
+            inb[base + wi] = iv;
+            outb[base + wi] = iv | wmask[base + wi];
+        }
+    }
+    queue = arena_alloc(&A_opt, (size_t)(nb + 1u) * sizeof(u32));
+    inq = arena_zalloc(&A_opt, (size_t)nb);
+    newin = arena_alloc(&A_opt, (size_t)words * sizeof(u64));
+    {
+        u32 qh = 0;
+        u32 qt = 0;
+        u32 qn = 0;
+
+        for (b = 0; b < nb; b++) {
+            if (!reach[b])
+                continue;
+            queue[qt] = b;
+            qt = (qt + 1u) % (nb + 1u);
+            qn++;
+            inq[b] = 1;
+        }
+        while (qn) {
+            u32 bb = queue[qh];
+            size_t base = (size_t)bb * (size_t)words;
+            u32 wi = 0;
+            u32 p = 0;
+            int changed = 0;
+            int out_changed = 0;
+
+            qh = (qh + 1u) % (nb + 1u);
+            qn--;
+            inq[bb] = 0;
+            for (wi = 0; wi < words; wi++)
+                newin[wi] = (bb == 0) ? pmask[wi] : ~(u64)0;
+            for (p = predoff[bb]; p < predoff[bb + 1u]; p++) {
+                u32 pb = predlist[p];
+                size_t pbase = (size_t)pb * (size_t)words;
+
+                if (!reach[pb])
+                    continue;
+                for (wi = 0; wi < words; wi++)
+                    newin[wi] &= outb[pbase + wi];
+            }
+            for (wi = 0; wi < words; wi++) {
+                if (newin[wi] != inb[base + wi]) {
+                    inb[base + wi] = newin[wi];
+                    changed = 1;
+                }
+            }
+            if (!changed)
+                continue;
+            for (wi = 0; wi < words; wi++) {
+                u64 ov = newin[wi] | wmask[base + wi];
+
+                if (ov != outb[base + wi]) {
+                    outb[base + wi] = ov;
+                    out_changed = 1;
+                }
+            }
+            if (out_changed) {
+                u32 ts[2] = {0};
+                u32 k = 0;
+
+                ts[0] = succ1[bb];
+                ts[1] = succ2[bb];
+                for (k = 0; k < 2u; k++) {
+                    u32 t = ts[k];
+
+                    if (t < nb && reach[t] && !inq[t]) {
+                        queue[qt] = t;
+                        qt = (qt + 1u) % (nb + 1u);
+                        qn++;
+                        inq[t] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 块内顺序检查：每条 LOAD 之前（本块或支配路径）必须已有写。 */
+    unsafe = arena_zalloc(&A_opt, (size_t)nc);
+    seen = arena_alloc(&A_opt, (size_t)words * sizeof(u64));
+    for (b = 0; b < nb; b++) {
+        size_t base = (size_t)b * (size_t)words;
+
+        if (!reach[b])
+            continue;
+        memcpy(seen, &inb[base], (size_t)words * sizeof(u64));
+        for (i = bstart[b]; i < bstart[b + 1u]; i++) {
+            IrOp *o = &f->ops[i];
+            u8 op = o->op;
+
+            if (op == IR_LOAD && o->a < nv && is_av[o->a] != 0) {
+                s = is_av[o->a] - 1u;
+                if (s < nv && cidx1[s] != 0) {
+                    u32 c = cidx1[s] - 1u;
+
+                    if (!(seen[c >> 6] & ((u64)1 << (c & 63u))))
+                        unsafe[c] = 1;
+                }
+            }
+            if (op == IR_STORE && o->dst < nv && is_av[o->dst] != 0) {
+                s = is_av[o->dst] - 1u;
+                if (s < nv && cidx1[s] != 0) {
+                    u32 c = cidx1[s] - 1u;
+
+                    seen[c >> 6] |= ((u64)1 << (c & 63u));
+                }
+            }
+            if (ir_defs_dst(op) && o->dst < nv && is_av[o->dst] == 0
+                && has_slot[o->dst]) {
+                s = o->dst;
+                if (cidx1[s] != 0) {
+                    u32 c = cidx1[s] - 1u;
+
+                    seen[c >> 6] |= ((u64)1 << (c & 63u));
+                }
+            }
+        }
+    }
+
+    for (i = 0; i < nc; i++) {
+        if (unsafe[i])
+            continue;
+        s = cslot[i];
+        slotv[s] = irfn_vreg(f);
+        prom[s] = 1;
+        nprom++;
+    }
+    if (!nprom)
+        return;
+
+    /* 改写：地址定义变 NOP；LOAD -> MOV；STORE -> MOV/TRUNC 到 slotv；
+     * 同号 vreg 的直接定义改到 slotv 并按槽类型规范化。 */
+    for (i = 0; i < f->n; i++) {
+        IrOp *o = &f->ops[i];
+        u8 op = o->op;
+
+        if (op == IR_ADDR && o->dst < nv && is_av[o->dst] != 0) {
+            u32 sl = is_av[o->dst] - 1u;
+
+            if (sl < nv && prom[sl]) {
+                o->op = IR_NOP;
+                continue;
+            }
+        }
+        if (op == IR_LOAD) {
+            int from_prom = 0;
+            int def_prom = 0;
+            u32 sl = 0;
+            u32 sd = 0;
+
+            if (o->a < nv && is_av[o->a] != 0) {
+                sl = is_av[o->a] - 1u;
+                if (sl < nv && prom[sl])
+                    from_prom = 1;
+            }
+            if (o->dst < nv && is_av[o->dst] == 0 && has_slot[o->dst]
+                && prom[o->dst]) {
+                sd = o->dst;
+                def_prom = 1;
+            }
+            if (from_prom && def_prom) {
+                IrOp no = {0};
+
+                no.op = IR_MOV;
+                no.type = stype[sd];
+                no.dst = slotv[sd];
+                no.a = slotv[sl];
+                f->ops[i] = no;
+                continue;
+            }
+            if (from_prom) {
+                IrOp no = {0};
+
+                no.op = IR_MOV;
+                no.type = o->type;
+                no.dst = o->dst;
+                no.a = slotv[sl];
+                f->ops[i] = no;
+                continue;
+            }
+            if (def_prom) {
+                o->dst = slotv[sd];
+                o->type = stype[sd];
+                continue;
+            }
+        }
+        if (op == IR_STORE && o->dst < nv && is_av[o->dst] != 0) {
+            u32 sl = is_av[o->dst] - 1u;
+
+            if (sl < nv && prom[sl]) {
+                IrOp no = {0};
+                u8 T = stype[sl];
+
+                no.dst = slotv[sl];
+                no.a = o->a;
+                if (ir_tsize(T) >= 8) {
+                    no.op = IR_MOV;
+                    no.type = T;
+                } else {
+                    no.op = IR_TRUNC;
+                    no.type = T;
+                }
+                f->ops[i] = no;
+                continue;
+            }
+        }
+        if (ir_defs_dst(op) && o->dst < nv && is_av[o->dst] == 0
+            && has_slot[o->dst]) {
+            s = o->dst;
+            if (prom[s]) {
+                if (op == IR_CONST || op == IR_CONSTK) {
+                    u64 vv = (op == IR_CONST) ? (u64)o->imm
+                            : (o->imm < f->nk ? f->kpool[o->imm] : 0);
+
+                    vv = ir_tcanon(vv, stype[s]);
+                    ir_op_const(f, i, stype[s], slotv[s], vv);
+                    continue;
+                }
+                if (op == IR_MOV || op == IR_TRUNC || op == IR_LOAD) {
+                    o->dst = slotv[s];
+                    o->type = stype[s];
+                    continue;
+                }
+            }
+        }
+    }
+
+    /* 形参由序言按 8 字节写进槽；提升后在函数入口补一次初始 load。 */
+    {
+        u32 ninit = 0;
+        u32 k = 0;
+        IrOp *ins = 0;
+
+        for (i = 0; i < f->nparams && i < 16u; i++) {
+            s = f->params[i];
+            if (s < nv && prom[s] && has_load[s])
+                ninit++;
+        }
+        if (ninit) {
+            ins = arena_alloc(&A_opt, (size_t)(ninit * 2u) * sizeof(IrOp));
+            for (i = 0; i < f->nparams && i < 16u; i++) {
+                u32 av = 0;
+                IrOp aop = {0};
+                IrOp lop = {0};
+
+                s = f->params[i];
+                if (!(s < nv && prom[s] && has_load[s]))
+                    continue;
+                av = irfn_vreg(f);
+                aop.op = IR_ADDR;
+                aop.type = IRT_PTR;
+                aop.dst = av;
+                aop.imm = (u32)(int)(-16 * (int)(s + 1u));
+                lop.op = IR_LOAD;
+                lop.type = stype[s];
+                lop.dst = slotv[s];
+                lop.a = av;
+                ins[k++] = aop;
+                ins[k++] = lop;
+            }
+            irfn_insert(f, 0, ins, k);
+        }
+    }
+}
+
+/* ---------------- 强度削减 / 代数恒等式（整数/指针，64 位 IR 语义） ----
+ * 只在基本块内跟踪常量（LABEL/BR/JMP/RET/TRAP 清空）；浮点不碰。 */
+
+static void ir_mk_const(IrFn *f, IrOp *o, u8 type, u32 dst, u64 v)
+{
+    memset(o, 0, sizeof(*o));
+    o->type = type;
+    o->dst = dst;
+    if (v == (u64)(u32)v) {
+        o->op = IR_CONST;
+        o->imm = (u32)v;
+    } else {
+        o->op = IR_CONSTK;
+        o->imm = irfn_kconst(f, v);
+    }
+}
+
+static void ir_set_mov(IrOp *o, u32 dst, u32 a, u8 type)
+{
+    memset(o, 0, sizeof(*o));
+    o->op = IR_MOV;
+    o->type = type;
+    o->dst = dst;
+    o->a = a;
+}
+
+static void ir_set_bin(IrOp *o, u8 op, u32 dst, u32 a, u32 b, u8 type)
+{
+    memset(o, 0, sizeof(*o));
+    o->op = op;
+    o->type = type;
+    o->dst = dst;
+    o->a = a;
+    o->b = b;
+}
+
+static int ir_pow2_k(u64 v, u32 *kout)
+{
+    u32 k = 0;
+
+    if (v == 0 || (v & (v - 1ULL)) != 0)
+        return 0;
+    while ((v & 1ULL) == 0) {
+        v >>= 1;
+        k++;
+    }
+    *kout = k;
+    return 1;
+}
+
+/* 保证 f->ops/f->lines 容量至少 need；扩容走 A_main（函数结束不回收，
+ * 与 irfn_push 同一套复用策略）。 */
+static void irfn_need(IrFn *f, u32 need)
+{
+    u32 ncap = 0;
+    IrOp *np = 0;
+    u32 *nl = 0;
+
+    if (need <= f->cap && (!f->lines || need <= f->lcap))
+        return;
+    ncap = f->cap ? f->cap : 4096u;
+    while (ncap < need)
+        ncap *= 2u;
+    if (need > f->cap) {
+        np = (IrOp *)arena_zalloc(&A_main, (size_t)ncap * sizeof(IrOp));
+        if (f->ops && f->n)
+            memcpy(np, f->ops, (size_t)f->n * sizeof(IrOp));
+        f->ops = np;
+        f->cap = ncap;
+    }
+    if (f->lines && need > f->lcap) {
+        nl = (u32 *)arena_zalloc(&A_main, (size_t)ncap * sizeof(u32));
+        if (f->n)
+            memcpy(nl, f->lines, (size_t)f->n * sizeof(u32));
+        f->lines = nl;
+        f->lcap = ncap;
+    }
+}
+
+static void ir_simplify(IrFn *f)
+{
+    u32 nv = f->nvreg;
+    u32 n = f->n;
+    u32 maxv = nv + n + 1u;
+    u8 *known = 0;
+    u64 *val = 0;
+    IrOp *out = 0;
+    u32 *outl = 0;
+    u32 w = 0;
+    u32 i = 0;
+    int have_lines = 0;
+
+    if (!f || !n)
+        return;
+    have_lines = (f->lines != 0);
+    known = arena_zalloc(&A_opt, (size_t)maxv);
+    val = arena_zalloc(&A_opt, (size_t)maxv * sizeof(u64));
+    out = (IrOp *)arena_alloc(&A_opt, ((size_t)n * 2u + 1u) * sizeof(IrOp));
+    if (have_lines)
+        outl = (u32 *)arena_alloc(&A_opt, ((size_t)n * 2u + 1u) * sizeof(u32));
+
+    for (i = 0; i < n; i++) {
+        IrOp o = f->ops[i];
+        u32 line = have_lines ? f->lines[i] : 0;
+        u8 op = o.op;
+        u8 type = o.type;
+        u8 fm = IR_FIELDS[op];
+        u8 lm = IR_LABELS[op];
+        int inty = ir_tint(type);
+        int have_a = 0;
+        int have_b = 0;
+        int a_real = 0;
+        int b_real = 0;
+        int ak = 0;
+        int bk = 0;
+        u64 av = 0;
+        u64 bv = 0;
+        int handled = 0;
+        int emit_c = 0;
+        u64 cval = 0;
+        u32 ckv = 0;
+        IrOp no = {0};
+
+        if (op == IR_LABEL || op == IR_JMP || op == IR_BR || op == IR_RET
+            || op == IR_TRAP || op == IR_JMPIND) {
+            memset(known, 0, (size_t)maxv);
+            out[w] = o;
+            if (outl)
+                outl[w] = line;
+            w++;
+            continue;
+        }
+        if (op == IR_CONST) {
+            if (o.dst < maxv) {
+                known[o.dst] = 1;
+                val[o.dst] = (u64)o.imm;
+            }
+            out[w] = o;
+            if (outl)
+                outl[w] = line;
+            w++;
+            continue;
+        }
+        if (op == IR_CONSTK) {
+            if (o.dst < maxv) {
+                if (o.imm < f->nk) {
+                    known[o.dst] = 1;
+                    val[o.dst] = f->kpool[o.imm];
+                } else {
+                    known[o.dst] = 0;
+                }
+            }
+            out[w] = o;
+            if (outl)
+                outl[w] = line;
+            w++;
+            continue;
+        }
+
+        have_a = ((fm & IRF_A) != 0) && ((lm & IRF_A) == 0);
+        have_b = ((fm & IRF_B) != 0) && ((lm & IRF_B) == 0);
+        a_real = have_a && !(op == IR_ADDR && o.a == 0)
+                 && !(op == IR_RET && o.type == IRT_VOID);
+        b_real = have_b && !(op == IR_LEA && o.b == 0);
+        ak = a_real && o.a < maxv && known[o.a];
+        bk = b_real && o.b < maxv && known[o.b];
+        av = ak ? val[o.a] : 0;
+        bv = bk ? val[o.b] : 0;
+
+        if (inty) {
+            u32 kk = 0;
+
+            switch (op) {
+            case IR_ADD:
+                if (bk && bv == 0) {
+                    ir_set_mov(&no, o.dst, o.a, type);
+                    handled = 1;
+                } else if (ak && av == 0) {
+                    ir_set_mov(&no, o.dst, o.b, type);
+                    handled = 1;
+                }
+                break;
+            case IR_SUB:
+                if (o.a == o.b) {
+                    ir_mk_const(f, &no, type, o.dst, 0);
+                    handled = 1;
+                } else if (bk && bv == 0) {
+                    ir_set_mov(&no, o.dst, o.a, type);
+                    handled = 1;
+                }
+                break;
+            case IR_MUL:
+                if (bk && bv == 0) {
+                    ir_mk_const(f, &no, type, o.dst, 0);
+                    handled = 1;
+                } else if (ak && av == 0) {
+                    ir_mk_const(f, &no, type, o.dst, 0);
+                    handled = 1;
+                } else if (bk && bv == 1) {
+                    ir_set_mov(&no, o.dst, o.a, type);
+                    handled = 1;
+                } else if (ak && av == 1) {
+                    ir_set_mov(&no, o.dst, o.b, type);
+                    handled = 1;
+                } else if (bk && ir_pow2_k(bv, &kk)) {
+                    ckv = irfn_vreg(f);
+                    known[ckv] = 1;
+                    val[ckv] = (u64)kk;
+                    emit_c = 1;
+                    cval = (u64)kk;
+                    ir_set_bin(&no, IR_SHL, o.dst, o.a, ckv, type);
+                    handled = 1;
+                } else if (ak && ir_pow2_k(av, &kk)) {
+                    ckv = irfn_vreg(f);
+                    known[ckv] = 1;
+                    val[ckv] = (u64)kk;
+                    emit_c = 1;
+                    cval = (u64)kk;
+                    ir_set_bin(&no, IR_SHL, o.dst, o.b, ckv, type);
+                    handled = 1;
+                }
+                break;
+            case IR_AND:
+                if (bk && bv == 0) {
+                    ir_mk_const(f, &no, type, o.dst, 0);
+                    handled = 1;
+                } else if (ak && av == 0) {
+                    ir_mk_const(f, &no, type, o.dst, 0);
+                    handled = 1;
+                } else if (o.a == o.b) {
+                    ir_set_mov(&no, o.dst, o.a, type);
+                    handled = 1;
+                } else if (bk && bv == ~(u64)0) {
+                    ir_set_mov(&no, o.dst, o.a, type);
+                    handled = 1;
+                } else if (ak && av == ~(u64)0) {
+                    ir_set_mov(&no, o.dst, o.b, type);
+                    handled = 1;
+                }
+                break;
+            case IR_OR:
+                if (bk && bv == 0) {
+                    ir_set_mov(&no, o.dst, o.a, type);
+                    handled = 1;
+                } else if (ak && av == 0) {
+                    ir_set_mov(&no, o.dst, o.b, type);
+                    handled = 1;
+                } else if (o.a == o.b) {
+                    ir_set_mov(&no, o.dst, o.a, type);
+                    handled = 1;
+                }
+                break;
+            case IR_XOR:
+                if (o.a == o.b) {
+                    ir_mk_const(f, &no, type, o.dst, 0);
+                    handled = 1;
+                } else if (bk && bv == 0) {
+                    ir_set_mov(&no, o.dst, o.a, type);
+                    handled = 1;
+                } else if (ak && av == 0) {
+                    ir_set_mov(&no, o.dst, o.b, type);
+                    handled = 1;
+                }
+                break;
+            case IR_SHL:
+            case IR_SHR:
+            case IR_SAR:
+                if (bk && bv == 0) {
+                    ir_set_mov(&no, o.dst, o.a, type);
+                    handled = 1;
+                }
+                break;
+            case IR_UDIV:
+                if (bk && ir_pow2_k(bv, &kk)) {
+                    if (kk == 0) {
+                        ir_set_mov(&no, o.dst, o.a, type);
+                        handled = 1;
+                    } else {
+                        ckv = irfn_vreg(f);
+                        known[ckv] = 1;
+                        val[ckv] = (u64)kk;
+                        emit_c = 1;
+                        cval = (u64)kk;
+                        ir_set_bin(&no, IR_SHR, o.dst, o.a, ckv, type);
+                        handled = 1;
+                    }
+                }
+                break;
+            case IR_UMOD:
+                if (bk && ir_pow2_k(bv, &kk)) {
+                    if (kk == 0) {
+                        ir_mk_const(f, &no, type, o.dst, 0);
+                        handled = 1;
+                    } else {
+                        ckv = irfn_vreg(f);
+                        known[ckv] = 1;
+                        val[ckv] = bv - 1ULL;
+                        emit_c = 1;
+                        cval = bv - 1ULL;
+                        ir_set_bin(&no, IR_AND, o.dst, o.a, ckv, type);
+                        handled = 1;
+                    }
+                }
+                break;
+            case IR_CMP:
+                if (o.a == o.b) {
+                    int ok = 1;
+                    u64 rv = 0;
+
+                    switch (o.flags) {
+                    case IRCC_EQ: rv = 1; break;
+                    case IRCC_NE: rv = 0; break;
+                    case IRCC_LT: case IRCC_GT: case IRCC_ULT:
+                    case IRCC_UGT: rv = 0; break;
+                    case IRCC_LE: case IRCC_GE: case IRCC_ULE:
+                    case IRCC_UGE: rv = 1; break;
+                    default: ok = 0; break;
+                    }
+                    if (ok) {
+                        ir_mk_const(f, &no, type, o.dst, rv);
+                        handled = 1;
+                    }
+                }
+                break;
+            case IR_TRUNC:
+                if (ak) {
+                    ir_mk_const(f, &no, type, o.dst, ir_tcanon(av, type));
+                    handled = 1;
+                }
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (handled) {
+            if (emit_c) {
+                IrOp cop = {0};
+
+                ir_mk_const(f, &cop, IRT_U64, ckv, cval);
+                out[w] = cop;
+                if (outl)
+                    outl[w] = line;
+                w++;
+            }
+            out[w] = no;
+            if (outl)
+                outl[w] = line;
+            w++;
+            if (ir_defs_dst(no.op) && no.dst < maxv) {
+                if (no.op == IR_CONST) {
+                    known[no.dst] = 1;
+                    val[no.dst] = (u64)no.imm;
+                } else if (no.op == IR_CONSTK) {
+                    if (no.imm < f->nk) {
+                        known[no.dst] = 1;
+                        val[no.dst] = f->kpool[no.imm];
+                    } else {
+                        known[no.dst] = 0;
+                    }
+                } else if (no.op == IR_MOV && no.a < maxv && known[no.a]) {
+                    known[no.dst] = 1;
+                    val[no.dst] = val[no.a];
+                } else {
+                    known[no.dst] = 0;
+                }
+            }
+            continue;
+        }
+        out[w] = o;
+        if (outl)
+            outl[w] = line;
+        w++;
+        if (ir_defs_dst(op) && o.dst < maxv) {
+            if (op == IR_MOV && a_real && o.a < maxv && known[o.a]) {
+                known[o.dst] = 1;
+                val[o.dst] = val[o.a];
+            } else {
+                known[o.dst] = 0;
+            }
+        }
+    }
+    irfn_need(f, w);
+    if (w)
+        memcpy(f->ops, out, (size_t)w * sizeof(IrOp));
+    if (have_lines && outl)
+        memcpy(f->lines, outl, (size_t)w * sizeof(u32));
+    f->n = w;
+}
+
+/* x64 后端有一个“单次使用的 IR_CONST 直接当 imm 用、不发码”的窥孔优化：
+ * 它只检查紧随其后的 op 是不是 MOV，却没检查 MOV 是否真的读这个常量。
+ * 本优化器（mem2reg 把 LOAD 变 MOV、simplify 产 CONST）会造出
+ * `const c; mov d, a`（a != c）的相邻形态，后端的常量会被误跳。这里把
+ * 不相关、也不改写 c 的 MOV 向左挪过连续的 CONST，让常量后面不再紧跟
+ * 不读它的 MOV，绕开那个窥孔，不改 x64.c6。 */
+static void ir_fix_const_mov(IrFn *f)
+{
+    u32 i = 0;
+
+    if (!f || !f->n)
+        return;
+    while (i < f->n) {
+        if (f->ops[i].op == IR_MOV) {
+            u32 j = i;
+
+            while (j > 0 && f->ops[j - 1].op == IR_CONST
+                   && f->ops[j].a != f->ops[j - 1].dst
+                   && f->ops[j].dst != f->ops[j - 1].dst) {
+                IrOp t = f->ops[j - 1];
+
+                f->ops[j - 1] = f->ops[j];
+                f->ops[j] = t;
+                if (f->lines) {
+                    u32 tl = f->lines[j - 1];
+
+                    f->lines[j - 1] = f->lines[j];
+                    f->lines[j] = tl;
+                }
+                j--;
+            }
+        }
+        i++;
+    }
+}
+
 static void ir_optimize(IrFn *f)
 {
     if (IR_OPT_LEVEL <= 0 || !f || !f->n)
         return;
     arena_reset(&A_opt);
-    /* -O1：块内常量折叠 + 跳转串接 + 死代码消除 */
+    /* -O1：标量槽提升 + 常量折叠 + 强度削减 + 跳转串接 + DCE */
+    ir_mem2reg(f);
+    ir_fold(f);
+    ir_simplify(f);
     ir_fold(f);
     ir_jumps(f);
     ir_dce(f);
     if (IR_OPT_LEVEL >= 2) {
-        /* -O2：CFG 不可达块消除 + 再来一轮折叠/跳转/DCE */
+        /* -O2：拷贝传播（此前只在 -O3）+ 再一轮折叠/削减/跳转/DCE */
+        ir_copyprop(f);
+        ir_fold(f);
+        ir_simplify(f);
         ir_fold(f);
         ir_jumps(f);
         ir_dce(f);
     }
     if (IR_OPT_LEVEL >= 3) {
-        /* -O3：拷贝传播 + CFG 不可达块消除（有 LEA 的函数自动跳过拷贝传播） */
+        /* -O3：拷贝传播 + CFG 不可达块消除 */
         ir_copyprop(f);
+        ir_fold(f);
+        ir_simplify(f);
         ir_fold(f);
         ir_jumps(f);
         ir_unreachable(f);
         ir_dce(f);
     }
+    ir_fix_const_mov(f);
     arena_reset(&A_opt);
 }

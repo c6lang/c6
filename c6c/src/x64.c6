@@ -176,7 +176,7 @@ typedef struct X64State {
     u32 slot_cap;
     u32 slot_nold;
     u32 slot_used;          /* 压缩后占用的新槽总数 */
-    u8 slot_on;             /* 1 = slot_map 生效；0 = 保持旧槽号（内联汇编/async） */
+    u8 slot_on;             /* 1 = slot_map 生效；0 = 保持旧槽号（内联汇编/need_saved） */
     /* 块内寄存器缓存（-O2 起启用；-O0/-O1 完全不走）。ra_v[k] 是该池寄存器里
      * 当前保存的 vreg（X64_PNONE 为空），ra_dirty[k] 表示槽里还是旧值，
      * ra_used[k] 表示本块里已经被读过（配合 an_one/an_use 判死，死值不落槽）。 */
@@ -2591,7 +2591,7 @@ static void x64_slot_plan(X64State *st, IrFn *f)
     st->slot_used = nv;
     if (!nv || !n)
         return;
-    if (f->is_async_body || st->need_saved)
+    if (st->need_saved)
         return;
     /* 内联汇编的机器码在解析期就把旧槽偏移编进字节了，整函数不压缩。 */
     for (i = 0; i < n; i++)
@@ -2606,6 +2606,15 @@ static void x64_slot_plan(X64State *st, IrFn *f)
     memset(st->pl_last, 0, (size_t)nv * sizeof(u32));
     memset(st->pl_defcnt, 0, (size_t)nv);
     memset(st->pl_pin, 0, (size_t)nv);
+    if (f->is_async_body) {
+        /* async 任务体的 0..3 保留槽（task/frame/resume/saved_rsp）序言和尾声按
+         * 固定槽号直接写读，必须原位钉死在 0..3。 */
+        u32 rsv = nv < 4u ? nv : 4u;
+
+        for (v = 0; v < rsv; v++)
+            st->slot_map[v] = v;
+        next = rsv;
+    }
     st->pl_ctrl[0] = 0;
     for (i = 0; i < n; i++) {
         u8 op = f->ops[i].op;
@@ -2663,6 +2672,8 @@ static void x64_slot_plan(X64State *st, IrFn *f)
         if (v < nv)
             st->pl_pin[v] = 1;
     }
+    if (f->is_async_body && f->async_rev < nv)
+        st->pl_pin[f->async_rev] = 1;
     /* 聚合对象先整段连续分配：基址槽占区间最高号（地址最低），往里第 j
      * 块占 base-j；和 frame_slots_for 的旧布局一一对应。 */
     if (f->aggs && f->aggsz) {
@@ -2755,9 +2766,25 @@ static void x64_slot_plan(X64State *st, IrFn *f)
         }
     }
     st->slot_used = next + colors;
-    for (v = 0; v < nv; v++)
-        if (st->slot_map[v] == X64_PL_NONE)
-            st->slot_map[v] = 0;
+    if (f->is_async_body) {
+        /* 没有任何 op 引用的 vreg 也得有槽：async 的槽 0..3 是序言/尾声
+         * 钉死的保留槽，不能像普通函数那样把默认槽设成 0；放在所有活跃槽
+         * 之后，避免和着色槽重叠。所有这种 vreg 共用预留的那一格即可。 */
+        u32 dead = st->slot_used;
+        int any_unmapped = 0;
+
+        for (v = 0; v < nv; v++)
+            if (st->slot_map[v] == X64_PL_NONE) {
+                st->slot_map[v] = dead;
+                any_unmapped = 1;
+            }
+        if (any_unmapped)
+            st->slot_used = dead + 1u;
+    } else {
+        for (v = 0; v < nv; v++)
+            if (st->slot_map[v] == X64_PL_NONE)
+                st->slot_map[v] = 0;
+    }
     /* an_slot 里的“纯槽地址”偏移也换成压缩后的槽偏移（LOAD/STORE 折叠
      * 直接用它当 [rbp+disp]）。 */
     if (st->an_ready) {

@@ -148,15 +148,14 @@ static void async_emit_wrapper(Sym *fn, Declarator *d, u32 body_sym, u32 tsize,
         FN.params[FN.nparams++] = irfn_vreg(&FN);
     runv = irfn_vreg(&FN);
     FN.params[FN.nparams++] = runv;
-    /* env 块：n 个 8 字节项。n == 0 时是空指针（body 不会去取）。 */
+    /* env 块：n 个 8 字节项。用栈上临时缓冲避免 malloc/free 开销；body 在
+     * launch 同步跑进 state 0 时一次性读完 env，之后不再访问，所以栈上缓冲
+     * 在 launch 返回前始终有效。n == 0 时是空指针（body 不会去取）。 */
     env = irfn_vreg(&FN);
     if (n) {
-        u32 msz = irfn_vreg(&FN);
+        u32 eslot = frame_slots_for(8u * n);
 
-        irfn_push(&FN, IR_CONST, IRT_U64, msz, 0, 0, 0, 8u * n);
-        irfn_push(&FN, IR_ARG, IRT_U64, 0, msz, 0, 0, 0);
-        irfn_push(&FN, IR_CALL, IRT_PTR, env, 0, 0, 0, x64_sym(&X64, "malloc"));
-        FN.ops[FN.n - 1].narg = 1;
+        irfn_push(&FN, IR_ADDR, IRT_PTR, env, 0, 0, 0, X64_SLOT(eslot));
     } else {
         irfn_push(&FN, IR_CONST, IRT_U64, env, 0, 0, 0, 0);
     }
@@ -195,7 +194,7 @@ static void async_emit_wrapper(Sym *fn, Declarator *d, u32 body_sym, u32 tsize,
         irfn_push(&FN, IR_ARG, IRT_U64, 0, c, 0, 0, 5);
         h = irfn_vreg(&FN);
         irfn_push(&FN, IR_CALL, IRT_PTR, h, 0, 0, 0,
-                  x64_sym(&X64, "__c6_co_new2"));
+                  x64_sym(&X64, "__c6_co_new2_s"));
         FN.ops[FN.n - 1].narg = 6;
     }
     irfn_push(&FN, IR_ARG, IRT_U64, 0, h, 0, 0, 0);
@@ -636,8 +635,11 @@ static void pa_func_def(Sym *fn, Declarator *d)
         }
         async_body_dispatch();
         ir_optimize(&FN);
-        fsz = 16u * (FN.nvreg + 8u + 2u);
         x64_compile(&X64, &FN, task_body);
+        if (X64.slot_on)
+            fsz = 16u * X64.slot_used;
+        else
+            fsz = 16u * (FN.nvreg + 8u + 2u);
         async_emit_wrapper(fn, d, task_body, task_tsize, fsz, task_voff);
         if (fn->alias) {
             u32 to = x64_sym(&X64, fn->is_static ? fn->alias

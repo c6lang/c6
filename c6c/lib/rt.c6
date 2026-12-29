@@ -241,6 +241,7 @@ static long c6c_sys6(long nr, long a, long b, long c, long d, long e, long f)
  * 编译时间约 18%），改走 src/asmblob.c6 的 __c6_strlen_rep（repne scasb）：
  * 不越过 NUL，长度按 rcx 反推。 */
 long __c6_strlen_rep(const char *s);
+void *__c6_memset_rep(void *dst, int c, long n);
 
 static long c6c_strlen(const char *s)
 {
@@ -405,8 +406,18 @@ static void *c6c_mem_zero(void *p, long n)
     char *q = (char *)p;
     long i = 0;
 
-    for (i = 0; i < n; i++)
+    if (n >= 64) {
+        __c6_memset_rep(p, 0, n);
+        return p;
+    }
+    while (i + 8 <= n) {
+        *(long long *)(q + i) = 0;
+        i += 8;
+    }
+    while (i < n) {
         q[i] = 0;
+        i++;
+    }
     return p;
 }
 
@@ -1051,6 +1062,19 @@ struct c6c_pollfd {
  * v2 任务：单线程状态机，没有协程栈、不 clone。任务块一次 malloc：
  * [C6Co][pad][task][pad][frame]，帧就住在任务块里，见下面的调度器实现。
  */
+#define C6_CO_F_WAITING  0x0001
+#define C6_CO_F_DETACHED 0x0002
+#define C6_CO_F_POISONED 0x0004
+#define C6_CO_F_UNWIND   0x0008
+#define C6_CO_F_VAL_MGD  0x0010
+#define C6_CO_F_NOGATE   0x0020
+#define C6_CO_F_BUSY     0x0040
+#define C6_CO_F_ENTERED  0x0080
+#define C6_CO_F_INRUN    0x0100
+#define C6_CO_F_WANT_IO  0x0200
+#define C6_CO_F_DONE     0x0400
+#define C6_CO_F_ARG_HEAP 0x0800
+
 typedef struct C6Co {
     /* 放在**第一个**：`c6c_co2_find()` 拿 task->__co 反查时要先读它校验。
      * 旧任务的偏移 24 是 m3，要么 0、要么指向 GC 对象，而 GC 对象的第一个
@@ -1059,42 +1083,37 @@ typedef struct C6Co {
     long v2;                    /* C6_CO2_MAGIC：这个槽是 new2 建的 */
     void *arg;                  /* wrapper 填好的实参块（`__c6_co_arg2` 取） */
     void *task;                 /* 任务结构（函数体的返回值 / publish） */
-    long done;
-    long kind;                  /* 对外 kind（DONE=0 / ERR=1）：v2 收尾时记一份 */
-    long state;                 /* 0 new 1 running 2 blocked 3 done */
-    int wait_fd;                /* `await c6_io(fd, ev)`：挂在哪个 fd 上 */
-    int wait_ev;
-    int waiting;
-    int detached;               /* `co f()`：跑完由调度侧自动回收 */
-    int poisoned;               /* 撞上"永不就绪"的等待点：任务按失败结 */
-    int unwind;                 /* 销毁挂起的任务：下次恢复就回卷 */
-    int val_mgd;                /* 任务的 val 槽持有一份托管引用 */
-    int nogate;                 /* `co f()`：语句处就直接跑，不停在起点闸门上 */
+    long flags;                 /* Packed flags:
+                                 * bit 0: waiting
+                                 * bit 1: detached
+                                 * bit 2: poisoned
+                                 * bit 3: unwind
+                                 * bit 4: val_mgd
+                                 * bit 5: nogate
+                                 * bit 6: busy
+                                 * bit 7: entered
+                                 * bit 8: inrun
+                                 * bit 9: want_io
+                                 * bit 10: done
+                                 * bit 11: arg_heap
+                                 */
     /* ---- v2：单线程状态机任务（`__c6_co_new2` 建的那些） ---- */
     long (*fn3)(void *, void *, long);   /* body(task, frame, resume) */
     void *frame;                /* 帧顶（body 的 rbp 指向它） */
-    long resume;                /* 恢复站点号（body 按它跳恢复标签） */
-    long wait_kind;             /* C6_CO2_K_*：挂起种类（对外 kind 仍是 0/1） */
-    long wait_rev;              /* 本次就绪掩码（c6 口径：1 读 / 2 写 / 3 HUP） */
-    void *parent;               /* `await` 的父任务（task 指针） */
-    void *child;                /* 正在等的子任务（task 指针） */
-    int err_flag;               /* park 的错误槽：挂起时存这里，恢复时放回去 */
-    int err_id;
-    char *err_msg;
-    long val_off;               /* task->val 的偏移（每个 async 函数不同） */
-    long tsize;                 /* task 结构大小 */
-    long fsz;                   /* 帧大小 */
     long bsize;                 /* 整块字节数（freelist 复用判据） */
-    int busy;                   /* 正在被 step（防嵌套 pump 重入） */
-    int entered;                /* body 至少跑过一次 */
-    int inrun;                  /* 在 runlist 上 */
-    int want_io;                /* 本次挂起是等 fd（`__c6_co_io_wait` / `__c6_co_set_io` 置位）：
-                                 * 调度器只认这个标志，不认编译器给的 kind 数值 */
-    long wslot;                 /* 等待集下标（-1 = 不在等待集里） */
-    struct C6Co *dnext;         /* 任务表（双向链表，无固定上限） */
+    char *err_msg;
+    void *child;                /* 正在等的子任务（task 指针） */
+    struct C6Co *dnext;         /* 任务表（双向链表，无固定上限）；空闲时当 freelist next */
     struct C6Co *dprev;
     struct C6Co *rnext;         /* runlist（根任务，头插） */
-    struct C6Co *fnext;         /* 任务块 freelist（free 是 no-op，必须自己复用） */
+    int wait_fd;                /* `await c6_io(fd, ev)`：挂在哪个 fd 上 */
+    int wait_ev;
+    int wait_rev;               /* 本次就绪掩码（c6 口径：1 读 / 2 写 / 3 HUP） */
+    int wslot;                  /* 等待集下标（-1 = 不在等待集里） */
+    int resume;                 /* 恢复站点号（body 按它跳恢复标签） */
+    int val_off;                /* task->val 的偏移（每个 async 函数不同） */
+    int err_flag;               /* park 的错误槽：挂起时存这里，恢复时放回去 */
+    int err_id;
 } C6Co;
 
 /* ---- v2 任务结构 v2 的固定偏移与内部挂起种类（与编译器的契约，见
@@ -1134,17 +1153,19 @@ typedef struct C6Co2Tls {
     long reapneed;              /* detached 任务里有可回收的（reap 快速判据） */
     C6Co *tasks;                /* 全部 v2 任务（双向链表，无 C6_CO_MAX） */
     C6Co *run;                  /* 根任务 runlist（头插，LIFO 轮转） */
-    C6Co *free;                 /* 任务块 freelist */
+    C6Co *freeb[32];            /* 精确尺寸 freelist（bsize <= 512，按 bsize>>4 分桶） */
+    C6Co *freebig;              /* 大块 freelist（bsize > 512，best-fit） */
     long nlive;
     int epfd;                   /* -2 未初始化 / -1 不可用 / >= 0 epoll fd */
     long cap;                   /* 工作区容量（按需翻倍） */
     int *fds;
-    long *evs;
+    int *evs;
     C6Co **leafs;
     struct c6c_epev *evbuf;
     struct c6c_pollfd *pfds;
-    long *reg;                  /* reg[fd]：已注册事件位 | ARMED */
-    long *slot;                 /* slot[fd]：fd -> leaf 下标（-1 不在等待集） */
+    long cappoll;               /* pfds 当前容量（懒分配） */
+    unsigned int *reg;          /* reg[fd]：已注册事件位 | ARMED */
+    int *slot;                  /* slot[fd]：fd -> leaf 下标（-1 不在等待集） */
     long capreg;
     long nio;                   /* 等待集大小：挂起加入，唤醒/销毁删除 */
     long wdup;                  /* 同一 fd 多个等待者：之后走全扫慢路径 */
@@ -1168,25 +1189,50 @@ long __c6_co_unwind_flag = 0;   /* 正在回卷的 v2 任务计数（>0 时恢�
 static C6Co2Tls c6c_wasm_tls;
 #endif
 
+/* 单线程快路径：pthread_create 一旦被调用就把 c6c_mt 置 1，此后所有线程走
+ * 常规路径。置位发生在第一次起线程之前（那时进程里只有当前线程），之后只增
+ * 不减，所以读取时不需要原子指令。 */
+static volatile int c6c_mt;
+static C6Co2Tls *c6c_tls_main;
+
 static C6Co2Tls *c6c_co2_tls(void)
 {
 #ifdef __C6_WASM__
     return &c6c_wasm_tls;
 #else
     char *m = 0;
+    C6Co2Tls *t = 0;
 
     if (!c6c_tls_ready)
         c6c_tls_ensure();
+    if (!c6c_mt && c6c_tls_main)
+        return c6c_tls_main;
     m = (char *)__c6_fsbase();
-    return (C6Co2Tls *)(m - (long)C6C_TLS_STEP);
+    t = (C6Co2Tls *)(m - (long)C6C_TLS_STEP);
+    if (!c6c_mt)
+        c6c_tls_main = t;
+    return t;
 #endif
 }
 
 int *c6c_errno_ptr(void)
 {
+#ifdef __C6_WASM__
     if (!c6c_tls_ready)
         return &c6c_boot_errno;
-    return &c6c_co2_tls()->errno_val;
+    return &c6c_wasm_tls.errno_val;
+#else
+    C6Co2Tls *t = 0;
+
+    if (!c6c_tls_ready)
+        return &c6c_boot_errno;
+    if (!c6c_mt && c6c_tls_main)
+        return &c6c_tls_main->errno_val;
+    t = (C6Co2Tls *)((char *)__c6_fsbase() - (long)C6C_TLS_STEP);
+    if (!c6c_mt && !c6c_tls_main)
+        c6c_tls_main = t;
+    return &t->errno_val;
+#endif
 }
 
 /* 每线程临时缓冲：首次用到时按 size 分配并清零（malloc 自带堆锁，跨线程安全）。
@@ -1195,7 +1241,6 @@ static void *c6c_tls_tmp(int idx, long sz)
 {
     C6Co2Tls *t = c6c_co2_tls();
     char *p = 0;
-    long i = 0;
 
     if (idx < 0 || idx >= 8)
         return 0;
@@ -1204,8 +1249,7 @@ static void *c6c_tls_tmp(int idx, long sz)
     p = (char *)malloc(sz);
     if (!p)
         return 0;
-    for (i = 0; i < sz; i++)
-        p[i] = 0;
+    c6c_mem_zero(p, sz);
     t->tmp[idx] = p;
     return p;
 }
@@ -1215,7 +1259,8 @@ static void *c6c_tls_tmp(int idx, long sz)
 #define C6_CO2_REAPNEED  (c6c_co2_tls()->reapneed)
 #define C6_CO2_TASKS     (c6c_co2_tls()->tasks)
 #define C6_CO2_RUN       (c6c_co2_tls()->run)
-#define C6_CO2_FREE      (c6c_co2_tls()->free)
+#define C6_CO2_FREEB     (c6c_co2_tls()->freeb)
+#define C6_CO2_FREEBIG   (c6c_co2_tls()->freebig)
 #define C6_CO2_NLIVE     (c6c_co2_tls()->nlive)
 #define C6_CO2_EPFD      (c6c_co2_tls()->epfd)
 #define C6_CO2_CAP       (c6c_co2_tls()->cap)
@@ -1224,6 +1269,7 @@ static void *c6c_tls_tmp(int idx, long sz)
 #define C6_CO2_LEAFS     (c6c_co2_tls()->leafs)
 #define C6_CO2_EVBUF     (c6c_co2_tls()->evbuf)
 #define C6_CO2_PFDS      (c6c_co2_tls()->pfds)
+#define C6_CO2_CAPPOL    (c6c_co2_tls()->cappoll)
 #define C6_CO2_REG       (c6c_co2_tls()->reg)
 #define C6_CO2_SLOT      (c6c_co2_tls()->slot)
 #define C6_CO2_CAPREG    (c6c_co2_tls()->capreg)
@@ -1257,8 +1303,8 @@ void __c6_co_detach(void *task)
 
     if (!c)
         return;
-    c->detached = 1;
-    if (c->done || c->poisoned)
+    c->flags |= C6_CO_F_DETACHED;
+    if ((c->flags & C6_CO_F_DONE) || (c->flags & C6_CO_F_POISONED))
         C6_CO2_REAPNEED = 1;
 }
 
@@ -1268,7 +1314,7 @@ void __c6_co_ownval(void *task)
     C6Co *c = c6c_co2_find(task);
 
     if (c)
-        c->val_mgd = 1;
+        c->flags |= C6_CO_F_VAL_MGD;
 }
 
 /* 老的 `__c6_co_spawn` 汇编跳板（src/asmblob.c6）仍会被 C99/LLVM 后端原样
@@ -1347,12 +1393,12 @@ void __tcc_error_peek(void *out);
  * 退注册只发生在两种场合：fd 被 close/dup2（c6c_co2_fd_forget），以及
  * 事件带 HUP/ERR（wait_all 里 EPOLL_CTL_DEL，否则 LT 会一直报就绪）。 */
 /* reg[fd] 的"还挂在核里"位；低位是上次告诉内核的事件位 */
-#define C6C_REG_ARMED     0x80000000L
+#define C6C_REG_ARMED     0x80000000u
 /* reg[fd] 的"内核不收这个 fd"位。普通文件、`/dev/null` 这类 fd 没有 poll
  * 回调，`epoll_ctl(ADD)` 对它们返回 EPERM（`fd 1` 重定向到文件时就是这种）。
  * 这种 fd 只能交给 poll(2)：poll 对它们恒报就绪——和重写前的 v1 调度器
  * （全程 poll）同一个语义。当成"永不就绪"会把正常任务误判成失败。 */
-#define C6C_REG_NOPOLL    0x40000000L
+#define C6C_REG_NOPOLL    0x40000000u
 /* 等待项里的"只能用 poll(2) 等"位（EVS 的低位才是事件位：1 读 / 2 写） */
 #define C6C_EV_POLLONLY   0x100L
 
@@ -1371,27 +1417,54 @@ static long c6c_co2_align(long n)
     return (n + 15) & ~15L;
 }
 
-/* 任务块：[C6Co][pad][task][pad][frame]，一次分配。freelist 里挑一块够大的
- * 复用：选**恰好够用的最小块**（best fit）。为什么不用 first fit：小任务的
- * 块会抢走大任务的块，下一轮大任务又得重新 malloc；按首次分配的大小选块，
- * 同尺寸的热任务才能稳定命中同一批块。 */
+/* 任务块：[C6Co][pad][task][pad][frame]，一次分配。freelist 用精确尺寸分桶
+ * （bsize <= 512 按 16 字节分 32 桶，命中即 O(1) LIFO）；没有精确命中时先看
+ * 更大的桶（第一个非空即 best-fit），再扫大块表（bsize > 512）找 best-fit。
+ * 新块首次分配时钉死 bsize，复用时容量只增不减。 */
 static C6Co *c6c_co2_block(long need)
 {
-    C6Co **pp = &C6_CO2_FREE;
+    long al = 0;
+    C6Co **pp = 0;
     C6Co **bestp = 0;
     C6Co *best = 0;
     C6Co *c = 0;
 
+    al = (need + 15) & ~15L;
+    if (al < 16)
+        al = 16;
+    need = al;
+    if (need <= 512) {
+        int idx = (int)((need >> 4) - 1);
+        int j = 0;
+
+        c = C6_CO2_FREEB[idx];
+        if (c) {
+            C6_CO2_FREEB[idx] = c->dnext;
+            c->dnext = 0;
+            return c;
+        }
+        for (j = idx + 1; j < 32; j++) {
+            c = C6_CO2_FREEB[j];
+            if (c) {
+                C6_CO2_FREEB[j] = c->dnext;
+                c->dnext = 0;
+                return c;
+            }
+        }
+    }
+    pp = &C6_CO2_FREEBIG;
     while (*pp) {
         if ((*pp)->bsize >= need && (!best || (*pp)->bsize < best->bsize)) {
             best = *pp;
             bestp = pp;
+            if (best->bsize == need)
+                break;
         }
-        pp = &(*pp)->fnext;
+        pp = &(*pp)->dnext;
     }
     if (best) {
-        *bestp = best->fnext;
-        best->fnext = 0;
+        *bestp = best->dnext;
+        best->dnext = 0;
         return best;
     }
     c = (C6Co *)malloc(need);
@@ -1402,9 +1475,18 @@ static C6Co *c6c_co2_block(long need)
 
 static void c6c_co2_recycle(C6Co *c)
 {
+    long b = c->bsize;
+
     c->v2 = 0;                  /* 陈旧的任务指针反查立刻失效 */
-    c->fnext = C6_CO2_FREE;
-    C6_CO2_FREE = c;
+    if (b > 0 && b <= 512) {
+        int idx = (int)((b >> 4) - 1);
+
+        c->dnext = C6_CO2_FREEB[idx];
+        C6_CO2_FREEB[idx] = c;
+        return;
+    }
+    c->dnext = C6_CO2_FREEBIG;
+    C6_CO2_FREEBIG = c;
 }
 
 static void c6c_co2_tlink(C6Co *c)
@@ -1433,18 +1515,18 @@ static void c6c_co2_tunlink(C6Co *c)
 
 static void c6c_co2_rlink(C6Co *c)
 {
-    if (c->inrun)
+    if (c->flags & C6_CO_F_INRUN)
         return;
     c->rnext = C6_CO2_RUN;
     C6_CO2_RUN = c;
-    c->inrun = 1;
+    c->flags |= C6_CO_F_INRUN;
 }
 
 static void c6c_co2_runlink(C6Co *c)
 {
     C6Co **pp = &C6_CO2_RUN;
 
-    c->inrun = 0;
+    c->flags &= ~C6_CO_F_INRUN;
     for (; *pp; pp = &(*pp)->rnext)
         if (*pp == c) {
             *pp = c->rnext;
@@ -1507,32 +1589,17 @@ static void c6c_co2_park_err(C6Co *c)
     }
 }
 
-/* 工作区扩容：本运行时的 realloc 会按**新尺寸**从旧块拷（会读越界），所以
- * 自己 malloc + 只拷已用字节；旧块留着（free 是 no-op）。 */
-static void *c6c_co2_grow(void *old, long oldcap, long newcap, long esz)
-{
-    char *p = (char *)malloc(newcap * esz);
-    char *q = (char *)old;
-    long i = 0;
-
-    if (!p)
-        return 0;
-    for (i = 0; i < newcap * esz; i++)
-        p[i] = 0;
-    if (q && oldcap > 0)
-        for (i = 0; i < oldcap * esz; i++)
-            p[i] = q[i];
-    return p;
-}
-
+/* 工作区扩容：只拷旧容量里的有效元素，不预清零新尾巴（fds/evs/leafs 都只在
+ * i < NIO 时被读，NIO 增长前会先写满三项）；旧块还给堆的 freelist 复用。
+ * evbuf 只在 wait_all 里按需分配一次（固定 C6_CO2_MAXEV 项），pfds 只在
+ * poll_all 里按需增长，常规 epoll 路径不占这两块内存。 */
 static long c6c_co2_room(long n)
 {
     long cap = C6_CO2_CAP;
-    void *nf = 0;
-    void *ne = 0;
-    void *nl = 0;
-    void *nb = 0;
-    void *np = 0;
+    long oldcap = C6_CO2_CAP;
+    int *nf = 0;
+    int *ne = 0;
+    C6Co **nl = 0;
 
     if (n <= cap)
         return 1;
@@ -1540,20 +1607,25 @@ static long c6c_co2_room(long n)
         cap = 16;
     while (cap < n)
         cap *= 2;
-    nf = c6c_co2_grow(C6_CO2_FDS, C6_CO2_CAP, cap, (long)sizeof(int));
-    ne = c6c_co2_grow(C6_CO2_EVS, C6_CO2_CAP, cap, (long)sizeof(long));
-    nl = c6c_co2_grow(C6_CO2_LEAFS, C6_CO2_CAP, cap, (long)sizeof(C6Co *));
-    nb = c6c_co2_grow(C6_CO2_EVBUF, C6_CO2_CAP, cap,
-                      (long)sizeof(struct c6c_epev));
-    np = c6c_co2_grow(C6_CO2_PFDS, C6_CO2_CAP, cap,
-                      (long)sizeof(struct c6c_pollfd));
-    if (!nf || !ne || !nl || !nb || !np)
+    nf = (int *)malloc(cap * (long)sizeof(int));
+    ne = (int *)malloc(cap * (long)sizeof(int));
+    nl = (C6Co **)malloc(cap * (long)sizeof(C6Co *));
+    if (!nf || !ne || !nl)
         return 0;
-    C6_CO2_FDS = (int *)nf;
-    C6_CO2_EVS = (long *)ne;
-    C6_CO2_LEAFS = (C6Co **)nl;
-    C6_CO2_EVBUF = (struct c6c_epev *)nb;
-    C6_CO2_PFDS = (struct c6c_pollfd *)np;
+    if (C6_CO2_FDS && oldcap > 0) {
+        c6c_mem_copy(nf, C6_CO2_FDS, oldcap * (long)sizeof(int));
+        c6c_mem_copy(ne, C6_CO2_EVS, oldcap * (long)sizeof(int));
+        c6c_mem_copy(nl, C6_CO2_LEAFS, oldcap * (long)sizeof(C6Co *));
+    }
+    if (C6_CO2_FDS)
+        free(C6_CO2_FDS);
+    if (C6_CO2_EVS)
+        free(C6_CO2_EVS);
+    if (C6_CO2_LEAFS)
+        free(C6_CO2_LEAFS);
+    C6_CO2_FDS = nf;
+    C6_CO2_EVS = ne;
+    C6_CO2_LEAFS = nl;
     C6_CO2_CAP = cap;
     return 1;
 }
@@ -1562,8 +1634,9 @@ static long c6c_co2_room(long n)
 static long c6c_co2_regroom(long n)
 {
     long cap = C6_CO2_CAPREG;
-    long *nr = 0;
-    long *ns = 0;
+    long oldcap = C6_CO2_CAPREG;
+    unsigned int *nr = 0;
+    int *ns = 0;
     long i = 0;
 
     if (n <= cap)
@@ -1572,19 +1645,25 @@ static long c6c_co2_regroom(long n)
         cap = 64;
     while (cap < n)
         cap *= 2;
-    nr = (long *)malloc(cap * (long)sizeof(long));
-    ns = (long *)malloc(cap * (long)sizeof(long));
+    nr = (unsigned int *)malloc(cap * (long)sizeof(unsigned int));
+    ns = (int *)malloc(cap * (long)sizeof(int));
     if (!nr || !ns)
         return 0;
-    for (i = 0; i < cap; i++) {
-        nr[i] = 0;
-        ns[i] = -1;
-    }
-    if (C6_CO2_REG)
-        for (i = 0; i < C6_CO2_CAPREG; i++) {
-            nr[i] = C6_CO2_REG[i];
-            ns[i] = C6_CO2_SLOT[i];
+    if (C6_CO2_REG && oldcap > 0) {
+        c6c_mem_copy(nr, C6_CO2_REG, oldcap * (long)sizeof(unsigned int));
+        c6c_mem_copy(ns, C6_CO2_SLOT, oldcap * (long)sizeof(int));
+        for (i = oldcap; i < cap; i++) {
+            nr[i] = 0;
+            ns[i] = -1;
         }
+        free(C6_CO2_REG);
+        free(C6_CO2_SLOT);
+    } else {
+        for (i = 0; i < cap; i++) {
+            nr[i] = 0;
+            ns[i] = -1;
+        }
+    }
     C6_CO2_REG = nr;
     C6_CO2_SLOT = ns;
     C6_CO2_CAPREG = cap;
@@ -1645,8 +1724,9 @@ static int c6c_co2_epfd(void)
 static long c6c_co2_arm(int epfd, int fd, long ev)
 {
     long need = 0;
-    long was = 0;
-    long cur = 0;
+    unsigned int was = 0;
+    unsigned int cur = 0;
+    unsigned int un = 0;
     long r = 0;
     struct c6c_epev e = {0, 0, 0};
 
@@ -1655,13 +1735,14 @@ static long c6c_co2_arm(int epfd, int fd, long ev)
     if (!c6c_co2_regroom((long)fd + 1))
         return -1;
     need = ((ev & 1) ? C6C_EPOLLIN : 0) | ((ev & 2) ? C6C_EPOLLOUT : 0);
+    un = (unsigned int)need;
     was = C6_CO2_REG[fd];
     if (was & C6C_REG_NOPOLL)
         return 1;               /* 已知内核不收：0 次系统调用，走 poll */
     cur = was & ~C6C_REG_ARMED;
-    if ((was & C6C_REG_ARMED) && (cur & need) == need)
+    if ((was & C6C_REG_ARMED) && (cur & un) == un)
         return 0;               /* 已经按这套位挂在核里：0 次系统调用 */
-    e.events = (unsigned int)(cur | need);
+    e.events = cur | un;
     e.data_lo = (unsigned int)fd;
     e.data_hi = 0;
     if (!cur) {
@@ -1683,7 +1764,7 @@ static long c6c_co2_arm(int epfd, int fd, long ev)
         }
         return -1;
     }
-    C6_CO2_REG[fd] = (cur | need) | C6C_REG_ARMED;
+    C6_CO2_REG[fd] = (cur | un) | C6C_REG_ARMED;
     if (!(was & C6C_REG_ARMED))
         C6_CO2_NARMED++;
     return 0;
@@ -1697,6 +1778,22 @@ static long c6c_co2_poll_all(long nio)
 {
     long i = 0;
 
+    if (nio <= 0)
+        return 0;
+    if (nio > C6_CO2_CAPPOL) {
+        long cap = C6_CO2_CAPPOL ? C6_CO2_CAPPOL : 16;
+        struct c6c_pollfd *np = 0;
+
+        while (cap < nio)
+            cap *= 2;
+        np = (struct c6c_pollfd *)malloc(cap * (long)sizeof(struct c6c_pollfd));
+        if (!np)
+            return -1;
+        if (C6_CO2_PFDS)
+            free(C6_CO2_PFDS);
+        C6_CO2_PFDS = np;
+        C6_CO2_CAPPOL = cap;
+    }
     for (i = 0; i < nio; i++) {
         C6_CO2_PFDS[i].fd = C6_CO2_FDS[i];
         C6_CO2_PFDS[i].events = (short)(((C6_CO2_EVS[i] & 1) ? 1 : 0)
@@ -1718,11 +1815,11 @@ static long c6c_co2_poll_all(long nio)
         if (!rev)
             continue;
         C6_CO2_LEAFS[i]->wait_rev = rev;
-        C6_CO2_LEAFS[i]->waiting = 0;
+        C6_CO2_LEAFS[i]->flags &= ~C6_CO_F_WAITING;
     }
     /* 从后往前删：wait_del 会把表尾搬过来，倒序删不会漏元素 */
     for (i = nio - 1; i >= 0; i--)
-        if (!C6_CO2_LEAFS[i]->waiting)
+        if (!(C6_CO2_LEAFS[i]->flags & C6_CO_F_WAITING))
             c6c_co2_wait_del(C6_CO2_LEAFS[i]);
     return 0;
 }
@@ -1739,8 +1836,8 @@ static void c6c_co2_wait_add(C6Co *c)
     if (!c || c->wslot >= 0)
         return;
     if (c->wait_fd < 0) {
-        c->poisoned = 1;
-        if (c->detached)
+        c->flags |= C6_CO_F_POISONED;
+        if (c->flags & C6_CO_F_DETACHED)
             C6_CO2_REAPNEED = 1;
         return;
     }
@@ -1754,8 +1851,8 @@ static void c6c_co2_wait_add(C6Co *c)
      * poisoned 上由 destroy 回卷。 */
     ar = (epfd >= 0) ? c6c_co2_arm(epfd, fd, c->wait_ev) : 1;
     if (ar < 0) {
-        c->poisoned = 1;
-        if (c->detached)
+        c->flags |= C6_CO_F_POISONED;
+        if (c->flags & C6_CO_F_DETACHED)
             C6_CO2_REAPNEED = 1;
         return;
     }
@@ -1763,7 +1860,7 @@ static void c6c_co2_wait_add(C6Co *c)
     C6_CO2_FDS[i] = fd;
     /* "只能 poll"记在等待项自己身上（不记在 reg[fd] 上）：fd 被关掉再复用
      * 不会让这个计数失真。位在 0x100，读 EVS 事件位的地方都是 `& 1` / `& 2`。 */
-    C6_CO2_EVS[i] = c->wait_ev | (ar > 0 ? C6C_EV_POLLONLY : 0);
+    C6_CO2_EVS[i] = (int)(c->wait_ev | (ar > 0 ? C6C_EV_POLLONLY : 0));
     C6_CO2_LEAFS[i] = c;
     c->wslot = i;
     C6_CO2_NIO = i + 1;
@@ -1857,6 +1954,11 @@ static long c6c_co2_wait_all(long nio)
             c6c_co2_fd_forget((int)i);
         }
     }
+    if (!C6_CO2_EVBUF) {
+        C6_CO2_EVBUF = (struct c6c_epev *)malloc(C6_CO2_MAXEV * (long)sizeof(struct c6c_epev));
+        if (!C6_CO2_EVBUF)
+            return c6c_co2_poll_all(nio);
+    }
     /* 批大小封顶：一次只从核里取 C6_CO2_MAXEV 个就绪事件。没取到的等待者
      * 不在别处——它们仍在本批的等待表/已 arm 的 fd 上，pump 下一轮会继续取；
      * 这不是任务或 fd 的容量上限，唤醒语义不变。 */
@@ -1881,7 +1983,7 @@ static long c6c_co2_wait_all(long nio)
 
                 if (rev) {
                     lf->wait_rev = rev;
-                    lf->waiting = 0;
+                    lf->flags &= ~C6_CO_F_WAITING;
                     C6_CO2_SLOT[rfd] = -1;   /* 这个 fd 的叶子马上从等待集消失 */
                     c6c_co2_wait_del(lf);
                     woke++;
@@ -1901,7 +2003,7 @@ static long c6c_co2_wait_all(long nio)
                 if (!rev)
                     continue;
                 C6_CO2_LEAFS[j]->wait_rev = rev;
-                C6_CO2_LEAFS[j]->waiting = 0;
+                C6_CO2_LEAFS[j]->flags &= ~C6_CO_F_WAITING;
                 c6c_co2_wait_del(C6_CO2_LEAFS[j]);
                 woke++;
             }
@@ -1922,14 +2024,12 @@ static void c6c_co2_force_done(C6Co *c, long kind)
         return;
     *(long *)((char *)c->task + C6_CO2_KIND_OFF) = kind;
     *(long *)((char *)c->task + C6_CO2_STATE_OFF) = C6_CO_STATE_DONE;
-    c->done = 1;
+    c->flags |= C6_CO_F_DONE;
     c6c_co2_wait_del(c);
-    if (c->detached)
+    if (c->flags & C6_CO_F_DETACHED)
         C6_CO2_REAPNEED = 1;
-    c->state = 3;
-    c->waiting = 0;
-    c->wait_kind = 0;
-    c->want_io = 0;
+    c->flags &= ~C6_CO_F_WAITING;
+    c->flags &= ~C6_CO_F_WANT_IO;
     c->resume = 0;
 }
 
@@ -1940,35 +2040,29 @@ static long c6c_co2_call(C6Co *c)
 {
     long k = 0;
 
-    if (!c || c->done || !c->fn3 || !c->task)
+    if (!c || (c->flags & C6_CO_F_DONE) || !c->fn3 || !c->task)
         return 0;
-    c->busy++;
+    c->flags |= C6_CO_F_BUSY;
     if (c->wslot >= 0)          /* 正常唤醒时 wslot 已是 -1，省一次函数调用 */
         c6c_co2_wait_del(c);    /* 被调起来就不再是等待者（防御性：正常已删） */
-    c->waiting = 0;
-    c->wait_kind = 0;
-    c->want_io = 0;
-    c->state = 1;
+    c->flags &= ~C6_CO_F_WAITING;
+    c->flags &= ~C6_CO_F_WANT_IO;
     /* body 里的回卷闸门 / `c6_io` 靠 C6_CO2_CUR 判断"现在在跑谁" */
     C6_CO2_CUR = c;
     k = c->fn3(c->task, c->frame, c->resume);
     C6_CO2_CUR = 0;
-    c->busy--;
-    c->entered = 1;
+    c->flags &= ~C6_CO_F_BUSY;
+    c->flags |= C6_CO_F_ENTERED;
     if (*(long *)((char *)c->task + C6_CO2_STATE_OFF) == C6_CO_STATE_DONE) {
-        c->done = 1;
-        if (c->detached)
+        c->flags |= C6_CO_F_DONE;
+        if (c->flags & C6_CO_F_DETACHED)
             C6_CO2_REAPNEED = 1;
-        c->state = 3;
-        c->waiting = 0;
-        c->wait_kind = 0;
+        c->flags &= ~C6_CO_F_WAITING;
         c->resume = 0;
-    } else if (!c->waiting) {
+    } else if (!(c->flags & C6_CO_F_WAITING)) {
         /* 体返回了却既没结束也没挂起（编译器漏了 suspend/finish）：按失败结，
          * 免得 pump 在同一处空转。 */
         c6c_co2_force_done(c, C6_CO_KIND_ERR);
-    } else {
-        c->state = 2;
     }
     return k;
 }
@@ -1984,7 +2078,7 @@ static C6Co *c6c_co2_leaf(C6Co *t)
         if (!t->child)
             break;
         ch = c6c_co2_find(t->child);
-        if (!ch || ch->done)
+        if (!ch || (ch->flags & C6_CO_F_DONE))
             break;
         t = ch;
     }
@@ -1995,7 +2089,7 @@ static void c6c_co2_abort(C6Co *c)
 {
     long rounds = 0;
 
-    if (!c || c->done)
+    if (!c || (c->flags & C6_CO_F_DONE))
         return;
     /* 回卷标记是给恢复点闸门看的：只有真正开始回卷的这段窗口里 >0。
      * 用全局计数而不是逐任务标志——恢复点的检查在 body 里，拿到的就是
@@ -2005,11 +2099,11 @@ static void c6c_co2_abort(C6Co *c)
     if (c->child) {
         C6Co *ch = c6c_co2_find(c->child);
 
-        if (ch && !ch->done)
+        if (ch && !(ch->flags & C6_CO_F_DONE))
             c6c_co2_abort(ch);
         c->child = 0;
     }
-    if (!c->entered) {
+    if (!(c->flags & C6_CO_F_ENTERED)) {
         /* 从没进过 body：没有清理可跑 */
         c6c_co2_force_done(c, C6_CO_KIND_DONE);
         __c6_co_unwind_flag--;
@@ -2018,15 +2112,14 @@ static void c6c_co2_abort(C6Co *c)
     /* 回卷标记：恢复点上的 unwind 检查会跳到回卷出口，把 defer/errdefer 和
      * 帧里的托管引用收拾干净，再 `__c6_co_finish(task, ABORT)`。 */
     c6c_co2_wait_del(c);
-    c->unwind = 1;
-    c->waiting = 0;
-    c->wait_kind = 0;
+    c->flags |= C6_CO_F_UNWIND;
+    c->flags &= ~C6_CO_F_WAITING;
     if (c->task)
         *(long *)((char *)c->task + C6_CO2_KIND_OFF) = C6_CO2_K_ABORT;
-    while (!c->done && rounds++ < 64)
+    while (!(c->flags & C6_CO_F_DONE) && rounds++ < 64)
         c6c_co2_call(c);
-    c->unwind = 0;
-    if (!c->done)
+    c->flags &= ~C6_CO_F_UNWIND;
+    if (!(c->flags & C6_CO_F_DONE))
         c6c_co2_force_done(c, C6_CO_KIND_ERR);
     __c6_co_unwind_flag--;
 }
@@ -2039,25 +2132,23 @@ static void c6c_co2_destroy(void *task)
 
     if (!c || !task)
         return;
-    if (!c->done)
+    if (!(c->flags & C6_CO_F_DONE))
         c6c_co2_abort(c);
     c6c_co2_runlink(c);
     c6c_co2_tunlink(c);
-    if (c->val_mgd && c->val_off > 0)
+    if ((c->flags & C6_CO_F_VAL_MGD) && c->val_off > 0)
         __c6_gc_release(*(void **)((char *)task + c->val_off));
     n = *(long *)((char *)task + C6_CO2_NMGD_OFF);
     for (i = 0; i < n; i++)
         __c6_gc_release(*(void **)((char *)task + C6_CO2_MGD_BASE + i * 8));
     *(long *)((char *)task + C6_CO2_NMGD_OFF) = 0;
-    c->done = 1;
+    c->flags |= C6_CO_F_DONE;
     c6c_co2_wait_del(c);
-    c->state = 3;
     c->task = 0;                /* 让 __co 反查立刻失效 */
-    /* env 是编译器 wrapper 用 malloc 建的实参块（无参时是 NULL），所有权
-     * 在任务：销毁（含 abort / detached 回收）时必须还回堆。清 0 保证重复
-     * 销毁或回收后不会二次释放。err_msg 是错误生产者的消息指针（多为静态
-     * 字面量），不归任务所有，不能 free。 */
-    if (c->arg) {
+    /* env 是编译器 wrapper 用 malloc 建的实参块（wasm / 直接 ABI 调用）或
+     * 栈上缓冲（native wrapper，通过 __c6_co_new2_s 创建，C6_CO_F_ARG_HEAP 清 0）。
+     * 只有堆上分配（C6_CO_F_ARG_HEAP 置位）的才需要 free。 */
+    if ((c->flags & C6_CO_F_ARG_HEAP) && c->arg) {
         free(c->arg);
         c->arg = 0;
     }
@@ -2077,10 +2168,10 @@ static long c6c_co2_reap(long *badp)
     while (c) {
         C6Co *nx = c->rnext;
 
-        if (c->detached && (c->done || c->poisoned)) {
+        if ((c->flags & C6_CO_F_DETACHED) && ((c->flags & C6_CO_F_DONE) || (c->flags & C6_CO_F_POISONED))) {
             void *task = c->task;
 
-            if (c->poisoned || c6c_co2_task_kind(task) == C6_CO_KIND_ERR) {
+            if ((c->flags & C6_CO_F_POISONED) || c6c_co2_task_kind(task) == C6_CO_KIND_ERR) {
                 if (badp)
                     (*badp)++;
             }
@@ -2110,13 +2201,13 @@ static long c6c_co2_pump(void)
         while (c) {
             C6Co *nx = c->rnext;
 
-            if (!c->done) {
+            if (!(c->flags & C6_CO_F_DONE)) {
                 C6Co *leaf = c;
 
                 if (leaf->child)
                     leaf = c6c_co2_leaf(c);
-                if (leaf && !leaf->done && !leaf->busy) {
-                    if (leaf->waiting && leaf->want_io) {
+                if (leaf && !(leaf->flags & C6_CO_F_DONE) && !(leaf->flags & C6_CO_F_BUSY)) {
+                    if ((leaf->flags & C6_CO_F_WAITING) && (leaf->flags & C6_CO_F_WANT_IO)) {
                         /* 已在等待集（挂起时加入，唤醒 / 销毁时删除） */
                     } else {
                         /* CHILD（子已完成）/ GATE / 其它：直接恢复一格 */
@@ -2155,11 +2246,11 @@ static long c6c_co2_wait(void *task)
 
     if (!c)
         return -1;
-    if (c->poisoned && !c->done)
+    if ((c->flags & C6_CO_F_POISONED) && !(c->flags & C6_CO_F_DONE))
         return -1;              /* 永不就绪：不能傻等（约束 C32） */
-    if (!c->done)
+    if (!(c->flags & C6_CO_F_DONE))
         c6c_co2_pump();
-    if (!c->done)
+    if (!(c->flags & C6_CO_F_DONE))
         return -1;
     return c6c_co2_task_kind(task) == C6_CO_KIND_ERR ? -1 : 0;
 }
@@ -2170,13 +2261,13 @@ static long c6c_co2_start(void *task)
 
     if (!c)
         return C6_CO_KIND_DONE;
-    if (c->done)
+    if (c->flags & C6_CO_F_DONE)
         return c6c_co2_task_kind(task);
-    if (!c->busy)
+    if (!(c->flags & C6_CO_F_BUSY))
         c6c_co2_call(c);
-    if (c->done)
+    if (c->flags & C6_CO_F_DONE)
         return c6c_co2_task_kind(task);
-    return c->poisoned ? C6_CO_KIND_ERR : C6_CO_KIND_RUNNING;
+    return (c->flags & C6_CO_F_POISONED) ? C6_CO_KIND_ERR : C6_CO_KIND_RUNNING;
 }
 
 static long c6c_co2_kind(void *task)
@@ -2206,7 +2297,6 @@ static void *c6c_co2_new(void *body, long tsize, long fsz, void *env,
 {
     long co_sz = c6c_co2_align((long)sizeof(C6Co));
     long need = 0;
-    long cap = 0;
     C6Co *c = 0;
     char *task = 0;
     char *fbase = 0;
@@ -2221,11 +2311,8 @@ static void *c6c_co2_new(void *body, long tsize, long fsz, void *env,
     c = c6c_co2_block(need);
     if (!c)
         return 0;
-    /* 复用块的真实容量可能大于 need：先存下来，memset 后再恢复。容量只增
-     * 不减，否则这块被小任务用过之后大任务就再也认不出它，只能反复 malloc。 */
-    cap = c->bsize;
-    memset(c, 0, need);         /* 复用块里可能留着上一个任务的内容 */
-    c->bsize = cap;
+    /* 只初始化活跃字段，不清整块（复用时 frame 里的临时量由 body 自己覆盖）。
+     * 所有可能被后续读到的字段都必须显式置位，防止复用块残留上一个任务的值。 */
     c->v2 = C6_CO2_MAGIC;
     c->fn3 = (long (*)(void *, void *, long))body;
     c->arg = env;
@@ -2238,15 +2325,28 @@ static void *c6c_co2_new(void *body, long tsize, long fsz, void *env,
     c->wslot = -1;
     c->wait_ev = 0;
     c->wait_rev = 0;
-    c->wait_kind = 0;
-    c->val_off = val_off;
-    c->tsize = tsize;
-    c->fsz = fsz;
-    c->nogate = run ? 1 : 0;    /* `co f()`：语句处直接过闸门 */
-    c->detached = run ? 1 : 0;  /* `co f()`：跑完由调度器回收 */
-    c->state = 0;
-    c->kind = C6_CO_KIND_DONE;
+    c->val_off = (int)val_off;
+    c->child = 0;
+    c->err_flag = 0;
+    c->err_id = 0;
+    c->err_msg = 0;
+    c->rnext = 0;
+    c->flags = 0;
+    if (env)
+        c->flags |= C6_CO_F_ARG_HEAP;
+    if (run) {
+        c->flags |= C6_CO_F_NOGATE | C6_CO_F_DETACHED;
+    }
+    /* 任务结构头部初始化；m[] 和 val 清 0：失败路径（`return err(...)`）不写
+     * val，编译器按任务创建时全 0 处理（成功路径会覆盖）。只清任务结构，不
+     * 清 frame——帧里的局部量由 body 自己覆盖。 */
+    *(long *)((char *)task + C6_CO2_KIND_OFF) = C6_CO_KIND_DONE;
+    *(long *)((char *)task + C6_CO2_STATE_OFF) = 0;
+    *(long *)((char *)task + C6_CO2_NMGD_OFF) = 0;
     *(void **)(task + C6_CO2_CO_OFF) = c;
+    if (c6c_co2_align(tsize) > C6_CO2_MGD_BASE)
+        c6c_mem_zero(task + C6_CO2_MGD_BASE,
+                     c6c_co2_align(tsize) - C6_CO2_MGD_BASE);
     c6c_co2_tlink(c);
     return c;
 }
@@ -2258,7 +2358,7 @@ static void *c6c_co2_launch(void *h)
     if (!c || c->v2 != C6_CO2_MAGIC)
         return 0;
     c6c_co2_rlink(c);
-    if (!c->done && !c->entered)
+    if (!(c->flags & C6_CO_F_DONE) && !(c->flags & C6_CO_F_ENTERED))
         c6c_co2_call(c);        /* 同步跑到 gate / 第一个挂起点 / 完成 */
     return c->task;
 }
@@ -2271,6 +2371,17 @@ void *__c6_co_new2(void *body, long tsize, long fsz, void *env, long run,
     return c6c_co2_new(body, tsize, fsz, env, run, val_off);
 }
 
+/* native wrapper 用栈上实参块时调这个入口：不接管 env 的所有权（不 free）。 */
+void *__c6_co_new2_s(void *body, long tsize, long fsz, void *env, long run,
+                     long val_off)
+{
+    C6Co *c = (C6Co *)c6c_co2_new(body, tsize, fsz, env, run, val_off);
+
+    if (c)
+        c->flags &= ~C6_CO_F_ARG_HEAP;
+    return c;
+}
+
 void *__c6_co_launch2(void *h)
 {
     return c6c_co2_launch(h);
@@ -2280,17 +2391,15 @@ void *__c6_co_launch2(void *h)
  * `t->start()` / wait / run 才恢复；`co f(x)`（run=1）直接过。 */
 long __c6_co_gate2(void *task, long site)
 {
-    C6Co *c = c6c_co2_find(task);
+    C6Co *c = c6c_co2_self(task);
 
     if (!c)
         return 0;
-    if (c->nogate)
+    if (c->flags & C6_CO_F_NOGATE)
         return 0;
-    c->resume = site;
-    c->wait_kind = C6_CO2_K_GATE;
-    c->waiting = 1;
-    c->want_io = 0;
-    c->state = 2;
+    c->resume = (int)site;
+    c->flags |= C6_CO_F_WAITING;
+    c->flags &= ~C6_CO_F_WANT_IO;
     c6c_co2_park_err(c);
     return 1;
 }
@@ -2298,15 +2407,13 @@ long __c6_co_gate2(void *task, long site)
 /* 挂起：记恢复站点和挂起种类，park 错误槽；返回后 body 立即 return */
 void __c6_co_suspend(void *task, long kind, long site)
 {
-    C6Co *c = c6c_co2_find(task);
+    C6Co *c = c6c_co2_self(task);
 
     if (!c)
         return;
-    c->resume = site;
-    c->wait_kind = kind;
-    c->waiting = 1;
-    c->state = 2;
-    if (c->want_io)
+    c->resume = (int)site;
+    c->flags |= C6_CO_F_WAITING;
+    if (c->flags & C6_CO_F_WANT_IO)
         c6c_co2_wait_add(c);
     c6c_co2_park_err(c);
 }
@@ -2348,7 +2455,7 @@ void __c6_co_set_io(void *task, long fd, long ev)
     c->wait_fd = (int)fd;
     c->wait_ev = (int)ev;
     c->wait_rev = 0;
-    c->want_io = 1;             /* 下一次 suspend 按"等 fd"处理 */
+    c->flags |= C6_CO_F_WANT_IO;             /* 下一次 suspend 按"等 fd"处理 */
 }
 
 /* `await c6_io(fd,ev)` 合并入口：登记 + 挂起一次完成 */
@@ -2364,11 +2471,9 @@ long __c6_co_io_wait(void *task, long fd, long ev, long site)
     c->wait_fd = (int)fd;
     c->wait_ev = (int)ev;
     c->wait_rev = 0;
-    c->want_io = 1;
-    c->resume = site;
-    c->wait_kind = C6_CO2_K_IO;
-    c->waiting = 1;
-    c->state = 2;
+    c->flags |= C6_CO_F_WANT_IO;
+    c->resume = (int)site;
+    c->flags |= C6_CO_F_WAITING;
     c6c_co2_wait_add(c);
     c6c_co2_park_err(c);
     return 0;
@@ -2385,7 +2490,7 @@ long __c6_co_rev(void *task)
  * 要等时建 parent->child 边，调度器下一轮沿这条边下钻。 */
 long __c6_co_await2(void *child, void *parent)
 {
-    C6Co *pc = c6c_co2_find(parent);
+    C6Co *pc = c6c_co2_self(parent);
     C6Co *cc = c6c_co2_find(child);
     long done = 0;
 
@@ -2394,8 +2499,6 @@ long __c6_co_await2(void *child, void *parent)
     done = c6c_co2_task_state(child) == C6_CO_STATE_DONE ? 1 : 0;
     if (pc)
         pc->child = child;
-    if (!done)
-        cc->parent = parent;
     return done ? 0 : 1;
 }
 
@@ -2420,15 +2523,12 @@ void __c6_co_finish(void *task, long kind)
     }
     *(long *)((char *)task + C6_CO2_KIND_OFF) = ext;
     *(long *)((char *)task + C6_CO2_STATE_OFF) = C6_CO_STATE_DONE;
-    c->done = 1;
+    c->flags |= C6_CO_F_DONE;
     c6c_co2_wait_del(c);
-    if (c->detached)
+    if (c->flags & C6_CO_F_DETACHED)
         C6_CO2_REAPNEED = 1;
-    c->state = 3;
-    c->waiting = 0;
-    c->wait_kind = 0;
+    c->flags &= ~C6_CO_F_WAITING;
     c->resume = 0;
-    c->kind = ext;
 }
 
 /* body 的 state 0 参数绑定用：拿 wrapper 填好的实参块 */
@@ -2449,8 +2549,6 @@ long __c6_co_run(void)
 
 long __c6_co_wait(void *task)
 {
-    if (!c6c_co2_find(task))
-        return -1;
     return c6c_co2_wait(task);
 }
 
@@ -2733,6 +2831,8 @@ int pthread_create(unsigned long *th, const void *attr, void *(*fn)(void *), voi
      * 的首次使用会看全局 ready；若父线程还没装，首个跑起来的子线程会
      * 把父线程的 fsbase 当成“原 glibc fs”存起来并在退出时恢复错。 */
     c6c_tls_ensure();
+    /* 从下一次内存分配起走加锁路径：必须在子线程开始跑之前对外可见。 */
+    c6c_mt = 1;
     c6c_th_lock();                     /* 分槽位 + 起线程：别的线程也在 spawn */
     i = c6c_th_new();
     if (i < 0) {
@@ -3099,15 +3199,10 @@ static void c6c_heap_warn(const char *msg)
     (void)c6c_sys3(C6C_SYS_WRITE, 2, (long)msg, n);
 }
 
-static struct c6c_blk *c6c_bnext(struct c6c_blk *b)
-{
-    return *(struct c6c_blk **)(b + 1);
-}
-
-static void c6c_bsetnext(struct c6c_blk *b, struct c6c_blk *n)
-{
-    *(struct c6c_blk **)(b + 1) = n;
-}
+/* 空闲块的前 8 字节挂在 `b + 1`（结构体正好 16 字节）。c6c 没有内联器，
+ * 原来这里是两个函数调用；改成宏后 malloc/free 热路径少两次 call/ret。 */
+#define c6c_bnext(b) (*(struct c6c_blk **)((b) + 1))
+#define c6c_bsetnext(b, n) (*(struct c6c_blk **)((b) + 1) = (n))
 
 static long c6c_class_payload(long idx)
 {
@@ -3119,18 +3214,21 @@ static long c6c_class_payload(long idx)
 /* need 已经 16 对齐且 <= C6C_BIG_MIN */
 static long c6c_class_of(long need)
 {
-    long idx = C6C_NSMALL;
-    long sz = 1024;
-
     if (need <= C6C_SMALL_MAX)
-        return (need + 15) / 16 - 1;
+        return (need >> 4) - 1;
     if (need <= 1024)
         return C6C_NSMALL;
-    while (sz < need) {
-        sz = sz << 1;
-        idx++;
-    }
-    return idx;
+    if (need <= 2048)
+        return C6C_NSMALL + 1;
+    if (need <= 4096)
+        return C6C_NSMALL + 2;
+    if (need <= 8192)
+        return C6C_NSMALL + 3;
+    if (need <= 16384)
+        return C6C_NSMALL + 4;
+    if (need <= 32768)
+        return C6C_NSMALL + 5;
+    return C6C_NSMALL + 6;
 }
 
 /* 唯一向内核要内存的地方：brk 碰撞指针，返回 16 对齐的 need 字节 */
@@ -3181,6 +3279,12 @@ static void c6c_bpush(struct c6c_blk *b)
 
     if (b->size > C6C_BIG_MIN) {
         c6c_big_insert(b);
+        return;
+    }
+    if (b->size <= C6C_SMALL_MAX && b->size >= 16 && (b->size & 15) == 0) {
+        idx = (b->size >> 4) - 1;
+        c6c_bsetnext(b, c6c_free_small[idx]);
+        c6c_free_small[idx] = b;
         return;
     }
     idx = c6c_class_of(b->size);
@@ -3270,13 +3374,18 @@ void *malloc(long n)
         if (need <= 0 || need < n)     /* n 大到溢出：按失败处理，不落进尺寸表 */
             return 0;
     }
-    c6c_heap_enter();
+    if (c6c_mt)
+        c6c_heap_enter();
     if (need > C6C_BIG_MIN) {
         p = c6c_big_alloc(need);
-        c6c_heap_leave();
+        if (c6c_mt)
+            c6c_heap_leave();
         return p;
     }
-    idx = c6c_class_of(need);
+    if (need <= C6C_SMALL_MAX)
+        idx = (need >> 4) - 1;
+    else
+        idx = c6c_class_of(need);
     b = c6c_free_small[idx];
     if (!b)
         b = c6c_refill(idx);
@@ -3285,7 +3394,8 @@ void *malloc(long n)
         b->magic = C6C_BLK_USED;
         p = (void *)(b + 1);
     }
-    c6c_heap_leave();
+    if (c6c_mt)
+        c6c_heap_leave();
     return p;
 }
 
@@ -3312,24 +3422,35 @@ void *calloc(long n, long sz)
 void free(void *p)
 {
     struct c6c_blk *b = 0;
+    long idx = 0;
 
     if (!p)
         return;                       /* free(NULL) 是空操作 */
     b = ((struct c6c_blk *)p) - 1;
-    c6c_heap_enter();
+    if (c6c_mt)
+        c6c_heap_enter();
     if (b->magic == C6C_BLK_FREE) {
-        c6c_heap_leave();
+        if (c6c_mt)
+            c6c_heap_leave();
         c6c_heap_warn("c6c: free(): 重复释放已忽略（块已空闲）\n");
         return;
     }
     if (b->magic != C6C_BLK_USED) {
-        c6c_heap_leave();
+        if (c6c_mt)
+            c6c_heap_leave();
         c6c_heap_warn("c6c: free(): 不是 malloc/realloc 的指针，已忽略\n");
         return;
     }
     b->magic = C6C_BLK_FREE;
-    c6c_bpush(b);
-    c6c_heap_leave();
+    if (b->size <= C6C_SMALL_MAX && b->size >= 16 && (b->size & 15) == 0) {
+        idx = (b->size >> 4) - 1;
+        c6c_bsetnext(b, c6c_free_small[idx]);
+        c6c_free_small[idx] = b;
+    } else {
+        c6c_bpush(b);
+    }
+    if (c6c_mt)
+        c6c_heap_leave();
 }
 
 void *realloc(void *old, long n)
@@ -3346,18 +3467,22 @@ void *realloc(void *old, long n)
         return 0;
     }
     b = ((struct c6c_blk *)old) - 1;
-    c6c_heap_enter();
+    if (c6c_mt)
+        c6c_heap_enter();
     if (b->magic != C6C_BLK_USED) {
-        c6c_heap_leave();
+        if (c6c_mt)
+            c6c_heap_leave();
         c6c_heap_warn("c6c: realloc(): 不是 malloc/realloc 的指针，返回 NULL\n");
         return 0;
     }
     oldsz = b->size;
     if (n <= oldsz) {
-        c6c_heap_leave();             /* 原地缩小/不缩：前缀天然不变 */
+        if (c6c_mt)
+            c6c_heap_leave();         /* 原地缩小/不缩：前缀天然不变 */
         return old;
     }
-    c6c_heap_leave();
+    if (c6c_mt)
+        c6c_heap_leave();
     p = malloc(n);
     if (!p)
         return 0;
@@ -3437,8 +3562,16 @@ void *memmove(void *dst, const void *src, long n)
         /* 往前搬：源在目的之前，逐字节和"整块"等价，走快路 */
         c6c_mem_copy(dst, src, n);
     } else {
-        for (i = n - 1; i >= 0; i--)
+        /* 往后搬：从尾部按 8 字节块倒着拷，块内先读后写，重叠也安全 */
+        i = n;
+        while (i >= 8) {
+            i -= 8;
+            *(long long *)(d + i) = *(const long long *)(s + i);
+        }
+        while (i > 0) {
+            i--;
             d[i] = s[i];
+        }
     }
     return dst;
 }
@@ -3464,38 +3597,53 @@ int memcmp(const void *a, const void *b, long n)
 {
     const unsigned char *x = (const unsigned char *)a;
     const unsigned char *y = (const unsigned char *)b;
-    long i = 0;
 
-    for (i = 0; i < n; i++) {
-        if (x[i] != y[i])
-            return (int)x[i] - (int)y[i];
+    while (n >= 8) {
+        unsigned long long u = *(const unsigned long long *)(const void *)x;
+        unsigned long long v = *(const unsigned long long *)(const void *)y;
+
+        if (u != v) {
+            long k = 0;
+
+            while (k < 8) {
+                if (x[k] != y[k])
+                    return (int)x[k] - (int)y[k];
+                k++;
+            }
+        }
+        x += 8;
+        y += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        if (*x != *y)
+            return (int)*x - (int)*y;
+        x++;
+        y++;
+        n--;
     }
     return 0;
 }
 
 long strlen(const char *s)
 {
-    return c6c_strlen(s);
+    return __c6_strlen_rep(s);
 }
 
 long strnlen(const char *s, unsigned long n)
 {
-    unsigned long i = 0;
+    void *p = memchr(s, 0, n);
 
-    while (i < n && s[i])
-        i++;
-    return (long)i;
+    if (p)
+        return (long)((const char *)p - s);
+    return (long)n;
 }
 
 char *strcpy(char *dst, const char *src)
 {
-    long i = 0;
+    long n = c6c_strlen(src);
 
-    while (src[i]) {
-        dst[i] = src[i];
-        i++;
-    }
-    dst[i] = 0;
+    c6c_mem_copy(dst, src, n + 1);
     return dst;
 }
 
@@ -3517,13 +3665,9 @@ char *strncpy(char *dst, const char *src, long n)
 char *strcat(char *dst, const char *src)
 {
     long i = c6c_strlen(dst);
-    long j = 0;
+    long j = c6c_strlen(src);
 
-    while (src[j]) {
-        dst[i + j] = src[j];
-        j++;
-    }
-    dst[i + j] = 0;
+    c6c_mem_copy(dst + i, src, j + 1);
     return dst;
 }
 
@@ -3532,46 +3676,122 @@ char *strncat(char *dst, const char *src, long n)
     long i = c6c_strlen(dst);
     long j = 0;
 
-    while (j < n && src[j]) {
-        dst[i + j] = src[j];
-        j++;
+    if (n > 0) {
+        j = strnlen(src, (unsigned long)n);
+        c6c_mem_copy(dst + i, src, j);
     }
     dst[i + j] = 0;
     return dst;
 }
 
+/* 8 字节块一次比，8 字节必须落在同一页内才 load（否则可能跨到未映射页）。 */
+#define C6C_PAGE_SAFE8(p) ((((unsigned long)(p)) & 4095UL) <= 4088UL)
+#define C6C_HASZERO64(v) (((v) - 0x0101010101010101ULL) & ~(v) \
+                          & 0x8080808080808080ULL)
+
 int strcmp(const char *a, const char *b)
 {
-    long i = 0;
+    unsigned long i = 0;
 
-    while (a[i] && a[i] == b[i])
+    for (;;) {
+        if (C6C_PAGE_SAFE8(a + i) && C6C_PAGE_SAFE8(b + i)) {
+            unsigned long long wa = *(const unsigned long long *)(const void *)(a + i);
+            unsigned long long wb = *(const unsigned long long *)(const void *)(b + i);
+
+            if (wa != wb || C6C_HASZERO64(wa)) {
+                long k = 0;
+
+                while (k < 8) {
+                    unsigned char ca = (unsigned char)a[i + (unsigned long)k];
+                    unsigned char cb = (unsigned char)b[i + (unsigned long)k];
+
+                    if (ca != cb || ca == 0)
+                        return (int)ca - (int)cb;
+                    k++;
+                }
+            } else {
+                i += 8;
+                continue;
+            }
+        } else {
+            unsigned char ca = (unsigned char)a[i];
+            unsigned char cb = (unsigned char)b[i];
+
+            if (ca != cb || ca == 0)
+                return (int)ca - (int)cb;
+        }
         i++;
-    return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+    }
 }
 
 int strncmp(const char *a, const char *b, long n)
 {
     long i = 0;
 
-    while (i < n && a[i] && a[i] == b[i])
+    while (i < n) {
+        if (n - i >= 8 && C6C_PAGE_SAFE8(a + i) && C6C_PAGE_SAFE8(b + i)) {
+            unsigned long long wa = *(const unsigned long long *)(const void *)(a + i);
+            unsigned long long wb = *(const unsigned long long *)(const void *)(b + i);
+
+            if (wa != wb || C6C_HASZERO64(wa)) {
+                long k = 0;
+
+                while (k < 8) {
+                    unsigned char ca = (unsigned char)a[i + k];
+                    unsigned char cb = (unsigned char)b[i + k];
+
+                    if (ca != cb || ca == 0)
+                        return (int)ca - (int)cb;
+                    k++;
+                }
+            } else {
+                i += 8;
+                continue;
+            }
+        } else {
+            unsigned char ca = (unsigned char)a[i];
+            unsigned char cb = (unsigned char)b[i];
+
+            if (ca != cb || ca == 0)
+                return (int)ca - (int)cb;
+        }
         i++;
-    if (i >= n)
-        return 0;
-    return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+    }
+    return 0;
 }
 
 char *strchr(const char *s, int c)
 {
-    long i = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    unsigned char k = (unsigned char)c;
+    unsigned long long pat = (unsigned long long)k * 0x0101010101010101ULL;
 
-    while (s[i]) {
-        if ((unsigned char)s[i] == (unsigned char)c)
-            return (char *)s + i;
-        i++;
+    for (;;) {
+        if (C6C_PAGE_SAFE8(p)) {
+            unsigned long long w = *(const unsigned long long *)(const void *)p;
+            unsigned long long z = C6C_HASZERO64(w);
+            unsigned long long hit = k ? C6C_HASZERO64(w ^ pat) : z;
+
+            if (z || hit) {
+                long j = 0;
+
+                while (j < 8) {
+                    if (p[j] == k)
+                        return (char *)p + j;
+                    if (p[j] == 0)
+                        return 0;
+                    j++;
+                }
+            }
+            p += 8;
+            continue;
+        }
+        if (*p == k)
+            return (char *)p;
+        if (*p == 0)
+            return 0;
+        p++;
     }
-    if ((unsigned char)c == 0)
-        return (char *)s + i;
-    return 0;
 }
 
 char *strrchr(const char *s, int c)
@@ -3649,12 +3869,36 @@ static long c6c_utoa(char *buf, unsigned long v, long base, long upper, long pre
     const char *dig_hi = "0123456789ABCDEF";
     const char *dig = upper ? dig_hi : dig_lo;
 
-    do {
-        tmp[n] = dig[v % (unsigned long)base];
-        n++;
-        v = v / (unsigned long)base;
-    } while (v != 0);
-    while ((n + 0) < prec) {
+    if (base == 10) {
+        do {
+            unsigned long q = v / 10UL;
+
+            tmp[n] = dig[v - q * 10UL];
+            n++;
+            v = q;
+        } while (v != 0);
+    } else if (base == 16) {
+        do {
+            tmp[n] = dig[v & 15UL];
+            n++;
+            v = v >> 4;
+        } while (v != 0);
+    } else if (base == 8) {
+        do {
+            tmp[n] = dig[v & 7UL];
+            n++;
+            v = v >> 3;
+        } while (v != 0);
+    } else {
+        do {
+            unsigned long q = v / (unsigned long)base;
+
+            tmp[n] = dig[v - q * (unsigned long)base];
+            n++;
+            v = q;
+        } while (v != 0);
+    }
+    while (n < prec) {
         tmp[n] = '0';
         n++;
     }
@@ -3700,24 +3944,55 @@ long c6c_bound_fail(long idx, long bound)
 /* ---------- 格式化 ---------- */
 static void c6c_out(char *out, long cap, long *n, const char *s, long len)
 {
+    long start = *n;
+    long room = 0;
     long k = 0;
 
-    for (k = 0; k < len; k++) {
-        if (*n < cap - 1)
-            out[*n] = s[k];
-        (*n)++;
+    if (len > 0 && cap > 0) {
+        room = cap - 1 - start;
+        if (room > 0) {
+            long cpy = len < room ? len : room;
+            unsigned long daddr = (unsigned long)(out + start);
+            unsigned long saddr = (unsigned long)s;
+
+            if (cpy >= 16 && (daddr + (unsigned long)cpy <= saddr
+                              || saddr + (unsigned long)cpy <= daddr)) {
+                c6c_mem_copy(out + start, s, cpy);
+            } else {
+                while (k < cpy) {
+                    out[start + k] = s[k];
+                    k++;
+                }
+            }
+        }
     }
+    *n = start + len;
 }
 
 static void c6c_pad(char *out, long cap, long *n, long width, char pc)
 {
+    long start = *n;
+    long room = 0;
     long k = 0;
 
-    for (k = 0; k < width; k++) {
-        if (*n < cap - 1)
-            out[*n] = pc;
-        (*n)++;
+    if (width <= 0)
+        return;
+    if (cap > 0) {
+        room = cap - 1 - start;
+        if (room > 0) {
+            long cpy = width < room ? width : room;
+
+            if (cpy >= 16) {
+                __c6_memset_rep(out + start, (int)(unsigned char)pc, cpy);
+            } else {
+                while (k < cpy) {
+                    out[start + k] = pc;
+                    k++;
+                }
+            }
+        }
     }
+    *n = start + width;
 }
 
 /* 四舍五入到整数，但**正好 .5 时取偶**——glibc 的默认舍入口径（printf("%.0f", 2.5)
@@ -3960,245 +4235,392 @@ long c6c_vfmt(char *out, long cap, const char *fmt, va_list ap)
 
     while (fmt[i]) {
         char c = fmt[i];
-        long bodylen = 0;
-        long j = 0;
-        long ljust = 0;
-        long zero = 0;
-        long plus = 0;
-        long space = 0;
-        long alt = 0;
-        long width = 0;
-        long prec = -1;
-        long longs = 0;
-        char conv = 0;
-        char sign = 0;
-        char prefix[3] = {0};
-        long plen = 0;
-        long pad = 0;
-        long k = 0;
 
         if (c != '%') {
-            if (n < cap - 1)
-                out[n] = c;
-            n++;
-            i++;
+            long j = i;
+            long flen = 0;
+            long k = 0;
+
+            while (fmt[j] && fmt[j] != '%')
+                j++;
+            flen = j - i;
+            if (n < cap - 1) {
+                long room = cap - 1 - n;
+                long cpy = flen < room ? flen : room;
+
+                if (cpy >= 16) {
+                    c6c_mem_copy(out + n, fmt + i, cpy);
+                } else {
+                    while (k < cpy) {
+                        out[n + k] = fmt[i + k];
+                        k++;
+                    }
+                }
+            }
+            n = n + flen;
+            i = j;
             continue;
         }
-        i++;
-        while (fmt[i]) {
-            char f = fmt[i];
-            long hit = 1;
+        {
+            char f1 = fmt[i + 1];
 
-            if (f == '-')
-                ljust = 1;
-            else if (f == '0')
-                zero = 1;
-            else if (f == '+')
-                plus = 1;
-            else if (f == ' ')
-                space = 1;
-            else if (f == '#')
-                alt = 1;
-            else
-                hit = 0;
-            if (!hit)
-                break;
-            i++;
-        }
-        if (fmt[i] == '*') {
-            long w = (long)va_arg(ap, int);
-
-            i++;
-            if (w < 0) {
-                ljust = 1;
-                w = -w;
+            if (f1 == '%') {
+                if (n < cap - 1)
+                    out[n] = '%';
+                n++;
+                i += 2;
+                continue;
             }
-            width = w;
-        } else {
-            while (fmt[i] >= '0' && fmt[i] <= '9') {
-                width = width * 10 + (long)(fmt[i] - '0');
+            if (f1 == 's') {
+                char *s = (char *)va_arg(ap, char *);
+                long sl = 0;
+                long k = 0;
+
+                if (!s)
+                    s = "(null)";
+                sl = c6c_strlen(s);
+                if (n < cap - 1) {
+                    long room = cap - 1 - n;
+                    long cpy = sl < room ? sl : room;
+
+                    if (cpy >= 16) {
+                        c6c_mem_copy(out + n, s, cpy);
+                    } else {
+                        while (k < cpy) {
+                            out[n + k] = s[k];
+                            k++;
+                        }
+                    }
+                }
+                n = n + sl;
+                i += 2;
+                continue;
+            }
+            if (f1 == 'c') {
+                long v = (long)va_arg(ap, int);
+
+                if (n < cap - 1)
+                    out[n] = (char)v;
+                n++;
+                i += 2;
+                continue;
+            }
+            if (f1 == 'd' || f1 == 'u' || f1 == 'x' || f1 == 'X') {
+                unsigned long v = 0;
+                long base = 10;
+                long upper = 0;
+                long neg = 0;
+                long bl = 0;
+                long k = 0;
+
+                if (f1 == 'd') {
+                    long long sv = (long long)(int)va_arg(ap, int);
+
+                    if (sv < 0) {
+                        neg = 1;
+                        v = (unsigned long)(-sv);
+                    } else {
+                        v = (unsigned long)sv;
+                    }
+                } else if (f1 == 'u') {
+                    v = (unsigned long)(unsigned int)va_arg(ap, unsigned int);
+                } else {
+                    v = (unsigned long)(unsigned int)va_arg(ap, unsigned int);
+                    base = 16;
+                    upper = (f1 == 'X');
+                }
+                bl = c6c_utoa(body, v, base, upper, 1);
+                if (neg) {
+                    if (n < cap - 1)
+                        out[n] = '-';
+                    n++;
+                }
+                while (k < bl) {
+                    if (n < cap - 1)
+                        out[n] = body[k];
+                    n++;
+                    k++;
+                }
+                i += 2;
+                continue;
+            }
+            if ((f1 == 'l' || f1 == 'z')
+                && (fmt[i + 2] == 'd' || fmt[i + 2] == 'u'
+                    || fmt[i + 2] == 'x' || fmt[i + 2] == 'X')) {
+                char f2 = fmt[i + 2];
+                unsigned long v = 0;
+                long base = 10;
+                long upper = 0;
+                long neg = 0;
+                long bl = 0;
+                long k = 0;
+
+                if (f2 == 'd') {
+                    long long sv = va_arg(ap, long long);
+
+                    if (sv < 0) {
+                        neg = 1;
+                        v = (unsigned long)(-sv);
+                    } else {
+                        v = (unsigned long)sv;
+                    }
+                } else if (f2 == 'u') {
+                    v = (unsigned long)va_arg(ap, unsigned long long);
+                } else {
+                    v = (unsigned long)va_arg(ap, unsigned long long);
+                    base = 16;
+                    upper = (f2 == 'X');
+                }
+                bl = c6c_utoa(body, v, base, upper, 1);
+                if (neg) {
+                    if (n < cap - 1)
+                        out[n] = '-';
+                    n++;
+                }
+                while (k < bl) {
+                    if (n < cap - 1)
+                        out[n] = body[k];
+                    n++;
+                    k++;
+                }
+                i += 3;
+                continue;
+            }
+        }
+        {
+            long bodylen = 0;
+            long j = 0;
+            long ljust = 0;
+            long zero = 0;
+            long plus = 0;
+            long space = 0;
+            long alt = 0;
+            long width = 0;
+            long prec = -1;
+            long longs = 0;
+            char conv = 0;
+            char sign = 0;
+            char prefix[3] = {0};
+            long plen = 0;
+            long pad = 0;
+            long k = 0;
+
+            i++;
+            while (fmt[i]) {
+                char f = fmt[i];
+                long hit = 1;
+
+                if (f == '-')
+                    ljust = 1;
+                else if (f == '0')
+                    zero = 1;
+                else if (f == '+')
+                    plus = 1;
+                else if (f == ' ')
+                    space = 1;
+                else if (f == '#')
+                    alt = 1;
+                else
+                    hit = 0;
+                if (!hit)
+                    break;
                 i++;
             }
-        }
-        if (fmt[i] == '.') {
-            i++;
             if (fmt[i] == '*') {
-                prec = (long)va_arg(ap, int);
+                long w = (long)va_arg(ap, int);
+
                 i++;
+                if (w < 0) {
+                    ljust = 1;
+                    w = -w;
+                }
+                width = w;
             } else {
-                prec = 0;
                 while (fmt[i] >= '0' && fmt[i] <= '9') {
-                    prec = prec * 10 + (long)(fmt[i] - '0');
+                    width = width * 10 + (long)(fmt[i] - '0');
                     i++;
                 }
             }
-        }
-        while (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'z' || fmt[i] == 't'
-               || fmt[i] == 'j' || fmt[i] == 'L') {
-            if (fmt[i] == 'l' || fmt[i] == 'z' || fmt[i] == 't' || fmt[i] == 'j')
-                longs = 1;
-            i++;
-        }
-        conv = fmt[i];
-        if (conv)
-            i++;
-        if (conv == 0)
-            break;
-        if (conv == '%') {
-            if (n < cap - 1)
-                out[n] = '%';
-            n++;
-            continue;
-        }
-        if (conv == 'c') {
-            long v = (long)va_arg(ap, int);
-
-            body[0] = (char)v;
-            bodylen = 1;
-            pad = width - bodylen;
-            if (!ljust)
-                c6c_pad(out, cap, &n, pad, ' ');
-            c6c_out(out, cap, &n, body, bodylen);
-            if (ljust)
-                c6c_pad(out, cap, &n, pad, ' ');
-            continue;
-        }
-        if (conv == 's') {
-            char *s = (char *)va_arg(ap, char *);
-
-            if (!s)
-                s = "(null)";
-            bodylen = c6c_strlen(s);
-            if (prec >= 0 && bodylen > prec)
-                bodylen = prec;
-            pad = width - bodylen;
-            if (!ljust)
-                c6c_pad(out, cap, &n, pad, ' ');
-            c6c_out(out, cap, &n, s, bodylen);
-            if (ljust)
-                c6c_pad(out, cap, &n, pad, ' ');
-            continue;
-        }
-        if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E'
-            || conv == 'g' || conv == 'G') {
-            unsigned long raw = (unsigned long)va_arg(ap, unsigned long);
-            double dv = 0;
-            long lc = (conv >= 'A' && conv <= 'Z') ? conv + 32 : conv;
-
-            *(unsigned long *)&dv = raw;
-            bodylen = c6c_fmt_double(body, dv, lc, prec < 0 ? 6 : prec, alt, &sign);
-            if (!sign && plus)
-                sign = '+';               /* %+f：glibc 也这么印 */
-            else if (!sign && space)
-                sign = ' ';
-            if (conv >= 'A' && conv <= 'Z') {
-                /* %E / %G：小写生成，最后整段转大写 */
-                for (k = 0; k < bodylen; k++)
-                    if (body[k] >= 'a' && body[k] <= 'z')
-                        body[k] = (char)(body[k] - 32);
-            }
-            pad = width - bodylen - (sign ? 1 : 0);
-            if (zero && !ljust) {
-                if (sign) {
-                    c6c_out(out, cap, &n, &sign, 1);
-                    sign = 0;
-                }
-                c6c_pad(out, cap, &n, pad, '0');
-            } else if (!ljust) {
-                c6c_pad(out, cap, &n, pad, ' ');
-            }
-            if (sign)
-                c6c_out(out, cap, &n, &sign, 1);
-            c6c_out(out, cap, &n, body, bodylen);
-            if (ljust)
-                c6c_pad(out, cap, &n, pad, ' ');
-            continue;
-        }
-        if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X'
-            || conv == 'o' || conv == 'p') {
-            unsigned long v = 0;
-            long base = 10;
-            long upper = 0;
-            long neg = 0;
-
-            if (conv == 'p') {
-                v = (unsigned long)va_arg(ap, void *);
-                base = 16;
-                alt = 1;
-            } else if (conv == 'u') {
-                /* c6c IR 的整数一律 64 位，变参也按 64 位传递；必须用
-                 * long long（恒 64 位），不能用 long（wasm32 ILP32 下仅 32 位）。
-                 * 但**没有长度修饰符**的 `%u` 在 C 里吃的是 unsigned int：
-                 * 高位是调用方留的符号扩展，得按 32 位截回来（`41/-21` 打
-                 * 成 18446744073709551615 就是少了这一步）。 */
-                v = longs ? (unsigned long long)va_arg(ap, unsigned long long)
-                          : (unsigned long long)(unsigned int)va_arg(ap, unsigned int);
-            } else if (conv == 'd' || conv == 'i') {
-                long long sv = longs ? va_arg(ap, long long)
-                                     : (long long)(int)va_arg(ap, int);
-
-                if (sv < 0) {
-                    neg = 1;
-                    v = (unsigned long long)(-sv);
+            if (fmt[i] == '.') {
+                i++;
+                if (fmt[i] == '*') {
+                    prec = (long)va_arg(ap, int);
+                    i++;
                 } else {
-                    v = (unsigned long long)sv;
+                    prec = 0;
+                    while (fmt[i] >= '0' && fmt[i] <= '9') {
+                        prec = prec * 10 + (long)(fmt[i] - '0');
+                        i++;
+                    }
                 }
-            } else {
-                v = longs ? (unsigned long long)va_arg(ap, unsigned long long)
-                          : (unsigned long long)(unsigned int)va_arg(ap, unsigned int);
-                base = (conv == 'o') ? 8 : 16;
-                upper = (conv == 'X');
             }
-            if (prec < 0)
-                prec = 1;
-            if (prec == 0 && v == 0)
-                bodylen = 0;              /* %.0d 的 0 什么都不印（glibc 口径） */
-            else
-                bodylen = c6c_utoa(body, v, base, upper, prec);
-            if (neg)
-                sign = '-';
-            else if (plus)
-                sign = '+';
-            else if (space)
-                sign = ' ';
-            if (alt && base == 16 && v != 0) {   /* %#x 的 0 也不加 0x */
-                prefix[0] = '0';
-                prefix[1] = upper ? 'X' : 'x';
-                plen = 2;
-            } else if (alt && base == 8 && body[0] != '0') {
-                prefix[0] = '0';
-                plen = 1;
+            while (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'z' || fmt[i] == 't'
+                   || fmt[i] == 'j' || fmt[i] == 'L') {
+                if (fmt[i] == 'l' || fmt[i] == 'z' || fmt[i] == 't' || fmt[i] == 'j')
+                    longs = 1;
+                i++;
             }
-            pad = width - bodylen - plen - (sign ? 1 : 0);
-            if (zero && !ljust && prec == 1) {
-                if (sign) {
+            conv = fmt[i];
+            if (conv)
+                i++;
+            if (conv == 0)
+                break;
+            if (conv == '%') {
+                if (n < cap - 1)
+                    out[n] = '%';
+                n++;
+                continue;
+            }
+            if (conv == 'c') {
+                long v = (long)va_arg(ap, int);
+
+                body[0] = (char)v;
+                bodylen = 1;
+                pad = width - bodylen;
+                if (!ljust)
+                    c6c_pad(out, cap, &n, pad, ' ');
+                c6c_out(out, cap, &n, body, bodylen);
+                if (ljust)
+                    c6c_pad(out, cap, &n, pad, ' ');
+                continue;
+            }
+            if (conv == 's') {
+                char *s = (char *)va_arg(ap, char *);
+
+                if (!s)
+                    s = "(null)";
+                bodylen = c6c_strlen(s);
+                if (prec >= 0 && bodylen > prec)
+                    bodylen = prec;
+                pad = width - bodylen;
+                if (!ljust)
+                    c6c_pad(out, cap, &n, pad, ' ');
+                c6c_out(out, cap, &n, s, bodylen);
+                if (ljust)
+                    c6c_pad(out, cap, &n, pad, ' ');
+                continue;
+            }
+            if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E'
+                || conv == 'g' || conv == 'G') {
+                unsigned long raw = (unsigned long)va_arg(ap, unsigned long);
+                double dv = 0;
+                long lc = (conv >= 'A' && conv <= 'Z') ? conv + 32 : conv;
+
+                *(unsigned long *)&dv = raw;
+                bodylen = c6c_fmt_double(body, dv, lc, prec < 0 ? 6 : prec, alt, &sign);
+                if (!sign && plus)
+                    sign = '+';               /* %+f：glibc 也这么印 */
+                else if (!sign && space)
+                    sign = ' ';
+                if (conv >= 'A' && conv <= 'Z') {
+                    /* %E / %G：小写生成，最后整段转大写 */
+                    for (k = 0; k < bodylen; k++)
+                        if (body[k] >= 'a' && body[k] <= 'z')
+                            body[k] = (char)(body[k] - 32);
+                }
+                pad = width - bodylen - (sign ? 1 : 0);
+                if (zero && !ljust) {
+                    if (sign) {
+                        c6c_out(out, cap, &n, &sign, 1);
+                        sign = 0;
+                    }
+                    c6c_pad(out, cap, &n, pad, '0');
+                } else if (!ljust) {
+                    c6c_pad(out, cap, &n, pad, ' ');
+                }
+                if (sign)
                     c6c_out(out, cap, &n, &sign, 1);
-                    sign = 0;
-                }
-                c6c_out(out, cap, &n, prefix, plen);
-                plen = 0;
-                c6c_pad(out, cap, &n, pad, '0');
-            } else if (!ljust) {
-                c6c_pad(out, cap, &n, pad, ' ');
+                c6c_out(out, cap, &n, body, bodylen);
+                if (ljust)
+                    c6c_pad(out, cap, &n, pad, ' ');
+                continue;
             }
-            if (sign)
-                c6c_out(out, cap, &n, &sign, 1);
-            if (plen)
-                c6c_out(out, cap, &n, prefix, plen);
+            if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X'
+                || conv == 'o' || conv == 'p') {
+                unsigned long v = 0;
+                long base = 10;
+                long upper = 0;
+                long neg = 0;
+
+                if (conv == 'p') {
+                    v = (unsigned long)va_arg(ap, void *);
+                    base = 16;
+                    alt = 1;
+                } else if (conv == 'u') {
+                    /* c6c IR 的整数一律 64 位，变参也按 64 位传递；必须用
+                     * long long（恒 64 位），不能用 long（wasm32 ILP32 下仅 32 位）。
+                     * 但**没有长度修饰符**的 `%u` 在 C 里吃的是 unsigned int：
+                     * 高位是调用方留的符号扩展，得按 32 位截回来（`41/-21` 打
+                     * 成 18446744073709551615 就是少了这一步）。 */
+                    v = longs ? (unsigned long long)va_arg(ap, unsigned long long)
+                              : (unsigned long long)(unsigned int)va_arg(ap, unsigned int);
+                } else if (conv == 'd' || conv == 'i') {
+                    long long sv = longs ? va_arg(ap, long long)
+                                         : (long long)(int)va_arg(ap, int);
+
+                    if (sv < 0) {
+                        neg = 1;
+                        v = (unsigned long long)(-sv);
+                    } else {
+                        v = (unsigned long long)sv;
+                    }
+                } else {
+                    v = longs ? (unsigned long long)va_arg(ap, unsigned long long)
+                              : (unsigned long long)(unsigned int)va_arg(ap, unsigned int);
+                    base = (conv == 'o') ? 8 : 16;
+                    upper = (conv == 'X');
+                }
+                if (prec < 0)
+                    prec = 1;
+                if (prec == 0 && v == 0)
+                    bodylen = 0;              /* %.0d 的 0 什么都不印（glibc 口径） */
+                else
+                    bodylen = c6c_utoa(body, v, base, upper, prec);
+                if (neg)
+                    sign = '-';
+                else if (plus)
+                    sign = '+';
+                else if (space)
+                    sign = ' ';
+                if (alt && base == 16 && v != 0) {   /* %#x 的 0 也不加 0x */
+                    prefix[0] = '0';
+                    prefix[1] = upper ? 'X' : 'x';
+                    plen = 2;
+                } else if (alt && base == 8 && body[0] != '0') {
+                    prefix[0] = '0';
+                    plen = 1;
+                }
+                pad = width - bodylen - plen - (sign ? 1 : 0);
+                if (zero && !ljust && prec == 1) {
+                    if (sign) {
+                        c6c_out(out, cap, &n, &sign, 1);
+                        sign = 0;
+                    }
+                    c6c_out(out, cap, &n, prefix, plen);
+                    plen = 0;
+                    c6c_pad(out, cap, &n, pad, '0');
+                } else if (!ljust) {
+                    c6c_pad(out, cap, &n, pad, ' ');
+                }
+                if (sign)
+                    c6c_out(out, cap, &n, &sign, 1);
+                if (plen)
+                    c6c_out(out, cap, &n, prefix, plen);
+                c6c_out(out, cap, &n, body, bodylen);
+                if (ljust)
+                    c6c_pad(out, cap, &n, pad, ' ');
+                continue;
+            }
+            /* 不认识的转换就原样印出来，方便定位 */
+            body[0] = '%';
+            body[1] = conv;
+            bodylen = 2;
+            if (prec >= 0) {
+                for (k = 0; k < 0; k++)
+                    j = j;
+            }
             c6c_out(out, cap, &n, body, bodylen);
-            if (ljust)
-                c6c_pad(out, cap, &n, pad, ' ');
-            continue;
         }
-        /* 不认识的转换就原样印出来，方便定位 */
-        body[0] = '%';
-        body[1] = conv;
-        bodylen = 2;
-        if (prec >= 0) {
-            for (k = 0; k < 0; k++)
-                j = j;
-        }
-        c6c_out(out, cap, &n, body, bodylen);
     }
     if (cap > 0) {
         if (n < cap)
@@ -5544,7 +5966,8 @@ char *strerror(int e)
 
 int rand(void)
 {
-    unsigned long *st = &c6c_co2_tls()->rand_state;
+    C6Co2Tls *t = c6c_co2_tls();
+    unsigned long *st = &t->rand_state;
 
     *st = *st * 1103515245UL + 12345UL;
     return (int)((*st >> 16) & 0x7FFFFFFF);
@@ -5552,7 +5975,9 @@ int rand(void)
 
 void srand(unsigned int seed)
 {
-    c6c_co2_tls()->rand_state = seed;
+    C6Co2Tls *t = c6c_co2_tls();
+
+    t->rand_state = seed;
 }
 
 long long llabs(long long v)
