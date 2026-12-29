@@ -805,13 +805,11 @@ static void gen_stmt(void)
         mv_push();
         u32 lelse = irfn_label(&FN);
         u32 lend = irfn_label(&FN);
-        u32 c = 0;
         int t1 = 0;             /* then 分支能不能落下来 */
 
         pa_expect_ch('(');
-        c = value_of(gen_expr());
+        gen_cond_br(lthen, lelse);
         pa_expect_ch(')');
-        irfn_push(&FN, IR_BR, IRT_VOID, 0, c, lthen, lelse, 0);
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lthen, 0, 0, 0);
         gen_stmt();
         t1 = PA_LAST_TERM;
@@ -1433,15 +1431,13 @@ static void gen_stmt(void)
         u32 ltop = irfn_label(&FN);
         u32 lbodY = irfn_label(&FN);
         u32 lend = irfn_label(&FN);
-        u32 c = 0;
 
         /* 标签必须在条件**之前**发出：条件本身会产生算 cmp 的指令，
          * 标签放在后面会让回边跳过条件求值（死循环）。 */
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltop, 0, 0, 0);
         pa_expect_ch('(');
-        c = value_of(gen_expr());
+        gen_cond_br(lbodY, lend);
         pa_expect_ch(')');
-        irfn_push(&FN, IR_BR, IRT_VOID, 0, c, lbodY, lend, 0);
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lbodY, 0, 0, 0);
         LOOP_BRK[NLOOP] = lend;
         LOOP_CNT[NLOOP] = ltop;
@@ -1483,10 +1479,8 @@ static void gen_stmt(void)
         }
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltop, 0, 0, 0);
         if (!pa_accept_ch(';')) {
-            u32 c = value_of(gen_expr());
-
+            gen_cond_br(lbody, lclean);
             pa_expect_ch(';');
-            irfn_push(&FN, IR_BR, IRT_VOID, 0, c, lbody, lclean, 0);
         } else {
             /* 空条件 `for (init; ; incr)`：没有条件分支，就得有**无条件**跳进
              * 循环体。少了这一条，控制流从 ltop 直接落到 lcont（先跑 incr）再
@@ -1555,7 +1549,6 @@ static void gen_stmt(void)
         u32 ltop = irfn_label(&FN);
         u32 lcont = irfn_label(&FN);
         u32 lend = irfn_label(&FN);
-        u32 c = 0;
 
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltop, 0, 0, 0);
         LOOP_BRK[NLOOP] = lend;
@@ -1573,10 +1566,9 @@ static void gen_stmt(void)
             return;
         }
         pa_expect_ch('(');
-        c = value_of(gen_expr());
+        gen_cond_br(ltop, lend);
         pa_expect_ch(')');
         pa_expect_ch(';');
-        irfn_push(&FN, IR_BR, IRT_VOID, 0, c, ltop, lend, 0);
         irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lend, 0, 0, 0);
         PA_LAST_TERM = 0;
         return;

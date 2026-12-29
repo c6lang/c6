@@ -632,13 +632,8 @@ static u32 slice_len_load(u32 sadd)
     return lv;
 }
 
-static u32 gen_cond(void)
+static u32 gen_cond_tail(u32 c)
 {
-    u32 c = 0;
-
-    E_CALL_FALLIBLE = 0;
-    c = gen_lor();
-
     /* c6 的错误处理后缀：`expr catch [e] { … }`。expr 给的是错误 id（0 = 成功）；
      * 非 0 时把 id 绑到 `e.id` 再跑块。块的语义是"就地处理"，整体值仍是 id。 */
     if (PA_IN_DROP && PA_IS_IDENT("catch") && pa_peek(1))
@@ -799,45 +794,54 @@ static u32 gen_cond(void)
     }
     return c;
 }
-static u32 gen_assign(void)
+static u32 gen_cond(void)
 {
-    u32 v = 0;
+    u32 c = 0;
 
-    E_WAS_CALL = 0;
-    E_WAS_ADDR = 0;
-    E_WEAK = 0;
-    v = gen_cond();
+    E_CALL_FALLIBLE = 0;
+    c = gen_lor();
+    return gen_cond_tail(c);
+}
 
-    if (PEND_LVAL && pa_cur()->kind == TK_PUNCT) {
-        Tok *t = pa_cur();
-        int op = -1;
-        u32 addr = PEND_ADDR;
-        u32 ty = PEND_TY;
-        u32 lv_bits = PEND_BITS;
-        u32 lv_bo = PEND_BITOFF;
+static int pa_assign_op_of(Tok *t)
+{
+    if (!t || t->kind != TK_PUNCT)
+        return -1;
+    if (TOK_EQ(t, "="))
+        return 0;
+    if (TOK_EQ(t, "+="))
+        return IR_ADD;
+    if (TOK_EQ(t, "-="))
+        return IR_SUB;
+    if (TOK_EQ(t, "*="))
+        return IR_MUL;
+    if (TOK_EQ(t, "/="))
+        return IR_DIV;
+    if (TOK_EQ(t, "%="))
+        return IR_MOD;
+    if (TOK_EQ(t, "&="))
+        return IR_AND;
+    if (TOK_EQ(t, "|="))
+        return IR_OR;
+    if (TOK_EQ(t, "^="))
+        return IR_XOR;
+    if (TOK_EQ(t, "<<="))
+        return IR_SHL;
+    if (TOK_EQ(t, ">>="))
+        return IR_SAR;
+    return -1;
+}
 
-        if (TOK_EQ(t, "="))
-            op = 0;
-        else if (TOK_EQ(t, "+="))
-            op = IR_ADD;
-        else if (TOK_EQ(t, "-="))
-            op = IR_SUB;
-        else if (TOK_EQ(t, "*="))
-            op = IR_MUL;
-        else if (TOK_EQ(t, "/="))
-            op = IR_DIV;
-        else if (TOK_EQ(t, "%="))
-            op = IR_MOD;
-        else if (TOK_EQ(t, "&="))
-            op = IR_AND;
-        else if (TOK_EQ(t, "|="))
-            op = IR_OR;
-        else if (TOK_EQ(t, "^="))
-            op = IR_XOR;
-        else if (TOK_EQ(t, "<<="))
-            op = IR_SHL;
-        else if (TOK_EQ(t, ">>="))
-            op = IR_SAR;
+/* 赋值表达式的右半段：调用方已经解析好左值（PEND_* 都在），当前 token 是
+ * 上面 pa_assign_op_of() 认出来的赋值运算符。返回赋值表达式的结果值。 */
+static u32 gen_assign_apply(int op)
+{
+    Tok *t = pa_cur();
+    u32 addr = PEND_ADDR;
+    u32 ty = PEND_TY;
+    u32 lv_bits = PEND_BITS;
+    u32 lv_bo = PEND_BITOFF;
+
         if (op >= 0) {
             u32 r = 0;
             int lmgd = PEND_MGD;
@@ -1003,9 +1007,22 @@ static u32 gen_assign(void)
             GEN_TY = ty;
             return r;
         }
-    }
-    /* 左值性要**留给上层**：`(*p)++`、`*p = x`、`&*p` 都靠它。
-     * 以前在这里无条件 value_of()，把括号里的左值性吃掉了（踩过一次）。 */
+    return 0;
+}
+
+static u32 gen_assign(void)
+{
+    u32 v = 0;
+    int op = -1;
+
+    E_WAS_CALL = 0;
+    E_WAS_ADDR = 0;
+    E_WEAK = 0;
+    v = gen_cond();
+    if (PEND_LVAL)
+        op = pa_assign_op_of(pa_cur());
+    if (op >= 0)
+        return gen_assign_apply(op);
     if (PEND_LVAL)
         return v;
     return value_of(v);
@@ -1026,3 +1043,252 @@ static u32 gen_expr(void)
     return v;
 }
 
+
+/* ---- 条件分支下降（condition / branch lowering）-----------------------------
+ *
+ * 语句条件以前是 gen_expr() 算出一个值、再 IR_BR 判它是不是 0。`a && b` /
+ * `a || b` 会先在值上下文里用四五个标签把 0/1 物化出来（CONST 1/0 + JMP +
+ * 两次分支），外面再测一次。这里在条件上下文里直接把 && / || 降成短路跳转：
+ * 每个操作数只测一次，真假直接跳到调用方给的目标标签，不再物化 0/1。
+ *
+ * 比较和 `!` 仍走原来的 gen_bitor(): 它们本来就吐 IR_CMP，紧跟这里的 IR_BR
+ * 会被 x64 后端融成 cmp + jcc，不需要额外改写。
+ *
+ * 条件里还可能出现赋值、三目、逗号、catch。碰到三目 / catch 时把已经发出的
+ * 条件分支收回成一个 0/1 值，交给原来的 gen_cond_tail() 接着走；逗号左操作数
+ * 只保留副作用，把分支目标改指汇合标签。语义与老路径一致。 */
+
+/* 把 [s, FN.n) 里真假目标是 from 的分支改跳到 to。 */
+static void cbr_patch_target(u32 s, u32 from, u32 to)
+{
+    u32 i = 0;
+
+    if (from == to)
+        return;
+    for (i = s; i < FN.n; i++) {
+        IrOp *o = &FN.ops[i];
+
+        if (o->op == IR_BR) {
+            if (o->b == from)
+                o->b = to;
+            if (o->c == from)
+                o->c = to;
+        } else if (o->op == IR_JMP) {
+            if (o->a == from)
+                o->a = to;
+        }
+    }
+}
+
+/* 逗号左操作数：把 [s, FN.n) 里目标是 lt/lf 的分支都并到 lcont。 */
+static void cbr_merge_to(u32 s, u32 lt, u32 lf, u32 lcont)
+{
+    u32 i = 0;
+
+    for (i = s; i < FN.n; i++) {
+        IrOp *o = &FN.ops[i];
+
+        if (o->op == IR_BR) {
+            int ch = 0;
+
+            if (o->b == lt || o->b == lf) {
+                o->b = lcont;
+                ch = 1;
+            }
+            if (o->c == lt || o->c == lf) {
+                o->c = lcont;
+                ch = 1;
+            }
+            if (ch && o->b == o->c) {
+                o->op = IR_JMP;
+                o->a = o->b;
+                o->b = 0;
+                o->c = 0;
+                o->type = IRT_VOID;
+            }
+        } else if (o->op == IR_JMP) {
+            if (o->a == lt || o->a == lf)
+                o->a = lcont;
+        }
+    }
+}
+
+/* 把 [s, FN.n) 里目标是 lt/lf 的条件分支收敛成一个 0/1 值。 */
+static u32 cbr_materialize(u32 s, u32 lt, u32 lf)
+{
+    u32 ltrue = irfn_label(&FN);
+    u32 lfalse = irfn_label(&FN);
+    u32 ldone = irfn_label(&FN);
+    u32 d = irfn_vreg(&FN);
+
+    cbr_patch_target(s, lt, ltrue);
+    cbr_patch_target(s, lf, lfalse);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ltrue, 0, 0, 0);
+    irfn_push(&FN, IR_CONST, IRT_U64, d, 0, 0, 0, 1);
+    irfn_push(&FN, IR_JMP, IRT_VOID, 0, ldone, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lfalse, 0, 0, 0);
+    irfn_push(&FN, IR_CONST, IRT_U64, d, 0, 0, 0, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, ldone, 0, 0, 0);
+    return d;
+}
+
+/* 条件上下文里的 logical-and 链：结果真跳 lt、假跳 lf。
+ * *ty_out：作为值时的类型（老 gen_land 口径：有 && 就是 int）。 */
+static void cbr_land(u32 lt, u32 lf, u32 first, int have_first, u32 *ty_out)
+{
+    u32 a = first;
+    int has_and = 0;
+    u32 last_ty = 0;
+
+    if (!have_first)
+        a = gen_bitor();
+    for (;;) {
+        u32 av = 0;
+
+        last_ty = cur_op_ty();
+        if (pa_is_punct("&&")) {
+            u32 lr = irfn_label(&FN);
+
+            pa_advance();
+            av = value_of(a);
+            irfn_push(&FN, IR_BR, IRT_VOID, 0, av, lr, lf, 0);
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lr, 0, 0, 0);
+            a = gen_bitor();
+            has_and = 1;
+            continue;
+        }
+        av = value_of(a);
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, av, lt, lf, 0);
+        break;
+    }
+    if (ty_out)
+        *ty_out = has_and ? ty_int() : last_ty;
+}
+
+/* 条件上下文里的 logical-or 链：真跳 lt、假跳 lf。
+ * 左段的假分支先落在 lf；看到后面的 `||` 时改跳到下一段的入口标签。 */
+static void cbr_lor(u32 lt, u32 lf, u32 first, int have_first, u32 *ty_out)
+{
+    int any_or = 0;
+    u32 seg_ty = 0;
+
+    for (;;) {
+        u32 s = FN.n;
+        u32 lnext = 0;
+
+        cbr_land(lt, lf, first, have_first, &seg_ty);
+        first = 0;
+        have_first = 0;
+        if (!pa_is_punct("||")) {
+            if (ty_out)
+                *ty_out = any_or ? ty_int() : seg_ty;
+            return;
+        }
+        any_or = 1;
+        pa_advance();
+        lnext = irfn_label(&FN);
+        cbr_patch_target(s, lf, lnext);
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lnext, 0, 0, 0);
+    }
+}
+
+/* 条件上下文里的三目 `c ? a : b`（或 GNU 的 `c ?: b`）：条件部分已经降到
+ * [s, FN.n) 里指向 lt（真）/lf（假）的分支，这里把它们改指两条臂的入口，
+ * 两条臂各自算成值再跳 lt/lf。类型合并/告警仍走 ty_ternary()，和值上下文
+ * 的 gen_cond 同口径。 */
+static void cbr_ternary(u32 s, u32 lt, u32 lf, u32 cty)
+{
+    u32 lthen = irfn_label(&FN);
+    u32 lelse = irfn_label(&FN);
+    u32 t = 0;
+    u32 e = 0;
+    u32 ty = 0;
+    int tnpc = 0;
+    int enpc = 0;
+
+    pa_advance();               /* ? */
+    NO_DECAY = 0;
+    if (pa_is_ch(':')) {
+        /* GNU `a ?: b`：条件为真时结果就是条件值本身（非 0 → 真），假时算 b */
+        cbr_patch_target(s, lf, lelse);
+        pa_advance();           /* : */
+        irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lelse, 0, 0, 0);
+        e = value_of(gen_cond());
+        enpc = E_NPC;
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, e, lt, lf, 0);
+        ty = ty_ternary(cty, GEN_TY, 0, enpc);
+        GEN_TY = ty;
+        return;
+    }
+    cbr_patch_target(s, lt, lthen);
+    cbr_patch_target(s, lf, lelse);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lthen, 0, 0, 0);
+    t = value_of(gen_expr());
+    ty = GEN_TY;
+    tnpc = E_NPC;
+    pa_expect_ch(':');
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, t, lt, lf, 0);
+    irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lelse, 0, 0, 0);
+    e = value_of(gen_cond());
+    enpc = E_NPC;
+    irfn_push(&FN, IR_BR, IRT_VOID, 0, e, lt, lf, 0);
+    ty = ty_ternary(ty, GEN_TY, tnpc, enpc);
+    GEN_TY = ty;
+}
+
+/* 一个赋值表达式（含赋值运算符）在条件上下文里的分支下降。 */
+static void cbr_assign(u32 lt, u32 lf)
+{
+    u32 a = 0;
+    u32 ty = 0;
+    int op = -1;
+
+    E_CALL_FALLIBLE = 0;
+    E_WAS_CALL = 0;
+    E_WAS_ADDR = 0;
+    E_WEAK = 0;
+    a = gen_bitor();
+    if (PEND_LVAL)
+        op = pa_assign_op_of(pa_cur());
+    if (op >= 0) {
+        u32 r = gen_assign_apply(op);
+
+        r = value_of(r);
+        irfn_push(&FN, IR_BR, IRT_VOID, 0, r, lt, lf, 0);
+        return;
+    }
+    {
+        u32 s = FN.n;
+
+        cbr_lor(lt, lf, a, 1, &ty);
+        if (PA_IS_IDENT("catch")) {
+            u32 cv = cbr_materialize(s, lt, lf);
+
+            GEN_TY = ty;
+            cv = gen_cond_tail(cv);
+            cv = value_of(cv);
+            irfn_push(&FN, IR_BR, IRT_VOID, 0, cv, lt, lf, 0);
+        } else if (pa_is_ch('?')) {
+            cbr_ternary(s, lt, lf, ty);
+        }
+    }
+}
+
+/* 语句条件入口：整个表达式（含逗号运算符）按条件上下文降到 lt/lf。 */
+static void gen_cond_br(u32 lt, u32 lf)
+{
+    for (;;) {
+        u32 s = FN.n;
+
+        cbr_assign(lt, lf);
+        if (!pa_is_ch(','))
+            return;
+        {
+            u32 lcont = irfn_label(&FN);
+
+            cbr_merge_to(s, lt, lf, lcont);
+            pa_advance();
+            irfn_push(&FN, IR_LABEL, IRT_VOID, 0, lcont, 0, 0, 0);
+        }
+    }
+}
