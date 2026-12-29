@@ -424,10 +424,12 @@ static void *c6c_mem_zero(void *p, long n)
 /* 大块走 `rep movsb`（src/asmblob.c6 里的 __c6_memcpy_rep）：c6c 没有优化器，
  * 下面那种逐字节的 C 循环实测只有 0.083 GB/s、8 字节块 0.62 GB/s；rep 这条
  * 能跑满内存带宽（本机 6.8 GB/s，同口径 glibc 7.96 GB/s）。
- * 小拷贝反过来：rep 有约 14 ns 的启动开销，16 字节以内 C 的 8 字节块循环更快，
- * 所以按 C6C_MEMCPY_REP_MIN 分叉。阈值是实测的交叉点（1 GiB 吞吐 + 8..262144
- * 字节的逐档延迟，方法与数字见 c6c/docs/jit/todo.md 的 J-16）。 */
-#define C6C_MEMCPY_REP_MIN 16
+ * 小/中拷贝反过来：rep 有约 14 ns 的启动开销；16 字节一档的 qword 循环在
+ * c6c -O2/-O3 下实测 16/24/32/48 字节分别约 16/19/20/25 ns，rep 恒定约 30 ns，
+ * 交叉点在 64 字节附近（64 字节两者约 29 vs 30 ns，96 字节以上 rep 明显更稳）。
+ * 所以 C6C_MEMCPY_REP_MIN=64，并把 8 字节循环展开成 16 字节一档。
+ * 微基准：8..4096 字节逐档 memcpy 调用延迟（c6c -O2/-O3 编译）。 */
+#define C6C_MEMCPY_REP_MIN 64
 
 void *__c6_memcpy_rep(void *dst, const void *src, long n);
 
@@ -440,7 +442,14 @@ static void c6c_mem_copy(void *dst, const void *src, long n)
         __c6_memcpy_rep(dst, src, n);
         return;
     }
-    while (n >= 8) {
+    while (n >= 16) {
+        *(long *)d = *(const long *)s;
+        *(long *)(d + 8) = *(const long *)(s + 8);
+        d += 16;
+        s += 16;
+        n -= 16;
+    }
+    if (n >= 8) {
         *(long *)d = *(const long *)s;
         d += 8;
         s += 8;
@@ -1103,6 +1112,7 @@ typedef struct C6Co {
     long bsize;                 /* 整块字节数（freelist 复用判据） */
     char *err_msg;
     void *child;                /* 正在等的子任务（task 指针） */
+    struct C6Co *child_co;      /* 对应 child 的 C6Co 缓存（leaf 下钻免 find） */
     struct C6Co *dnext;         /* 任务表（双向链表，无固定上限）；空闲时当 freelist next */
     struct C6Co *dprev;
     struct C6Co *rnext;         /* runlist（根任务，头插；双向，见 rprev） */
@@ -1144,9 +1154,16 @@ long __c6_fsbase(void);             /* 编译器自带的汇编跳板 */
 #define C6C_TLS_GUARD 4096UL       /* 保护页：吸收 glibc 的负偏移 TLS 写 */
 #define C6C_TLS_STEP  (C6C_TLS_HDR + C6C_TLS_GUARD)
 /* 每线程小对象缓存覆盖的尺寸级数：堆的级 0..32（载荷 16..512 的 32 级 +
- * 1024 一级），与堆一节 C6C_NSMALL + 1 一一对应。C6Co2Tls 目前约 928 字节，
- * 加进来后仍远小于块头页 4096 字节（不额外占页）。 */
+ * 1024 一级），与堆一节 C6C_NSMALL + 1 一一对应。C6Co2Tls 目前约 1952 字节
+ * （含下面 128 个大块 freelist 桶指针），仍远小于块头页 4096 字节（不额外占页）。 */
 #define C6C_TC_NCLASS 33
+/* 大块 freelist 分桶：bsize 576..8704 按 64 字节分 128 桶（LIFO，命中 O(1)）；
+ * >8704 才退回 freebig 线性表。新分配时把 >512 的 need 向上取整到 64 字节档位，
+ * 所以同一桶里所有块的实际容量相同，桶头块一定 >= need（不会拿小容量块越界）。 */
+#define C6C_CO2_BIGB_STEP 64L
+#define C6C_CO2_BIGB_N    128
+#define C6C_CO2_BIGB_BASE 576L
+#define C6C_CO2_BIGB_MAX  8704L
 struct c6c_blk;
 
 /* 每线程的调度器/错误槽/errno/临时缓冲。为什么必须每线程：v2 的一个任务只是
@@ -1160,7 +1177,8 @@ typedef struct C6Co2Tls {
     C6Co *tasks;                /* 全部 v2 任务（双向链表，无 C6_CO_MAX） */
     C6Co *run;                  /* 根任务 runlist（头插，LIFO 轮转） */
     C6Co *freeb[32];            /* 精确尺寸 freelist（bsize <= 512，按 bsize>>4 分桶） */
-    C6Co *freebig;              /* 大块 freelist（bsize > 512，best-fit） */
+    C6Co *freebig_b[C6C_CO2_BIGB_N]; /* 大块 freelist（576..8704，按 64 字节分桶，LIFO） */
+    C6Co *freebig;              /* 超大块 freelist（bsize > 8704，best-fit） */
     long nlive;
     int epfd;                   /* -2 未初始化 / -1 不可用 / >= 0 epoll fd */
     long cap;                   /* 工作区容量（按需翻倍） */
@@ -1427,10 +1445,13 @@ static long c6c_co2_align(long n)
     return (n + 15) & ~15L;
 }
 
-/* 任务块：[C6Co][pad][task][pad][frame]，一次分配。freelist 用精确尺寸分桶
- * （bsize <= 512 按 16 字节分 32 桶，命中即 O(1) LIFO）；没有精确命中时先看
- * 更大的桶（第一个非空即 best-fit），再扫大块表（bsize > 512）找 best-fit。
- * 新块首次分配时钉死 bsize，复用时容量只增不减。 */
+/* 任务块：[C6Co][pad][task][pad][frame]，一次分配。freelist 分三段：
+ *   - bsize <= 512：freeb[32]，按 16 字节精确分桶，命中 O(1) LIFO；
+ *   - 512 < bsize <= 8704：freebig_b[128]，按 64 字节分桶（新块容量向上取整到
+ *     桶档位），命中即 O(1)，没有精确档时按桶数组顺序取最小的非空桶；
+ *   - bsize > 8704（以及异常容量）：freebig 线性表，best-fit。
+ * 新块首次分配时钉死 bsize，复用时容量只增不减。超过 512 的块不再进线性表，
+ * 避免任务帧变大后每次 block/recycle 都全表扫 freebig。 */
 static C6Co *c6c_co2_block(long need, C6Co2Tls *t)
 {
     long al = 0;
@@ -1461,6 +1482,24 @@ static C6Co *c6c_co2_block(long need, C6Co2Tls *t)
                 return c;
             }
         }
+    } else if (need <= C6C_CO2_BIGB_MAX) {
+        int idx = (int)((need - 513L) >> 6);
+        int j = 0;
+
+        c = t->freebig_b[idx];
+        if (c) {
+            t->freebig_b[idx] = c->dnext;
+            c->dnext = 0;
+            return c;
+        }
+        for (j = idx + 1; j < C6C_CO2_BIGB_N; j++) {
+            c = t->freebig_b[j];
+            if (c) {
+                t->freebig_b[j] = c->dnext;
+                c->dnext = 0;
+                return c;
+            }
+        }
     }
     pp = &t->freebig;
     while (*pp) {
@@ -1476,6 +1515,14 @@ static C6Co *c6c_co2_block(long need, C6Co2Tls *t)
         *bestp = best->dnext;
         best->dnext = 0;
         return best;
+    }
+    if (need > 512 && need <= C6C_CO2_BIGB_MAX) {
+        long cap = C6C_CO2_BIGB_BASE + ((need - 513L) & ~63L);
+
+        c = (C6Co *)malloc(cap);
+        if (c)
+            c->bsize = cap;     /* 容量按桶档位向上取整并钉死 */
+        return c;
     }
     c = (C6Co *)malloc(need);
     if (c)
@@ -1495,6 +1542,14 @@ static void c6c_co2_recycle(C6Co *c, C6Co2Tls *t)
 
         c->dnext = t->freeb[idx];
         t->freeb[idx] = c;
+        return;
+    }
+    if (b >= C6C_CO2_BIGB_BASE && b <= C6C_CO2_BIGB_MAX
+        && ((b - C6C_CO2_BIGB_BASE) & (C6C_CO2_BIGB_STEP - 1)) == 0) {
+        int idx = (int)((b - C6C_CO2_BIGB_BASE) >> 6);
+
+        c->dnext = t->freebig_b[idx];
+        t->freebig_b[idx] = c;
         return;
     }
     c->dnext = t->freebig;
@@ -2089,7 +2144,9 @@ static long c6c_co2_call(C6Co *c, C6Co2Tls *t)
     return k;
 }
 
-/* 沿 parent->child 下钻到最深未完成子任务 */
+/* 沿 parent->child 下钻到最深未完成子任务。若无缓存才回退 find：
+ * child_co 是建立 parent->child 边时一起记下的，回收块 v2=0 自动失效；
+ * 校验魔数 + 回指（task 指针）后直接用，省掉每次下钻的反查。 */
 static C6Co *c6c_co2_leaf(C6Co *t)
 {
     long depth = 0;
@@ -2099,7 +2156,9 @@ static C6Co *c6c_co2_leaf(C6Co *t)
 
         if (!t->child)
             break;
-        ch = c6c_co2_find(t->child);
+        ch = t->child_co;
+        if (!ch || ch->v2 != C6_CO2_MAGIC || ch->task != t->child)
+            ch = c6c_co2_find(t->child);
         if (!ch || (ch->flags & C6_CO_F_DONE))
             break;
         t = ch;
@@ -2124,6 +2183,7 @@ static void c6c_co2_abort(C6Co *c, C6Co2Tls *t)
         if (ch && !(ch->flags & C6_CO_F_DONE))
             c6c_co2_abort(ch, t);
         c->child = 0;
+        c->child_co = 0;
     }
     if (!(c->flags & C6_CO_F_ENTERED)) {
         /* 从没进过 body：没有清理可跑 */
@@ -2354,6 +2414,7 @@ static void *c6c_co2_new(void *body, long tsize, long fsz, void *env,
     c->wait_rev = 0;
     c->val_off = (int)val_off;
     c->child = 0;
+    c->child_co = 0;
     c->err_flag = 0;
     c->err_id = 0;
     c->err_msg = 0;
@@ -2534,8 +2595,10 @@ long __c6_co_await2(void *child, void *parent)
     if (!child || !cc)
         return 0;
     done = c6c_co2_task_state(child) == C6_CO_STATE_DONE ? 1 : 0;
-    if (pc)
+    if (pc) {
         pc->child = child;
+        pc->child_co = cc;
+    }
     return done ? 0 : 1;
 }
 
@@ -2998,32 +3061,40 @@ void *__c6_thr_start(void *env)
  * 「load; 算; store」三条 IR，16 个真线程各加一万次就丢更新
  * （tests2/124_atomic_counter 三行全 FAILURE）。
  *
- * 实现是一把全局自旋锁（__c6_tsl，汇编跳板里就是 xchg）：宽度只分 1/2/4/8
- * 四档，按宽度手工读写。锁里只有几条指令，争用下吞吐比 lock 前缀指令差，
- * 但语义是原子的——这些用例要的是正确性，不是吞吐。
+ * 实现：
+ *   - 单线程（!c6c_mt）直接读改写，不花原子指令；
+ *   - 多线程下 8 字节的 +1/-1 走编译器自带 lock xadd 跳板
+ *     （__c6_atomic_inc/dec），无锁返回旧值；
+ *   - 其余读改写按地址哈希到 64 把 cache line 对齐的自旋锁（同一地址总是
+ *     同一把锁；不同地址只在哈希冲突时共享，锁完整保护读改写所以语义不变）。
+ * 宽度只分 1/2/4/8 四档，按宽度手工读写。
  *
  * 没走内建的普通读改写（`++counter->uc`）仍然不原子：那是普通对象，
  * gcc 也只在 _Atomic / volatile 上发 lock。
  */
-static volatile int C6C_AT_LOCK = 0;
-
 #define C6C_AT_ADD 0
 #define C6C_AT_SUB 1
 #define C6C_AT_AND 2
 #define C6C_AT_OR  3
 #define C6C_AT_XOR 4
+#define C6C_AT_LOCK_N 64
+#define C6C_AT_LOCK_STRIDE 16
+/* volatile int 数组按 16 个 int（64 字节）隔开，避免不同地址的锁落在同一
+ * cache line 上互相打；BSS 共 4 KiB。 */
+static volatile int C6C_AT_LOCKS[C6C_AT_LOCK_N * C6C_AT_LOCK_STRIDE];
+#define C6C_AT_SLOT(p) (&C6C_AT_LOCKS[((((unsigned long)(p) >> 4) ^ ((unsigned long)(p) >> 10)) & (unsigned long)(C6C_AT_LOCK_N - 1)) * C6C_AT_LOCK_STRIDE])
 
 /* 抢锁用 test-and-test-and-set：先**只读**地等（等待者共享一条缓存行，不
  * 互相抢），看到空了再 xchg 抢。直接 xchg 重试的话 16 个线程互相把缓存行
  * 打来打去，tests2/124 的 16×10000×4 次要跑成分钟级。 */
-static void c6c_at_lock(void)
+static void c6c_at_lock(volatile int *lk)
 {
     for (;;) {
-        if (!C6C_AT_LOCK && __c6_tsl((int *)&C6C_AT_LOCK))
+        if (!*lk && __c6_tsl((int *)lk))
             return;
         /* C99 后端把 volatile 丢了，纯空转的 while 读会被 -O2 提到循环外
          * 变成死循环；借一次不内联的汇编跳板调用挡住优化，每一圈重读。 */
-        while (C6C_AT_LOCK) {
+        while (*lk) {
 #ifndef __C6_WASM__
             (void)__c6_fsbase();
 #endif
@@ -3064,8 +3135,31 @@ unsigned long __c6_at_rmw(void *p, unsigned long v, long op, long sz)
 {
     unsigned long old = 0;
     unsigned long nv = 0;
+    volatile int *lk = 0;
 
-    c6c_at_lock();
+    if (!c6c_mt) {
+        old = c6c_at_get(p, sz);
+        if (op == C6C_AT_ADD)
+            nv = old + v;
+        else if (op == C6C_AT_SUB)
+            nv = old - v;
+        else if (op == C6C_AT_AND)
+            nv = old & v;
+        else if (op == C6C_AT_OR)
+            nv = old | v;
+        else
+            nv = old ^ v;
+        c6c_at_put(p, nv, sz);
+        return old;
+    }
+    if (sz == 8 && v == 1) {
+        if (op == C6C_AT_ADD)
+            return (unsigned long)__c6_atomic_inc(p) - 1UL;
+        if (op == C6C_AT_SUB)
+            return (unsigned long)__c6_atomic_dec(p) + 1UL;
+    }
+    lk = C6C_AT_SLOT(p);
+    c6c_at_lock(lk);
     old = c6c_at_get(p, sz);
     if (op == C6C_AT_ADD)
         nv = old + v;
@@ -3078,18 +3172,25 @@ unsigned long __c6_at_rmw(void *p, unsigned long v, long op, long sz)
     else
         nv = old ^ v;
     c6c_at_put(p, nv, sz);
-    __c6_unlock_((int *)&C6C_AT_LOCK);
+    __c6_unlock_((int *)lk);
     return old;
 }
 
 unsigned long __c6_at_xchg(void *p, unsigned long v, long sz)
 {
     unsigned long old = 0;
+    volatile int *lk = 0;
 
-    c6c_at_lock();
+    if (!c6c_mt) {
+        old = c6c_at_get(p, sz);
+        c6c_at_put(p, v, sz);
+        return old;
+    }
+    lk = C6C_AT_SLOT(p);
+    c6c_at_lock(lk);
     old = c6c_at_get(p, sz);
     c6c_at_put(p, v, sz);
-    __c6_unlock_((int *)&C6C_AT_LOCK);
+    __c6_unlock_((int *)lk);
     return old;
 }
 
@@ -3098,17 +3199,29 @@ int __c6_at_cas(void *p, void *expected, unsigned long desired, long sz)
 {
     unsigned long exp = 0;
     unsigned long cur = 0;
+    volatile int *lk = 0;
 
-    c6c_at_lock();
+    if (!c6c_mt) {
+        exp = c6c_at_get(expected, sz);
+        cur = c6c_at_get(p, sz);
+        if (cur == exp) {
+            c6c_at_put(p, desired, sz);
+            return 1;
+        }
+        c6c_at_put(expected, cur, sz);
+        return 0;
+    }
+    lk = C6C_AT_SLOT(p);
+    c6c_at_lock(lk);
     exp = c6c_at_get(expected, sz);
     cur = c6c_at_get(p, sz);
     if (cur == exp) {
         c6c_at_put(p, desired, sz);
-        __c6_unlock_((int *)&C6C_AT_LOCK);
+        __c6_unlock_((int *)lk);
         return 1;
     }
     c6c_at_put(expected, cur, sz);
-    __c6_unlock_((int *)&C6C_AT_LOCK);
+    __c6_unlock_((int *)lk);
     return 0;
 }
 
@@ -3237,11 +3350,22 @@ static struct c6c_blk *c6c_free_small[C6C_NCLASS];
 static struct c6c_blk *c6c_free_big;  /* 按 size 升序 */
 static long c6c_heap_lock;
 
-/* __c6_xchg8 在上面的 atomic_flag 段已经声明过（xchg 指令，真原子）。 */
+/* __c6_xchg8 在上面的 atomic_flag 段已经声明过（xchg 指令，真原子）。
+ * test-and-test-and-set：等待时只读低字节（共享缓存行），空了才 xchg 抢；
+ * 和原子内建那段同样借 __c6_fsbase 调用防止 C99 把 volatile 读提出循环。 */
 static void c6c_heap_enter(void)
 {
-    while (__c6_xchg8(&c6c_heap_lock, 1) != 0)
-        ;                             /* 堆操作之间不会重入，空转即可 */
+    volatile unsigned char *p = (volatile unsigned char *)&c6c_heap_lock;
+
+    for (;;) {
+        if (*p == 0 && __c6_xchg8(&c6c_heap_lock, 1) == 0)
+            return;
+        while (*p != 0) {
+#ifndef __C6_WASM__
+            (void)__c6_fsbase();
+#endif
+        }
+    }
 }
 
 static void c6c_heap_leave(void)
@@ -3692,9 +3816,33 @@ int fnmatch(const char *pat, const char *str, int flags)
 }
 
 /* ---------- string.h ---------- */
+/* 热路径上外部 memcpy 直接内联同一套分派/循环：c6c 没有内联器，经
+ * c6c_mem_copy 转一手会多一次完整函数调用（微基准实测 16..256 字节每次多
+ * 5..10 ns）。运行期内部仍用 c6c_mem_copy，两边语义完全一致。 */
 void *memcpy(void *dst, const void *src, long n)
 {
-    c6c_mem_copy(dst, src, n);
+    char *d = (char *)dst;
+    const char *s = (const char *)src;
+
+    if (n >= C6C_MEMCPY_REP_MIN) {
+        __c6_memcpy_rep(dst, src, n);
+        return dst;
+    }
+    while (n >= 16) {
+        *(long *)d = *(const long *)s;
+        *(long *)(d + 8) = *(const long *)(s + 8);
+        d += 16;
+        s += 16;
+        n -= 16;
+    }
+    if (n >= 8) {
+        *(long *)d = *(const long *)s;
+        d += 8;
+        s += 8;
+        n -= 8;
+    }
+    while (n-- > 0)
+        *d++ = *s++;
     return dst;
 }
 
