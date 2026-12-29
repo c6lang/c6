@@ -2260,6 +2260,13 @@ static void auto_tu_scan_imports(void)
 
 /* 库形态（libc6c）不要 main：宿主程序自己有。见 src/c6c-lib.c6。 */
 #ifndef C6C_NO_MAIN
+/* ir.c6 在 x64.c6 之前 include，看不到 X64；内联候选按符号名查找，回调在
+ * 这里提供（main.c6 include 在 x64.c6 之后，同一个 TU）。 */
+static const char *c6c_ir_sym_name(u32 sym)
+{
+    return sym < X64.nsym ? X64.sym[sym].name : NULL;
+}
+
 int main(int argc, char **argv)
 {
     pp_init_time();
@@ -2768,6 +2775,10 @@ int main(int argc, char **argv)
         C6C_OBJ_OUT = (O.mode == M_OBJ || O.mode == M_ASM) ? 1 : 0;
         pa_set_bcheck(O.bcheck);
         ir_set_opt(O.olevel);
+        ir_set_sym_name(c6c_ir_sym_name);
+        ir_set_inline((O.olevel >= 2 && !llvm_mode() && !wasm_mode()
+                       && !aso_on() && !aout_on()
+                       && !(emit_mode() & EM_C99)) ? 1 : 0);
         if (O.debug) {
             ir_set_lines(1);        /* 每条 IR 记源码行 */
             x64_set_debug(1);       /* 代码偏移 → 行 */
