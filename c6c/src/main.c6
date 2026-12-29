@@ -2985,6 +2985,8 @@ int main(int argc, char **argv)
     }
     case M_CHECK: {
         SrcFile *sf = NULL;
+        int rc = 0;
+        int fi = 0;
 
         if (O.std_check && (emit_mode() & EM_C99))
             return c6c_emit_ast(O.out);
@@ -2992,36 +2994,58 @@ int main(int argc, char **argv)
             diag_error_plain("没有输入文件");
             return 2;
         }
-        /* 和 M_EXE/M_OBJ 一样：命令行上有几个源文件就压几个。跨翻译单元的
-         * 检查（引用环这类要整个程序的）只有把第二个单元也解析出来才看得见
-         * —— 以前这里只读 O.files[0]，`-fsyntax-only a.c6 b.c6` 静默丢掉
-         * b.c6（tests/errors/gc_cycle_cross_tu.c6 + tests/tu/ 那两个文件）。 */
-        pp_reset();
-        {
-            int fi = O.nfiles - 1;
-
-            for (; fi >= 0; fi--) {
-                sf = src_load(O.files[fi]);
-                if (!sf) {
-                    diag_error_plain("打不开源文件 '%s'", O.files[fi]);
-                    return 2;
-                }
-                pp_push_file(sf, -1);
+        /* 单输入保持原来的单 TU 快路（逐字节不动：自举 / stage1-check 走这里）。 */
+        if (O.nfiles == 1) {
+            pp_reset();
+            sf = src_load(O.files[0]);
+            if (!sf) {
+                diag_error_plain("打不开源文件 '%s'", O.files[0]);
+                return 2;
+            }
+            pp_push_file(sf, -1);
+            if (push_forceincs() != 0)
+                return 2;
+            push_defines();
+            /* 真做语法检查：完整跑一遍前端（不写输出、不要求 main）。
+             * 自带运行时**要照样带**：不带的话 printf/setenv/fork 这些声明就
+             * 看不见，`-fsyntax-only` 会把一堆本来没问题的模块判死（std 的
+             * 153 个模块全靠这条路径量，口径错了数就是假的）。 */
+            PA_SYNTAX_ONLY = 1;
+            pa_set_nfiles(1);
+            return pa_compile_ex(0, argv[0], !O.nostdlib);
+        }
+        /* 多输入：命令行上一个源文件 = 一个独立翻译单元。宏表、文件作用域
+         * static、include-once 账本都按 TU 隔离（跨文件泄漏的 #define 会把
+         * 后一个文件里同名的枚举成员展开成限定名）；类型表与符号表仍是共享
+         * 的，跨 TU 的引用环检查（tests/errors/gc_cycle_cross_tu.c6 +
+         * tests/tu/gc_cycle_cross_tu.c6）因此仍看得见全部单元。
+         * 自带运行时照样作为 TU 0 带上（同上：不带就缺 libc 声明）。 */
+        PA_SYNTAX_ONLY = 1;
+        pa_set_nfiles((u32)O.nfiles);
+        rc = pa_begin_multi(0, argv[0], !O.nostdlib);
+        macro_snapshot();          /* 多 TU 基线：每个源文件独立预处理 */
+        for (fi = 0; rc == 0 && fi < O.nfiles; fi++) {
+            pp_reset();
+            macro_restore();       /* 上一个 TU 定义的宏不漏进来 */
+            src_reset_included();  /* pragma once / 接口账本按 TU 复位 */
+            sf = src_load(O.files[fi]);
+            if (!sf) {
+                diag_error_plain("打不开源文件 '%s'", O.files[fi]);
+                return 2;
+            }
+            pp_push_file(sf, -1);
+            if (push_forceincs() != 0)
+                return 2;
+            push_defines_at(O.fdefs[fi], O.fundefs[fi]);
+            pa_parse_new_tu();
+            if (DG.errors > 200) {
+                diag_error_plain("错误太多，停止（%d）", DG.errors);
+                rc = 1;
             }
         }
-        /* -include 压在所有源文件之后（后进先出 → 它们先展开）。这个循环是
-         * **倒序**压的（`O.files[0]` 最后压 = 最先处理），-include 放在循环
-         * 之后才排在每个源文件前面，和 gcc 的顺序一致。 */
-        if (push_forceincs() != 0)
-            return 2;
-        push_defines();
-        /* 真做语法检查：完整跑一遍前端（不写输出、不要求 main）。
-         * 自带运行时**要照样带**：不带的话 printf/setenv/fork 这些声明就看不见，
-         * `-fsyntax-only` 会把一堆本来没问题的模块判死（std 的 153 个模块全靠
-         * 这条路径量，口径错了数就是假的）。 */
-        PA_SYNTAX_ONLY = 1;
-        pa_set_nfiles((u32)(O.nfiles > 0 ? O.nfiles : 1));
-        return pa_compile_ex(0, argv[0], !O.nostdlib);
+        if (rc == 0)
+            rc = pa_finish(0);
+        return rc;
     }
     case M_ERRBASE: {
         /* `-emit-errbase`：按 `-fsyntax-only` 的口径把**每个输入当成独立 TU**
