@@ -601,7 +601,8 @@ std/encoding/               编解码与压缩：Base32/Base64/Base85/十六进�
 std/data/                   数据格式：JSON、CSV、INI、.properties/.env、TOML、XML、查询串/表单、Bencode、MessagePack、CBOR、PEM、X.509 证书、JWT
   std/data/csv.c6           std.data.csv           RFC 4180 CSV：零分配 CsvReader（引号/跨行/CRLF）+ csv_write_row
   std/data/ini.c6           std.data.ini           INI 配置的零分配读取：ini_open/next（字段都是输入上的视图）、ini_lookup/ini_has_section/ini_count、IniEntry.section/key/value/line；语法错误给行号
-  std/data/json.c6          std.data.json          JSON 解析与写出：Arena 上的 DOM（a.json_parse）、Json 的 get/at、write/write_pretty/escape（数字保留原文）
+  std/data/json.c6          std.data.json          JSON 解析与写出：Arena 上的 DOM（a.json_parse，单遍解析/数字快路径）、Json 的 get/at（大对象 O(1) 索引）、write/write_pretty/escape 及 unchecked 单遍版（数字保留原文）
+  std/data/jtape.c6         std.data.jtape         零拷贝 tape JSON（严格 RFC 8259）：jtape_parse 建扁平 JtNode tape（原文 span 不复制不解码）、jtape_count/child/member_key/get/raw/str/i64；深度 64、JT_ERR_* 返回码
   std/data/query.c6         std.data.query         URL 查询串 / form-urlencoded（零分配）：query_open + QueryReader.next、QueryPair 的 name/value/has_eq、query_decode（`+` 与 %XX）、query_encode/query_build/query_build_len、query_get/query_get_nth/query_has
   std/data/toml.c6          std.data.toml          TOML 子集零分配读取：toml_open + TomlReader.next、TomlEntry 的 kind/section/key/raw 与 decode、toml_int/toml_float/toml_bool、toml_array_len/toml_array_at；表/表数组、注释、基本与字面量字符串、数组、语法错误给行号
   std/data/xml.c6           std.data.xml           XML 零分配扫描：xml_open + XmlReader.next（START/END/SELF/TEXT）、XmlEvent 的 name/text/attrs 与 attr_count/attr_at/attr、xml_unescape（5 个预定义实体 + 数字引用）；跳过注释/PI/DOCTYPE，CDATA 当文本，32 层标签配对校验

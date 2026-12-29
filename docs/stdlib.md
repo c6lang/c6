@@ -189,7 +189,8 @@
 | `std/data/query.c6` | `std.data.query` | URL 查询串 / `application/x-www-form-urlencoded`（零分配）：`query_open` + `QueryReader.next`（跳过空段）、`QueryPair` 的 `name`/`value`/`has_eq`、`query_decode`（`+` → 空格、`%XX`、坏转义 -1）、`query_encode`/`query_encode_len`/`query_build`/`query_build_len`（`+` 表空格、其余 unreserved 原样）、`query_get`/`query_get_nth`/`query_has`（名字解码后比较） |
 | `std/data/toml.c6` | `std.data.toml` | TOML 子集零分配读取（事件式）：`toml_open` + `TomlReader.next`（`TOML_TABLE`/`TOML_ARRAY_TABLE`/`TOML_KEY`）、`TomlEntry` 的 `kind`/`section`/`key`/`raw`/`line` 与 `decode`（基本字符串转义与 `\uXXXX`）、`toml_int`（十进制/0x/0o/0b/`_`/符号）、`toml_float`（委托 `std.text.num` 的 `parse_f64`，含 inf/nan）、`toml_bool`、`toml_array_len`/`toml_array_at`；语法错误给行号且能继续读 |
 | `std/data/xml.c6` | `std.data.xml` | XML 零分配扫描（事件式，不做 DOM）：`xml_open` + `XmlReader.next`（`XML_START`/`XML_END`/`XML_SELF`/`XML_TEXT`）、`XmlEvent` 的 `name`/`text`/`attrs` 与 `attr_count`/`attr_at`/`attr`、`xml_unescape`（`&amp;` 等 5 个预定义实体 + `&#NNN;`/`&#xHH;`）；跳过注释/处理指令/DOCTYPE，CDATA 当文本，32 层标签配对校验，出错给字节位置 |
-| `std/data/json.c6` | `std.data.json` | JSON（RFC 8259）解析与写出，DOM 住在 `std.core.mem` 的 `Arena` 上：`Json`（`JNULL`/`JBOOL`/`JNUM`/`JSTR`/`JARR`/`JOBJ`）、`Arena` 的 `json_parse`/`json_parse_at`、`Json` 的 `get`/`at`/`count`/`key`、`get_str`/`get_num`/`get_bool`、`write`/`write_pretty`/`json_escape`/`json_unescape`（数字保留原文、`\uXXXX` 与代理对解码、深度上限 64） |
+| `std/data/json.c6` | `std.data.json` | JSON（RFC 8259）解析与写出，DOM 住在 `std.core.mem` 的 `Arena` 上：`Json`（`JNULL`/`JBOOL`/`JNUM`/`JSTR`/`JARR`/`JOBJ`）、`Arena` 的 `json_parse`/`json_parse_at`、`Json` 的 `get`/`at`/`count`/`key`、`get_str`/`get_num`/`get_bool`、`write`/`write_pretty`/`json_escape`/`json_unescape`（数字保留原文、`\uXXXX` 与代理对解码、深度上限 64）；**本轮新增**：大对象 O(1) 键索引（成员数 ≥ `JSON_IX_MIN`=32 时在 arena 建 `JsonIx`，`Json` 末尾新增 `JsonIx *ix`，`sizeof(Json)` 72→80；`get` 索引命中 O(1) 并逐字节确认，重复键仍取最后一个，无索引/手工节点/失效索引回退倒序线性扫）；单遍容器/字符串解析、与 `parse_f64` 逐位一致的数字快路径、SWAR 扫描/转义与对象 `kids`/`keys` 合并一次分配（失败恢复 arena 并回退旧两遍解析器，错误码/`err_pos`/消息/NOMEM 逐字节一致）；单遍写出 `write_unchecked`/`json_escape_unchecked`/`json_unescape_unchecked`（已知容量足够时用，失败 `dst` 内容未定义；旧 `write`/`json_escape`/`json_unescape` 先量后写契约不变）；当前 75 tests（含 4 块大对象索引回归） |
+| `std/data/jtape.c6` | `std.data.jtape` | 零拷贝 tape JSON 解析（严格 RFC 8259，不建 DOM、不复制/解码字符串）：`jtape_parse(Arena*, Str, JtTape*)` 把输入铺成扁平 `JtNode` tape（`start`/`end` 为原文 span，字符串/数字/容器不复制不解码；arena 足够 `28*(len+2)` 走单遍快路径，紧 arena 自动两遍精确分配；失败恢复 arena 游标并复位 `JtTape`）、`JtTape`/`JtNode`、`JT_OK`/`JT_ERR_*`（`JT_ERR_INVAL`/`JT_ERR_PARSE`/`JT_ERR_RANGE`/`JT_ERR_NOMEM`，纯 int 返回码不抛 `T!error`）；访问器 `jtape_count`/`jtape_child`/`jtape_member_key`/`jtape_get`（key 按已解码字节比较、重复键取最后）/`jtape_raw`/`jtape_str`（按 `json_unescape` 口径解码到调用方缓冲）/`jtape_i64`（严格十进制 I64，越界/非整数回 0 且不写 `*out`）；深度上限 64、BOM/空白/数字/转义/代理对严格校验；当前 46 tests。不做 DOM/writer、不分配逐字符串、不校验原始 UTF-8；不替代 `std.data.json` 的既有 DOM 接口（`json` 随机访问 DOM / `jscan` 顶层快扫 / `jtape` 整棵文档零拷贝 span tape） |
 | `std/data/jscan.c6` | `std.data.jscan` | 零分配 JSON 结构快扫（不建 DOM，只给原文 span 与标量）：`jscan_skip` 跳过一个值、`jscan_valid` 整串结构检查、`jscan_span` 顶层 key 取值区间、`jscan_decode` 解转义（`\"`/`\\`/`\/`/`\b`/`\f`/`\n`/`\r`/`\t`/`\uXXXX` 与代理对）、`jscan_str` 顶层字符串值解出、`jscan_int` 顶层整数/布尔（`[+-]?digits`，越界钳 I64_MIN/I64_MAX 不回绕，小数/指数/字符串/缺键回 0）、`jscan_at` 数组第 idx 元素 span / 负 idx 取个数；重复键取第一个、key 按原始字节比较、不做完整 RFC 8259 校验（迭代 O(n) 不递归） |
 | `std/data/bencode.c6` | `std.data.bencode` | Bencode（BEP 3，零分配）：`benc_writer` + `BencWriter` 的 `write_int`/`write_str`/`write_list`/`write_dict`/`write_end`、`benc_reader` + `BencReader.next` 的标记流（`BENC_INT`/`BENC_STR`/`BENC_LIST`/`BENC_DICT`/`BENC_END`）、`error_at`；整数/长度拒绝前导零与溢出，字典键排序交给调用方 |
 | `std/data/msgpack.c6` | `std.data.msgpack` | MessagePack（零分配）：`mp_writer` + `MpWriter` 的 `write_nil`/`write_bool`/`write_uint`/`write_int`/`write_f64`/`write_str`/`write_bin`/`write_array`/`write_map`、`mp_reader` + `MpReader.next` 得到 `MpTag`（类型/值/视图/元素个数）；读端支持定型整数、fixstr/str8/16/32、bin8/16/32、float32/float64，扩展类型与保留码 `c1` 一律 -1 |
@@ -4996,7 +4997,8 @@ cmake --build build --target std-docs
   校验（只跟踪括号深度、引号与 `,` 后不能立刻闭合，不校验括号类型配对/缺逗号/嵌套深度，迭代 O(n)
   不递归）；重复键取第一个、key 按原始字节精确比较（不解 `\u`、不做大小写折叠）。与
   `std.data.json` 的分工：json 是 Arena DOM（控制面/配置与整棵文档随机访问），jscan 是热路径只读
-  几个顶层键。
+  几个顶层键；`std.data.jtape` 介于两者之间——整棵文档的零拷贝 span tape（严格 RFC 8259 校验、
+  不复制/解码字符串、线性 `jtape_get`），适合热路径只读结构并按需解码单个字段。
 - 验证：`./c6c/build/c6c -I . -I std -test std/data/jscan.c6` → 8 test(s), 0 failure(s)。
 
 **`std/text/str.c6`**——补 `to_i64` 与 `eq_ct`：
@@ -5046,6 +5048,30 @@ cmake --build build --target std-docs
   （数组头 + 每项 bulk），收切片数组、保留切片里的任意字节（含 NUL 与非 NUL 结尾）；先量总长再
   写，容量不够返回 -1 且 `dst` 一个字节都不写；`argv`/`dst` 为空、`argc<=0`、负长度或坏切片返回 -1。
 - 验证：`./c6c/build/c6c -I . -I std -test std/net/redis.c6` → 30 test(s), 0 failure(s)。
+
+---
+
+### 第九十七批：JSON 单遍解析与 O(1) 键索引、零拷贝 `jtape`
+
+这一批只动 `std/data/json.c6` 的性能路径并新增 `std/data/jtape.c6`，不改既有接口契约：
+
+- **`std/data/json.c6`**：合并对象收尾时若成员数 ≥ `JSON_IX_MIN`(32) 且 arena 放得下，就在 arena
+  里建开放寻址键索引 `JsonIx`（`Json` 末尾新增 `JsonIx *ix`，`sizeof(Json)` 72→80）；`get`
+  校验索引仍匹配后 O(1) 查找（仍逐字节确认），重复键仍返回最后一个，无索引/手工节点/索引
+  失配回退倒序线性扫。解析改为单遍容器/字符串 + 与 `parse_f64` 逐位一致的数字快路径 +
+  SWAR 扫描/转义 + 对象 `kids`/`keys` 合并一次分配；解析失败恢复 arena 并回退旧两遍解析器，
+  错误码 / `err_pos` / 消息 / NOMEM 逐字节一致。写出新增单遍版 `write_unchecked` /
+  `json_escape_unchecked` / `json_unescape_unchecked`（已知容量足够时用，失败时 `dst` 内容
+  未定义；旧 `write` / `json_escape` / `json_unescape` 先量后写、放不下不写半截的契约不变）。
+  当前 75 tests（含 4 块大对象索引回归）。
+- **`std/data/jtape.c6`**（新模块）：零拷贝 tape JSON 解析（严格 RFC 8259，深度上限 64）：
+  `jtape_parse` 在调用方 `Arena` 上铺扁平 `JtNode` tape（`start`/`end` 是原文 span，字符串/
+  数字不复制不解码），访问器 `jtape_count`/`jtape_child`/`jtape_member_key`/`jtape_get`/
+  `jtape_raw`/`jtape_str`/`jtape_i64`，返回码 `JT_OK`/`JT_ERR_*`；不做 DOM/writer、不按字符串
+  分配、不替代 `std.data.json` 的 DOM 接口（三层分工：`json` DOM / `jscan` 顶层快扫 / `jtape`
+  整棵文档 span tape）。当前 46 tests。
+- 验证：`./c6c/build/c6c -I . -I std -test std/data/jtape.c6` → 46 test(s), 0 failure(s)；
+  `./c6c/build/c6c -I . -I std -test std/data/json.c6` → 75 test(s), 0 failure(s)。
 
 ---
 

@@ -7,6 +7,25 @@
 
 ## 未发布
 
+### std：JSON 单遍解析/O(1) 键索引与零拷贝 `jtape`（2026-12-30）
+
+- **`std/data/json.c6`**：大对象 O(1) 键索引（成员数 ≥ `JSON_IX_MIN`=32 时在 arena 建
+  `JsonIx`，`Json` 末尾新增 `ix`、`sizeof(Json)` 72→80；`get` 命中 O(1)，重复键仍取最后
+  一个，索引失效/手工节点回退线性）；单遍容器/字符串解析、与 `parse_f64` 逐位一致的数字
+  快路径、SWAR 扫描/转义与对象 `kids`/`keys` 合并分配（失败回退旧两遍解析器，错误码/
+  `err_pos`/消息/NOMEM 逐字节一致）；新增单遍写出 `write_unchecked`/
+  `json_escape_unchecked`/`json_unescape_unchecked`（已知容量足够时用，失败 `dst` 未定义；
+  旧 `write`/escape/unescape 两遍契约不变）。验证：`./c6c/build/c6c -I . -I std -test
+  std/data/json.c6` → 75 test(s), 0 failure(s)。
+- **新增 `std/data/jtape.c6`**（`std.data.jtape`）：零拷贝 tape JSON 解析（严格 RFC 8259，
+  深度 64）：`jtape_parse` 在调用方 `Arena` 上铺扁平 `JtNode` tape（原文 span 不复制不
+  解码；arena 足走单遍快路径，紧 arena 自动两遍精确分配），访问器 `jtape_count`/
+  `jtape_child`/`jtape_member_key`/`jtape_get`/`jtape_raw`/`jtape_str`/`jtape_i64`，返回码
+  `JT_OK`/`JT_ERR_INVAL`/`JT_ERR_PARSE`/`JT_ERR_RANGE`/`JT_ERR_NOMEM`；不做 DOM/writer、
+  不按字符串分配、不替代 `std.data.json` 的 DOM 接口。验证：`./c6c/build/c6c -I . -I std
+  -test std/data/jtape.c6` → 46 test(s), 0 failure(s)。
+- **文档**：`docs/stdlib.md` 模块表与第九十七批小节、`README.md` 模块清单登记本轮改动。
+
 ### std：从 airouter 归纳通用原语（2026-12-28）
 
 - **新增 `std/container/strmap.c6`**（`std.container.strmap`）：只读字符串键索引 `StrMap`
