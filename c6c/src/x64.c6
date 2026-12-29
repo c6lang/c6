@@ -86,9 +86,13 @@ typedef struct X64Fix {
     u8 rtype;       /* 0 = 自动（PC32/PLT32 看 defined）；否则强制该重定位类型 */
 } X64Fix;
 
-/* 块内寄存器缓存（RA）：只在一个基本块里把中间值留在寄存器里，跨 LABEL/JMP/
- * BR/CALL/未处理 op 前全部落槽。用调用者保存寄存器，不需要改序言/尾声。 */
-#define X64_RA_K 6
+/* 寄存器缓存（RA）：0..5 是块内缓存用的调用者保存寄存器（跨 LABEL/JMP/BR/
+ * CALL/未处理 op 前落槽）；6..10 是函数级固定条目，只经候选选择静态占用，
+ * 用 callee-saved 寄存器，跨块/跨调用一直保存在寄存器里，由序言/尾声按需
+ * push/pop。池子下标 6..10 与固定寄存器顺序一一对应。 */
+#define X64_RA_CACHE_K 6
+#define X64_RA_FIX_K 5
+#define X64_RA_K 11
 
 typedef struct X64State {
     Image *im;
@@ -186,6 +190,9 @@ typedef struct X64State {
     u8 ra_used[X64_RA_K];
     u32 ra_ts[X64_RA_K];
     u32 ra_clk;
+    u32 ra_argv[64];        /* RA 路径实参跟踪（与老路径的 arg_v 各自独立） */
+    u32 ra_narg;
+    u8 ra_fix_mask;         /* 本函数实际用到的固定 callee-saved 位（bit0=RBX..bit4=R15） */
 } X64State;
 
 static X64State X64;
@@ -1245,6 +1252,17 @@ static void x64_report_undef(void)
 static void x64_patch_labels(X64State *st);
 static void x64_branch(X64State *st, int cc, u32 id);
 
+static int x64_popcount5(u8 m)
+{
+    int n = 0;
+
+    while (m) {
+        n += (int)(m & 1u);
+        m >>= 1;
+    }
+    return n;
+}
+
 static void x64_func_begin(X64State *st, const char *name, u32 nslot, int is_async,
                            u32 dispatch)
 {
@@ -1307,6 +1325,24 @@ static void x64_func_begin(X64State *st, const char *name, u32 nslot, int is_asy
         x_push(st->im, R_R13);
         x_push(st->im, R_R14);
         x_push(st->im, R_R15);
+    }
+    /* 函数级 RA 只压实际用到的固定 callee-saved 寄存器。push 总条数必须为
+     * 偶数（rbp 压完 rsp%16==0，sub frame 仍是 0），奇数时先压一条 dummy。 */
+    if (!is_async && st->ra_fix_mask) {
+        u8 m = st->ra_fix_mask;
+
+        if (x64_popcount5(m) & 1)
+            x_push(st->im, R_RAX);
+        if (m & 0x01u)
+            x_push(st->im, R_RBX);
+        if (m & 0x02u)
+            x_push(st->im, R_R12);
+        if (m & 0x04u)
+            x_push(st->im, R_R13);
+        if (m & 0x08u)
+            x_push(st->im, R_R14);
+        if (m & 0x10u)
+            x_push(st->im, R_R15);
     }
     if (is_async) {
         x_alu_rr64(st->im, 0x85, R_RDX, R_RDX);    /* test rdx,rdx */
@@ -1435,6 +1471,138 @@ static void x64_branch(X64State *st, int cc, u32 id)
  * C99/LLVM 后端照旧把它打成一句注释，行为不变。 */
 #define AX_MARK 0x80000000u
 static u32 asmx_flush(X64State *st, u32 idx);
+
+/* 小常量尺寸的 IR_COPY/IR_MEMCPY/IR_MEMSET（-O2 起启用）：rep movsb/stosb
+ * 每次启动开销 ~20-30 周期，常量的 16 字节结构拷贝/清零在热路径上很贵；
+ * 这里直接发 8/4/2/1 字节的 mov 序列。RDI=dst、RSI=src 由调用方先装好。 */
+#define X64_SMEM_MAX 64
+
+/* 可用临时寄存器：全是调用者保存；RA 的块内缓存在未处理 op 前已冲掉，
+ * 固定寄存器只占 callee-saved（RBX/R12..R15），这里一个都不碰。 */
+static const int X64_SMEM_TMP[7] = {
+    R_RAX, R_RDX, R_RCX, R_R8, R_R9, R_R10, R_R11
+};
+
+static u8 x64_smem_ty(u32 w)
+{
+    if (w == 1)
+        return IRT_U8;
+    if (w == 2)
+        return IRT_U16;
+    if (w == 4)
+        return IRT_U32;
+    return IRT_U64;
+}
+
+static void x64_smem_ld(Image *im, int reg, int base, u32 off, u32 w)
+{
+    x_ld_mem_at(im, reg, base, off, x64_smem_ty(w));
+}
+
+static void x64_smem_st(Image *im, int base, u32 off, int reg, u32 w)
+{
+    x_st_mem_at(im, base, off, reg, x64_smem_ty(w));
+}
+
+/* <=32 字节先全部读到临时寄存器再写（任意重叠都安全）；33..64 按 8 字节块
+ * 正向搬（与 rep movsb 的正向语义一致，dst<src 时安全）。 */
+static void x64_smem_copy_const(Image *im, u32 n)
+{
+    u32 i = 0;
+    u32 nr = 0;
+    u32 off = 0;
+    u32 rem = n;
+    u8 ws[8] = {0};
+    u32 os[8] = {0};
+
+    if (n <= 32) {
+        while (rem) {
+            u32 w = 1;
+
+            if (rem >= 8)
+                w = 8;
+            else if (rem >= 4)
+                w = 4;
+            else if (rem >= 2)
+                w = 2;
+            ws[nr] = (u8)w;
+            os[nr] = off;
+            nr++;
+            off += w;
+            rem -= w;
+        }
+        for (i = 0; i < nr; i++)
+            x64_smem_ld(im, X64_SMEM_TMP[i], R_RSI, os[i], (u32)ws[i]);
+        for (i = 0; i < nr; i++)
+            x64_smem_st(im, R_RDI, os[i], X64_SMEM_TMP[i], (u32)ws[i]);
+        return;
+    }
+    while (rem >= 8) {
+        x64_smem_ld(im, R_RAX, R_RSI, off, 8);
+        x64_smem_st(im, R_RDI, off, R_RAX, 8);
+        off += 8;
+        rem -= 8;
+    }
+    if (rem >= 4) {
+        x64_smem_ld(im, R_RAX, R_RSI, off, 4);
+        x64_smem_st(im, R_RDI, off, R_RAX, 4);
+        off += 4;
+        rem -= 4;
+    }
+    if (rem >= 2) {
+        x64_smem_ld(im, R_RAX, R_RSI, off, 2);
+        x64_smem_st(im, R_RDI, off, R_RAX, 2);
+        off += 2;
+        rem -= 2;
+    }
+    if (rem >= 1) {
+        x64_smem_ld(im, R_RAX, R_RSI, off, 1);
+        x64_smem_st(im, R_RDI, off, R_RAX, 1);
+    }
+}
+
+/* 小常量字节数的 IR_MEMSET：把填充字节铺成 64 位模式后按 8/4/2/1 写入。
+ * 常量填充（大多数是 0）直接在编译期算好模式，省掉加载/广播。 */
+static void x64_smem_memset_const(X64State *st, Image *im, const IrOp *o, u32 n)
+{
+    u32 iv = 0;
+    u32 off = 0;
+    u32 rem = n;
+    u64 pat = 0;
+
+    x_ld64(im, R_RDI, R_RBP, x64_slot(st, o->dst));
+    if (x64_imm_of(st, o->a, &iv)) {
+        pat = (u64)(iv & 0xffu) * 0x0101010101010101UL;
+        if (!pat)
+            x_alu_rr64(im, 0x31, R_RAX, R_RAX);
+        else
+            x_mov_ri64(im, R_RAX, pat);
+    } else {
+        x_ld64(im, R_RAX, R_RBP, x64_slot(st, o->a));
+        x_extend_self(im, R_RAX, 1, 0);                /* movzx rax, al */
+        x_imul_ri64(im, R_RAX, R_RAX, 0x01010101u);    /* 低 4 字节铺满 */
+        x_mov_rr64(im, R_RDX, R_RAX);
+        x_shift_imm(im, 4, R_RDX, 32);                 /* rdx = 低 4 字节 << 32 */
+        x_alu_rr64(im, 0x09, R_RAX, R_RDX);            /* rax |= rdx -> 8 字节铺满 */
+    }
+    while (rem >= 8) {
+        x64_smem_st(im, R_RDI, off, R_RAX, 8);
+        off += 8;
+        rem -= 8;
+    }
+    if (rem >= 4) {
+        x64_smem_st(im, R_RDI, off, R_RAX, 4);
+        off += 4;
+        rem -= 4;
+    }
+    if (rem >= 2) {
+        x64_smem_st(im, R_RDI, off, R_RAX, 2);
+        off += 2;
+        rem -= 2;
+    }
+    if (rem >= 1)
+        x64_smem_st(im, R_RDI, off, R_RAX, 1);
+}
 
 /* 一条 IR → 机器码。返回值：0 成功，-1 不支持（调用方报诊断，不静默） */
 static int x64_emit_ir(X64State *st, const IrOp *o)
@@ -1617,12 +1785,20 @@ static int x64_emit_ir(X64State *st, const IrOp *o)
         x64_pend_flush(st);
         x_ld64(im, R_RDI, R_RBP, x64_slot(st, o->dst));
         x_ld64(im, R_RSI, R_RBP, x64_slot(st, o->a));
+        if (ir_opt_level() >= 2 && o->imm >= 1 && o->imm <= X64_SMEM_MAX) {
+            x64_smem_copy_const(im, o->imm);
+            return 0;
+        }
         x_mov_ri64(im, R_RCX, (u64)o->imm);
         x_movsb(im);
         return 0;
     }
     case IR_MEMSET:
         x64_pend_flush(st);
+        if (ir_opt_level() >= 2 && o->imm >= 1 && o->imm <= X64_SMEM_MAX) {
+            x64_smem_memset_const(st, im, o, o->imm);
+            return 0;
+        }
         x_ld64(im, R_RDI, R_RBP, x64_slot(st, o->dst));
         (void)x64_pend_take(st, o->a, 1);
         x_mov_ri64(im, R_RCX, (u64)o->imm);
@@ -1856,6 +2032,22 @@ img_u8(im, 0x48);                           /* xor rsi, rdx */
             x_pop(im, R_R12);
             x_pop(im, R_RBX);
             x_alu_ri64(im, 0, R_RSP, 8);   /* 00 /0 = add rsp,8，跳 dummy */
+        }
+        if (st->ra_fix_mask) {
+            u8 m = st->ra_fix_mask;
+
+            if (m & 0x10u)
+                x_pop(im, R_R15);
+            if (m & 0x08u)
+                x_pop(im, R_R14);
+            if (m & 0x04u)
+                x_pop(im, R_R13);
+            if (m & 0x02u)
+                x_pop(im, R_R12);
+            if (m & 0x01u)
+                x_pop(im, R_RBX);
+            if (x64_popcount5(m) & 1)
+                x_alu_ri64(im, 0, R_RSP, 8);   /* 跳过序言的 dummy */
         }
         if (st->fn && st->fn->is_async_body) {
             /* 挂起出口：局部量在任务块里，rsp 恢复到**进入体时**的位置（槽3），
@@ -2822,25 +3014,45 @@ static int x64_label_next(IrFn *f, u32 i, u32 label)
     return 0;
 }
 
-/* ---- 块内寄存器缓存（RA）---------------------------------------------------
- * 老路子把每个 vreg 的结果都写进 rbp 相对帧槽，下一条再读回来。这里加一层
- * 只活在一个基本块里的缓存：把中间值放在调用者保存寄存器里（不改序言/尾声，
- * 也不动 callee-saved 寄存器），在 LABEL/JMP/BR/CALL/任何未处理的 op 之前把
- * 还活着的脏值落回帧槽。占用寄存器的是调用者保存池，跨块/跨调用时缓存已经
- * 清空，所以不需要额外保存/恢复；-O0 完全不走（ir_opt_level() < 2）。
+/* ---- 寄存器缓存（RA）-------------------------------------------------------
+ * 老路子把每个 vreg 的结果都写进 rbp 相对帧槽，下一条再读回来。这里有两层：
+ *   - 池下标 0..5 是块内缓存（调用者保存寄存器 RSI/RDI/R8/R9/R10/R11）：
+ *     在 LABEL/JMP/BR/CALL/任何未处理的 op 之前把还活着的脏值落回帧槽；
+ *   - 池下标 6..10 是函数级固定条目（callee-saved RBX/R12..R15）：每函数
+ *     选至多 5 个候选静态占住，跨块/跨调用一直留在寄存器里；序言/尾声只对
+ *     实际用到的固定寄存器做 push/pop（x64_ra_select_fixed）。
+ * -O0/-O1 完全不走（ir_opt_level() < 2），输出逐字节不变。
  *
  * 正确性要点：
  *   - 槽压缩（slot_plan）会把生命周期不重叠的单定义 vreg 分到同一个物理槽：
  *     定义新 dst 前先把与它同槽的旧缓存条目冲掉/丢掉（x64_ra_clash）；
- *   - 被取过地址的槽（an_addr）不缓存：它随时可能被纯槽 LOAD/STORE 或指针
- *     改写，必须保持在内存里；这些 vreg 每次定义都立即写槽；
+ *   - 被取过地址的槽（an_addr）不缓存/不固定：它随时可能被纯槽 LOAD/STORE
+ *     或指针改写，必须保持在内存里；这些 vreg 每次定义都立即写槽；
  *   - 单定义、单次读的值读掉后就可以不写槽（ra_used + an_one/an_use 判死）；
- *   - 进未处理的 op（CALL/浮点/DIV 等）前 flush_all，并保持 st->pv 为空，
- *     交由老路径按槽读写。
+ *   - 固定候选只允许被 RA 支持的 op 引用/定义；未处理的 op（浮点等）引用到
+ *     的 vreg 一律不固定，走老路径按槽读写；固定寄存器在调用/未处理 op 之后
+ *     由 ABI 保证仍然有效；
+ *   - CALL/CALLI/SYSCALL 在 RA 里直接处理：块缓存先 flush_all，参数/返回值
+ *     在固定寄存器与 ABI 寄存器/帧槽之间搬运；
+ *   - 进未处理的 op 前 flush_all，并保持 st->pv 为空，交由老路径按槽读写。
  */
 static const int X64_RA_REG[X64_RA_K] = {
-    R_RSI, R_RDI, R_R8, R_R9, R_R10, R_R11
+    R_RSI, R_RDI, R_R8, R_R9, R_R10, R_R11,
+    R_RBX, R_R12, R_R13, R_R14, R_R15
 };
+
+static void x64_ra_clear_cache(X64State *st)
+{
+    u32 k = 0;
+
+    for (k = 0; k < X64_RA_CACHE_K; k++) {
+        st->ra_v[k] = X64_PNONE;
+        st->ra_dirty[k] = 0;
+        st->ra_used[k] = 0;
+        st->ra_ts[k] = 0;
+    }
+    st->ra_clk = 0;
+}
 
 static void x64_ra_clear(X64State *st)
 {
@@ -2853,6 +3065,7 @@ static void x64_ra_clear(X64State *st)
         st->ra_ts[k] = 0;
     }
     st->ra_clk = 0;
+    st->ra_fix_mask = 0;
 }
 
 static int x64_ra_find(X64State *st, u32 v)
@@ -2902,12 +3115,18 @@ static int x64_ra_is_dead(X64State *st, u32 k)
 
 static void x64_ra_write(X64State *st, u32 k)
 {
+    if (k >= X64_RA_CACHE_K) {
+        st->ra_dirty[k] = 0;
+        return;
+    }
     x_st64(st->im, R_RBP, x64_slot(st, st->ra_v[k]), X64_RA_REG[k]);
     st->ra_dirty[k] = 0;
 }
 
 static void x64_ra_drop(X64State *st, u32 k)
 {
+    if (k >= X64_RA_CACHE_K)
+        return;
     st->ra_v[k] = X64_PNONE;
     st->ra_dirty[k] = 0;
     st->ra_used[k] = 0;
@@ -2917,13 +3136,13 @@ static void x64_ra_flush_all(X64State *st)
 {
     u32 k = 0;
 
-    for (k = 0; k < X64_RA_K; k++) {
+    for (k = 0; k < X64_RA_CACHE_K; k++) {
         if (st->ra_v[k] != X64_PNONE) {
             if (st->ra_dirty[k] && !x64_ra_is_dead(st, k))
                 x64_ra_write(st, k);
         }
     }
-    x64_ra_clear(st);
+    x64_ra_clear_cache(st);
 }
 
 /* 槽被别的缓存 vreg 占着（槽压缩复用）：先把它落槽/丢掉，再让 dst 用 */
@@ -2932,7 +3151,9 @@ static void x64_ra_clash(X64State *st, u32 dst)
     u32 s = x64_slot(st, dst);
     u32 k = 0;
 
-    for (k = 0; k < X64_RA_K; k++) {
+    if (x64_ra_find(st, dst) >= X64_RA_CACHE_K)
+        return;
+    for (k = 0; k < X64_RA_CACHE_K; k++) {
         if (st->ra_v[k] != X64_PNONE && st->ra_v[k] != dst
             && x64_slot(st, st->ra_v[k]) == s) {
             if (st->ra_dirty[k] && !x64_ra_is_dead(st, k))
@@ -2948,7 +3169,7 @@ static int x64_ra_alloc(X64State *st, u32 dst)
     u32 victim = 0;
     u32 best = 0xffffffffu;
 
-    for (k = 0; k < X64_RA_K; k++) {
+    for (k = 0; k < X64_RA_CACHE_K; k++) {
         if (st->ra_v[k] == X64_PNONE) {
             st->ra_v[k] = dst;
             st->ra_dirty[k] = 1;
@@ -2957,7 +3178,7 @@ static int x64_ra_alloc(X64State *st, u32 dst)
             return (int)k;
         }
     }
-    for (k = 0; k < X64_RA_K; k++) {
+    for (k = 0; k < X64_RA_CACHE_K; k++) {
         if (st->ra_ts[k] < best) {
             best = st->ra_ts[k];
             victim = k;
@@ -2991,18 +3212,20 @@ static int x64_ra_choose_dst(X64State *st, u32 dst, int ia, int ib, int reuse_b)
     int kd = -1;
     u32 oldv = 0;
 
-    if (x64_ra_cacheable(st, dst)) {
-        kd = x64_ra_find(st, dst);
-        if (kd >= 0) {
-            st->ra_ts[kd] = ++st->ra_clk;
-            return kd;
-        }
+    kd = x64_ra_find(st, dst);
+    if (kd >= X64_RA_CACHE_K)
+        return kd;              /* 函数级固定寄存器：只写它自己，不参与复用 */
+    if (x64_ra_cacheable(st, dst) && kd >= 0) {
+        st->ra_ts[kd] = ++st->ra_clk;
+        return kd;
     }
     x64_ra_clash(st, dst);
-    if (ia >= 0)
+    if (ia >= 0 && ia < X64_RA_CACHE_K)
         kd = ia;
-    else if (reuse_b && ib >= 0)
+    else if (reuse_b && ib >= 0 && ib < X64_RA_CACHE_K)
         kd = ib;
+    else
+        kd = -1;
     if (kd >= 0) {
         oldv = st->ra_v[kd];
         if (oldv != dst) {
@@ -3017,9 +3240,16 @@ static int x64_ra_choose_dst(X64State *st, u32 dst, int ia, int ib, int reuse_b)
     return x64_ra_alloc(st, dst);
 }
 
-/* 收尾一次定义：可缓存的留寄存器（脏），不可缓存的（an_addr）立即写槽 */
+/* 收尾一次定义：可缓存的留寄存器（脏），不可缓存的（an_addr）立即写槽；
+ * 固定寄存器的值永久留在那里（dirty=0，不写槽）。 */
 static void x64_ra_finish(X64State *st, u32 dst, int kd)
 {
+    if (kd >= X64_RA_CACHE_K) {
+        st->ra_v[kd] = dst;
+        st->ra_dirty[kd] = 0;
+        st->ra_used[kd] = 0;
+        return;
+    }
     if (!x64_ra_cacheable(st, dst)) {
         x_st64(st->im, R_RBP, x64_slot(st, dst), X64_RA_REG[kd]);
         x64_ra_drop(st, (u32)kd);
@@ -3031,7 +3261,8 @@ static void x64_ra_finish(X64State *st, u32 dst, int kd)
     st->ra_ts[kd] = ++st->ra_clk;
 }
 
-/* 消费掉一次读：标 used；单定义单读的读完就死，直接让出寄存器（不写槽） */
+/* 消费掉一次读：标 used；单定义单读的读完就死，直接让出寄存器（不写槽）。
+ * 固定寄存器的值跨块/跨调用常驻，消费不释放。 */
 static void x64_ra_consume(X64State *st, u32 v, u32 dst, int has_dst)
 {
     int k = 0;
@@ -3039,7 +3270,7 @@ static void x64_ra_consume(X64State *st, u32 v, u32 dst, int has_dst)
     if (has_dst && v == dst)
         return;
     k = x64_ra_find(st, v);
-    if (k < 0)
+    if (k < 0 || k >= X64_RA_CACHE_K)
         return;
     st->ra_used[k] = 1;
     if (st->an_ready && v < st->an_nv && st->an_one[v] && st->an_use[v] == 1)
@@ -3076,6 +3307,8 @@ static int x64_ra_handles(const IrOp *o)
     case IR_LOAD:
     case IR_STORE:
     case IR_BR:
+    case IR_CALL:
+    case IR_CALLI:
         return 1;
     case IR_CMP:
         return (o->type != IRT_F32 && o->type != IRT_F64) ? 1 : 0;
@@ -3115,7 +3348,7 @@ static int x64_ra_op_flushes(IrFn *f, u32 k, const u8 *use)
         return 0;
     if (!x64_ra_handles(o))
         return 1;
-    if (o->op == IR_BR)
+    if (o->op == IR_BR || o->op == IR_CALL || o->op == IR_CALLI)
         return 1;
     if (o->op == IR_CMP && k + 1 < f->n && f->ops[k + 1].op == IR_BR
         && f->ops[k + 1].a == o->dst && o->dst < f->nvreg
@@ -3185,12 +3418,15 @@ static int x64_ra_const(X64State *st, IrFn *f, const IrOp *o, u32 i,
     u64 v = 0;
     u32 iv = 0;
     int kd = 0;
+    int isfix = 0;
 
     if (o->op == IR_CONST)
         v = (u64)o->imm;
     else
         v = f->kpool[o->imm];
-    if (!x64_ra_cacheable(st, dst)) {
+    if (x64_ra_find(st, dst) >= X64_RA_CACHE_K)
+        isfix = 1;
+    if (!isfix && !x64_ra_cacheable(st, dst)) {
         /* an_addr：值随时可能被内存路径读到，必须当场落到槽里 */
         if (o->op == IR_CONST && x64_imm_of(st, dst, &iv)) {
             x_mov_mem_imm32(im, R_RBP, x64_slot(st, dst), iv, 8);
@@ -3200,7 +3436,7 @@ static int x64_ra_const(X64State *st, IrFn *f, const IrOp *o, u32 i,
         }
         return 1;
     }
-    if (o->op == IR_CONST && st->an_one[dst] && st->an_immok[dst]) {
+    if (!isfix && o->op == IR_CONST && st->an_one[dst] && st->an_immok[dst]) {
         /* 小常量：不占寄存器；单读且下一条能吃立即数就整条省掉，否则写槽 */
         if (x64_ra_const_skip(st, f, o, i, use))
             return 1;
@@ -3210,7 +3446,7 @@ static int x64_ra_const(X64State *st, IrFn *f, const IrOp *o, u32 i,
         x_mov_mem_imm32(im, R_RBP, x64_slot(st, dst), st->an_imm[dst], 8);
         return 1;
     }
-    if (use && use[dst] == 0)
+    if (!isfix && use && use[dst] == 0)
         return 1;
     kd = x64_ra_choose_dst(st, dst, -1, -1, 0);
     x_mov_ri_small(im, X64_RA_REG[kd], v);
@@ -3817,9 +4053,269 @@ static int x64_ra_div(X64State *st, const IrOp *o)
     return 1;
 }
 
+static int x64_is_fsbase_sym(X64State *st, u32 sym)
+{
+    if (sym >= st->nsym || !st->sym[sym].name)
+        return 0;
+    return strcmp(st->sym[sym].name, "__c6_fsbase") == 0;
+}
+
+/* mov rax, qword ptr fs:0（64 48 8b 04 25 00 00 00 00） */
+static void x64_emit_fsbase(Image *im)
+{
+    img_u8(im, 0x64);
+    img_u8(im, 0x48);
+    img_u8(im, 0x8B);
+    img_u8(im, 0x04);
+    img_u8(im, 0x25);
+    img_u32(im, 0);
+}
+
+/* 固定寄存器候选只允许被这些 op 引用/定义（它们都走 RA 处理，或者完全不
+ * 碰操作数寄存器）；其它 op 走老路径按槽读写，引用到的 vreg 不能固定。 */
+static int x64_ra_fix_supported(u8 op)
+{
+    switch (op) {
+    case IR_CONST:
+    case IR_CONSTK:
+    case IR_MOV:
+    case IR_BITCAST:
+    case IR_ADD:
+    case IR_SUB:
+    case IR_AND:
+    case IR_OR:
+    case IR_XOR:
+    case IR_MUL:
+    case IR_DIV:
+    case IR_MOD:
+    case IR_UDIV:
+    case IR_UMOD:
+    case IR_SHL:
+    case IR_SHR:
+    case IR_SAR:
+    case IR_NOT:
+    case IR_NEG:
+    case IR_SEXT:
+    case IR_ZEXT:
+    case IR_TRUNC:
+    case IR_LEA:
+    case IR_ADDR:
+    case IR_LOAD:
+    case IR_STORE:
+    case IR_CMP:
+    case IR_BR:
+    case IR_JMP:
+    case IR_LABEL:
+    case IR_CALL:
+    case IR_CALLI:
+    case IR_ARG:
+    case IR_RET:
+    case IR_NOP:
+    case IR_TRAP:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* 每函数选至多 5 个固定 callee-saved 候选。复用 slot_plan 的 pl_* 缓冲
+ * （slot_plan 返回后它们不再被使用）：pl_first/pl_last=首末 op 下标，
+ * pl_def=读次数，pl_defcnt=定义次数，pl_pin=bad 标记，pl_end=调用前缀和；
+ * pl_ctrl 里留着控制流前缀和（slot_plan 算好的）。 */
+static void x64_ra_select_fixed(X64State *st, IrFn *f)
+{
+    u32 nv = f->nvreg;
+    u32 n = f->n;
+    u32 i = 0;
+    u32 v = 0;
+    u32 k = 0;
+    u32 *first = st->pl_first;
+    u32 *last = st->pl_last;
+    u32 *uses = st->pl_def;
+    u8 *defs = st->pl_defcnt;
+    u8 *bad = st->pl_pin;
+    u32 *cpref = st->pl_end;
+    u32 topv[X64_RA_FIX_K] = {0};
+    u32 tops[X64_RA_FIX_K] = {0};
+    u32 ntop = 0;
+    u32 nargsel = 0;
+
+    st->ra_fix_mask = 0;
+    for (k = 0; k < X64_RA_FIX_K; k++) {
+        topv[k] = 0;
+        tops[k] = 0;
+    }
+    if (!st->slot_cap || st->slot_cap < nv || st->slot_cap <= n)
+        return;
+    for (v = 0; v < nv; v++) {
+        first[v] = X64_PL_NONE;
+        last[v] = 0;
+        uses[v] = 0;
+        defs[v] = 0;
+        bad[v] = 0;
+    }
+    /* 形参槽和聚合对象整段槽不能固定（它们的内存布局是 ABI/地址语义的一部分） */
+    for (i = 0; i < f->nparams && i < 16; i++) {
+        v = f->params[i];
+        if (v < nv)
+            bad[v] = 1;
+    }
+    if (f->aggs && f->aggsz) {
+        for (i = 0; i < f->naggs; i++) {
+            u32 base = f->aggs[i];
+            u32 sz = f->aggsz[i];
+            u32 kk = (sz + 15u) / 16u;
+
+            if (!kk)
+                kk = 1;
+            if (base >= nv)
+                continue;
+            if (kk > base + 1u)
+                kk = base + 1u;
+            for (k = 0; k < kk; k++) {
+                v = base - k;
+                if (v < nv)
+                    bad[v] = 1;
+            }
+        }
+    }
+    cpref[0] = 0;
+    for (i = 0; i < n; i++) {
+        u8 op = f->ops[i].op;
+
+        cpref[i + 1] = cpref[i];
+        if (op == IR_CALL || op == IR_CALLI)
+            cpref[i + 1]++;
+    }
+    nargsel = 0;
+    for (i = 0; i < n; i++) {
+        const IrOp *o = &f->ops[i];
+        u8 fm = IR_FIELDS[o->op];
+        u8 lm = IR_LABELS[o->op];
+        int sup = x64_ra_fix_supported(o->op);
+
+        if (o->op == IR_CMP && (o->type == IRT_F32 || o->type == IRT_F64))
+            sup = 0;
+
+        if (x64_defs_dst(o->op) && o->dst < nv) {
+            if (defs[o->dst] < 255)
+                defs[o->dst]++;
+            if (first[o->dst] == X64_PL_NONE)
+                first[o->dst] = i;
+            last[o->dst] = i;
+            if (!sup)
+                bad[o->dst] = 1;
+        }
+        if ((fm & IRF_A) && !(lm & IRF_A) && o->a < nv) {
+            uses[o->a]++;
+            if (first[o->a] == X64_PL_NONE)
+                first[o->a] = i;
+            last[o->a] = i;
+            if (!sup)
+                bad[o->a] = 1;
+        }
+        if ((fm & IRF_B) && !(lm & IRF_B) && o->b < nv) {
+            uses[o->b]++;
+            if (first[o->b] == X64_PL_NONE)
+                first[o->b] = i;
+            last[o->b] = i;
+            if (!sup)
+                bad[o->b] = 1;
+        }
+        if ((fm & IRF_C) && !(lm & IRF_C) && o->c < nv) {
+            uses[o->c]++;
+            if (first[o->c] == X64_PL_NONE)
+                first[o->c] = i;
+            last[o->c] = i;
+            if (!sup)
+                bad[o->c] = 1;
+        }
+        if ((o->op == IR_STORE || o->op == IR_COPY || o->op == IR_MEMCPY
+             || o->op == IR_MEMSET) && o->dst < nv) {
+            uses[o->dst]++;
+            if (first[o->dst] == X64_PL_NONE)
+                first[o->dst] = i;
+            last[o->dst] = i;
+            if (!sup)
+                bad[o->dst] = 1;
+        }
+        if ((o->op == IR_ALLOCA || o->op == IR_MEMSET) && o->a < nv) {
+            uses[o->a]++;
+            if (first[o->a] == X64_PL_NONE)
+                first[o->a] = i;
+            last[o->a] = i;
+            if (!sup)
+                bad[o->a] = 1;
+        }
+        if (o->op == IR_ARG) {
+            if (nargsel < 64)
+                st->ra_argv[nargsel] = o->a;
+            nargsel++;
+        } else if (o->op == IR_CALL || o->op == IR_CALLI) {
+            u32 q = 0;
+            u32 lim = nargsel < 64 ? nargsel : 64;
+
+            for (q = 0; q < lim; q++) {
+                u32 av = st->ra_argv[q];
+
+                if (av < nv) {
+                    if (first[av] == X64_PL_NONE)
+                        first[av] = i;
+                    last[av] = i;
+                }
+            }
+            nargsel = 0;
+        }
+    }
+    for (v = 1; v < nv; v++) {
+        u32 sc = 0;
+        int cross_call = 0;
+        int cross_ctrl = 0;
+        u32 j = 0;
+        u32 m = 0;
+
+        if (bad[v] || st->an_addr[v] || (st->an_slot[v] & 1u))
+            continue;
+        if (defs[v] == 0 || uses[v] == 0)
+            continue;
+        if (first[v] == X64_PL_NONE || first[v] >= last[v])
+            continue;
+        if (cpref[last[v]] > cpref[first[v] + 1])
+            cross_call = 1;
+        if (st->pl_ctrl[last[v]] > st->pl_ctrl[first[v] + 1])
+            cross_ctrl = 1;
+        if (!(uses[v] >= 2 || defs[v] >= 2 || cross_call || cross_ctrl))
+            continue;
+        sc = uses[v] * 4u + (u32)defs[v] * 2u
+           + (defs[v] >= 2 ? 16u : 0u)
+           + (cross_call ? 8u : 0u)
+           + (cross_ctrl ? 4u : 0u);
+        while (j < ntop && sc <= tops[j])
+            j++;
+        if (j >= X64_RA_FIX_K)
+            continue;
+        if (ntop < X64_RA_FIX_K)
+            ntop++;
+        for (m = ntop - 1; m > j; m--) {
+            tops[m] = tops[m - 1];
+            topv[m] = topv[m - 1];
+        }
+        tops[j] = sc;
+        topv[j] = v;
+    }
+    for (k = 0; k < ntop && k < X64_RA_FIX_K; k++) {
+        st->ra_v[X64_RA_CACHE_K + k] = topv[k];
+        st->ra_dirty[X64_RA_CACHE_K + k] = 0;
+        st->ra_used[X64_RA_CACHE_K + k] = 0;
+        st->ra_ts[X64_RA_CACHE_K + k] = 0;
+        st->ra_fix_mask |= (u8)(1u << k);
+    }
+}
+
 static int x64_ra_wanted(X64State *st, IrFn *f)
 {
     u32 i = 0;
+    u32 narg = 0;
 
     if (ir_opt_level() < 2)
         return 0;
@@ -3834,7 +4330,139 @@ static int x64_ra_wanted(X64State *st, IrFn *f)
             return 0;
         if (op == IR_COMMENT && (f->ops[i].imm & AX_MARK))
             return 0;
+        if (op == IR_ARG) {
+            narg++;
+            if (narg > 64)
+                return 0;
+        } else if (op == IR_CALL || op == IR_CALLI) {
+            narg = 0;
+        }
     }
+    return 1;
+}
+
+static void x64_ra_load_val(X64State *st, u32 v, int dstreg)
+{
+    int k = x64_ra_find(st, v);
+
+    if (k >= 0) {
+        int src = X64_RA_REG[k];
+
+        if (src != dstreg)
+            x_mov_rr64(st->im, dstreg, src);
+        return;
+    }
+    x_ld64(st->im, dstreg, R_RBP, x64_slot(st, v));
+}
+
+/* RA 调用/系统调用返回后，把 rax 的结果放进 dst：固定寄存器直接 mov、可缓存
+ * 的分配块内缓存条目、其余写槽。narrow=1 时先按返回类型做截断扩展。 */
+static void x64_ra_put_rax(X64State *st, const IrOp *o, int narrow)
+{
+    Image *im = st->im;
+    u32 dst = o->dst;
+    int k = 0;
+    int kd = 0;
+
+    if (narrow)
+        x64_narrow_ret(im, o->type);
+    k = x64_ra_find(st, dst);
+    if (k >= X64_RA_CACHE_K) {
+        if (X64_RA_REG[k] != R_RAX)
+            x_mov_rr64(im, X64_RA_REG[k], R_RAX);
+        return;
+    }
+    if (x64_ra_cacheable(st, dst)) {
+        kd = x64_ra_choose_dst(st, dst, -1, -1, 0);
+        x_mov_rr64(im, X64_RA_REG[kd], R_RAX);
+        x64_ra_finish(st, dst, kd);
+        return;
+    }
+    x_st64(im, R_RBP, x64_slot(st, dst), R_RAX);
+}
+
+static int x64_ra_call(X64State *st, const IrOp *o)
+{
+    Image *im = st->im;
+    u32 narg = st->ra_narg;
+    u32 k = 0;
+
+    if (o->op == IR_CALL && !(o->flags & 3) && narg == 0
+        && x64_is_fsbase_sym(st, o->imm)) {
+        /* TLS 基址：内联 mov rax, fs:0，省掉 call/ret，且只动 rax，块内缓存
+         * 不用冲掉。 */
+        x64_emit_fsbase(im);
+        x64_ra_put_rax(st, o, 0);
+        st->ra_narg = 0;
+        return 1;
+    }
+    x64_ra_flush_all(st);
+    if (o->op == IR_CALLI) {
+        x64_ra_load_val(st, o->a, R_R11);
+        if (narg > 6) {
+            u32 nstk = narg - 6;
+            u32 pad = (nstk & 1u) ? 8u : 0u;
+
+            if (pad)
+                x_alu_ri64(im, 5, R_RSP, pad);
+            for (k = narg; k > 6; k--) {
+                x64_ra_load_val(st, st->ra_argv[k - 1], R_RAX);
+                x_push(im, R_RAX);
+            }
+        }
+        for (k = 0; k < narg && k < 6; k++)
+            x64_ra_load_val(st, st->ra_argv[k], X64_ARGREG[k]);
+        if (o->flags & 1)
+            x_alu_rr64(im, 0x31, R_RAX, R_RAX);
+        x_rex(im, 0, 0, 0, R_R11);
+        img_u8(im, 0xFF);
+        x_modrm(im, 3, 2, R_R11);            /* call r11 */
+        if (narg > 6) {
+            u32 nstk = narg - 6;
+            u32 pad = (nstk & 1u) ? 8u : 0u;
+
+            x_alu_ri64(im, 0, R_RSP, nstk * 8 + pad);
+        }
+        x64_ra_put_rax(st, o, 1);
+        st->ra_narg = 0;
+        return 1;
+    }
+    if (o->flags & 2) {
+        /* 系统调用约定：arg0 = 调用号（→rax），arg1..6 → rdi/rsi/rdx/r10/r8/r9 */
+        if (narg > 0)
+            x64_ra_load_val(st, st->ra_argv[0], R_RAX);
+        for (k = 1; k < narg && k <= 6; k++)
+            x64_ra_load_val(st, st->ra_argv[k], X64_SYSREG[k - 1]);
+        x_syscall(im);
+        x64_ra_put_rax(st, o, 0);
+        st->ra_narg = 0;
+        return 1;
+    }
+    if (narg > 6) {
+        u32 nstk = narg - 6;
+        u32 pad = (nstk & 1u) ? 8u : 0u;
+
+        if (pad)
+            x_alu_ri64(im, 5, R_RSP, pad);
+        for (k = narg; k > 6; k--) {
+            x64_ra_load_val(st, st->ra_argv[k - 1], R_RAX);
+            x_push(im, R_RAX);
+        }
+    }
+    for (k = 0; k < narg && k < 6; k++)
+        x64_ra_load_val(st, st->ra_argv[k], X64_ARGREG[k]);
+    if (o->flags & 1)
+        x_alu_rr64(im, 0x31, R_RAX, R_RAX);
+    img_u8(im, 0xE8);
+    x64_fixup_call(st, o->imm);
+    if (narg > 6) {
+        u32 nstk = narg - 6;
+        u32 pad = (nstk & 1u) ? 8u : 0u;
+
+        x_alu_ri64(im, 0, R_RSP, nstk * 8 + pad);
+    }
+    x64_ra_put_rax(st, o, 1);
+    st->ra_narg = 0;
     return 1;
 }
 
@@ -3849,7 +4477,13 @@ static int x64_ra_try(X64State *st, IrFn *f, const IrOp *o, u32 *ip,
     int ia = 0;
     u32 iv = 0;
 
-    if (o->op == IR_NOP || o->op == IR_ARG || o->op == IR_VAEND)
+    if (o->op == IR_ARG) {
+        if (st->ra_narg < 64)
+            st->ra_argv[st->ra_narg] = o->a;
+        st->ra_narg++;
+        return 1;
+    }
+    if (o->op == IR_NOP || o->op == IR_VAEND)
         return 0;
     if (o->op == IR_COMMENT && !(o->imm & AX_MARK))
         return 0;
@@ -3936,6 +4570,9 @@ static int x64_ra_try(X64State *st, IrFn *f, const IrOp *o, u32 *ip,
         return r;
     case IR_BR:
         return x64_ra_br(st, f, o);
+    case IR_CALL:
+    case IR_CALLI:
+        return x64_ra_call(st, o);
     default:
         x64_ra_flush_all(st);
         return 0;
@@ -3955,6 +4592,7 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
     u32 *slots = 0;        /* vreg -> 纯帧槽偏移 | 状态位 */
 
     st->ra_on = 0;
+    st->ra_narg = 0;
     if (X64_OPSTATS_ON < 0)
         X64_OPSTATS_ON = getenv("C6C_OPSTATS") != NULL;
     if (X64_OPSTATS_ON) {
@@ -3995,8 +4633,10 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
     use = st->an_ready ? st->an_use : NULL;
     slots = st->an_ready ? st->an_slot : NULL;
     x64_ra_clear(st);
-    if (x64_ra_wanted(st, f))
+    if (x64_ra_wanted(st, f)) {
         st->ra_on = 1;
+        x64_ra_select_fixed(st, f);
+    }
     if (X64_DBG && X64_NDBGFN < X64_DBGFN_MAX) {
         dbg_fn = X64_NDBGFN++;
         X64_DBGFN[dbg_fn].name = f->name;
@@ -4203,6 +4843,13 @@ static void x64_compile(X64State *st, IrFn *f, u32 func_sym)
             u32 k = 0;
 
             x64_pend_flush(st);         /* 下面直接读帧槽 */
+            if (ir_opt_level() >= 2 && !(o.flags & 3) && narg == 0
+                && x64_is_fsbase_sym(st, o.imm)) {
+                x64_emit_fsbase(st->im);
+                x64_pend_set(st, o.dst);
+                narg = 0;
+                break;
+            }
             if (o.flags & 2) {
                 /* 系统调用约定：arg0 = 调用号（→rax），arg1..6 → rdi/rsi/rdx/r10/r8/r9 */
                 if (narg > 0)
