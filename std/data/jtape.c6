@@ -1,0 +1,1582 @@
+/* std/data/jtape：零拷贝 tape JSON 解析器（严格 RFC 8259）。
+ *
+ *     import std.data.jtape;
+ *     import std.core.mem;
+ *     import std.text.str;
+ *
+ *     u8 buf[8192] = { 0 };
+ *     Arena a = arena_make(buf, sizeof buf);
+ *     Arena *pa = &a;
+ *     JtTape t = { 0 };
+ *     int rc = jtape_parse(pa, (Str){ S("{\"a\":[1,2]}") }, &t);
+ *     if (rc == 0) {
+ *         int root = t.root;
+ *         int v = jtape_get(&t, root, (Str){ S("a") });
+ *         int el = jtape_child(&t, v, 0);
+ *         Str raw = jtape_raw(&t, el);          // "1"，视图不复制
+ *         i64 n = 0;
+ *         if (jtape_i64(&t, el, &n)) { ... }
+ *     }
+ *
+ * 做什么：
+ * - 严格按 RFC 8259 校验：最多一个开头 UTF-8 BOM；空白只认 space/tab/CR/LF；
+ *   顶层任意值；数字只认 `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`；
+ *   字符串未转义控制字符（< 0x20）报错；转义只认 `\"\\\/\b\f\n\r\t` 与
+ *   `\uXXXX`，`\u` 高位代理必须紧跟低位代理、落单代理报错（校验规则与
+ *   std.data.json 对齐）；重复键全部保留。
+ * - 解析策略：Arena 空间足够时走**单遍快路径**——先按输入长度上界
+ *   `text.len + 2` 个 `JtNode` 一次分配（每个节点 28 字节，最坏约 28×输入
+ *   字节；每节点至少占 1 字节输入，故不会越界），校验与填充同趟完成；
+ *   Arena 不够这个上界时自动回退**两遍精确分配**——第一遍只校验并数节点，
+ *   第二遍把节点填入恰好 `n` 个节点的数组（第二遍信任第一遍跳过校验）。
+ *   两条路径产出的 tape 逐字段一致；解析失败时恢复 Arena 游标。除节点数组
+ *   外不分配；输入字节不复制、字符串/数字不解码，`start/end` 是原文区间
+ *   （字符串含引号、数字/字面量原样、容器含首尾括号）。建议 Arena 预留
+ *   `28 * (text.len + 2)` 字节以命中单遍快路径；紧 Arena 走两遍且只占
+ *   `28 * n` 字节。
+ * - 嵌套深度上限 64 层（根容器算第 1 层），超过返回 RANGE，递归不深。
+ * - 节点布局：`JtNode { kind, start, end, first, next, n, key }`；
+ *   数组 `first` 指向首元素，`n` 元素数，兄弟用 `next` 串起；
+ *   对象每个成员占**两个连续语义节点**：key 节点（JT_STR，`key=-1`）的 `next`
+ *   指向 value 节点，value 节点的 `key` 指回 key 节点、`next` 指向下一个
+ *   key 节点；对象的 `first` 指向第一个 key 节点，`n` 是成员数。
+ *   根节点恒为 0，其 `key=-1`、`next=-1`。
+ * - 访问器：`jtape_count` / `jtape_child` / `jtape_member_key` / `jtape_get` /
+ *   `jtape_raw` / `jtape_str` / `jtape_i64`。对象成员遍历统一走
+ *   `jtape_child(t, obj, i)`（返回值节点）与 `jtape_member_key(t, obj, i)`
+ *   （返回 key 节点），越界/类型不符一律返回 -1。
+ * - `jtape_get` 的 `key` 是**已解码**的普通字节串（不含外层引号）；成员键
+ *   无转义时走长度 + memcmp 快路径，含 `\` 时流式解码比较；重复键返回**最后**
+ *   一个（与 std.data.json 的 get 一致）；找不到返回 -1。
+ * - `jtape_str` 按 `std.data.json` 的 json_unescape 口径解码：`cap` 包含结尾
+ *   NUL，先量长度再写，放不下返回 -1 且一个字节都不写；成功写 NUL 并返回
+ *   字节数（不含 NUL）。只接受 JT_STR 节点（含对象 key 节点）。
+ * - `jtape_i64` 严格十进制 i64：只认 `-?[0-9]+` 且完整落在 I64_MIN..I64_MAX，
+ *   小数/指数/越界/非数字返回 0（`*out` 不被写脏）；先比后乘全程 u64，绝不
+ *   回绕。
+ *
+ * 返回码（纯 int，不依赖 T!error / enum Error，避免与 std.data.json 同 TU
+ * 导入时的枚举名冲突）：
+ *   JT_OK = 0 成功；JT_ERR_INVAL = -1 参数/空输入；JT_ERR_PARSE = -2 语法错；
+ *   JT_ERR_RANGE = -3 深度 > 64；JT_ERR_NOMEM = -4 arena 放不下节点数组。
+ *   `jtape_parse` 失败时把 `out` 复位为 nodes=0/n=0/root=-1/text 空视图；
+ *   成功时 `out->root` 为 0。
+ *
+ * 不做什么：
+ * - 不建 DOM、不复制/解码字符串、不解析 f64（数字只留原文，用 jtape_i64 取
+ *   整数或用 jtape_raw 自行解析）、不写 JSON、不产生错误消息或出错位置；
+ * - 不依赖 std.data.json / std.core.err / 托管堆 / 线程 / 全局可变状态；
+ * - 不扫描对象内全部重复键做索引（`jtape_get` 是线性成员扫，成员数通常很小）；
+ * - 不校验原始 UTF-8 字节序列的合法性（与 std.data.json 一致，原样透传）。
+ * 边界：输入 `Str` 的内存必须比 `JtTape` 与 `jtape_raw` 返回的视图活得久；
+ * `JtTape.nodes` 的内存归调用方 Arena，`arena->reset()` 后 tape 失效。
+ */
+#include <string.h>
+
+module std.data.jtape;
+import std.core.types;
+import std.core.mem;
+import std.text.str;
+
+/* 返回码（唯一 JT_ 前缀，不与 std 其它模块的标识符冲突） */
+#define JT_OK 0
+#define JT_ERR_INVAL (-1)
+#define JT_ERR_PARSE (-2)
+#define JT_ERR_RANGE (-3)
+#define JT_ERR_NOMEM (-4)
+
+/* 节点类型 */
+#define JT_NULL 0
+#define JT_BOOL 1
+#define JT_NUM 2
+#define JT_STR 3
+#define JT_ARR 4
+#define JT_OBJ 5
+
+/* 嵌套深度上限：根容器算第 1 层，65 层报 RANGE（与 std.data.json 一致） */
+#define JT_MAX_DEPTH 64
+
+struct JtNode {
+    int kind;
+    int start;
+    int end;
+    int first;
+    int next;
+    int n;
+    int key;
+};
+
+struct JtTape {
+    JtNode *nodes;
+    int n;
+    int root;
+    Str text;
+};
+
+struct JtP {
+    char *p;
+    int n;
+    int i;
+    int depth;
+    JtNode *nodes;
+    int cnt;
+    int trusted;
+};
+
+/* ---- 解析内部助手 ---- */
+
+#define JT_HI 0x8080808080808080ull
+#define JT_LO7 0x7f7f7f7f7f7f7f7full
+#define JT_ONES 0x0101010101010101ull
+
+/* 每字节最高位 = 该字节等于 c */
+static u64 jt_eq_mask(u64 w, int c)
+{
+    u64 k = (u64)(c & 0xff) * JT_ONES;
+    u64 x = w ^ k;
+
+    return ~(((x & JT_LO7) + JT_LO7) | x) & JT_HI;
+}
+
+/* 每字节最高位 = 该字节 < n（1 <= n <= 0x80） */
+static u64 jt_less_mask(u64 w, int n)
+{
+    u64 add = (u64)(0x80 - n) * JT_ONES;
+
+    return ~(((w & JT_LO7) + add) | w) & JT_HI;
+}
+
+/* 掩码里最低的命中 lane（0..7） */
+static int jt_lane0(u64 m)
+{
+    int k = 0;
+
+    if ((m & 0x00000000ffffffffull) == 0ull) {
+        k += 4;
+        m >>= 32;
+    }
+    if ((m & 0x0000ffffull) == 0ull) {
+        k += 2;
+        m >>= 16;
+    }
+    if ((m & 0x00ffull) == 0ull)
+        k += 1;
+    return k;
+}
+
+static int jt_take(JtP *ps) { return ps->cnt++; }
+
+static void jt_set(JtP *ps, int id, int kind, int start, int end)
+{
+    JtNode *nd = 0;
+
+    if (!ps->nodes)
+        return;
+    nd = &ps->nodes[id];
+    nd->kind = kind;
+    nd->start = start;
+    nd->end = end;
+    nd->first = -1;
+    nd->next = -1;
+    nd->n = 0;
+    nd->key = -1;
+}
+
+static void jt_ws(JtP *ps)
+{
+    char *p = ps->p;
+    int i = ps->i, n = ps->n;
+
+    if (i < n && (u8)p[i] > 0x20)
+        return;
+    while (i < n) {
+        int c = (u8)p[i];
+
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            break;
+        i++;
+    }
+    ps->i = i;
+}
+
+/* p[at..at+4) 是不是 4 位十六进制；是则返回值，否则 -1 */
+static int jt_hex_at(const char *p, int e, int at)
+{
+    int v = 0, k = 0;
+
+    for (k = 0; k < 4; k++) {
+        int c = 0, h = -1;
+
+        if (at + k >= e)
+            return -1;
+        c = (u8)p[at + k];
+        if (c >= '0' && c <= '9')
+            h = c - '0';
+        else if (c >= 'a' && c <= 'f')
+            h = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F')
+            h = c - 'A' + 10;
+        if (h < 0)
+            return -1;
+        v = v * 16 + h;
+    }
+    return v;
+}
+
+/* 校验模式（第一遍）：严格校验控制字符/转义/代理对；
+   普通字节用 8 字节 SWAR 跳到下一个特殊字节 */
+static int jt_scan_str_val(JtP *ps, int *st, int *en)
+{
+    int i = ps->i + 1, n = ps->n;
+    char *p = ps->p;
+
+    *st = ps->i;
+    while (i < n) {
+        int c = 0;
+
+        if (i + 8 <= n) {
+            u64 w = 0ull, sp = 0ull;
+
+            memcpy(&w, p + i, 8);
+            sp = jt_eq_mask(w, '"') | jt_eq_mask(w, '\\')
+                | jt_less_mask(w, 0x20);
+            if (sp == 0ull) {
+                i += 8;
+                continue;
+            }
+            i += jt_lane0(sp);
+        }
+        c = (u8)p[i];
+        if (c == '"') {
+            *en = i + 1;
+            ps->i = i + 1;
+            return 0;
+        }
+        if (c < 0x20)
+            return JT_ERR_PARSE;
+        if (c != '\\') {
+            i++;
+            continue;
+        }
+        i++;
+        if (i >= n)
+            return JT_ERR_PARSE;
+        c = (u8)p[i];
+        if (c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f'
+            || c == 'n' || c == 'r' || c == 't') {
+            i++;
+            continue;
+        }
+        if (c != 'u')
+            return JT_ERR_PARSE;
+        {
+            int hi = jt_hex_at(p, n, i + 1);
+            int lo = 0;
+
+            if (hi < 0)
+                return JT_ERR_PARSE;
+            i += 5;
+            if (hi >= 0xd800 && hi <= 0xdbff) {
+                if (i + 1 >= n || p[i] != '\\' || p[i + 1] != 'u')
+                    return JT_ERR_PARSE;
+                lo = jt_hex_at(p, n, i + 2);
+                if (lo < 0xdc00 || lo > 0xdfff)
+                    return JT_ERR_PARSE;
+                i += 6;
+            } else if (hi >= 0xdc00 && hi <= 0xdfff) {
+                return JT_ERR_PARSE;
+            }
+        }
+    }
+    return JT_ERR_PARSE;
+}
+
+/* 信任模式（第二遍，第一遍已校验）：只找闭引号，跳过转义对 */
+static int jt_scan_str_tr(JtP *ps, int *st, int *en)
+{
+    int i = ps->i + 1, n = ps->n;
+    char *p = ps->p;
+
+    *st = ps->i;
+    while (i < n) {
+        int c = 0;
+
+        if (i + 8 <= n) {
+            u64 w = 0ull, sp = 0ull;
+
+            memcpy(&w, p + i, 8);
+            sp = jt_eq_mask(w, '"') | jt_eq_mask(w, '\\');
+            if (sp == 0ull) {
+                i += 8;
+                continue;
+            }
+            i += jt_lane0(sp);
+        }
+        c = (u8)p[i];
+        if (c == '"') {
+            *en = i + 1;
+            ps->i = i + 1;
+            return 0;
+        }
+        if (c == '\\') {
+            i += 2;
+            if (i > n)
+                return JT_ERR_PARSE;
+            continue;
+        }
+        i++;
+    }
+    return JT_ERR_PARSE;
+}
+
+/* 扫描一个 JSON 字符串字面量：进入时 ps->i 指向开引号，成功时 *st/
+   *en 给出含引号的原文区间且 ps->i 指向闭引号之后 */
+static int jt_scan_str(JtP *ps, int *st, int *en)
+{
+    if (ps->trusted)
+        return jt_scan_str_tr(ps, st, en);
+    return jt_scan_str_val(ps, st, en);
+}
+
+/* 严格数字文法；成功时给出原文区间 [st,en) */
+static int jt_scan_num(JtP *ps, int *st, int *en)
+{
+    int i = ps->i, n = ps->n;
+    char *p = ps->p;
+
+    *st = i;
+    if (ps->trusted) {
+        while (i < n) {
+            int c = (u8)p[i];
+
+            if (c >= '0' && c <= '9') {
+                i++;
+                continue;
+            }
+            if (c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+                i++;
+                continue;
+            }
+            break;
+        }
+        if (i == *st)
+            return JT_ERR_PARSE;
+        *en = i;
+        ps->i = i;
+        return 0;
+    }
+    if (i < n && p[i] == '-')
+        i++;
+    if (i >= n)
+        return JT_ERR_PARSE;
+    if (p[i] == '0') {
+        i++;
+    } else if (p[i] >= '1' && p[i] <= '9') {
+        i++;
+        while (i < n && p[i] >= '0' && p[i] <= '9')
+            i++;
+    } else {
+        return JT_ERR_PARSE;
+    }
+    if (i < n && p[i] == '.') {
+        i++;
+        if (i >= n || p[i] < '0' || p[i] > '9')
+            return JT_ERR_PARSE;
+        while (i < n && p[i] >= '0' && p[i] <= '9')
+            i++;
+    }
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+        i++;
+        if (i < n && (p[i] == '+' || p[i] == '-'))
+            i++;
+        if (i >= n || p[i] < '0' || p[i] > '9')
+            return JT_ERR_PARSE;
+        while (i < n && p[i] >= '0' && p[i] <= '9')
+            i++;
+    }
+    *en = i;
+    ps->i = i;
+    return 0;
+}
+
+static int jt_value(JtP *ps, int *out);
+
+static int jt_array(JtP *ps, int id)
+{
+    int start = ps->i, cnt = 0, first = -1, prev = -1, rc = 0;
+
+    if (ps->depth + 1 > JT_MAX_DEPTH)
+        return JT_ERR_RANGE;
+    ps->depth++;
+    ps->i++;
+    jt_ws(ps);
+    if (ps->i >= ps->n)
+        return JT_ERR_PARSE;
+    if (ps->p[ps->i] == ']') {
+        ps->i++;
+    } else {
+        for (;;) {
+            int cid = -1;
+
+            rc = jt_value(ps, &cid);
+            if (rc)
+                return rc;
+            if (first < 0)
+                first = cid;
+            else if (ps->nodes)
+                ps->nodes[prev].next = cid;
+            prev = cid;
+            cnt++;
+            jt_ws(ps);
+            if (ps->i >= ps->n)
+                return JT_ERR_PARSE;
+            if (ps->p[ps->i] == ',') {
+                ps->i++;
+                continue;
+            }
+            if (ps->p[ps->i] == ']') {
+                ps->i++;
+                break;
+            }
+            return JT_ERR_PARSE;
+        }
+    }
+    ps->depth--;
+    jt_set(ps, id, JT_ARR, start, ps->i);
+    if (ps->nodes) {
+        ps->nodes[id].first = first;
+        ps->nodes[id].n = cnt;
+    }
+    return 0;
+}
+
+static int jt_object(JtP *ps, int id)
+{
+    int start = ps->i, cnt = 0, first = -1, prev = -1, rc = 0;
+    int kst = 0, ken = 0, kid = -1, vid = -1;
+
+    if (ps->depth + 1 > JT_MAX_DEPTH)
+        return JT_ERR_RANGE;
+    ps->depth++;
+    ps->i++;
+    jt_ws(ps);
+    if (ps->i >= ps->n)
+        return JT_ERR_PARSE;
+    if (ps->p[ps->i] == '}') {
+        ps->i++;
+    } else {
+        for (;;) {
+            jt_ws(ps);
+            if (ps->i >= ps->n || ps->p[ps->i] != '"')
+                return JT_ERR_PARSE;
+            rc = jt_scan_str(ps, &kst, &ken);
+            if (rc)
+                return rc;
+            kid = jt_take(ps);
+            jt_set(ps, kid, JT_STR, kst, ken);
+            jt_ws(ps);
+            if (ps->i >= ps->n || ps->p[ps->i] != ':')
+                return JT_ERR_PARSE;
+            ps->i++;
+            vid = -1;
+            rc = jt_value(ps, &vid);
+            if (rc)
+                return rc;
+            if (ps->nodes) {
+                ps->nodes[vid].key = kid;
+                ps->nodes[kid].next = vid;
+                if (prev >= 0)
+                    ps->nodes[prev].next = kid;
+            }
+            if (first < 0)
+                first = kid;
+            prev = vid;
+            cnt++;
+            jt_ws(ps);
+            if (ps->i >= ps->n)
+                return JT_ERR_PARSE;
+            if (ps->p[ps->i] == ',') {
+                ps->i++;
+                continue;
+            }
+            if (ps->p[ps->i] == '}') {
+                ps->i++;
+                break;
+            }
+            return JT_ERR_PARSE;
+        }
+    }
+    ps->depth--;
+    jt_set(ps, id, JT_OBJ, start, ps->i);
+    if (ps->nodes) {
+        ps->nodes[id].first = first;
+        ps->nodes[id].n = cnt;
+    }
+    return 0;
+}
+
+static int jt_value(JtP *ps, int *out)
+{
+    int c = 0, id = -1, st = 0, en = 0, rc = 0, kind = 0, len = 0;
+    char *lit = 0;
+
+    jt_ws(ps);
+    if (ps->i >= ps->n)
+        return JT_ERR_PARSE;
+    c = (u8)ps->p[ps->i];
+    if (c == '{' || c == '[') {
+        id = jt_take(ps);
+        rc = (c == '{') ? jt_object(ps, id) : jt_array(ps, id);
+        if (rc)
+            return rc;
+        *out = id;
+        return 0;
+    }
+    if (c == '"') {
+        rc = jt_scan_str(ps, &st, &en);
+        if (rc)
+            return rc;
+        id = jt_take(ps);
+        jt_set(ps, id, JT_STR, st, en);
+        *out = id;
+        return 0;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        rc = jt_scan_num(ps, &st, &en);
+        if (rc)
+            return rc;
+        id = jt_take(ps);
+        jt_set(ps, id, JT_NUM, st, en);
+        *out = id;
+        return 0;
+    }
+    if (c == 't') {
+        lit = (char *)"true";
+        len = 4;
+        kind = JT_BOOL;
+    } else if (c == 'f') {
+        lit = (char *)"false";
+        len = 5;
+        kind = JT_BOOL;
+    } else if (c == 'n') {
+        lit = (char *)"null";
+        len = 4;
+        kind = JT_NULL;
+    } else {
+        return JT_ERR_PARSE;
+    }
+    if (ps->i + len > ps->n
+        || memcmp(ps->p + ps->i, lit, (size_t)len) != 0)
+        return JT_ERR_PARSE;
+    st = ps->i;
+    ps->i += len;
+    id = jt_take(ps);
+    jt_set(ps, id, kind, st, ps->i);
+    *out = id;
+    return 0;
+}
+
+static int jt_doc(JtP *ps)
+{
+    int root = -1, rc = 0;
+
+    ps->i = 0;
+    if (ps->n >= 3 && (u8)ps->p[0] == 0xef && (u8)ps->p[1] == 0xbb
+        && (u8)ps->p[2] == 0xbf)
+        ps->i = 3;
+    jt_ws(ps);
+    if (ps->i >= ps->n)
+        return JT_ERR_INVAL;
+    rc = jt_value(ps, &root);
+    if (rc)
+        return rc;
+    jt_ws(ps);
+    if (ps->i < ps->n)
+        return JT_ERR_PARSE;
+    return 0;
+}
+
+/* ---- 公开 API ---- */
+
+int jtape_parse(Arena *a, Str text, JtTape *out)
+{
+    JtP ps = { 0 };
+    JtNode *nodes = 0;
+    Arena saved = { 0, 0, 0 };
+    int rc = 0, count = 0, upper = 0;
+
+    if (out) {
+        out->nodes = 0;
+        out->n = 0;
+        out->root = -1;
+        out->text = (Str){ (char[:]){ (char *)0, 0 } };
+    }
+    if (!a || !out)
+        return JT_ERR_INVAL;
+    if (text.s.len < 0 || (!text.s.data && text.s.len > 0))
+        return JT_ERR_INVAL;
+    ps.p = text.s.data;
+    ps.n = text.s.len;
+    ps.i = 0;
+    ps.depth = 0;
+    ps.nodes = 0;
+    ps.cnt = 0;
+    ps.trusted = 0;
+    saved = *a;
+    /* 快路径：按输入长度上界（每节点至少占 1 字节，再留 2 个余量）一次
+       分配，校验与填充同趟完成；arena 不够这个上界时回退两遍精确分配。 */
+    if (text.s.len <= 0x7fffffff - 8) {
+        upper = text.s.len + 2;
+        if (upper <= 0x7fffffff / (int)sizeof(JtNode)) {
+            nodes = (JtNode *)a->alloc(upper * (int)sizeof(JtNode), 8);
+            if (nodes) {
+                ps.nodes = nodes;
+                rc = jt_doc(&ps);
+                if (rc) {
+                    *a = saved;
+                    return rc;
+                }
+                out->nodes = nodes;
+                out->n = ps.cnt;
+                out->root = 0;
+                out->text = text;
+                return JT_OK;
+            }
+        }
+    }
+    rc = jt_doc(&ps);
+    if (rc)
+        return rc;
+    count = ps.cnt;
+    if (count <= 0 || count > 0x7fffffff / (int)sizeof(JtNode))
+        return JT_ERR_NOMEM;
+    nodes = (JtNode *)a->alloc(count * (int)sizeof(JtNode), 8);
+    if (!nodes)
+        return JT_ERR_NOMEM;
+    ps.i = 0;
+    ps.depth = 0;
+    ps.nodes = nodes;
+    ps.cnt = 0;
+    ps.trusted = 1;
+    rc = jt_doc(&ps);
+    if (rc || ps.cnt != count) {
+        *a = saved;
+        return rc ? rc : JT_ERR_PARSE;
+    }
+    out->nodes = nodes;
+    out->n = count;
+    out->root = 0;
+    out->text = text;
+    return JT_OK;
+}
+
+static int jt_ok(const JtTape *t, int idx)
+{
+    if (!t || !t->nodes || idx < 0 || idx >= t->n)
+        return 0;
+    return 1;
+}
+
+int jtape_count(const JtTape *t, int node)
+{
+    int k = 0, n = 0;
+
+    if (!jt_ok(t, node))
+        return 0;
+    k = t->nodes[node].kind;
+    if (k != JT_ARR && k != JT_OBJ)
+        return 0;
+    n = t->nodes[node].n;
+    return n > 0 ? n : 0;
+}
+
+int jtape_child(const JtTape *t, int obj, int i)
+{
+    int k = 0, kind = 0, n = 0, v = 0;
+
+    if (!jt_ok(t, obj) || i < 0)
+        return -1;
+    kind = t->nodes[obj].kind;
+    if (kind != JT_ARR && kind != JT_OBJ)
+        return -1;
+    n = t->nodes[obj].n;
+    if (i >= n)
+        return -1;
+    k = t->nodes[obj].first;
+    if (kind == JT_ARR) {
+        while (i > 0) {
+            if (!jt_ok(t, k))
+                return -1;
+            k = t->nodes[k].next;
+            i--;
+        }
+        return jt_ok(t, k) ? k : -1;
+    }
+    while (i > 0) {
+        if (!jt_ok(t, k))
+            return -1;
+        v = t->nodes[k].next;
+        if (!jt_ok(t, v))
+            return -1;
+        k = t->nodes[v].next;
+        i--;
+    }
+    if (!jt_ok(t, k))
+        return -1;
+    k = t->nodes[k].next;
+    return jt_ok(t, k) ? k : -1;
+}
+
+int jtape_member_key(const JtTape *t, int obj, int i)
+{
+    int k = 0, n = 0, v = 0;
+
+    if (!jt_ok(t, obj) || i < 0)
+        return -1;
+    if (t->nodes[obj].kind != JT_OBJ)
+        return -1;
+    n = t->nodes[obj].n;
+    if (i >= n)
+        return -1;
+    k = t->nodes[obj].first;
+    while (i > 0) {
+        if (!jt_ok(t, k))
+            return -1;
+        v = t->nodes[k].next;
+        if (!jt_ok(t, v))
+            return -1;
+        k = t->nodes[v].next;
+        i--;
+    }
+    return jt_ok(t, k) ? k : -1;
+}
+
+/* 解码一个片段：成功写 eb[0..el) 并推进 *ip，返回 0；坏转义返回 -1 */
+static int jt_dec_one(const char *p, int e, int *ip, char *eb, int *el)
+{
+    int i = *ip, c = 0, cp = 0, lo = 0;
+
+    if (i >= e)
+        return -1;
+    if (p[i] != '\\') {
+        c = (u8)p[i];
+        if (c < 0x20)
+            return -1;
+        eb[0] = p[i];
+        *el = 1;
+        *ip = i + 1;
+        return 0;
+    }
+    i++;
+    if (i >= e)
+        return -1;
+    c = (u8)p[i];
+    switch (c) {
+    case '"':
+        eb[0] = '"';
+        break;
+    case '\\':
+        eb[0] = '\\';
+        break;
+    case '/':
+        eb[0] = '/';
+        break;
+    case 'b':
+        eb[0] = 0x08;
+        break;
+    case 'f':
+        eb[0] = 0x0c;
+        break;
+    case 'n':
+        eb[0] = 0x0a;
+        break;
+    case 'r':
+        eb[0] = 0x0d;
+        break;
+    case 't':
+        eb[0] = 0x09;
+        break;
+    case 'u':
+        cp = jt_hex_at(p, e, i + 1);
+        if (cp < 0)
+            return -1;
+        i += 5;
+        if (cp >= 0xd800 && cp <= 0xdbff) {
+            if (i + 1 >= e || p[i] != '\\' || p[i + 1] != 'u')
+                return -1;
+            lo = jt_hex_at(p, e, i + 2);
+            if (lo < 0xdc00 || lo > 0xdfff)
+                return -1;
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+            i += 6;
+        } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+            return -1;
+        }
+        if (cp < 0x80) {
+            eb[0] = (char)cp;
+            *el = 1;
+        } else if (cp < 0x800) {
+            eb[0] = (char)(0xc0 | (cp >> 6));
+            eb[1] = (char)(0x80 | (cp & 0x3f));
+            *el = 2;
+        } else if (cp < 0x10000) {
+            eb[0] = (char)(0xe0 | (cp >> 12));
+            eb[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
+            eb[2] = (char)(0x80 | (cp & 0x3f));
+            *el = 3;
+        } else {
+            eb[0] = (char)(0xf0 | (cp >> 18));
+            eb[1] = (char)(0x80 | ((cp >> 12) & 0x3f));
+            eb[2] = (char)(0x80 | ((cp >> 6) & 0x3f));
+            eb[3] = (char)(0x80 | (cp & 0x3f));
+            *el = 4;
+        }
+        *ip = i;
+        return 0;
+    default:
+        return -1;
+    }
+    *el = 1;
+    *ip = i + 1;
+    return 0;
+}
+
+/* 解码 p[s..e) 原始字符串内容；dst 为 0 只量长度，返回字节数或 -1 */
+static int jt_decode(const char *p, int s, int e, char *dst, int cap)
+{
+    int i = s, o = 0, k = 0, el = 0;
+    char eb[4] = { 0 };
+
+    while (i < e) {
+        if (jt_dec_one(p, e, &i, eb, &el) < 0)
+            return -1;
+        if (dst) {
+            if (o + el > cap)
+                return -1;
+            for (k = 0; k < el; k++)
+                dst[o + k] = eb[k];
+        }
+        o += el;
+    }
+    return o;
+}
+
+/* key 节点 kn 解码后是否等于普通字节串 key（流式比较，零分配） */
+static int jt_key_eq(const JtTape *t, int kn, Str key)
+{
+    const char *p = 0;
+    JtNode *nd = 0;
+    int s = 0, e = 0, i = 0, oi = 0, has = 0, el = 0, k = 0;
+    char eb[4] = { 0 };
+
+    if (!jt_ok(t, kn))
+        return 0;
+    if (t->text.s.len > 0 && !t->text.s.data)
+        return 0;
+    nd = &t->nodes[kn];
+    if (nd->kind != JT_STR)
+        return 0;
+    p = t->text.s.data;
+    if (nd->start < 0 || nd->end > t->text.s.len || nd->end - nd->start < 2)
+        return 0;
+    if (p[nd->start] != '"' || p[nd->end - 1] != '"')
+        return 0;
+    s = nd->start + 1;
+    e = nd->end - 1;
+    for (i = s; i < e; i++) {
+        if (p[i] == '\\') {
+            has = 1;
+            break;
+        }
+    }
+    if (!has) {
+        if (e - s != key.s.len)
+            return 0;
+        if (e == s)
+            return 1;
+        if (!key.s.data)
+            return 0;
+        return memcmp(p + s, key.s.data, (size_t)(e - s)) == 0;
+    }
+    i = s;
+    while (i < e) {
+        if (jt_dec_one(p, e, &i, eb, &el) < 0)
+            return 0;
+        if (oi + el > key.s.len)
+            return 0;
+        if (!key.s.data)
+            return 0;
+        for (k = 0; k < el; k++)
+            if ((u8)key.s.data[oi + k] != (u8)eb[k])
+                return 0;
+        oi += el;
+    }
+    return oi == key.s.len;
+}
+
+int jtape_get(const JtTape *t, int obj, Str key)
+{
+    int k = 0, hit = -1, it = 0, v = 0, n = 0;
+
+    if (!jt_ok(t, obj) || t->nodes[obj].kind != JT_OBJ)
+        return -1;
+    if (key.s.len < 0 || (!key.s.data && key.s.len > 0))
+        return -1;
+    n = t->nodes[obj].n;
+    k = t->nodes[obj].first;
+    for (it = 0; it < n && jt_ok(t, k); it++) {
+        v = t->nodes[k].next;
+        if (!jt_ok(t, v))
+            break;
+        if (jt_key_eq(t, k, key))
+            hit = v;
+        k = t->nodes[v].next;
+    }
+    return hit;
+}
+
+Str jtape_raw(const JtTape *t, int node)
+{
+    Str r = { (char[:]){ (char *)0, 0 } };
+    JtNode *nd = 0;
+
+    if (!jt_ok(t, node))
+        return r;
+    if (t->text.s.len > 0 && !t->text.s.data)
+        return r;
+    nd = &t->nodes[node];
+    if (nd->start < 0 || nd->end < nd->start || nd->end > t->text.s.len)
+        return r;
+    r.s = (char[:]){ t->text.s.data + nd->start, nd->end - nd->start };
+    return r;
+}
+
+int jtape_str(const JtTape *t, int node, char *dst, int cap)
+{
+    const char *p = 0;
+    JtNode *nd = 0;
+    int s = 0, e = 0, need = 0, got = 0;
+
+    if (!jt_ok(t, node) || !dst || cap <= 0)
+        return -1;
+    if (t->text.s.len > 0 && !t->text.s.data)
+        return -1;
+    nd = &t->nodes[node];
+    if (nd->kind != JT_STR)
+        return -1;
+    p = t->text.s.data;
+    if (!p || nd->start < 0 || nd->end > t->text.s.len
+        || nd->end - nd->start < 2)
+        return -1;
+    if (p[nd->start] != '"' || p[nd->end - 1] != '"')
+        return -1;
+    s = nd->start + 1;
+    e = nd->end - 1;
+    need = jt_decode(p, s, e, (char *)0, 0);
+    if (need < 0 || need + 1 > cap)
+        return -1;
+    got = jt_decode(p, s, e, dst, cap - 1);
+    if (got != need)
+        return -1;
+    dst[got] = 0;
+    return got;
+}
+
+int jtape_i64(const JtTape *t, int node, i64 *out)
+{
+    const char *p = 0;
+    JtNode *nd = 0;
+    int i = 0, end = 0, neg = 0, digits = 0;
+    u64 acc = 0ull, lim = 0ull, d = 0ull;
+
+    if (!jt_ok(t, node) || !out)
+        return 0;
+    nd = &t->nodes[node];
+    if (nd->kind != JT_NUM)
+        return 0;
+    p = t->text.s.data;
+    if (!p || nd->start < 0 || nd->end > t->text.s.len
+        || nd->end <= nd->start)
+        return 0;
+    i = nd->start;
+    end = nd->end;
+    if (p[i] == '-') {
+        neg = 1;
+        i++;
+    }
+    lim = neg ? 9223372036854775808ull : 9223372036854775807ull;
+    for (; i < end; i++) {
+        int c = (u8)p[i];
+
+        if (c < '0' || c > '9')
+            return 0;
+        d = (u64)(c - '0');
+        if (acc > (lim - d) / 10ull)
+            return 0;
+        acc = acc * 10ull + d;
+        digits++;
+    }
+    if (digits == 0)
+        return 0;
+    *out = neg ? (i64)(0ull - acc) : (i64)acc;
+    return 1;
+}
+
+/* ---- 测试 ---- */
+
+test "jtape 基础：kind/span/count/child/member_key/raw 与节点布局" {
+    u8 buf[4096] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    Str text = { S("{\"a\":1,\"b\":[true,false,null],\"c\":{\"d\":\"x\"}}") };
+    JtTape t = { 0 };
+    int root = 0, b = 0, c = 0, d = 0, x = 0;
+    int k0 = 0, k1 = 0, v0 = 0, v1 = 0;
+
+    if (jtape_parse(pa, text, &t) != JT_OK)
+        return err(1, "基本对象应当解析成功");
+    if (t.n != 12 || t.root != 0)
+        return err(2, "节点数或根下标不对");
+    if (t.text.s.data != text.s.data || t.text.s.len != text.s.len)
+        return err(3, "tape 应持有原文视图");
+    root = t.root;
+    if (t.nodes[root].kind != JT_OBJ || t.nodes[root].n != 3)
+        return err(4, "根应当是 3 成员对象");
+    if (jtape_count(&t, root) != 3 || jtape_count(&t, -1) != 0
+        || jtape_count(&t, 999) != 0)
+        return err(5, "count 对象或越界不对");
+    k0 = jtape_member_key(&t, root, 0);
+    v0 = jtape_child(&t, root, 0);
+    k1 = jtape_member_key(&t, root, 1);
+    v1 = jtape_child(&t, root, 1);
+    if (k0 != 1 || v0 != 2 || k1 != 3 || v1 != 4)
+        return err(6, "对象成员节点不连续或下标不对");
+    if (t.nodes[k0].kind != JT_STR || t.nodes[k0].key != -1
+        || t.nodes[k0].next != v0)
+        return err(7, "key 节点字段不对");
+    if (t.nodes[v0].key != k0 || t.nodes[v0].next != k1)
+        return err(8, "value 节点 key/next 不对");
+    if (t.nodes[root].first != k0
+        || t.nodes[jtape_child(&t, root, 2)].next != -1)
+        return err(9, "对象 first/尾 next 不对");
+    if (t.nodes[v0].kind != JT_NUM || t.nodes[v0].first != -1
+        || t.nodes[v0].n != 0)
+        return err(10, "数字节点字段不对");
+    {
+        Str kraw = jtape_raw(&t, k0);
+        Str vraw = jtape_raw(&t, v0);
+
+        if (kraw.s.len != 3 || memcmp(kraw.s.data, "\"a\"", 3) != 0)
+            return err(11, "key 原文 span 不对");
+        if (vraw.s.len != 1 || vraw.s.data[0] != '1')
+            return err(12, "值原文 span 不对");
+    }
+    b = v1;
+    if (t.nodes[b].kind != JT_ARR || jtape_count(&t, b) != 3
+        || jtape_child(&t, b, 3) != -1 || jtape_child(&t, b, -1) != -1)
+        return err(13, "数组 b 不对");
+    if (t.nodes[jtape_child(&t, b, 0)].kind != JT_BOOL
+        || jtape_raw(&t, jtape_child(&t, b, 0)).s.len != 4
+        || jtape_raw(&t, jtape_child(&t, b, 1)).s.len != 5
+        || t.nodes[jtape_child(&t, b, 2)].kind != JT_NULL)
+        return err(14, "数组元素 true/false/null 不对");
+    if (jtape_member_key(&t, b, 0) != -1)
+        return err(15, "数组的 member_key 应当 -1");
+    c = jtape_child(&t, root, 2);
+    if (t.nodes[c].kind != JT_OBJ || jtape_count(&t, c) != 1)
+        return err(16, "嵌套对象不对");
+    d = jtape_member_key(&t, c, 0);
+    x = jtape_child(&t, c, 0);
+    if (jtape_raw(&t, d).s.len != 3
+        || memcmp(jtape_raw(&t, d).s.data, "\"d\"", 3) != 0)
+        return err(17, "嵌套 key 不对");
+    if (t.nodes[x].kind != JT_STR || jtape_raw(&t, x).s.len != 3
+        || memcmp(jtape_raw(&t, x).s.data, "\"x\"", 3) != 0)
+        return err(18, "嵌套字符串 span 不对");
+    {
+        char sb[8] = { 0 };
+
+        if (jtape_str(&t, x, sb, sizeof sb) != 1 || sb[0] != 'x')
+            return err(19, "嵌套字符串解码不对");
+    }
+    if (jtape_child(&t, v0, 0) != -1
+        || jtape_member_key(&t, root, 3) != -1
+        || jtape_member_key(&t, root, -1) != -1
+        || jtape_child(&t, root, 3) != -1
+        || jtape_raw(&t, 999).s.len != 0
+        || jtape_raw(&t, -1).s.len != 0)
+        return err(20, "越界/标量访问器应返回 -1 或空 span");
+    {
+        Str whole = jtape_raw(&t, root);
+
+        if (whole.s.len != text.s.len || whole.s.data != text.s.data)
+            return err(21, "根 span 应为整段原文");
+    }
+    if (t.nodes[root].start != 0 || t.nodes[root].end != text.s.len)
+        return err(22, "根 span 起止不对");
+}
+
+test "jtape get：重复键取最后一个、转义键解码比较、缺失与嵌套" {
+    u8 buf[4096] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    Str text = { S("{\"a\":1,\"b\":2,\"a\":3,\"\\u0061\":4,\"k\\n\":5,") };
+    Str text2 = { S("\"empty\":\"\",\"a\\\"b\":6,\"nest\":{\"x\":true}}") };
+    char all[512] = { 0 };
+    JtTape t = { 0 };
+    int all_len = text.s.len + text2.s.len;
+    int root = 0, v = 0, nest = 0;
+    char nb[16] = { 0 };
+
+    memcpy(all, text.s.data, (size_t)text.s.len);
+    memcpy(all + text.s.len, text2.s.data, (size_t)text2.s.len);
+    if (jtape_parse(pa, (Str){ (char[:]){ all, all_len } }, &t) != JT_OK)
+        return err(30, "get 测试文档应当解析成功");
+    root = t.root;
+    if (jtape_count(&t, root) != 8)
+        return err(31, "重复键应全部保留（8 个成员）");
+    v = jtape_get(&t, root, (Str){ S("a") });
+    if (v < 0 || jtape_raw(&t, v).s.len != 1
+        || jtape_raw(&t, v).s.data[0] != '4')
+        return err(32, "重复键应取最后一个（\\u0061 的值 4）");
+    v = jtape_get(&t, root, (Str){ S("b") });
+    if (v < 0 || jtape_raw(&t, v).s.data[0] != '2')
+        return err(33, "普通键 b 查询不对");
+    v = jtape_get(&t, root, (Str){ S("k\n") });
+    if (v < 0 || jtape_raw(&t, v).s.data[0] != '5')
+        return err(34, "含 \\n 转义的键应能匹配解码后的换行");
+    v = jtape_get(&t, root, (Str){ S("empty") });
+    if (v < 0 || t.nodes[v].kind != JT_STR)
+        return err(35, "空字符串值查询不对");
+    if (jtape_str(&t, v, nb, sizeof nb) != 0 || nb[0] != 0)
+        return err(36, "空字符串解码应为 0 字节且写 NUL");
+    v = jtape_get(&t, root, (Str){ S("a\"b") });
+    if (v < 0 || jtape_raw(&t, v).s.data[0] != '6')
+        return err(37, "含 \\\" 转义的键应能匹配 a\"b");
+    nest = jtape_get(&t, root, (Str){ S("nest") });
+    if (nest < 0 || t.nodes[nest].kind != JT_OBJ)
+        return err(38, "嵌套对象键查询不对");
+    v = jtape_get(&t, nest, (Str){ S("x") });
+    if (v < 0 || t.nodes[v].kind != JT_BOOL)
+        return err(39, "嵌套对象内 get 不对");
+    if (jtape_get(&t, root, (Str){ S("missing") }) != -1
+        || jtape_get(&t, root, (Str){ S("") }) != -1
+        || jtape_get(&t, root, (Str){ S("A") }) != -1)
+        return err(40, "缺失键或大小写不匹配应返回 -1");
+    if (jtape_get(&t, -1, (Str){ S("a") }) != -1
+        || jtape_get(&t, 999, (Str){ S("a") }) != -1
+        || jtape_get(&t, jtape_child(&t, root, 0), (Str){ S("a") }) != -1)
+        return err(41, "非对象/越界 get 应返回 -1");
+    if (jtape_get(&t, root, (Str){ (char[:]){ (char *)0, 0 } }) != -1)
+        return err(42, "空 key 未命中应返回 -1");
+    {
+        /* 代理对转义的键："\ud83d\ude80" 解码为 F0 9F 9A 80 */
+        Str emoji_key = { S("{\"\\ud83d\\ude80\":7}") };
+        JtTape t2 = { 0 };
+        char ek[4] = { (char)0xf0, (char)0x9f, (char)0x9a, (char)0x80 };
+        Str q = { (char[:]){ ek, 4 } };
+
+        if (jtape_parse(pa, emoji_key, &t2) != JT_OK)
+            return err(43, "代理对键文档解析失败");
+        v = jtape_get(&t2, t2.root, q);
+        if (v < 0 || jtape_raw(&t2, v).s.data[0] != '7')
+            return err(44, "代理对键解码比较不对");
+        if (jtape_get(&t2, t2.root, (Str){ S("") }) != -1)
+            return err(45, "无关 key 不应误命中");
+    }
+}
+
+test "jtape str：转义、\\u、代理对、容量不足不写半截" {
+    u8 buf[4096] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    Str text = { S("[\"a\\nb\\t\\\"c\\\\\\/\\b\\f\\r\",\"\\u4e2d\\u6587\",") };
+    Str text2 = { S("\"\\ud83d\\ude80\",\"\",\"p\\u0000q\"]") };
+    char all[256] = { 0 };
+    char out[64] = { 0 };
+    char want[16] = { 'a', 10, 'b', 9, '"', 'c', '\\', '/', 8, 12, 13 };
+    char zh[6] = { (char)0xe4, (char)0xb8, (char)0xad,
+                   (char)0xe6, (char)0x96, (char)0x87 };
+    char emoji[4] = { (char)0xf0, (char)0x9f, (char)0x9a, (char)0x80 };
+    int all_len = text.s.len + text2.s.len;
+    JtTape t = { 0 };
+    int arr = 0, n = 0, i = 0;
+
+    memcpy(all, text.s.data, (size_t)text.s.len);
+    memcpy(all + text.s.len, text2.s.data, (size_t)text2.s.len);
+    if (jtape_parse(pa, (Str){ (char[:]){ all, all_len } }, &t) != JT_OK)
+        return err(50, "str 测试文档应解析成功");
+    arr = t.root;
+    if (jtape_count(&t, arr) != 5)
+        return err(51, "应当是 5 个字符串");
+    n = jtape_str(&t, jtape_child(&t, arr, 0), out, sizeof out);
+    if (n != 11 || memcmp(out, want, 11) != 0 || out[11] != 0)
+        return err(52, "短转义解码不对");
+    n = jtape_str(&t, jtape_child(&t, arr, 1), out, sizeof out);
+    if (n != 6 || memcmp(out, zh, 6) != 0)
+        return err(53, "\\u4e2d\\u6587 解码不对");
+    n = jtape_str(&t, jtape_child(&t, arr, 2), out, sizeof out);
+    if (n != 4 || memcmp(out, emoji, 4) != 0)
+        return err(54, "代理对没有合并成 F0 9F 9A 80");
+    n = jtape_str(&t, jtape_child(&t, arr, 3), out, sizeof out);
+    if (n != 0 || out[0] != 0)
+        return err(55, "空字符串解码不对");
+    n = jtape_str(&t, jtape_child(&t, arr, 4), out, sizeof out);
+    if (n != 3 || out[0] != 'p' || out[1] != 0 || out[2] != 'q'
+        || out[3] != 0)
+        return err(56, "\\u0000 应解成内嵌 NUL 且长度计入");
+    /* 容量不足：不写半截、返回 -1 */
+    for (i = 0; i < 32; i++)
+        out[i] = (char)0x55;
+    if (jtape_str(&t, jtape_child(&t, arr, 0), out, 11) != -1)
+        return err(57, "cap=need（没给 NUL 留位）应当 -1");
+    for (i = 0; i < 32; i++)
+        if (out[i] != (char)0x55)
+            return err(58, "容量不足时应一个字节都不写");
+    if (jtape_str(&t, jtape_child(&t, arr, 0), out, 12) != 11
+        || memcmp(out, want, 11) != 0)
+        return err(59, "cap=need+1 应当成功");
+    if (jtape_str(&t, jtape_child(&t, arr, 0), out, 0) != -1
+        || jtape_str(&t, jtape_child(&t, arr, 0), (char *)0, 64) != -1)
+        return err(60, "cap<=0 或 dst 为空应当 -1");
+    if (jtape_str(&t, arr, out, sizeof out) != -1
+        || jtape_str(&t, -1, out, sizeof out) != -1
+        || jtape_str(&t, 999, out, sizeof out) != -1)
+        return err(61, "非字符串/越界节点应当 -1");
+    {
+        JtTape t2 = { 0 };
+        Str obj = { S("{\"k\":\"v\"}") };
+        int k = 0;
+
+        if (jtape_parse(pa, obj, &t2) != JT_OK)
+            return err(62, "key 解码测试文档解析失败");
+        k = jtape_member_key(&t2, t2.root, 0);
+        if (jtape_str(&t2, k, out, sizeof out) != 1 || out[0] != 'k')
+            return err(63, "对 key 节点 jtape_str 也应能解码");
+    }
+}
+
+test "jtape i64：严格十进制与 I64 两端、越界不回绕" {
+    u8 buf[4096] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    Str text = { S("[0,-0,42,-42,9223372036854775807,-9223372036854775808,") };
+    Str text2 = { S("9223372036854775808,-9223372036854775809,18446744073709551617,") };
+    Str text3 = { S("1.0,1e3,1.5,\"12\",true,null]") };
+    char all[256] = { 0 };
+    int all_len = text.s.len + text2.s.len + text3.s.len;
+    JtTape t = { 0 };
+    int arr = 0, i = 0;
+    i64 out = 0;
+
+    memcpy(all, text.s.data, (size_t)text.s.len);
+    memcpy(all + text.s.len, text2.s.data, (size_t)text2.s.len);
+    memcpy(all + text.s.len + text2.s.len, text3.s.data,
+           (size_t)text3.s.len);
+    if (jtape_parse(pa, (Str){ (char[:]){ all, all_len } }, &t) != JT_OK)
+        return err(70, "i64 测试文档应解析成功");
+    arr = t.root;
+    if (jtape_count(&t, arr) != 15)
+        return err(71, "数组元素个数不对");
+    out = 777;
+    if (jtape_i64(&t, jtape_child(&t, arr, 0), &out) != 1 || out != 0)
+        return err(72, "0 解析不对");
+    out = 777;
+    if (jtape_i64(&t, jtape_child(&t, arr, 1), &out) != 1 || out != 0)
+        return err(73, "-0 应当为 0");
+    out = 0;
+    if (jtape_i64(&t, jtape_child(&t, arr, 2), &out) != 1 || out != 42)
+        return err(74, "42 解析不对");
+    if (jtape_i64(&t, jtape_child(&t, arr, 3), &out) != 1 || out != -42)
+        return err(75, "-42 解析不对");
+    if (jtape_i64(&t, jtape_child(&t, arr, 4), &out) != 1
+        || out != 9223372036854775807ll)
+        return err(76, "I64_MAX 解析不对");
+    if (jtape_i64(&t, jtape_child(&t, arr, 5), &out) != 1
+        || out != (-9223372036854775807ll - 1ll))
+        return err(77, "I64_MIN 解析不对");
+    for (i = 6; i < 15; i++) {
+        out = 777;
+        if (jtape_i64(&t, jtape_child(&t, arr, i), &out) != 0)
+            return err(78 + i, "越界/小数/指数/非数字应当返回 0");
+        if (out != 777)
+            return err(95, "失败时不应写脏 *out");
+    }
+    out = 777;
+    if (jtape_i64(&t, jtape_child(&t, arr, 0), (i64 *)0) != 0)
+        return err(96, "out 为空应当返回 0");
+    if (jtape_i64(&t, -1, &out) != 0 || jtape_i64(&t, 999, &out) != 0
+        || jtape_i64(&t, arr, &out) != 0)
+        return err(97, "越界/非数字节点应当返回 0");
+    if (out != 777)
+        return err(98, "失败时 *out 仍不应被改写");
+}
+
+test "jtape 语法错误：数字/字符串/结构/尾随垃圾都是 PARSE" {
+    u8 buf[8192] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    char *bad[38] = {
+        (char *)"01", (char *)"-01", (char *)"+1", (char *)".5",
+        (char *)"1.", (char *)"1e", (char *)"1e+", (char *)"-",
+        (char *)"NaN", (char *)"TRUE", (char *)"truex", (char *)"nullx",
+        (char *)"tru", (char *)"fals", (char *)"[1,]", (char *)"[,1]",
+        (char *)"[1 2]", (char *)"{\"a\":1,}", (char *)"{\"a\" 1}",
+        (char *)"{a:1}", (char *)"{\"a\":1 \"b\":2}", (char *)"{\"a\":01}",
+        (char *)"1 2", (char *)"{} {}", (char *)"\"unterminated",
+        (char *)"\"a\\", (char *)"\"\\q\"", (char *)"\"\\u12\"",
+        (char *)"\"\\u123g\"", (char *)"\"\\ud83d\"", (char *)"\"\\udc00\"",
+        (char *)"\"\\ud83d\\u0041\"", (char *)"[1,2", (char *)"{\"a\":1",
+        (char *)"{\"a\":", (char *)"nul", (char *)"[1]extra",
+        (char *)"{\"a\":\"\\q\"}"
+    };
+    char ctl[4] = { '"', 'a', 1, '"' };
+    char nlstr[5] = { '"', 'a', '\n', 'b', '"' };
+    int i = 0;
+
+    for (i = 0; i < 38; i++) {
+        JtTape t = { 0 };
+        int rc = 0;
+
+        pa->reset();
+        rc = jtape_parse(pa, str(bad[i]), &t);
+        if (rc != JT_ERR_PARSE)
+            return err(100 + i, "坏语法没有返回 PARSE");
+        if (t.nodes != 0 || t.n != 0 || t.root != -1)
+            return err(140 + i, "失败时 tape 应复位");
+    }
+    {
+        JtTape t = { 0 };
+
+        pa->reset();
+        if (jtape_parse(pa, (Str){ (char[:]){ ctl, 3 } }, &t) != JT_ERR_PARSE)
+            return err(180, "未转义控制字符 0x01 应当 PARSE");
+        pa->reset();
+        if (jtape_parse(pa, (Str){ (char[:]){ nlstr, 5 } }, &t)
+            != JT_ERR_PARSE)
+            return err(181, "字符串内未转义换行应当 PARSE");
+    }
+}
+
+test "jtape INVAL/RANGE/NOMEM 与 BOM/空白边界" {
+    u8 buf[32768] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    char bom_only[4] = { (char)0xef, (char)0xbb, (char)0xbf, 0 };
+    char bom_ws[8] = { (char)0xef, (char)0xbb, (char)0xbf, ' ', '\t', 0 };
+    char bom2[10] = { (char)0xef, (char)0xbb, (char)0xbf,
+                      (char)0xef, (char)0xbb, (char)0xbf, '{', '}', 0 };
+    char b64[160] = { 0 };
+    char b65[200] = { 0 };
+    char bmix[200] = { 0 };
+    char bmix_ok[200] = { 0 };
+    JtTape t = { 0 };
+    int i = 0, node = 0;
+
+    /* INVAL：空 / 仅空白 / 仅 BOM / 坏参数 */
+    if (jtape_parse(pa, (Str){ (char[:]){ (char *)0, 0 } }, &t)
+        != JT_ERR_INVAL)
+        return err(190, "空输入应当 INVAL");
+    if (jtape_parse(pa, (Str){ (char[:]){ (char *)"", 0 } }, &t)
+        != JT_ERR_INVAL)
+        return err(191, "长度 0 输入应当 INVAL");
+    if (jtape_parse(pa, (Str){ S("  \t\r\n") }, &t) != JT_ERR_INVAL)
+        return err(192, "仅空白应当 INVAL");
+    if (jtape_parse(pa, (Str){ (char[:]){ bom_only, 3 } }, &t)
+        != JT_ERR_INVAL)
+        return err(193, "仅 BOM 应当 INVAL");
+    if (jtape_parse(pa, (Str){ (char[:]){ bom_ws, 5 } }, &t)
+        != JT_ERR_INVAL)
+        return err(194, "BOM+空白应当 INVAL");
+    if (jtape_parse((Arena *)0, (Str){ S("{}") }, &t) != JT_ERR_INVAL)
+        return err(195, "arena 为空应当 INVAL");
+    if (jtape_parse(pa, (Str){ S("{}") }, (JtTape *)0) != JT_ERR_INVAL)
+        return err(196, "out 为空应当 INVAL");
+    if (jtape_parse(pa, (Str){ (char[:]){ (char *)0, 3 } }, &t)
+        != JT_ERR_INVAL)
+        return err(197, "有长度没指针应当 INVAL");
+    if (jtape_parse(pa, (Str){ (char[:]){ (char *)"{}", -1 } }, &t)
+        != JT_ERR_INVAL)
+        return err(198, "负长度应当 INVAL");
+    if (jtape_parse(pa, (Str){ (char[:]){ bom2, 8 } }, &t)
+        != JT_ERR_PARSE)
+        return err(199, "两个 BOM 应当 PARSE");
+
+    /* 64 层可以；65 层 RANGE；64 层后再挂一个对象也 RANGE */
+    for (i = 0; i < 64; i++)
+        b64[i] = '[';
+    for (i = 0; i < 64; i++)
+        b64[64 + i] = ']';
+    if (jtape_parse(pa, (Str){ (char[:]){ b64, 128 } }, &t) != JT_OK)
+        return err(200, "64 层数组应当成功");
+    node = t.root;
+    for (i = 0; i < 63; i++) {
+        if (t.nodes[node].kind != JT_ARR || jtape_count(&t, node) != 1)
+            return err(201, "64 层结构不对");
+        node = jtape_child(&t, node, 0);
+        if (node < 0)
+            return err(202, "64 层 child 失败");
+    }
+    if (t.nodes[node].kind != JT_ARR || jtape_count(&t, node) != 0)
+        return err(203, "最内层应当是空数组");
+    for (i = 0; i < 65; i++)
+        b65[i] = '[';
+    for (i = 0; i < 65; i++)
+        b65[65 + i] = ']';
+    if (jtape_parse(pa, (Str){ (char[:]){ b65, 130 } }, &t)
+        != JT_ERR_RANGE)
+        return err(204, "65 层数组应当 RANGE");
+    for (i = 0; i < 64; i++)
+        bmix[i] = '[';
+    bmix[64] = '{';
+    bmix[65] = '}';
+    for (i = 0; i < 64; i++)
+        bmix[66 + i] = ']';
+    if (jtape_parse(pa, (Str){ (char[:]){ bmix, 130 } }, &t)
+        != JT_ERR_RANGE)
+        return err(205, "第 65 层是对象也应 RANGE");
+    for (i = 0; i < 63; i++)
+        bmix_ok[i] = '[';
+    bmix_ok[63] = '{';
+    bmix_ok[64] = '}';
+    for (i = 0; i < 63; i++)
+        bmix_ok[65 + i] = ']';
+    if (jtape_parse(pa, (Str){ (char[:]){ bmix_ok, 128 } }, &t) != JT_OK)
+        return err(206, "第 64 层是对象应当成功");
+
+    /* NOMEM：8 字节放不下 1 个节点；arena 未被移动 */
+    {
+        u8 tiny[8] = { 0 };
+        Arena ta = arena_make(tiny, sizeof tiny);
+        Arena *tpa = &ta;
+
+        if (jtape_parse(tpa, (Str){ S("{}") }, &t) != JT_ERR_NOMEM)
+            return err(207, "arena 太小应当 NOMEM");
+        if (tpa->used() != 0)
+            return err(208, "NOMEM 不应移动 arena 游标");
+        if (t.root != -1 || t.nodes != 0 || t.n != 0)
+            return err(209, "NOMEM 时 tape 应复位");
+    }
+    {
+        u8 small[1024] = { 0 };
+        Arena sa = arena_make(small, sizeof small);
+        Arena *spa = &sa;
+
+        if (jtape_parse(spa, (Str){ (char[:]){ b64, 128 } }, &t)
+            != JT_ERR_NOMEM)
+            return err(210, "64 层 65 节点放不进 1024 字节应当 NOMEM");
+    }
+
+    /* 顶层标量、BOM、四种空白 */
+    {
+        Str docs[6] = {
+            { S("42") }, { S("-0") }, { S("\"x\"") },
+            { S("true") }, { S("false") }, { S("null") },
+        };
+        int kinds[6] = { JT_NUM, JT_NUM, JT_STR, JT_BOOL, JT_BOOL, JT_NULL };
+        char b1[6] = { (char)0xef, (char)0xbb, (char)0xbf, '{', '}', 0 };
+        char b2[6] = { (char)0xef, (char)0xbb, (char)0xbf, '[', ']', 0 };
+        char ws1[16] = { ' ', '\t', '\r', '\n', '{', ' ', '"', 'a', '"',
+                         ' ', ':', ' ', '1', ' ', '}', 0 };
+
+        for (i = 0; i < 6; i++) {
+            pa->reset();
+            if (jtape_parse(pa, docs[i], &t) != JT_OK)
+                return err(211 + i, "顶层标量应当解析成功");
+            if (t.nodes[t.root].kind != kinds[i] || t.root != 0
+                || t.nodes[t.root].key != -1
+                || t.nodes[t.root].next != -1)
+                return err(217 + i, "顶层标量 kind/字段不对");
+        }
+        pa->reset();
+        if (jtape_parse(pa, (Str){ (char[:]){ b1, 5 } }, &t) != JT_OK
+            || t.nodes[t.root].kind != JT_OBJ || t.nodes[t.root].n != 0
+            || t.nodes[t.root].first != -1
+            || jtape_child(&t, t.root, 0) != -1)
+            return err(223, "BOM+空对象解析不对");
+        if (t.nodes[t.root].start != 3 || t.nodes[t.root].end != 5)
+            return err(224, "BOM 不应计入根 span");
+        if (jtape_parse(pa, (Str){ (char[:]){ b2, 5 } }, &t) != JT_OK
+            || t.nodes[t.root].kind != JT_ARR
+            || jtape_count(&t, t.root) != 0)
+            return err(225, "BOM+空数组解析不对");
+        if (jtape_parse(pa, (Str){ (char[:]){ ws1, 15 } }, &t) != JT_OK)
+            return err(226, "四种空白混排应当接受");
+        if (t.nodes[t.root].start != 4 || t.nodes[t.root].end != 15)
+            return err(227, "根 span 不应包含外部空白");
+        pa->reset();
+        if (jtape_parse(pa, (Str){ S(" \"x\" ") }, &t) != JT_OK)
+            return err(228, "带空白的顶层字符串解析失败");
+        if (t.nodes[t.root].start != 1 || t.nodes[t.root].end != 4)
+            return err(229, "顶层字符串 span 应只含引号字面量");
+        {
+            char sb[4] = { 0 };
+
+            if (jtape_str(&t, t.root, sb, sizeof sb) != 1 || sb[0] != 'x')
+                return err(230, "顶层字符串解码不对");
+        }
+        pa->reset();
+        if (jtape_parse(pa, (Str){ S("\f{}") }, &t) != JT_ERR_PARSE)
+            return err(231, "\\f 不是 JSON 空白");
+        pa->reset();
+        if (jtape_parse(pa, (Str){ S("{} \v") }, &t) != JT_ERR_PARSE)
+            return err(232, "\\v 不是 JSON 空白");
+    }
+}
+
+test "jtape 单遍快路径与两遍回退结果逐字段一致" {
+    u8 big[4096] = { 0 };
+    u8 tight[400] = { 0 };
+    u8 mid[2000] = { 0 };
+    Arena ba = arena_make(big, sizeof big);
+    Arena ta = arena_make(tight, sizeof tight);
+    Arena ma = arena_make(mid, sizeof mid);
+    Arena *bpa = &ba;
+    Arena *tpa = &ta;
+    Arena *mpa = &ma;
+    Str doc = { S("{\"a\":[1,2,3],\"b\":{\"c\":\"x\\u4e2d\"},") };
+    Str doc2 = { S("\"d\":null}") };
+    char all[128] = { 0 };
+    char nb[128] = { 0 };
+    JtTape t1 = { 0 }, t2 = { 0 }, t3 = { 0 };
+    int i = 0, node = 0;
+
+    memcpy(all, doc.s.data, (size_t)doc.s.len);
+    memcpy(all + doc.s.len, doc2.s.data, (size_t)doc2.s.len);
+    {
+        Str d = { (char[:]){ all, doc.s.len + doc2.s.len } };
+
+        if (jtape_parse(bpa, d, &t1) != JT_OK || t1.n != 12)
+            return err(240, "大 arena 单遍解析失败");
+        if (jtape_parse(tpa, d, &t2) != JT_OK || t2.n != 12)
+            return err(241, "紧 arena 两遍回退解析失败");
+        if (tpa->used() <= 0 || tpa->used() > (int)sizeof tight)
+            return err(242, "回退分配的 arena 用量不对");
+        for (i = 0; i < t1.n; i++) {
+            if (t1.nodes[i].kind != t2.nodes[i].kind
+                || t1.nodes[i].start != t2.nodes[i].start
+                || t1.nodes[i].end != t2.nodes[i].end
+                || t1.nodes[i].first != t2.nodes[i].first
+                || t1.nodes[i].next != t2.nodes[i].next
+                || t1.nodes[i].n != t2.nodes[i].n
+                || t1.nodes[i].key != t2.nodes[i].key)
+                return err(243, "单遍与回退两遍的节点字段不一致");
+        }
+    }
+    for (i = 0; i < 64; i++)
+        nb[i] = '[';
+    for (i = 0; i < 64; i++)
+        nb[64 + i] = ']';
+    if (jtape_parse(mpa, (Str){ (char[:]){ nb, 128 } }, &t3) != JT_OK)
+        return err(244, "紧 arena 的 64 层嵌套回退解析失败");
+    if (t3.n != 64)
+        return err(245, "64 层嵌套节点数不对");
+    node = t3.root;
+    for (i = 0; i < 63; i++) {
+        node = jtape_child(&t3, node, 0);
+        if (node < 0)
+            return err(246, "64 层嵌套回退结构不对");
+    }
+    if (jtape_count(&t3, node) != 0)
+        return err(247, "64 层嵌套最内层应为空数组");
+}

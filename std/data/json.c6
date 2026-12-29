@@ -34,6 +34,11 @@
  *   代理报 PARSE。
  * - **重复键全部保留**（`n` 就是成员个数，`keys` / `kids` 一一对应），
  *   `get` 返回**最后**一个——后写的覆盖先写的，和大多数实现一致。
+ * - **大对象键索引**：合并对象收尾时若成员数 >= `JSON_IX_MIN`(32) 且 arena
+ *   放得下，在 arena 里建开放寻址哈希表（`Json.ix`，槽存 下标+1；重复键
+ *   覆盖为更晚下标）。`get` 校验 keys/n/cap 匹配后按 FNV-1a 哈希 O(1)
+ *   查找（仍逐字节确认）；无索引、手工节点或校验不匹配回退倒序线性扫。
+ *   索引分配失败不让解析失败（`ix=0`）；超 `JSON_IX_MAX_N` 跳过建索引。
  * - **嵌套深度上限 64 层**，超过报 RANGE，递归不会爆栈。
  * - **解析是单遍的**：容器边解析边写入 arena 尾部临时槽（≤16 项小槽、超出按
  *   64 项块链接），收尾一次分配最终 kids/keys 并拷贝，临时区随后归还；顶层
@@ -94,6 +99,20 @@ enum JsonKind {
     JOBJ  = 5,
 };
 
+/* 大对象键索引：成员数 >= JSON_IX_MIN 且 arena 放得下时，解析收尾建一张
+   开放寻址哈希表（slots 存 成员下标+1，0 为空；负载 <= 1/2）。
+   get 校验索引与对象仍然匹配后 O(1) 查找；无索引/不匹配回退倒序线性扫。
+   上限保护是为了让 cap*4 + sizeof(JsonIx) 不溢出 arena alloc 的 int 长度。 */
+#define JSON_IX_MIN 32
+#define JSON_IX_MAX_N 67108864
+
+struct JsonIx {
+    u32 cap;        /* 槽数：2 的幂，>= 2*n */
+    u32 n;          /* 建表时的成员个数（get 校验用） */
+    Str *keys;      /* 建表时的 keys 指针（get 校验用） */
+    u32 *slots;     /* cap 个槽：0 = 空，否则为成员下标 + 1 */
+};
+
 struct Json {
     JsonKind kind;  /* 是哪种值 */
     int b;          /* JBOOL: 0 / 1 */
@@ -103,6 +122,7 @@ struct Json {
     int n;          /* JARR / JOBJ: 子值 / 键值对个数 */
     Json *kids;     /* JARR / JOBJ: 子值数组（arena），JARR 时 keys 为 0 */
     Str *keys;      /* JOBJ: 键数组（arena），与 kids 一一对应 */
+    JsonIx *ix;     /* JOBJ: 可选键索引（arena）；0 = 无索引，get 回退线性 */
 };
 
 /* ---- 解析 ---- */
@@ -1359,6 +1379,120 @@ static int jp_lit(Jp *ps, char *lit, int n, JsonKind kind, Json *out)
     return 0;
 }
 
+/* ---- 大对象键索引 ---- */
+
+/* 两段已知长度的键字节比较（切片不保证 NUL 结尾，不能 strcmp） */
+static int jp_key_eq(Str *a, Str *b)
+{
+    if (a->s.len != b->s.len)
+        return 0;
+    if (a->s.len == 0)
+        return 1;
+    return memcmp(a->s.data, b->s.data, (size_t)a->s.len) == 0;
+}
+
+/* 索引里存的键（Str）与 C 字符串 key 的前 klen 字节比较 */
+static int jp_key_eq_c(Str *a, char *key, int klen)
+{
+    if (a->s.len != klen)
+        return 0;
+    if (klen == 0)
+        return 1;
+    return memcmp(a->s.data, key, (size_t)klen) == 0;
+}
+
+/* 给 out 建索引：JsonIx 与 slots 一次分配（失败时不改 arena，ix 留 0）。
+   按 i=0..n-1 插入，重复键覆盖槽里更早的下标 -> get 取最后一个。 */
+static void jp_ix_build(Jp *ps, Json *out)
+{
+    u32 n = 0, need = 0, cap = 1u, i = 0;
+    char *blk = 0;
+    JsonIx *ix = 0;
+    u32 *slots = 0;
+
+    out->ix = 0;
+    if (!out->keys || out->n < JSON_IX_MIN || out->n > JSON_IX_MAX_N)
+        return;
+    n = (u32)out->n;
+    need = n * 2u;
+    while (cap < need)
+        cap <<= 1;
+    blk = (char *)ps->a->alloc((int)sizeof(JsonIx) + (int)(cap * 4u), 8);
+    if (!blk)
+        return;
+    ix = (JsonIx *)blk;
+    slots = (u32 *)(blk + (int)sizeof(JsonIx));
+    memset(slots, 0, (size_t)cap * sizeof(u32));
+    for (i = 0; i < n; i++) {
+        Str *k = &out->keys[i];
+        u32 mask = cap - 1u;
+        u32 p = k->hash() & mask;
+
+        for (;;) {
+            u32 s = slots[p];
+
+            if (s == 0u) {
+                slots[p] = i + 1u;
+                break;
+            }
+            if (jp_key_eq(&out->keys[(int)(s - 1u)], k)) {
+                slots[p] = i + 1u;
+                break;
+            }
+            p = (p + 1u) & mask;
+        }
+    }
+    ix->cap = cap;
+    ix->n = n;
+    ix->keys = out->keys;
+    ix->slots = slots;
+    out->ix = ix;
+}
+
+/* 索引是否仍然对应当前对象（keys 指针、成员数、cap 形状全部对得上才信） */
+static int jp_ix_ok(Json *o)
+{
+    JsonIx *ix = o->ix;
+
+    if (!ix || !ix->slots || o->n < 0)
+        return 0;
+    if (ix->keys != o->keys || ix->n != (u32)o->n)
+        return 0;
+    if (o->n < JSON_IX_MIN || o->n > JSON_IX_MAX_N)
+        return 0;
+    if (ix->cap == 0u || (ix->cap & (ix->cap - 1u)) != 0u)
+        return 0;
+    if (ix->cap < (u32)o->n * 2u)
+        return 0;
+    return 1;
+}
+
+/* 只对 jp_ix_ok 通过的索引调用；未命中用 0 表示（与线性 get 一致）。 */
+static Json *jp_ix_get(Json *o, char *key, int klen)
+{
+    JsonIx *ix = o->ix;
+    Str q = { (char[:]){ key, klen } };
+    u32 mask = ix->cap - 1u;
+    u32 p = (&q)->hash() & mask;
+    u32 step = 0;
+
+    while (step < ix->cap) {
+        u32 s = ix->slots[p];
+
+        if (s == 0u)
+            return 0;
+        if (s <= (u32)o->n) {
+            int idx = (int)(s - 1u);
+
+            if (jp_key_eq_c(&o->keys[idx], key, klen))
+                return &o->kids[idx];
+        }
+        p = (p + 1u) & mask;
+        step++;
+    }
+    return 0;
+}
+
 /* ---- 旧两遍容器解析（失败回退用） ----
    只在快速单遍解析失败后由 json_parse_at 重跑：保持与 Phase 2 逐字节一致的
    错误码 / err_pos / 错误消息 / NOMEM 位置，并让 arena 分配结果也回到旧口径。 */
@@ -1418,7 +1552,7 @@ static int jp_object_slow(Jp *ps, Json *out)
 
         if (cnt > 0x7fffffff / (int)(sizeof(Json) + sizeof(Str)))
             return jp_fail(ps, NOMEM, "arena 放不下对象");
-        /* kids 与 keys 一次分配：两者都 8 对齐、sizeof(Json)=72 是 8 的倍数 */
+        /* kids 与 keys 一次分配：两者都 8 对齐、sizeof(Json) 是 8 的倍数 */
         blk = (char *)ps->a->alloc(kbytes + sbytes, 8);
         if (!blk)
             return jp_fail(ps, NOMEM, "arena 放不下对象");
@@ -1455,6 +1589,7 @@ static int jp_object_slow(Jp *ps, Json *out)
     out->n = cnt;
     out->kids = kids;
     out->keys = keys;
+    jp_ix_build(ps, out);
     return 0;
 }
 
@@ -1691,6 +1826,7 @@ static int jp_object(Jp *ps, Json *out)
         out->n = 0;
         out->kids = 0;
         out->keys = 0;
+        out->ix = 0;
         return 0;
     }
     for (;;) {
@@ -1796,6 +1932,7 @@ static int jp_object(Jp *ps, Json *out)
         out->n = cnt;
         out->kids = kids;
         out->keys = keys;
+        jp_ix_build(ps, out);
     }
     return 0;
 }
@@ -1932,7 +2069,8 @@ Json!error json_parse(Arena *a, Str text)
 /* ---- 访问 ---- */
 
 /* 对象取键：重复键返回**最后**一个；找不到 / 不是对象给 0。
-   key 的长度算一次；逐项先比长度再比字节（与 cmp_cstr 语义一致，含空串）。 */
+   key 的长度算一次；长度先比再比字节（与 cmp_cstr 语义一致，含空串）。
+   索引校验通过时（解析器建的大对象哈希表）O(1) 查找，否则倒序线性扫。 */
 Json *get(Json *self, char *key)
 {
     int i = 0, klen = 0;
@@ -1940,6 +2078,13 @@ Json *get(Json *self, char *key)
     if (!self || !key || self->kind != JOBJ || !self->kids || !self->keys)
         return 0;
     klen = (int)strlen(key);
+    if (jp_ix_ok(self)) {
+        Json *v = jp_ix_get(self, key, klen);
+
+        if (v)
+            return v;
+        return 0;
+    }
     for (i = self->n - 1; i >= 0; i--) {
         Str k = self->keys[i];
 
@@ -3589,6 +3734,13 @@ test "单遍容器解析：空/1/16/17/1000 项、嵌套、错误位置与临时
             }
             expect = ((base_off + kb + 7) & ~7)
                 + cnt * ((int)sizeof(Json) + (int)sizeof(Str));
+            if (cnt >= JSON_IX_MIN) {
+                int cap = 1;
+
+                while (cap < cnt * 2)
+                    cap <<= 1;
+                expect += (int)sizeof(JsonIx) + cap * 4;
+            }
             if (pa->used() != expect)
                 return err(410 + si, "尾部临时区没有归还（对象 used 不对）");
         }
@@ -3719,18 +3871,19 @@ tiny_obj:
             return err(437, "小 arena 对象的 NOMEM/err_pos 不对");
     }
 
-    /* 紧 arena：正好只够旧实现最终数组（72000B）时，临时区放不下应回退并成功 */
+    /* 紧 arena：正好只够最终数组（1000*sizeof(Json)）时，临时区放不下应回退并成功 */
     {
-        u8 tight[72016] = { 0 };
+        u8 tight[80016] = { 0 };
         u8 *tp = &tight[0];
         int off = (int)((usize)tp & 7u);
-        Arena ta = arena_make(tp + (off ? 8 - off : 0), 72000);
+        int exactly = 1000 * (int)sizeof(Json);
+        Arena ta = arena_make(tp + (off ? 8 - off : 0), exactly);
         Arena *tpa = &ta;
         Json d2 = { 0 };
 
         d2 = try tpa->json_parse((Str){ (char[:]){ big_arr, big_n } });
         if (d2.count() != 1000 || d2.at(0)->num != 0.0
-            || d2.at(999)->num != 999.0 || ta.used() != 72000)
+            || d2.at(999)->num != 999.0 || ta.used() != exactly)
             return err(438, "紧 arena 回退旧解析器不对");
     }
 
@@ -3821,4 +3974,266 @@ test "数字快路径：小数/指数与 parse_f64 逐位一致及边界" {
     n = d.at(0)->write(out, sizeof out);
     if (n != 5 || strcmp(out, "1e400") != 0)
         return err(504, "溢出数字写出没有按 raw");
+}
+
+test "大对象键索引：阈值边界、首中尾与缺失" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    char text[32768] = { 0 };
+    int sizes[3] = { JSON_IX_MIN - 1, JSON_IX_MIN, JSON_IX_MIN + 1 };
+    int si = 0, n = 0, cnt = 0, i = 0;
+    Json d = { 0 };
+
+    if (JSON_IX_MIN < 2 || JSON_IX_MIN > 1024)
+        return err(600, "索引阈值宏不合理");
+    for (si = 0; si < 3; si++) {
+        char kbuf[32] = { 0 };
+        int kl = 0;
+
+        cnt = sizes[si];
+        n = jp_test_mk_obj(text, cnt, 0);
+        pa->reset();
+        d = try pa->json_parse((Str){ (char[:]){ text, n } });
+        if (d.kind != JOBJ || d.n != cnt || d.count() != cnt)
+            return err(601 + si, "边界对象成员数不对");
+        if (cnt < JSON_IX_MIN && d.ix != 0)
+            return err(604 + si, "低于阈值不应建索引");
+        if (cnt >= JSON_IX_MIN && d.ix == 0)
+            return err(607 + si, "达到阈值应建索引");
+        if (d.get("k0") == 0 || d.get("k0")->num != 0.0)
+            return err(610 + si, "边界对象首键不对");
+        kbuf[kl++] = 'k';
+        kl += jp_test_put_int(kbuf + kl, cnt / 2);
+        kbuf[kl] = 0;
+        if (d.get(kbuf) == 0 || d.get(kbuf)->num != (f64)(cnt / 2))
+            return err(613 + si, "边界对象中间键不对");
+        kbuf[0] = 'k';
+        kl = 1;
+        kl += jp_test_put_int(kbuf + kl, cnt - 1);
+        kbuf[kl] = 0;
+        if (d.get(kbuf) == 0 || d.get(kbuf)->num != (f64)(cnt - 1))
+            return err(616 + si, "边界对象末键不对");
+        if (d.get("nope") != 0 || d.get("k9999") != 0 || d.get("") != 0
+            || d.get(0) != 0)
+            return err(619 + si, "边界对象缺失键应为 0");
+    }
+
+    cnt = 200;
+    n = jp_test_mk_obj(text, cnt, 0);
+    pa->reset();
+    d = try pa->json_parse((Str){ (char[:]){ text, n } });
+    if (d.kind != JOBJ || d.n != cnt || d.ix == 0)
+        return err(623, "200 键对象应当建索引");
+    if (d.get("k0") == 0 || d.get("k0")->num != 0.0)
+        return err(625, "200 键首键不对");
+    if (d.get("k100") == 0 || d.get("k100")->num != 100.0)
+        return err(626, "200 键中间键不对");
+    if (d.get("k199") == 0 || d.get("k199")->num != 199.0)
+        return err(627, "200 键末键不对");
+    if (d.get("k000") != 0)
+        return err(624, "不同长度的键名不应命中");
+    if (d.get("k200") != 0 || d.get("nope") != 0 || d.get("") != 0)
+        return err(628, "200 键缺失键应为 0");
+    if (d.get_num("k123", -1.0) != 123.0)
+        return err(629, "get_num 走索引结果不对");
+    for (i = 0; i < cnt; i++) {
+        char kbuf[32] = { 0 };
+        int kl = 0;
+        Json *v = 0;
+
+        kbuf[kl++] = 'k';
+        kl += jp_test_put_int(kbuf + kl, i);
+        kbuf[kl] = 0;
+        v = d.get(kbuf);
+        if (!v || v->num != (f64)i)
+            return err(630, "200 键逐个 get 不对");
+    }
+    if (d.key(0).s.len != 2 || d.key(0).s.data[0] != 'k'
+        || d.key(0).s.data[1] != '0')
+        return err(631, "索引不应改变 key(0)");
+    if (d.key(cnt - 1).s.len != 4
+        || memcmp(d.key(cnt - 1).s.data, "k199", 4) != 0)
+        return err(632, "索引不应改变 key(n-1)");
+}
+
+test "大对象键索引：重复键、不同长度键与含 NUL 语义" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    char text[4096] = { 0 };
+    int n = 0, i = 0, m = 0, kk = 0, dupn = 0, nuln = 0;
+    Json d = { 0 };
+    char nulkey[4] = { 0, 0, 0, 0 };
+    char *head = (char *)"{\"dup\":1";
+
+    m = (int)strlen(head);
+    memcpy(text + n, head, (size_t)m);
+    n += m;
+    for (i = 0; i < JSON_IX_MIN + 6; i++) {
+        text[n++] = ',';
+        text[n++] = '"';
+        text[n++] = 'f';
+        n += jp_test_put_int(text + n, i);
+        text[n++] = '"';
+        text[n++] = ':';
+        text[n++] = '0';
+    }
+    {
+        char *tail = (char *)",\"dup\":2,\"dupX\":3,\"a\":4,\"a\\u0000b\":5,\"dup\":6}";
+
+        m = (int)strlen(tail);
+        memcpy(text + n, tail, (size_t)m);
+        n += m;
+    }
+    pa->reset();
+    d = try pa->json_parse((Str){ (char[:]){ text, n } });
+    if (d.kind != JOBJ || d.ix == 0)
+        return err(640, "重复键大对象应当建索引");
+    if (d.n != JSON_IX_MIN + 12)
+        return err(641, "重复键对象成员总数不对");
+    if (d.get("dup") == 0 || d.get("dup")->num != 6.0)
+        return err(642, "带索引重复键应取最后一个");
+    if (d.get("dupX") == 0 || d.get("dupX")->num != 3.0)
+        return err(643, "不同长度近似键被串了");
+    if (d.get("a") == 0 || d.get("a")->num != 4.0)
+        return err(644, "含 NUL 键的前缀键不对");
+    if (d.get("f0") == 0 || d.get("f0")->num != 0.0
+        || d.get("nope") != 0)
+        return err(645, "重复键对象其他键不对");
+    for (kk = 0; kk < d.n; kk++) {
+        Str k = d.key(kk);
+
+        if (k.s.len == 3 && memcmp(k.s.data, "dup", 3) == 0)
+            dupn++;
+        if (k.s.len == 3 && k.s.data[0] == 'a' && k.s.data[1] == 0
+            && k.s.data[2] == 'b')
+            nuln++;
+    }
+    if (dupn != 3 || nuln != 1)
+        return err(646, "重复键/NUL 键的保留个数不对");
+    nulkey[0] = 'a';
+    nulkey[1] = 0;
+    nulkey[2] = 'b';
+    nulkey[3] = 0;
+    if (d.get(nulkey) == 0 || d.get(nulkey)->num != 4.0)
+        return err(647, "get 的 strlen 语义变了");
+}
+
+test "大对象键索引：手工节点与失效索引回退线性" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    char text[32768] = { 0 };
+    Json kids[3] = { { 0 }, { 0 }, { 0 } };
+    Str ks[3] = { { S("a") }, { S("b") }, { S("a") } };
+    Json m = { 0 };
+    Json mix = { 0 };
+    Json big = { 0 };
+    JsonIx fake = { 0, 0, 0, 0 };
+    int n = 0;
+    u8 tiny[16] = { 0 };
+    Arena ta = arena_make(tiny, sizeof tiny);
+    Arena *tpa = &ta;
+    Jp psx = { 0 };
+    Json d = { 0 };
+
+    memset(kids, 0, sizeof kids);
+    kids[0].kind = JNUM;
+    kids[0].num = 1.0;
+    kids[1].kind = JNUM;
+    kids[1].num = 2.0;
+    kids[2].kind = JNUM;
+    kids[2].num = 3.0;
+    m.kind = JOBJ;
+    m.n = 3;
+    m.kids = kids;
+    m.keys = ks;
+    m.ix = 0;
+    if (m.get("a") == 0 || m.get("a")->num != 3.0)
+        return err(650, "手工节点 ix=0 线性重复键应取最后");
+    if (m.get("b") == 0 || m.get("b")->num != 2.0)
+        return err(651, "手工节点线性查找不对");
+    if (m.get("c") != 0 || m.get(0) != 0)
+        return err(652, "手工节点缺失/空 key 不对");
+
+    memset(&fake, 0, sizeof fake);
+    mix = m;
+    mix.ix = &fake;
+    if (mix.get("a") == 0 || mix.get("a")->num != 3.0)
+        return err(653, "坏索引应回退线性");
+
+    n = jp_test_mk_obj(text, JSON_IX_MIN + 8, 0);
+    pa->reset();
+    d = try pa->json_parse((Str){ (char[:]){ text, n } });
+    if (d.ix == 0)
+        return err(654, "解析对象应带索引");
+
+    /* keys 指针与 ix 记录的 keys 不一致 -> 回退线性 */
+    mix = d;
+    mix.kids = kids;
+    mix.keys = ks;
+    mix.n = 3;
+    if (mix.get("a") == 0 || mix.get("a")->num != 3.0
+        || mix.get("b") == 0 || mix.get("b")->num != 2.0
+        || mix.get("c") != 0)
+        return err(655, "keys 指针失配应回退线性");
+
+    /* 索引分配失败：解析对象仍带全部 kids/keys，ix=0 且回退线性 */
+    big = d;
+    big.ix = 0;
+    memset(&psx, 0, sizeof psx);
+    psx.a = tpa;
+    jp_ix_build(&psx, &big);
+    if (big.ix != 0 || ta.used() != 0)
+        return err(656, "索引分配失败不应留下半截分配");
+    if (big.get("k0") == 0 || big.get("k0")->num != 0.0)
+        return err(657, "索引分配失败后线性查找首键不对");
+    if (big.get("k39") == 0 || big.get("k39")->num != 39.0)
+        return err(658, "索引分配失败后线性查找末键不对");
+    if (big.get("k40") != 0)
+        return err(659, "索引分配失败后缺失键不对");
+}
+
+test "大对象键索引：空对象与解析失败回退" {
+    u8 buf[262144] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    char text[32768] = { 0 };
+    Json d = { 0 };
+    int n = 0, pos = -99, id = 0;
+
+    pa->reset();
+    d = try pa->json_parse(SS("{}"));
+    if (d.kind != JOBJ || d.n != 0 || d.kids != 0 || d.keys != 0
+        || d.ix != 0 || d.count() != 0 || d.get("a") != 0)
+        return err(660, "空对象不应建索引或崩溃");
+
+    pa->reset();
+    d = try pa->json_parse(SS("{\"only\":1}"));
+    if (d.kind != JOBJ || d.n != 1 || d.ix != 0
+        || d.get("only") == 0 || d.get("only")->num != 1.0
+        || d.get("x") != 0)
+        return err(661, "小对象 ix=0 线性查找不对");
+
+    n = jp_test_mk_obj(text, JSON_IX_MIN + 8, 0);
+    text[n - 1] = ',';
+    text[n++] = '}';
+    pa->reset();
+    pa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+        id = e.id;
+        goto big_bad;
+    };
+    return err(662, "大对象尾部逗号没有报错");
+big_bad:
+    if (id != PARSE || pos != n - 1)
+        return err(663, "大对象尾部逗号的错误码/位置不对");
+    text[n - 2] = '}';
+    n--;
+    pa->reset();
+    d = try pa->json_parse((Str){ (char[:]){ text, n } });
+    if (d.kind != JOBJ || d.n != JSON_IX_MIN + 8 || d.ix == 0
+        || d.get("k0") == 0 || d.get("k0")->num != 0.0
+        || d.get("k39") == 0 || d.get("k39")->num != 39.0)
+        return err(664, "解析失败后重跑成功的结果不对");
 }
