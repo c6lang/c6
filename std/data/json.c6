@@ -35,7 +35,15 @@
  * - **重复键全部保留**（`n` 就是成员个数，`keys` / `kids` 一一对应），
  *   `get` 返回**最后**一个——后写的覆盖先写的，和大多数实现一致。
  * - **嵌套深度上限 64 层**，超过报 RANGE，递归不会爆栈。
- * - **零依赖 libm**：只用到 `std.text.num` 的 `fmt_f64_g` / `parse_f64`。
+ * - **解析是单遍的**：容器边解析边写入 arena 尾部临时槽（≤16 项小槽、超出按
+ *   64 项块链接），收尾一次分配最终 kids/keys 并拷贝，临时区随后归还；顶层
+ *   数字数组先用 jp_count 预扫一次直接分配。任何失败都恢复 arena 并重跑旧
+ *   两遍解析器，错误码 / err_pos / 消息 / NOMEM 与旧实现逐字节一致。
+ * - **数字快路径**：整数/小数/指数一次扫完，f64 按 `std.text.num.parse_f64`
+ *   的同一乘除序列现算（逐位一致）；字符串转义单遍解码到尾部临时区后按解码
+ *   长度精确分配。
+ * - **零依赖 libm**：只用到 `std.text.num` 的 `fmt_f64_g` / `f64_is_inf`
+ *   （`parse_f64` 仅在自测对拍里使用）。
  *
  * 错误码（`enum Error`）：空输入 / 只有 BOM / 只有空白 → `INVAL`；
  * 语法错（含未闭合、尾随垃圾、非法转义）→ `PARSE`；深度超限 → `RANGE`；
@@ -47,6 +55,9 @@
  * `json_escape` 只转义内容不加引号（`"` `\` 与 < 0x20 的控制字符，
  * 其余字节——包括 UTF-8——原样），`json_unescape` 是它的反向，非法转义给 -1。
  * 非有限数（inf / nan）在 JSON 里没有表示，写 `null`（和 `JSON.stringify` 一致）。
+ * 已知容量足够时可用单遍版 `write_unchecked` / `json_escape_unchecked` /
+ * `json_unescape_unchecked`（约快 1.8x）：它们不先量长度，写满或非法返回 -1，
+ * 失败时 dst 内容未定义；成功仍写 NUL 结尾并返回字节数（不含 NUL）。
  */
 #include <string.h>
 
@@ -96,6 +107,13 @@ struct Json {
 
 /* ---- 解析 ---- */
 
+/* 单遍容器解析的临时槽：<=16 项走 arena 尾部的小槽（不碰前端分配），
+   超出的按 64 项一块继续从尾部切；容器收尾后整块归还（栈式 LIFO）。
+   尾部临时区只用 [tail, saved_end)，通过临时压 a->end 让前端分配看不见它，
+   因此成功路径不留下任何额外 arena 占用；空间不够时失败回退旧两遍解析器。 */
+#define JP_TMP_N 16
+#define JP_BLK_N 64
+
 struct Jp {
     char *p;            /* 输入起点 */
     int n;              /* 输入长度 */
@@ -103,6 +121,24 @@ struct Jp {
     Arena *a;           /* 节点都从这里出 */
     int depth;          /* 当前容器嵌套层数 */
     const char *msg;    /* 失败时的静态中文描述 */
+    u8 *tail;           /* 尾部临时区当前下界（与 a->end 同步） */
+    int root_cnt;       /* 顶层数组预扫出的元素个数 */
+    int root_has;       /* 1 = 顶层数组已预扫 */
+};
+
+/* 大数组的溢出临时块（链接顺序 = 追加顺序） */
+struct JpAb {
+    struct JpAb *next;
+    int n;
+    Json v[JP_BLK_N];
+};
+
+/* 大对象的溢出临时块：kids / keys 分两段放，与最终合并布局一致 */
+struct JpOb {
+    struct JpOb *next;
+    int n;
+    Json v[JP_BLK_N];
+    Str k[JP_BLK_N];
 };
 
 static int jp_fail(Jp *ps, int code, const char *msg)
@@ -111,17 +147,203 @@ static int jp_fail(Jp *ps, int code, const char *msg)
     return code;
 }
 
+/* 从 arena 尾部切 size 字节（8 对齐）作临时块；失败返回 0 且不改状态 */
+static void *jp_tmp_take(Jp *ps, int size)
+{
+    usize t = 0;
+    u8 *p = 0;
+
+    if (size <= 0)
+        return 0;
+    t = (usize)ps->tail;
+    if (t < (usize)size)
+        return 0;
+    p = (u8 *)((t - (usize)size) & ~(usize)7u);
+    if (p < ps->a->cur)
+        return 0;
+    ps->tail = p;
+    ps->a->end = p;
+    return (void *)p;
+}
+
+/* 归还到进入容器前的尾部下界（嵌套容器按 LIFO 归还） */
+static void jp_tmp_restore(Jp *ps, u8 *saved)
+{
+    ps->tail = saved;
+    ps->a->end = saved;
+}
+
+/* ---- SWAR 扫描原语（纯 u64 位运算，无内联汇编/后端扩展） ----
+ * 每个 mask 的每字节最高位为 1 当且仅当该字节满足条件。加法用低 7 位
+ * 逐 lane 进行（低 7 位相加不会向高位进位），所以各 lane 互不干扰。 */
+#define JP_HI 0x8080808080808080ull
+#define JP_LO7 0x7f7f7f7f7f7f7f7full
+#define JP_ONES 0x0101010101010101ull
+
+/* 每字节最高位 = 该字节为 0 */
+static u64 jp_zero_mask(u64 w)
+{
+    return ~(((w & JP_LO7) + JP_LO7) | w) & JP_HI;
+}
+
+/* 每字节最高位 = 该字节等于 c */
+static u64 jp_eq_mask(u64 w, int c)
+{
+    u64 k = (u64)(c & 0xff) * JP_ONES;
+
+    return jp_zero_mask(w ^ k);
+}
+
+/* 每字节最高位 = 该字节 < n（1 <= n <= 0x80） */
+static u64 jp_less_mask(u64 w, int n)
+{
+    u64 add = (u64)(0x80 - n) * JP_ONES;
+
+    return ~(((w & JP_LO7) + add) | w) & JP_HI;
+}
+
+/* 掩码里最低的命中 lane（0..7）：按 4/2/1 lane 对半收窄 */
+static int jp_lane0(u64 m)
+{
+    int k = 0;
+
+    if ((m & 0x00000000ffffffffull) == 0ull) {
+        k += 4;
+        m >>= 32;
+    }
+    if ((m & 0x0000ffffull) == 0ull) {
+        k += 2;
+        m >>= 16;
+    }
+    if ((m & 0x00ffull) == 0ull)
+        k += 1;
+    return k;
+}
+
+/* 高位掩码（每字节最高位为 1）里置位数（0..8） */
+static int jp_pop8(u64 m)
+{
+    return (int)((((m >> 7) * JP_ONES) >> 56) & 0xffull);
+}
+
+/* 转义表：0=原样，1=控制字符（写 \u00xx），其余=反斜杠后的字节 */
+static const u8 jp_esc_map[256] = {
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x62, 0x74, 0x6e, 0x01, 0x66, 0x72, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+/* 反解表：0=非法，0xff=需要 \uXXXX，其余=解出的字节 */
+static const u8 jp_unesc_map[256] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2f,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0c, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00,
+    0x00, 0x00, 0x0d, 0x00, 0x09, 0xff, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
 /* 跳过空白，返回下一个字节（0..255），到结尾给 -1。ps->i 停在非空白字节上 */
 static int jp_ws(Jp *ps)
 {
-    while (ps->i < ps->n) {
+    char *p = ps->p;
+    int i = ps->i, n = ps->n;
+
+    while (i < n) {
+        int c = (int)(u8)p[i];
+
+        if (c > 0x20)
+            break;
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            break;
+        i++;
+        /* 连续空白 / 连续非空白：SWAR 一次吃 8 个字节 */
+        if (i + 8 <= n) {
+            u64 w = 0;
+            u64 ws = 0;
+
+            memcpy(&w, p + i, 8);
+            if (jp_less_mask(w, 0x21) == 0ull)
+                break;
+            ws = jp_eq_mask(w, ' ') | jp_eq_mask(w, '\t')
+                | jp_eq_mask(w, '\r') | jp_eq_mask(w, '\n');
+            if (ws == JP_HI) {
+                i += 8;
+                continue;
+            }
+            i += jp_lane0(~ws & JP_HI);
+            break;
+        }
+    }
+    ps->i = i;
+    return i < n ? (int)(u8)p[i] : -1;
+}
+
+/* 跳过空白并返回下一个字节；紧凑 JSON 的常见路径（非空白）不调 jp_ws */
+static int jp_peek(Jp *ps)
+{
+    if (ps->i < ps->n) {
         int c = (int)(u8)ps->p[ps->i];
 
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+        if (c > 0x20)
             return c;
-        ps->i++;
     }
-    return -1;
+    return jp_ws(ps);
 }
 
 static int jp_digit(int c) { return c >= '0' && c <= '9'; }
@@ -154,16 +376,6 @@ static int jp_hex4(Jp *ps, int at, int *out)
     }
     *out = v;
     return 0;
-}
-
-/* 已校验过的 4 位 hex（解码第二遍用，不做检查） */
-static int jp_hex4_at(char *s)
-{
-    int v = 0, k = 0;
-
-    for (k = 0; k < 4; k++)
-        v = v * 16 + jp_hex((int)(u8)s[k]);
-    return v;
 }
 
 /* 一个码点写成 UTF-8，返回字节数（1..4） */
@@ -205,7 +417,9 @@ static int jp_utf8_len(int cp)
 
 /* 扫一遍字符串：校验转义 / 代理对，算出解码后的字节数。
    进入时 ps->i 指向开引号；成功时 ps->i 指向**闭引号**（由调用方跳过），
-   *start 是内容起点，*len 是解码后长度；失败返回错误码。 */
+   *start 是内容起点，*len 是解码后长度；失败返回错误码。
+   正常路径不再调它（jp_read_string 用 SWAR + jp_decode_body 单遍解）；
+   只在找不到闭引号的错误路径调用，按旧顺序给出同一处第一错误。 */
 static int jp_scan_string(Jp *ps, int *start, int *len)
 {
     int i = ps->i + 1;
@@ -281,105 +495,511 @@ static int jp_scan_string(Jp *ps, int *start, int *len)
     return 0;
 }
 
-/* 第二遍：把已经校验过的 [src, src + rawlen) 解码到 dst（不检查，只搬字节） */
-static void jp_decode(char *dst, char *src, int rawlen)
+/* 从 from 起找未转义的闭引号：`\` 跳过下一字节。找不到给 -1。
+   只按旧语义识别「引号/转义」结构，不校验转义合法性（校验在解码时做）。 */
+static int jp_find_close(char *p, int n, int from)
 {
-    int i = 0, o = 0;
+    int i = from;
 
-    while (i < rawlen) {
-        int c = (int)(u8)src[i];
+    while (i < n) {
+        int c = 0;
+        u64 bad = 0;
 
-        if (c != '\\') {
-            dst[o++] = src[i++];
+        if (i + 8 <= n) {
+            u64 w = 0;
+
+            memcpy(&w, p + i, 8);
+            bad = jp_eq_mask(w, '"') | jp_eq_mask(w, '\\');
+            if (bad == 0ull) {
+                i += 8;
+                continue;
+            }
+            i += jp_lane0(bad);
+        }
+        c = (int)(u8)p[i];
+        if (c == '"')
+            return i;
+        if (c == '\\') {
+            i += 2;
             continue;
         }
         i++;
-        c = (int)(u8)src[i];
+    }
+    return -1;
+}
+
+/* [at + 1, end) 的字符串内容一次扫描：校验转义/代理对并解码到 dst；
+   dst 为 0 时只校验并算解码后长度。失败不改 ps->i，由调用方对齐出错位置。 */
+static int jp_decode_body(Jp *ps, int at, int end, char *dst, int *out_len)
+{
+    char *p = ps->p;
+    int i = at + 1, o = 0, k = 0;
+
+    while (i < end) {
+        int c = 0;
+
+        if (dst && i + 8 <= end) {
+            u64 w = 0;
+            u64 sp = 0;
+
+            memcpy(&w, p + i, 8);
+            sp = jp_eq_mask(w, '\\') | jp_less_mask(w, 0x20);
+            if (sp == 0ull) {
+                memcpy(dst + o, p + i, 8);
+                i += 8;
+                o += 8;
+                continue;
+            }
+            k = jp_lane0(sp);
+            if (k > 0) {
+                memcpy(dst + o, p + i, (size_t)k);
+                i += k;
+                o += k;
+                continue;
+            }
+        }
+        c = (int)(u8)p[i];
+        if (c != '\\') {
+            if (c < 0x20)
+                return jp_fail(ps, PARSE, "字符串里有未转义的控制字符");
+            if (dst)
+                dst[o] = p[i];
+            o++;
+            i++;
+            continue;
+        }
+        i++;
+        if (i >= end)
+            return jp_fail(ps, PARSE, "字符串末尾只有一个反斜杠");
+        c = (int)(u8)p[i];
         switch (c) {
+        case '"':
+        case '\\':
+        case '/':
+            if (dst)
+                dst[o] = (char)c;
+            o++;
+            i++;
+            break;
         case 'b':
-            dst[o++] = (char)0x08;
+            if (dst)
+                dst[o] = (char)0x08;
+            o++;
             i++;
             break;
         case 'f':
-            dst[o++] = (char)0x0c;
+            if (dst)
+                dst[o] = (char)0x0c;
+            o++;
             i++;
             break;
         case 'n':
-            dst[o++] = (char)0x0a;
+            if (dst)
+                dst[o] = (char)0x0a;
+            o++;
             i++;
             break;
         case 'r':
-            dst[o++] = (char)0x0d;
+            if (dst)
+                dst[o] = (char)0x0d;
+            o++;
             i++;
             break;
         case 't':
-            dst[o++] = (char)0x09;
+            if (dst)
+                dst[o] = (char)0x09;
+            o++;
             i++;
             break;
         case 'u': {
-            int cp = jp_hex4_at(src + i + 1);
+            int cp = 0, lo = 0, rc = 0;
 
+            rc = jp_hex4(ps, i + 1, &cp);
+            if (rc)
+                return rc;
             i += 5;
             if (cp >= 0xd800 && cp <= 0xdbff) {
-                int lo = jp_hex4_at(src + i + 2);
-
+                if (i + 1 >= ps->n || p[i] != '\\' || p[i + 1] != 'u')
+                    return jp_fail(ps, PARSE, "落单的高位代理");
+                rc = jp_hex4(ps, i + 2, &lo);
+                if (rc)
+                    return rc;
+                if (lo < 0xdc00 || lo > 0xdfff)
+                    return jp_fail(ps, PARSE, "落单的高位代理");
                 i += 6;
                 cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+            } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                return jp_fail(ps, PARSE, "落单的低位代理");
             }
-            o += jp_utf8(dst + o, cp);
+            if (dst) {
+                o += jp_utf8(dst + o, cp);
+            } else {
+                o += jp_utf8_len(cp);
+            }
             break;
         }
         default:
-            dst[o++] = (char)c;   /* " \ / 三个原样 */
-            i++;
-            break;
+            return jp_fail(ps, PARSE, "不认识的转义序列");
         }
     }
+    *out_len = o;
+    return 0;
 }
 
-/* 读一个字符串值（键或 JSTR 的值）。ps->i 指向开引号，成功后停在闭引号之后 */
+/* 读一个字符串值（键或 JSTR 的值）。ps->i 指向开引号，成功后停在闭引号之后。
+   无转义走 SWAR 找引号 + memcpy；有转义先找闭引号定原文长度上限再单遍解码。 */
 static int jp_read_string(Jp *ps, Str *out)
 {
-    int start = 0, len = 0, rc = 0;
+    char *p = ps->p;
+    int n = ps->n;
+    int at = ps->i;
+    int start = at + 1;
+    int i = start;
+    int end = -1;
+    int rawlen = 0;
+    int k = 0, m = 0;
+    int rc = 0, o = 0;
     char *buf = 0;
 
-    if (ps->i >= ps->n || ps->p[ps->i] != '"')
+    if (at >= n || p[at] != '"')
         return jp_fail(ps, PARSE, "这里需要一个字符串");
-    rc = jp_scan_string(ps, &start, &len);
-    if (rc)
-        return rc;
-    buf = ps->a->alloc_str(len);   /* len + 1 字节，结尾有 NUL */
-    if (!buf)
+    for (;;) {
+        if (i + 8 <= n) {
+            u64 w = 0;
+            u64 bad = 0;
+
+            memcpy(&w, p + i, 8);
+            bad = jp_eq_mask(w, '"') | jp_eq_mask(w, '\\')
+                | jp_less_mask(w, 0x20);
+            if (bad == 0ull) {
+                i += 8;
+                continue;
+            }
+            i += jp_lane0(bad);
+        } else if (i >= n) {
+            break;
+        }
+        k = (int)(u8)p[i];
+        if (k == '"') {
+            end = i;
+            break;
+        }
+        if (k < 0x20) {
+            ps->i = at;
+            return jp_fail(ps, PARSE, "字符串里有未转义的控制字符");
+        }
+        if (k == '\\')
+            break;
+        i++;
+    }
+    if (end < 0) {
+        if (i >= n) {
+            ps->i = at;
+            return jp_fail(ps, PARSE, "字符串没有闭合");
+        }
+        end = jp_find_close(p, n, i);
+        if (end < 0) {
+            /* 先按旧顺序做一遍严格扫描，报出同一处第一错误（含末尾单个反斜杠） */
+            rc = jp_scan_string(ps, &start, &m);
+            if (rc) {
+                ps->i = at;
+                return rc;
+            }
+            ps->i = at;
+            return jp_fail(ps, PARSE, "字符串没有闭合");
+        }
+    }
+    rawlen = end - start;
+    if (end == i && end >= 0) {
+        buf = ps->a->alloc_str(rawlen);
+        if (!buf) {
+            ps->i = end;   /* 旧实现：扫描成功后 NOMEM 的 err_pos 停在闭引号 */
+            return jp_fail(ps, NOMEM, "arena 放不下解码后的字符串");
+        }
+        if (rawlen > 0)
+            memcpy(buf, p + start, (size_t)rawlen);
+        ps->i = end + 1;
+        *out = (Str){ (char[:]){ buf, rawlen } };
+        return 0;
+    }
+    /* 有转义：分配上限 = 原文长度（解码后 <= 原文），一次解码并校验 */
+    buf = ps->a->alloc_str(rawlen);
+    if (!buf) {
+        rc = jp_decode_body(ps, at, end, 0, &o);
+        if (rc) {
+            ps->i = at;
+            return rc;
+        }
+        ps->i = end;
         return jp_fail(ps, NOMEM, "arena 放不下解码后的字符串");
-    jp_decode(buf, ps->p + start, ps->i - start);
-    ps->i++;
-    *out = (Str){ (char[:]){ buf, len } };
+    }
+    rc = jp_decode_body(ps, at, end, buf, &o);
+    if (rc) {
+        ps->i = at;
+        return rc;
+    }
+    buf[o] = 0;
+    ps->i = end + 1;
+    *out = (Str){ (char[:]){ buf, o } };
     return 0;
 }
 
 /* 预先数出当前容器的元素个数：只跳字符串、只数**同级**逗号，不做语法校验
    （真正的校验在解析时做）。ps->i 指向开括号；-1 表示扫到结尾也没见到闭括号。 */
+/* 快路径读字符串：无转义走 SWAR + memcpy；有转义时边扫边解码到 arena
+   尾部临时区（单遍，不再 find_close + decode 两遍），到闭引号后按解码长度
+   一次 alloc_str + 拷贝。错误位置/消息与旧实现一致（ps->i=开引号，NOMEM=闭引号）。 */
+static int jp_read_string_fast(Jp *ps, Str *out)
+{
+    char *p = ps->p;
+    int n = ps->n;
+    int at = ps->i;
+    int i = at + 1;
+    int end = -1;
+    int k = 0, rc = 0, o = 0;
+    char *buf = 0;
+
+    if (at >= n || p[at] != '"')
+        return jp_fail(ps, PARSE, "这里需要一个字符串");
+    for (;;) {
+        if (i + 8 <= n) {
+            u64 w = 0;
+            u64 bad = 0;
+
+            memcpy(&w, p + i, 8);
+            bad = jp_eq_mask(w, '"') | jp_eq_mask(w, '\\')
+                | jp_less_mask(w, 0x20);
+            if (bad == 0ull) {
+                i += 8;
+                continue;
+            }
+            i += jp_lane0(bad);
+        } else if (i >= n) {
+            break;
+        }
+        k = (int)(u8)p[i];
+        if (k == '"') {
+            end = i;
+            break;
+        }
+        if (k < 0x20) {
+            ps->i = at;
+            return jp_fail(ps, PARSE, "字符串里有未转义的控制字符");
+        }
+        if (k == '\\')
+            break;
+        i++;
+    }
+    if (end >= 0) {
+        int rawlen = end - (at + 1);
+
+        buf = ps->a->alloc_str(rawlen);
+        if (!buf) {
+            ps->i = end;
+            return jp_fail(ps, NOMEM, "arena 放不下解码后的字符串");
+        }
+        if (rawlen > 0)
+            memcpy(buf, p + at + 1, (size_t)rawlen);
+        ps->i = end + 1;
+        *out = (Str){ (char[:]){ buf, rawlen } };
+        return 0;
+    }
+    {
+        u8 *saved = ps->tail;
+        int cap = 256;
+        char *tmp = (char *)jp_tmp_take(ps, cap);
+        int j = at + 1;
+
+        if (!tmp) {
+            ps->i = at;
+            return jp_fail(ps, NOMEM, "arena 放不下解码后的字符串");
+        }
+        for (;;) {
+            if (o + 8 > cap) {
+                int ncap = cap;
+                char *nt = 0;
+
+                while (o + 8 > ncap) {
+                    if (ncap > 0x3fffffff) {
+                        jp_tmp_restore(ps, saved);
+                        ps->i = at;
+                        return jp_fail(ps, NOMEM, "arena 放不下解码后的字符串");
+                    }
+                    ncap *= 2;
+                }
+                nt = (char *)jp_tmp_take(ps, ncap);
+                if (!nt) {
+                    jp_tmp_restore(ps, saved);
+                    ps->i = at;
+                    return jp_fail(ps, NOMEM, "arena 放不下解码后的字符串");
+                }
+                memcpy(nt, tmp, (size_t)o);
+                tmp = nt;
+                cap = ncap;
+            }
+            if (j >= n) {
+                jp_tmp_restore(ps, saved);
+                ps->i = at;
+                return jp_fail(ps, PARSE, "字符串没有闭合");
+            }
+            if (j + 8 <= n) {
+                u64 w = 0;
+                u64 sp = 0;
+
+                memcpy(&w, p + j, 8);
+                sp = jp_eq_mask(w, '"') | jp_eq_mask(w, '\\')
+                    | jp_less_mask(w, 0x20);
+                if (sp == 0ull) {
+                    memcpy(tmp + o, p + j, 8);
+                    j += 8;
+                    o += 8;
+                    continue;
+                }
+                k = jp_lane0(sp);
+                if (k > 0) {
+                    memcpy(tmp + o, p + j, (size_t)k);
+                    j += k;
+                    o += k;
+                    continue;
+                }
+            }
+            k = (int)(u8)p[j];
+            if (k == '"') {
+                end = j;
+                break;
+            }
+            if (k < 0x20) {
+                jp_tmp_restore(ps, saved);
+                ps->i = at;
+                return jp_fail(ps, PARSE, "字符串里有未转义的控制字符");
+            }
+            if (k != '\\') {
+                tmp[o++] = p[j++];
+                continue;
+            }
+            j++;
+            if (j >= n) {
+                jp_tmp_restore(ps, saved);
+                ps->i = at;
+                return jp_fail(ps, PARSE, "字符串末尾只有一个反斜杠");
+            }
+            k = (int)(u8)p[j];
+            if (k == '"' || k == '\\' || k == '/') {
+                tmp[o++] = (char)k;
+                j++;
+            } else if (k == 'b') {
+                tmp[o++] = (char)0x08;
+                j++;
+            } else if (k == 'f') {
+                tmp[o++] = (char)0x0c;
+                j++;
+            } else if (k == 'n') {
+                tmp[o++] = (char)0x0a;
+                j++;
+            } else if (k == 'r') {
+                tmp[o++] = (char)0x0d;
+                j++;
+            } else if (k == 't') {
+                tmp[o++] = (char)0x09;
+                j++;
+            } else if (k == 'u') {
+                int cp = 0, lo = 0;
+
+                rc = jp_hex4(ps, j + 1, &cp);
+                if (rc) {
+                    jp_tmp_restore(ps, saved);
+                    ps->i = at;
+                    return rc;
+                }
+                j += 5;
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    if (j + 1 >= n || p[j] != '\\' || p[j + 1] != 'u') {
+                        jp_tmp_restore(ps, saved);
+                        ps->i = at;
+                        return jp_fail(ps, PARSE, "落单的高位代理");
+                    }
+                    rc = jp_hex4(ps, j + 2, &lo);
+                    if (rc) {
+                        jp_tmp_restore(ps, saved);
+                        ps->i = at;
+                        return rc;
+                    }
+                    if (lo < 0xdc00 || lo > 0xdfff) {
+                        jp_tmp_restore(ps, saved);
+                        ps->i = at;
+                        return jp_fail(ps, PARSE, "落单的高位代理");
+                    }
+                    j += 6;
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                    jp_tmp_restore(ps, saved);
+                    ps->i = at;
+                    return jp_fail(ps, PARSE, "落单的低位代理");
+                }
+                o += jp_utf8(tmp + o, cp);
+            } else {
+                jp_tmp_restore(ps, saved);
+                ps->i = at;
+                return jp_fail(ps, PARSE, "不认识的转义序列");
+            }
+        }
+        buf = ps->a->alloc_str(o);
+        if (!buf) {
+            jp_tmp_restore(ps, saved);
+            ps->i = end;
+            return jp_fail(ps, NOMEM, "arena 放不下解码后的字符串");
+        }
+        if (o > 0)
+            memcpy(buf, tmp, (size_t)o);
+        jp_tmp_restore(ps, saved);
+        ps->i = end + 1;
+        *out = (Str){ (char[:]){ buf, o } };
+        return 0;
+    }
+}
+
 static int jp_count(Jp *ps)
 {
+    char *p = ps->p;
+    int n = ps->n;
     int i = ps->i + 1;
-    int open = (int)(u8)ps->p[ps->i];
+    int open = (int)(u8)p[ps->i];
     int close = open == '{' ? '}' : ']';
     int d = 0, cnt = 0, any = 0;
 
-    while (i < ps->n) {
-        int c = (int)(u8)ps->p[i];
+    while (i < n) {
+        int c = 0;
 
-        if (c == '"') {
-            i++;
-            while (i < ps->n && ps->p[i] != '"') {
-                if (ps->p[i] == '\\')
-                    i++;
-                i++;
+        if (i + 8 <= n) {
+            u64 w = 0;
+            u64 sp = 0;
+            u64 cm = 0;
+
+            memcpy(&w, p + i, 8);
+            sp = jp_less_mask(w, 0x23)
+                | (jp_less_mask(w, 0x5e) & ~jp_less_mask(w, 0x5b))
+                | (jp_less_mask(w, 0x7e) & ~jp_less_mask(w, 0x7b));
+            if (sp == 0ull) {
+                cm = jp_eq_mask(w, ',');
+                if (d == 0) {
+                    cnt += jp_pop8(cm);
+                    if (cm != JP_HI)
+                        any = 1;
+                } else {
+                    any = 1;
+                }
+                i += 8;
+                continue;
             }
-            if (i >= ps->n)
+        }
+        c = (int)(u8)p[i];
+        if (c == '"') {
+            int end = jp_find_close(p, n, i + 1);
+
+            if (end < 0)
                 return -1;
-            i++;
             any = 1;
+            i = end + 1;
             continue;
         }
         if (c == '{' || c == '[') {
@@ -408,48 +1028,98 @@ static int jp_count(Jp *ps)
             i++;
             continue;
         }
-        i++;
         any = 1;
+        i++;
     }
     return -1;
 }
 
 static int jp_value(Jp *ps, Json *out);
+static int jp_value_slow(Jp *ps, Json *out);
 
-/* 数字文法校验，成功时 ps->i 不动、*len 给原文长度 */
-static int jp_scan_number(Jp *ps, int *len)
+/* parse_f64 的 10^(2^j) 平方链精确位型：10^32 起与十进制字面量 1e32 不是同一
+   个 f64（平方链逐次舍入），这里按位存表，保证 v *= / 的乘除序列与
+   parse_f64 逐位一致（native 后端的十进制字面量解析也不保证正确舍入）。 */
+static const u64 jp_p10_bits[9] = {
+    0x4024000000000000ull, 0x4059000000000000ull, 0x40c3880000000000ull,
+    0x4197d78400000000ull, 0x4341c37937e08000ull, 0x4693b8b5b5056e17ull,
+    0x4d384f03e93ff9f6ull, 0x5a827748f9301d33ull, 0x75154fdd7f73bf3full,
+};
+
+static f64 jp_p10(int j)
 {
-    int i = ps->i;
+    u64 b = jp_p10_bits[j];
+    f64 x = 0.0;
 
-    if (i < ps->n && ps->p[i] == '-')
+    memcpy(&x, &b, 8);
+    return x;
+}
+
+/* 数字文法校验 + 按 parse_f64 的累加口径收集 mant / exp10：
+   - 最多累积到 mant <= 999999999999999999 为止（19 位有效数字，超过后截断）；
+   - 小数部分每一位（含被截断后的位）都让 exp10--；
+   - 指数按 parse_f64 的 en < 10000 上限累积，再按符号加到 exp10。
+   成功时 ps->i 不动、*len 给原文长度；失败给 PARSE（错误位置在回退路径统一）。 */
+static int jp_scan_number(Jp *ps, int *len, int *neg_out, u64 *mant_out,
+                          int *exp_out)
+{
+    char *p = ps->p;
+    int n = ps->n;
+    int i = ps->i;
+    int neg = 0, exp10 = 0;
+    u64 mant = 0ull;
+
+    if (i < n && p[i] == '-') {
+        neg = 1;
         i++;
-    if (i >= ps->n)
+    }
+    if (i >= n)
         return jp_fail(ps, PARSE, "数字只有一个负号");
-    if (ps->p[i] == '0') {
+    if (p[i] == '0') {
         i++;
-    } else if (ps->p[i] >= '1' && ps->p[i] <= '9') {
-        while (i < ps->n && jp_digit((int)(u8)ps->p[i]))
+    } else if (p[i] >= '1' && p[i] <= '9') {
+        while (i < n && jp_digit((int)(u8)p[i])) {
+            if (mant <= 999999999999999999ull)
+                mant = mant * 10ull + (u64)(p[i] - '0');
             i++;
+        }
     } else {
         return jp_fail(ps, PARSE, "数字的整数部分不合法");
     }
-    if (i < ps->n && ps->p[i] == '.') {
+    if (i < n && p[i] == '.') {
         i++;
-        if (i >= ps->n || !jp_digit((int)(u8)ps->p[i]))
+        if (i >= n || !jp_digit((int)(u8)p[i]))
             return jp_fail(ps, PARSE, "小数点后面没有数字");
-        while (i < ps->n && jp_digit((int)(u8)ps->p[i]))
+        while (i < n && jp_digit((int)(u8)p[i])) {
+            if (mant <= 999999999999999999ull)
+                mant = mant * 10ull + (u64)(p[i] - '0');
+            exp10--;
             i++;
+        }
     }
-    if (i < ps->n && (ps->p[i] == 'e' || ps->p[i] == 'E')) {
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+        int en = 0, esign = 0;
+
         i++;
-        if (i < ps->n && (ps->p[i] == '+' || ps->p[i] == '-'))
+        if (i < n && (p[i] == '+' || p[i] == '-')) {
+            esign = p[i] == '-';
             i++;
-        if (i >= ps->n || !jp_digit((int)(u8)ps->p[i]))
+        }
+        if (i >= n || !jp_digit((int)(u8)p[i]))
             return jp_fail(ps, PARSE, "指数部分没有数字");
-        while (i < ps->n && jp_digit((int)(u8)ps->p[i]))
+        while (i < n && jp_digit((int)(u8)p[i])) {
+            if (en < 10000)
+                en = en * 10 + (int)(p[i] - '0');
             i++;
+        }
+        if (esign)
+            en = -en;
+        exp10 += en;
     }
     *len = i - ps->i;
+    *neg_out = neg;
+    *mant_out = mant;
+    *exp_out = exp10;
     return 0;
 }
 
@@ -461,27 +1131,216 @@ static f64 json_inf(void)
     return big * 10.0;
 }
 
+/* 数字快路径的中间状态：整数部分已扫完、停在小数点/指数/结尾处 */
+struct JpNum {
+    int i;          /* 当前扫描位置；-1 表示整数部分非法 */
+    int neg;
+    int exp10;
+    u64 mant;
+};
+
+/* 由已扫出的 mant/exp10 现算 f64：与 parse_f64 的乘除次序逐位一致
+   （v = (f64)mant，再按 exp10 的二进制位从低位到高位乘/除 10^(2^j)）；
+   超出范围仍夹到 ±inf。设置 ps->i = end。 */
+static void jp_num_finish(Jp *ps, Json *out, int start, int end, int neg,
+                          u64 mant, int exp10)
+{
+    f64 v = 0.0;
+
+    ps->i = end;
+    if (mant == 0ull) {
+        v = neg ? -0.0 : 0.0;
+    } else if (exp10 > 400) {
+        v = neg ? -json_inf() : json_inf();
+    } else if (exp10 < -400) {
+        v = neg ? -0.0 : 0.0;
+    } else {
+        v = (f64)mant;
+        if (exp10 > 0) {
+            int k = exp10, j = 0;
+
+            while (k) {
+                if (k & 1)
+                    v *= jp_p10(j);
+                k >>= 1;
+                j++;
+            }
+        } else if (exp10 < 0) {
+            int k = -exp10, j = 0;
+
+            while (k) {
+                if (k & 1)
+                    v /= jp_p10(j);
+                k >>= 1;
+                j++;
+            }
+        }
+        if (f64_is_inf(v))
+            v = neg ? -json_inf() : json_inf();
+        else
+            v = neg ? -v : v;
+    }
+    out->kind = JNUM;
+    out->num = v;
+    out->raw = (Str){ (char[:]){ ps->p + start, end - start } };
+}
+
+/* 纯整数（无小数/指数）快路径：扫整数部分并填 st；是纯整数直接写 out
+   返回 1；遇到 '.'/'e'/'E' 返回 0 并让 st 停在分隔符上（由 jp_number_cont
+   接着解析，不重扫整数部分）；整数部分非法时 st->i=-1 返回 0。 */
+static int jp_try_int(Jp *ps, Json *out, JpNum *st)
+{
+    char *p = ps->p;
+    int n = ps->n;
+    int i = ps->i;
+    int start = i;
+    int neg = 0;
+    u64 mant = 0ull;
+    f64 v = 0.0;
+
+    st->i = -1;
+    st->neg = 0;
+    st->exp10 = 0;
+    st->mant = 0ull;
+    if (i < n && p[i] == '-') {
+        neg = 1;
+        i++;
+    }
+    if (i >= n)
+        return 0;
+    if (p[i] == '0') {
+        i++;
+    } else if (p[i] >= '1' && p[i] <= '9') {
+        while (i < n) {
+            int d = (int)(u8)p[i] - '0';
+
+            if ((u32)d > 9u)
+                break;
+            if (mant <= 999999999999999999ull)
+                mant = mant * 10ull + (u64)d;
+            i++;
+        }
+    } else {
+        return 0;
+    }
+    st->i = i;
+    st->neg = neg;
+    st->mant = mant;
+    if (i < n && (p[i] == '.' || p[i] == 'e' || p[i] == 'E'))
+        return 0;
+    ps->i = i;
+    v = (f64)mant;
+    out->kind = JNUM;
+    out->num = neg ? -v : v;
+    out->raw = (Str){ (char[:]){ p + start, i - start } };
+    return 1;
+}
+
+/* 接在 jp_try_int 之后解析小数/指数并算值（快路径；错误位置由失败回退的
+   旧两遍解析器统一给精确结果）。 */
+static int jp_number_cont(Jp *ps, Json *out, JpNum *st)
+{
+    char *p = ps->p;
+    int n = ps->n;
+    int start = ps->i;
+    int i = st->i;
+    int neg = st->neg;
+    int exp10 = st->exp10;
+    u64 mant = st->mant;
+    f64 v = 0.0;
+
+    if (i < 0)
+        return jp_fail(ps, PARSE, "数字的整数部分不合法");
+    if (i < n && p[i] == '.') {
+        i++;
+        if (i >= n || !jp_digit((int)(u8)p[i]))
+            return jp_fail(ps, PARSE, "小数点后面没有数字");
+        while (i < n && jp_digit((int)(u8)p[i])) {
+            if (mant <= 999999999999999999ull)
+                mant = mant * 10ull + (u64)(p[i] - '0');
+            exp10--;
+            i++;
+        }
+    }
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+        int en = 0, esign = 0;
+
+        i++;
+        if (i < n && (p[i] == '+' || p[i] == '-')) {
+            esign = p[i] == '-';
+            i++;
+        }
+        if (i >= n || !jp_digit((int)(u8)p[i]))
+            return jp_fail(ps, PARSE, "指数部分没有数字");
+        while (i < n && jp_digit((int)(u8)p[i])) {
+            if (en < 10000)
+                en = en * 10 + (int)(p[i] - '0');
+            i++;
+        }
+        if (esign)
+            en = -en;
+        exp10 += en;
+    }
+    ps->i = i;
+    if (mant == 0ull) {
+        v = neg ? -0.0 : 0.0;
+    } else if (exp10 > 400) {
+        v = neg ? -json_inf() : json_inf();
+    } else if (exp10 < -400) {
+        v = neg ? -0.0 : 0.0;
+    } else {
+        v = (f64)mant;
+        if (exp10 > 0) {
+            int k = exp10, j = 0;
+
+            while (k) {
+                if (k & 1)
+                    v *= jp_p10(j);
+                k >>= 1;
+                j++;
+            }
+        } else if (exp10 < 0) {
+            int k = -exp10, j = 0;
+
+            while (k) {
+                if (k & 1)
+                    v /= jp_p10(j);
+                k >>= 1;
+                j++;
+            }
+        }
+        if (f64_is_inf(v))
+            v = neg ? -json_inf() : json_inf();
+        else
+            v = neg ? -v : v;
+    }
+    out->kind = JNUM;
+    out->num = v;
+    out->raw = (Str){ (char[:]){ p + start, i - start } };
+    return 0;
+}
+
+/* 快路径数字入口：纯整数直接返回；否则接续解析小数/指数 */
+static int jp_number_fast(Jp *ps, Json *out)
+{
+    JpNum st = { -1, 0, 0, 0ull };
+
+    if (jp_try_int(ps, out, &st))
+        return 0;
+    return jp_number_cont(ps, out, &st);
+}
+
+/* 数字解析（旧两遍解析器的回退路径用；错误码/位置与旧实现一致） */
 static int jp_number(Jp *ps, Json *out)
 {
     int start = ps->i;
-    int len = 0, rc = 0, bad = 0;
-    f64 v = 0.0;
+    int len = 0, neg = 0, exp10 = 0, rc = 0;
+    u64 mant = 0ull;
 
-    rc = jp_scan_number(ps, &len);
+    rc = jp_scan_number(ps, &len, &neg, &mant, &exp10);
     if (rc)
         return rc;
-    ps->i += len;
-    parse_f64((char[:]){ ps->p + start, len }, &v) catch e {
-        bad = 1;
-        goto parsed;
-    };
-parsed:
-    /* 超出 f64 范围（1e400）不当作语法错：原文保真，数值夹到 ±inf */
-    if (bad)
-        v = ps->p[start] == '-' ? -json_inf() : json_inf();
-    out->kind = JNUM;
-    out->num = v;
-    out->raw = (Str){ (char[:]){ ps->p + start, len } };
+    jp_num_finish(ps, out, start, start + len, neg, mant, exp10);
     return 0;
 }
 
@@ -500,7 +1359,10 @@ static int jp_lit(Jp *ps, char *lit, int n, JsonKind kind, Json *out)
     return 0;
 }
 
-static int jp_array(Jp *ps, Json *out)
+/* ---- 旧两遍容器解析（失败回退用） ----
+   只在快速单遍解析失败后由 json_parse_at 重跑：保持与 Phase 2 逐字节一致的
+   错误码 / err_pos / 错误消息 / NOMEM 位置，并让 arena 分配结果也回到旧口径。 */
+static int jp_array_slow(Jp *ps, Json *out)
 {
     int cnt = jp_count(ps);
     Json *kids = 0;
@@ -524,7 +1386,7 @@ static int jp_array(Jp *ps, Json *out)
                 return jp_fail(ps, PARSE, "数组元素之间缺逗号");
             ps->i++;
         }
-        rc = jp_value(ps, &kids[k]);
+        rc = jp_value_slow(ps, &kids[k]);
         if (rc)
             return rc;
     }
@@ -538,7 +1400,7 @@ static int jp_array(Jp *ps, Json *out)
     return 0;
 }
 
-static int jp_object(Jp *ps, Json *out)
+static int jp_object_slow(Jp *ps, Json *out)
 {
     int cnt = jp_count(ps);
     Json *kids = 0;
@@ -550,12 +1412,20 @@ static int jp_object(Jp *ps, Json *out)
     if (ps->depth + 1 > JSON_MAX_DEPTH)
         return jp_fail(ps, RANGE, "嵌套深度超过 64 层");
     if (cnt > 0) {
-        kids = (Json *)ps->a->alloc(cnt * (int)sizeof(Json), 8);
-        keys = (Str *)ps->a->alloc(cnt * (int)sizeof(Str), 8);
-        if (!kids || !keys)
+        int kbytes = cnt * (int)sizeof(Json);
+        int sbytes = cnt * (int)sizeof(Str);
+        char *blk = 0;
+
+        if (cnt > 0x7fffffff / (int)(sizeof(Json) + sizeof(Str)))
             return jp_fail(ps, NOMEM, "arena 放不下对象");
-        memset(kids, 0, (size_t)cnt * sizeof(Json));
-        memset(keys, 0, (size_t)cnt * sizeof(Str));
+        /* kids 与 keys 一次分配：两者都 8 对齐、sizeof(Json)=72 是 8 的倍数 */
+        blk = (char *)ps->a->alloc(kbytes + sbytes, 8);
+        if (!blk)
+            return jp_fail(ps, NOMEM, "arena 放不下对象");
+        kids = (Json *)blk;
+        keys = (Str *)(blk + kbytes);
+        memset(kids, 0, (size_t)kbytes);
+        memset(keys, 0, (size_t)sbytes);
     }
     ps->i++;
     ps->depth++;
@@ -573,7 +1443,7 @@ static int jp_object(Jp *ps, Json *out)
         if (jp_ws(ps) != ':')
             return jp_fail(ps, PARSE, "键后面缺冒号");
         ps->i++;
-        rc = jp_value(ps, &kids[k]);
+        rc = jp_value_slow(ps, &kids[k]);
         if (rc)
             return rc;
     }
@@ -588,9 +1458,351 @@ static int jp_object(Jp *ps, Json *out)
     return 0;
 }
 
-static int jp_value(Jp *ps, Json *out)
+static int jp_value_slow(Jp *ps, Json *out)
 {
     int c = jp_ws(ps);
+
+    if (c < 0)
+        return jp_fail(ps, PARSE, "值缺失：输入提前结束");
+    if (c == '{')
+        return jp_object_slow(ps, out);
+    if (c == '[')
+        return jp_array_slow(ps, out);
+    if (c == '"') {
+        int rc = jp_read_string_fast(ps, &out->s);
+
+        if (rc)
+            return rc;
+        out->kind = JSTR;
+        return 0;
+    }
+    if (c == 't')
+        return jp_lit(ps, (char *)"true", 4, JBOOL, out);
+    if (c == 'f')
+        return jp_lit(ps, (char *)"false", 5, JBOOL, out);
+    if (c == 'n')
+        return jp_lit(ps, (char *)"null", 4, JNULL, out);
+    if (c == '-' || jp_digit(c))
+        return jp_number(ps, out);
+    return jp_fail(ps, PARSE, "不是合法的 JSON 值");
+}
+
+/* ---- 单遍容器解析 ----
+   一边解析子节点一边写入 arena 尾部临时槽（<=16 项走小槽，超出的按 64 项块
+   链接），收尾时一次性分配最终 kids/keys 并拷贝；临时区随后归还。
+   顶层数组先用旧 jp_count 预扫一次直接分配最终 kids（平铺大数组免掉临时块
+   与整块拷贝；嵌套子容器仍走单遍临时槽，不会 O(depth×n)）。 */
+static int jp_array_root(Jp *ps, Json *out, int cnt)
+{
+    Json *kids = 0;
+    int k = 0, rc = 0;
+
+    if (ps->depth + 1 > JSON_MAX_DEPTH)
+        return jp_fail(ps, RANGE, "嵌套深度超过 64 层");
+    if (cnt > 0) {
+        if (cnt > 0x7fffffff / (int)sizeof(Json))
+            return jp_fail(ps, NOMEM, "arena 放不下数组");
+        kids = (Json *)ps->a->alloc(cnt * (int)sizeof(Json), 8);
+        if (!kids)
+            return jp_fail(ps, NOMEM, "arena 放不下数组");
+        memset(kids, 0, (size_t)cnt * sizeof(Json));
+    }
+    ps->i++;
+    ps->depth++;
+    for (k = 0; k < cnt; k++) {
+        if (k > 0) {
+            if (jp_peek(ps) != ',')
+                return jp_fail(ps, PARSE, "数组元素之间缺逗号");
+            ps->i++;
+        }
+        {
+            int c = jp_peek(ps);
+
+            if (c == '-' || jp_digit(c)) {
+                rc = jp_number_fast(ps, &kids[k]);
+            } else if (c == '"') {
+                rc = jp_read_string_fast(ps, &kids[k].s);
+                if (rc == 0)
+                    kids[k].kind = JSTR;
+            } else {
+                rc = jp_value(ps, &kids[k]);
+            }
+        }
+        if (rc)
+            return rc;
+    }
+    ps->depth--;
+    if (jp_peek(ps) != ']')
+        return jp_fail(ps, PARSE, "数组没有闭合");
+    ps->i++;
+    out->kind = JARR;
+    out->n = cnt;
+    out->kids = kids;
+    return 0;
+}
+static int jp_array(Jp *ps, Json *out)
+{
+    u8 *saved = 0;
+    char *base = 0;
+    Json *tk = 0;
+    JpAb *head = 0;
+    JpAb *cur = 0;
+    int cnt = 0;
+    int rc = 0;
+
+    if (ps->depth == 0 && ps->root_has)
+        return jp_array_root(ps, out, ps->root_cnt);
+    saved = ps->tail;
+
+    if (ps->depth + 1 > JSON_MAX_DEPTH)
+        return jp_fail(ps, RANGE, "嵌套深度超过 64 层");
+    base = (char *)jp_tmp_take(ps, JP_TMP_N * (int)sizeof(Json));
+    if (!base)
+        return jp_fail(ps, NOMEM, "arena 放不下数组");
+    tk = (Json *)base;
+    ps->i++;
+    ps->depth++;
+    if (jp_peek(ps) == ']') {
+        ps->depth--;
+        ps->i++;
+        jp_tmp_restore(ps, saved);
+        out->kind = JARR;
+        out->n = 0;
+        out->kids = 0;
+        return 0;
+    }
+    for (;;) {
+        Json *slot = 0;
+
+        if (cnt < JP_TMP_N) {
+            slot = &tk[cnt];
+        } else {
+            if (!cur || cur->n == JP_BLK_N) {
+                JpAb *b = (JpAb *)jp_tmp_take(ps, (int)sizeof(JpAb));
+
+                if (!b) {
+                    jp_tmp_restore(ps, saved);
+                    return jp_fail(ps, NOMEM, "arena 放不下数组");
+                }
+                b->next = 0;
+                b->n = 0;
+                if (cur)
+                    cur->next = b;
+                else
+                    head = b;
+                cur = b;
+            }
+            slot = &cur->v[cur->n];
+        }
+        memset(slot, 0, sizeof(Json));
+        {
+            int c0 = jp_peek(ps);
+
+            if (c0 == '-' || jp_digit(c0)) {
+                rc = jp_number_fast(ps, slot);
+            } else if (c0 == '"') {
+                rc = jp_read_string_fast(ps, &slot->s);
+                if (rc == 0)
+                    slot->kind = JSTR;
+            } else {
+                rc = jp_value(ps, slot);
+            }
+        }
+        if (rc) {
+            jp_tmp_restore(ps, saved);
+            return rc;
+        }
+        cnt++;
+        if (cnt > JP_TMP_N)
+            cur->n++;
+        {
+            int c = jp_peek(ps);
+
+            if (c == ',') {
+                ps->i++;
+                continue;
+            }
+            if (c == ']') {
+                ps->i++;
+                break;
+            }
+            jp_tmp_restore(ps, saved);
+            return jp_fail(ps, PARSE, "数组没有闭合");
+        }
+    }
+    ps->depth--;
+    if (cnt > 0x7fffffff / (int)sizeof(Json)) {
+        jp_tmp_restore(ps, saved);
+        return jp_fail(ps, NOMEM, "arena 放不下数组");
+    }
+    {
+        Json *kids = (Json *)ps->a->alloc(cnt * (int)sizeof(Json), 8);
+        JpAb *b = 0;
+        int off = 0;
+
+        if (!kids) {
+            jp_tmp_restore(ps, saved);
+            return jp_fail(ps, NOMEM, "arena 放不下数组");
+        }
+        if (cnt <= JP_TMP_N) {
+            memcpy(kids, tk, (size_t)cnt * sizeof(Json));
+        } else {
+            memcpy(kids, tk, (size_t)JP_TMP_N * sizeof(Json));
+            off = JP_TMP_N;
+            for (b = head; b; b = b->next) {
+                memcpy(kids + off, b->v, (size_t)b->n * sizeof(Json));
+                off += b->n;
+            }
+        }
+        jp_tmp_restore(ps, saved);
+        out->kind = JARR;
+        out->n = cnt;
+        out->kids = kids;
+    }
+    return 0;
+}
+
+static int jp_object(Jp *ps, Json *out)
+{
+    u8 *saved = ps->tail;
+    char *base = 0;
+    Json *tk = 0;
+    Str *ts = 0;
+    JpOb *head = 0;
+    JpOb *cur = 0;
+    int cnt = 0;
+    int rc = 0;
+
+    if (ps->depth + 1 > JSON_MAX_DEPTH)
+        return jp_fail(ps, RANGE, "嵌套深度超过 64 层");
+    base = (char *)jp_tmp_take(ps, JP_TMP_N
+                               * ((int)sizeof(Json) + (int)sizeof(Str)));
+    if (!base)
+        return jp_fail(ps, NOMEM, "arena 放不下对象");
+    tk = (Json *)base;
+    ts = (Str *)(base + JP_TMP_N * (int)sizeof(Json));
+    ps->i++;
+    ps->depth++;
+    if (jp_peek(ps) == '}') {
+        ps->depth--;
+        ps->i++;
+        jp_tmp_restore(ps, saved);
+        out->kind = JOBJ;
+        out->n = 0;
+        out->kids = 0;
+        out->keys = 0;
+        return 0;
+    }
+    for (;;) {
+        Json *slot = 0;
+        Str *kslot = 0;
+
+        if (cnt < JP_TMP_N) {
+            slot = &tk[cnt];
+            kslot = &ts[cnt];
+        } else {
+            if (!cur || cur->n == JP_BLK_N) {
+                JpOb *b = (JpOb *)jp_tmp_take(ps, (int)sizeof(JpOb));
+
+                if (!b) {
+                    jp_tmp_restore(ps, saved);
+                    return jp_fail(ps, NOMEM, "arena 放不下对象");
+                }
+                b->next = 0;
+                b->n = 0;
+                if (cur)
+                    cur->next = b;
+                else
+                    head = b;
+                cur = b;
+            }
+            slot = &cur->v[cur->n];
+            kslot = &cur->k[cur->n];
+        }
+        if (jp_peek(ps) != '"') {
+            jp_tmp_restore(ps, saved);
+            return jp_fail(ps, PARSE, "对象的键必须是字符串");
+        }
+        memset(kslot, 0, sizeof(Str));
+        rc = jp_read_string_fast(ps, kslot);
+        if (rc) {
+            jp_tmp_restore(ps, saved);
+            return rc;
+        }
+        if (jp_peek(ps) != ':') {
+            jp_tmp_restore(ps, saved);
+            return jp_fail(ps, PARSE, "键后面缺冒号");
+        }
+        ps->i++;
+        memset(slot, 0, sizeof(Json));
+        rc = jp_value(ps, slot);
+        if (rc) {
+            jp_tmp_restore(ps, saved);
+            return rc;
+        }
+        cnt++;
+        if (cnt > JP_TMP_N)
+            cur->n++;
+        {
+            int c = jp_peek(ps);
+
+            if (c == ',') {
+                ps->i++;
+                continue;
+            }
+            if (c == '}') {
+                ps->i++;
+                break;
+            }
+            jp_tmp_restore(ps, saved);
+            return jp_fail(ps, PARSE, "对象没有闭合");
+        }
+    }
+    ps->depth--;
+    if (cnt > 0x7fffffff / ((int)sizeof(Json) + (int)sizeof(Str))) {
+        jp_tmp_restore(ps, saved);
+        return jp_fail(ps, NOMEM, "arena 放不下对象");
+    }
+    {
+        int kbytes = cnt * (int)sizeof(Json);
+        int sbytes = cnt * (int)sizeof(Str);
+        char *blk = (char *)ps->a->alloc(kbytes + sbytes, 8);
+        Json *kids = 0;
+        Str *keys = 0;
+        JpOb *b = 0;
+        int off = 0;
+
+        if (!blk) {
+            jp_tmp_restore(ps, saved);
+            return jp_fail(ps, NOMEM, "arena 放不下对象");
+        }
+        kids = (Json *)blk;
+        keys = (Str *)(blk + kbytes);
+        if (cnt <= JP_TMP_N) {
+            memcpy(kids, tk, (size_t)kbytes);
+            memcpy(keys, ts, (size_t)sbytes);
+        } else {
+            memcpy(kids, tk, (size_t)JP_TMP_N * sizeof(Json));
+            memcpy(keys, ts, (size_t)JP_TMP_N * sizeof(Str));
+            off = JP_TMP_N;
+            for (b = head; b; b = b->next) {
+                memcpy(kids + off, b->v, (size_t)b->n * sizeof(Json));
+                memcpy(keys + off, b->k, (size_t)b->n * sizeof(Str));
+                off += b->n;
+            }
+        }
+        jp_tmp_restore(ps, saved);
+        out->kind = JOBJ;
+        out->n = cnt;
+        out->kids = kids;
+        out->keys = keys;
+    }
+    return 0;
+}
+
+static int jp_value(Jp *ps, Json *out)
+{
+    int c = jp_peek(ps);
 
     if (c < 0)
         return jp_fail(ps, PARSE, "值缺失：输入提前结束");
@@ -613,15 +1825,18 @@ static int jp_value(Jp *ps, Json *out)
     if (c == 'n')
         return jp_lit(ps, (char *)"null", 4, JNULL, out);
     if (c == '-' || jp_digit(c))
-        return jp_number(ps, out);
+        return jp_number_fast(ps, out);
     return jp_fail(ps, PARSE, "不是合法的 JSON 值");
 }
 
-/* 解析：[err_pos] 非空时，失败写出出错字节偏移（成功给 -1） */
+/* 解析：[err_pos] 非空时，失败写出出错字节偏移（成功给 -1）。
+   顶层数组先用旧 jp_count 预扫一次直接分配；其余单遍解析。任何失败都恢复
+   arena 并重跑旧两遍解析器，使错误码 / err_pos / 消息 / NOMEM 逐字节一致。 */
 Json!error json_parse_at(Arena *a, Str text, int *err_pos)
 {
     Jp ps = { 0 };
     Json v = { 0 };
+    Arena saved = { 0, 0, 0 };
     int rc = 0;
 
     if (err_pos)
@@ -630,26 +1845,79 @@ Json!error json_parse_at(Arena *a, Str text, int *err_pos)
         return err(INVAL, "json_parse: arena 为空");
     if (!text.s.data && text.s.len > 0)
         return err(INVAL, "json_parse: 输入指针为空");
+    saved = *a;
     ps.p = text.s.data;
     ps.n = (int)text.s.len;
     ps.i = 0;
     ps.a = a;
     ps.depth = 0;
     ps.msg = 0;
+    ps.tail = saved.end;
+    ps.root_cnt = 0;
+    ps.root_has = 0;
     /* 开头允许一个 UTF-8 BOM */
     if (ps.n >= 3 && (u8)ps.p[0] == 0xef && (u8)ps.p[1] == 0xbb
         && (u8)ps.p[2] == 0xbf)
         ps.i = 3;
     if (jp_ws(&ps) < 0)
         return err(INVAL, "json_parse: 输入为空");
-    rc = jp_value(&ps, &v);
-    if (rc == 0 && jp_ws(&ps) >= 0)
-        rc = jp_fail(&ps, PARSE, "顶层值后面还有多余内容");
+    {
+        int pre = 0;
+
+        if ((u8)ps.p[ps.i] == '[') {
+            int k = ps.i + 1;
+
+            while (k < ps.n && (ps.p[k] == ' ' || ps.p[k] == '\t'
+                                || ps.p[k] == '\r' || ps.p[k] == '\n'))
+                k++;
+            if (k < ps.n && (ps.p[k] == '-'
+                             || jp_digit((int)(u8)ps.p[k])))
+                pre = 1;
+        }
+        if (pre) {
+            int cnt = jp_count(&ps);
+
+            if (cnt < 0) {
+                rc = 1;
+            } else {
+                ps.root_cnt = cnt;
+                ps.root_has = 1;
+                rc = jp_value(&ps, &v);
+                if (rc == 0 && jp_ws(&ps) >= 0)
+                    rc = jp_fail(&ps, PARSE, "顶层值后面还有多余内容");
+            }
+        } else {
+            rc = jp_value(&ps, &v);
+            if (rc == 0 && jp_ws(&ps) >= 0)
+                rc = jp_fail(&ps, PARSE, "顶层值后面还有多余内容");
+        }
+    }
+    if (rc != 0) {
+        *a = saved;
+        ps.p = text.s.data;
+        ps.n = (int)text.s.len;
+        ps.i = 0;
+        ps.a = a;
+        ps.depth = 0;
+        ps.msg = 0;
+        ps.tail = saved.end;
+        ps.root_cnt = 0;
+        ps.root_has = 0;
+        v = (Json){ 0 };
+        if (ps.n >= 3 && (u8)ps.p[0] == 0xef && (u8)ps.p[1] == 0xbb
+            && (u8)ps.p[2] == 0xbf)
+            ps.i = 3;
+        (void)jp_ws(&ps);
+        rc = jp_value_slow(&ps, &v);
+        if (rc == 0 && jp_ws(&ps) >= 0)
+            rc = jp_fail(&ps, PARSE, "顶层值后面还有多余内容");
+    }
     if (rc != 0) {
         if (err_pos)
             *err_pos = ps.i;
         return err(rc, ps.msg ? ps.msg : (const char *)"JSON 语法错误");
     }
+    a->end = saved.end;
     return v;
 }
 
@@ -663,16 +1931,23 @@ Json!error json_parse(Arena *a, Str text)
 
 /* ---- 访问 ---- */
 
-/* 对象取键：重复键返回**最后**一个；找不到 / 不是对象给 0 */
+/* 对象取键：重复键返回**最后**一个；找不到 / 不是对象给 0。
+   key 的长度算一次；逐项先比长度再比字节（与 cmp_cstr 语义一致，含空串）。 */
 Json *get(Json *self, char *key)
 {
-    int i = 0;
+    int i = 0, klen = 0;
 
     if (!self || !key || self->kind != JOBJ || !self->kids || !self->keys)
         return 0;
-    for (i = self->n - 1; i >= 0; i--)
-        if ((&self->keys[i])->cmp_cstr(key) == 0)
+    klen = (int)strlen(key);
+    for (i = self->n - 1; i >= 0; i--) {
+        Str k = self->keys[i];
+
+        if (k.s.len != klen)
+            continue;
+        if (klen == 0 || memcmp(k.s.data, key, (size_t)klen) == 0)
             return &self->kids[i];
+    }
     return 0;
 }
 
@@ -750,7 +2025,7 @@ struct Jw {
 
 static void jw_bytes(Jw *w, char *p, int n)
 {
-    if (w->over || w->bad)
+    if ((w->over | w->bad) != 0)
         return;
     if (n < 0) {
         w->over = 1;
@@ -768,7 +2043,7 @@ static void jw_bytes(Jw *w, char *p, int n)
 
 static void jw_ch(Jw *w, char c)
 {
-    if (w->over || w->bad)
+    if ((w->over | w->bad) != 0)
         return;
     if (w->dst) {
         if (w->len + 1 > w->cap) {
@@ -782,17 +2057,23 @@ static void jw_ch(Jw *w, char c)
 
 static void jw_lit(Jw *w, char *lit, int n) { jw_bytes(w, lit, n); }
 
-/* 美化模式下的换行 + 缩进 */
+/* 美化模式下的换行 + 缩进（空格用 run 写，不再每个空格一次 jw_ch） */
 static void jw_nl(Jw *w)
 {
-    int k = 0, n = 0;
+    static char sp[65] =
+        "                                                                ";
+    int n = 0;
 
     if (w->indent <= 0)
         return;
     jw_ch(w, '\n');
     n = w->indent * w->depth;
-    for (k = 0; k < n; k++)
-        jw_ch(w, ' ');
+    while (n > 0) {
+        int k = n > 64 ? 64 : n;
+
+        jw_bytes(w, sp, k);
+        n -= k;
+    }
 }
 
 /* 一个码点写成 UTF-8（json_unescape 用） */
@@ -804,121 +2085,124 @@ static void jw_cp(Jw *w, int cp)
     jw_bytes(w, tmp, n);
 }
 
-/* 只转义内容、不加引号：`"` `\` 与 < 0x20 的控制字符，其余字节（含 UTF-8）原样 */
+/* 只转义内容、不加引号：`"` `\` 与 < 0x20 的控制字符，其余字节（含 UTF-8）原样。
+   普通字节用 SWAR 扫 + run 拷贝，转义字节查表 jp_esc_map。 */
 static void jw_escaped(Jw *w, Str s)
 {
     char *hx = (char *)"0123456789abcdef";
-    int i = 0;
+    char *p = s.s.data;
+    int n = s.s.len, i = 0, run = 0;
 
-    if (w->over || w->bad || !s.s.data)
+    if (w->over || w->bad || !p)
         return;
-    for (i = 0; i < s.s.len; i++) {
-        int c = (int)(u8)s.s.data[i];
+    while (i < n) {
+        int c = 0, m = 0;
 
-        switch (c) {
-        case '"':
-            jw_lit(w, (char *)"\\\"", 2);
-            break;
-        case '\\':
-            jw_lit(w, (char *)"\\\\", 2);
-            break;
-        case 0x08:
-            jw_lit(w, (char *)"\\b", 2);
-            break;
-        case 0x0c:
-            jw_lit(w, (char *)"\\f", 2);
-            break;
-        case 0x0a:
-            jw_lit(w, (char *)"\\n", 2);
-            break;
-        case 0x0d:
-            jw_lit(w, (char *)"\\r", 2);
-            break;
-        case 0x09:
-            jw_lit(w, (char *)"\\t", 2);
-            break;
-        default:
-            if (c < 0x20) {
-                char t[6] = { 0 };
+        if (i + 8 <= n) {
+            u64 x = 0;
+            u64 bad = 0;
 
-                t[0] = '\\';
-                t[1] = 'u';
-                t[2] = '0';
-                t[3] = '0';
-                t[4] = hx[(c >> 4) & 0xf];
-                t[5] = hx[c & 0xf];
-                jw_bytes(w, t, 6);
-            } else {
-                jw_ch(w, (char)c);
+            memcpy(&x, p + i, 8);
+            bad = jp_less_mask(x, 0x20) | jp_eq_mask(x, '"')
+                | jp_eq_mask(x, '\\');
+            if (bad == 0ull) {
+                i += 8;
+                continue;
             }
-            break;
+            i += jp_lane0(bad);
         }
-    }
-}
-
-/* json_escape 的反向：非法转义置 bad */
-static void jw_unescaped(Jw *w, Str s)
-{
-    int i = 0;
-
-    if (w->over || w->bad || !s.s.data)
-        return;
-    while (i < s.s.len) {
-        int c = (int)(u8)s.s.data[i];
-
-        if (c != '\\') {
-            jw_ch(w, (char)c);
+        c = (int)(u8)p[i];
+        m = (int)jp_esc_map[c];
+        if (m == 0) {
             i++;
             continue;
         }
+        if (i > run)
+            jw_bytes(w, p + run, i - run);
+        if (m == 1) {
+            char t[6] = { 0 };
+
+            t[0] = '\\';
+            t[1] = 'u';
+            t[2] = '0';
+            t[3] = '0';
+            t[4] = hx[(c >> 4) & 0xf];
+            t[5] = hx[c & 0xf];
+            jw_bytes(w, t, 6);
+        } else {
+            char t2[2] = { 0 };
+
+            t2[0] = '\\';
+            t2[1] = (char)m;
+            jw_bytes(w, t2, 2);
+        }
         i++;
-        if (i >= s.s.len) {
+        run = i;
+        if (w->over)
+            return;
+    }
+    if (i > run)
+        jw_bytes(w, p + run, i - run);
+}
+
+/* json_escape 的反向：非法转义置 bad。普通字节 run 拷贝，转义查 jp_unesc_map */
+static void jw_unescaped(Jw *w, Str s)
+{
+    char *p = s.s.data;
+    int n = s.s.len, i = 0, run = 0;
+
+    if (w->over || w->bad || !p)
+        return;
+    while (i < n) {
+        int c = 0, v = 0;
+
+        if (i + 8 <= n) {
+            u64 x = 0;
+            u64 bs = 0;
+
+            memcpy(&x, p + i, 8);
+            bs = jp_eq_mask(x, '\\');
+            if (bs == 0ull) {
+                i += 8;
+                continue;
+            }
+            i += jp_lane0(bs);
+        }
+        c = (int)(u8)p[i];
+        if (c != '\\') {
+            i++;
+            continue;
+        }
+        if (i > run)
+            jw_bytes(w, p + run, i - run);
+        i++;
+        if (i >= n) {
             w->bad = 1;
             return;
         }
-        c = (int)(u8)s.s.data[i];
-        switch (c) {
-        case '"':
-            jw_ch(w, '"');
+        c = (int)(u8)p[i];
+        v = (int)jp_unesc_map[c];
+        if (v == 0) {
+            w->bad = 1;
+            return;
+        }
+        if (v != 0xff) {
+            jw_ch(w, (char)v);
             i++;
-            break;
-        case '\\':
-            jw_ch(w, '\\');
-            i++;
-            break;
-        case '/':
-            jw_ch(w, '/');
-            i++;
-            break;
-        case 'b':
-            jw_ch(w, (char)0x08);
-            i++;
-            break;
-        case 'f':
-            jw_ch(w, (char)0x0c);
-            i++;
-            break;
-        case 'n':
-            jw_ch(w, (char)0x0a);
-            i++;
-            break;
-        case 'r':
-            jw_ch(w, (char)0x0d);
-            i++;
-            break;
-        case 't':
-            jw_ch(w, (char)0x09);
-            i++;
-            break;
-        case 'u': {
+            run = i;
+            if (w->over)
+                return;
+            continue;
+        }
+        {
             int cp = 0, k = 0;
 
-            if (i + 4 >= s.s.len) {
+            if (i + 4 >= n) {
                 w->bad = 1;
                 return;
             }
             for (k = 1; k <= 4; k++) {
-                int h = jp_hex((int)(u8)s.s.data[i + k]);
+                int h = jp_hex((int)(u8)p[i + k]);
 
                 if (h < 0) {
                     w->bad = 1;
@@ -930,13 +2214,12 @@ static void jw_unescaped(Jw *w, Str s)
             if (cp >= 0xd800 && cp <= 0xdbff) {
                 int lo = 0;
 
-                if (i + 5 >= s.s.len || s.s.data[i] != '\\'
-                    || s.s.data[i + 1] != 'u') {
+                if (i + 5 >= n || p[i] != '\\' || p[i + 1] != 'u') {
                     w->bad = 1;
                     return;
                 }
                 for (k = 0; k < 4; k++) {
-                    int h = jp_hex((int)(u8)s.s.data[i + 2 + k]);
+                    int h = jp_hex((int)(u8)p[i + 2 + k]);
 
                     if (h < 0) {
                         w->bad = 1;
@@ -955,13 +2238,13 @@ static void jw_unescaped(Jw *w, Str s)
                 return;
             }
             jw_cp(w, cp);
-            break;
-        }
-        default:
-            w->bad = 1;
-            return;
+            run = i;
+            if (w->over)
+                return;
         }
     }
+    if (i > run)
+        jw_bytes(w, p + run, i - run);
 }
 
 /* 十进制指数：|x| 落在 [10^e, 10^(e+1))；x 为 0 给 0（调用方不喂 inf/nan） */
@@ -1148,6 +2431,24 @@ int write(Json *self, char *dst, int cap)
     return jw_render(self, dst, cap, 0);
 }
 
+/* 单遍紧凑输出（调用方已知容量足够）：边写边检查，写满返回 -1。
+   契约与 `write` 的区别：不先量长度，失败时 dst 内容未定义（可能写了半截）；
+   成功写 NUL 结尾并返回字节数（不含 NUL）。cap 包含结尾 NUL。 */
+int write_unchecked(Json *self, char *dst, int cap)
+{
+    Jw w = { 0 };
+
+    if (!dst || cap <= 0)
+        return -1;
+    w.dst = dst;
+    w.cap = cap - 1;
+    jw_value(&w, self);
+    if (w.over || w.bad)
+        return -1;
+    dst[w.len] = 0;
+    return w.len;
+}
+
 /* 美化输出：每层缩进 indent 个空格，indent <= 0 当 2 */
 int write_pretty(Json *self, char *dst, int cap, int indent)
 {
@@ -1164,6 +2465,22 @@ int json_escape(Str s, char *dst, int cap)
         return -1;
     jw_escaped(&m, s);
     if (m.over || m.bad || m.len + 1 > cap)
+        return -1;
+    w.dst = dst;
+    w.cap = cap - 1;
+    jw_escaped(&w, s);
+    if (w.over || w.bad)
+        return -1;
+    dst[w.len] = 0;
+    return w.len;
+}
+
+/* 单遍 json_escape（已知容量足够）：写满/非法返回 -1，失败时 dst 未定义 */
+int json_escape_unchecked(Str s, char *dst, int cap)
+{
+    Jw w = { 0 };
+
+    if (!dst || cap <= 0)
         return -1;
     w.dst = dst;
     w.cap = cap - 1;
@@ -1192,6 +2509,117 @@ int json_unescape(Str s, char *dst, int cap)
         return -1;
     dst[w.len] = 0;
     return w.len;
+}
+
+/* 单遍 json_unescape（已知容量足够）：写满/非法返回 -1，失败时 dst 未定义 */
+int json_unescape_unchecked(Str s, char *dst, int cap)
+{
+    Jw w = { 0 };
+
+    if (!dst || cap <= 0)
+        return -1;
+    w.dst = dst;
+    w.cap = cap - 1;
+    jw_unescaped(&w, s);
+    if (w.over || w.bad)
+        return -1;
+    dst[w.len] = 0;
+    return w.len;
+}
+
+/* 数字快路径对拍：json_parse 的 num 位型必须与 parse_f64 逐位一致
+   （parse_f64 报 RANGE 时 json_parse 夹到同号 inf）。返回 0 一致。 */
+static int jp_test_num_eq(Arena *pa, char *lit)
+{
+    int len = (int)strlen(lit);
+    f64 want = 0.0;
+    u64 wb = 0, gb = 0;
+    Json d = { 0 };
+    int pos = -7, perr = 0, berr = 0;
+
+    pa->reset();
+    parse_f64((char[:]){ lit, len }, &want) catch e {
+        perr = 1;
+        goto parsed;
+    };
+parsed:
+    if (perr) {
+        f64 big = 1.0e308;
+
+        want = big * 10.0;
+        if (lit[0] == '-')
+            want = -want;
+    }
+    d = pa->json_parse_at((Str){ (char[:]){ lit, len } }, &pos) catch e {
+        berr = 1;
+        goto done;
+    };
+done:
+    if (berr)
+        return 1;
+    if (pos != -1 || d.kind != JNUM || d.raw.s.len != len)
+        return 2;
+    memcpy(&wb, &want, 8);
+    memcpy(&gb, &d.num, 8);
+    if (wb != gb)
+        return 3;
+    return 0;
+}
+
+/* 自测用小构造器：把非负十进制整数 / 数组 / 对象文本写进 dst，返回长度 */
+static int jp_test_put_int(char *dst, int v)
+{
+    char tmp[16] = { 0 };
+    int n = 0, i = 0;
+
+    if (v == 0) {
+        dst[0] = '0';
+        return 1;
+    }
+    while (v > 0) {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    for (i = 0; i < n; i++)
+        dst[i] = tmp[n - 1 - i];
+    return n;
+}
+
+static int jp_test_mk_arr(char *text, int cnt, int trailing)
+{
+    int n = 0, k = 0;
+
+    text[n++] = '[';
+    for (k = 0; k < cnt; k++) {
+        if (k > 0)
+            text[n++] = ',';
+        n += jp_test_put_int(text + n, k);
+    }
+    if (trailing)
+        text[n++] = ',';
+    text[n++] = ']';
+    return n;
+}
+
+static int jp_test_mk_obj(char *text, int cnt, int trailing)
+{
+    int n = 0, k = 0;
+
+    text[n++] = '{';
+    for (k = 0; k < cnt; k++) {
+        if (k > 0)
+            text[n++] = ',';
+        text[n++] = '"';
+        text[n++] = 'k';
+        n += jp_test_put_int(text + n, k);
+        text[n++] = '"';
+        text[n++] = ':';
+        n += jp_test_put_int(text + n, k);
+    }
+    if (trailing)
+        text[n++] = ',';
+    text[n++] = '}';
+    return n;
 }
 
 /* ---- 自测 ---- */
@@ -1891,4 +3319,506 @@ test "json_escape / json_unescape 往返" {
         if (raw.s.data != text + 1 || raw.s.len != 5)
             return err(270, "raw 不是输入的视图");
     }
+}
+
+test "单遍 write_unchecked / escape / unescape 与旧 API 逐字节一致" {
+    u8 buf[4096] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    Json doc = try pa->json_parse(SS("{\"a\":[1,2],\"b\":{\"c\":\"x y\\n\\t\"},\"d\":\"\\u4e2d\"}"));
+    char o1[512] = { 0 };
+    char o2[512] = { 0 };
+    char p1[1024] = { 0 };
+    char p2[1024] = { 0 };
+    char esc1[128] = { 0 };
+    char esc2[128] = { 0 };
+    char un1[128] = { 0 };
+    char un2[128] = { 0 };
+    Str src = str((char *)"a\"b\\c\nd\te\xe4\xb8\xad");
+    int n1 = 0, n2 = 0;
+    int i = 0, comp = 0;
+
+    comp = doc.write(o1, sizeof o1);
+    n2 = doc.write_unchecked(o2, sizeof o2);
+    if (comp != n2 || comp <= 0 || strcmp(o1, o2) != 0)
+        return err(280, "write_unchecked 与 write 不一致");
+    /* 容量刚好够与不够 */
+    if (doc.write_unchecked(o2, comp) != -1)
+        return err(283, "write_unchecked 少 1 字节应当失败");
+    if (doc.write_unchecked(o2, comp + 1) != comp)
+        return err(284, "write_unchecked 刚好够应当成功");
+    if (doc.write_unchecked(0, 64) != -1 || doc.write_unchecked(o2, 0) != -1)
+        return err(285, "write_unchecked dst/cap 非法应当失败");
+    n1 = doc.write_pretty(p1, sizeof p1, 2);
+    {
+        Jw w = { 0 };
+
+        w.dst = p2;
+        w.cap = (int)sizeof p2 - 1;
+        w.indent = 2;
+        jw_value(&w, &doc);
+        if (w.over || w.bad)
+            return err(281, "pretty unchecked 失败");
+        p2[w.len] = 0;
+        n2 = w.len;
+    }
+    if (n1 != n2 || strcmp(p1, p2) != 0)
+        return err(282, "pretty 单遍与 write_pretty 不一致");
+
+    n1 = json_escape(src, esc1, sizeof esc1);
+    n2 = json_escape_unchecked(src, esc2, sizeof esc2);
+    if (n1 != n2 || n1 <= 0 || strcmp(esc1, esc2) != 0)
+        return err(286, "json_escape_unchecked 不一致");
+    if (json_escape_unchecked(src, esc2, n1) != -1)
+        return err(287, "escape_unchecked 少 1 字节应当失败");
+    if (json_escape_unchecked(src, esc2, n1 + 1) != n1)
+        return err(288, "escape_unchecked 刚好够应当成功");
+    n1 = json_unescape(str(esc1), un1, sizeof un1);
+    n2 = json_unescape_unchecked(str(esc1), un2, sizeof un2);
+    if (n1 != n2 || n1 <= 0 || memcmp(un1, un2, (size_t)n1) != 0)
+        return err(289, "json_unescape_unchecked 不一致");
+    if (json_unescape_unchecked(str(esc1), un2, n1) != -1)
+        return err(290, "unescape_unchecked 少 1 字节应当失败");
+    if (json_unescape_unchecked(str((char *)"\\q"), un2, sizeof un2) != -1)
+        return err(291, "unescape_unchecked 非法转义应当失败");
+    if (json_escape_unchecked(src, 0, 64) != -1
+        || json_unescape_unchecked(src, 0, 64) != -1)
+        return err(292, "unchecked dst 非法应当失败");
+    /* 含所有控制字符的串：对每个字节与旧实现一致 */
+    for (i = 0; i < 256; i++) {
+        char in[3] = { 'a', (char)i, 'b' };
+
+        n1 = json_escape((Str){ (char[:]){ in, 3 } }, esc1, sizeof esc1);
+        n2 = json_escape_unchecked((Str){ (char[:]){ in, 3 } }, esc2, sizeof esc2);
+        if (n1 != n2 || n1 < 0 || strcmp(esc1, esc2) != 0)
+            return err(293, "逐字节转义不一致");
+    }
+}
+
+test "SWAR 空白 / 长字符串 / 多转义与纠错位置" {
+    u8 buf[65536] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    char big[2048] = { 0 };
+    int i = 0, pos = -7, id = 0;
+    Json *o = 0;
+    Json *arr = 0;
+
+    /* 长字符串（超过 8 字节的 SWAR 块边界）与空白 */
+    for (i = 0; i < 100; i++)
+        big[i] = (char)('a' + (i % 26));
+    big[100] = 0;
+    {
+        Json d = { 0 };
+        Str ks = str((char *)"k");
+        char text[256] = { 0 };
+
+        memcpy(text, "{\"k\":\"", 6);
+        memcpy(text + 6, big, 100);
+        text[106] = '"';
+        text[107] = '}';
+        d = try pa->json_parse((Str){ (char[:]){ text, 108 } });
+        (void)ks;
+        o = d.get("k");
+        if (!o || o->kind != JSTR || o->s.s.len != 100
+            || memcmp(o->s.s.data, big, 100) != 0)
+            return err(300, "长字符串解析不对");
+    }
+    /* 长字符串里夹转义、控制字符位置 */
+    {
+        Json d = { 0 };
+        char text[256] = { 0 };
+
+        memcpy(text, "{\"k\":\"", 6);
+        memcpy(text + 6, big, 50);
+        text[56] = '\\';
+        text[57] = 'n';
+        memcpy(text + 58, big, 50);
+        text[108] = '"';
+        text[109] = '}';
+        d = try pa->json_parse((Str){ (char[:]){ text, 110 } });
+        o = d.get("k");
+        if (!o || o->s.s.len != 101 || o->s.s.data[50] != '\n'
+            || memcmp(o->s.s.data + 51, big, 50) != 0)
+            return err(301, "含转义的长字符串不对");
+    }
+    /* 出错位置与旧实现一致：字符串内部错误 err_pos = 开引号 */
+    {
+        char ctl[13] = { '[', '1', ',', '\n', '\t', '"', 'a', 'b', 1,
+                         'c', 'd', '"', ']' };
+        char *bad[6] = { (char *)"{\"k\":\"abc\\qdef\"}",
+                         ctl,
+                         (char *)"  {\"x\": \"\\ud83d\"}",
+                         (char *)"[\"\\u12\"]",
+                         (char *)"{\"k\":\"abc",
+                         (char *)"{\"k\":\"abc\\" };
+        int bl[6] = { 16, 13, 17, 8, 9, 10 };
+        int at[6] = { 5, 5, 8, 1, 0, 0 };
+
+        for (i = 0; i < 6; i++) {
+            pos = -99;
+            pa->reset();
+            pa->json_parse_at((Str){ (char[:]){ bad[i], bl[i] } }, &pos) catch e {
+                id = e.id;
+                goto bad_next;
+            };
+            return err(302, "坏字符串没有报错");
+bad_next:
+            if (id != PARSE)
+                return err(303, "坏字符串错误码不是 PARSE");
+            if (pos != at[i])
+                return err(304, "坏字符串 err_pos 不对");
+        }
+    }
+    /* 百元素字符串数组（SWAR 块与尾部） */
+    {
+        char text[4096] = { 0 };
+        int n = 0;
+
+        text[n++] = '[';
+        for (i = 0; i < 100; i++) {
+            if (i > 0)
+                text[n++] = ',';
+            text[n++] = '"';
+            memcpy(text + n, big, 20);
+            n += 20;
+            text[n++] = '"';
+        }
+        text[n++] = ']';
+        pa->reset();
+        {
+            Json d = try pa->json_parse((Str){ (char[:]){ text, n } });
+
+            arr = &d;
+            if (arr->count() != 100 || arr->at(99)->s.s.len != 20
+                || memcmp(arr->at(99)->s.s.data, big, 20) != 0)
+                return err(305, "百元素字符串数组不对");
+        }
+    }
+}
+
+test "单遍容器解析：空/1/16/17/1000 项、嵌套、错误位置与临时区归还" {
+    u8 abuf[262144] = { 0 };
+    Arena a = arena_make(abuf, sizeof abuf);
+    Arena *pa = &a;
+    char text[32768] = { 0 };
+    char big_arr[8192] = { 0 };
+    int big_n = 0;
+    int sizes[7] = { 0, 1, 16, 17, 64, 65, 1000 };
+    int base_off = 0, si = 0, i = 0, n = 0, pos = -99, id = 0;
+    Json d = { 0 };
+
+    pa->reset();
+    d = try pa->json_parse(SS("[]"));
+    base_off = pa->used();
+    if (d.kind != JARR || d.n != 0 || d.kids != 0 || base_off > 8)
+        return err(310, "空数组解析或对齐基准不对");
+    pa->reset();
+    d = try pa->json_parse(SS("{}"));
+    if (d.kind != JOBJ || d.n != 0 || d.kids != 0 || d.keys != 0
+        || pa->used() != base_off)
+        return err(311, "空对象解析不对");
+    pa->reset();
+    d = try pa->json_parse(SS("[[],{}]"));
+    if (d.count() != 2 || d.at(0)->n != 0 || d.at(1)->n != 0)
+        return err(312, "嵌套空容器解析不对");
+
+    for (si = 0; si < 7; si++) {
+        int cnt = sizes[si];
+
+        n = jp_test_mk_arr(text, cnt, 0);
+        if (cnt == 1000) {
+            memcpy(big_arr, text, (size_t)n);
+            big_n = n;
+        }
+        pa->reset();
+        d = try pa->json_parse((Str){ (char[:]){ text, n } });
+        if (d.kind != JARR || d.n != cnt || d.count() != cnt)
+            return err(320 + si, "数组元素个数不对");
+        if (cnt == 0) {
+            if (d.kids != 0 || pa->used() != base_off)
+                return err(330 + si, "空数组不应分配或占用临时区");
+        } else {
+            if (d.at(0)->num != 0.0 || d.at(cnt - 1)->num != (f64)(cnt - 1))
+                return err(340 + si, "数组首尾元素值不对");
+            if (pa->used() != base_off + cnt * (int)sizeof(Json))
+                return err(350 + si, "尾部临时区没有归还（数组 used 不对）");
+        }
+
+        n = jp_test_mk_obj(text, cnt, 0);
+        pa->reset();
+        d = try pa->json_parse((Str){ (char[:]){ text, n } });
+        if (d.kind != JOBJ || d.n != cnt || d.count() != cnt)
+            return err(360 + si, "对象成员个数不对");
+        if (cnt == 0) {
+            if (d.kids != 0 || d.keys != 0 || pa->used() != base_off)
+                return err(370 + si, "空对象不应分配或占用临时区");
+        } else {
+            char exp[16] = { 0 };
+            char tmp[16] = { 0 };
+            int el = 0, tl = 0, v = cnt - 1, kk = 0, kb = 0, expect = 0;
+            Str ks = d.key(0);
+            Str kl = d.key(cnt - 1);
+
+            if (ks.s.len != 2 || ks.s.data[0] != 'k' || ks.s.data[1] != '0')
+                return err(380 + si, "对象首键不对");
+            exp[el++] = 'k';
+            if (v == 0) {
+                exp[el++] = '0';
+            } else {
+                while (v > 0) {
+                    tmp[tl++] = (char)('0' + (v % 10));
+                    v /= 10;
+                }
+            }
+            while (tl > 0)
+                exp[el++] = tmp[--tl];
+            if (kl.s.len != el || memcmp(kl.s.data, exp, (size_t)el) != 0)
+                return err(390 + si, "对象末键名不对");
+            if (d.get("k0") == 0 || d.get("k0")->num != 0.0
+                || d.kids[cnt - 1].num != (f64)(cnt - 1))
+                return err(400 + si, "对象键值不对");
+            for (kk = 0; kk < cnt; kk++) {
+                int dg = 1, vv = kk;
+
+                while (vv >= 10) {
+                    dg++;
+                    vv /= 10;
+                }
+                kb += 1 + dg + 1;
+            }
+            expect = ((base_off + kb + 7) & ~7)
+                + cnt * ((int)sizeof(Json) + (int)sizeof(Str));
+            if (pa->used() != expect)
+                return err(410 + si, "尾部临时区没有归还（对象 used 不对）");
+        }
+    }
+
+    /* 17 项以上的错误位置（旧两遍解析器的口径，由回退路径保证） */
+    n = jp_test_mk_arr(text, 17, 1);
+    pos = -99;
+    pa->reset();
+    pa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+        id = e.id;
+        goto arr_trailing;
+    };
+    return err(420, "17 项尾部逗号没有报错");
+arr_trailing:
+    if (id != PARSE || pos != n - 1)
+        return err(421, "17 项尾部逗号的 err_pos 不对");
+
+    n = jp_test_mk_arr(text, 17, 0);
+    n--;
+    pos = -99;
+    pa->reset();
+    pa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+        id = e.id;
+        goto arr_unclosed;
+    };
+    return err(422, "17 项未闭合没有报错");
+arr_unclosed:
+    if (id != PARSE || pos != 0)
+        return err(423, "17 项未闭合的 err_pos 不对");
+
+    n = jp_test_mk_arr(text, 17, 0);
+    text[n - 1] = '}';
+    pos = -99;
+    pa->reset();
+    pa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+        id = e.id;
+        goto arr_mismatch;
+    };
+    return err(424, "17 项括号不配没有报错");
+arr_mismatch:
+    if (id != PARSE || pos != 0)
+        return err(425, "17 项括号不配的 err_pos 不对");
+
+    n = jp_test_mk_arr(text, 17, 0);
+    for (i = 0; i < n; i++)
+        if (text[i] == ',')
+            text[i] = ' ';
+    pos = -99;
+    pa->reset();
+    pa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+        id = e.id;
+        goto arr_nocomma;
+    };
+    return err(426, "17 项缺逗号没有报错");
+arr_nocomma:
+    if (id != PARSE || pos != 3)
+        return err(427, "17 项缺逗号的 err_pos 不对");
+
+    n = jp_test_mk_obj(text, 17, 1);
+    pos = -99;
+    pa->reset();
+    pa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+        id = e.id;
+        goto obj_trailing;
+    };
+    return err(428, "17 项对象尾部逗号没有报错");
+obj_trailing:
+    if (id != PARSE || pos != n - 1)
+        return err(429, "17 项对象尾部逗号的 err_pos 不对");
+
+    n = jp_test_mk_obj(text, 17, 0);
+    n--;
+    pos = -99;
+    pa->reset();
+    pa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+        id = e.id;
+        goto obj_unclosed;
+    };
+    return err(430, "17 项对象未闭合没有报错");
+obj_unclosed:
+    if (id != PARSE || pos != 0)
+        return err(431, "17 项对象未闭合的 err_pos 不对");
+
+    n = jp_test_mk_obj(text, 17, 0);
+    for (i = 0; i < n; i++) {
+        if (text[i] == ':') {
+            text[i] = ' ';
+            break;
+        }
+    }
+    pos = -99;
+    pa->reset();
+    pa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+        id = e.id;
+        goto obj_nocolon;
+    };
+    return err(432, "17 项对象缺冒号没有报错");
+obj_nocolon:
+    if (id != PARSE || pos != 6)
+        return err(433, "17 项对象缺冒号的 err_pos 不对");
+
+    /* NOMEM：小 arena 下 17 项容器报 NOMEM 且 err_pos = 0（旧口径） */
+    {
+        u8 tiny[8] = { 0 };
+        Arena ta = arena_make(tiny, sizeof tiny);
+        Arena *tpa = &ta;
+
+        n = jp_test_mk_arr(text, 17, 0);
+        pos = -99;
+        tpa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+            id = e.id;
+            goto tiny_arr;
+        };
+        return err(434, "小 arena 数组没有报 NOMEM");
+tiny_arr:
+        if (id != NOMEM || pos != 0)
+            return err(435, "小 arena 数组的 NOMEM/err_pos 不对");
+        n = jp_test_mk_obj(text, 17, 0);
+        pos = -99;
+        tpa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+            id = e.id;
+            goto tiny_obj;
+        };
+        return err(436, "小 arena 对象没有报 NOMEM");
+tiny_obj:
+        if (id != NOMEM || pos != 0)
+            return err(437, "小 arena 对象的 NOMEM/err_pos 不对");
+    }
+
+    /* 紧 arena：正好只够旧实现最终数组（72000B）时，临时区放不下应回退并成功 */
+    {
+        u8 tight[72016] = { 0 };
+        u8 *tp = &tight[0];
+        int off = (int)((usize)tp & 7u);
+        Arena ta = arena_make(tp + (off ? 8 - off : 0), 72000);
+        Arena *tpa = &ta;
+        Json d2 = { 0 };
+
+        d2 = try tpa->json_parse((Str){ (char[:]){ big_arr, big_n } });
+        if (d2.count() != 1000 || d2.at(0)->num != 0.0
+            || d2.at(999)->num != 999.0 || ta.used() != 72000)
+            return err(438, "紧 arena 回退旧解析器不对");
+    }
+
+    /* 嵌套 64 层（最内层 17 项，跨块）成功；65 层报 RANGE 且 err_pos=64 */
+    {
+        int d64 = 63, k = 0;
+
+        n = 0;
+        for (k = 0; k < d64; k++)
+            text[n++] = '[';
+        n += jp_test_mk_arr(text + n, 17, 0);
+        for (k = 0; k < d64; k++)
+            text[n++] = ']';
+        pa->reset();
+        d = try pa->json_parse((Str){ (char[:]){ text, n } });
+        if (d.kind != JARR || d.count() != 1)
+            return err(439, "64 层嵌套解析不对");
+        {
+            Json *p = &d;
+
+            for (k = 0; k < d64; k++)
+                p = p->at(0);
+            if (!p || p->kind != JARR || p->count() != 17
+                || p->at(16)->num != 16.0)
+                return err(440, "64 层最内层 17 项不对");
+        }
+        n = 0;
+        for (k = 0; k < 64; k++)
+            text[n++] = '[';
+        n += jp_test_mk_arr(text + n, 17, 0);
+        for (k = 0; k < 64; k++)
+            text[n++] = ']';
+        pos = -99;
+        pa->reset();
+        pa->json_parse_at((Str){ (char[:]){ text, n } }, &pos) catch e {
+            id = e.id;
+            goto deep65;
+        };
+        return err(441, "65 层嵌套没有报错");
+deep65:
+        if (id != RANGE || pos != 64)
+            return err(442, "65 层嵌套的 RANGE/err_pos 不对");
+    }
+}
+
+test "数字快路径：小数/指数与 parse_f64 逐位一致及边界" {
+    u8 buf[4096] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    Arena *pa = &a;
+    char *lits[48] = {
+        (char *)"0", (char *)"-0", (char *)"0.0", (char *)"-0.0",
+        (char *)"0e0", (char *)"-0e0", (char *)"0.000", (char *)"-0.000e-999",
+        (char *)"0e999", (char *)"-0e-999", (char *)"1", (char *)"-1",
+        (char *)"1e0", (char *)"1e1", (char *)"1e22", (char *)"1e23",
+        (char *)"1e32", (char *)"1e33", (char *)"1e64", (char *)"1e308",
+        (char *)"1e309", (char *)"1e400", (char *)"1e401", (char *)"1e99999",
+        (char *)"-1e400", (char *)"1e-1", (char *)"1e-7", (char *)"1e-22",
+        (char *)"1e-23", (char *)"1e-308", (char *)"1e-320", (char *)"1e-324",
+        (char *)"1e-400", (char *)"1e-401", (char *)"1e-99999",
+        (char *)"1.7976931348623157e308", (char *)"1.7976931348623159e308",
+        (char *)"2.2250738585072014e-308", (char *)"4.9406564584124654e-324",
+        (char *)"5e-324", (char *)"0.1", (char *)"-2.25e3",
+        (char *)"3.141592653589793", (char *)"9007199254740993",
+        (char *)"123456789012345678901234567890",
+        (char *)"0.1234567890123456789012345",
+        (char *)"1.234567890123456789012345e-30",
+        (char *)"-123456789012345678901234567890.12345678901234567890e-99"
+    };
+    int i = 0, rc = 0, n = 0;
+    Json d = { 0 };
+    char out[64] = { 0 };
+
+    for (i = 0; i < 48; i++) {
+        rc = jp_test_num_eq(pa, lits[i]);
+        if (rc != 0)
+            return err(450 + i, "小数/指数快路径与 parse_f64 不是逐位一致");
+    }
+    pa->reset();
+    d = try pa->json_parse(SS("[1e400,-1e400,1e-400,-0.0,1.5e-2]"));
+    if (d.count() != 5)
+        return err(500, "数字边界数组个数不对");
+    if (d.at(0)->num != json_inf() || d.at(1)->num != -json_inf())
+        return err(501, "1e400/-1e400 没有夹到 ±inf");
+    if (d.at(0)->raw.s.len != 5 || d.at(1)->raw.s.len != 6)
+        return err(502, "溢出数字的 raw 没有保真");
+    if (d.at(4)->num != 0.015)
+        return err(503, "1.5e-2 解出来不对");
+    n = d.at(0)->write(out, sizeof out);
+    if (n != 5 || strcmp(out, "1e400") != 0)
+        return err(504, "溢出数字写出没有按 raw");
 }
