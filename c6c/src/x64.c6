@@ -194,6 +194,7 @@ typedef struct X64State {
     u32 ra_argv[64];        /* RA 路径实参跟踪（与老路径的 arg_v 各自独立） */
     u32 ra_narg;
     u8 ra_fix_mask;         /* 本函数实际用到的固定 callee-saved 位（bit0=RBX..bit4=R15） */
+    u32 ra_saved_bytes;     /* 序言在 sub rsp,frame 之后压入的 callee-saved 保存区字节数 */
 } X64State;
 
 static X64State X64;
@@ -1282,6 +1283,7 @@ static void x64_func_begin(X64State *st, const char *name, u32 nslot, int is_asy
     st->sym[sym].defined = 1;
     st->frame = (st->slot8 ? 8u : 16u) * (nslot + 2) + st->va_bytes;
     st->frame = (st->frame + 15u) & ~15u;
+    st->ra_saved_bytes = 0;
     st->nslot = nslot;
     st->nlbl = 0;
     st->nlbl_fix = 0;
@@ -1334,14 +1336,18 @@ static void x64_func_begin(X64State *st, const char *name, u32 nslot, int is_asy
         x_push(st->im, R_R13);
         x_push(st->im, R_R14);
         x_push(st->im, R_R15);
+        st->ra_saved_bytes += 48u;                 /* 6 条 push */
     }
     /* 函数级 RA 只压实际用到的固定 callee-saved 寄存器。push 总条数必须为
      * 偶数（rbp 压完 rsp%16==0，sub frame 仍是 0），奇数时先压一条 dummy。 */
     if (!is_async && st->ra_fix_mask) {
         u8 m = st->ra_fix_mask;
+        u32 np = (u32)x64_popcount5(m);
 
-        if (x64_popcount5(m) & 1)
+        if (np & 1u) {
             x_push(st->im, R_RAX);
+            np++;
+        }
         if (m & 0x01u)
             x_push(st->im, R_RBX);
         if (m & 0x02u)
@@ -1352,6 +1358,7 @@ static void x64_func_begin(X64State *st, const char *name, u32 nslot, int is_asy
             x_push(st->im, R_R14);
         if (m & 0x10u)
             x_push(st->im, R_R15);
+        st->ra_saved_bytes += np * 8u;
     }
     if (is_async) {
         x_alu_rr64(st->im, 0x85, R_RDX, R_RDX);    /* test rdx,rdx */
@@ -2032,6 +2039,16 @@ img_u8(im, 0x48);                           /* xor rsi, rdx */
         if (o->type != IRT_VOID)
             (void)x64_pend_take(st, o->a, 1);         /* 命中就不用 load */
         x64_pend_flush(st);       /* pv 可能还被别的块读到，必须落槽 */
+        if (!(st->fn && st->fn->is_async_body) && st->ra_saved_bytes) {
+            /* VLA 的 IR_ALLOCA 把 rsp 动态压到保存区下面（IR_SETRSP 只在
+             * 离开 VLA 作用域的路径上回收，直接 return 时 rsp 还在下面）。
+             * 先按 rbp 把 rsp 拨回序言压完 callee-saved 后的位置，再逆序
+             * pop；否则 pop 读的是 VLA 缓冲区内容，会把调用者的
+             * RBX/R12-R15 污染掉。没有 VLA 时 rsp 本来就在这里，这条 lea
+             * 是空操作。 */
+            x_lea(im, R_RSP, R_RBP,
+                  (u32)(-(int)(st->frame + st->ra_saved_bytes)));
+        }
         /* 只有序言真压过 callee-saved 才需要逆序恢复；没压过就直接
          * leave（rsp=rbp; pop rbp）返回，小函数 / 热调用点省掉 6 条。 */
         if (st->need_saved) {
@@ -2575,6 +2592,12 @@ else if (o->op == IR_TRUNC || o->op == IR_SEXT || o->op == IR_ZEXT) {
             o->c = al[o->c];
         if ((fm & IRF_DST) && o->dst < nv)
             o->dst = al[o->dst];
+        /* IR_ALLOCA / IR_MEMSET 的 a 不在 IR_FIELDS 里，但后端真读它（VLA 的
+         * 元素个数 / memset 的填充字节）。漏改就会留下指向已并掉的旧 vreg：
+         * 那条 MOV 成了 NOP、旧槽没人写，ALLOCA 拿未初始化的槽当 VLA 长度
+         * （-O1 起 `int n` 形参 + `char buf[n]` 就复现：栈被减飞/读错槽）。 */
+        if ((o->op == IR_ALLOCA || o->op == IR_MEMSET) && o->a < nv)
+            o->a = al[o->a];
         /* 合并之后自己赋自己：整条不用发码，连读次数都不该再算它 */
         if ((o->op == IR_MOV || o->op == IR_BITCAST || o->op == IR_TRUNC
              || o->op == IR_SEXT || o->op == IR_ZEXT)
