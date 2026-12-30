@@ -7,14 +7,14 @@
 # 本文件只是总控：定路径、发现工具、算出各子模块共用的环境，然后按顺序 include
 # 四个子模块。要改哪一块就只看那一块，不用在 400 行的文件里翻。
 #
-#   C6CBuild     编 c6c / c6c-opt / libc6c（stage0 两条路）
+#   C6CBuild     编 c6c / c6c-opt / libc6c（stage0 = 宿主 C 编译器）
 #   C6CCheck     验收 target（unit / 各后端 check / 语料 / 自举 / 跑分 / g2c）
 #   C6CGate      聚合门禁（fast / check-all-c6c / check-all-perf）+ CTest 注册
 #   C6CInstall   嵌入库与头文件安装、find_package(c6c) 与 c6c.pc
 #
 # 常用入口（`-S . -B build` 之后）：
 #
-#   cmake --build build                       默认目标：c6 产品 + c6c + libc6c
+#   cmake --build build                       默认目标：c6c + libc6c
 #   cmake --build build --target c6c          只编 c6c（`c6c/build/c6c`）
 #   cmake --build build --target c6c-lib      只编嵌入库 libc6c.a / .so
 #   cmake --build build --target fast         c6c 快速门禁（≈85 s，合并树 -j8 暖态实测，日常改一行）
@@ -26,10 +26,8 @@
 # `c6c/docs/acceptance.md` 的表格；只有两个改了名字：`test` → `test-c6c`、
 # `ctest` → `ctest-c6c`，因为 `test` 是 CMake 内建 target）。
 #
-# 引导编译器（stage0）：
-#   C6_ENABLE_TCC=ON（需显式打开）→ 仓库自己的 tcc/c6，`-B tcc` 带 crt / libtcc1.a；
-#   C6_ENABLE_TCC=OFF（默认）      → 宿主 C 编译器，`-x c` 直接编 c6c 的单 TU 源码。
-# 两条路产物同一份源码、同一套语义；默认这条路**不需要任何 tcc 构建产物**。
+# 引导编译器（stage0）固定为宿主 C 编译器：`-x c` 直接编 c6c 的单 TU 源码，
+# 不需要任何 tcc 构建产物。
 
 set(C6C_DIR "${CMAKE_CURRENT_SOURCE_DIR}/c6c")
 set(C6C_BUILD "${C6C_DIR}/build")
@@ -45,11 +43,7 @@ set(C6C_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 # 并发数沿用 C6Options.cmake 算好的那一个（同一个 ProcessorCount，别算两遍）
-set(C6C_JOBS "${C6_TCC_JOBS}")
-
-# 执行引导编译器 c6 时要补的 LD_LIBRARY_PATH（shared 形态，见 C6Metadata.cmake）
-set(_c6c_ld_env "")
-c6_ld_env(_c6c_ld_env)
+set(C6C_JOBS "${C6_JOBS}")
 
 file(GLOB C6C_SRCS CONFIGURE_DEPENDS "${C6C_DIR}/src/*.c6")
 

@@ -7,11 +7,6 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
-    inputs:
-      full_regression:
-        description: '额外跑完整回归矩阵 check-all（较慢，需要 node/clang/qemu）'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -30,68 +25,15 @@ concurrency:
 
 jobs:
   # -------------------------------------------------------------------------
-  # 编译 + 测试：两种 libtcc 形态（静态 / 共享）、两个 Ubuntu LTS。
-  # -------------------------------------------------------------------------
-  test:
-    name: test (${{ matrix.os }}, shared=${{ matrix.shared }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
-        shared: [ON, OFF]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake make gcc binutils texinfo perl pkgconf
-
-      - name: Configure
-        run: |
-          # 这个 job 校验的是 tcc 形态（daily 矩阵 / libtcc 共享矩阵），
-          # 显式钉住：仓库默认已改为只构建 c6c（见 CHANGELOG 0.6.3）。
-          cmake -S . -B build \
-            -DCMAKE_INSTALL_PREFIX=/usr \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DC6_ENABLE_TCC=ON \
-            -DC6_TCC_SHARED_LIBTCC=${{ matrix.shared }} \
-            -DBUILD_TESTING=ON
-
-      - name: Build
-        run: cmake --build build --parallel "$(nproc)"
-
-      - name: Test (CTest daily)
-        run: ctest --test-dir build -L daily --output-on-failure
-
-      # 校验 DESTDIR 安装树里的 CMake 包配置与 pkgconf 元数据：
-      # check-install 会 staged install、configure 一个消费方工程、链接并运行。
-      - name: Verify installed library config
-        run: |
-          cmake --build build --target check-install
-          PKG_CONFIG_PATH="$PWD/build/check-install/stage/usr/c6/lib/pkgconfig" \
-            pkgconf --modversion c6
-          PKG_CONFIG_PATH="$PWD/build/check-install/stage/usr/c6/lib/pkgconfig" \
-            pkgconf --cflags --libs c6
-          PKG_CONFIG_PATH="$PWD/build/check-install/stage/usr/c6/lib/pkgconfig" \
-            pkgconf --static --libs c6
-          LD_LIBRARY_PATH="$PWD/build/check-install/stage/usr/c6/lib" \
-            ./build/check-install/stage/usr/bin/c6 -v
-
-  # -------------------------------------------------------------------------
   # c6c：用 c6 语言写的自举编译器（独立子目录 `c6c/`，三个后端）。
   #
   # 它没有自己的构建系统：全部目标是 CMake target（`cmake/C6C.cmake`），
   # 一条 `cmake --build build --target check-all-c6c` 覆盖验收 (1)(2)(3)：
   # 自举 fixpoint 逐字节、全部后端同一套用例、tests+std+诊断语料、c6c 编出上游
   # tcc 并让它跑 tests2（含**第三代 selfhost**：那个 tcc 再编一遍 tcc.c）。
-  # 默认形态（stage0 = 宿主 C 编译器，C6_ENABLE_TCC=OFF）：构建阶段不产出
-  # tcc/c6 / libtcc，只生成 tcc 的配置头供语料使用；显式 OFF 写在这里，
-  # 防止默认值将来被改动时这条 job 悄悄走回 tcc。
+  # 主 CMake 不编 tcc（stage0 = 宿主 C 编译器）：构建阶段不产出 tcc/c6 /
+  # libtcc；tcc 语料依赖由验收时的 `c6c-tcc-corpus` target 用 `tcc/configure`
+  # + 宿主 cc 现备（config.h/config.mak 与夹具 tcc/c6）。
   # -------------------------------------------------------------------------
   c6c:
     name: c6c (c6 写的自举编译器)
@@ -126,13 +68,14 @@ jobs:
           cmake -S . -B build \
             -DCMAKE_INSTALL_PREFIX=/usr \
             -DCMAKE_INSTALL_LIBDIR=lib \
-            -DC6_ENABLE_TCC=OFF \
             -DBUILD_TESTING=ON
           cmake --build build --parallel "$(nproc)"
           ls -l c6c/build/c6c
           test ! -e tcc/c6
           test ! -e tcc/libtcc.a
           test ! -e tcc/libtcc.so
+          test ! -e tcc/config.h
+          test ! -e tcc/config.mak
 
       # 验收 (1)(2)(3)：自举 fixpoint 逐字节、三后端同一套语料、tests+std+诊断、
       # c6c 编出上游 tcc 并让它跑 tests2（含**第三代 selfhost**），外加 tcc 上游
@@ -177,7 +120,7 @@ jobs:
 
       - name: Configure and build c6c
         run: |
-          cmake -S . -B build -DC6_ENABLE_TCC=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target c6c --parallel "$(nproc)"
           ls -l c6c/build/c6c
           node --version
@@ -287,7 +230,7 @@ jobs:
 
       - name: Configure and build c6c
         run: |
-          cmake -S . -B build -DC6_ENABLE_TCC=OFF -DBUILD_TESTING=ON
+          cmake -S . -B build -DBUILD_TESTING=ON
           cmake --build build --parallel "$(nproc)"
           ls -l c6c/build/c6c
 
@@ -295,16 +238,17 @@ jobs:
         run: ctest --test-dir build -R '^c6c-kernelvmlinux$' --output-on-failure
 
   # -------------------------------------------------------------------------
-  # no-tcc：tcc 退出工具链的那条路（`-DC6_ENABLE_TCC=OFF`）。
+  # no-tcc：只用宿主 C 编译器引导 c6c 的那条路。
   #
   # 只用一个系统 C 编译器把 c6c 编出来：c6c 的源码是 C99 兼容的单 TU
-  # （`src/c6c.c6` 把各模块 #include 进来），所以 stage0 可以是 cc，
-  # 整条**构建**里没有任何 tcc 构建产物——不编 tcc、不链 libtcc。tcc/ 只以
-  # 源码形式留下（c6c 的 build-tcc 与 tests1/tests2 闸门把它当语料）。
+  # （`src/c6c.c6` 把各模块 #include 进来），所以 stage0 可以是 cc；
+  # 主 CMake 不构建 tcc，整条**构建**里没有任何 tcc 构建产物——不编 tcc、
+  # 不链 libtcc，也不碰 tcc/。tcc/ 只以源码形式留下（c6c 的 build-tcc 与
+  # tests1/tests2 闸门把它当语料）。
   #
   # 验收阶段会有一次例外，写在下面 ctest 那步的注释里：G2c 要一个能用的 tcc
-  # 来编 tcc 的运行时（libtcc1.a），c6c-tcc-corpus 这个 target 会用 cc 现编一个
-  # 当夹具。
+  # 来编 tcc 的运行时（libtcc1.a），c6c-tcc-corpus 这个 target 会用
+  # `tcc/configure` + 宿主 cc 现备配置与夹具 tcc/c6。
   #
   # 这条作业是"能退"的机器证据：它红了就说明 c6c 又悄悄依赖上 tcc 了。
   # -------------------------------------------------------------------------
@@ -336,18 +280,16 @@ jobs:
         run: |
           cmake -S . -B build-notcc \
             -DCMAKE_INSTALL_PREFIX=/usr \
-            -DC6_ENABLE_TCC=OFF \
             -DCMAKE_C_COMPILER=gcc \
             -DBUILD_TESTING=ON
           cmake --build build-notcc --parallel "$(nproc)"
           ls -l c6c/build/c6c
-          # 硬证据：构建完也没有 tcc 编译器、也没有 libtcc。
+          # 硬证据：构建完也没有 tcc 编译器、也没有 libtcc；构建阶段完全不碰 tcc/。
           test ! -e tcc/c6
           test ! -e tcc/libtcc.a
           test ! -e tcc/libtcc.so
-          # 构建阶段唯一碰 tcc/ 的是它的**配置文件**（config.h / config.mak），
-          # 由 tcc/CMakeLists.txt 生成：c6c 的 build-tcc 把 tcc 的源码当语料编，
-          # 那份源码 `#include "config.h"`。它不是 tcc 的构建产物。
+          test ! -e tcc/config.h
+          test ! -e tcc/config.mak
 
       # 验收 (1)(2)(3)：自举 fixpoint / 三后端 / tests+std+诊断 / 编出 tcc
       # 并让它跑上游 tests1·tests2。G2c 判的是"c6c 编出的 tcc 能不能工作"，
@@ -363,45 +305,18 @@ jobs:
         run: cmake --build build-notcc --target selfhost
 
   # -------------------------------------------------------------------------
-  # 完整回归矩阵（92 个 std-*、自举、freestanding、tests2 等）。
-  # 手动触发或 v* tag 发布时运行；release 依赖本 job，tag 上不会被跳过。
+  # c6c 打包（唯一打包产物，进入 GitHub Release）：主 CMake 只构建/安装/打包
+  # c6c，包里没有 tcc——编译器是自举的 c6c（装成 bin/c6 与 bin/c6c），库是
+  # libc6c，运行时是自己的 c6/lib/rt.c6，文档在 c6/share/doc/c6c。产物名
+  # c6c-*，与旧 c6 包互斥（Provides: c6 / Conflicts: c6, tcc）。
+  # artifact 名为 packages-<generator>，release job 直接按 packages-* 下载。
   # -------------------------------------------------------------------------
-  regression:
-    name: full regression (CTest -L regression)
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.full_regression) || startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      # 缺工具链时 bare/wasm/c99 用例会静默跳过，门禁形同虚设：
-      # qemu-system-x86 给 fstest-qemu，clang 给 C99/wasm，golang-go 给
-      # fstest-go / fstest-bare-go，qemu-user 给交叉运行。
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake make gcc binutils texinfo perl pkgconf \
-            qemu-user qemu-system-x86 clang golang-go nodejs
-      - name: Configure and build
-        run: |
-          # 完整回归矩阵（-L regression）的被测编译器是 tcc/c6，显式钉住。
-          cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr \
-            -DCMAKE_INSTALL_LIBDIR=lib -DC6_ENABLE_TCC=ON -DBUILD_TESTING=ON
-          cmake --build build --parallel "$(nproc)"
-      # aux（check-tcc / ubcheck / safegate / bench-async）不属于回归门禁；
-      # bench-async 需要 g++/rustc/go/uya，用 check-aux 在完整环境里单独跑。
-      - name: Full regression matrix
-        run: ctest --test-dir build -L regression -LE aux -j "$(nproc)" --output-on-failure
-      - name: Lightweight auxiliary checks
-        run: ctest --test-dir build -L aux -E '^bench-async$' --output-on-failure
-
-  # -------------------------------------------------------------------------
-  # 打包：DEB / RPM / TGZ，全部复用同一份 install() 清单。
-  # -------------------------------------------------------------------------
-  package:
-    name: package (${{ matrix.generator }})
-    needs: [test]
+  package-c6c:
+    name: package c6c-only (${{ matrix.generator }})
+    # 不挂 no-tcc：那条作业量的是 c6c 的语言行为（tests1/tests2 语料），
+    # 与打包无关；它红了也不该把打包产物挡掉——这里的作业自己用 gcc 引导
+    # c6c、打包、断言包内容。
+    needs: [c6c]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -416,7 +331,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake make gcc binutils texinfo perl dpkg-dev rpm
+            cmake make gcc binutils dpkg-dev rpm
 
       - name: Check version identity
         run: |
@@ -466,128 +381,13 @@ jobs:
           echo "release=${GITHUB_RUN_NUMBER}.$(git rev-parse --short=7 HEAD)" \
             >> "$GITHUB_OUTPUT"
 
-      - name: Configure
-        run: |
-          # Release 里发的仍是 c6 包（tcc 形态），显式钉住；c6c 包由
-          # package-c6c job 单独产出验收。
-          cmake -S . -B build-pkg \
-            -DCMAKE_INSTALL_PREFIX=/usr \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DC6_ENABLE_TCC=ON \
-            -DC6_TCC_SHARED_LIBTCC=ON \
-            -DBUILD_TESTING=OFF \
-            -DC6_PACKAGE_RELEASE="${{ steps.meta.outputs.release }}"
-
-      - name: Build
-        run: cmake --build build-pkg --parallel "$(nproc)"
-
-      - name: Package (${{ matrix.generator }})
-        run: |
-          mkdir -p packages
-          cpack --config build-pkg/CPackConfig.cmake \
-            -G "${{ matrix.generator }}" -B packages
-
-      - name: Inspect package
-        run: |
-          # CPack 的中间目录不能进 artifact/release：否则 sha256sum * 会碰到目录
-          rm -rf packages/_CPack_Packages
-          ls -lh packages/
-          # 自举编译器 c6c 必须和它的自带头文件、rt.c6 成套出现：c6c 按 argv[0]
-          # 找 <bin>/../c6/{include,rt.c6}，缺一个就编不了任何程序。
-          case "${{ matrix.generator }}" in
-            DEB)
-              dpkg-deb --info packages/*.deb
-              dpkg-deb --contents packages/*.deb | head -40
-              dpkg-deb --contents packages/*.deb | grep -q 'usr/c6/share/doc/c6/docs/README.md'
-              dpkg-deb --contents packages/*.deb | grep -q 'usr/bin/c6c'
-              dpkg-deb --contents packages/*.deb | grep -q 'usr/c6/lib/rt.c6'
-              dpkg-deb --contents packages/*.deb | grep -q 'usr/c6/host/include/c6lib.h'
-              ;;
-            RPM)
-              rpm -qip packages/*.rpm
-              rpm -qlp packages/*.rpm | head -40
-              rpm -qlp packages/*.rpm | grep -q 'usr/c6/share/doc/c6/docs/README.md'
-              rpm -qlp packages/*.rpm | grep -q 'usr/bin/c6c'
-              rpm -qlp packages/*.rpm | grep -q 'usr/c6/lib/rt.c6'
-              rpm -qlp packages/*.rpm | grep -q 'usr/c6/host/include/c6lib.h'
-              ;;
-            TGZ)
-              tar tzf packages/*.tar.gz | head -40
-              tar tzf packages/*.tar.gz | grep -q 'usr/c6/share/doc/c6/docs/README.md'
-              tar tzf packages/*.tar.gz | grep -q 'usr/bin/c6c'
-              tar tzf packages/*.tar.gz | grep -q 'usr/c6/lib/rt.c6'
-              tar tzf packages/*.tar.gz | grep -q 'usr/c6/host/include/c6lib.h'
-              ;;
-          esac
-          # 规范布局硬判据（与下面的 package-c6c 作业逐字一致）：除 usr/bin/
-          # 外，所有文件/软链都必须在 usr/c6/ 之下。本包允许 usr/bin/tcc
-          # 兼容软链（指向 c6），白名单里的 usr/bin/.+ 已覆盖它。
-          # 三种清单的路径格式各不相同，必须先归一化成 "usr/..." 再判定：
-          #   DEB: "./usr/bin/c6"（dpkg 带 ./ 前缀；软链行尾还有 "-> 目标"，
-          #        不先去掉就会被当成一条越界路径）
-          #   RPM: "/usr/bin/c6"（绝对路径，目录项无尾 /）
-          #   TGZ: "<CPack 顶层目录>/usr/bin/c6"（目录项带尾 /）
-          case "${{ matrix.generator }}" in
-            DEB) list() { dpkg-deb --contents packages/*.deb; } ;;
-            RPM) list() { rpm -qlp packages/*.rpm; } ;;
-            TGZ) list() { tar tzf packages/*.tar.gz; } ;;
-          esac
-          norm() {
-            sed -e 's/ *-> .*$//' \
-              | awk 'NF {print $NF}' \
-              | sed -E -e 's|^\./||' -e 's|^/||' \
-                       -e 's|^[^/]*/(usr/)|\1|' -e 's|/+$||'
-          }
-          if list | norm \
-               | grep -vE '^(usr|usr/bin|usr/c6|usr/bin/.+|usr/c6/.+)$' \
-               | grep -q .; then
-            echo "::error::c6 包里有文件落在 usr/bin/ 与 usr/c6/ 之外"
-            list | norm \
-              | grep -vE '^(usr|usr/bin|usr/c6|usr/bin/.+|usr/c6/.+)$' | head
-            exit 1
-          fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: packages-${{ matrix.generator }}
-          path: packages/*
-          if-no-files-found: error
-
-  # -------------------------------------------------------------------------
-  # c6c-only 打包：C6_ENABLE_TCC=OFF，包里没有 tcc——编译器是自举的 c6c
-  # （装成 bin/c6 与 bin/c6c），库是 libc6c，运行时是自己的 c6/lib/rt.c6，
-  # 文档在 c6/share/doc/c6c。产物名 c6c-*，与上面的 c6 包互斥（Provides: c6 /
-  # Conflicts: c6, tcc）。目前只上传为 CI artifact、不进 Release：默认交付物
-  # 仍是显式打开 C6_ENABLE_TCC=ON 的 c6 包；默认构建/包是 c6c（见 CHANGELOG 0.6.3）。
-  # -------------------------------------------------------------------------
-  package-c6c:
-    name: package c6c-only (${{ matrix.generator }})
-    # 不挂 no-tcc：那条作业量的是 c6c 的语言行为（tests1/tests2 语料），
-    # 与打包无关；它红了也不该把打包产物挡掉——这里的作业自己用 gcc 引导
-    # c6c、打包、断言包内容。
-    needs: [test]
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        generator: [DEB, RPM, TGZ]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake make gcc binutils dpkg-dev rpm
-
       - name: Configure and build
         run: |
           cmake -S . -B build-notcc \
-            -DC6_ENABLE_TCC=OFF \
             -DCMAKE_INSTALL_PREFIX=/usr \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_TESTING=OFF \
-            -DC6_PACKAGE_RELEASE="${GITHUB_RUN_NUMBER}.$(git rev-parse --short=7 HEAD)"
+            -DC6_PACKAGE_RELEASE="${{ steps.meta.outputs.release }}"
           cmake --build build-notcc --parallel "$(nproc)"
 
       - name: Package (${{ matrix.generator }})
@@ -651,19 +451,20 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: c6c-packages-${{ matrix.generator }}
+          name: packages-${{ matrix.generator }}
           path: packages-notcc/*
           if-no-files-found: error
 
   # -------------------------------------------------------------------------
-  # 发布：仅在 v* tag 上，把三种包 + 校验和发到 GitHub Release。
+  # 发布：仅在 v* tag 上，把三种 c6c 包 + 校验和发到 GitHub Release。
   # -------------------------------------------------------------------------
   release:
     name: publish release
     # always() 让被跳过的 needs 不阻塞发布，但仍要挡住任何失败/取消；
-    # regression 在 v* tag 上一定会运行（见上面 if），所以发布必然等它。
+    # needs 里 package-c6c 负责打包、c6c 是主验收；两者在 v* tag 上都会运行，
+    # 所以发布必然等它们。
     if: ${{ startsWith(github.ref, 'refs/tags/v') && always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
-    needs: [test, package, regression, c6c]
+    needs: [package-c6c, c6c]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -1,4 +1,4 @@
-# 安装：复刻 tcc/Makefile 的 install-unx 清单，支持 DESTDIR 与 --prefix 落点。
+# 安装：c6c 的二进制、自带头文件、运行时与文档，支持 DESTDIR 与 --prefix 落点。
 
 # ---------------------------------------------------------------------------
 # 0. 权威清单：这次构建往 <prefix>/<C6_BINDIR_REL> 装**哪些可执行文件**。
@@ -11,9 +11,9 @@
 #     同批改这张表 —— 反过来，删掉 install() 里的一行而不改表（例如删独立
 #     程序 stdub），check-install 会以「缺 stdub / 清单不符」变红，
 #     不再是「正向 grep 子串还在」的静默通过。
-#   * 表按 config 分支写死，条件与 install() 一一对应但**独立**于它们。
+#   * 表按 c6c-only 形态写死，条件与 install() 一一对应但**独立**于它们。
 #
-# 当前默认构建（C6_ENABLE_TCC=OFF，仓库缺省）实测 bin/ 是 3 条：
+# 实测 bin/ 是 3 条：
 #   c6  c6c  stdub
 # 其中 c6 与 c6c 是**同一个二进制** c6c/build/c6c 的两次 RENAME（下面两个
 # install(PROGRAMS ... RENAME)），清单按名字数 3 条、按产物数 2 件 —— 别把
@@ -22,41 +22,17 @@
 #
 # 条目去处在哪装：
 #   bin/c6 / bin/c6c      本文件 §1 的两个 install(PROGRAMS ... RENAME)；
-#   bin/stdub            cmake/C6CInstall.cmake 的 if(_c6c_installed) 块
-#                         （c6c --ub 的转交目标，按 argv[0] 同目录找）；
-#   bin/tcc               本文件尾部的 install(SCRIPT c6-post-install.cmake)
-#                         兼容软链，只属于 tcc flavour；
-#   bin/<triple>-tcc      --enable-cross 的交叉编译器（构建期产物，安装期
-#                         glob，cmake/c6-install-cross.cmake.in），数量只有
-#                         安装时才知道，单独用模式集合放行。
+#   bin/stdub            cmake/C6CInstall.cmake 的 stdub 安装
+#                         （c6c --ub 的转交目标，按 argv[0] 同目录找）。
 # ---------------------------------------------------------------------------
 set(C6_INSTALLED_BINS "")
-# bin/c6：两种 flavour 都装（c6c-only flavour 是 c6c 的 RENAME，tcc flavour
-# 是 tcc 编的 c6），所以无条件一条。
-list(APPEND C6_INSTALLED_BINS "c6${C6_TCC_EXESUF}")
-# bin/c6c + 独立程序 stdub：跟「装 c6c」同一把开关（与 C6CInstall.cmake 的
-# _c6c_installed 同一个条件）。C6_INSTALL_C6C=OFF 且有 tcc 时这条不进清单，
-# 反向断言（装了才算错）在 check-install 脚本里已有。
-if(C6_INSTALL_C6C OR NOT C6_ENABLE_TCC)
-  list(APPEND C6_INSTALLED_BINS "c6c${C6_TCC_EXESUF}" "stdub")
-endif()
+list(APPEND C6_INSTALLED_BINS "c6" "c6c" "stdub")
 # 同一个二进制装出的多个名字（RENAME 对）：check-install 逐字节比对，防止
 # 有人把「c6 是 c6c 的别名」改掉而不动注释。
-set(C6_INSTALLED_BIN_DUPES "")
-if(NOT C6_ENABLE_TCC)
-  list(APPEND C6_INSTALLED_BIN_DUPES "c6${C6_TCC_EXESUF}:c6c${C6_TCC_EXESUF}")
-endif()
-# bin/ 里的兼容软链（不是产物，但也是 bin/ 的一等居民）：bin/tcc -> c6。
+set(C6_INSTALLED_BIN_DUPES "c6:c6c")
+# bin/ 里没有兼容软链；也没有按名字枚举不了的交叉编译器条目。
 set(C6_INSTALLED_BIN_LINKS "")
-if(C6_ENABLE_TCC AND C6_INSTALL_TCC_SYMLINK)
-  list(APPEND C6_INSTALLED_BIN_LINKS "tcc")
-endif()
-# bin/ 里按名字枚举不了的条目（交叉编译器）：只在真开了 cross 时放行模式，
-# 没开 cross 时 bin/ 出现任何 *-tcc 都是清单违规。
 set(C6_INSTALLED_BIN_EXTRA_GLOBS "")
-if(C6_ENABLE_TCC AND C6_TCC_CROSS)
-  list(APPEND C6_INSTALLED_BIN_EXTRA_GLOBS "^[a-z0-9_]+-tcc$")
-endif()
 
 # 断言本体只写一遍：configure 时烘焙成 ${CMAKE_CURRENT_BINARY_DIR}/
 # c6-installed-bin-manifest.cmake，两个调用方各自算出「该看哪个目录」再 include：
@@ -212,7 +188,7 @@ message(STATUS
 file(WRITE "${_c6_manifest_script}" "${_c6_manifest_baked}${_c6_manifest_logic}")
 
 # ---------------------------------------------------------------------------
-# c6c（c6 写的自举编译器）与它自己的数据文件。
+# 1. c6c（c6 写的自举编译器）与它自己的数据文件。
 #
 # c6c 不认 tcc 的 <prefix>/lib/tcc，它按 argv[0] 推自己的目录找东西：
 #   * 自带头文件：<bin>/../c6/include（见 src/main.c6 的 setup_incdirs）；
@@ -223,48 +199,39 @@ file(WRITE "${_c6_manifest_script}" "${_c6_manifest_baked}${_c6_manifest_logic}"
 # 的话它连 hello 都编不出来，只会报「找不到自带运行时 lib/rt.c6」。二进制
 # 搬家也能自己找到，不依赖构建期的绝对路径。
 #
-# 三种配置共用这份清单：
-#   * C6_ENABLE_TCC=OFF：没有 tcc，c6c 就是 c6 —— 装成 bin/c6，再加一个同内容
-#     的 bin/c6c，让两种配置的落点一致；
-#   * 默认（tcc 在）+ C6_INSTALL_C6C=ON：c6c 当第二个编译器装成 bin/c6c，
-#     和 tcc 版 c6 并存（包里既能用 tcc 版 c6，也能用 c6c 自举）；
-#   * C6_INSTALL_C6C=OFF：不装 c6c，只装 tcc 版 c6。
-# 嵌入库 libc6c.a/.so 与它的头文件在 C6C.cmake 里装。
+# bin/c6 与 bin/c6c 是同一个二进制 c6c/build/c6c 的两次 RENAME：c6 是兼容名，
+# c6c 是自举编译器的本名。嵌入库 libc6c.a/.so 与它的头文件在 C6CInstall.cmake
+# 里装。
 # ---------------------------------------------------------------------------
-if(NOT C6_ENABLE_TCC)
-  install(PROGRAMS "${C6C_DIR}/build/c6c"
-          DESTINATION "${C6_BINDIR_REL}"
-          RENAME "c6${C6_TCC_EXESUF}")
-endif()
-if(C6_INSTALL_C6C OR NOT C6_ENABLE_TCC)
-  install(PROGRAMS "${C6C_DIR}/build/c6c"
-          DESTINATION "${C6_BINDIR_REL}"
-          RENAME "c6c${C6_TCC_EXESUF}")
+install(PROGRAMS "${C6C_BIN}"
+        DESTINATION "${C6_BINDIR_REL}"
+        RENAME "c6")
+install(PROGRAMS "${C6C_BIN}"
+        DESTINATION "${C6_BINDIR_REL}"
+        RENAME "c6c")
 
-  # 自带头文件（stddef.h / stdarg.h / stdint.h …）装到 <prefix>/c6/include，
-  # 不装进 <prefix>/c6/host/include：那一层是给**宿主 C 程序**用的
-  # （c6lib.h / libtcc.h），把 c6 自己的 stdio.h 塞进去会把系统头文件盖掉，
-  # pkgconf 的 Cflags 就没法用了。c6lib.h 虽然和 c6 语言头同目录存放，却是宿主
-  # API 头：由 C6CInstall.cmake 单独装到 c6/host/include，不能跟着 glob 混进
-  # c6/include（c6c.yaml 的安装清单也按这个分层）。
-  file(GLOB _c6c_hdrs "${C6C_DIR}/include/*.h")
-  list(REMOVE_ITEM _c6c_hdrs "${C6C_DIR}/include/c6lib.h")
-  install(FILES ${_c6c_hdrs} DESTINATION "${C6_C6DATADIR_REL}/include")
-  install(DIRECTORY "${C6C_DIR}/include/sys"
-          DESTINATION "${C6_C6DATADIR_REL}/include")
+# 自带头文件（stddef.h / stdarg.h / stdint.h …）装到 <prefix>/c6/include，
+# 不装进 <prefix>/c6/host/include：那一层是给**宿主 C 程序**用的（c6lib.h），
+# 把 c6 自己的 stdio.h 塞进去会把系统头文件盖掉，pkgconf 的 Cflags 就没法用了。
+# c6lib.h 虽然和 c6 语言头同目录存放，却是宿主 API 头：由 C6CInstall.cmake
+# 单独装到 c6/host/include，不能跟着 glob 混进 c6/include（c6c.yaml 的安装
+# 清单也按这个分层）。
+file(GLOB _c6c_hdrs "${C6C_DIR}/include/*.h")
+list(REMOVE_ITEM _c6c_hdrs "${C6C_DIR}/include/c6lib.h")
+install(FILES ${_c6c_hdrs} DESTINATION "${C6_C6DATADIR_REL}/include")
+install(DIRECTORY "${C6C_DIR}/include/sys"
+        DESTINATION "${C6_C6DATADIR_REL}/include")
 
-  # 自带运行时源码：编译时被拼进 TU，装在 <prefix>/c6/lib/rt.c6 才找得到。
-  install(FILES "${C6C_DIR}/lib/rt.c6" DESTINATION "${C6_C6DATADIR_REL}/lib")
-endif()
+# 自带运行时源码：编译时被拼进 TU，装在 <prefix>/c6/lib/rt.c6 才找得到。
+install(FILES "${C6C_DIR}/lib/rt.c6" DESTINATION "${C6_C6DATADIR_REL}/lib")
 
 # ---------------------------------------------------------------------------
-# c6 自己的文档：语言扩展、std、测试与后端只在这里有说明，和上游 tcc 的
-# tcc-doc.html 分开装。保留 docs/ 子目录结构，文档内 reference/*.md 之类的
-# 相对链接才能继续用；根 README / CHANGELOG 放在它的上一层，正好对应
-# docs/README.md 的 ../README.md 与 docs/history/ 的 ../../CHANGELOG.md。
+# 2. c6 自己的文档：语言扩展、std、测试与后端只在这里有说明。保留 docs/
+#    子目录结构，文档内 reference/*.md 之类的相对链接才能继续用；根 README /
+#    CHANGELOG 放在它的上一层，正好对应 docs/README.md 的 ../README.md 与
+#    docs/history/ 的 ../../CHANGELOG.md。
 #
-# 两种 flavour 都装（c6c 包没有 tcc 也照样要带文档）；落点跟着包名走：
-# c6 包在 c6/share/doc/c6、c6c 包在 c6/share/doc/c6c。
+#    落点跟着包名走：c6c 包在 c6/share/doc/c6c。
 # ---------------------------------------------------------------------------
 if(C6_INSTALL_DOCS)
   install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/docs/"
@@ -274,76 +241,11 @@ if(C6_INSTALL_DOCS)
                 "${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md"
           DESTINATION "${C6_C6_DOCDIR_REL}")
   # Debian 惯例 /usr/share/doc/<pkg>/copyright；CPack DEB 不会自动生成。
-  # 许可证跟着 flavour 走：c6 包里是 tcc 的 LGPL（COPYING），c6c 包（没有 tcc）
-  # 里是 c6c 自己的 MIT——别装错那一份。
-  if(C6_ENABLE_TCC)
-    set(_c6_license_file "${C6_TCC_DIR}/COPYING")
-  else()
-    set(_c6_license_file "${CMAKE_CURRENT_SOURCE_DIR}/c6c/LICENSE")
-  endif()
-  install(FILES "${_c6_license_file}"
+  # 主构建是 c6c 包，许可证是 c6c 自己的 MIT（c6c/LICENSE）。
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/c6c/LICENSE"
           DESTINATION "${C6_C6_DOCDIR_REL}" RENAME "copyright" OPTIONAL)
   # 仓库根的 LICENSE 现在就是 c6c 的 MIT（仓库主体是 c6c；tcc/ 子目录仍按
-  # 上游 LGPL-2.1 走自己的 tcc/COPYING）。它只随 c6c 包：c6/tcc 包装一份
-  # MIT 会误导（那份包里的代码是 LGPL）。
-  if(NOT C6_ENABLE_TCC)
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
-            DESTINATION "${C6_C6_DOCDIR_REL}" OPTIONAL)
-  endif()
-endif()
-
-# C6_ENABLE_TCC=OFF：c6c 的二进制与数据、文档都装完了，剩下的全是 tcc 的
-# 库、头文件、man/info 与兼容软链。
-if(NOT C6_ENABLE_TCC)
-  return()
-endif()
-
-# ---------------------------------------------------------------------------
-# 4. 安装：与 tcc/Makefile 的 install-unx 同一套文件，但由 CMake 自己装，
-#    文件落点 / DESTDIR 按 CMake 语义生效，且与生成的库配置共用一套路径。
-#    注意二进制里的 CONFIG_TCCDIR、rpath 由 tcc/CMakeLists.txt 在配置阶段写入
-#    config.h / config.mak，不能用 cmake --install --prefix 改；换前缀要重跑
-#    cmake -S . -B build 再 cmake --build build。
-# ---------------------------------------------------------------------------
-
-install(PROGRAMS "${C6_TCC_DIR}/c6${C6_TCC_EXESUF}"
-        DESTINATION "${C6_BINDIR_REL}")
-# install-unx 对共享库用 IBw（0755），静态库用 IFw（0644）
-if(C6_TCC_STATIC)
-  install(FILES "${C6_TCC_DIR}/${C6_LIBTCC_FILENAME}"
-          DESTINATION "${C6_LIBDIR_REL}")
-else()
-  install(PROGRAMS "${C6_TCC_DIR}/${C6_LIBTCC_FILENAME}"
-          DESTINATION "${C6_LIBDIR_REL}")
-endif()
-install(FILES "${C6_TCC_DIR}/libtcc.h"
-        DESTINATION "${C6_INCLUDEDIR_REL}")
-install(FILES "${C6_TCC_DIR}/libtcc1.a"
-        DESTINATION "${C6_TCCDIR_REL}")
-# 这几个 .o 是否存在取决于 CONFIG_bcheck / CONFIG_backtrace（bt-dll.o 只在
-# win32 下产出），逐个 OPTIONAL；libtcc1.a 则必须存在。
-foreach(_o IN ITEMS runmain.o bt-exe.o bt-dll.o bt-log.o bcheck.o bcheck_run.o)
-  install(FILES "${C6_TCC_DIR}/${_o}" DESTINATION "${C6_TCCDIR_REL}" OPTIONAL)
-endforeach()
-file(GLOB _c6_tcc_headers "${C6_TCC_DIR}/include/*.h")
-install(FILES ${_c6_tcc_headers} "${C6_TCC_DIR}/tcclib.h"
-        DESTINATION "${C6_TCCDIR_REL}/include")
-install(FILES "${C6_TCC_DIR}/tcc.1"
-        DESTINATION "${C6_MANDIR_REL}/man1" OPTIONAL)
-install(FILES "${C6_TCC_DIR}/tcc-doc.info"
-        DESTINATION "${C6_INFODIR_REL}" OPTIONAL)
-install(FILES "${C6_TCC_DIR}/tcc-doc.html"
-        DESTINATION "${C6_DOCDIR_REL}" OPTIONAL)
-
-# 交叉产物是构建期生成的，安装时才枚举（见 cmake/c6-install-cross.cmake.in）。
-if(C6_TCC_CROSS)
-  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/c6-install-cross.cmake.in"
-                 "${CMAKE_CURRENT_BINARY_DIR}/c6-install-cross.cmake" @ONLY)
-  install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/c6-install-cross.cmake")
-endif()
-
-if(C6_INSTALL_TCC_SYMLINK)
-  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/c6-post-install.cmake.in"
-                 "${CMAKE_CURRENT_BINARY_DIR}/c6-post-install.cmake" @ONLY)
-  install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/c6-post-install.cmake")
+  # 上游 LGPL-2.1 走自己的 tcc/COPYING）。
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+          DESTINATION "${C6_C6_DOCDIR_REL}" OPTIONAL)
 endif()

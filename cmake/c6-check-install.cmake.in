@@ -2,20 +2,16 @@
 #
 # 把 install() 结果装进 DESTDIR 暂存树，然后：
 #   0. 断言安装树里除 bin/ 外所有文件/软链都在 <prefix>/c6/ 下；
-#   1. 按 install() 清单核对编译器 / c6c 自带头文件与运行时（tcc flavour
-#      还核对 libtcc / 宿主头 / libtcc1.a / 内置 include / 兼容软链）；
-#      c6c 专属文件跟着 C6_INSTALL_C6C、.pc 跟着 C6_INSTALL_PKGCONF、
-#      嵌入库 libc6c / c6lib.h 跟着 C6_INSTALL_C6LIB：=OFF 的合法配置
-#      改为断言这些文件确实没有被装进来；
-#   2. 用装出去的编译器真的编译并运行一个程序（tcc 版 c6 用 -B 指向
-#      tccdir；c6c 的自检退出码 91）；
+#   1. 按 install() 清单核对编译器（bin/c6、bin/c6c）、c6c 自带头文件与运行时
+#      （c6/lib/rt.c6、c6/include/{stddef.h,stdarg.h,sys/stat.h}）；
+#      .pc 跟着 C6_INSTALL_PKGCONF、嵌入库 libc6c / c6lib.h 跟着
+#      C6_INSTALL_C6LIB：=OFF 的合法配置改为断言这些文件确实没有被装进来；
+#   2. 用装出去的 c6 真的编译并运行一个程序；c6c 的自检退出码 91；
 #   3. 用暂存树里的 c6Config.cmake / c6cConfig.cmake 配置、编译并运行
 #      find_package(c6) / find_package(c6c) 消费方（没有嵌入库时只验
 #      c6::compiler / c6c::compiler，不链接任何库），再验证不存在的版本会被拒绝；
 #   4. 用暂存树里的 c6.pc / c6c.pc 跑 pkgconf 典型查询，校验 prefix 随
-#      DESTDIR 重定位，并断言 Cflags 不含 c6 语言头目录；
-#   5. 两种 flavour 都校验：默认 C6_ENABLE_TCC=OFF 装的是 c6c，这正是用户
-#      报的场景；-DC6_ENABLE_TCC=ON 才额外核对 tcc 专属文件。
+#      DESTDIR 重定位，并断言 Cflags 不含 c6 语言头目录。
 # 生成的目录都在 CMake 构建目录里，不会污染源码树。
 
 set(_c6_bin "@CMAKE_CURRENT_BINARY_DIR@")
@@ -23,7 +19,6 @@ set(_c6_cmake "@CMAKE_COMMAND@")
 set(_c6_prefix_rel "@C6_INSTALL_PREFIX_REL@")
 set(_c6_bindir "@C6_BINDIR_REL@")
 set(_c6_libdir "@C6_LIBDIR_REL@")
-set(_c6_includedir "@C6_INCLUDEDIR_REL@")
 set(_c6_c6datadir "@C6_C6DATADIR_REL@")
 set(_c6_c6root "@C6_C6ROOT_REL@")
 set(_c6_hostincludedir "@C6_HOST_INCLUDEDIR_REL@")
@@ -31,18 +26,11 @@ set(_c6_pkgconfig "@C6_PKGCONFIG_DIR_REL@")
 set(_c6_packagedir "@C6_PACKAGE_DIR@")
 set(_c6_have_cmake_pkg "@C6_INSTALL_CMAKE_PACKAGE@")
 set(_c6_have_pc "@C6_INSTALL_PKGCONF@")
-set(_c6_have_libtcc_pc "@C6_INSTALL_LIBTCC_PC@")
-set(_c6_symlink "@C6_INSTALL_TCC_SYMLINK@")
-set(_c6_tccdir "@C6_TCCDIR_REL@")
 set(_c6_c6docdir "@C6_C6_DOCDIR_REL@")
 set(_c6_have_docs "@C6_INSTALL_DOCS@")
-set(_c6_have_tcc "@C6_ENABLE_TCC@")
-set(_c6_have_c6c "@C6_INSTALL_C6C@")
 set(_c6_have_c6lib "@C6_INSTALL_C6LIB@")
 set(_c6_c6c_packagedir "@C6C_PACKAGE_DIR@")
 set(_c6_src "@CMAKE_CURRENT_SOURCE_DIR@")
-set(_c6_exe_suf "@C6_TCC_EXESUF@")
-set(_c6_lib "@C6_LIBTCC_FILENAME@")
 set(_c6_cc "@CMAKE_C_COMPILER@")
 
 set(_c6_stage "${_c6_bin}/check-install/stage")
@@ -93,54 +81,21 @@ if(NOT EXISTS "@CMAKE_BINARY_DIR@/c6-installed-bin-manifest.cmake")
 endif()
 include("@CMAKE_BINARY_DIR@/c6-installed-bin-manifest.cmake")
 
-# 派生变量：这次安装是否会装 c6c（自举编译器本体 + 它自己的数据文件）。
-#   * C6_ENABLE_TCC=OFF：不构建 tcc，c6c 就是唯一编译器（装成 bin/c6 与 bin/c6c）；
-#   * C6_ENABLE_TCC=ON + C6_INSTALL_C6C=ON：c6c 作为第二个编译器与 tcc 并存。
-# 已知合法用法 C6_ENABLE_TCC=ON + C6_INSTALL_C6C=OFF（README 记录）不装这些
-# 文件，所以 bin/c6c、rt.c6、c6 语言头不能放进「无条件必需」清单。
-set(_c6_install_c6c OFF)
-if(_c6_have_c6c STREQUAL "ON" OR NOT _c6_have_tcc STREQUAL "ON")
-  set(_c6_install_c6c ON)
-endif()
-
-# 不只是「几个关键文件」：编译器、嵌入库、宿主头、运行时、元数据逐一
-# 按 install() 清单核对；c6c 专属文件只在 _c6_install_c6c 为 ON 时核对，
-# tcc 专属文件只在 tcc flavour 里核对，嵌入库（libc6c.a / c6lib.h /
-# c6lib.pc）只在 C6_INSTALL_C6LIB=ON 时核对。.pc 受 C6_INSTALL_PKGCONF
-# 控制，统一归到下面 if(_c6_have_pc) 的断言组。
-foreach(_f IN ITEMS "${_c6_root}/${_c6_bindir}/c6${_c6_exe_suf}")
+# 不只是「几个关键文件」：编译器、c6c 自带头/运行时、嵌入库、宿主头、
+# 元数据逐一按 install() 清单核对；嵌入库（libc6c.a / c6lib.h / c6lib.pc）
+# 只在 C6_INSTALL_C6LIB=ON 时核对。.pc 受 C6_INSTALL_PKGCONF 控制，统一归到
+# 下面 if(_c6_have_pc) 的断言组。
+foreach(_f IN ITEMS
+    "${_c6_root}/${_c6_bindir}/c6"
+    "${_c6_root}/${_c6_bindir}/c6c"
+    "${_c6_root}/${_c6_c6datadir}/lib/rt.c6"
+    "${_c6_root}/${_c6_c6datadir}/include/stddef.h"
+    "${_c6_root}/${_c6_c6datadir}/include/stdarg.h"
+    "${_c6_root}/${_c6_c6datadir}/include/sys/stat.h")
   if(NOT EXISTS "${_f}")
     message(FATAL_ERROR "check-install: 安装树里缺 ${_f}")
   endif()
 endforeach()
-if(_c6_install_c6c)
-  foreach(_f IN ITEMS
-      "${_c6_root}/${_c6_bindir}/c6c${_c6_exe_suf}"
-      "${_c6_root}/${_c6_c6datadir}/lib/rt.c6"
-      "${_c6_root}/${_c6_c6datadir}/include/stddef.h"
-      "${_c6_root}/${_c6_c6datadir}/include/stdarg.h"
-      "${_c6_root}/${_c6_c6datadir}/include/sys/stat.h")
-    if(NOT EXISTS "${_f}")
-      message(FATAL_ERROR "check-install: 安装树里缺 ${_f}")
-    endif()
-  endforeach()
-else()
-  # C6_INSTALL_C6C=OFF 是公开选项（与 tcc 并存时只装 tcc 版 c6）：这里显式
-  # 「跳过并反向断言」，选项真生效的表现是这些文件不出现——出现了才说明选项
-  # 没起作用，不能把断言悄悄删掉。
-  message(STATUS
-    "check-install: C6_INSTALL_C6C=OFF —— 跳过 bin/c6c / rt.c6 / c6 语言头的"
-    "必需断言（该配置不安装 c6c）")
-  foreach(_f IN ITEMS
-      "${_c6_root}/${_c6_bindir}/c6c${_c6_exe_suf}"
-      "${_c6_root}/${_c6_c6datadir}/lib/rt.c6"
-      "${_c6_root}/${_c6_c6datadir}/include/stddef.h")
-    if(EXISTS "${_f}")
-      message(FATAL_ERROR
-        "check-install: C6_INSTALL_C6C=OFF 却装了 ${_f}")
-    endif()
-  endforeach()
-endif()
 if(_c6_have_c6lib STREQUAL "ON")
   foreach(_f IN ITEMS
       "${_c6_root}/${_c6_libdir}/libc6c.a"
@@ -176,26 +131,10 @@ else()
       "${_c6_root}/${_c6_pkgconfig}/c6lib.pc")
   endif()
 endif()
-if(_c6_have_tcc STREQUAL "ON")
-  foreach(_f IN ITEMS
-      "${_c6_root}/${_c6_libdir}/${_c6_lib}"
-      "${_c6_root}/${_c6_includedir}/libtcc.h"
-      "${_c6_root}/${_c6_tccdir}/libtcc1.a"
-      "${_c6_root}/${_c6_tccdir}/include/tcclib.h"
-      "${_c6_root}/${_c6_tccdir}/include/stdarg.h")
-    if(NOT EXISTS "${_f}")
-      message(FATAL_ERROR "check-install: 安装树里缺 tcc 的 ${_f}")
-    endif()
-  endforeach()
-endif()
-if(_c6_symlink STREQUAL "ON" AND _c6_have_tcc STREQUAL "ON"
-   AND NOT EXISTS "${_c6_root}/${_c6_bindir}/tcc")
-  message(FATAL_ERROR "check-install: 安装树里缺 bindir/tcc -> c6 兼容软链")
-endif()
 
 if(_c6_have_docs STREQUAL "ON")
-  # c6 与上游 tcc 有差异，文档必须随包分发（两种 flavour 都装）：抽查索引、子目录、根
-  # README / CHANGELOG，并按源码树篇数核对，防止 FILES_MATCHING 漏装。
+  # 文档必须随包分发：抽查索引、子目录、根 README / CHANGELOG，并按源码树篇数
+  # 核对，防止 FILES_MATCHING 漏装。
   foreach(_f IN ITEMS
       "${_c6_root}/${_c6_c6docdir}/docs/README.md"
       "${_c6_root}/${_c6_c6docdir}/docs/manual/testing.md"
@@ -223,30 +162,20 @@ if(_c6_have_docs STREQUAL "ON")
     "${_c6_root}/${_c6_c6docdir}/docs")
 endif()
 
-# 共享库形态时，装出去的可执行文件在暂存树里也要能找到库。
-set(_c6_run_env "${_c6_cmake}" -E env
-    "LD_LIBRARY_PATH=${_c6_root}/${_c6_libdir}")
 execute_process(
-  COMMAND ${_c6_run_env} "${_c6_root}/${_c6_bindir}/c6${_c6_exe_suf}" --version
+  COMMAND "${_c6_root}/${_c6_bindir}/c6" --version
   RESULT_VARIABLE _r OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
 if(NOT _r EQUAL 0)
   message(FATAL_ERROR "check-install: c6 --version 失败 (${_r})\n${_out}\n${_err}")
 endif()
 message(STATUS "check-install: c6 --version -> ${_out}")
 
-# 真的用装出去的 c6 编译并运行一个程序。tcc flavour 用 -B 显式指到暂存树的
-# tccdir，验证 libtcc1.a 与内置 include 在包内自洽；c6c flavour 则靠 argv[0]
-# 推出来的 <bin>/../c6 自找自带头文件与 rt.c6，退出码 91 是自检结论。
+# 真的用装出去的 c6 编译并运行一个程序。c6c 靠 argv[0] 推出来的 <bin>/../c6
+# 自找自带头文件与 rt.c6。
 file(WRITE "${_c6_consumer}/hello.c"
 "#include <stdio.h>\nint main(void) { puts(\"c6 -B ok\"); return 0; }\n")
-if(_c6_have_tcc STREQUAL "ON")
-  set(_c6_compile_cmd ${_c6_run_env} "${_c6_root}/${_c6_bindir}/c6${_c6_exe_suf}"
-      -B "${_c6_root}/${_c6_tccdir}")
-else()
-  set(_c6_compile_cmd "${_c6_root}/${_c6_bindir}/c6${_c6_exe_suf}")
-endif()
 execute_process(
-  COMMAND ${_c6_compile_cmd}
+  COMMAND "${_c6_root}/${_c6_bindir}/c6"
           -o "${_c6_consumer}/hello" "${_c6_consumer}/hello.c"
   RESULT_VARIABLE _r OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
 if(NOT _r EQUAL 0)
@@ -262,13 +191,11 @@ if(NOT _r EQUAL 0 OR NOT _out MATCHES "c6 -B ok")
 endif()
 message(STATUS "check-install: c6 编译运行 -> ${_out}")
 
-# c6c：默认（tcc 在）也装一份 bin/c6c，包里就有第二个编译器可用。它的自带头
-# 文件与 rt.c6 全靠 argv[0] 推出来的 <bin>/../c6 找，所以只查文件存在不够，
-# 还要真的用暂存树里的 c6c 编一个程序并运行；装漏了 rt.c6 或 include/ 的时候，
-# 这一步会以「找不到自带运行时 lib/rt.c6」失败。
-if(_c6_install_c6c)
-  # 退出码 91 是自检结论：既用到自带的 <stddef.h>，也用到自带的 rt.c6。
-  file(WRITE "${_c6_consumer}/pk.c6"
+# c6c：它的自带头文件与 rt.c6 全靠 argv[0] 推出来的 <bin>/../c6 找，所以只查
+# 文件存在不够，还要真的用暂存树里的 c6c 编一个程序并运行；装漏了 rt.c6 或
+# include/ 的时候，这一步会以「找不到自带运行时 lib/rt.c6」失败。
+# 退出码 91 是自检结论：既用到自带的 <stddef.h>，也用到自带的 rt.c6。
+file(WRITE "${_c6_consumer}/pk.c6"
 "#include <stddef.h>
 int main(void)
 {
@@ -277,27 +204,26 @@ int main(void)
     return (int)n + 84;
 }
 ")
-  execute_process(
-    COMMAND "${_c6_root}/${_c6_bindir}/c6c${_c6_exe_suf}"
-            -o "${_c6_consumer}/pk" "${_c6_consumer}/pk.c6"
-    RESULT_VARIABLE _r OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-  if(NOT _r EQUAL 0)
-    message(FATAL_ERROR
-      "check-install: 装出去的 c6c 编译失败 (${_r})\n${_out}\n${_err}")
-  endif()
-  execute_process(
-    COMMAND "${_c6_consumer}/pk"
-    RESULT_VARIABLE _r OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-  if(NOT _r EQUAL 91)
-    message(FATAL_ERROR
-      "check-install: c6c 编出的程序退出码 ${_r}（应为 91）\n${_out}\n${_err}")
-  endif()
-  message(STATUS "check-install: c6c 编译运行 -> 退出码 91")
+execute_process(
+  COMMAND "${_c6_root}/${_c6_bindir}/c6c"
+          -o "${_c6_consumer}/pk" "${_c6_consumer}/pk.c6"
+  RESULT_VARIABLE _r OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(NOT _r EQUAL 0)
+  message(FATAL_ERROR
+    "check-install: 装出去的 c6c 编译失败 (${_r})\n${_out}\n${_err}")
 endif()
+execute_process(
+  COMMAND "${_c6_consumer}/pk"
+  RESULT_VARIABLE _r OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(NOT _r EQUAL 91)
+  message(FATAL_ERROR
+    "check-install: c6c 编出的程序退出码 ${_r}（应为 91）\n${_out}\n${_err}")
+endif()
+message(STATUS "check-install: c6c 编译运行 -> 退出码 91")
 
 # c6c 的 pkgconf 名：和 c6 并列的第二个包（自举编译器 + libc6c）。装 c6c 却
 # 只给 c6.pc，下游只能靠"c6 其实就是 c6c"这种口耳相传的知识去猜。
-if(_c6_install_c6c AND _c6_have_pc)
+if(_c6_have_pc)
   set(_c6_c6c_pc_dir "${_c6_root}/${_c6_pkgconfig}")
   find_program(_c6_c6c_pkgconf NAMES pkgconf pkg-config)
   if(_c6_c6c_pkgconf)
@@ -339,8 +265,8 @@ if(_c6_install_c6c AND _c6_have_pc)
 endif()
 
 # find_package(c6c)：c6c 有自己的命名空间（c6c::compiler / c6c::libc6c），
-# 不靠 c6::libtcc 那条兼容路径也能被下游正常消费。
-if(_c6_install_c6c AND _c6_have_cmake_pkg AND _c6_c6c_packagedir)
+# 不靠 c6 兼容路径也能被下游正常消费。
+if(_c6_have_cmake_pkg AND _c6_c6c_packagedir)
   set(_c6_c6c_config_dir "${_c6_root}/${_c6_c6c_packagedir}")
   foreach(_f IN ITEMS
       "${_c6_c6c_config_dir}/c6cConfig.cmake"
@@ -414,7 +340,7 @@ int main(void)
       "check-install: c6c 消费方编译失败 (${_r})\n${_out}\n${_err}")
   endif()
   execute_process(
-    COMMAND ${_c6_run_env} "${_c6_consumer}/c6c/build/c6c-consumer"
+    COMMAND "${_c6_consumer}/c6c/build/c6c-consumer"
     RESULT_VARIABLE _r OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
   if(NOT _r EQUAL 0)
     message(FATAL_ERROR
@@ -428,19 +354,11 @@ if(_c6_have_pc)
   if(NOT EXISTS "${_c6_pc_dir}/c6.pc")
     message(FATAL_ERROR "check-install: 安装树里缺 ${_c6_pc_dir}/c6.pc")
   endif()
-  # c6c.pc 与 c6c 的二进制/数据同进退：只有这次装了 c6c 才该有它。
-  if(_c6_install_c6c AND NOT EXISTS "${_c6_pc_dir}/c6c.pc")
+  if(NOT EXISTS "${_c6_pc_dir}/c6c.pc")
     message(FATAL_ERROR "check-install: 安装树里缺 ${_c6_pc_dir}/c6c.pc")
-  elseif(NOT _c6_install_c6c AND EXISTS "${_c6_pc_dir}/c6c.pc")
-    message(FATAL_ERROR
-      "check-install: C6_INSTALL_C6C=OFF 却装了 ${_c6_pc_dir}/c6c.pc")
   endif()
   if(_c6_have_c6lib STREQUAL "ON" AND NOT EXISTS "${_c6_pc_dir}/c6lib.pc")
     message(FATAL_ERROR "check-install: 安装树里缺 ${_c6_pc_dir}/c6lib.pc")
-  endif()
-  if(_c6_have_libtcc_pc STREQUAL "ON" AND _c6_have_tcc STREQUAL "ON"
-     AND NOT EXISTS "${_c6_pc_dir}/libtcc.pc")
-    message(FATAL_ERROR "check-install: 安装树里缺 ${_c6_pc_dir}/libtcc.pc")
   endif()
   find_program(_c6_pkgconf NAMES pkgconf pkg-config)
   if(_c6_pkgconf)
@@ -513,26 +431,9 @@ if(_c6_have_cmake_pkg)
     endif()
   endforeach()
 
-  # tcc flavour 有 c6::libtcc；默认 c6c-only flavour 装了嵌入库时由
-  # c6::c6lib（libc6c）承接同一个 find_package(c6) 的名字；两者都没有
-  # （C6_INSTALL_C6LIB=OFF）时只验 c6::compiler，不请求也不链接任何库。
-  if(_c6_have_tcc STREQUAL "ON")
-    set(_c6_consumer_components "libtcc compiler")
-    set(_c6_consumer_target "c6::libtcc")
-    set(_c6_consumer_link "target_link_libraries(c6-consumer PRIVATE c6::libtcc)")
-    file(WRITE "${_c6_consumer}/main.c"
-"#include <libtcc.h>
-#include <stdio.h>
-int main(void)
-{
-    TCCState *s = tcc_new();
-    if (!s) { fprintf(stderr, \"tcc_new() failed\\n\"); return 1; }
-    tcc_delete(s);
-    puts(\"libtcc ok\");
-    return 0;
-}
-")
-  elseif(_c6_have_c6lib STREQUAL "ON")
+  # 主构建只有 c6c：装了嵌入库时由 c6::c6lib（libc6c）承接 find_package(c6)
+  # 的兼容名；C6_INSTALL_C6LIB=OFF 时只验 c6::compiler，不请求也不链接任何库。
+  if(_c6_have_c6lib STREQUAL "ON")
     set(_c6_consumer_components "c6lib compiler")
     set(_c6_consumer_target "c6::c6lib")
     set(_c6_consumer_link "target_link_libraries(c6-consumer PRIVATE c6::c6lib)")
@@ -553,7 +454,7 @@ int main(void)
     set(_c6_consumer_target "c6::compiler")
     set(_c6_consumer_link "")
     message(STATUS
-      "check-install: C6_INSTALL_C6LIB=OFF 且无 tcc —— find_package(c6) "
+      "check-install: C6_INSTALL_C6LIB=OFF —— find_package(c6) "
       "只验 c6::compiler，不请求/不链接任何库")
     file(WRITE "${_c6_consumer}/main.c"
 "#include <stdio.h>
@@ -591,7 +492,7 @@ ${_c6_consumer_link}
     message(FATAL_ERROR "check-install: 消费方编译失败 (${_r})\n${_out}\n${_err}")
   endif()
   execute_process(
-    COMMAND ${_c6_run_env} "${_c6_consumer}/build/c6-consumer"
+    COMMAND "${_c6_consumer}/build/c6-consumer"
     RESULT_VARIABLE _r OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
   if(NOT _r EQUAL 0)
     message(FATAL_ERROR "check-install: 消费方运行失败 (${_r})\n${_out}\n${_err}")

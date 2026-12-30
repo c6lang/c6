@@ -716,6 +716,12 @@ print_str CONFIG_TCC_LIBPATHS "$tcc_libpaths"
 print_str CONFIG_TCC_CRTPREFIX "$tcc_crtprefix"
 print_str CONFIG_TCC_ELFINTERP "$tcc_elfinterp"
 print_str CONFIG_TCC_SWITCHES "$tcc_switches"
+# c6 仓库里的 tcc 树（仓库根有 VERSION）：把发布版本写进 config.h，供 `c6 -v`
+# 打印。独立 tcc 树没有 ../VERSION 时不定义 C6_VERSION，行为不变。
+if test -f "$source_path/../VERSION"; then
+  _c6_release=$(head -n 1 "$source_path/../VERSION" | tr -d '\r\n')
+  print_str C6_VERSION "$_c6_release"
+fi
 echo "#endif" >> $TMPH && echo >> $TMPH
 
 # These describe the host, not the selected target: every back-end (including
