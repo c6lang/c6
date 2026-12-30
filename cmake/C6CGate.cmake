@@ -116,8 +116,8 @@ if(BUILD_TESTING)
                        RESOURCE_LOCK "c6c-builddir")
 
   # public C99 后端 c6c 自举（--split-c 多文件 + 并行 -c 编 stage2/stage3 +
-  # 逐字节 fixpoint + native 样例）。与 tcc 形态的 regression `c99selfhost`
-  # 不同；产物全在脚本 mktemp，不写 build，仍挂 c6c-builddir 锁与 C99 家族串行。
+  # 逐字节 fixpoint + native 样例）。产物全在脚本 mktemp，不写 build，仍挂
+  # c6c-builddir 锁与 C99 家族串行。
   add_test(NAME c6c-c99selfhost
            COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                    --target c6c99selfhost)
@@ -171,7 +171,7 @@ if(BUILD_TESTING)
   # 优先，留空则用 C6Options.cmake 算好的 CPU 核数；只有非空才追加 -j。
   set(_c6c_ctest_jobs "${C6_CHECK_JOBS}")
   if("${_c6c_ctest_jobs}" STREQUAL "")
-    set(_c6c_ctest_jobs "${C6_TCC_JOBS}")
+    set(_c6c_ctest_jobs "${C6_JOBS}")
   endif()
   set(_c6c_ctest_jflag)
   if(NOT "${_c6c_ctest_jobs}" STREQUAL "")

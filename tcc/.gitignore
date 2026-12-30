@@ -25,6 +25,7 @@ libtcc*.def
 config*.h
 *_.h
 config*.mak
+!config-extra.mak
 config.texi
 conftest*
 c2str

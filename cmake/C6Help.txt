@@ -1,16 +1,14 @@
-c6 —— CMake 是唯一构建入口，CTest 是唯一测试调度器（根 Makefile 已移除）
+c6c —— CMake 构建 c6c，CTest 是唯一测试调度器（tcc 已退出主构建）
 
   配置    cmake -S . -B build          （默认装到 ~/.local/bin；系统安装加 -DCMAKE_INSTALL_PREFIX=/usr）
   构建    cmake --build build --parallel
-  日常    ctest --test-dir build -L daily --output-on-failure
-  全量    ctest --test-dir build -L regression -LE aux -j 8 --output-on-failure
-  单个    ctest --test-dir build -R '^std-demo$' --output-on-failure
+  回归    ctest --test-dir build -L regression-c6c --output-on-failure
+  c6c验   ctest --test-dir build -L c6c -LE perf --output-on-failure
+  单个    ctest --test-dir build -R '^c6c-regression/' --output-on-failure
   重跑    ctest --test-dir build --rerun-failed --output-on-failure
-  验收    cmake --build build --target check-all   （= ctest -L regression -LE aux -j N）
-  辅助    cmake --build build --target check-aux  （4 个 aux 用例，串行）
   c6c快   cmake --build build --target fast          （c6c 当编译器，合并树 -j8 暖态 ≈85 s，含外部语料）
   c6c全量 cmake --build build --target check-all-c6c  （c6c 当编译器，合并树 -j8 ≈221 s，含 c6c99selfhost 与 kernelvmlinux 阶段 B）
-  c6c验   cmake --build build --target check-c6c      （同上，走 ctest，ON 树 11 条用例；OFF 树含回归 103 条）
+  c6c验   cmake --build build --target check-c6c      （同上，走 ctest，-R '^c6c-' -LE perf）
   安装    DESTDIR=$PWD/pkg cmake --install build
   校验    cmake --build build --target check-install
   打包    cpack --config build/CPackConfig.cmake -G DEB -B packages
@@ -18,44 +16,40 @@ c6 —— CMake 是唯一构建入口，CTest 是唯一测试调度器（根 Mak
 
 CTest 标签：
 
-  daily         日常 5 个用例：selftest / errcheck / tests2 / C99 两套
-  regression    完整回归矩阵（实现在 tests/regression.sh）
-  core          test-all 的等价集合
-  std           标准库集成用例（每用例独立 build/tests/<用例>/）
-  parallel      C6_CHECK_PARALLEL 白名单，历史上验证过可并发
-  aux           不进聚合门禁：check-tcc / ubcheck / safegate / bench-async
-  source-tree   被测程序写死源码树 build/ 的 5 个用例
-  selfhost / freestanding / backend / tests2   其它分组
+  regression-c6c  c6c/tests/regression-c6c.list 里已全绿的回归用例（同时带 c6c）
+  c6c             c6c 的验收用例（ctest -L c6c -LE perf）
+  perf            性能/内存门槛（本机跑；CI 用 -LE perf 排除）
+  bench           bench-http 等基准（单独跑）
+  linux-kernel    c6c .o 链接 vmlinux + qemu 启动（重量级，单独调度）
 
-三组 RESOURCE_LOCK 互斥：fstest（递归调用）、tests2（写源码树）、
-source-tree（stdtest / std-kit / std-client / std-serve / std-fsx 会写
-源码树里固定的 build/... 路径）。其余用例全并发。
+同名构建目标仍保留：bench-http 在有测试时转发给 ctest -R；其余 tcc 侧旧用例
+target 只打印提示（tcc 已退出主构建，c6c 用例见 c6c-regression/<case>）。
+BUILD_TESTING=OFF 时同名目标改为打印提示而不是消失。日志在
+build/Testing/Temporary/，并发数由 -DC6_JOBS=N（或 -DC6_CHECK_JOBS=N）控制。
 
-同名构建目标仍保留，但只是转发给 ctest -R 的兼容薄壳；BUILD_TESTING=OFF
-时同名目标改为打印提示而不是消失。日志在 build/Testing/Temporary/，
-check-all 的 -j 由 -DC6_CHECK_JOBS=N 控制。
-
-c6c 当被测编译器（替换 c6）的两条门禁：fast（合并树 -j8 暖态 ≈85 s）与
-check-all-c6c（合并树 -j8 ≈221 s，含 c6c99selfhost 12/0 与 kernelvmlinux 阶段 B 真跑 PASS）。
+c6c 的两条门禁：fast（合并树 -j8 暖态 ≈85 s）与 check-all-c6c（合并树 -j8
+≈221 s，含 c6c99selfhost 12/0 与 kernelvmlinux 阶段 B 真跑 PASS）。
 它们是 CMake target，不走 ctest，用来验 c6c 自己；第三方
 语料是它们的一部分：c-testsuite（c99suite，150 条）、tcc 上游 tests1/tests2、
 c6c 编出的 tcc 再跑上游 tests2（build-tcc）。ctest 视角的同一套验收是
 check-c6c（-R '^c6c-' -LE perf）。
 
-tcc/Makefile 的产物落在 tcc/ 源码树，同一时间只应有一个构建目录：
-配置阶段会检测其它构建目录留下的 config.mak 并给出警告，构建阶段的
-tcc-config 会自动把配置同步回当前构建目录并清理旧目标文件。
+tcc 已退出主构建，只保留在 tcc/ 目录手动 make：
+
+  cd tcc && make                              # c6 扩展模式（EXTRA-DEFS=-DC6_EXT）
+  make -C tcc EXTRA-DEFS= -j$(nproc)          # 上游 plain 模式
+  make -C tcc/tests/tests2 tests2.all         # 上游 tests2
+  make -C tcc clean / make -C tcc distclean   # 清理（也可用 tcc-clean / tcc-distclean target 看提示）
 
 构建/清理：
 
-  build / build-plain / mode-ext / mode-plain / c99（后端已内置，只打印说明）
-  test-plain（上游模式重建后跑 tests2，不是 CTest 用例；会替换编译器，
-             不要与 ctest 并发运行）
-  c6-clean / clean-all / distclean（CMake 自带 clean 只清构建目录）
-  wasmrt / wasmtest（由 CMake 直调 scripts/ 下两个脚本）
+  build / build-plain / mode-ext / mode-plain / c99（tcc 已退出主构建，只打印提示）
+  test-plain（只打印手动命令提示）
+  c6-clean / clean-all / distclean（清回归产物与 c6c/build；CMake 自带 clean 只清构建目录）
+  wasmrt / wasmtest（由 CMake 直调 scripts/ 下两个脚本；需先手动构建 tcc/c6）
 
-c6 文档（docs/、README、CHANGELOG、copyright）随 install() / CPack 装到
-<datarootdir>/doc/c6/，与上游 tcc 文档分开；-DC6_INSTALL_DOCS=OFF 可关闭。
+c6 文档（docs/、README、CHANGELOG、copyright、LICENSE）随 install() / CPack
+装到 <prefix>/c6/share/doc/c6c/；-DC6_INSTALL_DOCS=OFF 可关闭。
 
 每个用例的含义、自举三条路线怎么比对，见 docs/reference/cli.md 与
 docs/manual/testing.md；测试怎么组织、诊断用例怎么写，见后者。

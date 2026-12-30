@@ -1,57 +1,45 @@
-# c6 CMake 包配置（由 c6/CMakeLists.txt 生成，请勿手改）
+# c6 CMake 包配置（由 c6 的 CMake 构建生成，请勿手改）
 #
-#   find_package(c6 0.1 REQUIRED COMPONENTS libtcc)
-#   target_link_libraries(app PRIVATE c6::libtcc)
+#   find_package(c6 0.1 REQUIRED COMPONENTS c6lib)
+#   target_link_libraries(app PRIVATE c6::c6lib)
 #   add_custom_command(... COMMAND c6::compiler ...)
 #
-# libtcc 由 tcc/Makefile 编译，不是 CMake 原生 target，所以这里以 IMPORTED
-# target 描述已经安装的文件。@PACKAGE_*@ 在 find_package 时按实际安装前缀
-# 重定位，因此 DESTDIR 暂存过的安装树搬走后依然可用。配置本身装在
-# <prefix>/c6/lib/cmake/c6，但 PACKAGE_PREFIX_DIR 仍指安装前缀（bin 的上一层）。
-# C6_ENABLE_TCC=OFF 的构建里没有 libtcc / libtcc.h，也没有 c6::libtcc；
-# 这类安装请用 find_package(c6c COMPONENTS libc6c) 的 c6::c6lib。
+# 主构建只产出 c6c：bin/c6 是 c6c 的别名，嵌入库是 libc6c（c6_* API）。
+# 不提供 libtcc / libtcc.h；请求 libtcc 组件时 c6_libtcc_FOUND 为 FALSE，
+# `find_package(c6 REQUIRED COMPONENTS libtcc)` 会失败。@PACKAGE_*@ 在
+# find_package 时按实际安装前缀重定位，因此 DESTDIR 暂存过的安装树搬走后
+# 依然可用。配置本身装在 <prefix>/c6/lib/cmake/c6，但 PACKAGE_PREFIX_DIR
+# 仍指安装前缀（bin 的上一层）。
 
 @PACKAGE_INIT@
 
 set(C6_VERSION "@C6_VERSION_RAW@")
-set(C6_EXT_ENABLED @C6_ENABLE_EXT@)
-set(C6_STATIC_LIBTCC @C6_TCC_STATIC@)
-set(C6_LIBTCC_FILENAME "@C6_LIBTCC_FILENAME@")
 
 set_and_check(C6_BINDIR "@PACKAGE_C6_BINDIR@")
 set_and_check(C6_LIBDIR "@PACKAGE_C6_LIBDIR@")
-# 宿主头目录 c6/host/include 只在装宿主头时才存在：C6_INSTALL_C6LIB=OFF 的
-# 构建不装 c6lib.h，C6_ENABLE_TCC=OFF 的构建也没有 libtcc.h，整棵
-# host/include 都不会被创建。这里硬 check 会让合法配置下的
-# find_package(c6 COMPONENTS compiler) 因为"少一个目录"直接失败——和下面
-# C6_TCCDIR 一样，只在确实该装宿主头的构建里严判。
-if("@C6_INSTALL_C6LIB@" STREQUAL "ON" OR "@C6_ENABLE_TCC@" STREQUAL "ON")
+# 宿主头目录 c6/host/include 只在装宿主头（C6_INSTALL_C6LIB=ON）时才存在：
+# C6_INSTALL_C6LIB=OFF 的合法配置下整棵 host/include 都不会被创建，这里硬
+# check 会让 find_package(c6 COMPONENTS compiler) 因为"少一个目录"直接失败。
+if("@C6_INSTALL_C6LIB@" STREQUAL "ON")
   set_and_check(C6_INCLUDE_DIR "@PACKAGE_C6_INCLUDEDIR@")
 else()
   set(C6_INCLUDE_DIR "@PACKAGE_C6_INCLUDEDIR@")
 endif()
-# tcc 目录只在有 tcc 的构建里存在；库形态（C6_ENABLE_TCC=OFF）下别 check，
-# 否则 find_package 会因为"少一个目录"直接失败。
-set(C6_TCCDIR "@PACKAGE_C6_TCCDIR@")
-if(EXISTS "${C6_TCCDIR}")
-  set_and_check(C6_TCCDIR "${C6_TCCDIR}")
-endif()
 
 set(C6_C6LIB_LIBRARY "${C6_LIBDIR}/libc6c.a")
-set(C6_EXECUTABLE "${C6_BINDIR}/c6@C6_TCC_EXESUF@")
-set(C6_LIBTCC_LIBRARY "${C6_LIBDIR}/@C6_LIBTCC_FILENAME@")
-if(EXISTS "${C6_LIBTCC_LIBRARY}")
-  set(C6_LIBRARIES "${C6_LIBTCC_LIBRARY}")
-else()
+set(C6_EXECUTABLE "${C6_BINDIR}/c6")
+if(EXISTS "${C6_C6LIB_LIBRARY}")
   set(C6_LIBRARIES "${C6_C6LIB_LIBRARY}")
+else()
+  set(C6_LIBRARIES "")
 endif()
 set(C6_INCLUDE_DIRS "${C6_INCLUDE_DIR}")
 
 include("${CMAKE_CURRENT_LIST_DIR}/c6Targets.cmake")
 
 foreach(_c6_comp IN LISTS c6_FIND_COMPONENTS)
-  if(_c6_comp STREQUAL "libtcc" AND EXISTS "${C6_LIBTCC_LIBRARY}")
-    set(c6_libtcc_FOUND TRUE)
+  if(_c6_comp STREQUAL "libtcc")
+    set(c6_libtcc_FOUND FALSE)
   elseif(_c6_comp STREQUAL "c6lib" AND EXISTS "${C6_C6LIB_LIBRARY}")
     set(c6_c6lib_FOUND TRUE)
   elseif(_c6_comp STREQUAL "compiler" AND EXISTS "${C6_EXECUTABLE}")

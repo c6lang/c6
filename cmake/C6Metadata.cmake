@@ -1,32 +1,10 @@
-# 安装元数据的共用机制：pkgconf `.pc`、`find_package(...)` 包配置，以及
-# "执行构建树里的 c6 时要补的环境变量"。
+# 安装元数据的共用机制：pkgconf `.pc` 与 `find_package(...)` 包配置。
 #
-# c6（C6LibraryConfig.cmake / C6Testing.cmake / C6Wasm.cmake）与 c6c
-# （C6C.cmake / C6CInstall.cmake）走**同一套**机制，差别只在传进来的名字、
-# 模板与变量。以前这套东西在三个模块里各写一遍（`.pc` 的 prefix 反推、配置
-# 文件的四件套、LD_LIBRARY_PATH），改一处得记得改四处。
+# c6（C6LibraryConfig.cmake）与 c6c（C6CInstall.cmake）走**同一套**机制，
+# 差别只在传进来的名字、模板与变量。以前这套东西在多个模块里各写一遍
+# （`.pc` 的 prefix 反推、配置文件的四件套），改一处得记得改多处。
 #
 # 由 CMakeLists.txt 在 C6Options.cmake 之后 include。
-
-# ---------------------------------------------------------------------------
-# 环境：执行构建树里的 c6 要补 LD_LIBRARY_PATH
-# ---------------------------------------------------------------------------
-# shared 形态（-DC6_TCC_SHARED_LIBTCC=ON）下构建树里的 c6 自己链到 libtcc.so，
-# 但没有 rpath，直接执行会报找不到库。静态形态不用补。
-#
-#   c6_ld_env(<list 变量>)
-#
-# 结果**追加**到给定变量（调用方可能已经放了自己的 ENV 项），变量不存在时
-# 当作空表。
-function(c6_ld_env out)
-  set(_acc ${${out}})
-  if(C6_ENABLE_TCC AND NOT C6_TCC_STATIC)
-    set(_p "${C6_TCC_DIR}:$ENV{LD_LIBRARY_PATH}")
-    string(REGEX REPLACE ":+$" "" _p "${_p}")
-    list(APPEND _acc "LD_LIBRARY_PATH=${_p}")
-  endif()
-  set(${out} "${_acc}" PARENT_SCOPE)
-endfunction()
 
 # ---------------------------------------------------------------------------
 # pkgconf
@@ -48,19 +26,11 @@ endfunction()
 # 所有包共用 cmake/c6.pc.in（变量全是占位符）；"变量行"写 pkgconf --variable=
 # 能查到的东西，例如 "c6=\${bindir}/c6"。调用方负责 C6_INSTALL_PKGCONF 开关。
 function(c6_install_pc pcname name description libs vars)
-  # 可选：NO_TCCDIR（c6c 没有 tcc 运行时库目录，不写 tccdir= 那一行）/
-  #       VARS_COMMENT=<"变量"注释里的查询示例>
-  cmake_parse_arguments(P "NO_TCCDIR" "VARS_COMMENT" "" ${ARGN})
-  if(P_NO_TCCDIR)
-    set(P_TCCDIR "")
-  else()
-    # 末尾带换行：模板里这一行整行由它决定（c6c 传空则不占行）
-    set(P_TCCDIR "tccdir=\${prefix}/${C6_TCCDIR_REL}\n")
-  endif()
+  # 可选：VARS_COMMENT=<"变量"注释里的查询示例>
+  cmake_parse_arguments(P "" "VARS_COMMENT" "" ${ARGN})
   if(NOT P_VARS_COMMENT)
-    set(P_VARS_COMMENT "pkgconf --variable=c6 c6 / pkgconf --variable=tccdir c6")
+    set(P_VARS_COMMENT "pkgconf --variable=c6 c6")
   endif()
-  set(C6_PC_TCCDIR_VAR "${P_TCCDIR}")
   set(C6_PC_VARS_COMMENT "# 变量：${P_VARS_COMMENT}")
   c6_pcfile_prefix(_prefix "${C6_PKGCONFIG_DIR}")
   set(C6_PC_PREFIX "${_prefix}")
