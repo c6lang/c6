@@ -2,7 +2,7 @@
 
 > **状态**：现行规范（`C6_EXT` + `.c6` 后缀） · **索引**：[文档索引](../README.md) · **实现状态**：[status.md](../history/status.md)
 >
-> `test "描述" { ... }` 是语言内建的测试块，`-test` 跑；诊断用 `// EXPECT` 语料；提交前跑 `cmake --build build --target check-all`。
+> `test "描述" { ... }` 是语言内建的测试块，`-test` 跑；诊断用 `// EXPECT` 语料；提交前跑 `cmake --build build --target check-all-c6c`（快速门禁 `fast`）。
 >
 > 相关：用例目录 `tests/`；运行器 `tests/run-tests.sh`、`tests/run-errbase.sh`
 
@@ -41,8 +41,9 @@ stderr、收尾统计在 stdout 最后一行、失败数当退出码、零块静
 
 ## 测试
 
-提交前只跑一条命令就够：`cmake --build build --target check-all`
-（等价于 `ctest --test-dir build -L regression -LE aux -j N`），拆开看是下面
+提交前只跑一条命令就够：`cmake --build build --target check-all-c6c`
+（c6c 全量门禁；快速检查用 `fast`，或
+`ctest --test-dir build -L c6c -LE perf --output-on-failure`），拆开看是下面
 「完整回归」里那些目标。
 
 **工具依赖**：运行完整测试与跑分需要 `python3`（CMake 通过
@@ -52,20 +53,17 @@ stderr、收尾统计在 stdout 最后一行、失败数当退出码、零块静
 Python 解释器，不依赖文件的可执行位。只跑 `test` 块 / `errcheck` 等纯 CTest 用例
 不需要 Python；打包 CI 的 `check()` 阶段须保证 `python3` 可用，否则配置阶段就会报错。
 
-每个用例由 CTest 注入独立的 `C6_CASE_OUT`（`build/tests/<用例>/`），编译产物、
-自举文件与临时文件都落在自己的目录里，因此整个回归矩阵可以 `ctest -j N`
-全并发，不再需要按输出路径分组串行。仍保留 `RESOURCE_LOCK` 的只有三组：
-`fstest*`（`fstest-qemu` 会递归调用其它 fstest 用例，继承同一输出目录）、
-`test` / `tests2`（上游 make 会往源码树写临时产物），以及 `source-tree`
-（`stdtest`、`std-kit`、`std-client`、`std-serve`、`std-fsx`：被测 c6 程序
-内部写死了相对 CWD 的 `build/...`，`C6_CASE_OUT` 覆盖不了）。并发度用
-`-DC6_CHECK_JOBS=N`（或 `ctest -j 1`）调整。日志、超时、失败重跑都由 CTest
-负责（`build/Testing/Temporary/`、`--output-on-failure`、`--rerun-failed`）。
-标签分组写在 `tests/regression.sh` 的 `C6_STD_TARGETS`、`C6_CHECK_PARALLEL`
-和 `C6_TEST_ALL` 三行里；`cmake/C6Testing.cmake` 把它们注册成原生 CTest 测试
-（`C6_CHECK_PARALLEL` 同时是 `parallel` 标签与清单一致性校验），并把
-`check-tcc` / `ubcheck` / `safegate` / `bench-async` 标成 `aux` 排除出聚合
-门禁——它们不属于任何分组，可用 `check-aux` 单独跑。CMake 是唯一构建入口。
+主 CMake 只注册 c6c 用例（label `c6c` / `perf`，含 `regression-c6c`）与 `bench-http`；
+tcc 侧的 `daily` / `regression` / `std-*` / `fstest-*` 用例不再注册。每个用例由 CTest
+注入独立的 `C6_CASE_OUT`（`build/tests/<用例>/`），编译产物、自举文件与临时文件都落在
+自己的目录里，因此 c6c 用例可以 `ctest -j N` 全并发。并发度用
+`-DC6_CHECK_JOBS=N`（默认 `C6_JOBS`）或 `ctest -j 1` 调整。日志、超时、失败重跑都由
+CTest 负责（`build/Testing/Temporary/`、`--output-on-failure`、`--rerun-failed`）。
+`check-all` / `test-all` / `check-std-serial` / `check-aux` 这些 tcc 侧旧入口只打印
+提示，指向 `check-all-c6c` / `fast` / `ctest -L c6c -LE perf`。
+手动构建 `tcc/c6`（`cd tcc && make`；产物不随 CMake 安装/交付）后，可用
+`C6_CC=tcc/c6 tests/regression.sh <用例>` 或 `make -C tcc/tests/tests2 tests2.all` 跑
+tcc 侧回归。CMake 是 c6c 的唯一构建入口。
 
 c6 的测试全部在 `tests/` 下，都用 c6 自己的 `test` 块写：
 
@@ -179,57 +177,56 @@ int main(void) { return 0; }      /* 不带 -D 时必须编译并运行通过 */
 
 ## 完整回归
 
-测试由 CTest 统一调度：每个用例注册为同名测试，标签、超时、`RESOURCE_LOCK`
+主 CMake 只注册 c6c 用例（label `c6c` / `perf`，含 `regression-c6c`）与 `bench-http`；
+tcc 侧的 `daily` / `regression` / `std-*` / `fstest-*` 用例不再注册。标签、超时、
 互斥、日志与 `--rerun-failed` 都由 CTest 负责。下面的 `cmake --build ... --target`
 是转发给 `ctest -R` 的兼容入口，语义完全相同；新代码直接用：
 
 ```sh
-ctest --test-dir build -L daily --output-on-failure
-ctest --test-dir build -L regression -LE aux -j 8 --output-on-failure
-ctest --test-dir build -L aux --output-on-failure
-ctest --test-dir build -R '^std-demo$' --output-on-failure
+ctest --test-dir build -L c6c -LE perf --output-on-failure
+ctest --test-dir build -L perf --output-on-failure
+ctest --test-dir build -L regression-c6c -j 8 --output-on-failure
+ctest --test-dir build -R '^bench-http$' --output-on-failure
 ```
 
 ```sh
-cmake --build build --target check-all     # 提交/发布前跑这一条：等价于 ctest -L regression -LE aux -j N
-                   # （三组 RESOURCE_LOCK 串行，其余并发；-DC6_CHECK_JOBS=1 整轮串行）
 cmake --build build --target fast          # c6c 当编译器的快速门禁（合并树 -j8 暖态 ≈85 s，含外部语料 c-testsuite / 上游 tests1·tests2）
 cmake --build build --target check-all-c6c # c6c 当编译器的全量门禁（合并树 -j8 ≈221 s）：上面的 fast + 自举 fixpoint / std / tests / 诊断 / c99test / build-tcc / c6c99selfhost / kernelvmlinux 阶段 B
-cmake --build build --target check-aux     # 4 个 aux 用例，串行
-cmake --build build --target test-all      # check-all 的第一段：selftest + tests2 + c6selfcheck + 标准库 + freestanding/裸机
-ctest --test-dir build -R c6-tests2          # 扩展模式：上游 tests2 全量
-cmake --build build --target test-plain    # 关闭 C6_EXT 重建后跑 tests2；会替换编译器，勿与 ctest 并发
-cmake --build build --target c6selfcheck   # 把 tcc 自己的源码拷成 .c6，用 c6 规则编译，编出可运行的编译器
+cmake --build build --target check-all-perf # 全量门禁 + 性能/内存门槛
 cmake --build build --target errcheck      # errbase.def：钉号表本身和 C126/C127/C128 真的会报错
-cmake --build build --target stdtest       # 标准库 std/（七个子目录）每个模块的 test 块
+cmake --build build --target stdtest       # 标准库 std/ 全部模块的 -fsyntax-only 检查
 cmake --build build --target std-demo      # 标准库集成示例（examples/wordcount.c6）
 cmake --build build --target std-tour      # 新模块集成示例（examples/stdtour.c6，自带自检）
 ```
+
+tcc 侧旧入口 `check-all` / `test-all` / `check-std-serial` / `check-aux` /
+`test-plain` 只打印提示，指向 `check-all-c6c` / `fast` / `ctest -L c6c -LE perf`。
+手动构建 `tcc/c6`（`cd tcc && make`；产物不随 CMake 安装/交付）后，可用
+`C6_CC=tcc/c6 tests/regression.sh <用例>` 或 `make -C tcc/tests/tests2 tests2.all`
+跑 tcc 侧回归；上游 `tests1`/`tests2` 语料闸门仍可用 c6c 的 `tests1-check` /
+`tests2-check` 目标跑。
 
 自举（编译器编译自己，产物在各用例的 `build/tests/<用例>/selfhost/`，
 `cmake --build build --target c6-clean` 会一起删掉）：
 
 ```sh
-cmake --build build --target selfhost          # c6 路线：tcc 编译 tcc.c -> stage1，stage1 再编一次 -> stage2
-cmake --build build --target c99selfhost       # C99 后端路线：tcc 生成 C -> 宿主 gcc 编出 stage2 -> stage3
-cmake --build build --target c99selfhost-tcc   # 同上，但生成的 C 也由 tcc 自己编（整条链不需要 gcc）
+cmake --build build --target selfhost          # c6c 路线：宿主 cc 引导 c6c -> c6c2 -> c6c3，逐字节 fixpoint
+cmake --build build --target c6c99selfhost     # public C99 多文件自举：--split-c + 并行编译 stage2/stage3 + fixpoint
 ```
 
-三条路线都会把两次编译得到的目标文件 `cmp` 一遍（bootstrap fixpoint），
-再用最终的 stage2/stage3 编译并运行一个小程序：只有目标文件逐字节相同、
-编出来的编译器真能编程序，自举才算通过。
+c6c 的两条自举路线都会把两次编译得到的目标文件/二进制 `cmp` 一遍（bootstrap fixpoint），
+再用最终的 stage2/stage3 编译并运行一个小程序：只有逐字节相同、编出来的编译器真能编程序，
+自举才算通过。手动 tcc 的 C99 自举步骤见 [c99-backend.md](../reference/c99-backend.md)。
 
-`cmake --build build --target c6selfcheck` 是"变量必须初始化"那条规则最严格的回归测试：tcc 自己
-的源码也要满足它，所以把 `tcc/tcc.c` 拷成
-`build/tests/c6selfcheck/selfhost/c6/selfcheck.c6`
-后用 `-DC6_EXT` 编译一遍（原生目标文件 + C99 后端产物；带 `C6_EXT` 才会把
-扩展实现那半边也纳入检查），再把编出来的编译器连起来跑 `-v`。两步编译都
-不许有诊断输出，出现警告即失败。
+`c6selfcheck` 是"变量必须初始化"那条规则最严格的回归测试，属于 tcc 侧旧用例（主 CMake
+不再注册）：手动构建 `tcc/c6` 后，tcc 自己的源码也要满足它——把 `tcc/tcc.c` 拷成 `.c6`，
+用 `-DC6_EXT` 编译一遍（原生目标文件 + C99 后端产物；带 `C6_EXT` 才会把扩展实现那半边
+也纳入检查），再把编出来的编译器连起来跑 `-v`。两步编译都不许有诊断输出，出现警告即失败。
 
-> 切换模式（`-DC6_ENABLE_EXT=ON/OFF`）请重新 `cmake -S . -B build` 再构建：
-> `C6_EXT` 是编译期开关，`config.sig` 变化会让 `tcc-config` 比对后清掉旧目标文件。
-> 三条自举路线都复用配置阶段由 `tcc/CMakeLists.txt` 生成的配置，构建时不会再跑
-> `./configure`。
+> 手动 tcc 切模式用 `cd tcc && make`（默认 `EXTRA-DEFS=-DC6_EXT`）或
+> `cd tcc && make EXTRA-DEFS=`（上游 plain 模式）；`C6_EXT` 是编译期开关，切模式或换
+> `CFLAGS` 后要全量重编（`make clean` / `make distclean`），不要混用带与不带 `C6_EXT`
+> 的目标文件。主 CMake 不生成或同步 `tcc/` 的配置。
 
 ---
 
@@ -244,8 +241,8 @@ cmake --build build --target c99selfhost-tcc   # 同上，但生成的 C 也由 
    就是破坏兼容）；
 3. **`tests/unit/cases/*.c6`**：每份是一个自断言程序，退出码 0 = 通过。同名
    `.meta` 里写 `backends=native c99 llvm` 时，runner 会把同一份断言在三个后端上
-   各跑一遍（C99 要宿主 `cc`、LLVM 要 `clang` + `tcc/libtcc1.a`，缺了就如实
-   `SKIP`，不会假绿）。
+   各跑一遍（C99 要宿主 `cc`、LLVM 要 `clang` + `tcc/libtcc1.a`；后者由 `c6c-tcc-corpus`
+   夹具生成，主 CMake 不安装 `libtcc`，缺了就如实 `SKIP`，不会假绿）。
 
 加一条单元测试：把自断言的 `.c6` 放进 `tests/unit/cases/` 就行，**不用改
 CMake，也不用改 CI**；要三后端覆盖就再写一个同名 `.meta`：
@@ -257,5 +254,5 @@ backends=native c99 llvm
 
 ```sh
 C6C=c6c/build/c6c ROOT=. tests/unit/run.sh     # 本地单跑
-cmake --build build --target unitcheck         # CMake 里跑（check-all / fast 也走它）
+cmake --build build --target unitcheck         # CMake 里跑（check-all-c6c / fast 也走它）
 ```

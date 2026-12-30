@@ -21,7 +21,7 @@ cmake --build build --target stdub    # 编出完整检查器 c6c/build/stdub（
 ./c6c/build/stdub 你的文件.c6         # 真实文件，可以给多个
 ./c6c/build/stdub std                 # 给目录就**递归**扫里面所有 *.c6（子目录一起）
 ./c6c/build/c6c --ub 你的文件.c6      # c6c 入口：转交随 c6c 构建/安装的完整 stdub（不编译、不产 .o）
-./tcc/c6 --ub 你的文件.c6             # tcc 形态入口（需 -DC6_ENABLE_TCC=ON；等价于上面这条）
+./tcc/c6 --ub 你的文件.c6             # 手动构建的 tcc/c6 入口（先 cd tcc && make；产物不随 CMake 安装/交付）
 ./c6c/build/stdub -q 你的文件.c6      # --quiet-uncertain：只报「一定」
 ./c6c/build/stdub -W 你的文件.c6      # --strict：安全门模式（见下）
 ./c6c/build/stdub -S 你的文件.c6      # --sound：健全模式（证明不了的访问也算失败）

@@ -56,7 +56,7 @@ int main(void)
   普通成员访问，所以模块里的全局结构体照常逐字段使用；局部变量或字段与模块同名时
   字段优先；未声明的成员报 `'mod.nope' undeclared`；
 - `import` 必须出现在使用点之前；c6c 的 import 闭包遇互 import 环用声明守卫去重，
-  直接/间接环都不死循环、各模块实现仍各编一次（tcc 形态仍报
+  直接/间接环都不死循环、各模块实现仍各编一次（手动构建的 `tcc/c6` 仍报
   `circular import of module 'x'`）；
 - **导入只带声明**：`import a.b;` 只把模块 `a.b` 的导出声明带进当前 TU——函数原型、
   typedef/struct/union/enum/接口声明、`extern` 全局变量（初始化器剥掉）以及接口
@@ -87,8 +87,9 @@ int main(void)
   发进 root `.c`、不增加输出文件集合，重复/diamond/环与多 root 产物链接无重复定义；
 - `-emit-header FILE`（配合 `-c`）可把模块导出写成普通 C 头文件：
   `./c6c/build/c6c -c -emit-header geo/shape.h -o geo/shape.o geo/shape.c6`
-  （tcc 形态同选项：`./tcc/c6 -B tcc -c -emit-header geo/shape.h geo/shape.c6`，
-  需 `-DC6_ENABLE_TCC=ON`）。c6c 的头按**实际 `.o` 符号名**写：模块文件（含默认
+  （手动构建的 `tcc/c6` 也支持同选项：先在 `tcc/` 目录 `make`，再
+  `./tcc/c6 -B tcc -c -emit-header geo/shape.h geo/shape.c6`；产物不随 CMake
+  安装/交付）。c6c 的头按**实际 `.o` 符号名**写：模块文件（含默认
   `-c`）是 `geo__shape__Point` / `geo__shape__add` / `geo__shape__Point_area` 这类
   带前缀的名字，非模块 TU 才是 `Point` / `add` 短名；切片和元组会生成
   `<模块前缀>slice_N` / `<模块前缀>tuple_N` typedef。纯 C 一侧 `#include` 就能

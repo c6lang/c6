@@ -130,7 +130,7 @@ test "..." {
   新增 `libc`/`libm` 之外的系统头文件，必须在模块头块说明为什么非用不可。
 - **std 模块的错误码号段由编译器管理**：`std.*` 自动落在 `0x6000..0x60FF`，
   **不要写进根目录 `errbase.def`**（写 `std.*` 是 C126）。
-  新 std 模块若要在 tcc 形态下使用，还需要按 [grammar.md §8.1](../docs/reference/grammar.md)
+  新 std 模块若要在手动构建的 tcc/c6 形态下使用，还需要按 [grammar.md §8.1](../docs/reference/grammar.md)
   在 tcc 的内置号段表里登记（见 [stdlib-coverage.md §5](../docs/stdlib-coverage.md)）。
 - 应用模块（`examples/`、用户工程）才用 `errbase.def` 钉号。
 
@@ -522,7 +522,7 @@ test "S() 给出不含结尾 NUL 的长度" {
 ### 6.1 构建
 
 ```sh
-cmake -S . -B build                 # 默认只构建 c6c（C6_ENABLE_TCC=OFF）
+cmake -S . -B build                 # 只构建 c6c（主 CMake 不构建 tcc）
 cmake --build build --target c6c    # 最小编译器；产物固定落在 c6c/build/c6c
 ```
 
@@ -563,15 +563,18 @@ cmake --build build --target stdtest
   在干净树上先 `mkdir -p build`。
 - `-test` 输出 `PASS:`/`FAIL:` 与 `N test(s), M failure(s)`，失败数即退出码。
 
-**(b) 全量 test 块（官方基线，需要 tcc 形态构建）**
+**(b) 全量 test 块**
 
-默认构建（`C6_ENABLE_TCC=OFF`）里没有对应的 CTest 用例；要跑全量 test 块，配一个
-tcc 形态的构建目录：
+主 CMake 只注册 c6c 测试（label `c6c` / `perf`，含 `regression-c6c`）与
+`bench-http`；tcc 侧的全量回归不再由 CMake 注册。`cmake --build build --target stdtest`
+只做全库 `-fsyntax-only`，全量门禁用
+`ctest --test-dir build -L c6c -LE perf --output-on-failure` 或
+`cmake --build build --target check-all-c6c`。要跑 tcc 侧的全量 test 块，先手动构建
+tcc（`cd tcc && make`；产物 `tcc/c6` 不随 CMake 安装/交付），再跑：
 
 ```sh
-cmake -S . -B build-tcc -DC6_ENABLE_TCC=ON -DBUILD_TESTING=ON
-cmake --build build-tcc --parallel
-ctest --test-dir build-tcc -R '^stdtest$' --output-on-failure
+C6_CC=tcc/c6 tests/regression.sh stdtest
+make -C tcc/tests/tests2 tests2.all
 ```
 
 这条用例内部是串行 `for` 循环，逐模块 `-test $f $deps`，超时 1800 s；
@@ -584,10 +587,11 @@ cmake --build build --target stdtest        # 全库语法/类型检查
 cmake --build build --target check-all-c6c  # c6c 全量门禁（≈4 min，含上面的 stdtest）
 ```
 
-- 默认构建下 `check-all` / `test-all` 是 tcc 侧的占位目标，**不要**拿它们当门禁；
-  默认构建的提交门禁是 `check-all-c6c`。
+- `check-all` / `test-all` / `check-std-serial` / `check-aux` 是 tcc 侧旧入口，只打印
+  提示，指向 `check-all-c6c` / `fast` / `ctest -L c6c -LE perf`；**不要**拿它们当门禁，
+  默认提交门禁是 `check-all-c6c`。
 - 改了 `std/text`、`std/container`、`std/core` 等被大量模块依赖的 API，必须再跑
-  全量 test 块（§6.3b）与对应 `examples/std*.c6`。
+  全量 test 块（§6.3b，需手动构建 tcc）与对应 `examples/std*.c6`。
 - 已知编译器限制（写代码前先避开）：模板体内方法不能返回多参数泛型实例/元组；
   普通结构体不能在 `struct` 体内写方法体；`catch` 体必须以 `return`/`err()`/`goto`
   收尾；`foreach` 体必须是 `{}`；`-b` 与 `async` 互斥；单函数清理点 ≤128。
@@ -607,9 +611,9 @@ cmake --build build --target check-all-c6c  # c6c 全量门禁（≈4 min，含�
    `README.md`、`docs/history/status.md`、`CHANGELOG.md`（按 [stdlib-coverage.md §5](../docs/stdlib-coverage.md)
    的五处文档；数字不要写死）。
 7. **错误码**：模块内 `enum Error`；std 号段自动管理，**不写 `errbase.def`**；
-   要进 tcc 形态再按 grammar §8.1 登记内置表。
+   要进手动构建的 tcc/c6 形态再按 grammar §8.1 登记内置表。
 8. **验收**：`-test` 单模块 → `stdtest` target → 示例 → `check-all-c6c`；
-   改了公共 API 再加全量 test 块（§6.3b）。
+   改了公共 API 再加全量 test 块（§6.3b，需手动构建 tcc）。
 
 提交信息沿用仓库前缀：`feat(std): ...` / `fix(std): ...` / `docs: ...`，一个提交只做一件事；
 不要提交 `c6c/build/`、`build/`、`out/` 里的产物。
