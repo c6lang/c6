@@ -1,53 +1,27 @@
 # c6c 的编译规则：自举编译器本体、跑分用的测量二进制、嵌入库 libc6c。
 #
-# 由 cmake/C6C.cmake 顺序 include；这里用的 C6C_DIR / C6C_BIN / C6C_SRCS /
-# _c6c_ld_env 等都在那里定义，单独 include 本文件没有意义。
+# 由 cmake/C6C.cmake 顺序 include；这里用的 C6C_DIR / C6C_BIN / C6C_SRCS
+# 等都在那里定义，单独 include 本文件没有意义。
 #
-# 引导编译器（stage0）两条路：
-#   C6_ENABLE_TCC=ON  → 仓库自己的 tcc/c6，`-B tcc` 带 crt / libtcc1.a；
-#   C6_ENABLE_TCC=OFF → 宿主 C 编译器 `-x c`，不需要任何 tcc 构建产物。
+# 引导编译器（stage0）固定为宿主 C 编译器：`-x c` 直接编 c6c 的单 TU 源码，
+# 不需要任何 tcc 构建产物。
 
-if(C6_ENABLE_TCC)
-  set(C6C_STAGE0 "${C6_TCC_DIR}/c6${C6_TCC_EXESUF}")
-  add_custom_command(
-    OUTPUT "${C6C_BIN}"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
-    COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env}
-            "${C6C_STAGE0}" -B "${C6_TCC_DIR}" -g -o "${C6C_BIN}"
-            "${C6C_DIR}/src/c6c.c6"
-    # 依赖 tcc-build 这个 **target**（不是文件 tcc/c6）：tcc/c6 是它现场
-    # make 出来的，没有 OUTPUT 规则，写成文件会让 make 报
-    # "No rule to make target .../tcc/c6"；写成 target 则 CMake 会给**所有**
-    # 消费 ${C6C_BIN} 的目标（c6c / c6c-opt / c6c-objcopy / c6c-ar …）都加上
-    # 目标级依赖，不会出现"objcopy 先跑、tcc/c6 还没生成"的抢跑。
-    DEPENDS ${C6C_SRCS} tcc-build
-    COMMENT "c6c: 用 ${C6C_STAGE0} 编出自举编译器 (c6c/build/c6c)"
-    VERBATIM)
-else()
-  set(C6C_STAGE0 "${CMAKE_C_COMPILER}")
-  add_custom_command(
-    OUTPUT "${C6C_BIN}"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
-    COMMAND "${CMAKE_C_COMPILER}" -x c -O2 -o "${C6C_BIN}" "${C6C_DIR}/src/c6c.c6"
-    DEPENDS ${C6C_SRCS}
-    COMMENT "c6c: 用 ${CMAKE_C_COMPILER} 编出自举编译器 (c6c/build/c6c，stage0 = 宿主 CC)"
-    VERBATIM)
-endif()
+set(C6C_STAGE0 "${CMAKE_C_COMPILER}")
+add_custom_command(
+  OUTPUT "${C6C_BIN}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
+  COMMAND "${CMAKE_C_COMPILER}" -x c -O2 -o "${C6C_BIN}" "${C6C_DIR}/src/c6c.c6"
+  DEPENDS ${C6C_SRCS}
+  COMMENT "c6c: 用 ${CMAKE_C_COMPILER} 编出自举编译器 (c6c/build/c6c，stage0 = 宿主 CC)"
+  VERBATIM)
 
 add_custom_target(c6c ALL DEPENDS "${C6C_BIN}")
-if(C6_ENABLE_TCC)
-  add_dependencies(c6c tcc-build)
-else()
-  # 不建 tcc，但 tcc 的**配置文件**还是要生成：build-tcc 把 tcc/*.c 当语料编，
-  # 那份源码 `#include "config.h"`。tcc-config 只同步配置头，不碰编译产物。
-  add_dependencies(c6c tcc-config)
-  add_dependencies(c6 c6c)
-  add_dependencies(build c6c)
-endif()
+# c6 / build 是 c6c 的兼容别名（target 本身在 C6Build.cmake 里定义）。
+add_dependencies(c6 c6c)
+add_dependencies(build c6c)
 set_target_properties(c6c PROPERTIES ADDITIONAL_CLEAN_FILES "${C6C_BIN}")
 
-# 性能口径的测量二进制：gcc -O3（tcc 的代码生成比 gcc 差 4 倍，拿 tcc 编的
-# 二进制量性能等于在量 tcc 的寄存器分配）。
+# 性能口径的测量二进制：gcc -O3（同一份源码用 -O3 编，作为性能基线）。
 add_custom_command(
   OUTPUT "${C6C_OPT}"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"

@@ -1,4 +1,4 @@
-# C6Packaging：c6 的 TGZ / DEB / RPM 打包配置。
+# C6Packaging：c6c 的 TGZ / DEB / RPM 打包配置。
 # 由 CMakeLists.txt 在 install() 规则之后 include；CPack 会复用同一套
 # install() 清单，所以包内容与 `cmake --install` / AUR PKGBUILD 完全一致。
 # 文件名刻意不叫 CPack.cmake：避免与 CMake 内置的 CPack 模块同名，在
@@ -10,7 +10,7 @@
 #   cpack --config build/CPackConfig.cmake -G RPM -B packages
 
 # ---------------------------------------------------------------------------
-# 版本：C6_VERSION_RAW 来自仓库根目录 VERSION，是 c6 自己的发布版本
+# 版本：C6_VERSION_RAW 来自仓库根目录 VERSION，是 c6c 自己的发布版本
 # （tcc/VERSION 只是内嵌上游 TinyCC 的兼容版本，不参与打包号）。
 # 版本串带预发布后缀时（例如 0.2.0rc1），后缀不能直接当 deb/rpm 的正式
 # 版本：数值段 0.2.0 做 Version，预发布标记放进 deb 的 ~rc1 与 rpm 的
@@ -18,11 +18,9 @@
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# flavour：有 tcc 时出 c6 包（tcc 版编译器 + libtcc + libtcc1.a + 上游文档），
-# C6_ENABLE_TCC=OFF 时出 c6c 包（自举编译器 + libc6c + <prefix>/c6/ 布局）。两者复用同一
-# 份 install() 清单，差别只在包名、描述、许可证与 Provides/Conflicts：它们装的
-# 是同一批路径（/usr/bin/c6、<prefix>/c6/…），所以互相 Conflicts，同一个系统
-# 上只能装一个。
+# 包形态固定为 c6c：自举编译器（同时装成 bin/c6 与 bin/c6c）+ libc6c +
+# <prefix>/c6/ 布局，MIT 许可证。包名、描述、Provides/Conflicts 都按 c6c 写死；
+# Provides c6 / Conflicts c6, tcc 保证与旧的 c6 / tcc 包互斥。
 # ---------------------------------------------------------------------------
 
 set(C6_PACKAGE_RELEASE "1" CACHE STRING
@@ -52,37 +50,21 @@ set(CPACK_PACKAGE_VERSION "${C6_VERSION_NUMERIC}")
 set(CPACK_PACKAGE_VENDOR "c6lang")
 set(CPACK_PACKAGE_CONTACT "taotieren <admin@taotieren.com>")
 set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/c6lang/c6")
-if(C6_ENABLE_TCC)
-  set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "c6 - TinyCC with language extensions")
-  string(CONCAT CPACK_PACKAGE_DESCRIPTION
-    "c6 is a small, fast C compiler derived from TinyCC, extended with\n"
-    "modules, generics, slices, closures, async and a C99 output backend.\n"
-    "This package ships the c6 compiler, the embeddable libtcc library,\n"
-    "the runtime library (libtcc1.a), headers, CMake package config,\n"
-    "pkgconf metadata and the c6 documentation under c6/share/doc/c6.\n")
-  set(CPACK_RESOURCE_FILE_LICENSE "${C6_TCC_DIR}/COPYING")
-  set(_c6_rpm_license "LGPL-2.1-or-later")
-  set(_c6_deb_provides "tcc")
-  set(_c6_deb_conflicts "tcc, c6c")
-  set(_c6_rpm_provides "tcc")
-  set(_c6_rpm_conflicts "tcc c6c")
-else()
-  set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "c6c - the c6 compiler written in c6")
-  string(CONCAT CPACK_PACKAGE_DESCRIPTION
-    "c6c is the c6 language compiler written in c6 itself: self-hosting, no\n"
-    "tcc involved, with native x86-64, C99 and LLVM IR backends.\n"
-    "This package ships the compiler (installed as both c6 and c6c), the\n"
-    "embeddable libc6c library, its bundled headers and runtime source\n"
-    "(c6/lib/rt.c6 under the installation prefix, with bundled headers under\n"
-    "c6/include/), the CMake package config, pkgconf metadata and the c6\n"
-    "documentation under c6/share/doc/c6c.\n")
-  set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/c6c/LICENSE")
-  set(_c6_rpm_license "MIT")
-  set(_c6_deb_provides "c6")
-  set(_c6_deb_conflicts "c6, tcc")
-  set(_c6_rpm_provides "c6")
-  set(_c6_rpm_conflicts "c6 tcc")
-endif()
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "c6c - the c6 compiler written in c6")
+string(CONCAT CPACK_PACKAGE_DESCRIPTION
+  "c6c is the c6 language compiler written in c6 itself: self-hosting, no\n"
+  "tcc involved, with native x86-64, C99 and LLVM IR backends.\n"
+  "This package ships the compiler (installed as both c6 and c6c), the\n"
+  "embeddable libc6c library, its bundled headers and runtime source\n"
+  "(c6/lib/rt.c6 under the installation prefix, with bundled headers under\n"
+  "c6/include/), the CMake package config, pkgconf metadata and the c6\n"
+  "documentation under c6/share/doc/c6c.\n")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/c6c/LICENSE")
+set(_c6_rpm_license "MIT")
+set(_c6_deb_provides "c6")
+set(_c6_deb_conflicts "c6, tcc")
+set(_c6_rpm_provides "c6")
+set(_c6_rpm_conflicts "c6 tcc")
 set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
 
 # install() 用的是相对 prefix 的路径，包内根必须与配置时一致，否则
@@ -104,8 +86,9 @@ set(CPACK_PACKAGE_CHECKSUM "SHA256")
 # CI 用 `cpack -G DEB` / `-G RPM` 显式覆盖。
 set(CPACK_GENERATOR "TGZ" CACHE STRING "cpack 默认生成器，分号分隔")
 set(CPACK_SOURCE_GENERATOR "TGZ")
-# 源码包不能带上一次构建留下的产物：除了 config.*，还要排除 tcc/Makefile
-# 生成的 c6 / libtcc* / libtcc1.a / 文档 / .o 以及测试留下的 core dump。
+# 源码包不能带上一次手动构建 tcc 留下的产物：除了 config.*，还要排除
+# tcc/Makefile 生成的 c6 / libtcc* / libtcc1.a / 文档 / .o 以及测试留下的
+# core dump。
 set(CPACK_SOURCE_IGNORE_FILES
     "/\\\\.git/" "/build/" "/build-.*/" "/packages/" "/stage/"
     "/tcc/config\\\\.mak$" "/tcc/config\\\\.h$" "/tcc/\\\\.c6-"

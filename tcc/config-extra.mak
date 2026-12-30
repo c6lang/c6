@@ -1,0 +1,1 @@
+EXTRA-DEFS = -DC6_EXT

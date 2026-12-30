@@ -5,7 +5,7 @@
 #   1. 安装树长什么样：bin/ 之外只有 c6/（宿主头在 c6/host/include，c6 语言头
 #      与 rt.c6 在 c6/{include,lib}，嵌入库/元数据在 c6/lib/…）；
 #   2. 安装树里没有 libtcc.h，find_package(c6 COMPONENTS libtcc) 也不再被
-#      libc6c 顶上（要 libtcc 请用 -DC6_ENABLE_TCC=ON 的 c6 包）；
+#      libc6c 顶上（c6c 不提供 libtcc，tcc 已退出主构建）；
 #   3. find_package(c6c COMPONENTS compiler libc6c) 拿到 c6c 自己的名字
 #      （c6 与 c6c 是两个产品，各有各的包名与 pkgconf 名）；
 #   4. pkgconf --cflags --libs c6lib / c6c 的旗子对**宿主 C 程序**是干净的
@@ -37,14 +37,14 @@ fi
 PREFIX="$WORK/prefix"
 # 钉住 libdir 只是为了让嵌套 configure 不受环境里 GNUInstallDirs 的 prefix
 # 推断影响；规范要求的所有落点都在<c6>/ 下，与 libdir 无关。
-if ! cmake -S "$ROOT/.." -B "$WORK/build" -DC6_ENABLE_TCC=OFF \
+if ! cmake -S "$ROOT/.." -B "$WORK/build" \
         -DCMAKE_INSTALL_LIBDIR=lib \
         -DCMAKE_BUILD_TYPE=Release >"$WORK/cfg.log" 2>&1; then
-    bad "没有 tcc 也能 configure" "$(tail -3 "$WORK/cfg.log")"
+    bad "默认 c6c 形态 configure" "$(tail -3 "$WORK/cfg.log")"
     echo "c6c 安装契约：通过 $pass / 失败 $fail"
     exit 1
 fi
-ok "没有 tcc 也能 configure（C6_ENABLE_TCC=OFF）"
+ok "默认 c6c 形态 configure"
 
 if ! cmake --install "$WORK/build" --prefix "$PREFIX" >"$WORK/inst.log" 2>&1; then
     bad "安装" "$(tail -3 "$WORK/inst.log")"
@@ -65,8 +65,8 @@ for f in bin/c6 bin/c6c c6/lib/libc6c.a c6/lib/libc6c.so \
 done
 # --- 1b. bin/ 精确集合：权威清单下放到这里 ---
 # want 必须与 cmake/C6Install.cmake 顶部的 C6_INSTALLED_BINS 同批改（那边是
-# 唯一权威，本脚本只是把它下放成一条更近的断言）。本脚本跑在
-# -DC6_ENABLE_TCC=OFF 上：bin/ 只有这 3 条，没有 tcc 软链（tcc 只属于 tcc flavour）。
+# 唯一权威，本脚本只是把它下放成一条更近的断言）。默认 c6c 形态下 bin/ 只有
+# 这 3 条，没有 tcc 软链。
 # 少装、多装、改名都在这一条红，不用等 check-install 的 DESTDIR 那条路。
 want="c6 c6c stdub "
 got=""
@@ -231,7 +231,7 @@ else
     bad "装出来的 c6 编译" "$(tail -3 "$WORK/self.log")"
 fi
 
-# bin/c6c 是同一个自举编译器的第二个名字（默认配置里它与 tcc 版 c6 并存）：
+# bin/c6c 与 bin/c6 是同一个自举编译器的两个名字：
 # 它按 argv[0] 推目录的规则同样要成立。
 if LD_LIBRARY_PATH="$PREFIX/c6/lib" "$PREFIX/bin/c6c" \
         -o "$WORK/self6c" "$WORK/self.c6" >"$WORK/self6c.log" 2>&1; then

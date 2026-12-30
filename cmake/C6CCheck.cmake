@@ -19,7 +19,7 @@ function(c6c_target name)
     set(ARG_COMMENT "c6c: ${name}")
   endif()
   add_custom_target(${name}
-    COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env} ${ARG_ENV} ${ARG_COMMAND}
+    COMMAND ${CMAKE_COMMAND} -E env ${ARG_ENV} ${ARG_COMMAND}
     WORKING_DIRECTORY "${C6C_DIR}"
     DEPENDS ${_deps}
     USES_TERMINAL
@@ -150,7 +150,7 @@ list(APPEND _C6C_STDUB_SRCS
 add_custom_command(
   OUTPUT "${C6C_STDUB}"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${C6C_BUILD}"
-  COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env}
+  COMMAND ${CMAKE_COMMAND} -E env
           "${C6C_BIN}" -I "${C6C_ROOT}" -o "${C6C_STDUB}" ${_C6C_STDUB_SRCS}
   # 依赖比命令行**多一项**：std/core/err.c6 不在上面的编译列表里，却是真输入
   # ——std/core/mem.c6:36 与 std/os/{fs,walk}.c6 传递 import std.core.err，
@@ -308,7 +308,7 @@ c6c_target(bench ENV C6C=${C6C_STAGE0} ROOT=${C6C_ROOT}
   COMMAND "${Python3_EXECUTABLE}" "${C6C_ROOT}/c6c/bench/bench.py" --root ${C6C_ROOT} --cc ${C6C_STAGE0}
           --runs 5 --json "${CMAKE_BINARY_DIR}/c6c-bench-last.json"
   NO_C6C_DEP
-  COMMENT "c6c: bench（用 tcc/c6 跑基线；BOOTSTRAP=host 时不适用）")
+  COMMENT "c6c: bench（宿主 CC 基线；C6C_STAGE0 = CMAKE_C_COMPILER）")
 
 c6c_target(bench-c6c DEPENDS c6c-opt ENV ROOT=${C6C_ROOT}
   COMMAND "${Python3_EXECUTABLE}" "${C6C_DIR}/bench/bench.py" --root ${C6C_ROOT} --cc "${C6C_OPT}"
@@ -382,7 +382,7 @@ c6c_target(c99c6 ENV C6C=${C6C_BIN} CC=${CMAKE_C_COMPILER}
   COMMAND ./tests/c99-c6.sh
   COMMENT "c6c: c99c6（tests/ 全语料 C99 单文件门禁：测试块/c6ext/exit/abi/c99/errors + EXPECT-C99 + 普通 EXPECT 诊断 + freestanding 3 例 432 项）")
 
-# public C99 后端自举（与 tcc 形态的 c99selfhost 区分）：c6c --emit-c --split-c
+# public C99 后端自举：c6c --emit-c --split-c
 # 把 c6c 自身源按原始 .c6 来源拆成共享声明头 c6c_split.h (350,850 B) + 58 个
 # 独立 `.c` 分片 (3,787,180 B 合计，总 4,138,030 B，共 59 文件，每片非空且有外部定义)；
 # 宿主 cc -std=c99 -O2 -Wall -Wextra 用 xargs -P $(nproc) 并行逐片 `-c` (61 警告记账，
@@ -411,13 +411,13 @@ c6c_target(c6c-stdlib ENV C6C=${C6C_BIN}
 
 # --- 2.8 c6c 编出上游 tcc（G2c），再让那个 tcc 跑 tests2 ---
 # 这一步编的是 tcc 的**源码**（语料），它要用三个**生成**物：
-#   config.h / config.mak —— tcc/CMakeLists.txt 生成（tcc-config target）
+#   config.h / config.mak —— tcc/configure 生成（缺任一即自动跑一次）
 #   tccdefs_.h            —— tcc/Makefile 的规则（宿主 cc 出 c2str 再转换）
 #   libtcc1.a             —— tcc 的 C 运行库，必须由**能用的 tcc** 编
-# 三个都不需要产品构建的 tcc（一个靠 cmake，另两个靠宿主 cc），所以 tcc 没建
-# 也能把语料备齐。已经由 tcc 的 CMake 构建备好时这三步都是空操作。
+# 三个都不需要主 CMake 构建 tcc 产品，所以 tcc 没建也能把语料备齐。
+# 已经备好时这三步都是空操作。
 c6c_target(c6c-tcc-corpus NO_C6C_DEP DEPENDS c6c-opt
-  ENV ROOT=${C6C_ROOT} BUILD=${C6C_BUILD} CMAKE=${CMAKE_COMMAND}
+  ENV ROOT=${C6C_ROOT} BUILD=${C6C_BUILD}
       MAKE=${C6_MAKE_EXECUTABLE}
   COMMAND ./tests/tcc-corpus.sh
   COMMENT "c6c: 备齐 tcc 的语料依赖（config.h / tccdefs_.h / libtcc1.a）")
@@ -426,7 +426,7 @@ add_custom_target(build-tcc
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${C6C_BUILD}"
   COMMAND "${C6C_OPT}" -o "${C6C_BUILD}/tcc-c6c" -DONE_SOURCE=1
           "-I${C6C_ROOT}/tcc" "-I${C6C_DIR}/include" "${C6C_ROOT}/tcc/tcc.c"
-  COMMAND ${CMAKE_COMMAND} -E env ${_c6c_ld_env}
+  COMMAND ${CMAKE_COMMAND} -E env
           "C6C_TCC_SELF_MIN=$ENV{C6C_TCC_SELF_MIN}"
           "${C6C_DIR}/tests/tcc-self-check.sh" "${C6C_BUILD}/tcc-c6c"
   DEPENDS c6c-tcc-corpus

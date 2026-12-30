@@ -495,7 +495,7 @@ tar:    tcc-doc.html
 	git reset
 
 config.mak:
-	$(if $(wildcard $@),,@echo "Please run ./configure." && exit 1)
+	@cd "$(TOP)" && ./configure -q
 
 # run all tests
 test:
