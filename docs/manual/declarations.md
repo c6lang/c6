@@ -156,10 +156,11 @@ int a[n];                 ->  不用改（VLA 豁免）
   这也是 `static` 豁免的实际好处：常驻状态照原样写 `static int n;`，
   不必为了过检查把大缓冲区搬进 `.data`。
 
-TCC 自己的源码也遵守这条规则（`cmake --build build --target c6selfcheck` 把 `tcc.c` 拷成 `.c6` 后再
-按 c6 规则编译一遍来检查），因此 c6 规则编 tcc 自己不会撞上这条诊断；带
-`-DC6_EXT` 也一样，`#ifdef C6_EXT` 里的扩展实现同样补了初始化器。下面两条是
-**tcc 形态专属**的手动复现（需 `-DC6_ENABLE_TCC=ON`；c6c 的自举验收见
+TCC 自己的源码也遵守这条规则（手动构建 `tcc/c6` 后，把 `tcc/tcc.c` 拷成 `.c6` 再
+按 c6 规则编译一遍来检查；主 CMake 不再注册 `c6selfcheck`），因此 c6 规则编 tcc
+自己不会撞上这条诊断；带 `-DC6_EXT` 也一样，`#ifdef C6_EXT` 里的扩展实现同样补了
+初始化器。下面两条是**手动构建的 `tcc/c6`** 的复现（先在 `tcc/` 目录 `make`；产物
+`tcc/c6` 不随 CMake 安装/交付；c6c 的自举验收见
 [c6c/docs/acceptance.md](../../c6c/docs/acceptance.md)）：
 
 ```sh

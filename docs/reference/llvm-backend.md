@@ -4,19 +4,22 @@
 >
 > 一句话：复用整个前端，把虚拟寄存器翻译成文本 LLVM IR（`.ll`），再交给 clang 出目标文件。
 >
-> **形态**：本文写的是 **tcc 形态**的 LLVM 后端（`tcc/llvm-gen.c`、`--target=<triple>`、
-> `--print-targets`），只在显式 `-DC6_ENABLE_TCC=ON` 时存在。默认交付的 c6c 有自己的
-> `src/llvm.c6`，只提供 `--emit-llvm`（发 `.ll`），不支持任意 triple 或 `--print-targets`；
-> 见 [c6c/README.md](../../c6c/README.md) 与 [cli.md](cli.md)。
+> **形态**：本文写的是**手动构建的 `tcc/c6`** 的 LLVM 后端（`tcc/llvm-gen.c`、
+> `--target=<triple>`、`--print-targets`）。先在 `tcc/` 目录手动构建：`cd tcc && make`
+> （产物 `tcc/c6` 不随 CMake 安装/交付）。主 CMake 只构建/交付 c6c，不构建或安装
+> `libtcc` / `libtcc1*.a`；下文的 `tcc/libtcc1*.a`、`libtcc1.c` 都是手动 tcc 的运行库。
+> 默认交付的 c6c 有自己的 `src/llvm.c6`，只提供 `--emit-llvm`（发 `.ll`），不支持任意
+> triple 或 `--print-targets`；见 [c6c/README.md](../../c6c/README.md) 与 [cli.md](cli.md)。
 
 目标：复用整个前端（c6 的全部扩展），只换代码生成器——把前端的虚拟寄存器
 机器翻译成文本 LLVM IR（`.ll`）。做法和 C99 输出后端完全一样：`tcc/llvm-gen.c`
 是一份独立的单文件编译单元，编成 `tcc-llvm-p.o` 用 objcopy 把 `main` 改名成
 `llvm_main`，再由 native 的 `main()` 在需要时转交。
 
-## 怎么选到这个后端（仅 tcc 形态）
+## 怎么选到这个后端（手动构建的 `tcc/c6`）
 
-**没有新增命令行选项。** 和 `-o out.c` 选 C99 后端一样，输出文件名以 `.ll`
+以下命令都要求先在 `tcc/` 目录手动 `make`（`cd tcc && make`；产物 `tcc/c6` 不随
+CMake 安装/交付）。**没有新增命令行选项。** 和 `-o out.c` 选 C99 后端一样，输出文件名以 `.ll`
 结尾就选 LLVM 后端：
 
 ```
@@ -88,8 +91,7 @@ tcc: no runtime for target 'wasm32-unknown-unknown': .../libtcc1-wasm32.a is mis
 `libtcc1.c` 是普通 C，交叉编一遍就有了：
 
 ```
-scripts/build-wasm-runtime.sh wasm32-unknown-unknown   # -> tcc/libtcc1-wasm32.a
-cmake -S . -B build -DC6_WASM_TRIPLE=wasm32-unknown-unknown && cmake --build build --target wasmrt         # 同上
+./scripts/build-wasm-runtime.sh wasm32-unknown-unknown   # -> tcc/libtcc1-wasm32.a（先 cd tcc && make）
 ```
 
 脚本用 clang `--target=<triple> -O1 -c` 编 `libtcc1.c stdatomic.c builtin.c
@@ -202,7 +204,6 @@ elem:   i64.const 94545115086849, funcs=[27, 28, 107]
 在此之前 wasm 冒烟跑 `wasm32`：
 
 ```
-cmake --build build --target wasmtest                                  # 默认 wasm32-unknown-unknown
 ./scripts/wasm-smoke.sh aarch64-unknown-linux-gnu   # 只出文件，没有 node 侧验证
 ```
 
@@ -212,11 +213,12 @@ cmake --build build --target wasmtest                                  # 默认 
 想看看 GC 在 wasm 上怎么跑，最快的路径是
 
 ```
-cmake --build build --target wasmrt      # 编 tcc/libtcc1-wasm32.a
-cmake --build build --target wasmtest    # 出 .wasm 并用 node 跑，其中包括 examples/gc_demo.c6
+cd tcc && make && cd ..              # 先手动构建 tcc/c6（不随 CMake 安装）
+./scripts/build-wasm-runtime.sh      # 编 tcc/libtcc1-wasm32.a
+./scripts/wasm-smoke.sh              # 出 .wasm 并用 node 跑，其中包括 examples/gc_demo.c6
 ```
 
-`cmake --build build --target wasmtest` 最后一项就是仓库自带的 GC 演示：`printf` 走运行库的控制台，
+`scripts/wasm-smoke.sh` 最后一项就是仓库自带的 GC 演示：`printf` 走运行库的控制台，
 `spawn`/`async` 走内联线程和协程，node 里跑出 `全部检查通过`、`main()` 返回 0。
 
 一次调用里的所有源文件合成**一个** `.ll`（与 `-o out.c` 把多个源文件合成一份
@@ -298,7 +300,7 @@ IR 文本当成符号名输出过）。符号名本身也要做边界检查和�
 ## 跑测试
 
 ```
-cmake --build build
+cd tcc && make && cd ..              # 手动构建 tcc/c6（不随 CMake 安装/交付）
 BACKEND=llvm LLVMCC=/usr/lib/llvm-19/bin/clang ./tests/run-tests.sh
 ```
 
@@ -333,7 +335,7 @@ BACKEND=llvm LLVMCC=/usr/lib/llvm-19/bin/clang ./tests/run-tests.sh
 | `tcc/libtcc.c` | `TCC_OUTPUT_LLVM`、`-c`/`-test` 的输出类型 |
 | `tcc/lib/wasm-rt.c` | 目标运行库的 libc/线程桩 + ILP32 适配（只在 `__wasm__` 编） |
 | `scripts/build-wasm-runtime.sh` | 交叉编 `tcc/libtcc1-<arch>.a` |
-| `scripts/wasm-smoke.sh` | `--target` 的端到端冒烟（`cmake --build build --target wasmtest`） |
+| `scripts/wasm-smoke.sh` | `--target` 的端到端冒烟（先 `cd tcc && make`；旧 CMake `wasmtest` 目标只打印提示） |
 | `tests/run-tests.sh` | `BACKEND=llvm` 分支 |
 
 ### 外部函数的声明

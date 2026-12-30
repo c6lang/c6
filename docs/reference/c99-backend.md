@@ -3,8 +3,8 @@
 > **状态**：现行实现（两条路径） · **索引**：[文档索引](../README.md) · **同级后端**：[llvm-backend.md](llvm-backend.md)
 >
 > 一句话：复用前端，把机器码换成**可移植的 C99 源码**。默认交付的 c6c 在进程内走
-> std AST → 人类可读 C99；`tcc/c99-gen.c` 那条路径属于 **tcc 形态**
-> （需 `-DC6_ENABLE_TCC=ON`），不随默认构建交付。
+> std AST → 人类可读 C99；`tcc/c99-gen.c` 那条路径属于**手动构建的 `tcc/c6`**
+> （先在 `tcc/` 目录 `make`；产物 `tcc/c6` 不随 CMake 安装/交付），不随主 CMake 交付。
 
 默认路径的实现在 **`std/analysis/emitc.c6` + `c6c/src/stdemitc.c6`**，由 public
 `c6c --emit-c` 选中。它默认真实 per-file；`--single-c` 合并命令行输入及 import 闭包：
@@ -23,26 +23,25 @@ mkdir -p /tmp/c6c-split
 cmake --build build --target c6c99selfhost             # public C99 多文件自举门禁（stage2/stage3 + fixpoint + native）
 ```
 
-以下属于 **tcc 形态**（显式 `-DC6_ENABLE_TCC=ON`）：`tcc/c99-gen.c` 编进 `tcc/c6`，
-`-o out.c` 靠后缀或 `-c99` 选中 C 后端。
+以下属于**手动构建的 `tcc/c6`**：先在 `tcc/` 目录手动构建（`cd tcc && make`；缺
+`config.mak` 时自动 `./configure -q`；产物 `tcc/c6` 不随 CMake 安装/交付）。
+`tcc/c99-gen.c` 编进 `tcc/c6`，`-o out.c` 靠后缀或 `-c99` 选中 C 后端。
 
 ```sh
-cmake --build build --target tcc-build     # 一个 tcc，两个后端
+cd tcc && make                             # 手动构建 tcc/c6
 ./tcc/c6 -B tcc -o out.c prog.c            # prog.c -> out.c（.c 后缀选中 C 后端）
 ./tcc/c6 -B tcc -c99 -o out.c prog.c       # 同上，显式指定
 cc -std=c99 -o prog out.c && ./prog        # 用任意 C 编译器编结果
 
 ./tcc/c6 -B tcc -c -o out/ a.c b.c         # out/a.c、out/b.c（每个 TU 一个 .c）
 
-cmake --build build --target c99test                                # 现行 public c6c ast vs native 差分（c6c/tests/c；见下文）
-cmake --build build --target c99selfhost-tcc                        # tcc 形态：C 输出自举，宿主也用 tcc（见下文）
-
-# 注意：这里的 `c99selfhost` / `c99selfhost-tcc` 都是 tcc 形态；
-# c6c 自己 public `--emit-c` 的多文件自举是 `c6c99selfhost`（见下文）。
+# 注意：tcc 侧自举不是主 CMake 目标；手动构建 tcc/c6 后按下文「用 C 后端自举
+# （手动构建的 tcc/c6）」的步骤跑。c6c 自己 public `--emit-c` 的多文件自举是
+# `c6c99selfhost`（见下文）。
 ```
 
 `cmake --build build --target c99test` 现在跑 `c6c/tests/c99-diff.sh`（`c6c/tests/c`
-语料，public `c6c --emit-c --single-c` 对 native 的差分）。tcc 形态的
+语料，public `c6c --emit-c --single-c` 对 native 的差分）。手动构建的 `tcc/c6` 的
 `BACKEND=c99 tests/run-tests.sh` 仍用 `tcc/c6 -o *.c` 生成 C、再由系统 cc 严格编译，
 覆盖顶层 `tests/*.c6` 等语料（`C99FLAGS` 默认
 `-std=c99 -pedantic -Wall -Wextra -Werror -pthread`）；仅因 C 输出后端而不同的诊断在
@@ -54,7 +53,8 @@ cmake --build build --target c99selfhost-tcc                        # tcc 形态
 run-tests 口径（见下文「语料与 CLI 约定」）。`tests/c99/c99test.c6` 另外用一个程序同时
 覆盖普通 C 与下面列出的所有 c6 特性。
 
-`-c99` 只选输出后端，不是语言标准开关，被编译的语言仍然是 C。原生二进制里两个生成器都在：
+以下属于手动构建的 `tcc/c6` 的 `-c99` 路径（主 CMake 不构建/安装它；先
+`cd tcc && make`）。`-c99` 只选输出后端，不是语言标准开关，被编译的语言仍然是 C。原生二进制里两个生成器都在：
 `-c99` 选中 C 生成器；`-o` 指向 `.c` 文件、已存在的目录或以 `/` 结尾的路径时也会自动选中。
 所以 `./tcc/c6 -B tcc -o out.c prog.c` 写出的是 C 源码；只给 `-c99` 不给 `-o` 时默认写
 `a.c`。`-c` 表示「每个翻译单元一个生成的 C 文件」，`-test` 配合 `.c` 输出会写出生成的
@@ -63,7 +63,7 @@ run-tests 口径（见下文「语料与 CLI 约定」）。`tests/c99/c99test.c
 （`-shared`、`-r`、`-run`）保持原生语义；向 C 后端要机器码/链接动作会报错而不是产出空文件；
 会覆盖自己输入的输出文件被拒绝。`-B tcc` 是必需的，工具要靠它找到 tcc 自己的 `include/`。
 多架构系统 include 目录从 `config.h` 的 `CONFIG_TRIPLET` 加上；宿主三元组没被识别时，
-手工加 `-I/usr/include/$(cc -print-multiarch)`。`cmake --build build` 需要 `objcopy`（binutils；
+手工加 `-I/usr/include/$(cc -print-multiarch)`。手动构建 `tcc/c6` 需要 `objcopy`（binutils；
 `llvm-objcopy` 也行）来本地化内嵌编译器的符号。
 
 生成的文件只需要 `<string.h>` 的 `memcpy`/`memmove`/`memset`：vstack 寄存器变成
@@ -84,7 +84,7 @@ run-tests 口径（见下文「语料与 CLI 约定」）。`tests/c99/c99test.c
 
 c6 程序同样可用。一个 c6 翻译单元（`.c6` 源文件）的产物末尾会附上一份可移植的 C 实现，
 覆盖 defer/错误/切片/协程/线程运行时。它就是普通 C99 加 POSIX（`async`/`await`、`spawn`
-和 `c6_io` 用到 `pthread` 与 `select`），不需要 `libtcc1`。运行库符号在 GCC/Clang 上是
+和 `c6_io` 用到 `pthread` 与 `select`），不需要 tcc 运行库。运行库符号在 GCC/Clang 上是
 weak 链接，所以同一个程序的所有生成 TU 共享一份运行时（错误槽、协程与 join 都能跨 TU）；
 没有 weak 符号的编译器退化为每 TU 一份私有副本。`tests/*.c6` 覆盖的特性包括
 `defer`/`errdefer`、`err`、`try`/`catch`、切片、`foreach`、元组、方法/接口、`typename`、
@@ -112,9 +112,10 @@ cc -std=c99 -pedantic -Wall -Wextra -Werror -o prog out.c
 不支持（都给出明确错误而不是错编译）：计算 goto 与变长数组。非 POSIX 宿主上生成的运行时
 仍能编译，但 `async`/`spawn`/`c6_io` 需要平台移植。
 
-## 用 C 后端自举（tcc 形态：`c99selfhost` / `c99selfhost-tcc`）
+## 用 C 后端自举（手动构建的 `tcc/c6`）
 
-`cmake --build build --target c99selfhost` 是 tcc 形态的端到端证明：生成的 C 是一个能用的编译器，不只是能用的代码。
+先在 `tcc/` 目录手动构建 `tcc/c6`（`cd tcc && make`；产物不随 CMake 安装/交付），
+下面的往返是手动 tcc 的端到端证明：生成的 C 是一个能用的编译器，不只是能用的代码。
 
 ```sh
 ./tcc/c6 -B tcc -DONE_SOURCE=1 -DC6_EXT -c99 -o build/selfhost/c99/tcc-c99.c tcc/tcc.c
@@ -126,11 +127,10 @@ cmp stage3.o stage4.o                    # 自举不动点
 ```
 
 `stage2` 是宿主 C 编译器从 tcc 的 C 输出编出来的完整编译器（自己的 x86-64 后端、链接器和
-驱动）；`stage3` 由 `stage2` 从原始源码编出，两者产出的目标文件逐字节相同。`cmake --build build --target selfhost`
-做同一条往返但不绕 C（`tcc` → `stage1` → `stage2`，比对目标文件），是「c6 后端还能编自己」
-的快速检查。
+驱动）；`stage3` 由 `stage2` 从原始源码编出，两者产出的目标文件逐字节相同。c6c 的
+自举 fixpoint 是 `cmake --build build --target selfhost`，与这里的 tcc 往返不同。
 
-`cmake --build build --target c99selfhost-tcc` 是同一条路，但宿主编译器就是 tcc 自己：整条链不需要 gcc。生成的 C 里有
+同一条路也可以让宿主编译器就是 `tcc/c6` 自己：整条链不需要 gcc。生成的 C 里有
 两处就是为它存在的（tcc 不是 GNU C 编译器）：
 
 - `va_list` 遍历器叫 `__c99_va_arg`，不叫 `__va_arg`——后者 tcc 自己在 `include/tccdefs.h` 里声明；
@@ -140,7 +140,7 @@ cmp stage3.o stage4.o                    # 自举不动点
 导入的 libc 名字靠「私有标识符 + `__asm__` 标签」绕开宿主头文件；tcc 也支持 asm 标签，
 所以只有 `alias` 属性需要额外那条路。
 
-以上 `c99selfhost` / `c99selfhost-tcc` 是 tcc 形态（`tcc/c6 -c99` 生成 `tcc` 自己的 C）。
+以上往返属于手动构建的 `tcc/c6`（`tcc/c6 -c99` 生成 `tcc` 自己的 C），不是主 CMake 目标。
 public c6c `--emit-c` 的自身自举是另一条路：`c6c99selfhost`（`--split-c` 多文件 +
 并行编译 + 逐字节 fixpoint），见下文「public C99 后端自举（c6c99selfhost）」。
 
@@ -309,7 +309,7 @@ abi 7 / c99 6 / errors 正常 40）加 3 个 `EXPECT-C99` 片段（4 行）加 3
 `EXPECT` 片段（316 行）加 `examples/freestanding_{fstr,go,noos}.c6` 3 份宿主运行
 示例，严格
 `-std=c99 -pedantic -Wall -Wextra -Werror -pthread`，正常路径发射通道要求无诊断输出；
-当前 **432 通过 / 0 失败**（合并树实测 23 s、check-all 复验 24 s）。普通 EXPECT 的 public `--emit-c`
+当前 **432 通过 / 0 失败**（合并树实测 23 s、check-all-c6c 复验 24 s）。普通 EXPECT 的 public `--emit-c`
 兼容预检查在 `-D<片段>` 模式启用：用 native 前端预检并把英文诊断按
 `path:line: error: <文案>` 对齐，失败必须 rc!=0 且不落产物；无 `-D` 的常规发射保留
 C99 后端既有扩展语义（真实数组捕获、module/import 闭包缺源告警与环处理等）。
@@ -384,7 +384,7 @@ cmp 每个文件 stage1==stage2                    # 59/59 逐字节相同
   环境缺 c6c/cc/nm/sha256sum/语料退出 2，断言失败退出 1，每步 `timeout` 保护），
   CMake target **`c6c99selfhost`**，CTest **`c6c-c99selfhost`**（label `c6c`、
   `RESOURCE_LOCK c6c-builddir`、`TIMEOUT 1800`），只接入 **`check-all-c6c`**（单跑 211.0 s ≈3.5 min、
-  check-all-c6c 内复验 12/0；不进 `fast`）。与 tcc 形态 `c99selfhost`/`c99selfhost-tcc` 名称明确区分。
+  check-all-c6c 内复验 12/0；不进 `fast`）。与手动 tcc 的 `c99selfhost` 路线名称明确区分。
 
 ### 历史结果（2026-12-15/16：切换前出口盘点与三方对拍）
 
@@ -518,8 +518,8 @@ stdasync5**；上列现役 C99 门禁均被 `fast` / `check-all-c6c` 覆盖（`c
 `c99perf` 实测 **12/12 PASS**（single + per-file，rc0）。public C99 后端自举门禁
 `c6c99selfhost`（脚本 `c6c/tests/c99-selfhost.sh`、CTest `c6c-c99selfhost`，59 文件
 多文件发射 + 并行编译 stage2/stage3 + 三阶段逐字节 fixpoint + stage2 native 样例，
-合并树实测 12/0 通过（12 项检查全过）、单跑 211.0 s ≈3.5 min、59 文件 4,138,030 B / manifest `b62b51ef8f13385a8311728a2621744068acc4caab2e9dbcf85d311794b0d656`）只进 `check-all-c6c`，不进 `fast`；与 tcc 形态
-`c99selfhost` 区分。
+合并树实测 12/0 通过（12 项检查全过）、单跑 211.0 s ≈3.5 min、59 文件 4,138,030 B / manifest `b62b51ef8f13385a8311728a2621744068acc4caab2e9dbcf85d311794b0d656`）只进 `check-all-c6c`，不进 `fast`；与手动 tcc 的
+`c99selfhost` 路线区分。
 
 ### 加 bench / 调阈值
 

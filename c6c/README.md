@@ -16,19 +16,20 @@
 （`src/c6c.c6` 把各模块 `#include` 进来），所以 stage0 可以换成宿主 C 编译器：
 
 ```sh
-cmake -S . -B build -DC6_ENABLE_TCC=OFF && cmake --build build --target c6c
-# 只要一个宿主 C 编译器：连 tcc 都不构建（默认，C6_ENABLE_TCC=OFF）
-# 显式 -DC6_ENABLE_TCC=ON 时 stage0 才是 tcc/c6
+cmake -S . -B build && cmake --build build --target c6c
+# 只要一个宿主 C 编译器：主 CMake 只构建 c6c，不构建 tcc，stage0 就是宿主 C 编译器
 ```
 
 `tcc/` 剩下的是"语料 + oracle"这一件事：`build-tcc` / `tests1-check` /
 `tests2-check` 仍然编它的源码来量 c6c 的深浅，但**不需要 tcc 的产品构建**
-（不经过 CMake 的 tcc 目标、不安装、不出 `libtcc`）。其中 `build-tcc` 要的
-`tcc/libtcc1.a` 是运行时，必须由能用的 tcc 编（宿主 cc 编的等价物会让成绩从
-118/144 掉到 102/144）；`tcc/c6` 缺席时 `c6c-tcc-corpus` 这个 target 用宿主 cc
-把 `tcc/tcc.c` 编一个**参考 tcc** 当夹具，再由它编运行时——不安装、不进交付物。
-CI 的 `no-tcc` 作业就是这条路的机器证据（构建完断言 `tcc/c6` 不存在，再跑
-`ctest -L c6c`）。
+（主 CMake 不构建/安装 tcc，不出 `libtcc`）。需要 tcc 版 c6 时在 `tcc/` 目录
+手动 `make`（`cd tcc && make`；产物 `tcc/c6` 不随 CMake 安装/交付）。其中
+`build-tcc` 要的 `tcc/libtcc1.a` 是运行时，必须由能用的 tcc 编（宿主 cc 编的
+等价物会让成绩从 118/144 掉到 102/144）；`c6c-tcc-corpus` 会在 `tcc/config.h` /
+`config.mak` 缺失时自动 `cd tcc && ./configure -q`，在 `tcc/c6` 缺席时用宿主 cc
+把 `tcc/tcc.c` 编一个**参考 tcc** 当夹具，再由它编运行时——仅验收，不安装、
+不进交付物。CI 的 c6c 作业就是这条路的机器证据（构建完断言 `tcc/c6` 不存在，
+再跑 `ctest -L c6c`）。
 
 | 文档 | 内容 |
 |---|---|
@@ -82,7 +83,7 @@ CI 的 `no-tcc` 作业就是这条路的机器证据（构建完断言 `tcc/c6` 
 
 ## 现状：四条验收
 
-一条命令（仓库根 `cmake --build` 会把 c6 和 c6c 一起编出来）：
+一条命令（仓库根 `cmake --build` 只编 c6c）：
 
 ```sh
 cmake -S . -B build -DBUILD_TESTING=ON && cmake --build build --parallel
@@ -118,7 +119,7 @@ cmake --build build --target objcheck        # 只跑 -c 目标文件的回归
 | `fast` / `check-all` / `check-all-perf` | `fast` / `check-all-c6c` / `check-all-perf` |
 | 其余（`lint unit irtest hello runflag testflag objcheck ldcheck dyncheck bcheck dbgcheck asmcheck a64check archcheck embedcheck pkgcheck selfhost selftest stdtest diagtest test-c6c c99test c99suite llvmtest tcc-tests tests1-check tests2-check build-tcc g2c-check scoreboard scan bench bench-c6c`） | 同名 |
 
-`fast` 与 `check-all` 的口径一致——被测编译器就是 c6c 自己——只是 `fast` 把
+`fast` 与 `check-all-c6c` 的口径一致——被测编译器就是 c6c 自己——只是 `fast` 把
 `selfhost`/`selftest`/`stdtest`/`test`/`diagtest`/`c99test`/`build-tcc` 这几条
 全量编译挪出去；第三方语料（`c99suite`、上游 `tests1`/`tests2`）两条都包含。
 
@@ -512,8 +513,8 @@ API 一览：`c6_new` / `c6_delete` / `c6_error` / `c6_add_include_path` /
 `include/` 的绝对路径在编译期就塞进去（`C6_DEFAULT_RT` / `C6_DEFAULT_INC`）。
 
 **没有 `libtcc.h` / `tcc_*` 兼容层**：c6c 的宿主 API 只有 `c6lib.h` 里的
-`c6_*` 一套；tcc 的嵌入头与库属于显式 `-DC6_ENABLE_TCC=ON` 的 c6 包。
-原本写 `tcc_new` 那套的程序要改成 `c6_*`，不能靠换头/换库名顶替。
+`c6_*` 一套；tcc 的嵌入头与库只在手动构建的 `tcc/` 树里（`cd tcc && make`），
+不随 CMake 交付。原本写 `tcc_new` 那套的程序要改成 `c6_*`，不能靠换头/换库名顶替。
 
 口径与限制：**一个进程只能编一次**（前端/后端/符号表都是文件级全局量，重置
 那套还没做，换 state 也不行，见 `c6c/docs/todo.md`）；`c6_compile_file` 只收
@@ -524,7 +525,7 @@ API 一览：`c6_new` / `c6_delete` / `c6_error` / `c6_add_include_path` /
 
 ## 安装与包契约：没有 tcc 也能装出全套
 
-`cmake -DC6_ENABLE_TCC=OFF` 时安装清单按 c6c 自己的搜索规则来定落点。
+主 CMake 的安装清单按 c6c 自己的搜索规则来定落点。
 **除 `bin/` 外一切都在 `<prefix>/c6/` 下**。默认 CMake 安装的 bin 是
 `c6` / `c6c` / `stdub` 三个名字、两件物理二进制：`c6` 与 `c6c` 同体，`stdub` 是
 独立 UB 检查器。`c6c install` 与 CMake 安装用同一条落点规则，但它按 `c6c.yaml`
@@ -549,15 +550,16 @@ API 一览：`c6_new` / `c6_delete` / `c6_error` / `c6_add_include_path` /
 c6c 用 `argv[0]` 推自己的目录去找 `<bin>/../c6/{include,lib/rt.c6}`，所以
 整棵树搬走、换前缀都还能自己找到自带头文件。
 
-无 tcc 的安装里只能用 c6c 自己的包：
+CMake 交付里只能用 c6c 自己的包：
 
 ```cmake
 find_package(c6c 0.1 REQUIRED COMPONENTS compiler libc6c)
 target_link_libraries(app PRIVATE c6c::libc6c)
 ```
 
-需要 `find_package(c6 COMPONENTS libtcc)` 或 `<libtcc.h>` 的老消费者请用
-`-DC6_ENABLE_TCC=ON` 构建的 c6 包；无 tcc 的包不提供 `c6::libtcc` 这个假目标。
+需要 `find_package(c6 COMPONENTS libtcc)` 或 `<libtcc.h>` 的老消费者不再有对应的
+组件：CMake 交付只提供 c6c 的 `c6lib` 组件 / `c6::c6lib`，请求 `libtcc` 会失败；
+需要 libtcc 时请到 `tcc/` 目录手动 `make`（产物不随 CMake 安装/交付）。
 
 ```sh
 cc $(pkgconf --cflags --libs c6lib) host.c -o host   # → -lc6c
@@ -569,16 +571,16 @@ c6 自己的 `stdio.h`/`stddef.h` 在 `c6/include/`，两者混放会让宿主�
 `<prefix>/include/`、`<prefix>/share/doc/` 只作读取兼容回退，不再是安装落点；
 升级后旧文件需手工清理，示例见 [根 README](../README.md) 的「升级提示」。
 
-回归：`cmake --build build --target pkgcheck`（12 条：无 tcc 也能 configure /
+回归：`cmake --build build --target pkgcheck`（12 条：不含 tcc 也能 configure /
 安装树齐全 / 除 `bin/` 外所有文件/软链都在 `c6/` 下 / 没有 `libtcc.h` / `c6/include/` 不放宿主头 / `find_package(c6 COMPONENTS libtcc)`
 按预期失败 / `find_package(c6c)` 消费者真编真跑 / `pkgconf` 旗子
 `-Wall -Werror` 过得去 / 搬到别的前缀的 `c6` 与 `c6c` 自找头文件与运行时）。
 
 ## 回归：让 `tests/regression.sh` 换编译器跑
 
-根目录那 92 个 `std-*` 用例写在 `tests/regression.sh` 里，被测编译器现在是
-**`$C6_CC`**（默认 `$C6_TCC_DIR/c6`，也就是 tcc 那一侧）。把它指到 c6c 就整批换
-编译器：
+根目录 `tests/regression.sh` 里的用例仍可手动换编译器跑，被测编译器是
+**`$C6_CC`**（默认 `tcc/c6`，也就是 tcc 那一侧，需先手动 `cd tcc && make`）。
+把它指到 c6c 就整批换编译器：
 
 ```sh
 C6_CC=c6c/build/c6c tests/regression.sh std-demo     # 单个用例
@@ -587,14 +589,16 @@ cmake --build build --target regression-c6c         # 已全绿的那批（列�
 ```
 
 * `c6c/tests/regression-c6c.list` 是**单一数据源**：c6c 已经跑绿的用例名一行一个；
-* `C6_ENABLE_TCC=OFF` 时 `cmake/C6Testing.cmake` 把这张表注册成 CTest 用例
-  （label `regression-c6c`，同时也带 `c6c`），所以没有 tcc 的构建里也有真回归：
-  `ctest --test-dir build-notcc -L regression-c6c -j 4`；
-* selfhost / c99selfhost 那几个用例拿 tcc 的**源码**自举，只能由 tcc 跑，脚本里
-  仍直接用 `$C6_TCC_DIR/c6`——它们不在迁移目标里。
+* 主 CMake 只把这张表注册成 CTest 用例（label `regression-c6c`，同时也带 `c6c`），
+  另有 `bench-http`：`ctest --test-dir build -L regression-c6c -j 4`；
+  tcc 侧的 `daily` / `regression` / `std-*` / `fstest-*` 用例不再由 CMake 注册，
+  手动构建 `tcc/c6` 后用 `C6_CC=tcc/c6 tests/regression.sh <用例>` 或
+  `make -C tcc/tests/tests2 tests2.all` 跑；
+* selfhost / c99selfhost 那几个用例拿 tcc 的**源码**自举，只能由手动构建的 tcc 跑，
+  脚本里仍直接用 tcc 那一侧的 `tcc/c6`——它们不在 c6c 的 CTest 回归集里。
 
-当前基线（第 306 轮实测）：**92 / 92 全绿**，`regression-c6c.list` 92 条、CTest
-97 个用例。之前挂到最后的 `std-https`（co 那两路）在第 306 轮修好：根因是
+当前基线（第 306 轮实测）：**92 / 92 全绿**，`regression-c6c.list` 92 条；CTest 只注册
+c6c 用例（label `c6c` / `perf`，含 `regression-c6c`）与 `bench-http`。之前挂到最后的 `std-https`（co 那两路）在第 306 轮修好：根因是
 `__c6_co_run` 的主循环对 `blocked_on` 的处理——`await 某个 async 调用` 会在父任务里
 建一个子任务，主循环要么无条件跳过被挡住的父任务（子任务结束之后没人叫醒它），
 要么无条件恢复它（父任务空转，实测同一个协程被恢复到 guard 上限）。正确条件是
